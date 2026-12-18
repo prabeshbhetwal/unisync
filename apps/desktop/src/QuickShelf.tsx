@@ -2465,7 +2465,7 @@ export function QuickShelf({
                       role="button"
                       tabIndex={-1}
                       title="Pin this device into Zone B"
-                      style={{ color: "var(--sig-em)", display: "inline-flex" }}
+                      style={{ color: "var(--us-accent-fg)", display: "inline-flex" }}
                       onClick={(e) => {
                         if (isMacCtrlContextClick(e, isMac)) {
                           e.stopPropagation();
@@ -2993,7 +2993,7 @@ export function QuickShelf({
         {selectedIds.length > 0 ? (
           <footer className="qs-row3 morph-sel" aria-label="Multi-select action dock">
             <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-              <span className="dot cyan" aria-hidden="true" />
+              <span className="dot accent" aria-hidden="true" />
               <span className="mono trunc" style={{ fontWeight: 660, color: "var(--ink-1)" }}>
                 {selectedIds.length} selected · {selectionMeta.deviceCount} device
                 {selectionMeta.deviceCount === 1 ? "" : "s"}
@@ -3025,7 +3025,7 @@ export function QuickShelf({
               {selectedIds.length >= 2 && (
                 <button
                   type="button"
-                  className="btn sm em"
+                  className="btn sm accent"
                   title={`Load selected clips into FIFO Paste Stack (${modSymbol}⇧E)`}
                   onClick={handleLoadSelectionToStack}
                 >

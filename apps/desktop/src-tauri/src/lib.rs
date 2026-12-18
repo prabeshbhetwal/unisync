@@ -115,7 +115,7 @@ fn default_download_dir(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| data_dir.join("received-files"))
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Theme {
     #[default]
@@ -124,7 +124,7 @@ enum Theme {
     Light,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Accent {
     #[default]
@@ -136,7 +136,7 @@ enum Accent {
     Amber,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Density {
     #[default]
@@ -144,12 +144,40 @@ enum Density {
     Compact,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+fn deserialize_lossy_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            warn!("ignoring invalid appearance preference value ({err}); falling back to default");
+            Ok(T::default())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Appearance {
+    #[serde(deserialize_with = "deserialize_lossy_or_default")]
     theme: Theme,
+    #[serde(deserialize_with = "deserialize_lossy_or_default")]
     accent: Accent,
+    #[serde(deserialize_with = "deserialize_lossy_or_default")]
     density: Density,
+}
+
+fn parse_desktop_prefs(raw: &str) -> DesktopPrefs {
+    match serde_json::from_str(raw) {
+        Ok(prefs) => prefs,
+        Err(err) => {
+            warn!("failed parsing desktop_prefs.json ({err}); falling back to defaults");
+            DesktopPrefs::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2101,20 +2129,31 @@ async fn set_appearance(
     accent: Accent,
     density: Density,
 ) -> Result<(), String> {
-    let snapshot = {
+    let next = Appearance {
+        theme,
+        accent,
+        density,
+    };
+    let (previous, snapshot) = {
         let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.appearance = Appearance {
-            theme,
-            accent,
-            density,
-        };
-        prefs.clone()
+        let previous = prefs.appearance;
+        prefs.appearance = next;
+        (previous, prefs.clone())
     };
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
+    let write_res = tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())
+        .and_then(|res| res);
+    if let Err(err) = write_res {
+        let mut prefs = write_unpoisoned(&state.prefs);
+        if prefs.appearance == next {
+            prefs.appearance = previous;
+        }
+        return Err(err);
+    }
     apply_theme(&app, theme);
+    let _ = app.emit(overlay_windows::EVENT_APPEARANCE_CHANGED, next);
     Ok(())
 }
 
@@ -4563,7 +4602,7 @@ pub fn run() {
 
     let mut prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(|s| parse_desktop_prefs(&s))
         .unwrap_or_default();
 
     let device_name = prefs
@@ -6036,5 +6075,166 @@ mod tests {
         assert!(tab_dto.spaces_enabled);
 
         engine.shutdown();
+    }
+
+    #[test]
+    fn desktop_prefs_appearance_round_trips_all_accents_themes_and_densities() {
+        let all_accents = [
+            (Accent::Indigo, "indigo"),
+            (Accent::Teal, "teal"),
+            (Accent::Sky, "sky"),
+            (Accent::Violet, "violet"),
+            (Accent::Emerald, "emerald"),
+            (Accent::Amber, "amber"),
+        ];
+        let all_themes = [
+            (Theme::System, "system"),
+            (Theme::Dark, "dark"),
+            (Theme::Light, "light"),
+        ];
+        let all_densities = [
+            (Density::Comfortable, "comfortable"),
+            (Density::Compact, "compact"),
+        ];
+
+        for (accent, accent_wire) in all_accents {
+            for (theme, theme_wire) in all_themes {
+                for (density, density_wire) in all_densities {
+                    let prefs = DesktopPrefs {
+                        setup_completed: true,
+                        device_name: Some("Workstation".into()),
+                        appearance: Appearance {
+                            theme,
+                            accent,
+                            density,
+                        },
+                        ..DesktopPrefs::default()
+                    };
+                    let raw = serde_json::to_string_pretty(&prefs).expect("serialize DesktopPrefs");
+                    let value: serde_json::Value =
+                        serde_json::from_str(&raw).expect("parse serialized json");
+                    assert_eq!(value["accent"], accent_wire);
+                    assert_eq!(value["theme"], theme_wire);
+                    assert_eq!(value["density"], density_wire);
+
+                    let reopened = parse_desktop_prefs(&raw);
+                    assert_eq!(
+                        reopened.appearance,
+                        Appearance {
+                            theme,
+                            accent,
+                            density,
+                        }
+                    );
+                    assert!(reopened.setup_completed);
+                    assert_eq!(reopened.device_name.as_deref(), Some("Workstation"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_prefs_appearance_falls_back_gracefully_without_wiping_sibling_prefs() {
+        // Missing appearance keys fall back to defaults while preserving sibling prefs.
+        let missing = parse_desktop_prefs(
+            r#"{
+                "setup_completed": true,
+                "device_name": "Studio Mac",
+                "excluded_apps": ["1Password"]
+            }"#,
+        );
+        assert_eq!(missing.appearance, Appearance::default());
+        assert!(missing.setup_completed);
+        assert_eq!(missing.device_name.as_deref(), Some("Studio Mac"));
+        assert_eq!(missing.excluded_apps, ["1Password"]);
+
+        // Null, unknown string (including UI labels like "cobalt"), and wrong-type values fall back
+        // per-field while preserving sibling appearance fields and all other DesktopPrefs.
+        let invalid_cases = [
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": null,
+                "density": "compact"
+            }),
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": "cobalt",
+                "density": "compact"
+            }),
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": 42,
+                "density": "compact"
+            }),
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": { "name": "teal" },
+                "density": "compact"
+            }),
+        ];
+        for case in invalid_cases {
+            let parsed = parse_desktop_prefs(&case.to_string());
+            assert_eq!(parsed.appearance.accent, Accent::Indigo);
+            assert_eq!(parsed.appearance.theme, Theme::Light);
+            assert_eq!(parsed.appearance.density, Density::Compact);
+            assert!(parsed.setup_completed);
+            assert_eq!(parsed.device_name.as_deref(), Some("PrabeshPC"));
+            assert_eq!(parsed.excluded_apps, ["Bitwarden"]);
+        }
+
+        // Invalid theme and density also fall back independently while preserving valid accent.
+        let bad_theme_and_density = parse_desktop_prefs(
+            r#"{
+                "setup_completed": true,
+                "device_name": "PraBookPro",
+                "theme": "obsidian",
+                "accent": "emerald",
+                "density": 99
+            }"#,
+        );
+        assert_eq!(
+            bad_theme_and_density.appearance,
+            Appearance {
+                theme: Theme::System,
+                accent: Accent::Emerald,
+                density: Density::Comfortable,
+            }
+        );
+        assert!(bad_theme_and_density.setup_completed);
+        assert_eq!(
+            bad_theme_and_density.device_name.as_deref(),
+            Some("PraBookPro")
+        );
+
+        // Completely malformed JSON still falls back to DesktopPrefs::default() without panicking.
+        assert_eq!(
+            parse_desktop_prefs("{not valid json").appearance,
+            Appearance::default()
+        );
+    }
+
+    #[test]
+    fn appearance_enums_reject_invalid_ipc_values_and_match_event_wire_name() {
+        assert_eq!(
+            overlay_windows::EVENT_APPEARANCE_CHANGED,
+            "unisync://appearance-changed"
+        );
+        assert!(serde_json::from_str::<Accent>("\"cobalt\"").is_err());
+        assert!(serde_json::from_str::<Accent>("\"Indigo\"").is_err());
+        assert!(serde_json::from_str::<Accent>("null").is_err());
+        assert!(serde_json::from_str::<Theme>("\"obsidian\"").is_err());
+        assert!(serde_json::from_str::<Density>("\"spacious\"").is_err());
     }
 }

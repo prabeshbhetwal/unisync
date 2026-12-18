@@ -62,6 +62,7 @@ pub const EVENT_AMBIENT_HUD: &str = "unisync://ambient-hud";
 pub const EVENT_SHELF_POPOVER: &str = "unisync://shelf-popover";
 pub const EVENT_FOCUS_MAIN_ITEM: &str = "unisync://focus-main-item";
 pub const EVENT_PASTE_STACK_CHANGED: &str = "unisync://paste-stack-changed";
+pub const EVENT_APPEARANCE_CHANGED: &str = "unisync://appearance-changed";
 
 /// Idle hidden time after which the lazy `ambient-hud` WebView is destroyed to reclaim RAM.
 pub const AMBIENT_HUD_AUTO_GC_TTL: Duration = Duration::from_secs(60);

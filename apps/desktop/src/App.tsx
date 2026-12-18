@@ -6,7 +6,13 @@ import {
   getDeviceTintSlot,
   screenItemLocally,
 } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import {
+  APPEARANCE_STORAGE_KEY,
+  normalizeAppearance,
+  readCachedAppearance,
+  useAppearance,
+  writeCachedAppearance,
+} from "./appearance";
 import { Brand } from "./brand";
 import { ClipContextMenu } from "./ClipContextMenu";
 import {
@@ -626,14 +632,15 @@ function OnboardingFlow({
                   }}
                 >
                   <input
-                    style={{ flex: 1, minWidth: 140, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    className="focusable-input"
+                    style={{ flex: 1, minWidth: 140, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", fontSize: 11 }}
                     value={pinAddr}
                     onChange={e => setPinAddr(e.target.value)}
                     placeholder="Device IP:port or node ID"
                   />
                   <input
-                    className="mono"
-                    style={{ width: 92, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    className="mono focusable-input"
+                    style={{ width: 92, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", fontSize: 11 }}
                     value={pinCode}
                     maxLength={6}
                     onChange={e => setPinCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
@@ -651,7 +658,8 @@ function OnboardingFlow({
                 <label className="setting-row">
                   <span className="setting-label"><span>This device name</span></span>
                   <input
-                    style={{ width: 185, height: 26, padding: "0 8px", borderRadius: 7, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    className="focusable-input"
+                    style={{ width: 185, height: 26, padding: "0 8px", borderRadius: 7, background: "var(--surface-well)", fontSize: 11 }}
                     value={deviceName}
                     maxLength={64}
                     onChange={e => setDeviceName(e.target.value)}
@@ -714,7 +722,7 @@ export default function App() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [failure, setFailure] = useState("");
   const [version, setVersion] = useState(0);
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
+  const [appearance, setAppearance] = useState<Appearance>(() => readCachedAppearance());
 
   // Aether v5.1 State
   const [spacesState, setSpacesState] = useState<SpacesStateDto>({
@@ -814,7 +822,10 @@ export default function App() {
   const statusRequest = useRef(0);
   const transferRequest = useRef(0);
   const appearanceWrites = useRef(Promise.resolve());
-  const savedAppearance = useRef(defaults);
+  const savedAppearance = useRef<Appearance>(appearance);
+  const appearanceDirtyRef = useRef(false);
+  const pendingAppearanceWrites = useRef(0);
+  const appearanceWriteSeq = useRef(0);
   const toastId = useRef(0);
   const toastTimers = useRef(new Map<number, number>());
 
@@ -822,6 +833,53 @@ export default function App() {
   privacyVeilRef.current = privacyVeil;
   remoteArrivalsRef.current = Boolean(status?.remote_arrivals);
   useAppearance(appearance);
+
+  // Fast authoritative appearance hydration + live cross-window sync
+  useEffect(() => {
+    let disposed = false;
+    const applyIncoming = (raw: unknown, isLive: boolean) => {
+      if (isLive && pendingAppearanceWrites.current > 0) return;
+      if (!isLive && appearanceDirtyRef.current) return;
+      if (isLive) {
+        appearanceDirtyRef.current = true;
+        startup.current = false;
+      }
+      const normalized = normalizeAppearance(raw);
+      savedAppearance.current = normalized;
+      writeCachedAppearance(normalized);
+      if (!disposed) {
+        setAppearance(prev =>
+          prev.theme === normalized.theme &&
+          prev.accent === normalized.accent &&
+          prev.density === normalized.density
+            ? prev
+            : normalized,
+        );
+      }
+    };
+
+    const unlistenPromise = api.onAppearanceChanged(next => {
+      applyIncoming(next, true);
+    });
+    void unlistenPromise.catch(() => {});
+
+    void api.getAppearance().then(
+      current => applyIncoming(current, false),
+      () => {},
+    );
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== APPEARANCE_STORAGE_KEY) return;
+      applyIncoming(readCachedAppearance(), true);
+    };
+    window.addEventListener("storage", onStorage);
+
+    return () => {
+      disposed = true;
+      void unlistenPromise.then(unlisten => unlisten(), () => {});
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
@@ -893,9 +951,22 @@ export default function App() {
       setStatus(current);
       setFailure("");
       if (startup.current) {
-        const initial = { theme: current.theme, accent: current.accent, density: current.density };
-        setAppearance(initial);
-        savedAppearance.current = initial;
+        if (!appearanceDirtyRef.current && pendingAppearanceWrites.current === 0) {
+          const initial = normalizeAppearance({
+            theme: current.theme,
+            accent: current.accent,
+            density: current.density,
+          });
+          savedAppearance.current = initial;
+          writeCachedAppearance(initial);
+          setAppearance(prev =>
+            prev.theme === initial.theme &&
+            prev.accent === initial.accent &&
+            prev.density === initial.density
+              ? prev
+              : initial,
+          );
+        }
         startup.current = false;
       }
     } catch (error) {
@@ -1142,15 +1213,27 @@ export default function App() {
     }
   }, [notify, refresh]);
 
-  const changeAppearance = useCallback((next: Appearance) => {
+  const changeAppearance = useCallback((nextRaw: Appearance) => {
+    const next = normalizeAppearance(nextRaw);
+    const seq = ++appearanceWriteSeq.current;
+    startup.current = false;
+    appearanceDirtyRef.current = true;
+    pendingAppearanceWrites.current += 1;
     setAppearance(next);
+    writeCachedAppearance(next);
     appearanceWrites.current = appearanceWrites.current.then(async () => {
       try {
         await api.setAppearance(next);
         savedAppearance.current = next;
       } catch (error) {
-        setAppearance(cur => (cur === next ? savedAppearance.current : cur));
+        if (seq === appearanceWriteSeq.current) {
+          const fallback = savedAppearance.current;
+          writeCachedAppearance(fallback);
+          setAppearance(fallback);
+        }
         notify("Couldn't save appearance", String(error), { tone: "error" });
+      } finally {
+        pendingAppearanceWrites.current = Math.max(0, pendingAppearanceWrites.current - 1);
       }
     });
   }, [notify]);
@@ -2479,9 +2562,9 @@ export default function App() {
                       margin: "8px 8px 0",
                       padding: "8px 10px",
                       borderRadius: 10,
-                      background: "var(--sig-em-sub)",
-                      border: "1px dashed var(--sig-em-bdr)",
-                      color: "var(--sig-em)",
+                      background: "var(--us-accent-subtle)",
+                      border: "1px dashed var(--us-accent-border)",
+                      color: "var(--us-accent-fg)",
                       fontSize: 11,
                       fontWeight: 600,
                       display: "flex",
@@ -2533,7 +2616,7 @@ export default function App() {
                           {gIdx === 0 && history.items.length > 0 && (
                             <button
                               type="button"
-                              className="btn xs cyan"
+                              className="btn xs accent"
                               onClick={() => history.selectAllVisible(history.items)}
                             >
                               {history.multi.length === history.items.length
@@ -3118,7 +3201,8 @@ export default function App() {
                             }}
                           >
                             <input
-                              style={{ width: 84, height: 21, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 10 }}
+                              className="focusable-input"
+                              style={{ width: 84, height: 21, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", fontSize: 10 }}
                               value={tagDraft}
                               onChange={e => setTagDraft(e.target.value)}
                               placeholder="+ Tag"
@@ -3319,7 +3403,7 @@ export default function App() {
               {/* FLOATING SELECTION DOCK (42px · ONLY when selectedCount >= 1) */}
               {history.multi.length > 0 && (
                 <div className="selection-dock" role="region" aria-label="Multi-select action dock">
-                  <span className="dot cyan" />
+                  <span className="dot accent" />
                   <span className="mono" style={{ fontSize: 11, fontWeight: 660, color: "var(--ink-1)" }}>
                     {history.multi.length} selected
                   </span>
@@ -3336,7 +3420,7 @@ export default function App() {
                   {history.multi.length >= 2 && (
                     <button
                       type="button"
-                      className="btn sm em"
+                      className="btn sm accent"
                       onClick={() => void history.loadSelectedToStack(history.multi)}
                     >
                       <LayersIcon size={12} /> Load Stack <span className="mono hide-sm" style={{ opacity: 0.7 }}>{LOAD_STACK_KBD}</span>
@@ -3444,7 +3528,7 @@ export default function App() {
                 const role = spacesState.device_roles[peer.device_id] ?? peer.space_role ?? "dual";
                 const isFiltered = deviceFilterId === peer.device_id;
                 return (
-                  <div className="dev-row" key={peer.device_id} style={{ borderColor: isFiltered ? "var(--sig-em-bdr)" : undefined }}>
+                  <div className={`dev-row${isFiltered ? " is-active" : ""}`} key={peer.device_id}>
                     <div
                       style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, cursor: "pointer", flex: 1 }}
                       onClick={() => {

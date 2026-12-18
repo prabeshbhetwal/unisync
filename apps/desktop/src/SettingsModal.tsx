@@ -1120,7 +1120,7 @@ export function SettingsModal({
       <div className="settings-modal" onClick={e => e.stopPropagation()}>
         <header className="settings-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <SettingsIcon size={16} active color="var(--sig-em)" />
+            <SettingsIcon size={16} active color="var(--us-accent-fg)" />
             <strong style={{ fontSize: 13.5 }}>Settings</strong>
             <span className="kbd">v{status.app_version}</span>
           </div>
@@ -1429,12 +1429,10 @@ export function SettingsModal({
                         <button
                           key={pid}
                           type="button"
-                          className={`dev-row`}
+                          className={`dev-row${active ? " is-active" : ""}`}
                           style={{
                             flexDirection: "column",
                             alignItems: "flex-start",
-                            borderColor: active ? "var(--sig-em-bdr)" : "var(--rim-lo)",
-                            background: active ? "var(--sig-em-sub)" : "var(--surface-well)",
                             textAlign: "left",
                             padding: 9,
                           }}
@@ -1612,7 +1610,7 @@ export function SettingsModal({
                         ["size_limit", "Text + attachments", "Download incoming images and files automatically."],
                       ] as const
                     ).map(([mode, title, desc]) => (
-                      <label key={mode} className="dev-row" style={{ cursor: "pointer", borderColor: draftPolicyMode === mode ? "var(--sig-em-bdr)" : undefined }}>
+                      <label key={mode} className={`dev-row${draftPolicyMode === mode ? " is-active" : ""}`} style={{ cursor: "pointer" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <input
                             type="radio"
@@ -1847,7 +1845,7 @@ export function SettingsModal({
                           <button
                             key={peer.device_id}
                             type="button"
-                            className={`btn xs ${checked ? "em" : ""}`}
+                            className={`btn xs ${checked ? "accent" : ""}`}
                             onClick={() =>
                               setSendPeerIds(prev =>
                                 prev.includes(peer.device_id)
@@ -2204,7 +2202,7 @@ export function SettingsModal({
                   {backupMode && (
                     <form
                       className="dev-row"
-                      style={{ flexDirection: "column", alignItems: "stretch", gap: 7, borderColor: "var(--sig-em-bdr)" }}
+                      style={{ flexDirection: "column", alignItems: "stretch", gap: 7, borderColor: "var(--us-accent-border)" }}
                       onSubmit={e => {
                         e.preventDefault();
                         void handleBackupAction();
