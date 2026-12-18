@@ -17,7 +17,7 @@ internal fun canAutoCaptureOnFocus(automaticSync: Boolean, autoCaptureOnOpen: Bo
 // only the selected default keyboard can observe copies while another app has focus.
 internal fun canAutoCaptureInService(context: Context): Boolean =
     UniSyncPrefs.automaticClipboardSync(context) &&
-        !context.getSystemService(KeyguardManager::class.java).isDeviceLocked &&
+        context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false &&
         (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || isUniSyncKeyboardDefault(context))
 
 internal fun canAutoCaptureFromDefaultIme(automaticSync: Boolean, explicit: Boolean): Boolean =

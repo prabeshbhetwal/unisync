@@ -348,7 +348,7 @@ class ClipboardRoutingTest {
                 if (uri.lastPathSegment == "virtual") "application/vnd.fixture.document" else "application/pdf"
 
             override fun getStreamTypes(uri: Uri, mimeTypeFilter: String): Array<String>? =
-                if (uri.lastPathSegment == "virtual") arrayOf("text/plain", "application/pdf") else null
+                if (uri.lastPathSegment == "virtual") arrayOf("text/plain", "application/pdf", "image/png") else null
 
             override fun query(
                 uri: Uri, projection: Array<out String>?, selection: String?,
@@ -370,7 +370,7 @@ class ClipboardRoutingTest {
         val virtualUri = Uri.parse("content://fixtures/virtual")
         val payload = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
-            clipData = ClipData("Report", arrayOf("text/plain", "application/pdf"), ClipData.Item(virtualUri))
+            clipData = ClipData("Report", arrayOf("text/plain", "application/pdf", "image/png"), ClipData.Item(virtualUri))
         }.sharePayload()
         val virtual = ClipboardCapture.stageAttachment(context, virtualUri, payload.advertisedTypes, stage)
         assertEquals(listOf("application/pdf"), seen)

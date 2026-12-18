@@ -60,9 +60,10 @@ internal fun clipboardManager(context: Context): ClipboardManager =
 internal fun ClipDescription.shouldSkipCapture(): Boolean =
     extras?.run { getBoolean(OWN_CLIP_EXTRA) || getBoolean(SENSITIVE_EXTRA) } == true
 
-private fun Intent.shouldSkipCapture(): Boolean =
+private fun Intent.shouldSkipCapture(): Boolean = runCatching {
     getBooleanExtra(SENSITIVE_EXTRA, false) || getBooleanExtra(OWN_CLIP_EXTRA, false) ||
         clipData?.description?.shouldSkipCapture() == true
+}.getOrDefault(true)
 
 private fun ClipDescription.types(): List<String> =
     (0 until mimeTypeCount).map(::getMimeType)
@@ -384,7 +385,12 @@ internal object ClipboardCapture {
         val offered = runCatching { resolver.getStreamTypes(uri, "*/*").orEmpty().mapNotNull(::concreteMime) }
             .getOrDefault(emptyList())
         val imageProvider = providerType?.startsWith("image/", ignoreCase = true) == true
-        val imageRequested = imageProvider || advertised.any { it.startsWith("image/", ignoreCase = true) }
+        // Mixed clips may advertise a document and its thumbnail. Keep the document's
+        // requested type available instead of converting the whole selection to previews.
+        val imageRequested = imageProvider || (
+            advertised.any { it.startsWith("image/", ignoreCase = true) } &&
+                advertised.mapNotNull(::concreteMime).all { it.startsWith("image/") }
+            )
         val candidates = if (imageRequested) offered.filter { it.startsWith("image/") } else offered
         val requested = advertised.firstNotNullOfOrNull { concreteMime(it)?.takeIf(candidates::contains) }
         // Honour explicit image representations (e.g. a Gallery JPEG backed by HEIC).
@@ -396,7 +402,18 @@ internal object ClipboardCapture {
             else -> null
         }
         fun openTyped(type: String) = tryOpenStream {
-            resolver.openTypedAssetFileDescriptor(uri, type, null)?.createInputStream()
+            val descriptor = try {
+                resolver.openTypedAssetFileDescriptor(uri, type, null)
+            } catch (_: IllegalArgumentException) {
+                // Some providers reject unknown MIME filters this way.
+                null
+            } ?: return@tryOpenStream null
+            try {
+                descriptor.createInputStream() // The stream owns the descriptor on success.
+            } catch (error: Exception) {
+                descriptor.close()
+                throw error
+            }
         }
         val typed = preferred?.let(::openTyped)
         val raw = if (typed == null) tryOpenStream { resolver.openInputStream(uri) } else null

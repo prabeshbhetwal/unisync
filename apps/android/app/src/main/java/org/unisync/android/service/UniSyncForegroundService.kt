@@ -112,11 +112,13 @@ class UniSyncForegroundService : Service() {
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         emptyClipboardRetry?.cancel()
-        if (!canObserveCopies()) return@OnPrimaryClipChangedListener
+        if (mainHasClipboardFocus.get() || !canObserveCopies()) return@OnPrimaryClipChangedListener
         val initial = ClipboardCapture.read(this)
         emptyClipboardRetry = scope.launch(Dispatchers.Main.immediate) {
             val context = this@UniSyncForegroundService
-            val (clip, _) = ClipboardCapture.retryEmptyRead(context, initial, ::canObserveCopies)
+            val (clip, _) = ClipboardCapture.retryEmptyRead(context, initial) {
+                !mainHasClipboardFocus.get() && canObserveCopies()
+            }
             // A later callback supersedes a pending read, never an import already in progress.
             if (clip != null) scope.launch {
                 ClipboardCapture.capture(context, clip, "Android", ::canObserveCopies)
@@ -641,7 +643,8 @@ class UniSyncForegroundService : Service() {
 
         // Both service lifecycles and clipboard callbacks run on the main thread.
         private var clipboardObservers = 0
-        internal val observingClipboard: Boolean get() = clipboardObservers > 0
+        internal val observingClipboard: Boolean
+            get() = clipboardObservers > 0 && mutableEngineState.value != EngineState.FAILED
 
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
             if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return

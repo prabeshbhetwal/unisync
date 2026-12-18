@@ -1488,11 +1488,12 @@ export default function App() {
   // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
     let refreshTimer = 0;
+    const scheduleRefresh = () => {
+      window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(refresh, 80);
+    };
     const stop = [
-      api.onEngineChanged(() => {
-        window.clearTimeout(refreshTimer);
-        refreshTimer = window.setTimeout(refresh, 80);
-      }),
+      api.onEngineChanged(scheduleRefresh),
       api.onPresenceLag(() => {
         window.clearTimeout(refreshTimer);
         refresh();
@@ -1518,6 +1519,8 @@ export default function App() {
       }),
       api.onPickerShown(next => {
         if (privacyVeilRef.current) return;
+        // Another window may have consumed the pending change while this one was hidden.
+        scheduleRefresh();
         if (next === "settings") {
           setSettingsTab("general");
           setSettingsOpen(true);

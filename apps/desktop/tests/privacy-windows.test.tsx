@@ -90,6 +90,27 @@ async function pressClipKeys() {
   }
 }
 
+test("reopening the main window refreshes history even if it missed the background change", async () => {
+  await mount(<App />);
+  expect(document.getElementById("clip-sample")).not.toBeNull();
+  const previous = replies.search_items_page;
+  const photo = {
+    ...clip, id: "gallery", primary_type: "Image", preview_text: "Gallery photo",
+    mime_type: "image/jpeg", origin_device_id: "android", total_size_bytes: 457 * 1024,
+  };
+  replies.search_items_page = { items: [photo, clip], next_cursor: null, has_more: false, total_count: 2 };
+  try {
+    expect(document.getElementById("clip-gallery")).toBeNull();
+    await act(() => emit("unisync://picker-shown", "standard"));
+    for (let attempt = 0; attempt < 50 && !document.getElementById("clip-gallery"); attempt++) {
+      await act(async () => { await Bun.sleep(20); });
+    }
+    expect(document.getElementById("clip-gallery")).not.toBeNull();
+  } finally {
+    replies.search_items_page = previous;
+  }
+});
+
 test("hiding removes stale arrivals and gates actions until an explicit reveal", async () => {
   await mount(<App />);
   expect(document.body.textContent).toContain("private clip");

@@ -34,6 +34,7 @@ import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.canAutoCaptureFromDefaultIme
+import org.unisync.android.clipboard.canAutoCaptureInService
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.nativebridge.DeliveryReceiptState
@@ -310,7 +311,7 @@ class UniSyncImeService : InputMethodService() {
     }
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
-        if (!canAutoCaptureFromDefaultIme(UniSyncPrefs.automaticClipboardSync(this), explicit = announce)) return
+        if (!announce && !canAutoCaptureInService(this)) return
         if (!isUniSyncKeyboardDefault(this)) {
             if (announce) {
                 Toast.makeText(
@@ -338,7 +339,7 @@ class UniSyncImeService : InputMethodService() {
                 !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->
                     CaptureResult.UNAVAILABLE
                 else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard") {
-                    announce || (UniSyncPrefs.automaticClipboardSync(this@UniSyncImeService) &&
+                    announce || (canAutoCaptureInService(this@UniSyncImeService) &&
                         isUniSyncKeyboardDefault(this@UniSyncImeService))
                 }
             }
