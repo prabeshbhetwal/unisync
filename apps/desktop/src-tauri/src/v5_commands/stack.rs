@@ -29,7 +29,8 @@ pub fn arm_paste_stack(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     armed: bool,
-) -> PasteStackStateDto {
+) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let now = now_unix_ms();
     let dto = state.overlays.with_paste_stack(|stack| {
         if armed {
@@ -40,7 +41,7 @@ pub fn arm_paste_stack(
         stack.to_state_dto(now)
     });
     notify_stack_changed(&app, state.inner(), &dto);
-    dto
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -49,9 +50,10 @@ pub fn enqueue_paste_stack(
     state: State<'_, Arc<AppState>>,
     item_id: String,
 ) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     let origin = state.peer_name_for(rec.origin_device_id);
-    let dto = overlay_windows::enqueue_record_into_paste_stack(&state.overlays, &rec, origin, false);
+    let dto = overlay_windows::enqueue_record_into_paste_stack(&state.overlays, &rec, origin, false)?;
     notify_stack_changed(&app, state.inner(), &dto);
     Ok(dto)
 }
@@ -62,6 +64,7 @@ pub fn dequeue_paste_stack(
     state: State<'_, Arc<AppState>>,
     item_id: String,
 ) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let uuid = Uuid::parse_str(item_id.trim()).map_err(|e| e.to_string())?;
     let now = now_unix_ms();
     let dto = state.overlays.with_paste_stack(|stack| {
@@ -77,14 +80,15 @@ pub fn set_paste_stack_mode(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mode: PasteStackMode,
-) -> PasteStackStateDto {
+) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let now = now_unix_ms();
     let dto = state.overlays.with_paste_stack(|stack| {
         stack.set_mode(mode);
         stack.to_state_dto(now)
     });
     notify_stack_changed(&app, state.inner(), &dto);
-    dto
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -94,6 +98,7 @@ pub fn load_paste_stack(
     item_ids: Vec<String>,
     mode: Option<PasteStackMode>,
 ) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let mut records = Vec::with_capacity(item_ids.len());
     for id in &item_ids {
         let rec = state.record(id)?;
@@ -104,7 +109,7 @@ pub fn load_paste_stack(
         &state.overlays,
         mode.unwrap_or(PasteStackMode::Fifo),
         records,
-    );
+    )?;
     notify_stack_changed(&app, state.inner(), &dto);
     Ok(dto)
 }
@@ -116,6 +121,7 @@ pub async fn paste_stack_next_inner(
     state: &Arc<AppState>,
     plain_text_only: bool,
 ) -> Result<PasteStackPopResultDto, String> {
+    state.overlays.require_visible_content()?;
     let _paste = state.paste_lock.lock().await;
 
     let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
@@ -213,28 +219,30 @@ pub async fn paste_stack_next(
 pub fn clear_paste_stack(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-) -> PasteStackStateDto {
+) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let now = now_unix_ms();
     let dto = state.overlays.with_paste_stack(|stack| {
         stack.clear();
         stack.to_state_dto(now)
     });
     notify_stack_changed(&app, state.inner(), &dto);
-    dto
+    Ok(dto)
 }
 
 #[tauri::command]
 pub fn undo_paste_stack_pop(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-) -> PasteStackStateDto {
+) -> Result<PasteStackStateDto, String> {
+    state.overlays.require_visible_content()?;
     let now = now_unix_ms();
     let dto = state.overlays.with_paste_stack(|stack| {
         let _ = stack.undo_last_pop(now);
         stack.to_state_dto(now)
     });
     notify_stack_changed(&app, state.inner(), &dto);
-    dto
+    Ok(dto)
 }
 
 /// Replaces legacy `920ms` `paste_sequential` sleep loop (`CD-07`):
@@ -246,6 +254,7 @@ pub async fn paste_sequential_via_stack(
     item_ids: Vec<String>,
     plain_text_only: bool,
 ) -> Result<(), String> {
+    state.overlays.require_visible_content()?;
     let mut records = Vec::with_capacity(item_ids.len());
     for id in &item_ids {
         let rec = state.record(id)?;
@@ -260,7 +269,7 @@ pub async fn paste_sequential_via_stack(
         &state.overlays,
         PasteStackMode::Fifo,
         records,
-    );
+    )?;
     notify_stack_changed(app, state, &loaded_dto);
 
     // Pop and paste the first item immediately; subsequent items are user-paced via Paste Next (`CD-07`).

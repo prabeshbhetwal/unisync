@@ -275,7 +275,7 @@ impl Default for TargetAppContext {
 #[derive(Debug)]
 pub struct OverlayRuntimeState {
     // Shared by all WebViews and global hotkeys for this app session only.
-    content_hidden: AtomicBool,
+    content_hidden: Arc<AtomicBool>,
     active_mode: Mutex<OverlayMode>,
     last_stack_placement: Mutex<Option<StackPlacement>>,
     last_target: Mutex<TargetAppContext>,
@@ -294,7 +294,7 @@ impl Default for OverlayRuntimeState {
 impl OverlayRuntimeState {
     pub fn new() -> Self {
         Self {
-            content_hidden: AtomicBool::new(false),
+            content_hidden: Arc::new(AtomicBool::new(false)),
             active_mode: Mutex::new(OverlayMode::Stack),
             last_stack_placement: Mutex::new(None),
             last_target: Mutex::new(TargetAppContext::default()),
@@ -1009,6 +1009,59 @@ fn position_quick_overlay(
     }
 }
 
+// Window creation and positioning may race with a hide. Check at presentation time,
+// including after native calls which can re-enter the event loop.
+fn show_unless_hidden(hidden: &AtomicBool, show: impl FnOnce(), dismiss: impl FnOnce()) -> bool {
+    if !hidden.load(Ordering::Acquire) {
+        show();
+        if !hidden.load(Ordering::Acquire) {
+            return true;
+        }
+    }
+    dismiss();
+    false
+}
+
+fn present_overlay(
+    app: &AppHandle,
+    runtime: &OverlayRuntimeState,
+    win: WebviewWindow,
+    after_show: impl FnOnce(&AppHandle) + Send + 'static,
+) -> Result<(), String> {
+    let hidden = Arc::clone(&runtime.content_hidden);
+    app.run_on_main_thread(move || {
+        let passive = win.label() == AMBIENT_HUD_LABEL;
+        let shown = show_unless_hidden(
+            &hidden,
+            || {
+                #[cfg(target_os = "macos")]
+                if passive {
+                    macos_bridge::summon_hud_panel(&win);
+                } else {
+                    macos_bridge::summon_key_panel(&win);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = win.show();
+                    if !passive {
+                        let _ = win.set_focus();
+                    }
+                }
+            },
+            || {
+                #[cfg(target_os = "macos")]
+                macos_bridge::dismiss(&win);
+                #[cfg(not(target_os = "macos"))]
+                let _ = win.hide();
+            },
+        );
+        if shown {
+            after_show(win.app_handle());
+        }
+    })
+    .map_err(|err| err.to_string())
+}
+
 /// Summons the pre-warmed `quick-overlay` window in either `"stack"` (Copied Stack) or `"shelf"`
 /// (Quick Shelf) mode, capturing the active external app + caret/cursor anchor, positioning via
 /// `positioning.rs`, and emitting `"unisync://overlay-open"`.
@@ -1019,6 +1072,7 @@ pub fn open_quick_overlay(
 ) -> Result<OverlayOpenPayload, String> {
     // Never show the previous frame of a pre-warmed WebView while hidden.
     if runtime.content_hidden() {
+        hide_quick_overlay(app, runtime);
         focus_main_window(app, None)?;
         payload.privacy_veil = Some(true);
         return Ok(payload);
@@ -1067,18 +1121,12 @@ pub fn open_quick_overlay(
 
     *lock_unpoisoned(&runtime.active_mode) = payload.mode;
 
-    #[cfg(target_os = "macos")]
-    macos_bridge::summon_key_panel(&win);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-
-    #[cfg(target_os = "linux")]
-    linux_bridge::configure_active_x11_overlay(target.linux_x11_window_id);
-
-    let _ = app.emit(EVENT_OVERLAY_OPEN, &payload);
+    let event = payload.clone();
+    present_overlay(app, runtime, win, move |app| {
+        #[cfg(target_os = "linux")]
+        linux_bridge::configure_active_x11_overlay(target.linux_x11_window_id);
+        let _ = app.emit(EVENT_OVERLAY_OPEN, event);
+    })?;
     Ok(payload)
 }
 
@@ -1130,15 +1178,10 @@ pub fn switch_quick_overlay_mode(
 
     *lock_unpoisoned(&runtime.active_mode) = mode;
 
-    #[cfg(target_os = "macos")]
-    macos_bridge::summon_key_panel(&win);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-
-    let _ = app.emit(EVENT_OVERLAY_OPEN, &payload);
+    let event = payload.clone();
+    present_overlay(app, runtime, win, move |app| {
+        let _ = app.emit(EVENT_OVERLAY_OPEN, event);
+    })?;
     Ok(payload)
 }
 
@@ -1328,6 +1371,10 @@ pub fn show_ambient_hud(
     runtime: &OverlayRuntimeState,
     state: &AmbientHudStateDto,
 ) -> Result<(), String> {
+    if runtime.content_hidden() || state.privacy_veil {
+        hide_ambient_hud(app, runtime);
+        return Ok(());
+    }
     cancel_auto_gc_generation(&runtime.ambient_hud_gc_gen);
     let logical_h = state.estimated_logical_height();
 
@@ -1342,18 +1389,12 @@ pub fn show_ambient_hud(
     #[cfg(target_os = "windows")]
     windows_bridge::configure_passive_hud(&win);
     #[cfg(target_os = "macos")]
-    {
-        macos_bridge::configure_hud_panel(&win);
-        macos_bridge::summon_hud_panel(&win);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Never call `set_focus()` on `ambient-hud`: strictly non-activating passive HUD.
-        let _ = win.show();
-    }
+    macos_bridge::configure_hud_panel(&win);
 
-    let _ = app.emit(EVENT_AMBIENT_HUD, state);
-    Ok(())
+    let event = state.clone();
+    present_overlay(app, runtime, win, move |app| {
+        let _ = app.emit(EVENT_AMBIENT_HUD, event);
+    })
 }
 
 /// Pushes an updated [`AmbientHudStateDto`] to `ambient-hud`. Automatically shows the HUD when
@@ -1364,7 +1405,8 @@ pub fn update_ambient_hud(
     state: &AmbientHudStateDto,
 ) -> Result<(), String> {
     // A HUD refresh may already have been queued before the user hid content.
-    if runtime.content_hidden() {
+    if runtime.content_hidden() || state.privacy_veil {
+        hide_ambient_hud(app, runtime);
         return Ok(());
     }
     if state.has_visible_content() {
@@ -1454,7 +1496,10 @@ pub fn open_shelf_popover(
     mode: &ShelfPopoverMode,
     anchor_rect: Option<ShelfPopoverAnchorRect>,
 ) -> Result<(), String> {
-    runtime.require_visible_content()?;
+    if runtime.content_hidden() {
+        hide_shelf_popover(app, runtime);
+        return Err("Show content in UniSync first".into());
+    }
     cancel_auto_gc_generation(&runtime.shelf_popover_gc_gen);
     let (logical_w, logical_h) = popover_dimensions_for_mode(mode);
 
@@ -1495,18 +1540,12 @@ pub fn open_shelf_popover(
     #[cfg(target_os = "windows")]
     windows_bridge::configure_quick_overlay(&win);
     #[cfg(target_os = "macos")]
-    {
-        macos_bridge::configure_key_panel(&win);
-        macos_bridge::summon_key_panel(&win);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    macos_bridge::configure_key_panel(&win);
 
-    let _ = app.emit(EVENT_SHELF_POPOVER, mode);
-    Ok(())
+    let event = mode.clone();
+    present_overlay(app, runtime, win, move |app| {
+        let _ = app.emit(EVENT_SHELF_POPOVER, event);
+    })
 }
 
 /// Hides `shelf-popover` and schedules its **`15s` auto-GC** background task so the WebView is
@@ -1839,12 +1878,13 @@ pub fn enqueue_record_into_paste_stack(
     record: &PasteRecord,
     origin_device_name: impl Into<String>,
     is_concealed: bool,
-) -> PasteStackStateDto {
+) -> Result<PasteStackStateDto, String> {
     let now = now_unix_ms();
     let (entry, meta) = paste_entry_from_record(record, origin_device_name, now, is_concealed);
     runtime.with_paste_stack(|stack| {
+        runtime.require_visible_content()?;
         let _ = stack.enqueue_with_meta(entry, meta, now);
-        stack.to_state_dto(now)
+        Ok(stack.to_state_dto(now))
     })
 }
 
@@ -1854,7 +1894,7 @@ pub fn load_records_into_paste_stack<I>(
     runtime: &OverlayRuntimeState,
     mode: PasteStackMode,
     records: I,
-) -> PasteStackStateDto
+) -> Result<PasteStackStateDto, String>
 where
     I: IntoIterator<Item = (PasteRecord, String, bool)>,
 {
@@ -1864,9 +1904,10 @@ where
         .map(|(rec, dev, concealed)| paste_entry_from_record(&rec, dev, now, concealed))
         .collect();
     runtime.with_paste_stack(|stack| {
+        runtime.require_visible_content()?;
         stack.set_mode(mode);
         let _ = stack.load_batch_with_meta(batch, now);
-        stack.to_state_dto(now)
+        Ok(stack.to_state_dto(now))
     })
 }
 
@@ -1890,6 +1931,31 @@ pub fn pop_next_from_paste_stack(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn hidden_before_or_during_presentation_dismisses_the_window() {
+        use std::cell::Cell;
+
+        // A pre-warmed window may already be visible when a queued summon runs.
+        let visible = Cell::new(true);
+        let hidden = AtomicBool::new(true);
+        let dismiss = || visible.set(false);
+        assert!(!show_unless_hidden(&hidden, || panic!("unexpected show"), dismiss));
+        assert!(!visible.get());
+
+        // A native show can re-enter the event loop and process a hide.
+        hidden.store(false, Ordering::Release);
+        let show = || {
+            hidden.store(true, Ordering::Release);
+            visible.set(true);
+        };
+        assert!(!show_unless_hidden(&hidden, show, dismiss));
+        assert!(!visible.get());
+
+        hidden.store(false, Ordering::Release);
+        assert!(show_unless_hidden(&hidden, || visible.set(true), dismiss));
+        assert!(visible.get());
+    }
 
     #[test]
     fn four_label_topology_constants_match_cd12() {
@@ -2071,6 +2137,8 @@ mod tests {
             );
         });
         runtime.set_content_hidden(true);
+        assert!(load_records_into_paste_stack(&runtime, PasteStackMode::Lifo, []).is_err());
+        assert_eq!(runtime.paste_stack_state_dto().mode, PasteStackMode::Fifo);
         assert!(pop_next_from_paste_stack(&runtime).is_err());
         assert_eq!(runtime.paste_stack_state_dto().items.len(), 1);
         runtime.set_content_hidden(false);

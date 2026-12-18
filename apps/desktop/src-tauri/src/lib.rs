@@ -1057,10 +1057,7 @@ pub(crate) fn build_ambient_hud_state(state: &Arc<AppState>) -> overlay_windows:
         .map(v5_commands::team::team_arrival_offer_to_dto)
         .filter_map(|dto| serde_json::to_value(dto).ok())
         .collect();
-    let privacy_veil = {
-        let prefs = read_unpoisoned(&state.prefs);
-        !prefs.remote_arrivals && !prefs.capture_enabled
-    };
+    let privacy_veil = state.overlays.content_hidden();
     let work_safe = state.engine.get_spaces_state().work_safe;
     let mask_otp_by_default = state.engine.otp_config().mask_by_default;
 
@@ -2151,7 +2148,6 @@ async fn keep_clipboard_item_offline(
 
 #[tauri::command]
 async fn set_remote_arrivals(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
@@ -2164,7 +2160,6 @@ async fn set_remote_arrivals(
     tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
         .await
         .map_err(|e| e.to_string())??;
-    sync_ambient_hud(&app, state.inner());
     Ok(())
 }
 
@@ -3719,7 +3714,6 @@ async fn apply_capture_enabled(
         warn!("failed saving desktop preferences: {error}");
     }
     refresh_tray(app, state).await;
-    sync_ambient_hud(app, state);
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
