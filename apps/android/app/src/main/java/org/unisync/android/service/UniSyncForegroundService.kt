@@ -168,7 +168,7 @@ class UniSyncForegroundService : Service() {
             )
         }.isSuccess
         if (!promoted) {
-            synchronized(Companion) {
+            synchronized(UniSyncForegroundService) {
                 clearPendingStart()
                 if (!stoppedByUser.get()) mutableEngineState.value = EngineState.FAILED
                 stopSelf()
@@ -409,7 +409,7 @@ class UniSyncForegroundService : Service() {
                     started
                 }
                 if (!ready) {
-                    synchronized(Companion) {
+                    synchronized(UniSyncForegroundService) {
                         if (attempt == stopGeneration &&
                             mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.FAILED)
                         ) stopSelf()
