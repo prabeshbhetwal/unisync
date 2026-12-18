@@ -2959,6 +2959,41 @@ impl UniSyncEngine {
     // Lazy On-Demand Remote File Pull (1 MiB chunks + BLAKE3 verification)
     // -------------------------------------------------------------------------
 
+    /// Reads a verified, size-bounded blob from the cache or a local file reference.
+    /// A miss never contacts a peer, so automatic previews can respect download policy.
+    pub fn read_local_blob(
+        &self,
+        blob_hash: [u8; 32],
+        expected_size: u64,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        if expected_size > crate::blob_store::MAX_MEMORY_BLOB_BYTES {
+            return Err(EngineError::State(
+                "blob exceeds in-memory limit; fetch to a file".into(),
+            ));
+        }
+        if let Ok(bytes) = self.blob_store.get_bytes_bounded(&blob_hash, expected_size) {
+            if bytes.len() as u64 == expected_size {
+                return Ok(Some(bytes));
+            }
+        }
+        for path in self.storage.local_ref_paths(&blob_hash)? {
+            use std::io::Read;
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut bytes = Vec::new();
+                if file.take(expected_size + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 == expected_size
+                    && blake3::hash(&bytes).as_bytes() == &blob_hash
+                {
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Fetches a remote blob lazily in 1 MiB chunks from the fastest connected peer,
     /// verifies its BLAKE3 digest, caches it encrypted locally, and returns the verified bytes.
     pub async fn pull_remote_blob(
@@ -2968,27 +3003,8 @@ impl UniSyncEngine {
         expected_size: u64,
         preferred_peer: Option<DeviceId>,
     ) -> Result<Vec<u8>, EngineError> {
-        if expected_size > crate::blob_store::MAX_MEMORY_BLOB_BYTES {
-            return Err(EngineError::State(
-                "blob exceeds in-memory limit; fetch to a file".into(),
-            ));
-        }
-        if let Ok(bytes) = self.blob_store.get_bytes_bounded(&blob_hash, expected_size) {
-            if bytes.len() as u64 == expected_size {
-                return Ok(bytes);
-            }
-        }
-        for path in self.storage.local_ref_paths(&blob_hash)? {
-            use std::io::Read;
-            if let Ok(file) = std::fs::File::open(path) {
-                let mut bytes = Vec::new();
-                if file.take(expected_size + 1).read_to_end(&mut bytes).is_ok()
-                    && bytes.len() as u64 == expected_size
-                    && blake3::hash(&bytes).as_bytes() == &blob_hash
-                {
-                    return Ok(bytes);
-                }
-            }
+        if let Some(bytes) = self.read_local_blob(blob_hash, expected_size)? {
+            return Ok(bytes);
         }
 
         // Choose candidate peers ordered by preference & transport tier (LAN -> MeshVPN -> iroh)
