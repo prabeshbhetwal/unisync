@@ -22,7 +22,6 @@ import {
   ImageIcon,
   MailIcon,
   MaximizeIcon,
-  MinimizeIcon,
   PaletteIcon,
   PinIcon,
   PlugIcon,
@@ -36,6 +35,7 @@ import {
   TrashIcon,
   type SolarIconComponent,
 } from "./icons";
+import { ImageViewer, type ImageViewerProps } from "./ImageViewer";
 import {
   computeOtpCountdown,
   contextualActionsFor,
@@ -260,87 +260,7 @@ function AvailabilityBadge({ cached, keptOffline, kind }: { cached: boolean; kep
   );
 }
 
-export function ImageViewer({ image, onClose }: { image: string; onClose: () => void }) {
-  const [actualSize, setActualSize] = useState(false);
-  const [imageWidth, setImageWidth] = useState(0);
-  const [pixelRatio, setPixelRatio] = useState(() => window.devicePixelRatio || 1);
-  const viewport = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
-
-  useEffect(() => {
-    const update = () => setPixelRatio(window.devicePixelRatio || 1);
-    const resolution = window.matchMedia(`(resolution: ${pixelRatio}dppx)`);
-    resolution.addEventListener("change", update);
-    return () => resolution.removeEventListener("change", update);
-  }, [pixelRatio]);
-
-  function toggleSize(next: boolean) {
-    setActualSize(next);
-    viewport.current?.scrollTo(0, 0);
-  }
-
-  return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Full resolution image viewer" onClick={onClose}>
-      <div
-        className="modal-glass"
-        style={{ maxWidth: "min(920px, 94vw)", maxHeight: "90vh", padding: 14 }}
-        onClick={event => event.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <strong style={{ fontSize: 13 }}>Full-Resolution Preview</strong>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <div className="seg" role="group" aria-label="Image zoom">
-              <button type="button" className={!actualSize ? "on" : ""} onClick={() => toggleSize(false)}>
-                <MinimizeIcon size={12} aria-hidden="true" /> Fit
-              </button>
-              <button type="button" className={actualSize ? "on" : ""} onClick={() => toggleSize(true)}>
-                <MaximizeIcon size={12} aria-hidden="true" /> Actual
-              </button>
-            </div>
-            <button type="button" className="btn xs icon-only" aria-label="Close image viewer" title="Close (Esc)" onClick={onClose}>
-              <CloseIcon size={13} />
-            </button>
-          </div>
-        </div>
-        <div
-          ref={viewport}
-          style={{
-            overflow: "auto",
-            borderRadius: 12,
-            border: "1px solid var(--rim)",
-            background: "var(--surface-well)",
-            display: "flex",
-            alignItems: actualSize ? "flex-start" : "center",
-            justifyContent: actualSize ? "flex-start" : "center",
-            maxHeight: "74vh",
-            padding: 8,
-          }}
-        >
-          <img
-            src={image}
-            alt="Clipboard image at full resolution"
-            onLoad={event => setImageWidth(event.currentTarget.naturalWidth)}
-            style={
-              actualSize && imageWidth
-                ? { width: imageWidth / pixelRatio, maxWidth: "none" }
-                : { maxWidth: "100%", maxHeight: "70vh", objectFit: "contain", borderRadius: 8 }
-            }
-          />
-        </div>
-      </div>
-    </div>
-  );
-}
+export { ImageViewer, type ImageViewerProps };
 
 export function imageDetails(item: PasteItemDto) {
   return [
@@ -1083,7 +1003,14 @@ export function Inspector({ item, actions, origin, onClose, startAction, onStart
                   {ocr ?? item.ocr_text}
                 </div>
               )}
-              {viewer && image && <ImageViewer image={image} onClose={() => setViewer(false)} />}
+              {viewer && image && (
+                <ImageViewer
+                  image={image}
+                  onClose={() => setViewer(false)}
+                  itemId={item.id}
+                  title={item.file_name || undefined}
+                />
+              )}
             </div>
           ) : kind === "File" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

@@ -188,6 +188,14 @@ import { Logout2Icon as LogoutLinear } from "@solar-icons/react/linear/logout-2"
 import { Logout2Icon as LogoutBoldDuotone } from "@solar-icons/react/bold-duotone/logout-2";
 import { ForbiddenCircleIcon as ForbiddenLinear } from "@solar-icons/react/linear/forbidden-circle";
 import { ForbiddenCircleIcon as ForbiddenBoldDuotone } from "@solar-icons/react/bold-duotone/forbidden-circle";
+import { CropMinimalisticIcon as CropLinear } from "@solar-icons/react/linear/crop-minimalistic";
+import { CropMinimalisticIcon as CropBoldDuotone } from "@solar-icons/react/bold-duotone/crop-minimalistic";
+import { HandGrabIcon as HandLinear } from "@solar-icons/react/linear/hand-grab";
+import { HandGrabIcon as HandBoldDuotone } from "@solar-icons/react/bold-duotone/hand-grab";
+import { MagnifierZoomInIcon as ZoomInLinear } from "@solar-icons/react/linear/magnifier-zoom-in";
+import { MagnifierZoomInIcon as ZoomInBoldDuotone } from "@solar-icons/react/bold-duotone/magnifier-zoom-in";
+import { MagnifierZoomOutIcon as ZoomOutLinear } from "@solar-icons/react/linear/magnifier-zoom-out";
+import { MagnifierZoomOutIcon as ZoomOutBoldDuotone } from "@solar-icons/react/bold-duotone/magnifier-zoom-out";
 
 export type SolarRegisterWeight = "Linear" | "BoldDuotone";
 
@@ -359,6 +367,10 @@ export const CommandIcon = createTwoRegisterIcon("CommandIcon", CommandLinear, C
 export const PaperclipIcon = createTwoRegisterIcon("PaperclipIcon", PaperclipLinear, PaperclipBoldDuotone);
 export const LogoutIcon = createTwoRegisterIcon("LogoutIcon", LogoutLinear, LogoutBoldDuotone);
 export const ForbiddenIcon = createTwoRegisterIcon("ForbiddenIcon", ForbiddenLinear, ForbiddenBoldDuotone);
+export const CropIcon = createTwoRegisterIcon("CropIcon", CropLinear, CropBoldDuotone);
+export const HandIcon = createTwoRegisterIcon("HandIcon", HandLinear, HandBoldDuotone);
+export const ZoomInIcon = createTwoRegisterIcon("ZoomInIcon", ZoomInLinear, ZoomInBoldDuotone);
+export const ZoomOutIcon = createTwoRegisterIcon("ZoomOutIcon", ZoomOutLinear, ZoomOutBoldDuotone);
 
 /* =============================================================================
    DOMAIN-SPECIFIC WRAPPERS (CD-13 & CD-16 TWO-REGISTER HARDWARE / CONTENT / MARKS)

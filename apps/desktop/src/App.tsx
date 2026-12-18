@@ -1288,7 +1288,7 @@ export default function App() {
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || event.isComposing) return;
-    if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm) {
+    if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm || document.querySelector("[data-image-viewer]")) {
       return;
     }
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -2226,6 +2226,9 @@ export default function App() {
                         />
                       ) : kindOf(selectedItem) === "Image" ? (
                         <InlineImagePreview
+                          onNotify={(title, detail, tone) =>
+                            notify(title, detail, tone === "error" ? { tone: "error" } : undefined)
+                          }
                           item={selectedItem}
                           onKeepOffline={() =>
                             void run(async () => {

@@ -766,6 +766,16 @@ export const api = {
     }),
 
   runOcr: (itemId: string, thorough = false) => invoke<string>("run_ocr", { itemId, thorough }),
+  copyImageBytes: (imageBase64: string, mimeType?: string | null) =>
+    invoke<void>("copy_image_bytes", {
+      imageBase64,
+      mimeType: mimeType ?? null,
+    }),
+  runOcrImageBytes: (imageBase64: string, thorough = false) =>
+    invoke<string>("run_ocr_image_bytes", {
+      imageBase64,
+      thorough,
+    }),
 
   // Pairing & Circle
   startPairingAcceptor: (mode: "Pin6" | "QrSecret") =>

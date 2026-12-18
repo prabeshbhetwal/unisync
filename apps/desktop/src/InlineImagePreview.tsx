@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { api } from "./api";
 import { imageDetails, ImageViewer } from "./clips";
 import { HardDriveIcon, MaximizeIcon } from "./icons";
@@ -95,6 +95,7 @@ function CachedImage({ item }: { item: PasteItemDto }) {
 interface PreviewProps {
   item: PasteItemDto;
   onKeepOffline: () => void;
+  onNotify?: ComponentProps<typeof ImageViewer>["onNotify"];
   children?: ReactNode;
 }
 
@@ -106,7 +107,7 @@ export function InlineImagePreview(props: PreviewProps) {
 
 type ViewerState = "idle" | "loading" | "failed" | { image: string; open: boolean };
 
-function SelectedImage({ item, onKeepOffline, children }: PreviewProps) {
+function SelectedImage({ item, onKeepOffline, onNotify, children }: PreviewProps) {
   const [viewer, setViewer] = useState<ViewerState>("idle");
 
   async function openViewer() {
@@ -117,9 +118,10 @@ function SelectedImage({ item, onKeepOffline, children }: PreviewProps) {
     setViewer("loading");
     try {
       // The inline read can be downscaled. Ask for the original only on demand.
-      const image = imageSource(await api.getImage(item.id));
+      const image = imageSource(await api.getImage(item.id, false));
       setViewer(image ? { image, open: true } : "failed");
-    } catch {
+    } catch (error) {
+      onNotify?.("Couldn't load full-size image", String(error), "error");
       setViewer("failed");
     }
   }
@@ -157,7 +159,13 @@ function SelectedImage({ item, onKeepOffline, children }: PreviewProps) {
       </div>
       {viewer === "failed" && <small role="status">Couldn’t load the full-size image. Try again.</small>}
       {typeof viewer === "object" && viewer.open && (
-        <ImageViewer image={viewer.image} onClose={() => setViewer({ ...viewer, open: false })} />
+        <ImageViewer
+          image={viewer.image}
+          itemId={item.id}
+          title={item.file_name || undefined}
+          onNotify={onNotify}
+          onClose={() => setViewer({ ...viewer, open: false })}
+        />
       )}
     </div>
   );
