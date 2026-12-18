@@ -722,9 +722,9 @@ struct DeliveryReceiptPopoverView: View {
 
     private var footerSummary: String {
         switch state.kind {
-        case .all: "Tinted circle = 100% Circle acked"
+        case .all: "All eligible devices confirmed this revision"
         case .limit: "Tap Download or Keep Offline to pull"
-        case .online: "Sleeping devices sync automatically on wake"
+        case .online: "Waiting for delivery confirmation"
         case .local: "Saved locally · pair devices to sync"
         }
     }
@@ -732,8 +732,8 @@ struct DeliveryReceiptPopoverView: View {
     private func statusColor(for status: PeerReceiptStatus) -> Color {
         switch status {
         case .origin: AccentPalette.indigo.fg(for: effectiveScheme)
-        case .cached: UniSyncTokens.color("status.success.fg", effectiveScheme)
-        case .sleepingQueued: UniSyncTokens.color("text.secondary", effectiveScheme)
+        case .cached, .metadata: UniSyncTokens.color("status.success.fg", effectiveScheme)
+        case .sleepingQueued, .gated, .unconfirmed: UniSyncTokens.color("text.secondary", effectiveScheme)
         case .onDemand: UniSyncTokens.color("status.warning.fg", effectiveScheme)
         }
     }
@@ -741,8 +741,8 @@ struct DeliveryReceiptPopoverView: View {
     private func statusBackground(for status: PeerReceiptStatus) -> Color {
         switch status {
         case .origin: AccentPalette.indigo.color("subtle", for: effectiveScheme)
-        case .cached: UniSyncTokens.color("e2ee.online.bg", effectiveScheme)
-        case .sleepingQueued: UniSyncTokens.color("surface.overlay", effectiveScheme)
+        case .cached, .metadata: UniSyncTokens.color("e2ee.online.bg", effectiveScheme)
+        case .sleepingQueued, .gated, .unconfirmed: UniSyncTokens.color("surface.overlay", effectiveScheme)
         case .onDemand: UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
         }
     }

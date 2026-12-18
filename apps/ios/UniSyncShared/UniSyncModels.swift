@@ -789,7 +789,7 @@ public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
         case .online(let acked, let total):
             return "\(acked)/\(total)"
         case .sizeLimit:
-            return "Limit"
+            return "On demand"
         case .allDevices(let total):
             return "\(total)/\(total)"
         }
@@ -800,11 +800,11 @@ public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
         case .local:
             return "Saved locally on this device only"
         case .online(let acked, let total):
-            return "Delivered to \(acked) of \(total) paired devices; remaining devices queued"
+            return "Confirmed on \(acked) of \(total) eligible devices"
         case .sizeLimit:
-            return "Metadata synced; held above auto-sync size limit"
+            return "Attachment available on demand"
         case .allDevices(let total):
-            return "Delivered to all \(total) paired devices in your Circle"
+            return "Confirmed on all \(total) eligible devices"
         }
     }
 }
@@ -813,13 +813,19 @@ public enum PeerReceiptStatus: Equatable, Hashable, Sendable {
     case origin
     case cached
     case sleepingQueued
+    case gated
+    case unconfirmed
+    case metadata
     case onDemand
 
     public var label: String {
         switch self {
         case .origin: "Origin"
         case .cached: "Cached"
-        case .sleepingQueued: "Sleeping · Queued"
+        case .sleepingQueued: "Offline · Unconfirmed"
+        case .gated: "Not eligible"
+        case .unconfirmed: "Online · Unconfirmed"
+        case .metadata: "Metadata confirmed"
         case .onDemand: "On demand"
         }
     }
@@ -829,6 +835,9 @@ public enum PeerReceiptStatus: Equatable, Hashable, Sendable {
         case .origin: "arrow.up.circle.fill"
         case .cached: "checkmark.circle.fill"
         case .sleepingQueued: "moon.zzz.fill"
+        case .gated: "minus.circle"
+        case .unconfirmed: "clock"
+        case .metadata: "checkmark.circle"
         case .onDemand: "icloud.and.arrow.down"
         }
     }
@@ -969,7 +978,7 @@ public extension PasteItem {
         localDeviceId: String? = nil,
         downloadPolicy: ClipboardDownloadPolicy? = nil
     ) -> DeliveryReceiptState {
-        if isHeldAboveSizeLimit(localDeviceId: localDeviceId, downloadPolicy: downloadPolicy) {
+        if (type == .image || type == .file) && !cached && !keptOffline {
             return .sizeLimit
         }
 
@@ -983,16 +992,12 @@ public extension PasteItem {
         }
 
         let remoteIDs = Set(remotePeers.map(\.deviceId))
-        var confirmed = Set(ackedPeerIds).intersection(remoteIDs)
-        if let originDeviceId, remoteIDs.contains(originDeviceId) {
-            confirmed.insert(originDeviceId)
-        }
-
+        let confirmed = Set(ackedPeerIds).intersection(remoteIDs)
         if confirmed.count >= remotePeers.count {
-            return .allDevices(total: remotePeers.count)
+            return .allDevices(total: remotePeers.count + 1)
         }
         if !confirmed.isEmpty {
-            return .online(acked: confirmed.count, total: remotePeers.count)
+            return .online(acked: confirmed.count + 1, total: remotePeers.count + 1)
         }
         return .local
     }
@@ -1037,27 +1042,15 @@ public extension PasteItem {
         )
 
         let ackedSet = Set(ackedPeerIds)
-        let remotePeers = peers.filter { peer in
-            if gatedPeerIds.contains(peer.deviceId) { return false }
-            guard let localDeviceId else { return true }
-            return peer.deviceId != localDeviceId
-        }
         let isAttachment = type == .file || type == .image
-        let overLimitForPeers = isAttachment
-            && (downloadPolicy.map { !$0.allowsAutoDownload(totalAttachmentBytes: byteSize.map { UInt64(max(0, $0)) }) } ?? false)
-
-        for peer in remotePeers {
+        for peer in peers where peer.deviceId != localDeviceId {
             let status: PeerReceiptStatus
-            if let originDeviceId, originDeviceId == peer.deviceId {
-                status = .origin
+            if gatedPeerIds.contains(peer.deviceId) {
+                status = .gated
             } else if ackedSet.contains(peer.deviceId) {
-                status = .cached
-            } else if !peer.online {
-                status = .sleepingQueued
-            } else if isAttachment && (overLimitForPeers || !cached) {
-                status = .onDemand
+                status = isAttachment ? .metadata : (peer.deviceId == originDeviceId ? .origin : .cached)
             } else {
-                status = .sleepingQueued
+                status = peer.online ? .unconfirmed : .sleepingQueued
             }
 
             entries.append(

@@ -723,7 +723,7 @@ final class UniSyncSharedTests: XCTestCase {
         onlineItem.ackedPeerIds = ["mac-1", "pc-2"]
         XCTAssertEqual(
             onlineItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
-            .online(acked: 2, total: 3)
+            .online(acked: 3, total: 4)
         )
         let onlineBreakdown = onlineItem.peerReceiptBreakdown(
             peers: peers,
@@ -738,15 +738,15 @@ final class UniSyncSharedTests: XCTestCase {
 
         var restrictedItem = onlineItem
         restrictedItem.gatedPeerIds = ["win-3"]
-        XCTAssertEqual(restrictedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self"), .allDevices(total: 2))
-        XCTAssertFalse(restrictedItem.peerReceiptBreakdown(peers: peers, localDeviceId: "ios-self").contains { $0.id == "win-3" })
+        XCTAssertEqual(restrictedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self"), .allDevices(total: 3))
+        XCTAssertEqual(restrictedItem.peerReceiptBreakdown(peers: peers, localDeviceId: "ios-self").first { $0.id == "win-3" }?.status, .gated)
 
         // 3. All eligible peers have acknowledged the clip.
         var allAckedItem = localItem
         allAckedItem.ackedPeerIds = ["mac-1", "pc-2", "win-3"]
         XCTAssertEqual(
             allAckedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
-            .allDevices(total: 3)
+            .allDevices(total: 4)
         )
 
         // 4. `.sizeLimit` when remote file exceeds auto-sync limit and is not cached locally.
@@ -778,8 +778,8 @@ final class UniSyncSharedTests: XCTestCase {
             downloadPolicy: policy
         )
         XCTAssertEqual(limitBreakdown.first(where: { $0.isSelf })?.status, .onDemand)
-        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "pc-2" })?.status, .origin)
-        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "mac-1" })?.status, .cached)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "pc-2" })?.status, .unconfirmed)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "mac-1" })?.status, .metadata)
         XCTAssertEqual(limitBreakdown.first(where: { $0.id == "win-3" })?.status, .sleepingQueued)
 
         // Once downloaded (`cached = true`), receipt transitions cleanly out of `.sizeLimit`.
@@ -788,7 +788,7 @@ final class UniSyncSharedTests: XCTestCase {
         pulledFile.ackedPeerIds = ["mac-1", "win-3"]
         XCTAssertEqual(
             pulledFile.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
-            .allDevices(total: 3)
+            .online(acked: 3, total: 4)
         )
     }
 
