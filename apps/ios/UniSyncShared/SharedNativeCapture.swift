@@ -149,19 +149,24 @@ enum SharedNativeCapture {
     }
 
     /// Resolves all staged attachment file URLs for a `.directTransfer` queue entry.
-    static func resolveDirectTransferFiles(for entry: SharedQueueEntry) throws -> [URL] {
-        var urls: [URL] = []
-        for item in entry.items {
-            if let rel = item.relativePath,
-               let url = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel),
-               FileManager.default.fileExists(atPath: url.path) {
-                urls.append(url)
-            }
-        }
-        guard !urls.isEmpty else {
+    static func resolveDirectTransferFiles(for entry: SharedQueueEntry, overrideRoot: URL? = nil) throws -> [URL] {
+        guard entry.destination == .directTransfer, !entry.items.isEmpty else {
             throw SharedBridgeError(message: "No staged files are available to send.")
         }
-        return urls
+        let paths = try UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot)
+        let root = paths.entries.resolvingSymlinksInPath().standardizedFileURL
+            .appending(path: entry.id.uuidString, directoryHint: .isDirectory)
+            .appending(path: "files", directoryHint: .isDirectory)
+        return try entry.items.map { item in
+            guard let relative = item.relativePath,
+                  let url = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: relative, overrideRoot: overrideRoot),
+                  relative == "files/\(url.lastPathComponent)",
+                  url.resolvingSymlinksInPath().standardizedFileURL.path == root.appending(path: url.lastPathComponent).path,
+                  FileManager.default.isReadableFile(atPath: url.path) else {
+                throw SharedBridgeError(message: "A queued file is missing or unreadable. No files were sent.")
+            }
+            return url
+        }
     }
 
     private static func copyIntoStaging(_ source: URL, destinationDir: URL) throws -> URL {
