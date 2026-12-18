@@ -602,6 +602,10 @@ describe("HistoryPagingController Async State Machine (PRO-65)", () => {
     const controller = new HistoryPagingController(makeScope(), {
       pageSize: 60,
       fetchPage: async params => {
+        if (params.cursor === "cur-120-fresh") {
+          expect(params.limit).toBe(1);
+          return { items: makeRangeClips("clip", 119, 1), next_cursor: "cur-121", has_more: true, total_count: 181 };
+        }
         if (params.cursor === "cur-120") {
           return stalePage3.promise;
         }
@@ -649,9 +653,11 @@ describe("HistoryPagingController Async State Machine (PRO-65)", () => {
 
     expect(refreshOk).toBe(true);
     expect(beforeCommitCalls).toBe(1);
-    expect(controller.getState().records).toHaveLength(120);
+    expect(controller.getState().records).toHaveLength(121);
     expect(controller.getState().records[0].id).toBe("live-new");
-    expect(controller.getState().nextCursor).toBe("cur-120-fresh");
+    expect(controller.getState().nextCursor).toBe("cur-121");
+    expect(controller.getState().records.at(-1)?.id).toBe(makeRangeClips("clip", 119, 1)[0].id);
+    expect(await controller.loadMore({ auto: true })).toBe(false);
     expect(controller.getState().totalCount).toBe(181);
 
     // Late resolution of pre-refresh page 3 is ignored cleanly
@@ -662,7 +668,7 @@ describe("HistoryPagingController Async State Machine (PRO-65)", () => {
       total_count: 180,
     });
     expect(await pStale3).toBe(false);
-    expect(controller.getState().records).toHaveLength(120);
+    expect(controller.getState().records).toHaveLength(121);
 
     // Transient background refresh error must NOT wipe loaded items
     let failingCalls = 0;
@@ -1011,4 +1017,16 @@ describe("HistoryStreamFooter SSR & View Model (PRO-65)", () => {
       ),
     ).toBe("");
   });
+});
+
+test("a first-page bridge does not skip the next native clip in a legacy Space", () => {
+  const page = sliceFallbackSearchPage({
+    probePage: [
+      makeClip("bridge", { is_bridged: true, space_id: "personal" }),
+      makeClip("first", { space_id: "work" }),
+      makeClip("second", { space_id: "work" }),
+    ],
+    limit: 2, offset: 0, spaceId: "work",
+  });
+  expect(page.next_cursor).toBe("offset:1");
 });

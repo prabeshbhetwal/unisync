@@ -46,14 +46,12 @@ import {
   timeAgo,
 } from "./clips";
 import {
-  historySectionFor,
   resolveClipSpace,
   useHistory,
   type PendingRemoval,
 } from "./history";
 import {
   AUTO_LOAD_THRESHOLD_PX,
-  buildAnnotatedHistoryGroups,
   captureScrollAnchors,
   computeRestoredScrollTop,
   formatSelectToggleLabel,
@@ -1194,6 +1192,7 @@ export default function App() {
     privacyVeil,
     splitScope,
     history.scopeKey,
+    history.nextCursor,
     history.items.length,
     history.hasMore,
     history.loading,
@@ -1864,6 +1863,7 @@ export default function App() {
     }
 
     if (key === "enter") {
+      if (target?.closest('button, a[href], [role="button"], [role="menuitem"]')) return;
       event.preventDefault();
       history.actions.copy(selectedItem, event.shiftKey, false);
     } else if ((mod && key === "p") || (!mod && key === "p")) {
@@ -1920,10 +1920,7 @@ export default function App() {
   }, [windowWidth, activeOtpCount]);
 
   // Group clips chronologically for Master Stream with truthful truncated-tail counts
-  const groupedItems = useMemo(
-    () => buildAnnotatedHistoryGroups(history.items, history.now, history.hasMore, historySectionFor),
-    [history.items, history.now, history.hasMore],
-  );
+  const groupedItems = history.groups;
 
   const selectedIdSet = useMemo(() => new Set(history.multi), [history.multi]);
 

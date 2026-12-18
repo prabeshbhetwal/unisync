@@ -1,3 +1,4 @@
+import { needsAttachment } from "./clipboard-policy";
 import {
   useCallback,
   useEffect,
@@ -61,7 +62,6 @@ export type { TeamDispatchStudioProps } from "./types";
 
 type PoolFilter = "unassigned" | "all" | "image" | "file" | "code" | "link";
 
-const TEN_MB = 10 * 1024 * 1024;
 
 const TTL_OPTIONS: readonly { secs: number; label: string }[] = [
   { secs: 900, label: "15m Ephemeral" },
@@ -416,7 +416,7 @@ export function TeamDispatchStudio({
     };
   }, [open, stagedItems]);
 
-  // Combine local deterministic 6-Layer Shield + backend findings + Remote >10MB availability
+  // Combine local deterministic 6-Layer Shield + backend findings + remote attachment availability
   const peerOnlineMap = useMemo(() => {
     const map = new Map<string, boolean>();
     for (const p of peers) map.set(p.device_id, p.is_self || p.connected);
@@ -448,9 +448,9 @@ export function TeamDispatchStudio({
           merged.some((f) => f.rule_id === "PendingOcrAdvisory"));
       if (hasPendingOcr) pendingOcrItems.push(it);
 
-      const isLargeUncached = !it.blob_cached_locally && it.total_size_bytes > TEN_MB;
+      const requiresDownload = needsAttachment(it);
       const originOnline = peerOnlineMap.get(it.origin_device_id) ?? true;
-      const availability: BlobAvailability = !isLargeUncached
+      const availability: BlobAvailability = !requiresDownload
         ? "LocalCached"
         : originOnline
           ? "RemoteOnline"
@@ -1731,7 +1731,7 @@ export function TeamDispatchStudio({
                     })
                   )}
 
-                  {/* CD-15: Auto-Quarantined RemoteOffline (>10 MB) Drawer */}
+                  {/* CD-15: Auto-Quarantined RemoteOffline Drawer */}
                   {analyzed.quarantinedOffline.length > 0 && (
                     <div
                       style={{
@@ -1757,7 +1757,7 @@ export function TeamDispatchStudio({
                       >
                         <span className="mono" style={{ fontSize: 10, color: "var(--sig-amber)", fontWeight: 600 }}>
                           ○ {analyzed.quarantinedOffline.length} item
-                          {analyzed.quarantinedOffline.length === 1 ? "" : "s"} on offline device (&gt;10 MB) — auto-quarantined
+                          {analyzed.quarantinedOffline.length === 1 ? "" : "s"} on offline device — auto-quarantined
                         </span>
                         <ChevronDownIcon size={11} />
                       </button>

@@ -217,8 +217,9 @@ export async function fetchRefreshedHistoryWindow(
   queryParams: Omit<SearchItemsPageParams, "limit" | "cursor" | "includeTotal">,
   targetCount: number,
   isCancelled: () => boolean,
+  previousTotal: number | null = null,
 ): Promise<HistoryPageDto | null> {
-  const needed = Math.max(PAGE_SIZE, Math.trunc(targetCount));
+  let needed = Math.max(PAGE_SIZE, Math.trunc(targetCount));
   const collected: PasteItemDto[] = [];
   let cursor: string | null = null;
   let hasMore = false;
@@ -238,6 +239,11 @@ export async function fetchRefreshedHistoryWindow(
 
     if (chunkIndex === 0 && page.total_count !== null && Number.isFinite(page.total_count)) {
       totalCount = page.total_count;
+      // A new arrival must not push the last selected row out of the loaded window.
+      // Limit catch-up to a page so a large sync cannot fetch the entire history.
+      if (previousTotal !== null) {
+        needed += Math.min(PAGE_SIZE, Math.max(0, totalCount - previousTotal));
+      }
     }
     collected.push(...page.items);
 
@@ -548,6 +554,8 @@ export class HistoryPagingController {
     this.state = createInitialHistoryPagingState(buildHistoryScopeKey(initialScope));
   }
 
+  get generation() { return this.scopeGen; }
+
   getState(): HistoryPagingState {
     return this.state;
   }
@@ -736,6 +744,13 @@ export class HistoryPagingController {
         loadMoreError: String(error),
       });
       return false;
+    } finally {
+      // An IPC already sent to the native process cannot be cancelled. Keep its
+      // slot until it settles, even if a live refresh superseded the result.
+      if (this.activeMoreToken === token) {
+        this.activeMoreToken = 0;
+        if (this.state.status === "loading-more") this.commit({ ...this.state, status: "ready" });
+      }
     }
   }
 
@@ -755,12 +770,11 @@ export class HistoryPagingController {
     const capturedScopeGen = this.scopeGen;
     this.refreshGen += 1;
     const capturedRefreshGen = this.refreshGen;
-    this.activeMoreToken = 0;
 
     const targetCount = Math.max(this.pageSize, this.state.records.length);
     this.commit({
       ...this.state,
-      status: "ready",
+      status: this.activeMoreToken ? "loading-more" : "ready",
       refreshing: true,
     });
 
@@ -771,6 +785,7 @@ export class HistoryPagingController {
         queryParams,
         targetCount,
         () => capturedScopeGen !== this.scopeGen || capturedRefreshGen !== this.refreshGen,
+        this.state.totalCount,
       );
       if (
         !refreshed ||
@@ -780,6 +795,7 @@ export class HistoryPagingController {
         return false;
       }
       const merged = reconcileRefreshedWindow(refreshed, this.state.totalCount);
+      const samePage = merged.nextCursor !== null && merged.nextCursor === this.state.nextCursor;
       opts?.onBeforeCommit?.();
       this.commit({
         ...this.state,
@@ -787,12 +803,12 @@ export class HistoryPagingController {
         nextCursor: merged.nextCursor,
         hasMore: merged.hasMore,
         totalCount: merged.totalCount,
-        status: "ready",
+        status: this.activeMoreToken ? "loading-more" : "ready",
         refreshing: false,
         initialError: null,
-        loadMoreError: null,
-        consecutiveEmptyAutoFills: 0,
-        autoFillPaused: false,
+        loadMoreError: samePage ? this.state.loadMoreError : null,
+        consecutiveEmptyAutoFills: samePage ? this.state.consecutiveEmptyAutoFills : 0,
+        autoFillPaused: samePage && this.state.autoFillPaused,
       });
       return true;
     } catch {

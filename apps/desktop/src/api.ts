@@ -678,9 +678,15 @@ export function sliceFallbackSearchPage(params: {
         return Boolean(bridged && (!bridgedExp || bridgedExp > now));
       })
     : pageWindow;
+  // Older engines overlay bridges only on their first Space page. They
+  // consume a display slot but do not advance the underlying database offset.
+  const bridges = params.offset === 0 && params.spaceId
+    ? pageWindow.filter(clip => clip.is_bridged && clip.space_id && clip.space_id !== params.spaceId).length
+    : 0;
+  const consumed = Math.max(1, effectiveLimit - bridges);
   return {
     items,
-    next_cursor: hasMore ? encodeFallbackOffsetCursor(params.offset + effectiveLimit) : null,
+    next_cursor: hasMore ? encodeFallbackOffsetCursor(params.offset + consumed) : null,
     has_more: hasMore,
     total_count: null,
   };

@@ -1,3 +1,4 @@
+import { needsAttachment } from "./clipboard-policy";
 import { HiddenOverlay } from "./PrivacyToggle";
 import {
   useCallback,
@@ -85,7 +86,6 @@ const TYPE_FILTER_OPTIONS: readonly { id: ShelfTypeFilter; label: string }[] = [
   { id: "text", label: "Text" },
 ];
 
-const TEN_MB = 10 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -727,12 +727,11 @@ function VisibleQuickShelf({
     [pasteStack?.items, onPasteStackChange, showToast],
   );
 
-  const isUncachedOfflineLarge = useCallback(
+  const isUncachedOffline = useCallback(
     (item: PasteItemDto): boolean => {
       const originDev = deviceById.get(item.origin_device_id);
       return (
-        !item.blob_cached_locally &&
-        item.total_size_bytes > TEN_MB &&
+        needsAttachment(item) &&
         Boolean(originDev && !originDev.online)
       );
     },
@@ -1017,7 +1016,7 @@ function VisibleQuickShelf({
           );
           break;
         case "copy":
-          if (isUncachedOfflineLarge(primaryItem)) {
+          if (isUncachedOffline(primaryItem)) {
             showToast(
               `Needs ${primaryItem.origin_device_name} online · ${formatBytes(primaryItem.total_size_bytes)}`,
             );
@@ -1026,7 +1025,7 @@ function VisibleQuickShelf({
           onPasteItem(primaryItem, { plainTextOnly: false, autoPaste: false });
           break;
         case "auto-paste":
-          if (isUncachedOfflineLarge(primaryItem)) {
+          if (isUncachedOffline(primaryItem)) {
             showToast(
               `Needs ${primaryItem.origin_device_name} online · ${formatBytes(primaryItem.total_size_bytes)}`,
             );
@@ -1313,7 +1312,7 @@ function VisibleQuickShelf({
       onPasteItem,
       showToast,
       onRefresh,
-      isUncachedOfflineLarge,
+      isUncachedOffline,
       onDismiss,
       onPinItem,
       toggleEnqueue,
@@ -1726,12 +1725,11 @@ function VisibleQuickShelf({
         if (card) {
           e.preventDefault();
           const originDev = deviceById.get(card.origin_device_id);
-          const uncachedOfflineLarge =
-            !card.blob_cached_locally &&
-            card.total_size_bytes > TEN_MB &&
+          const uncachedOffline =
+            needsAttachment(card) &&
             originDev &&
             !originDev.online;
-          if (uncachedOfflineLarge) {
+          if (uncachedOffline) {
             showToast(`Needs ${originDev.display_name} online · ${formatBytes(card.total_size_bytes)}`);
             return;
           }
@@ -2843,11 +2841,10 @@ function VisibleQuickShelf({
                       return;
                     }
                     setFocusedId(item.id);
-                    const uncachedOfflineLarge =
-                      !item.blob_cached_locally &&
-                      item.total_size_bytes > TEN_MB &&
+                    const uncachedOffline =
+                      needsAttachment(item) &&
                       !originOnline;
-                    if (uncachedOfflineLarge) {
+                    if (uncachedOffline) {
                       showToast(`Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`);
                       return;
                     }

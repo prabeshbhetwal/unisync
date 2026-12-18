@@ -4,6 +4,7 @@ import type { ClipActions } from "./clips";
 import {
   areAllVisibleSelected,
   buildHistoryScopeKey,
+  buildAnnotatedHistoryGroups,
   computeScopeLoadDelayMs,
   computeVisibleTotalCount,
   HistoryPagingController,
@@ -435,7 +436,7 @@ export function useHistory({
     [pagingState.records, hidden],
   );
 
-  const items = useMemo(
+  const visibleRecords = useMemo(
     () =>
       filterHydratedRecords(allHydratedItems, {
         originDeviceId: originDeviceId ?? null,
@@ -446,16 +447,30 @@ export function useHistory({
     [allHydratedItems, originDeviceId, spacesEnabled, activeSpace, now],
   );
 
+  // Navigation, shift selection and the renderer must agree on the row order.
+  const groups = useMemo(
+    () => buildAnnotatedHistoryGroups(visibleRecords, now, pagingState.hasMore, historySectionFor),
+    [visibleRecords, now, pagingState.hasMore],
+  );
+  const items = useMemo(() => groups.flatMap(group => group.items), [groups]);
+
   const totalCount = useMemo(
-    () =>
-      computeVisibleTotalCount({
+    () => {
+      if (pagingState.hasMore && hidden.size > 0) {
+        const loaded = new Set(pagingState.records.map(row => row.id));
+        if ([...hidden].some(id => !loaded.has(id))) return null;
+      }
+      return computeVisibleTotalCount({
         backendTotalCount: pagingState.totalCount,
         loadedRawCount: pagingState.records.length,
         visibleCount: items.length,
         hasMore: pagingState.hasMore,
         clientFiltered: hidden.size > 0 || (spacesEnabled && activeSpace !== "both"),
-      }),
+      });
+    },
     [
+      hidden,
+      pagingState.records,
       pagingState.totalCount,
       pagingState.records.length,
       pagingState.hasMore,
@@ -600,8 +615,9 @@ export function useHistory({
 
   const copy = useCallback(async (item: PasteItemDto, plain = false, auto = false) => {
     try {
+      const scope = controller.generation;
       const promoted = await api.pasteItem(item.id, plain, auto && nativeClipboard, true);
-      if (promoted) {
+      if (promoted && scope === controller.generation) {
         promoteItem(promoted);
       } else {
         setNow(Date.now());
@@ -611,7 +627,7 @@ export function useHistory({
     } catch (error) {
       notify(auto ? "Couldn't paste clip" : "Couldn't copy clip", String(error));
     }
-  }, [nativeClipboard, notify, promoteItem, refresh]);
+  }, [controller, nativeClipboard, notify, promoteItem, refresh]);
 
   const queueRemove = useCallback((targets: PasteItemDto[], cut = false) => {
     const filtered = targets.filter(item => !hidden.has(item.id));
@@ -832,6 +848,8 @@ export function useHistory({
     scopeKey,
     filters,
     items,
+    groups,
+    nextCursor: pagingState.nextCursor,
     allItems: allHydratedItems,
     summary,
     hasMore: pagingState.hasMore,
