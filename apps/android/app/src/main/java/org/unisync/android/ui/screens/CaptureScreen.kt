@@ -47,6 +47,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.unisync.android.R
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.service.UniSyncQuickTileService
+import org.unisync.android.shizuku.ShizukuStatus
+import org.unisync.android.shizuku.shizukuSupported
 import org.unisync.android.ui.components.CaptureLayerCard
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.UniSyncCard
@@ -105,7 +107,10 @@ fun CaptureScreen(
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     var tick by remember { mutableIntStateOf(0) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { tick++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        tick++
+        if (prefs.shizukuCapture) UniSyncForegroundService.checkShizuku()
+    }
     val layers: CaptureLayers = remember(tick, prefs.tileRequested, LocalWindowInfo.current.isWindowFocused) {
         readCaptureLayers(context, prefs.tileRequested)
     }
@@ -113,6 +118,14 @@ fun CaptureScreen(
     val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
     val serviceRunning = engineState == UniSyncForegroundService.EngineState.READY
     val serviceStarting = engineState == UniSyncForegroundService.EngineState.STARTING
+    val bridge by UniSyncForegroundService.shizukuStatus.collectAsStateWithLifecycle()
+    val shizuku = when {
+        !prefs.shizukuCapture -> ShizukuStatus.OFF
+        !serviceRunning || !prefs.automaticClipboardSync -> ShizukuStatus.PAUSED
+        bridge == ShizukuStatus.OFF -> ShizukuStatus.CONNECTING
+        else -> bridge
+    }
+    val enhanced = shizuku == ShizukuStatus.ACTIVE
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (!UniSyncForegroundService.start(context)) actions.message("Couldn't start background sync")
@@ -132,6 +145,8 @@ fun CaptureScreen(
         item {
             val (style, icon) = if (!prefs.automaticClipboardSync) {
                 PillStyle.NEUTRAL to null
+            } else if (enhanced) {
+                PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
             } else when (coverage) {
                 CaptureCoverage.KEYBOARD -> if (layers.imeDefault && serviceRunning) {
                     PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
@@ -139,17 +154,22 @@ fun CaptureScreen(
                 CaptureCoverage.SHORTCUTS -> PillStyle.INFO to UniSyncIcons.CheckCircle
                 CaptureCoverage.BASIC -> PillStyle.INFO to UniSyncIcons.CheckCircle
             }
-            val coverageLabel = if (prefs.automaticClipboardSync) coverage.label else "Automatic sync off"
+            val coverageLabel = when {
+                enhanced -> "Shizuku active"
+                prefs.automaticClipboardSync -> coverage.label
+                else -> "Automatic sync off"
+            }
             val coverageExplanation = when {
                 !prefs.automaticClipboardSync ->
                     "Automatic capture and automatic Paste are off. Use Share → UniSync, the Quick Settings tile, or Grab current clipboard now."
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> coverage.explanation
+                enhanced -> "New text and supported images sync while your phone is unlocked. Keep using your usual keyboard."
                 layers.imeDefault && !serviceRunning ->
                     "Start Background sync to capture copies while the UniSync keyboard is selected. You can also use Share → UniSync in Gallery."
                 layers.imeDefault ->
                     "With the UniSync keyboard selected and background sync running, UniSync can capture copies in other apps. If a photo is missing, use Share → UniSync in Gallery."
                 else ->
-                    "Android blocks background clipboard reads unless UniSync is your selected keyboard. In Gallery, use Share → UniSync or tap the Sync Clipboard tile after copying."
+                    "Use Share → UniSync or tap Sync Clipboard after copying. For background capture, select the UniSync keyboard or enable Shizuku on supported devices."
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -210,6 +230,18 @@ fun CaptureScreen(
                     }
                 }
             )
+        }
+
+        if (shizukuSupported(context) || prefs.shizukuCapture) {
+            item {
+                ShizukuCaptureCard(
+                    status = shizuku,
+                    onEnable = { prefs.updateShizukuCapture(true) },
+                    onDisable = { prefs.updateShizukuCapture(false) },
+                    onRequestPermission = { UniSyncForegroundService.checkShizuku(requestPermission = true) },
+                    onRetry = { UniSyncForegroundService.checkShizuku() }
+                )
+            }
         }
 
         item {

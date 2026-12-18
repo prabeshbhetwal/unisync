@@ -52,7 +52,7 @@ internal enum class CaptureResult(val message: String) {
 
 internal const val SENSITIVE_EXTRA = "android.content.extra.IS_SENSITIVE"
 internal const val OWN_CLIP_EXTRA = "org.unisync.android.clipboard.OWN_CLIP"
-private const val MAX_IMAGE_BYTES = 16L * 1024 * 1024
+internal const val MAX_IMAGE_BYTES = 16L * 1024 * 1024
 
 internal fun clipboardManager(context: Context): ClipboardManager =
     context.getSystemService(ClipboardManager::class.java)
@@ -231,22 +231,27 @@ internal object ClipboardCapture {
             UniSyncPrefs.lastCapturedTimestamp(context) == timestamp
     }
 
-    private fun alreadyCapturedPayload(context: Context, payload: CapturePayload): Boolean {
+    internal fun alreadyCapturedPayload(context: Context, payload: CapturePayload, imageHash: String? = null): Boolean {
         if (alreadyCapturedByTimestamp(context, payload.timestamp)) return true
         // Samsung One UI fallback: when timestamp == 0, deduplicate against the last persisted hash.
         if (payload.timestamp <= 0L && payload.contentHash.isNotEmpty()) {
             val savedTs = UniSyncPrefs.lastCapturedTimestamp(context)
             val savedHash = UniSyncPrefs.lastCapturedHash(context)
-            if (savedTs == 0L && savedHash == payload.contentHash) return true
+            if (savedTs == 0L && savedHash == payload.contentHash) {
+                // Gallery can reuse a URI. A known byte hash must match a known
+                // prior hash, even when the previous read was in the foreground.
+                val previous = UniSyncPrefs.lastImageHash(context)
+                return imageHash == null || previous == imageHash
+            }
         }
         return false
     }
 
-    internal fun recordCaptured(context: Context, timestamp: Long, contentHash: String) {
+    internal fun recordCaptured(context: Context, timestamp: Long, contentHash: String, imageHash: String? = null) {
         if (timestamp > 0L) {
             capturedRevisions.put(timestamp, Unit)
         }
-        UniSyncPrefs.setLastCaptured(context, timestamp.coerceAtLeast(0L), contentHash)
+        UniSyncPrefs.setLastCaptured(context, timestamp.coerceAtLeast(0L), contentHash, imageHash)
     }
 
     suspend fun cleanupImports() = withContext(Dispatchers.IO) {
@@ -295,6 +300,17 @@ internal object ClipboardCapture {
         payload: CapturePayload,
         source: String,
         canCapture: () -> Boolean = { true }
+    ): CaptureResult = importPayload(context, payload, source, null, null, canCapture)
+
+    // The app does not inherit the shell's transient Gallery URI grant. A prepared
+    // image has already been copied into app-private storage and verified by header.
+    internal suspend fun importPayload(
+        context: Context,
+        payload: CapturePayload,
+        source: String,
+        preparedImage: LocalAttachment?,
+        imageHash: String?,
+        canCapture: () -> Boolean
     ): CaptureResult =
         withContext(Dispatchers.IO) {
             if (payload.sensitive) return@withContext CaptureResult.SKIPPED
@@ -305,14 +321,17 @@ internal object ClipboardCapture {
                 if (!canCapture()) return@withLock CaptureResult.PAUSED
                 // A Share intent is a fresh user action. Some galleries reuse the
                 // same URI for different images, even on timestamp-less devices.
-                if (!payload.fromShare && alreadyCapturedPayload(context, payload)) {
+                if (!payload.fromShare && alreadyCapturedPayload(context, payload, imageHash)) {
                     return@withLock CaptureResult.ALREADY_CAPTURED
                 }
+                var capturedImageHash = imageHash
                 val result = try {
-                    if (payload.attachments.isEmpty()) {
-                        engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
-                    } else {
-                        captureAttachments(context, payload, source, canCapture)
+                    when {
+                        preparedImage != null -> captureImage(preparedImage, source)
+                        payload.attachments.isNotEmpty() -> captureAttachments(context, payload, source, canCapture) {
+                            capturedImageHash = it
+                        }
+                        else -> engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -320,17 +339,21 @@ internal object ClipboardCapture {
                     CaptureResult.FAILED
                 }
                 if (!payload.fromShare && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
-                    recordCaptured(context, payload.timestamp, payload.contentHash)
+                    recordCaptured(context, payload.timestamp, payload.contentHash, capturedImageHash)
                 }
                 result
             }
         }
 
+    private fun captureImage(image: LocalAttachment, source: String): CaptureResult =
+        engineResult(listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source)))
+
     private fun captureAttachments(
         context: Context,
         payload: CapturePayload,
         source: String,
-        canCapture: () -> Boolean
+        canCapture: () -> Boolean,
+        onImageHash: (String) -> Unit
     ): CaptureResult {
         // The engine keeps files above its cache threshold as local references. Stage them in filesDir.
         val root = File(context.filesDir, "clipboard-imports").apply { mkdirs() }
@@ -347,11 +370,22 @@ internal object ClipboardCapture {
             // recording the revision so the user can still share the same image later.
             if (!canCapture()) return CaptureResult.PAUSED
             singleDesktopImage(staged)?.let { image ->
+                if (!payload.fromShare && payload.timestamp == 0L && UniSyncPrefs.shizukuCapture(context)) {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    image.file.inputStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            digest.update(buffer, 0, n)
+                        }
+                    }
+                    onImageHash(digest.digest().joinToString("") { "%02x".format(it) })
+                    if (!canCapture()) return CaptureResult.PAUSED
+                }
                 // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
                 // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
-                return engineResult(
-                    listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source))
-                )
+                return captureImage(image, source)
             }
             // If JNI fails after committing, let maintenance check the persisted
             // source paths before it removes anything from this stage.
