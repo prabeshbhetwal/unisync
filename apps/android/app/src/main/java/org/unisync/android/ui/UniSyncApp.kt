@@ -88,6 +88,7 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncMark
 import org.unisync.android.ui.screens.CaptureScreen
 import org.unisync.android.ui.screens.CircleScreen
+import org.unisync.android.ui.screens.ClipboardHistory
 import org.unisync.android.ui.screens.ClipboardScreen
 import org.unisync.android.ui.screens.OnboardingScreen
 import org.unisync.android.ui.screens.SendFilesScreen
@@ -100,7 +101,6 @@ import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.UniSyncHaptics
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.kind
-import org.unisync.android.ui.state.promotePasteItemInList
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -313,7 +313,6 @@ private fun MainScaffold(
         }
     }
 
-    var items by remember { mutableStateOf<List<PasteItem>>(emptyList()) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val actions = remember(context, view, scope, snackbar, prefs, savePicker) {
@@ -325,10 +324,8 @@ private fun MainScaffold(
             hasWindowFocus = view::hasWindowFocus,
             hapticConfirm = { UniSyncHaptics.confirm(view) },
             hapticReject = { UniSyncHaptics.reject(view) },
-            onItemPromoted = { promoted ->
-                nowMs = System.currentTimeMillis()
-                items = org.unisync.android.ui.state.promotePasteItemInList(items, promoted)
-            }
+            // promoteItem bumps stateVersion. Let the scoped query re-order only matching items.
+            onItemPromoted = { nowMs = System.currentTimeMillis() }
         ) { files, action ->
             if (files.size == 1 && action == FileAction.SAVE) chooseDestination(files.first())
             else {
@@ -474,14 +471,19 @@ private fun MainScaffold(
         }
     }
 
-    LaunchedEffect(stateVersion, query) {
-        if (query.isNotEmpty()) delay(120) // search debounce
-        val (loadedItems, loadedOtpConfig) = withContext(Dispatchers.IO) {
-            val list = runCatching { UniSyncBridge.searchItems(query, false, 200) }.getOrDefault(emptyList())
-            val cfg = runCatching { UniSyncBridge.getOtpConfig() }.getOrNull()
-            list to cfg
+    var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
+    val peerId = selectedPeerId?.takeIf { id -> status?.peers?.any { it.deviceId == id } == true }
+    val history = remember(query, filter, peerId, summary.space, status?.deviceId) {
+        ClipboardHistory(query, filter, peerId)
+    }
+    LaunchedEffect(history, stateVersion) {
+        if (query.isNotBlank()) delay(120)
+        history.load()
+    }
+    LaunchedEffect(stateVersion) {
+        val loadedOtpConfig = withContext(Dispatchers.IO) {
+            runCatching { UniSyncBridge.getOtpConfig() }.getOrNull()
         }
-        items = loadedItems
         if (loadedOtpConfig != null) {
             otpConfig = loadedOtpConfig
             OtpCaptureCoordinator.syncConfigPrefs(context, loadedOtpConfig)
@@ -543,12 +545,14 @@ private fun MainScaffold(
         }
     }
 
-    val hasActiveOtps = items.any { it.isOtp && !it.isExpired(nowMs) }
+    val items = history.visibleItems(nowMs)
+    val hasActiveOtps = items.any { it.isOtp }
 
     // Relative times tick every 30 s; every second while an undo countdown or live OTP timer is visible.
-    LaunchedEffect(pending.isNotEmpty(), hasActiveOtps) {
+    val fastTick = pending.isNotEmpty() || hasActiveOtps || history.hasGrants
+    LaunchedEffect(fastTick) {
         while (true) {
-            delay(if (pending.isNotEmpty() || hasActiveOtps) 1_000L else 30_000L)
+            delay(if (fastTick) 1_000L else 30_000L)
             nowMs = System.currentTimeMillis()
         }
     }
@@ -578,9 +582,8 @@ private fun MainScaffold(
         )
     }
 
-    val nonExpiredItems = items.filter { it.id !in pending && !it.isExpired(nowMs) }
-    val activeOtpCount = nonExpiredItems.count { it.isOtp }
-    val visibleItems = nonExpiredItems.filter { filter.matches(it) }
+    val visibleItems = items.filter { it.id !in pending }
+    val activeOtpCount = visibleItems.count { it.isOtp }
     val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
     val useRail = widthSizeClass != WindowWidthSizeClass.Compact
 
@@ -726,6 +729,12 @@ private fun MainScaffold(
                             onQueryChange = { query = it },
                             filter = filter,
                             onFilterChange = { filterOrdinal = it.ordinal },
+                            selectedPeerId = peerId,
+                            onPeerChange = { selectedPeerId = it },
+                            loading = history.loading,
+                            loadFailed = history.failed,
+                            hasMore = history.hasMore,
+                            onLoadMore = { scope.launch { history.load(append = history.hasMore) } },
                             pendingRemovalCount = pending.size,
                             pendingSecondsLeft = secondsLeft,
                             nowMs = nowMs,

@@ -597,11 +597,18 @@ class QuickShelfScreenTest {
         assertTrue(clipboardWrites.last().sensitive)
 
         // Delete & Undo restore
-        controller.deleteClips(listOf(CLIP_WORK_TEXT))
+        controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
+        assertTrue(transport.calls.last { it.operation == "shelf.clip.action" }.args.getBoolean("local_only"))
         assertEquals(listOf(CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
         controller.restoreDeletedClips()
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
         assertEquals("restore", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
+        controller.deleteClips(listOf(CLIP_WORK_TEXT, CLIP_PERSONAL_URL), localOnly = true)
+        val batchDelete = transport.calls.last { it.operation == "shelf.clip.action" }.args
+        assertTrue(batchDelete.getBoolean("local_only"))
+        assertEquals(2, batchDelete.getJSONArray("item_ids").length())
+        controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = false)
+        assertFalse(transport.calls.last { it.operation == "shelf.clip.action" }.args.getBoolean("local_only"))
 
         // Space move, bridge, sync_to_peer, keep_offline, edit_text, set_tags
         controller.moveClipSpace(listOf(CLIP_PERSONAL_URL), ShelfSpaceId.WORK)
