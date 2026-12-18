@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
+import { useContentPrivacy } from "./privacy";
 import {
   CheckDoubleIcon,
   CheckIcon,
@@ -460,6 +461,7 @@ const EMPTY_STACK: PasteStackStateDto = {
 };
 
 export function AmbientHudWindow() {
+  const { hidden } = useContentPrivacy();
   const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [activeOtps, setActiveOtps] = useState<PasteItemDto[]>([]);
   const [otpIndex, setOtpIndex] = useState(0);
@@ -489,16 +491,12 @@ export function AmbientHudWindow() {
 
   const refreshState = useCallback(async () => {
     try {
-      const [otps, stack, status] = await Promise.all([
+      const [otps, stack] = await Promise.all([
         api.listActiveOtps().catch(() => [] as PasteItemDto[]),
         api.getPasteStackState().catch(() => EMPTY_STACK),
-        api.getStatus().catch(() => null),
       ]);
       setActiveOtps(otps.filter((item) => Boolean(item.otp_info)));
       setPasteStack(stack);
-      if (status) {
-        setPrivacyVeil(!status.remote_arrivals && !status.capture_enabled);
-      }
     } catch {
       // Non-fatal in non-Tauri preview
     }
@@ -570,10 +568,10 @@ export function AmbientHudWindow() {
   );
   const currentOtp = activeOtps[safeOtpIndex] ?? null;
 
-  const showOtp = Boolean(currentOtp) && !privacyVeil;
+  if (hidden || privacyVeil) return null;
+  const showOtp = Boolean(currentOtp);
   const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone;
-  // CD-15: Hard-suppress rich Team Arrival Blade when Privacy Veil is ON!
-  const visibleOffers = privacyVeil ? [] : pendingOffers;
+  const visibleOffers = pendingOffers;
 
   const handleOtpPaste = async () => {
     if (otpBusy || !currentOtp) return;

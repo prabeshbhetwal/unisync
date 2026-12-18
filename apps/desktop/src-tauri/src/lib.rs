@@ -1500,15 +1500,10 @@ fn trigger_quick_overlay_from_hotkey(
         return;
     }
 
-    let privacy_veil = {
-        let prefs = read_unpoisoned(&state.prefs);
-        !prefs.remote_arrivals && !prefs.capture_enabled
-    };
     let work_safe = state.engine.get_spaces_state().work_safe;
 
     if already_open {
         let partial = overlay_windows::OverlayOpenPartialPayload {
-            privacy_veil: Some(privacy_veil),
             work_safe: Some(work_safe),
             ..Default::default()
         };
@@ -1519,7 +1514,6 @@ fn trigger_quick_overlay_from_hotkey(
         }
     } else {
         let mut payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
-        payload.privacy_veil = Some(privacy_veil);
         payload.work_safe = Some(work_safe);
         if let Err(err) = overlay_windows::open_quick_overlay(app, &state.overlays, payload) {
             warn!("failed opening quick-overlay via hotkey: {err}");
@@ -2666,6 +2660,7 @@ async fn copy_otp_item(
     item_id: String,
 ) -> Result<String, String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     write_ephemeral_otp_clipboard(state.inner(), &rec).await
 }
@@ -2755,6 +2750,7 @@ async fn paste_otp_item(
     item_id: String,
 ) -> Result<(), String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     let rec_id = rec.id;
     let fallback_codes = rec
@@ -3055,6 +3051,7 @@ async fn paste_item(
     promote: Option<bool>,
 ) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     let rec_id = rec.id;
     state.write_to_os_clipboard(rec, plain_text_only).await?;
@@ -3100,6 +3097,7 @@ async fn copy_value(
     promote_item_id: Option<String>,
 ) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let device = state.engine.device_id();
     let stamp = HlcTimestamp::zero(device);
     let size = value.len() as u64;
@@ -5636,7 +5634,9 @@ pub fn run() {
             v5_commands::stack::paste_stack_next,
             v5_commands::stack::clear_paste_stack,
             v5_commands::stack::undo_paste_stack_pop,
-            // Aether v5.1 — Lean 4-Label Window Orchestration, Hotkeys & Drag Staging (9)
+            // Window orchestration, content visibility, hotkeys and drag staging
+            v5_commands::overlay::get_content_hidden,
+            v5_commands::overlay::set_content_hidden,
             v5_commands::overlay::open_quick_overlay,
             v5_commands::overlay::hide_quick_overlay,
             v5_commands::overlay::switch_quick_overlay_mode,

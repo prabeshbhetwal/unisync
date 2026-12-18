@@ -1,3 +1,4 @@
+import { HiddenOverlay } from "./PrivacyToggle";
 import {
   useCallback,
   useEffect,
@@ -220,7 +221,6 @@ export interface CopiedStackProps {
   defaultSpaceScope: SpaceScope;
   workSafe: boolean;
   privacyVeil: boolean;
-  onUnveil?: () => void;
   targetAppName?: string | null;
   targetAppId?: string | null;
   targetIsElevated?: boolean;
@@ -238,7 +238,12 @@ export interface CopiedStackProps {
   onRefresh?: () => void;
 }
 
-export function CopiedStack({
+export function CopiedStack(props: CopiedStackProps) {
+  if (props.privacyVeil) return <HiddenOverlay onDismiss={props.onDismiss} />;
+  return <VisibleCopiedStack {...props} />;
+}
+
+function VisibleCopiedStack({
   items,
   activeOtps,
   devices,
@@ -252,7 +257,6 @@ export function CopiedStack({
   defaultSpaceScope,
   workSafe,
   privacyVeil,
-  onUnveil,
   targetAppName = null,
   targetAppId = null,
   targetIsElevated = false,
@@ -1625,20 +1629,7 @@ export function CopiedStack({
         )}
 
         {/* Privacy Veil OR Max 8 42px Heterogeneous Personal Rows */}
-        {privacyVeil ? (
-          <div style={{ padding: "22px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
-            <LockIcon active size={20} color="var(--sig-amber)" />
-            <div style={{ fontSize: 12, fontWeight: 620 }}>Content hidden</div>
-            <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-              Showing content turns on clipboard capture and clip notifications.
-            </div>
-            {onUnveil && (
-              <button type="button" className="btn sm pri" onClick={onUnveil}>
-                Show content
-              </button>
-            )}
-          </div>
-        ) : (
+        {privacyVeil ? null : (
           <div
             className="stack-list"
             role="listbox"

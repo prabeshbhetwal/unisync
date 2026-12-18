@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
+import { useContentPrivacy } from "./privacy";
 import {
   BoltIcon,
   CheckIcon,
@@ -247,6 +248,7 @@ interface PillEntry {
 
 /** Root route rendered when `window.location.search` includes `window=otp-pill`. */
 export function OtpPillWindow() {
+  const { hidden } = useContentPrivacy();
   const [config, setConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [entries, setEntries] = useState<PillEntry[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -355,6 +357,7 @@ export function OtpPillWindow() {
   );
   const current = entries[safeIndex];
 
+  if (hidden) return null;
   if (!current) {
     return (
       <main className="otp-pill-host otp-pill-empty">

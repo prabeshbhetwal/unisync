@@ -1530,7 +1530,7 @@ export function SettingsModal({
                     <div><span className="kbd">{IS_MAC ? "⌘S" : "Ctrl+S"}</span> Flip FIFO / LIFO in Stack</div>
                     <div><span className="kbd">{IS_MAC ? "⌘`" : "Ctrl+`"}</span> Switch / Peek Space</div>
                     <div><span className="kbd">{IS_MAC ? "⌘⇧I" : "Ctrl+Shift+I"}</span> Toggle Team Inbox</div>
-                    <div><span className="kbd">{privacyShortcutLabel(IS_MAC)}</span> Hide or show content in the main window</div>
+                    <div><span className="kbd">{privacyShortcutLabel(IS_MAC)}</span> Hide content across UniSync (main window)</div>
                   </div>
                 </div>
               </>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getDeviceTint } from "./api";
 import { useSyncedAppearance } from "./appearance";
+import { useContentPrivacy } from "./privacy";
 import {
   ArchiveIcon,
   CheckIcon,
@@ -755,6 +756,7 @@ export function QuickLookMagnifier({
 // =============================================================================
 
 export function ShelfPopoverWindow() {
+  const { hidden } = useContentPrivacy();
   const [mode, setMode] = useState<ShelfPopoverMode | null>(() => {
     const params = new URLSearchParams(window.location.search);
     const kind = params.get("mode");
@@ -824,6 +826,7 @@ export function ShelfPopoverWindow() {
   }, [loadForMode, mode]);
 
   useEffect(() => {
+    if (hidden) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -844,9 +847,9 @@ export function ShelfPopoverWindow() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mode, qlItem]);
+  }, [hidden, mode, qlItem]);
 
-  if (!mode) return null;
+  if (hidden || !mode) return null;
 
   return (
     <main className="shelf-popover-root">

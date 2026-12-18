@@ -118,7 +118,7 @@ pub async fn paste_stack_next_inner(
 ) -> Result<PasteStackPopResultDto, String> {
     let _paste = state.paste_lock.lock().await;
 
-    let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays);
+    let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
     notify_stack_changed(app, state, &result_dto.state);
 
     let Some(item_id) = popped_id else {
