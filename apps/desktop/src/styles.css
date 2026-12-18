@@ -1823,6 +1823,34 @@ kbd {
   border-color: var(--sig-em-bdr);
 }
 
+.retention-card {
+  container-type: inline-size;
+}
+.retention-card form,
+.retention-card .setting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.retention-card form {
+  align-items: end;
+}
+.retention-card .btn {
+  height: 30px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+/* Three 144px controls and two gaps fit without wrapping the action labels. */
+@container (min-width: 448px) {
+  .retention-card form,
+  .retention-card .setting-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .retention-card .setting-row .setting-label {
+    grid-column: span 2;
+  }
+}
+
 /* Toggle Switch */
 .switch {
   appearance: none;
