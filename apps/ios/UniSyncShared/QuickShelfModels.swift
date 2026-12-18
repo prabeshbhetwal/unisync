@@ -1430,6 +1430,13 @@ public struct ShelfClipCopyResponse: Codable, Equatable, Sendable {
     public let primaryType: String
     public let item: ShelfClip?
 
+    // Forward UTF-8 markup only for the original copy. Derived values and codes stay plain.
+    func clipboardHTML(for requested: ShelfCopyMode, isOtp: Bool) -> String? {
+        guard requested == .default, mode == requested.rawValue, !sensitive, !isOtp,
+              let html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return html
+    }
+
     enum CodingKeys: String, CodingKey {
         case copied
         case itemId = "item_id"
@@ -2533,14 +2540,14 @@ public final class QuickShelfController: ObservableObject {
         _ clip: ShelfClip,
         mode: ShelfCopyMode,
         burnOtp: Bool,
-        write: @MainActor (ShelfClipCopyResponse) -> Bool
+        write: @MainActor (ShelfClipCopyResponse) async -> Bool
     ) async -> Bool {
         guard copying.insert(clip.id).inserted else { return false }
         defer { copying.remove(clip.id) }
         let burn = clip.isOtp && burnOtp
         guard let response = await copyClip(clip, mode: mode, promote: !burn && !clip.isAttachment, burnOtp: burn),
               !Task.isCancelled, isVisible(clip) else { return false }
-        guard write(response) else {
+        guard await write(response) else {
             errorMessage = "Could not write to the clipboard"
             return false
         }

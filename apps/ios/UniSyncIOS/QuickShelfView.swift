@@ -1071,12 +1071,7 @@ struct QuickShelfView: View {
                         }
 
                         Button(role: .destructive) {
-                            let ids = selectedIds
-                            Task {
-                                _ = await controller.performClipAction(.delete, itemIds: ids)
-                                controller.clearSelection()
-                                store.refresh()
-                            }
+                            deleteClips(selectedIds)
                         } label: {
                             Label("Delete", systemImage: "trash")
                                 .font(.caption.weight(.semibold))
@@ -1523,8 +1518,9 @@ struct QuickShelfView: View {
                     DetectedEntityActionsBar(
                         entities: clip.detectedEntities,
                         onCopy: { value, toast in
-                            store.writeLocalText(value, toastMessage: toast, promoteItemID: pasteItem.id)
-                        }
+                            store.copyDerivedText(value, from: pasteItem, toast: toast)
+                        },
+                        onOpenURL: { url in store.whenVisible(pasteItem.id) { openURL(url) } }
                     )
                 }
 
@@ -1821,9 +1817,9 @@ struct QuickShelfView: View {
                             performCopy(clip, mode: .cleanUrl)
                         }
                     }
-                    if let url = URL(string: UniSyncURLCleaner.cleanURLString(from: clip.previewText) ?? clip.previewText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    if let clean = UniSyncURLCleaner.cleanURLString(from: clip.previewText), let url = URL(string: clean) {
                         smartActionChip("Open", symbol: "safari") {
-                            openURL(url)
+                            store.whenVisible(pasteItem.id) { openURL(url) }
                         }
                     }
                     smartActionChip("Markdown", symbol: "link") {
@@ -2017,10 +2013,7 @@ struct QuickShelfView: View {
             controller.toggleSelection(clipId: clip.id)
         }
         Button("Remove", systemImage: "trash", role: .destructive) {
-            Task {
-                _ = await controller.performClipAction(.delete, itemId: clip.id)
-                store.refresh()
-            }
+            deleteClips([clip.id])
         }
     }
 
@@ -2044,6 +2037,17 @@ struct QuickShelfView: View {
 
     // MARK: - Copy & Store Bridge Helpers
 
+    private func deleteClips(_ ids: [String]) {
+        let localOnly = store.localOnlyDeletes
+        Task {
+            if let result = await controller.performClipAction(.delete, itemIds: ids, localOnly: localOnly), result.ok {
+                store.purgeMaterializedClips(Set(result.itemIds.compactMap(UUID.init(uuidString:))))
+                controller.clearSelection()
+            }
+            store.refresh()
+        }
+    }
+
     private func resolvedPasteItem(for clip: ShelfClip) -> PasteItem {
         if let uuid = UUID(uuidString: clip.id),
            let existing = store.items.first(where: { $0.id == uuid }) {
@@ -2057,6 +2061,8 @@ struct QuickShelfView: View {
         let shouldBurn = clip.isOtp && (burnOtp || store.otpConfig.burnAfterPaste)
         Task {
             _ = await controller.copyToClipboard(clip, mode: mode, burnOtp: shouldBurn) { response in
+                do { try await store.requireVisible(pasteItem.id) } catch { return false }
+                guard controller.isVisible(clip) else { return false }
                 if mode == .default && clip.isAttachment {
                     store.copy(pasteItem)
                     return true
@@ -2066,6 +2072,7 @@ struct QuickShelfView: View {
                 let before = UIPasteboard.general.changeCount
                 store.writeLocalText(
                     response.text,
+                    html: response.clipboardHTML(for: mode, isOtp: clip.isOtp),
                     expirationDate: clip.expiresAt,
                     toastMessage: nil,
                     promoteItemID: nil
