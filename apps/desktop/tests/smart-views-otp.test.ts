@@ -343,6 +343,16 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
     const received = computeDeliveryReceipt({ ...item, acked_peer_ids: ["desktop", "phone"] }, [self, desktop, phone]);
     expect(received.countLabel).toBe("3/3");
     expect(received.onlineRemoteCount).toBe(1);
+    const work = computeDeliveryReceipt({
+      ...item, gated_peer_ids: ["phone"], acked_peer_ids: ["desktop", "phone"],
+    }, [self, desktop, phone]);
+    expect(work.countLabel).toBe("2/2");
+    expect(work.rows.find(row => row.deviceId === "phone")).toMatchObject({
+      gated: true, acked: false, statusLabel: "Not eligible",
+    });
+    const edited = computeDeliveryReceipt({ ...item, origin_device_id: "phone" }, [self, desktop, phone]);
+    expect(edited.rows.find(row => row.deviceId === "phone")?.acked).toBe(false);
+    expect(edited.countLabel).toBe("2/3");
     const incompatible = peerPresenceSummary({
       ...phone, last_error: "signed Circle history contains Space roles; update the peer to reconcile",
     });

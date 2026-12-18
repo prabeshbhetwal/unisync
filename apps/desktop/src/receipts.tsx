@@ -3,7 +3,6 @@ import type {
   ClipboardDownloadPolicyState,
   PasteItemDto,
   PeerDto,
-  TransportTier,
 } from "./types";
 
 export type DeliveryReceiptState = "local" | "online" | "limit" | "all";
@@ -18,6 +17,7 @@ export interface PeerReceiptRow {
   isOrigin: boolean;
   connected: boolean;
   acked: boolean;
+  gated: boolean;
   statusLabel: string;
   tone: PeerDeliveryTone;
   glyph: "check" | "double" | "down" | "clock" | "dot";
@@ -55,21 +55,6 @@ function formatLimitShort(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
-function transportShortLabel(tier: TransportTier | null): string {
-  switch (tier) {
-    case "Lan":
-      return "Direct LAN";
-    case "MeshVpn":
-      return "Mesh VPN";
-    case "P2pIroh":
-      return "P2P";
-    case "OfflineRelay":
-      return "Relay";
-    default:
-      return "Online";
-  }
-}
-
 /** Deterministic compact BLAKE3-256 display fingerprint derived from clip metadata. */
 export function computeBlake3DisplayHash(item: Pick<PasteItemDto, "id" | "updated_ms" | "total_size_bytes">): string {
   const seed = `${item.id}:${item.updated_ms}:${item.total_size_bytes}`;
@@ -95,7 +80,9 @@ export function computeDeliveryReceipt(
   policy?: ClipboardDownloadPolicyState | null,
 ): DeliveryReceiptSummary {
   const selfPeer = peers.find(peer => peer.is_self) ?? null;
-  const remotePeers = peers.filter(peer => !peer.is_self);
+  const paired = peers.filter(peer => !peer.is_self);
+  const gatedSet = new Set(item.gated_peer_ids ?? []);
+  const remotePeers = paired.filter(peer => !gatedSet.has(peer.device_id));
   const ackedSet = new Set(item.acked_peer_ids ?? []);
 
   const isAttachment = item.primary_type === "File" || item.primary_type === "Image";
@@ -114,7 +101,7 @@ export function computeDeliveryReceipt(
   const onlineRemoteCount = remotePeers.filter(peer => peer.connected).length;
   const remotePeerCount = remotePeers.length;
   const totalCircleCount = remotePeerCount + 1;
-  const deliveredCount = (isOverLimit ? 0 : 1) + ackedRemoteCount;
+  const deliveredCount = 1 + ackedRemoteCount;
 
   let state: DeliveryReceiptState;
   if (isOverLimit) {
@@ -137,7 +124,8 @@ export function computeDeliveryReceipt(
     isSelf: true,
     isOrigin: selfIsOrigin,
     connected: true,
-    acked: !isOverLimit,
+    acked: true,
+    gated: false,
     statusLabel: isOverLimit
       ? limitLabel && exceedsPolicyBytes
         ? `On demand · >${limitLabel}`
@@ -151,7 +139,7 @@ export function computeDeliveryReceipt(
     glyph: isOverLimit ? "down" : "check",
   });
 
-  const sortedRemotes = [...remotePeers].sort(
+  const sortedRemotes = [...paired].sort(
     (a, b) =>
       Number(b.device_id === item.origin_device_id) - Number(a.device_id === item.origin_device_id) ||
       Number(ackedSet.has(b.device_id)) - Number(ackedSet.has(a.device_id)) ||
@@ -161,36 +149,24 @@ export function computeDeliveryReceipt(
 
   for (const peer of sortedRemotes) {
     const isOrigin = peer.device_id === item.origin_device_id;
-    const acked = ackedSet.has(peer.device_id);
-    const tier = peer.connected ? transportShortLabel(peer.transport_tier) : "Offline";
+    const gated = gatedSet.has(peer.device_id);
+    const acked = !gated && ackedSet.has(peer.device_id);
     let statusLabel: string;
     let tone: PeerDeliveryTone;
     let glyph: PeerReceiptRow["glyph"];
 
-    if (isOrigin) {
-      statusLabel = `Origin · ${acked ? "Confirmed" : peer.connected ? tier : "Offline"}`;
-      tone = state === "all" ? "all" : "online";
-      glyph = acked ? "check" : "dot";
-    } else if (acked) {
-      statusLabel = isOverLimit
-        ? `${tier} · Metadata`
-        : peer.connected
-          ? `${tier} · BLAKE3 ✓✓`
-          : "BLAKE3 ✓✓";
-      tone = isOverLimit ? "limit" : state === "all" ? "all" : "online";
-      glyph = isOverLimit ? "down" : "double";
-    } else if (!peer.connected) {
-      statusLabel = "Offline · Unconfirmed";
-      tone = "limit";
-      glyph = "clock";
-    } else if (isOverLimit) {
-      statusLabel = limitLabel ? `On demand (>${limitLabel})` : "On demand";
-      tone = "limit";
-      glyph = "down";
-    } else {
-      statusLabel = "Online · Unconfirmed";
+    if (gated) {
+      statusLabel = "Not eligible";
       tone = "local";
       glyph = "dot";
+    } else if (acked) {
+      statusLabel = isAttachment ? "Metadata confirmed" : isOrigin ? "Origin · Confirmed" : "Confirmed";
+      tone = state === "all" ? "all" : "online";
+      glyph = "double";
+    } else {
+      statusLabel = peer.connected ? "Online · Unconfirmed" : "Offline · Unconfirmed";
+      tone = peer.connected ? "local" : "limit";
+      glyph = peer.connected ? "dot" : "clock";
     }
 
     rows.push({
@@ -201,6 +177,7 @@ export function computeDeliveryReceipt(
       isOrigin,
       connected: peer.connected,
       acked,
+      gated,
       statusLabel,
       tone,
       glyph,
@@ -223,7 +200,7 @@ export function computeDeliveryReceipt(
           : effectivePolicy?.mode === "off"
             ? "Auto-download off"
             : "On demand";
-    summaryText = `${ackedRemoteCount + (selfIsOrigin ? 1 : 0)}/${totalCircleCount} meta · ${limitPart}`;
+    summaryText = `${deliveredCount}/${totalCircleCount} meta · ${limitPart}`;
     tooltip =
       exceedsPolicyBytes && limitLabel
         ? `Metadata synced · Held above ${limitLabel} auto-sync limit (click for BLAKE3 proof)`
@@ -231,14 +208,14 @@ export function computeDeliveryReceipt(
     footerHint = "Amber = metadata-first / on-demand";
   } else if (state === "all") {
     summaryText = `BLAKE3 Verified ${totalCircleCount}/${totalCircleCount}`;
-    tooltip = `BLAKE3 verified on all ${totalCircleCount} devices in your Personal Circle`;
-    footerHint = "Signal Emerald ✓✓ = 100% Circle verified";
+    tooltip = `BLAKE3 verified revision on ${totalCircleCount} eligible devices`;
+    footerHint = "All eligible devices confirmed this revision";
   } else if (state === "online") {
     summaryText =
       unconfirmedCount > 0
         ? `${deliveredCount}/${totalCircleCount} verified · ${unconfirmedCount} unconfirmed`
         : `${deliveredCount}/${totalCircleCount} online verified`;
-    tooltip = `Delivered to ${ackedRemoteCount} of ${remotePeerCount} paired ${remotePeerCount === 1 ? "device" : "devices"} · ${unconfirmedCount} unconfirmed`;
+    tooltip = `Delivered to ${ackedRemoteCount} of ${remotePeerCount} eligible ${remotePeerCount === 1 ? "device" : "devices"} · ${unconfirmedCount} unconfirmed`;
     footerHint = "Acknowledgements track this clip revision";
   } else {
     summaryText = remotePeerCount > 0 ? `Local only (1/${totalCircleCount})` : "Local only";
@@ -249,6 +226,10 @@ export function computeDeliveryReceipt(
     footerHint = "Local vault copy";
   }
 
+  if (paired.length > remotePeerCount) {
+    tooltip += ` · ${paired.length - remotePeerCount} not eligible`;
+    footerHint = "Only eligible devices count towards delivery";
+  }
   return {
     state,
     isOverLimit,
@@ -404,7 +385,8 @@ export function ReceiptPopover({
 
   const visibleRows = receipt.rows.slice(0, 6);
   const hiddenRows = receipt.rows.slice(6);
-  const hiddenAcked = hiddenRows.filter(row => row.acked).length;
+  const hiddenEligible = hiddenRows.filter(row => !row.gated);
+  const hiddenAcked = hiddenEligible.filter(row => row.acked).length;
   const shortTitle = title.length > 26 ? `${title.slice(0, 25)}…` : title;
 
   return (
@@ -438,7 +420,7 @@ export function ReceiptPopover({
           <div className="rp-row rp-more">
             <span className="rp-l">+ {hiddenRows.length} Circle peers</span>
             <span className="rp-r">
-              {hiddenAcked} ok · {hiddenRows.length - hiddenAcked} unconfirmed
+              {hiddenAcked}/{hiddenEligible.length} confirmed · {hiddenRows.length - hiddenEligible.length} excluded
             </span>
           </div>
         )}

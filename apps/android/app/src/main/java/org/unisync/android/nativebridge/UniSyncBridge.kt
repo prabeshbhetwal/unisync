@@ -45,7 +45,8 @@ data class PasteItem(
     val otpInfo: OtpInfo? = null,
     val smartLens: SmartLens? = null,
     val detectedEntities: List<DetectedEntity> = emptyList(),
-    val ackedPeerIds: List<String> = emptyList()
+    val ackedPeerIds: List<String> = emptyList(),
+    val gatedPeerIds: List<String> = emptyList()
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
     val isOtp: Boolean get() = otpInfo != null
@@ -848,7 +849,8 @@ object UniSyncBridge {
             otpInfo = parseOtpInfo(o.optJSONObject("otp_info")),
             smartLens = SmartLens.fromWire(o.optNonBlankString("smart_lens")),
             detectedEntities = parseDetectedEntities(o.optJSONArray("detected_entities")),
-            ackedPeerIds = parseStringArray(o.optJSONArray("acked_peer_ids")).distinct()
+            ackedPeerIds = parseStringArray(o.optJSONArray("acked_peer_ids")).distinct(),
+            gatedPeerIds = parseStringArray(o.optJSONArray("gated_peer_ids")).distinct()
         )
     }
 }

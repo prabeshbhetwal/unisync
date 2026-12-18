@@ -56,9 +56,11 @@ class DeliveryReceiptsAndSmartActionsTest {
                 .put("preview_text", "hello")
                 .put("total_size_bytes", 5L)
                 .put("blob_cached", true)
+                .put("gated_peer_ids", JSONArray(listOf("phone-1")))
                 .put("acked_peer_ids", JSONArray(listOf("mac-1", "pc-1", "mac-1", "", "null")))
         )
         assertEquals(listOf("mac-1", "pc-1"), withAcks.ackedPeerIds)
+        assertEquals(listOf("phone-1"), withAcks.gatedPeerIds)
     }
 
     @Test
@@ -94,12 +96,17 @@ class DeliveryReceiptsAndSmartActionsTest {
             computeDeliveryReceiptState(allText, circle, thisDeviceId = "self-1")
         )
 
-        // Remote origin automatically counts origin + self as confirmed even before extra acks.
+        // A remote origin has not necessarily acknowledged a later local edit.
         val fromMacOnly = clipItem(id = "c4", originId = "mac-1", acked = emptyList())
         assertEquals(
-            DeliveryReceiptState.AllDevices(total = 2),
+            DeliveryReceiptState.Local,
             computeDeliveryReceiptState(fromMacOnly, listOf(selfPeer, macPeer), thisDeviceId = "self-1")
         )
+
+        val work = onlineText.copy(gatedPeerIds = listOf("surface-7"))
+        assertEquals(DeliveryReceiptState.AllDevices(total = 3), computeDeliveryReceiptState(work, circle))
+        assertEquals(PeerDeliveryStatus.GATED, buildPeerDeliveryBreakdown(work, circle)
+            .first { it.deviceId == "surface-7" }.status)
 
         // 4) SizeLimit: attachment whose blob is not cached locally takes priority.
         val overLimitFile = clipItem(
@@ -114,23 +121,23 @@ class DeliveryReceiptsAndSmartActionsTest {
             DeliveryReceiptState.SizeLimit,
             computeDeliveryReceiptState(overLimitFile, circle, thisDeviceId = "self-1", blobCachedLocally = false)
         )
-        // Once cached locally, it transitions to Online (pc-1 origin + mac-1 acked + self = 3 of 4).
+        // Only mac-1 has acknowledged the current revision.
         assertEquals(
-            DeliveryReceiptState.Online(acked = 3, total = 4),
+            DeliveryReceiptState.Online(acked = 2, total = 4),
             computeDeliveryReceiptState(overLimitFile, circle, thisDeviceId = "self-1", blobCachedLocally = true)
         )
 
-        // Per-device breakdown reports Origin, Cached, On demand, and Sleeping · Queued accurately.
+        // Distinguish metadata, local cache and peer presence.
         val breakdown = buildPeerDeliveryBreakdown(
             item = overLimitFile,
             peers = circle,
             thisDeviceId = "self-1",
             blobCachedLocally = false
         ).associateBy { it.deviceId }
-        assertEquals(PeerDeliveryStatus.ORIGIN, breakdown.getValue("pc-1").status)
-        assertEquals(PeerDeliveryStatus.CACHED, breakdown.getValue("mac-1").status)
+        assertEquals(PeerDeliveryStatus.ONLINE_UNCONFIRMED, breakdown.getValue("pc-1").status)
+        assertEquals(PeerDeliveryStatus.METADATA, breakdown.getValue("mac-1").status)
         assertEquals(PeerDeliveryStatus.ON_DEMAND, breakdown.getValue("self-1").status)
-        assertEquals(PeerDeliveryStatus.SLEEPING_QUEUED, breakdown.getValue("surface-7").status)
+        assertEquals(PeerDeliveryStatus.OFFLINE_UNCONFIRMED, breakdown.getValue("surface-7").status)
     }
 
     @Test

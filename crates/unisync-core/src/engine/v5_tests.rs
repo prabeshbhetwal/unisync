@@ -1450,7 +1450,14 @@ async fn mixed_version_android_reconnect_preserves_personal_and_gates_spaces() {
         .is_empty());
     let page = desktop
         .storage
-        .pending_mailbox_replicas(circle, id, PlatformKind::Android, "test", false, 1)
+        .pending_mailbox_replicas(
+            circle,
+            id,
+            PlatformKind::Android,
+            "test",
+            &desktop.replica_audience(&desktop.member_profile(id).unwrap(), false),
+            1,
+        )
         .unwrap();
     assert_eq!(page[0].base.id, pending.id);
 
@@ -1491,4 +1498,199 @@ async fn mixed_version_android_reconnect_preserves_personal_and_gates_spaces() {
         .unwrap();
     upgraded.shutdown();
     desktop.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_pairing_and_startup_cannot_sign_incompatible_profiles() {
+    let dir = tempdir().unwrap();
+    let cfg = loopback_config(&dir.path().join("desktop"), "Desktop");
+    let desktop = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let mut old = loopback_config(&dir.path().join("old"), "Old Android");
+    old.app_version = "0.7.1".into();
+    old.platform = PlatformKind::Android;
+    let old = UniSyncEngine::start(old).await.unwrap();
+    let solo = UniSyncEngine::start(loopback_config(&dir.path().join("solo"), "Solo"))
+        .await
+        .unwrap();
+    solo.set_device_space_role(solo.device_id(), DeviceSpaceRole::Work)
+        .await
+        .unwrap();
+
+    // Old joiner would reject the signed snapshot after admission.
+    let before = solo.circle_snapshot().unwrap();
+    let pin = solo
+        .start_pairing_acceptor(PairingMode::Pin6, 60)
+        .unwrap()
+        .pin6
+        .unwrap();
+    assert!(old
+        .pair_with_pin(solo.local_quic_addr(), &pin)
+        .await
+        .is_err());
+    assert_eq!(
+        solo.storage.load_circle_snapshot().unwrap().unwrap(),
+        before
+    );
+    assert_eq!(solo.circle_snapshot().unwrap(), before);
+
+    pair_personal_engines(&desktop, &old).await;
+    let mixed = desktop.circle_snapshot().unwrap();
+    let pin = desktop
+        .start_pairing_acceptor(PairingMode::Pin6, 60)
+        .unwrap()
+        .pin6
+        .unwrap();
+    assert!(solo
+        .pair_with_pin(desktop.local_quic_addr(), &pin)
+        .await
+        .is_err());
+    assert_eq!(desktop.circle_snapshot().unwrap(), mixed);
+    assert_eq!(
+        desktop.storage.load_circle_snapshot().unwrap().unwrap(),
+        mixed
+    );
+
+    // Simulate a preference written by the old implementation before a crash.
+    desktop.set_spaces_enabled(true).unwrap();
+    let key = "spaces_state_v1";
+    let mut prefs: serde_json::Value =
+        serde_json::from_str(&desktop.storage.read_config(key).unwrap().unwrap()).unwrap();
+    prefs["device_roles"][desktop.device_id().to_hex()] = "work".into();
+    desktop
+        .storage
+        .write_config(key, &prefs.to_string())
+        .unwrap();
+    old.shutdown();
+    solo.shutdown();
+    desktop.shutdown();
+    drop(desktop);
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    assert_eq!(
+        restarted.local_allowed_spaces(),
+        unisync_protocol::SPACE_MASK_WORK
+    );
+    assert_eq!(restarted.circle_snapshot().unwrap(), mixed);
+    assert!(restarted.try_update_device_name("Renamed".into()).is_err());
+    assert_eq!(restarted.circle_snapshot().unwrap(), mixed);
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_bridges_and_manual_retry_do_not_leak_work() {
+    let dir = tempdir().unwrap();
+    let cfg = loopback_config(&dir.path().join("sender"), "Sender");
+    let sender = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let other_cfg = loopback_config(&dir.path().join("other"), "Other");
+    let other = UniSyncEngine::start(other_cfg.clone()).await.unwrap();
+    let mut legacy = loopback_config(&dir.path().join("phone"), "Phone");
+    legacy.platform = PlatformKind::Android;
+    legacy.app_version = "0.7.1".into();
+    let phone = UniSyncEngine::start(legacy).await.unwrap();
+    let id = phone.device_id();
+    pair_personal_engines(&sender, &phone).await;
+    pair_personal_engines(&sender, &other).await;
+    // A local recipient override restricts routing without creating a signed role.
+    sender
+        .set_device_space_role(other.device_id(), DeviceSpaceRole::Personal)
+        .await
+        .unwrap();
+    let personal = sender
+        .capture_manual_text("native".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    sender
+        .bridge_clip_once(personal.id, SpaceId::Work, 1)
+        .await
+        .unwrap();
+    assert!(sender
+        .clipboard_delivery_audience(personal.id)
+        .unwrap()
+        .0
+        .contains(&id));
+
+    // Consume a live claim without transmitting, then explicitly Beam during cooldown.
+    let (circle, _) = sender.circle_id_and_epoch().unwrap();
+    sender
+        .storage
+        .promote_item_with_offers(
+            personal.id,
+            sender.clock.tick(),
+            Uuid::now_v7(),
+            &[id],
+            None,
+        )
+        .unwrap();
+    let now = now_unix_ms() as i64;
+    assert!(sender
+        .storage
+        .claim_live_offer(circle, id, PlatformKind::Android, personal.id, now)
+        .unwrap()
+        .is_some());
+    assert!(sender
+        .storage
+        .claim_live_offer(circle, id, PlatformKind::Android, personal.id, now)
+        .unwrap()
+        .is_none());
+    assert!(sender.sync_clip_to_peer(personal.id, id).await.unwrap());
+
+    sender.set_work_safe(true).unwrap();
+    let work = sender
+        .capture_manual_text(
+            "private bridge".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sender.storage.outbound_space(work.id).unwrap(),
+        Some(SpaceId::Work)
+    );
+    assert!(sender
+        .clipboard_delivery_audience(work.id)
+        .unwrap()
+        .0
+        .is_empty());
+    sender
+        .bridge_clip_once(work.id, SpaceId::Personal, 900)
+        .await
+        .unwrap();
+    assert_eq!(
+        sender.clipboard_delivery_audience(work.id).unwrap().0,
+        vec![other.device_id()]
+    );
+    wait_for_condition(Duration::from_secs(5), || async {
+        other.storage.get_item(work.id).unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        other.storage.get_item_space(work.id).unwrap(),
+        Some((SpaceId::Personal, true))
+    );
+    assert!(other.sync_clip_to_peer(work.id, id).await.is_err());
+    assert!(other
+        .clipboard_delivery_audience(work.id)
+        .unwrap()
+        .1
+        .contains(&id));
+    assert!(phone.storage.get_item(work.id).unwrap().is_none());
+    sender.shutdown();
+    other.shutdown();
+    phone.shutdown();
+    drop(sender);
+    drop(other);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    let other = UniSyncEngine::start(other_cfg).await.unwrap();
+    assert_eq!(
+        restarted.storage.get_item_space(personal.id).unwrap(),
+        Some((SpaceId::Personal, false))
+    );
+    assert_eq!(other.storage.outbound_space(work.id).unwrap(), None);
+    assert!(other.sync_clip_to_peer(work.id, id).await.is_err());
+    restarted.shutdown();
+    other.shutdown();
 }

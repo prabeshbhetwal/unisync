@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.PersistableBundle
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -40,8 +41,12 @@ class AutomaticClipboardSyncAndTileTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val clipboard: ClipboardManager get() = clipboardManager(context)
 
+    @Before
+    fun resetLifecycle() = UniSyncForegroundService.resetLifecycleForTesting()
+
     @After
     fun resetState() {
+        UniSyncForegroundService.resetLifecycleForTesting()
         UniSyncForegroundService.profileDirectory(context).deleteRecursively()
         UniSyncPrefs.prefs(context).edit().clear().commit()
     }

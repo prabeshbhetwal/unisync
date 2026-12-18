@@ -133,6 +133,22 @@ impl Storage {
         .collect()
     }
 
+    /// An explicit send may retry a claimed offer immediately, but may never
+    /// extend its original live clipboard deadline or fabricate a new capture.
+    pub(crate) fn expedite_live_offer(
+        &self,
+        peer: DeviceId,
+        item: Uuid,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.lock().expect("db lock").execute(
+            "UPDATE replica_live_offer SET next_attempt_ms = ?3, attempts = MIN(attempts, ?4)
+             WHERE peer_id = ?1 AND item_id = ?2 AND expires_ms > ?3",
+            params![peer.to_hex(), item.to_string(), now, MAX_LIVE_ATTEMPTS - 1],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn claim_live_offer(
         &self,
         circle: CircleId,

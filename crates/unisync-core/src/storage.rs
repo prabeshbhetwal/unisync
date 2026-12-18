@@ -1,4 +1,5 @@
 mod replication;
+pub(crate) use replication::ReplicaAudience;
 pub(crate) mod transfers;
 
 use crate::clock::now_unix_ms;
@@ -385,6 +386,7 @@ impl Storage {
                 otp_normalized_code TEXT,
                 space_id INTEGER NOT NULL DEFAULT 0,
                 is_bridged INTEGER NOT NULL DEFAULT 0,
+                received_bridge INTEGER NOT NULL DEFAULT 0,
                 record_cbor BLOB NOT NULL
             );
 
@@ -696,6 +698,13 @@ impl Storage {
                 [],
             )?;
         }
+        if !names.iter().any(|n| n == "received_bridge") {
+            tx.execute(
+                "ALTER TABLE paste_items ADD COLUMN received_bridge INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            replication::backfill_received_bridges(&tx)?;
+        }
         tx.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_paste_active_by_space_origin
@@ -846,6 +855,14 @@ impl Storage {
     /// Persists the verified Signed Device Circle snapshot atomically and backfills
     /// `device_directory_cache` from its `epoch_chain` so revoked device names are preserved.
     pub fn save_circle_snapshot(&self, snapshot: &CircleSnapshot) -> Result<(), StorageError> {
+        self.save_circle_and_config(snapshot, None)
+    }
+
+    pub(crate) fn save_circle_and_config(
+        &self,
+        snapshot: &CircleSnapshot,
+        config: Option<(&str, &str)>,
+    ) -> Result<(), StorageError> {
         let mut bytes = Vec::new();
         ciborium::into_writer(snapshot, &mut bytes)
             .map_err(|e| StorageError::Cbor(e.to_string()))?;
@@ -868,6 +885,12 @@ impl Storage {
             [&circle_id],
         )?;
         backfill_device_directory_tx(&tx, snapshot)?;
+        if let Some((key, value)) = config {
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_config (key,value) VALUES (?1,?2)",
+                params![key, value],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1293,10 +1316,37 @@ impl Storage {
     ) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let changed = conn.execute(
-            "UPDATE paste_items SET space_id = ?2, is_bridged = ?3 WHERE id = ?1",
+            "UPDATE paste_items SET space_id = ?2, is_bridged = MAX(received_bridge, ?3) WHERE id = ?1",
             params![item_id.to_string(), space_id.as_u8() as i64, is_bridged as i64],
         )?;
         Ok(changed > 0)
+    }
+
+    // Keep outbound grant markers separate from received, non-forwardable copies.
+    pub(crate) fn restore_bridge_flags(&self, active: &[Uuid]) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE paste_items SET is_bridged = received_bridge WHERE is_bridged != received_bridge", [])?;
+        for id in active {
+            tx.execute(
+                "UPDATE paste_items SET is_bridged = 1 WHERE id = ?1",
+                [id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn outbound_space(&self, item: Uuid) -> Result<Option<SpaceId>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let space: Option<u8> = conn
+            .query_row(
+                "SELECT space_id FROM paste_items WHERE id = ?1 AND received_bridge = 0",
+                [item.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(space.and_then(SpaceId::from_u8))
     }
 
     /// Reads `(space_id, is_bridged)` for a single clipboard item.
@@ -3267,7 +3317,7 @@ pub(crate) fn write_paste_row_with_space(
 
     if let Some((space_id, is_bridged)) = space_override {
         tx.execute(
-            "UPDATE paste_items SET space_id = ?2, is_bridged = ?3 WHERE id = ?1",
+            "UPDATE paste_items SET space_id = ?2, is_bridged = MAX(received_bridge, ?3) WHERE id = ?1",
             params![&id_str, space_id.as_u8() as i64, is_bridged as i64],
         )?;
     }
@@ -3878,7 +3928,7 @@ mod tests {
         assert!(claim(&sender, now + 7_000).is_none(), "three attempts is the limit");
         assert!(direct_history(&sender, peer, now + 7_000).is_some());
         sender.finish_live_offer(peer, record.id, &retry.capture_id, ack).unwrap();
-        assert!(sender.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap().is_empty());
+        assert!(sender.pending_replicas(circle, peer, PlatformKind::Linux, &ReplicaAudience::all(), "", 32).unwrap().is_empty());
         // Native peer ACK must NOT starve the Web Companion browser relay offer!
         let browser_offers = sender
             .claim_browser_offers(circle, "relay", origin, now, 8)
@@ -4062,7 +4112,16 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert!(!payload_retained);
-        let pending = storage.pending_replicas(circle, newly_paired, PlatformKind::Linux, "", 8).unwrap();
+        let pending = storage
+            .pending_replicas(
+                circle,
+                newly_paired,
+                PlatformKind::Linux,
+                &ReplicaAudience::all(),
+                "",
+                8,
+            )
+            .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1.base.id, retained.id);
         assert!(storage.accept_replica(&stale, Some(origin)).unwrap().0.is_none());
@@ -4099,7 +4158,7 @@ mod tests {
             item_id: deleted,
             hlc: HlcTimestamp::new(latest, 503, origin),
         }, false).unwrap();
-        let first = storage.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap();
+        let first = storage.pending_replicas(circle, peer, PlatformKind::Linux, &ReplicaAudience::all(), "", 32).unwrap();
         assert_eq!(first.len(), 32);
         for (_, state) in &first {
             let (_, digest) = receiver.accept_replica(state, None).unwrap();
@@ -4111,7 +4170,7 @@ mod tests {
         assert!(storage.restored_clock(origin).unwrap().tick() > HlcTimestamp::new(latest, 503, origin));
         let mut remaining = 0;
         loop {
-            let page = storage.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap();
+            let page = storage.pending_replicas(circle, peer, PlatformKind::Linux, &ReplicaAudience::all(), "", 32).unwrap();
             if page.is_empty() { break; }
             remaining += page.len();
             for (_, state) in page {
@@ -4123,7 +4182,20 @@ mod tests {
         }
         assert_eq!(remaining, 470);
         assert!(receiver.get_item(deleted).unwrap().unwrap().is_deleted);
-        assert_eq!(storage.pending_replicas(circle, other, PlatformKind::Linux, "", 600).unwrap().len(), 503);
+        assert_eq!(
+            storage
+                .pending_replicas(
+                    circle,
+                    other,
+                    PlatformKind::Linux,
+                    &ReplicaAudience::all(),
+                    "",
+                    600
+                )
+                .unwrap()
+                .len(),
+            503
+        );
 
         // A previous ACK must never satisfy a new revision of the same item.
         storage.apply_mutation(&PasteMutation::SetPinned {
@@ -4132,7 +4204,95 @@ mod tests {
             hlc: HlcTimestamp::new(latest, 504, origin),
         }, false).unwrap();
         storage.acknowledge_replica(peer, last.id, digest).unwrap();
-        assert_eq!(storage.pending_replicas(circle, peer, PlatformKind::Linux, "", 32).unwrap().len(), 1);
+        assert_eq!(
+            storage
+                .pending_replicas(
+                    circle,
+                    peer,
+                    PlatformKind::Linux,
+                    &ReplicaAudience::all(),
+                    "",
+                    32
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn mixed_version_upgrade_quarantines_old_work_bridge_without_blocking_native_personal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        let storage = Storage::open(&path, &[5; 32]).unwrap();
+        replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let mut old = make_text_record(origin, "old bridge", now, 0);
+        old.expires_at_ms = Some(now + 900_000);
+        let incoming = ReplicaState {
+            scope: SharingScope::Circle,
+            mutations: vec![PasteMutation::SetSpace {
+                item_id: old.id,
+                space_id: SpaceId::Personal,
+                hlc: old.updated_hlc,
+            }],
+            base: old.clone(),
+        };
+        storage.accept_replica(&incoming, None).unwrap();
+        let mut native = make_text_record(origin, "native", now, 1);
+        native.expires_at_ms = old.expires_at_ms;
+        storage
+            .insert_scoped_paste(&native, &[], true, SharingScope::Circle)
+            .unwrap();
+        // Recreate the 0.8.0 schema and its loss of the inbound marker.
+        storage.conn.lock().unwrap().execute_batch(
+            "UPDATE paste_items SET is_bridged = 0; ALTER TABLE paste_items DROP COLUMN received_bridge;"
+        ).unwrap();
+        drop(storage);
+        let reopened = Storage::open(&path, &[5; 32]).unwrap();
+        assert_eq!(reopened.outbound_space(old.id).unwrap(), None);
+        assert_eq!(
+            reopened.outbound_space(native.id).unwrap(),
+            Some(SpaceId::Personal)
+        );
+    }
+
+    #[test]
+    fn mixed_version_role_filters_run_before_both_page_limits() {
+        let storage = Storage::open_in_memory(&[9; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let peer = DeviceId([2; 16]);
+        let mut ids = Vec::new();
+        for index in 0..12 {
+            let mut record =
+                make_text_record(DeviceId([1; 16]), &format!("record {index}"), 500, index);
+            record.id = Uuid::from_u128(index as u128 + 1);
+            storage
+                .insert_scoped_paste(&record, &[], true, SharingScope::Circle)
+                .unwrap();
+            if index < 11 {
+                storage
+                    .set_item_space(record.id, SpaceId::Work, false)
+                    .unwrap();
+            }
+            ids.push(record.id);
+        }
+        let check = |mask, grants, expected| {
+            let audience = ReplicaAudience { mask, grants };
+            let direct = storage
+                .pending_replicas(circle, peer, PlatformKind::Android, &audience, "", 1)
+                .unwrap();
+            let mailbox = storage
+                .pending_mailbox_replicas(circle, peer, PlatformKind::Android, "test", &audience, 1)
+                .unwrap();
+            assert_eq!(direct.first().map(|(_, state)| state.base.id), expected);
+            assert_eq!(mailbox.first().map(|state| state.base.id), expected);
+        };
+        check(1, vec![], Some(ids[11]));
+        check(2, vec![], Some(ids[0]));
+        check(1, vec![ids[7]], Some(ids[7]));
+        check(0, vec![], None);
     }
 
     #[test]
@@ -4166,20 +4326,29 @@ mod tests {
         let storage = Storage::open(&path, &[9; 32]).unwrap();
         assert_eq!(storage.mailbox_checkpoint("example route").unwrap(), 42);
         assert_eq!(storage.all_visible_items().unwrap().len(), 4);
-        let apple = storage.pending_replicas(circle, peer, PlatformKind::MacOs, "", 20).unwrap();
+        let apple = storage.pending_replicas(circle, peer, PlatformKind::MacOs, &ReplicaAudience::all(), "", 20).unwrap();
         assert_eq!(apple.iter().map(|(_, s)| s.base.id).collect::<Vec<_>>(), vec![public.id]);
-        let android = storage.pending_replicas(circle, peer, PlatformKind::Android, "", 20).unwrap();
+        let android = storage.pending_replicas(circle, peer, PlatformKind::Android, &ReplicaAudience::all(), "", 20).unwrap();
         assert_eq!(android.len(), 2);
-        let offline = storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", true, 8).unwrap();
+        let offline = storage
+            .pending_mailbox_replicas(
+                circle,
+                peer,
+                PlatformKind::Ios,
+                "route",
+                &ReplicaAudience::all(),
+                8,
+            )
+            .unwrap();
         assert_eq!(offline.len(), 1);
         assert_eq!(offline[0].base.id, public.id);
         storage.mark_mailbox_uploaded("route", &offline[0]).unwrap();
-        assert!(storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", true, 8).unwrap().is_empty());
+        assert!(storage.pending_mailbox_replicas(circle, peer, PlatformKind::Ios, "route", &ReplicaAudience::all(), 8).unwrap().is_empty());
         storage.apply_mutation(&PasteMutation::Delete {
             item_id: public.id,
             hlc: HlcTimestamp::new(505, 0, origin),
         }, true).unwrap();
-        assert!(storage.pending_replicas(circle, peer, PlatformKind::MacOs, "", 20).unwrap().is_empty());
+        assert!(storage.pending_replicas(circle, peer, PlatformKind::MacOs, &ReplicaAudience::all(), "", 20).unwrap().is_empty());
         assert!(!storage.get_item(public.id).unwrap().unwrap().is_deleted);
         assert!(storage.restore_local_only_deleted(public.id).unwrap());
         assert_eq!(storage.items_newer_than(&[], 20).unwrap()[0].id, public.id);

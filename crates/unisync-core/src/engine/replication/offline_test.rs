@@ -131,7 +131,11 @@ fn delivered_ids(entries: &[MailboxEntry], route: CircleId, key: &[u8; 32]) -> H
         .iter()
         .filter_map(
             |entry| match open_relay_envelope(route, key, &entry.envelope).unwrap() {
-                WireMessage::ReplicaPush { state, live: false } => Some(state.base.id),
+                WireMessage::ReplicaPush {
+                    state,
+                    live: false,
+                    bridge_source: None,
+                } => Some(state.base.id),
                 // The first mailbox publication also carries the signed Circle head.
                 WireMessage::CircleSyncResponse {
                     full_chain: true, key_grant: None, epochs, ..
@@ -373,6 +377,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         epoch,
         &receiver_key,
         &WireMessage::ReplicaPush {
+            bridge_source: None,
             state: Box::new(duplicate),
             live: true,
         },
@@ -421,7 +426,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     let pending = |peer, platform| {
         sender
             .storage
-            .pending_replicas(circle, peer, platform, "", 32)
+            .pending_replicas(
+                circle,
+                peer,
+                platform,
+                &crate::storage::ReplicaAudience::all(),
+                "",
+                32,
+            )
             .unwrap()
             .len()
     };
@@ -469,7 +481,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     )
     .unwrap();
     assert!(reopened
-        .pending_replicas(circle, recipient, PlatformKind::Android, "", 32)
+        .pending_replicas(
+            circle,
+            recipient,
+            PlatformKind::Android,
+            &crate::storage::ReplicaAudience::all(),
+            "",
+            32
+        )
         .unwrap()
         .is_empty());
 }
