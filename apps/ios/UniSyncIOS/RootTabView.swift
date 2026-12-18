@@ -5,13 +5,16 @@ struct RootTabView: View {
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("onboarding.complete") private var onboardingComplete = false
+    @State private var upgradeGuide: UpgradeGuide?
     @State private var tab = 0
     @State private var incomingPairing: NativeNearbyPairing?
     @State private var alertMessage: String?
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
+        let canShowGuide = scenePhase == .active && incomingPairing == nil && store.message == nil
 
         TabView(selection: $tab) {
             ClipboardFeedView()
@@ -89,6 +92,17 @@ struct RootTabView: View {
                 if pair { tab = 2 }
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
+        }
+        .onChange(of: canShowGuide || !onboardingComplete, initial: true) { _, ready in
+            guard ready, upgradeGuide == nil else { return }
+            upgradeGuide = UpgradeGuide.take(
+                installed: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                onboardingComplete: onboardingComplete
+            )
+        }
+        .sheet(item: $upgradeGuide) { guide in
+            UpgradeGuideView(guide: guide) { tab = 3 }
+                .tint(appearance.accent.fg(for: effectiveScheme))
         }
         .onChange(of: store.message, initial: true) { _, message in
             alertMessage = message
