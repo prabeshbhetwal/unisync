@@ -14,6 +14,7 @@ struct VaultBackupView: View {
     @State private var choosing = false
     @State private var confirming = false
     @State private var progress: String?
+    @State private var operation: Task<Void, Never>?
     @State private var failure: String?
     @State private var success: String?
     private enum Field { case passphrase, repeated }
@@ -21,17 +22,24 @@ struct VaultBackupView: View {
 
     private var colors: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var busy: Bool { progress != nil || exporting != nil }
+    private var workSafe: Bool { store.workspaceSummary?.work_safe == true }
+    private var accessible: Bool { store.nativeReady && !workSafe }
     // Swift String equality normalizes Unicode. Argon2 uses the exact UTF-8 bytes.
     private var matches: Bool { passphrase.utf8.elementsEqual(repeated.utf8) }
     private var tooLong: Bool { passphrase.utf8.count > 4096 }
     private var ready: Bool {
-        store.nativeReady && !busy && !tooLong &&
+        accessible && !busy && !tooLong &&
             !passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (restoring ? selected != nil : matches)
     }
 
     var body: some View {
         List {
+            if workSafe {
+                Label("Work Safe is on. Turn it off in Spaces to use a full vault backup.",
+                      systemImage: "lock.shield")
+                    .listRowBackground(UniSyncTokens.color("surface.raised", colors))
+            }
             Picker("Backup action", selection: $restoring) {
                 Text("Export").tag(false)
                 Text("Restore").tag(true)
@@ -39,7 +47,7 @@ struct VaultBackupView: View {
             .pickerStyle(.segmented)
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
-            .disabled(busy)
+            .disabled(busy || !accessible)
 
             Section {
                 Label {
@@ -66,7 +74,7 @@ struct VaultBackupView: View {
             } footer: {
                 Text("For archives larger than 64 MiB, use UniSync desktop.")
             }
-            .disabled(busy || !store.nativeReady)
+            .disabled(busy || !accessible)
             .listRowBackground(UniSyncTokens.color("surface.raised", colors))
 
             if let progress {
@@ -102,7 +110,20 @@ struct VaultBackupView: View {
                 success = nil
             }
         }
-        .onDisappear { clearSecret() }
+        .onChange(of: workSafe) { _, locked in
+            if locked {
+                clearSecret()
+                operation?.cancel()
+                confirming = false
+                choosing = false
+                selected = nil
+                exporting = nil
+            }
+        }
+        .onDisappear {
+            clearSecret()
+            operation?.cancel()
+        }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
             switch result {
             case .success(let url): stage(url)
@@ -143,7 +164,7 @@ struct VaultBackupView: View {
                 .font(.footnote)
                 .foregroundStyle(UniSyncTokens.color("status.danger.fg", colors))
         } else if !restoring {
-            Text("Use a strong passphrase and keep it safe. UniSync can’t recover it.")
+            Text("Use several unrelated words or a password manager. UniSync can’t recover a lost passphrase.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -165,13 +186,22 @@ struct VaultBackupView: View {
     }
 
     private func perform(_ label: String, fallback: String, work: @escaping @MainActor () async throws -> Void) {
+        guard accessible, !busy else { return }
         progress = label
         failure = nil
         success = nil
-        Task {
-            defer { progress = nil }
-            do { try await work() }
-            catch {
+        operation = Task {
+            defer {
+                progress = nil
+                operation = nil
+            }
+            do {
+                try Task.checkCancellation()
+                try await work()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
                 // Do not display URLs, provider errors, or any user-supplied values.
                 if error as? VaultFileError == .tooLarge || error.localizedDescription.contains("64 MiB") {
                     failure = "This backup exceeds the 64 MiB mobile limit. Use UniSync desktop."
@@ -179,8 +209,6 @@ struct VaultBackupView: View {
                     failure = "Work Safe is on. Turn it off in Spaces to use a full vault backup."
                 } else if error.localizedDescription.contains("Another backup") {
                     failure = "Another backup is in progress."
-                } else if error.localizedDescription.contains("Merge interrupted") {
-                    failure = "Merge interrupted. Some clips may have been restored."
                 } else {
                     failure = fallback
                 }
@@ -198,6 +226,7 @@ struct VaultBackupView: View {
                 throw VaultFileError.invalid
             }
             let file = VaultArchive(url: URL(fileURLWithPath: path), bytes: bytes)
+            try Task.checkCancellation()
             try file.protect()
             exporting = file
         }
@@ -210,9 +239,17 @@ struct VaultBackupView: View {
             let slot = try await MobileWorkspace.request("backup.prepare")
             guard let id = slot["id"] as? String, let path = slot["path"] as? String,
                   let limit = slot["maxBytes"] as? Int else { throw VaultFileError.invalid }
-            selected = try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let read = Task.detached(priority: .userInitiated) {
                 try VaultArchive.stage(source, id: id, path: path, limit: limit)
-            }.value
+            }
+            let file = try await withTaskCancellationHandler {
+                try await read.value
+            } onCancel: {
+                read.cancel()
+            }
+            try Task.checkCancellation()
+            selected = file
         }
     }
 
@@ -225,6 +262,11 @@ struct VaultBackupView: View {
             let result = try await MobileWorkspace.request("backup.restore", [
                 "id": source.id, "passphrase": secret, "confirmMerge": true
             ])
+            try Task.checkCancellation()
+            if result["mergeInterrupted"] as? Bool == true {
+                failure = "Merge interrupted. Some clips may have been restored."
+                return
+            }
             guard let count = result["imported"] as? Int else { throw VaultFileError.invalid }
             selected = nil
             switch count {
@@ -251,9 +293,16 @@ private final class VaultArchive: Identifiable, Sendable {
         self.bytes = bytes
     }
 
-    deinit { try? FileManager.default.removeItem(at: url) }
+    deinit {
+        let staged = url
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: staged)
+        }
+    }
 
     func protect() throws {
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete],
+                                              ofItemAtPath: url.path)
         var privateURL = url
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
@@ -261,6 +310,7 @@ private final class VaultArchive: Identifiable, Sendable {
     }
 
     static func stage(_ source: URL, id: String, path: String, limit: Int) throws -> VaultArchive {
+        try Task.checkCancellation()
         guard source.isFileURL else { throw VaultFileError.invalid }
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
@@ -269,6 +319,7 @@ private final class VaultArchive: Identifiable, Sendable {
         var result: Result<VaultArchive, Error>?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { file in
             result = Result {
+                try Task.checkCancellation()
                 let properties = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
                 guard properties.isRegularFile == true, properties.isSymbolicLink != true else {
                     throw VaultFileError.invalid
@@ -283,6 +334,7 @@ private final class VaultArchive: Identifiable, Sendable {
                     var count = 0
                     var header = Data()
                     while let block = try input.read(upToCount: 64 * 1024), !block.isEmpty {
+                        try Task.checkCancellation()
                         count += block.count
                         guard count <= limit else { throw VaultFileError.tooLarge }
                         if header.count < 8 {
