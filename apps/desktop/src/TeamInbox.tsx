@@ -9,6 +9,7 @@ import {
   isContextMenuKeyboardShortcut,
   isEditableContextTarget,
   isMacCtrlContextClick,
+  resolveFocusedClipId,
   type ClipContextMenuAnchor,
   type ContextMenuEntry,
   type TeamContextActionId,
@@ -109,6 +110,30 @@ function itemTitle(item: TeamInboxItemDto): string {
   return single.slice(0, 68) || item.primary_type;
 }
 
+/**
+ * Resolves the honest clipboard payload and toast title for a Team Inbox `team-copy`
+ * action. Never copies placeholder strings (e.g. `"Image item"`) for Image items.
+ */
+export function resolveTeamCopyPayload(
+  item: TeamInboxItemDto,
+  explicitCopyValue?: string,
+): { value: string; toastTitle: string } | null {
+  if (item.primary_type === "Image") {
+    return null;
+  }
+  if (item.primary_type === "File") {
+    const value = (explicitCopyValue ?? item.file_name ?? "").trim();
+    if (!value) return null;
+    return { value, toastTitle: "Copied file name" };
+  }
+  const value = explicitCopyValue ?? item.preview_text ?? "";
+  if (!value.trim()) return null;
+  return {
+    value,
+    toastTitle: item.primary_type === "Url" ? "Copied link preview" : "Copied preview",
+  };
+}
+
 export function TeamInbox({
   bundles,
   spacesEnabled,
@@ -188,14 +213,23 @@ export function TeamInbox({
     [ctxTargetItem, revealedIds],
   );
 
-  const handleCopyItem = useCallback(async (item: TeamInboxItemDto) => {
+  const handleCopyItem = useCallback(async (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+    const payload = resolveTeamCopyPayload(item, explicitCopyValue);
+    if (!payload) {
+      notify(
+        item.primary_type === "Image"
+          ? "Save image to My Clips to copy full image"
+          : "Nothing to copy",
+      );
+      return;
+    }
     try {
-      await api.copyValue(item.preview_text || item.file_name || "");
-      notify("Copied to clipboard", `From ${item.sender_display_name} · Team Inbox`);
+      await api.copyValue(payload.value);
+      notify(payload.toastTitle, `From ${item.sender_display_name} · Team Inbox`);
     } catch {
       try {
-        await navigator.clipboard.writeText(item.preview_text || item.file_name || "");
-        notify("Copied to clipboard");
+        await navigator.clipboard.writeText(payload.value);
+        notify(payload.toastTitle);
       } catch (err) {
         notify("Couldn't copy item", String(err));
       }
@@ -256,7 +290,7 @@ export function TeamInbox({
     if (!ctxTargetItem) return;
     switch (entry.id) {
       case "team-copy":
-        void handleCopyItem(ctxTargetItem);
+        void handleCopyItem(ctxTargetItem, entry.meta?.copyValue);
         break;
       case "team-save":
         void handlePromote(ctxTargetItem);
@@ -300,14 +334,28 @@ export function TeamInbox({
       }
 
       if (isContextMenuKeyboardShortcut(event)) {
-        const target = selectedPair?.item ?? visibleItems[0];
+        const focusedId = resolveFocusedClipId(
+          event.target,
+          typeof document !== "undefined" ? document.activeElement : null,
+        );
+        const focusedItem = focusedId
+          ? visibleItems.find(it => it.team_item_id === focusedId) ?? null
+          : null;
+        const target = focusedItem ?? selectedPair?.item ?? visibleItems[0];
         if (!target) return;
         event.preventDefault();
-        setSelectedItemId(target.team_item_id);
         const rowEl =
           typeof document !== "undefined"
             ? document.getElementById(`team-clip-${target.team_item_id}`)
             : null;
+        const focusedEl =
+          event.target instanceof HTMLElement && rowEl?.contains(event.target)
+            ? event.target
+            : typeof document !== "undefined" &&
+                document.activeElement instanceof HTMLElement &&
+                rowEl?.contains(document.activeElement)
+              ? document.activeElement
+              : rowEl;
         const anchor = rowEl
           ? anchorFromElementRect(rowEl.getBoundingClientRect())
           : listRef.current
@@ -316,7 +364,7 @@ export function TeamInbox({
         setCtxMenu({
           itemId: target.team_item_id,
           anchor,
-          restoreFocusEl: rowEl,
+          restoreFocusEl: focusedEl,
         });
         return;
       }
@@ -460,6 +508,7 @@ export function TeamInbox({
                       <div
                         key={it.team_item_id}
                         id={`team-clip-${it.team_item_id}`}
+                        data-clip-id={it.team_item_id}
                         tabIndex={active ? 0 : -1}
                         className={[
                           "list-row",
@@ -477,7 +526,6 @@ export function TeamInbox({
                           e.preventDefault();
                           e.stopPropagation();
                           if (privacyVeil) return;
-                          setSelectedItemId(it.team_item_id);
                           setCtxMenu({
                             itemId: it.team_item_id,
                             anchor: anchorFromPointer(e.clientX, e.clientY),
@@ -657,9 +705,16 @@ export function TeamInbox({
 
           <div className="detail-actions">
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button type="button" className="btn pri" onClick={() => void handleCopyItem(sel)}>
-                <CopyIcon size={13} /> Copy to Clipboard
-              </button>
+              {resolveTeamCopyPayload(sel) && (
+                <button type="button" className="btn pri" onClick={() => void handleCopyItem(sel)}>
+                  <CopyIcon size={13} />{" "}
+                  {sel.primary_type === "File"
+                    ? "Copy File Name"
+                    : sel.primary_type === "Url"
+                      ? "Copy Link Preview"
+                      : "Copy Preview"}
+                </button>
+              )}
               <button
                 type="button"
                 className={`btn ${sel.promoted_paste_id ? "em" : "cyan"}`}

@@ -27,6 +27,7 @@ import {
   isMacPlatform,
   isMultiSelectModifier,
   resolveContextMenuTarget,
+  resolveFocusedClipId,
   type ClipContextActionId,
   type ClipContextMenuAnchor,
   type ContextMenuEntry,
@@ -35,6 +36,7 @@ import {
 import { ClipContextMenu } from "./ClipContextMenu";
 import { resolveClipSpace } from "./history";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
+import { resolveTeamCopyPayload } from "./TeamInbox";
 import {
   ArrowUpRightIcon,
   CheckIcon,
@@ -233,6 +235,13 @@ interface QuickShelfTeamContextMenuState {
   restoreFocusEl: HTMLElement | null;
 }
 
+interface QuickShelfToastState {
+  title: string;
+  detail?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
 export interface QuickShelfProps {
   items: PasteItemDto[];
   activeOtps: PasteItemDto[];
@@ -322,7 +331,7 @@ export function QuickShelf({
   const [teamCtxMenu, setTeamCtxMenu] = useState<QuickShelfTeamContextMenuState | null>(null);
   const [revealedTeamIds, setRevealedTeamIds] = useState<Record<string, boolean>>({});
   const [remoteHits, setRemoteHits] = useState<DeviceHitCountDto[]>([]);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<QuickShelfToastState | null>(null);
   const [viewportW, setViewportW] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
@@ -333,14 +342,28 @@ export function QuickShelf({
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const teamCardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const toastTimer = useRef(0);
+  const privacyVeilRef = useRef(privacyVeil);
+  privacyVeilRef.current = privacyVeil;
   // Open-session order freeze (CD-10 / §4.2): prevents tabs shuffling under cursor/hotkeys while open
   const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: "", ids: [] });
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToastMsg(null), 2200);
-  }, []);
+  const showToast = useCallback(
+    (
+      title: string,
+      opts?: { detail?: string; actionLabel?: string; onAction?: () => void },
+    ) => {
+      const veiled = privacyVeilRef.current;
+      setToast({
+        title,
+        detail: veiled ? undefined : opts?.detail,
+        actionLabel: veiled ? undefined : opts?.actionLabel,
+        onAction: veiled ? undefined : opts?.onAction,
+      });
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+    },
+    [],
+  );
 
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
@@ -863,7 +886,7 @@ export function QuickShelf({
     };
   }, [teamCtxMenu, privacyVeil, activeTab, visibleTeamItems, revealedTeamIds]);
 
-  // Immediately close menus & reset revealed sensitive Team previews on Privacy Veil or new session
+  // Immediately close menus, clear toasts, & reset revealed sensitive Team previews on Privacy Veil or new session
   useEffect(() => {
     if (privacyVeil) {
       setClipCtxMenu(null);
@@ -871,6 +894,8 @@ export function QuickShelf({
       setCtxMenu(null);
       setQuickLookId(null);
       setRevealedTeamIds({});
+      setToast(null);
+      window.clearTimeout(toastTimer.current);
     }
   }, [privacyVeil]);
 
@@ -893,6 +918,42 @@ export function QuickShelf({
       setTeamCtxMenu(null);
     }
   }, [teamCtxMenu, resolvedTeamMenu]);
+
+  const escalateClipToMain = useCallback(
+    (item?: PasteItemDto | null, fallbackId?: string) => {
+      if (item) {
+        if (workSafe && resolveClipSpace(item) !== "work") {
+          showToast("Work Safe is ON · Personal Space locked");
+          return;
+        }
+        setQuickLookId(null);
+        onEscalateMain(item.id);
+        return;
+      }
+      setQuickLookId(null);
+      onEscalateMain(fallbackId);
+    },
+    [workSafe, showToast, onEscalateMain],
+  );
+
+  const copyTeamInboxItem = useCallback(
+    (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+      const payload = resolveTeamCopyPayload(item, explicitCopyValue);
+      if (!payload) {
+        showToast(
+          item.primary_type === "Image"
+            ? "Save image to My Clips to copy full image"
+            : "Nothing to copy",
+        );
+        return;
+      }
+      void api.copyValue(payload.value, null).then(
+        () => showToast(`${payload.toastTitle} (Team Inbox isolated)`),
+        () => showToast("Couldn't copy team clip"),
+      );
+    },
+    [showToast],
+  );
 
   const openClipContextMenuForPointer = useCallback(
     (e: ReactMouseEvent<HTMLElement>, item: PasteItemDto) => {
@@ -1093,8 +1154,22 @@ export function QuickShelf({
           break;
         case "download-file":
           void api.fileItemAction(primaryItem.id, "download").then(
-            () => {
-              showToast("Saved file copy");
+            (savedPath) => {
+              const veiled = privacyVeilRef.current;
+              showToast(
+                "Saved to Downloads",
+                !veiled && savedPath
+                  ? {
+                      detail: savedPath,
+                      actionLabel: isMac ? "Reveal" : "Show",
+                      onAction: () => {
+                        void api
+                          .revealPath(savedPath)
+                          .catch(() => showToast("Couldn't reveal file"));
+                      },
+                    }
+                  : undefined,
+              );
               onRefresh?.();
             },
             () => showToast("Couldn't download file"),
@@ -1216,8 +1291,7 @@ export function QuickShelf({
           setQuickLookId(primaryItem.id);
           break;
         case "open-in-main":
-          setQuickLookId(null);
-          onEscalateMain(primaryItem.id);
+          escalateClipToMain(primaryItem);
           break;
         case "toggle-select":
           toggleSelectId(primaryItem.id);
@@ -1314,7 +1388,8 @@ export function QuickShelf({
       onPinItem,
       toggleEnqueue,
       workSafe,
-      onEscalateMain,
+      isMac,
+      escalateClipToMain,
       toggleSelectId,
       handleRequestDelete,
       onPasteStackChange,
@@ -1325,19 +1400,10 @@ export function QuickShelf({
   const handleTeamContextAction = useCallback(
     (entry: ContextMenuEntry<TeamContextActionId>) => {
       if (!resolvedTeamMenu) return;
-      const { item, revealed } = resolvedTeamMenu;
+      const { item } = resolvedTeamMenu;
       switch (entry.id) {
         case "team-copy":
-          void api.copyValue(item.preview_text || item.file_name || "", null).then(
-            () => {
-              const safeLabel =
-                item.marked_sensitive && !revealed
-                  ? "shielded team clip"
-                  : `"${item.file_name || "Team item"}"`;
-              showToast(`Copied ${safeLabel} (Team Inbox isolated)`);
-            },
-            () => showToast("Couldn't copy team clip"),
-          );
+          copyTeamInboxItem(item, entry.meta?.copyValue);
           break;
         case "team-save":
           if (!item.promoted_paste_id) {
@@ -1376,7 +1442,7 @@ export function QuickShelf({
         }
       }
     },
-    [resolvedTeamMenu, spacesEnabled, effectiveSpace, showToast, onRefresh],
+    [resolvedTeamMenu, spacesEnabled, effectiveSpace, copyTeamInboxItem, showToast, onRefresh],
   );
 
   // Complete Quick Shelf Keyboard Contract (CD-01 – CD-07, CD-10, CD-18)
@@ -1413,13 +1479,24 @@ export function QuickShelf({
         ) {
           return;
         }
+        const focusedRowId = resolveFocusedClipId(e.target, document.activeElement);
         if (activeTab === "team") {
           const target =
+            (focusedRowId
+              ? visibleTeamItems.find((entry) => entry.item.team_item_id === focusedRowId)
+              : undefined) ??
             visibleTeamItems.find((entry) => entry.item.team_item_id === focusedId) ??
             visibleTeamItems[0];
           if (target) {
             e.preventDefault();
             const cardEl = teamCardRefs.current.get(target.item.team_item_id) ?? null;
+            const restoreFocusEl =
+              e.target instanceof HTMLElement && cardEl?.contains(e.target)
+                ? e.target
+                : document.activeElement instanceof HTMLElement &&
+                    cardEl?.contains(document.activeElement)
+                  ? document.activeElement
+                  : cardEl;
             const anchor = cardEl
               ? anchorFromElementRect(cardEl.getBoundingClientRect())
               : drawerRef.current
@@ -1433,13 +1510,14 @@ export function QuickShelf({
               teamItemId: target.item.team_item_id,
               anchor,
               trigger: "keyboard",
-              restoreFocusEl: cardEl,
+              restoreFocusEl,
             });
           }
           return;
         }
 
         const resolved = resolveContextMenuTarget({
+          focusedId: focusedRowId,
           activeId: focusedId,
           selectedIds,
           visibleItems: targetPool,
@@ -1449,7 +1527,15 @@ export function QuickShelf({
           e.preventDefault();
           const cardEl =
             cardRefs.current.get(resolved.anchorItemId) ??
+            (focusedRowId ? cardRefs.current.get(focusedRowId) ?? null : null) ??
             (focusedId ? cardRefs.current.get(focusedId) ?? null : null);
+          const restoreFocusEl =
+            e.target instanceof HTMLElement && cardEl?.contains(e.target)
+              ? e.target
+              : document.activeElement instanceof HTMLElement &&
+                  cardEl?.contains(document.activeElement)
+                ? document.activeElement
+                : cardEl;
           const anchor = cardEl
             ? anchorFromElementRect(cardEl.getBoundingClientRect())
             : drawerRef.current
@@ -1466,7 +1552,7 @@ export function QuickShelf({
             preserveSelection: resolved.preserveSelection,
             anchor,
             trigger: "keyboard",
-            restoreFocusEl: cardEl,
+            restoreFocusEl,
           });
         }
         return;
@@ -1489,8 +1575,12 @@ export function QuickShelf({
       // Escalate to Main Split: ⌘O / Ctrl+O
       if (mod && !e.shiftKey && lower === "o") {
         e.preventDefault();
-        setQuickLookId(null);
-        onEscalateMain(focusedId ?? undefined);
+        if (activeTab === "team") {
+          escalateClipToMain(null);
+        } else {
+          const focusedClip = focusedId ? itemById.get(focusedId) ?? null : null;
+          escalateClipToMain(focusedClip);
+        }
         return;
       }
 
@@ -1683,6 +1773,7 @@ export function QuickShelf({
           const nextTeam = visibleTeamItems[nextIdx];
           if (nextTeam) {
             setFocusedId(nextTeam.item.team_item_id);
+            teamCardRefs.current.get(nextTeam.item.team_item_id)?.focus({ preventScroll: false });
           }
           return;
         }
@@ -1694,6 +1785,7 @@ export function QuickShelf({
         const nextCard = visiblePersonalCards[nextIdx];
         if (nextCard) {
           setFocusedId(nextCard.id);
+          cardRefs.current.get(nextCard.id)?.focus({ preventScroll: false });
           if (e.shiftKey) {
             setSelectedIds((prev) => (prev.includes(nextCard.id) ? prev : [...prev, nextCard.id]));
           }
@@ -1707,14 +1799,7 @@ export function QuickShelf({
           const found = visibleTeamItems.find((t) => t.item.team_item_id === focusedId);
           if (found) {
             e.preventDefault();
-            void api.copyValue(found.item.preview_text || found.item.file_name || "", null);
-            const shielded =
-              found.item.marked_sensitive && !revealedTeamIds[found.item.team_item_id];
-            showToast(
-              shielded
-                ? "Copied shielded team clip (Team Inbox isolated)"
-                : `Copied "${found.item.file_name || "Team clip"}" (Team Inbox isolated)`,
-            );
+            copyTeamInboxItem(found.item);
           }
           return;
         }
@@ -1790,7 +1875,8 @@ export function QuickShelf({
     deviceById,
     cycleSpace,
     onSwitchToStack,
-    onEscalateMain,
+    escalateClipToMain,
+    copyTeamInboxItem,
     handleShareToTeam,
     handleLoadSelectionToStack,
     selectTab,
@@ -2177,8 +2263,8 @@ export function QuickShelf({
             onPasteItem(it, { plainTextOnly: false, autoPaste: true });
           }}
           onInspectInMain={(id) => {
-            setQuickLookId(null);
-            onEscalateMain(id);
+            const target = itemById.get(id) ?? null;
+            escalateClipToMain(target, target ? undefined : id);
           }}
           onCopyOcr={(text) => {
             void api.copyValue(text, null);
@@ -2649,6 +2735,7 @@ export function QuickShelf({
                 return (
                   <article
                     key={item.team_item_id}
+                    data-clip-id={item.team_item_id}
                     ref={(node) => {
                       if (node) teamCardRefs.current.set(item.team_item_id, node);
                       else teamCardRefs.current.delete(item.team_item_id);
@@ -2657,6 +2744,7 @@ export function QuickShelf({
                     className={`qs-card${focusedId === item.team_item_id ? " focused" : ""}${
                       isCtxTarget ? " ctx-target" : ""
                     }`}
+                    onFocus={() => setFocusedId(item.team_item_id)}
                     onMouseEnter={() => {
                       if (!clipCtxMenu && !teamCtxMenu) setFocusedId(item.team_item_id);
                     }}
@@ -2667,12 +2755,7 @@ export function QuickShelf({
                         return;
                       }
                       setFocusedId(item.team_item_id);
-                      void api.copyValue(item.preview_text || item.file_name || "", null);
-                      showToast(
-                        isShieldedPreview
-                          ? "Copied shielded team clip (Team Inbox isolated)"
-                          : `Copied "${item.file_name || "Team item"}" (Team Inbox isolated)`,
-                      );
+                      copyTeamInboxItem(item);
                     }}
                   >
                     <div className="qs-card-hairline" style={{ background: "var(--sig-cyan)" }} />
@@ -2815,6 +2898,7 @@ export function QuickShelf({
               return (
                 <article
                   key={item.id}
+                  data-clip-id={item.id}
                   ref={(node) => {
                     if (node) cardRefs.current.set(item.id, node);
                     else cardRefs.current.delete(item.id);
@@ -2824,6 +2908,7 @@ export function QuickShelf({
                     isSelected ? " selected" : ""
                   }${isCtxTarget ? " ctx-target" : ""}`}
                   draggable
+                  onFocus={() => setFocusedId(item.id)}
                   onDragStart={(e) => handleCardDragStart(e, item)}
                   onDragEnd={handleCardDragEnd}
                   onMouseEnter={() => {
@@ -3060,10 +3145,22 @@ export function QuickShelf({
         ) : (
           <footer className="qs-row3">
             <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ink-2)", minWidth: 0 }}>
-              {toastMsg ? (
-                <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
-                  {toastMsg}
-                </span>
+              {toast ? (
+                <>
+                  <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
+                    {!privacyVeil && toast.detail ? `${toast.title} · ${toast.detail}` : toast.title}
+                  </span>
+                  {!privacyVeil && toast.actionLabel && toast.onAction && (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      style={{ height: 18, padding: "0 6px", fontSize: 9.5, flexShrink: 0 }}
+                      onClick={toast.onAction}
+                    >
+                      {toast.actionLabel}
+                    </button>
+                  )}
+                </>
               ) : activeDeviceObj && !activeDeviceObj.online ? (
                 <>
                   <span className="dot off" aria-hidden="true" />
@@ -3089,7 +3186,14 @@ export function QuickShelf({
               type="button"
               className="btn xs"
               title={`Open in Main Split (${modSymbol}O)`}
-              onClick={() => onEscalateMain(focusedId ?? undefined)}
+              onClick={() => {
+                if (activeTab === "team") {
+                  escalateClipToMain(null);
+                } else {
+                  const focusedClip = focusedId ? itemById.get(focusedId) ?? null : null;
+                  escalateClipToMain(focusedClip);
+                }
+              }}
             >
               <ArrowUpRightIcon size={11} />
               <span>Main</span>
