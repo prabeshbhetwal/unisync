@@ -44,7 +44,15 @@ private struct InboxDelivery: Decodable, Identifiable {
     }
 
     func arguments(for entry: InboxEntry) -> [String: Any] {
-        ["dispatchId": id, "itemId": entry.id]
+        ["dispatchId": id, "teamId": teamId, "itemId": entry.id]
+    }
+
+    var offerArguments: [String: Any] {
+        ["dispatchId": id, "teamId": teamId, "offeredAt": Int64(time)]
+    }
+
+    func matches(_ other: InboxDelivery) -> Bool {
+        id == other.id && teamId == other.teamId && time == other.time
     }
 }
 
@@ -52,6 +60,7 @@ private struct InboxSnapshot: Decodable {
     var offers: [InboxDelivery]?
     var bundles: [InboxDelivery]?
     var history: [InboxDelivery]?
+    var canPromote: Bool?
 
     var teams: [InboxDelivery] {
         var seen = Set<String>()
@@ -65,6 +74,15 @@ private struct InboxDetail: Identifiable {
     let content: [String: Any]
     let image: UIImage?
     var id: String { entry.id }
+
+    nonisolated static func clipboardImage(_ encoded: String) -> (data: Data, type: String)? {
+        guard let bytes = Data(base64Encoded: encoded),
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              CGImageSourceGetCount(source) > 0,
+              let type = CGImageSourceGetType(source),
+              UTType(type as String)?.conforms(to: .image) == true else { return nil }
+        return (bytes, type as String)
+    }
 
     // ImageIO downsamples while decoding, even when the sender supplied no thumbnail.
     nonisolated static func preview(_ encoded: String) -> UIImage? {
@@ -117,7 +135,8 @@ struct TeamInboxView: View {
                 if failed {
                     Label("Couldn’t refresh your inbox. Try again.", systemImage: "exclamationmark.circle")
                         .foregroundStyle(.secondary)
-                } else if history {
+                }
+                if history {
                     pastTransfers
                 } else {
                     inbox
@@ -134,8 +153,10 @@ struct TeamInboxView: View {
             loading = true
             revision += 1
         }
+        .onChange(of: store.workspaceSummary) { revision += 1 }
         .onChange(of: phase) {
             if phase != .active {
+                action?.cancel()
                 detail = nil
                 inspected = nil
                 saveBundle = nil
@@ -148,13 +169,18 @@ struct TeamInboxView: View {
         .task(id: revision) {
             while !Task.isCancelled && phase == .active {
                 await load()
-                do { try await Task.sleep(for: .seconds(8)) } catch { break }
+                let expiry = ((snapshot.offers ?? []) + (snapshot.bundles ?? [])).compactMap(\.expires).min()
+                let remaining = expiry.map { $0 / 1000 - Date().timeIntervalSince1970 } ?? 30
+                let interval = failed || detail != nil || inspected != nil ? 8.0 : 30.0
+                do { try await Task.sleep(for: .seconds(max(1, min(interval, remaining)))) } catch { break }
             }
         }
         .sheet(item: $detail) { shown in
-            inspector(shown)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+            if let current = detail, current.id == shown.id, phase == .active {
+                inspector(current)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
         .alert("Save all to Personal?", isPresented: Binding(
             get: { saveBundle != nil }, set: { if !$0 { saveBundle = nil } }
@@ -208,19 +234,20 @@ struct TeamInboxView: View {
     @ViewBuilder private var inbox: some View {
         let offers = visible(snapshot.offers)
         let bundles = visible(snapshot.bundles)
-        if offers.isEmpty && bundles.isEmpty && !loading {
+        if offers.isEmpty && bundles.isEmpty && !loading && !failed {
             ContentUnavailableView("You’re all caught up", systemImage: "tray",
                 description: Text("Items your teammates send to this device will appear here."))
         }
         if !offers.isEmpty {
             Text("Awaiting your decision · \(offers.count)").font(.headline)
             ForEach(offers) { offer in
-                let revealed = inspected?.id == offer.id
+                let revealed = inspected?.matches(offer) == true
                 InboxOfferCard(offer: revealed ? (inspected ?? offer) : offer, revealed: revealed) {
                     inspect(offer)
                 } respond: { ids in
                     respond(offer, ids: ids)
                 }
+                .id("\(offer.teamId)-\(offer.id)-\(Int64(offer.time))")
                 .disabled(busy)
             }
         }
@@ -266,7 +293,7 @@ struct TeamInboxView: View {
                             }
                         }
                         let unsaved = delivery.entries.filter { $0.saved != true }
-                        if unsaved.count > 1 && !unsaved.contains(where: \.sensitive) {
+                        if snapshot.canPromote == true && unsaved.count > 1 && !unsaved.contains(where: \.sensitive) {
                             Button("Save all to Personal") { saveBundle = delivery }
                                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
                         }
@@ -279,7 +306,7 @@ struct TeamInboxView: View {
 
     @ViewBuilder private var pastTransfers: some View {
         let records = visible(snapshot.history)
-        if records.isEmpty && !loading {
+        if records.isEmpty && !loading && !failed {
             ContentUnavailableView("No transfers yet", systemImage: "clock")
         }
         ForEach(records) { delivery in
@@ -313,6 +340,9 @@ struct TeamInboxView: View {
                 }
                 InboxDeliveryHeader(delivery: shown.delivery)
                 if entry.sensitive { UniSyncPill(text: "Sensitive item", symbol: "lock.shield", variant: .status("attention")) }
+                if let note = shown.content["note"] as? String, !note.isEmpty {
+                    Text(verbatim: note).font(.subheadline)
+                }
                 if let image = shown.image {
                     Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 360)
                         .accessibilityLabel("Shared image")
@@ -333,15 +363,20 @@ struct TeamInboxView: View {
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                 }
-                Button(entry.saved == true ? "Saved to Personal" : "Save to Personal") { confirmSave = true }
-                    .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
-                    .disabled(entry.saved == true)
-                    .alert("Save to Personal?", isPresented: $confirmSave) {
-                        Button("Save") { save(shown.delivery, entries: [entry]) }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("This item will enter your personal history and may sync to paired devices.")
-                    }
+                if entry.saved != true && snapshot.canPromote != true {
+                    Text("Personal is unavailable in this Space or on this device.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Button(entry.saved == true ? "Saved" : "Save to Personal") { confirmSave = true }
+                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
+                        .disabled(entry.saved == true)
+                        .alert("Save to Personal?", isPresented: $confirmSave) {
+                            Button("Save") { save(shown.delivery, entries: [entry]) }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("This item will enter your personal history and may sync to paired devices.")
+                        }
+                }
                 Button("Dismiss from inbox", role: .destructive) { confirmDismiss = true }
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .alert("Dismiss from inbox?", isPresented: $confirmDismiss) {
@@ -377,17 +412,34 @@ struct TeamInboxView: View {
             let value = try await MobileWorkspace.request(history ? "inbox.history" : "inbox.list")
             guard !Task.isCancelled, generation == revision, !busy, phase == .active else { return }
             snapshot = try JSONDecoder().decode(InboxSnapshot.self, from: JSONSerialization.data(withJSONObject: value))
-            if let inspected, snapshot.offers?.contains(where: { $0.id == inspected.id }) != true { self.inspected = nil }
-            if let detail, snapshot.bundles?.contains(where: { $0.entries.contains(where: { $0.id == detail.id }) }) != true {
-                self.detail = nil
+            if let inspected, snapshot.offers?.contains(where: { $0.matches(inspected) }) != true {
+                self.inspected = nil
+            }
+            if let shown = detail {
+                if let delivery = snapshot.bundles?.first(where: { $0.matches(shown.delivery) }),
+                   let entry = delivery.entries.first(where: { $0.id == shown.id && $0.sensitive == shown.entry.sensitive }) {
+                    detail = InboxDetail(delivery: delivery, entry: entry, content: shown.content, image: shown.image)
+                } else {
+                    detail = nil
+                    confirmDismiss = false
+                    confirmSave = false
+                }
+            }
+            if snapshot.canPromote != true {
+                saveBundle = nil
+                confirmSave = false
             }
             failed = false
         } catch {
             guard !Task.isCancelled, generation == revision else { return }
             failed = true
-            snapshot = InboxSnapshot()
+            // Retain redacted rows through a refresh error, but close sensitive inspections
+            // when the current membership cannot be verified.
             detail = nil
             inspected = nil
+            saveBundle = nil
+            confirmSave = false
+            confirmDismiss = false
         }
         loading = false
     }
@@ -397,7 +449,11 @@ struct TeamInboxView: View {
         busy = true
         actionError = nil
         action = Task { @MainActor in
-            defer { busy = false; revision += 1 }
+            defer {
+                busy = false
+                revision += 1
+                if phase == .active { store.refresh() }
+            }
             do { try await work() }
             catch is CancellationError { return }
             catch {
@@ -411,7 +467,9 @@ struct TeamInboxView: View {
     private func inspect(_ offer: InboxDelivery) {
         if inspected?.id == offer.id { inspected = nil; return }
         perform {
-            let data = try await MobileWorkspace.request("inbox.inspectOffer", ["dispatchId": offer.id, "reveal": true])
+            var args = offer.offerArguments
+            args["reveal"] = true
+            let data = try await MobileWorkspace.request("inbox.inspectOffer", args)
             try Task.checkCancellation()
             if phase == .active {
                 inspected = try JSONDecoder().decode(InboxDelivery.self, from: JSONSerialization.data(withJSONObject: data))
@@ -421,9 +479,10 @@ struct TeamInboxView: View {
 
     private func respond(_ offer: InboxDelivery, ids: [String]?) {
         perform {
-            _ = try await MobileWorkspace.request("inbox.respond", [
-                "dispatchId": offer.id, "action": ids == nil ? "decline" : "accept", "itemIds": ids ?? [],
-            ])
+            var args = offer.offerArguments
+            args["action"] = ids == nil ? "decline" : "accept"
+            args["itemIds"] = ids ?? []
+            _ = try await MobileWorkspace.request("inbox.respond", args)
             inspected = nil
             store.showToast(ids == nil ? "Offer declined" : "Accepted. Items appear here after verification.")
         }
@@ -433,28 +492,37 @@ struct TeamInboxView: View {
         perform {
             var args = delivery.arguments(for: entry)
             args["reveal"] = entry.sensitive
-            let content = try await MobileWorkspace.request("inbox.view", args)
+            var content = try await MobileWorkspace.request("inbox.view", args)
             var image: UIImage?
             if let encoded = content["image"] as? String {
                 image = await Task.detached(priority: .userInitiated) { InboxDetail.preview(encoded) }.value
+                content["image"] = true // Keep the preview without retaining the full encoded data.
             }
             try Task.checkCancellation()
             guard phase == .active else { return }
+            snapshot.canPromote = content["canPromote"] as? Bool
             detail = InboxDetail(delivery: delivery, entry: entry, content: content, image: image)
         }
     }
 
     private func save(_ delivery: InboxDelivery, entries: [InboxEntry]) {
+        guard snapshot.canPromote == true else { return }
         perform {
+            var missing = false
             for entry in entries {
+                try Task.checkCancellation()
                 var args = delivery.arguments(for: entry)
                 args["consent"] = true
                 args["reveal"] = entry.sensitive
-                _ = try await MobileWorkspace.request("inbox.promote", args)
+                let result = try await MobileWorkspace.request("inbox.promote", args)
+                if result["attachmentAvailable"] as? Bool == false { missing = true }
             }
             detail = nil
-            store.refresh()
-            store.showToast("Saved to Personal", kind: .success)
+            if missing {
+                store.showToast("Saved to Personal. Some attachments are unavailable.", symbol: "exclamationmark.circle", kind: .warning)
+            } else {
+                store.showToast("Saved to Personal", kind: .success)
+            }
         }
     }
 
@@ -464,19 +532,33 @@ struct TeamInboxView: View {
             args["consent"] = true
             args["reveal"] = shown.entry.sensitive
             let content = try await MobileWorkspace.request("inbox.copy", args)
-            try Task.checkCancellation()
-            guard phase == .active, detail?.id == shown.id else { return }
+            let payload: (data: Data, type: String)?
             if let text = content["text"] as? String, !text.isEmpty {
-                store.writeLocalText(text)
-            } else if let encoded = content["image"] as? String, let bytes = Data(base64Encoded: encoded),
-                      let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-                      let type = CGImageSourceGetType(source), UTType(type as String)?.conforms(to: .image) == true {
-                UIPasteboard.general.setItems([[type as String: bytes, "com.unisync.origin": Data([1])]], options: [.localOnly: true])
-                store.showToast("Copied image", kind: .success)
+                payload = (Data(text.utf8), UTType.utf8PlainText.identifier)
+            } else if let encoded = content["image"] as? String {
+                payload = await Task.detached(priority: .userInitiated) {
+                    InboxDetail.clipboardImage(encoded)
+                }.value
+                guard detail?.id == shown.id, phase == .active else { return }
+                args["checkOnly"] = true
+                let recheck = try await MobileWorkspace.request("inbox.copy", args)
+                guard recheck["allowed"] as? Bool == true else { return }
             } else {
+                payload = nil
+            }
+            try Task.checkCancellation()
+            guard phase == .active, detail?.id == shown.id,
+                  detail?.delivery.matches(shown.delivery) == true else { return }
+            guard let payload else {
                 actionError = "This item can’t be copied on this device."
                 return
             }
+            if let expires = shown.delivery.expires, expires <= Date().timeIntervalSince1970 * 1000 {
+                detail = nil
+                return
+            }
+            store.writeInboxClipboard(payload.data, typeIdentifier: payload.type, sensitive: shown.entry.sensitive)
+            store.showToast(shown.entry.sensitive ? "Copied for one minute" : "Copied", kind: .success)
             detail = nil
         }
     }
@@ -504,6 +586,7 @@ private struct InboxDeliveryHeader: View {
 
 private struct InboxOfferCard: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
     let offer: InboxDelivery
     let revealed: Bool
     let inspect: () -> Void
@@ -537,7 +620,7 @@ private struct InboxOfferCard: View {
                     Button(offer.entries.count == 1 ? "Accept" : "Accept \(ids.count) of \(offer.entries.count)") {
                         respond(ids)
                     }
-                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, fullWidth: true))
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: appearance.effectiveScheme(for: scheme), fullWidth: true))
                     .disabled(ids.isEmpty)
                 }
             }
