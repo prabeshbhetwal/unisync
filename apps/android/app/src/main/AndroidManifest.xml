@@ -51,6 +51,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/workspace_shortcuts" />
         </activity>
 
         <!-- Layer 1: Android Share Sheet Ingress (Text, URL, Image, Single & Multi-File) -->

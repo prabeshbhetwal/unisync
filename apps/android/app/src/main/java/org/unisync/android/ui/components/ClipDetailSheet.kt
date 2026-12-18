@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,8 +54,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.ImageText
 import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.DetectedEntityKind
@@ -111,6 +114,51 @@ private fun CopyChipRow(label: String, value: String, onCopy: (String) -> Unit) 
     }
 }
 
+private enum class ExtractionState { IDLE, RUNNING, EMPTY, FAILED }
+
+@Composable
+private fun ExtractImageText(item: PasteItem, onExtracted: (String) -> Unit) {
+    val context = LocalContext.current
+    val c = UniSyncTheme.colors
+    var state by remember(item.id) { mutableStateOf(ExtractionState.IDLE) }
+    val running = state == ExtractionState.RUNNING
+    if (running) {
+        // Leaving the sheet, switching clips or receiving synced text cancels this request.
+        LaunchedEffect(item.id) {
+            try {
+                val result = ImageText.extract(context, item)
+                if (result.isNullOrBlank()) state = ExtractionState.EMPTY else onExtracted(result)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                state = ExtractionState.FAILED
+            } catch (_: UnsatisfiedLinkError) {
+                state = ExtractionState.FAILED
+            }
+        }
+    }
+    OutlinedButton(
+        onClick = { state = ExtractionState.RUNNING },
+        enabled = !running,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = CircleShape
+    ) {
+        Icon(UniSyncIcons.Ocr, null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.size(8.dp))
+        Text(if (running) "Extracting text…" else "Extract text")
+    }
+    when (state) {
+        ExtractionState.IDLE -> Text(
+            "English recognition runs on this device. Extracted text syncs with the image.",
+            style = UniSyncCaption,
+            color = c.text.secondary
+        )
+        ExtractionState.EMPTY -> Text("No text found.", style = UniSyncCaption, color = c.text.secondary)
+        ExtractionState.FAILED -> Text("Couldn’t extract text. Try again.", style = UniSyncCaption, color = c.status.danger.fg)
+        else -> Unit
+    }
+}
+
 @Composable
 private fun DetailBody(
     item: PasteItem,
@@ -119,6 +167,7 @@ private fun DetailBody(
     editing: Boolean,
     draft: String,
     onDraftChange: (String) -> Unit,
+    onViewImage: (() -> Unit) -> Unit,
     onCopyValue: (String) -> Unit
 ) {
     val c = UniSyncTheme.colors
@@ -185,6 +234,7 @@ private fun DetailBody(
 
         ClipKind.IMAGE -> {
             val fullImage = rememberFullImageBitmap(context, item)
+            var viewing by remember(item.id) { mutableStateOf(false) }
             val shape = RoundedCornerShape(12.dp)
             val checkerLight = c.surface.overlay
             val checkerDark = c.surface.raised
@@ -219,7 +269,11 @@ private fun DetailBody(
                         modifier = Modifier
                             .fillMaxSize()
                             .heightIn(min = 180.dp, max = 320.dp)
+                            .clickable(onClickLabel = "View full screen") { onViewImage { viewing = true } }
                     )
+                    if (viewing) {
+                        ClipImageViewer(fullImage, item.fileName) { viewing = false }
+                    }
                 } else {
                     Icon(UniSyncIcons.TypeImage, null, tint = c.contentType.image, modifier = Modifier.size(56.dp))
                 }
@@ -234,13 +288,18 @@ private fun DetailBody(
                     color = c.text.secondary,
                     modifier = Modifier.weight(1f)
                 )
+                if (fullImage != null) {
+                    TextButton(onClick = { onViewImage { viewing = true } }) { Text("Zoom") }
+                }
                 if (item.blobCached) {
                     UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
                 } else {
                     UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
-            if (!item.ocrText.isNullOrBlank()) {
+            var extractedText by remember(item.id, item.ocrText) { mutableStateOf<String?>(null) }
+            val imageText = item.ocrText?.takeIf { it.isNotBlank() } ?: extractedText
+            if (!imageText.isNullOrBlank()) {
                 UniSyncCard(modifier = Modifier.fillMaxWidth(), containerColor = c.surface.raised) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -248,20 +307,20 @@ private fun DetailBody(
                     ) {
                         Icon(UniSyncIcons.Ocr, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
                         Text(
-                            "Extracted text",
+                            "Image text",
                             style = MaterialTheme.typography.titleSmall,
                             color = c.text.primary,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
-                            onClick = { onCopyValue(item.ocrText) },
+                            onClick = { onCopyValue(imageText) },
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) { Text("Copy text", color = c.accent.fg) }
                     }
-                    SelectionContainer {
-                        Text(item.ocrText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
-                    }
+                    Text(imageText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
                 }
+            } else {
+                ExtractImageText(item) { extractedText = it }
             }
         }
 
@@ -367,6 +426,8 @@ fun ClipDetailSheet(
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
     onSaveEdit: (String) -> Unit,
+    onUpdateTags: (List<String>) -> Unit,
+    onViewImage: (() -> Unit) -> Unit,
     attachmentRequest: AttachmentRequest?,
     onRequestAttachment: (AttachmentRequest) -> Unit,
     onCopyValue: (String) -> Unit,
@@ -376,31 +437,32 @@ fun ClipDetailSheet(
     receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
     onOpenReceipts: (() -> Unit)? = null,
     onCopyCleanUrl: (() -> Unit)? = null,
-    onRaiseDownloadLimit: (() -> Unit)? = null
+    onRaiseDownloadLimit: (() -> Unit)? = null,
+    workspaceActions: @Composable () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val kind = item.kind()
     val editable = kind == ClipKind.TEXT || kind == ClipKind.CODE || kind == ClipKind.RICH || kind == ClipKind.URL
     val supportsPlainCopy = !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
-    var editing by remember { mutableStateOf(false) }
+    var editing by remember(item.id, item.updatedMs) { mutableStateOf(false) }
+    val needsFullText = remember(item.id, item.updatedMs) {
+        !item.isAttachment && item.totalSizeBytes > item.previewText.encodeToByteArray().size
+    }
+    var fullTextReady by remember(item.id, item.updatedMs) { mutableStateOf(!needsFullText) }
     var fullText by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
     var draft by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
 
     LaunchedEffect(item.id, item.updatedMs) {
-        if (!item.isAttachment) {
-            val previewBytes = item.previewText.encodeToByteArray().size.toLong()
-            if (item.totalSizeBytes > previewBytes) {
-                val hydrated = withContext(Dispatchers.IO) {
-                    runCatching { UniSyncBridge.itemText(item.id)?.text }.getOrNull()
-                }
-                if (!hydrated.isNullOrEmpty()) {
-                    fullText = hydrated
-                    if (!editing) {
-                        draft = hydrated
-                    }
-                }
+        if (needsFullText) {
+            val hydrated = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.itemText(item.id)?.text }.getOrNull()
+            }
+            if (!hydrated.isNullOrEmpty()) {
+                fullText = hydrated
+                draft = hydrated
+                fullTextReady = true
             }
         }
     }
@@ -453,8 +515,14 @@ fun ClipDetailSheet(
                 editing = editing,
                 draft = draft,
                 onDraftChange = { draft = it },
+                onViewImage = onViewImage,
                 onCopyValue = onCopyValue
             )
+
+            if (!editing) {
+                org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
+                FlowRow { workspaceActions() }
+            }
 
             item.detectedEntities
                 .filter { it.kind == DetectedEntityKind.JWT }
@@ -465,14 +533,8 @@ fun ClipDetailSheet(
                 onActivate = onActivateEntity
             )
 
-            if (item.tags.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(UniSyncIcons.Tag, null, tint = c.text.tertiary, modifier = Modifier.size(16.dp))
-                    item.tags.forEach { UniSyncPill(it, uppercase = false) }
-                }
+            if (!editing) {
+                ClipTags(item, onUpdateTags)
             }
 
             if (editing) {
@@ -580,6 +642,7 @@ fun ClipDetailSheet(
                     } else if (editable) {
                         OutlinedButton(
                             onClick = { editing = true },
+                            enabled = fullTextReady,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp),
@@ -665,6 +728,43 @@ fun ClipDetailSheet(
                 }
             }
             Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+internal fun parseClipTags(draft: String): List<String> =
+    draft.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClipTags(item: PasteItem, onUpdateTags: (List<String>) -> Unit) {
+    // Keep the draft on failure. A successful write refreshes the current tags.
+    var draft by remember(item.id, item.tags) { mutableStateOf<String?>(null) }
+    val text = draft
+    if (text == null) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item.tags.forEach { UniSyncPill(it, uppercase = false, modifier = Modifier.align(Alignment.CenterVertically)) }
+            TextButton(onClick = { draft = item.tags.joinToString(", ") }) {
+                Icon(UniSyncIcons.Tag, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.size(6.dp))
+                Text(if (item.tags.isEmpty()) "Add tags" else "Edit tags")
+            }
+        }
+    } else {
+        OutlinedTextField(
+            value = text,
+            onValueChange = { draft = it },
+            singleLine = true,
+            label = { Text("Comma-separated tags") },
+            colors = uniSyncFieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        val tags = parseClipTags(text)
+        Row {
+            TextButton(onClick = { draft = null }) { Text("Cancel") }
+            TextButton(enabled = tags != item.tags, onClick = { onUpdateTags(tags) }) {
+                Text(if (tags.isEmpty()) "Remove all tags" else "Save tags")
+            }
         }
     }
 }

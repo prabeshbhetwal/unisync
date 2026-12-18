@@ -5,6 +5,7 @@ import UIKit
 final class ShareViewController: UIViewController {
     private let model = ShareExtensionModel()
     private let appearance = UniSyncAppearance()
+    private var finishing = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -35,16 +36,29 @@ final class ShareViewController: UIViewController {
     }
 
     private func cancelExtension() {
-        model.cancelAndCleanup()
-        extensionContext?.cancelRequest(withError: NSError(
-            domain: NSCocoaErrorDomain,
-            code: NSUserCancelledError,
-            userInfo: [NSLocalizedDescriptionKey: "Cancelled sharing to UniSync."]
-        ))
+        guard !finishing else { return }
+        finishing = true
+        let delivery = model.cancelAndCleanup()
+        Task {
+            // The host can suspend us immediately after cancelRequest. Release the profile first.
+            await delivery?.value
+            extensionContext?.cancelRequest(withError: NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSUserCancelledError,
+                userInfo: [NSLocalizedDescriptionKey: "Cancelled sharing to UniSync."]
+            ))
+        }
     }
 
     private func completeExtension() {
+        guard !finishing else { return }
+        finishing = true
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if !finishing && (isBeingDismissed || isMovingFromParent) { model.cancelAndCleanup() }
     }
 }
 
@@ -104,7 +118,8 @@ final class ShareExtensionModel: ObservableObject {
     @Published private(set) var items: [SharedAttachmentItem] = []
     @Published private(set) var snapshot: SharedRuntimeSnapshot?
     @Published var destination: SharedDestination = .clipboard
-    @Published var selectedPeerID: String?
+    @Published var selectedPeerIDs: [String] = []
+    @Published private(set) var hasExplicitPeerSelection = false
     @Published var note = ""
     @Published var tags: [String] = []
     @Published var tagDraft = ""
@@ -117,13 +132,46 @@ final class ShareExtensionModel: ObservableObject {
         cleanupGuard = StagingCleanupGuard(entryID: entryID)
     }
 
-    var canSendToPeer: Bool {
-        guard let peers = snapshot?.peers, !peers.isEmpty else { return false }
-        return items.contains { $0.relativePath != nil }
+    var availablePeers: [SharedPeerSummary] {
+        snapshot?.peers ?? []
     }
 
-    var selectedPeer: SharedPeerSummary? {
-        snapshot?.peers.first { $0.deviceId == selectedPeerID }
+    var isSaving: Bool {
+        if case .sending = phase { return destination == .directTransfer }
+        return false
+    }
+
+    var canSendToPeer: Bool {
+        guard !availablePeers.isEmpty else { return false }
+        return !items.isEmpty && items.allSatisfy { $0.relativePath != nil }
+    }
+
+    var selectedPeers: [SharedPeerSummary] {
+        let peersByID = Dictionary(availablePeers.map { ($0.deviceId, $0) }, uniquingKeysWith: { first, _ in first })
+        return selectedPeerIDs.compactMap { peersByID[$0] }
+    }
+
+    var allPeersSelected: Bool {
+        !availablePeers.isEmpty && selectedPeers.count == availablePeers.count
+    }
+
+    func isPeerSelected(_ peerID: String) -> Bool {
+        selectedPeerIDs.contains(peerID)
+    }
+
+    func togglePeerSelection(_ peerID: String) {
+        hasExplicitPeerSelection = true
+        selectedPeerIDs = SendRecipientSelection.toggle(selectedPeerIDs, peerId: peerID)
+    }
+
+    func selectAllPeers() {
+        hasExplicitPeerSelection = true
+        selectedPeerIDs = availablePeers.map(\.deviceId)
+    }
+
+    func clearPeerSelection() {
+        hasExplicitPeerSelection = true
+        selectedPeerIDs = []
     }
 
     var totalBytes: Int64 {
@@ -146,9 +194,16 @@ final class ShareExtensionModel: ObservableObject {
             SharedImportQueue.loadRuntimeSnapshot()
         }.value
         snapshot = loadedSnapshot
-        if selectedPeerID == nil {
-            selectedPeerID = loadedSnapshot?.peers.first(where: \.online)?.deviceId
-                ?? loadedSnapshot?.peers.first?.deviceId
+        let loadedPeers = loadedSnapshot?.peers ?? []
+        if !hasExplicitPeerSelection && selectedPeerIDs.isEmpty {
+            if let initialPeerID = loadedPeers.first(where: \.online)?.deviceId ?? loadedPeers.first?.deviceId {
+                selectedPeerIDs = [initialPeerID]
+            }
+        } else {
+            selectedPeerIDs = SendRecipientSelection.reconcile(
+                selectedPeerIDs,
+                validPeerIds: loadedPeers.map(\.deviceId)
+            )
         }
 
         do {
@@ -179,18 +234,25 @@ final class ShareExtensionModel: ObservableObject {
         tags.removeAll { $0 == value }
     }
 
-    func cancelAndCleanup() {
+    @discardableResult
+    func cancelAndCleanup() -> Task<Void, Never>? {
         activeDeliveryTask?.cancel()
-        activeDeliveryTask = nil
         cleanupGuard.discardNow()
+        return activeDeliveryTask
     }
 
     func commitAndAttemptDelivery() {
         guard case .ready = phase, !items.isEmpty else { return }
 
-        let chosenDestination: SharedDestination = (destination == .directTransfer && canSendToPeer && selectedPeer != nil)
-            ? .directTransfer : .clipboard
-        let peer = chosenDestination == .directTransfer ? selectedPeer : nil
+        let chosenRecipients = selectedPeers.map { SharedTransferRecipient(deviceId: $0.deviceId, name: $0.name) }
+        let chosenDestination = destination
+        if chosenDestination == .directTransfer {
+            guard canSendToPeer, !chosenRecipients.isEmpty, chosenRecipients.count == selectedPeerIDs.count else {
+                phase = .failed("Select the files and recipient devices again.")
+                return
+            }
+        }
+        let entryRecipients = chosenDestination == .directTransfer ? chosenRecipients : []
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedName = UniSyncSharedContainer.sharedDefaults()
             .string(forKey: "unisync.deviceName")?
@@ -201,8 +263,8 @@ final class ShareExtensionModel: ObservableObject {
             id: entryID,
             createdAt: Date(),
             destination: chosenDestination,
-            targetPeerId: peer?.deviceId,
-            targetPeerName: peer?.name,
+            targetRecipients: entryRecipients,
+            requiresSendConfirmation: chosenDestination == .directTransfer,
             note: cleanNote.isEmpty ? nil : cleanNote,
             tags: chosenDestination == .clipboard ? tags : [],
             items: items,
@@ -210,14 +272,17 @@ final class ShareExtensionModel: ObservableObject {
         )
 
         phase = .sending("Saving to UniSync…")
-        activeDeliveryTask = Task { [weak self] in
-            guard let self else { return }
+        // The writer owns cleanup from this point, even if dismissal races the detached write.
+        cleanupGuard.markCommitted()
+        activeDeliveryTask = Task { [self] in
+            defer { activeDeliveryTask = nil }
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try SharedImportQueue.enqueue(entry)
                 }.value
-                self.cleanupGuard.markCommitted()
             } catch {
+                SharedImportQueue.discardStagingDirectory(for: entry.id)
+                guard !Task.isCancelled else { return }
                 let feedback = UINotificationFeedbackGenerator()
                 feedback.notificationOccurred(.error)
                 self.phase = .failed("Could not save shared content to the queue: \(error.localizedDescription)")
@@ -226,7 +291,17 @@ final class ShareExtensionModel: ObservableObject {
 
             guard !Task.isCancelled else { return }
 
-            let outcome = await self.attemptDirectExtensionDelivery(entry: entry, deviceName: deviceName)
+            // Direct transfers can outlive the extension. Only the host may start a file offer.
+            if entry.destination == .directTransfer {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                self.phase = .finished(.queued(
+                    title: "Queued for \(entry.recipientSummaryLabel ?? "your devices")",
+                    detail: "Open File Transfers in UniSync to review the recipients and send."
+                ))
+                return
+            }
+
+            let outcome = await self.attemptClipboardDelivery(entry: entry, deviceName: deviceName)
             guard !Task.isCancelled else { return }
 
             let feedback = UINotificationFeedbackGenerator()
@@ -245,7 +320,7 @@ final class ShareExtensionModel: ObservableObject {
     /// Never mutates the profile concurrently with the host app, never creates a conflicting identity before
     /// pre-upgrade migration, always stops the engine and releases `instance.lock` before returning, and
     /// truthfully reports `Queued` whenever no owner lock or reachable peer is available.
-    private func attemptDirectExtensionDelivery(
+    private func attemptClipboardDelivery(
         entry: SharedQueueEntry,
         deviceName: String
     ) async -> ShareOutcomeKind {
@@ -265,7 +340,7 @@ final class ShareExtensionModel: ObservableObject {
 
         phase = .sending("Connecting to your Circle…")
 
-        return await Task.detached(priority: .userInitiated) {
+        let delivery = Task.detached(priority: .userInitiated) {
             // Retry briefly in case the host app was just minimized and is finishing releasing ownership.
             var acquiredLock: DataDirOwnerLock?
             for attempt in 0..<6 {
@@ -291,6 +366,8 @@ final class ShareExtensionModel: ObservableObject {
             }
 
             let bridge = UniSyncIOSBridge.shared
+            // The host retries for 4.75s. Reserve time for Rust's 2s runtime shutdown.
+            let deadline = ContinuousClock.now + .milliseconds(2500)
             var engineStarted = false
             defer {
                 if engineStarted {
@@ -300,6 +377,7 @@ final class ShareExtensionModel: ObservableObject {
             }
 
             do {
+                try Task.checkCancellation()
                 _ = bridge.registerSharedKeychainVault()
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profileDir),
                    !receipt.referencesRebased {
@@ -311,6 +389,7 @@ final class ShareExtensionModel: ObservableObject {
                         UniSyncSharedContainer.markMigrationReferencesRebased(in: profileDir)
                     }
                 }
+                try Task.checkCancellation()
                 let startResponse = bridge.start(
                     dataDir: profileDir.path,
                     deviceName: deviceName,
@@ -318,6 +397,7 @@ final class ShareExtensionModel: ObservableObject {
                 )
                 let _: NativeStart = try SharedNativeCapture.decode(startResponse)
                 engineStarted = true
+                try Task.checkCancellation()
             } catch {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return .queued(
@@ -326,21 +406,23 @@ final class ShareExtensionModel: ObservableObject {
                 )
             }
 
-            switch entry.destination {
-            case .clipboard:
-                return await Self.deliverClipboardEntry(entry: entry, profileDir: profileDir, bridge: bridge)
-            case .directTransfer:
-                return await Self.deliverDirectTransferEntry(entry: entry, profileDir: profileDir, bridge: bridge)
-            }
-        }.value
+            return await Self.deliverClipboardEntry(entry: entry, profileDir: profileDir, bridge: bridge, deadline: deadline)
+        }
+        return await withTaskCancellationHandler {
+            await delivery.value
+        } onCancel: {
+            delivery.cancel()
+        }
     }
 
     private nonisolated static func deliverClipboardEntry(
         entry: SharedQueueEntry,
         profileDir: URL,
-        bridge: UniSyncIOSBridge
+        bridge: UniSyncIOSBridge,
+        deadline: ContinuousClock.Instant
     ) async -> ShareOutcomeKind {
-        guard let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
+        guard !Task.isCancelled, ContinuousClock.now < deadline,
+              let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
             return .queued(
                 title: "Queued for UniSync",
                 detail: "Saved in the UniSync queue and awaiting handoff."
@@ -349,6 +431,7 @@ final class ShareExtensionModel: ObservableObject {
 
         let captureResult: SharedNativeCapture.CaptureBatchResult
         do {
+            try Task.checkCancellation()
             captureResult = try SharedNativeCapture.captureClipboardEntry(
                 claimed,
                 profileDirectory: profileDir,
@@ -364,8 +447,13 @@ final class ShareExtensionModel: ObservableObject {
             )
         }
 
-        let initialStatus = SharedNativeCapture.decodeStatus(bridge.status())
-        let remotePeers = (initialStatus?.peers ?? []).filter { !$0.is_self }
+        let unconfirmed = ShareOutcomeKind.queued(
+            title: "Saved to history",
+            detail: "Delivery could not be confirmed. Open UniSync to check sync status."
+        )
+        guard !Task.isCancelled, ContinuousClock.now < deadline,
+              let initialStatus = SharedNativeCapture.decodeStatus(bridge.status()) else { return unconfirmed }
+        let remotePeers = initialStatus.peers.filter { !$0.is_self }
         if remotePeers.isEmpty {
             return .queued(
                 title: "Saved to history · Waiting for a device",
@@ -380,34 +468,27 @@ final class ShareExtensionModel: ObservableObject {
             )
         }
 
+        guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
         _ = bridge.refreshConnectivity()
 
         let remotePeerIDs = Set(remotePeers.map(\.device_id))
         var peerNamesByID: [String: String] = Dictionary(uniqueKeysWithValues: remotePeers.map { ($0.device_id, $0.device_name) })
-        var allAcknowledged = false
         var acknowledgedDeviceIDs: Set<String> = []
 
         // Poll durable replica ACKs for EVERY newly captured item ID before claiming delivery.
-        let deadline = Date().addingTimeInterval(7.0)
-        while Date() < deadline && !Task.isCancelled {
+        while ContinuousClock.now < deadline && !Task.isCancelled {
             var everyItemAcked = true
             var unionAcked: Set<String> = []
             for itemID in captureResult.capturedItemIDs {
-                if let status: NativeClipboardDeliveryStatus = try? SharedNativeCapture.decode(
-                    bridge.clipboardDeliveryStatus(itemID)
-                ) {
-                    let remoteAcks = status.acknowledged_device_ids.filter { remotePeerIDs.contains($0) || remotePeerIDs.isEmpty }
-                    if remoteAcks.isEmpty {
-                        everyItemAcked = false
-                    } else {
-                        unionAcked.formUnion(remoteAcks)
-                    }
-                } else {
-                    everyItemAcked = false
-                }
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
+                guard let status: NativeClipboardDeliveryStatus = try? SharedNativeCapture.decode(
+                    captureResult.deliveryStatus(itemID, bridge: bridge)
+                ) else { return unconfirmed }
+                let remoteAcks = status.acknowledged_device_ids.filter { remotePeerIDs.contains($0) }
+                if remoteAcks.isEmpty { everyItemAcked = false }
+                unionAcked.formUnion(remoteAcks)
             }
             if everyItemAcked && !unionAcked.isEmpty {
-                allAcknowledged = true
                 acknowledgedDeviceIDs = unionAcked
                 if let refreshed = SharedNativeCapture.decodeStatus(bridge.status()) {
                     for peer in refreshed.peers where !peer.is_self {
@@ -416,15 +497,10 @@ final class ShareExtensionModel: ObservableObject {
                 }
                 break
             }
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(until: min(deadline, ContinuousClock.now + .milliseconds(300)), clock: .continuous)
         }
 
-        guard allAcknowledged else {
-            return .queued(
-                title: "Saved to history · Waiting for a device",
-                detail: "Saved to your UniSync clipboard history, but delivery was not acknowledged by a paired device before the Share Sheet timed out. Open UniSync when a device is online to finish syncing."
-            )
-        }
+        guard !acknowledgedDeviceIDs.isEmpty else { return unconfirmed }
 
         let names = acknowledgedDeviceIDs
             .map { peerNamesByID[$0] ?? String($0.prefix(8)) }
@@ -439,98 +515,6 @@ final class ShareExtensionModel: ObservableObject {
         return .delivered(
             title: "Shared to UniSync Circle",
             detail: "Delivery confirmed by \(names)."
-        )
-    }
-
-    private nonisolated static func deliverDirectTransferEntry(
-        entry: SharedQueueEntry,
-        profileDir: URL,
-        bridge: UniSyncIOSBridge
-    ) async -> ShareOutcomeKind {
-        guard let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
-            return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved in the UniSync queue and awaiting handoff."
-            )
-        }
-
-        let peerName = claimed.targetPeerName ?? "your paired device"
-        guard let peerID = claimed.targetPeerId, !peerID.isEmpty else {
-            SharedImportQueue.requeueInterrupted(id: claimed.id)
-            return .queued(
-                title: "Saved for UniSync",
-                detail: "Open UniSync to choose a recipient device."
-            )
-        }
-
-        let stagedFiles: [URL]
-        do {
-            stagedFiles = try SharedNativeCapture.resolveDirectTransferFiles(for: claimed)
-        } catch {
-            SharedImportQueue.requeueInterrupted(id: claimed.id)
-            return .queued(
-                title: "Queued for \(peerName)",
-                detail: "Saved in the queue, but the staged files could not be prepared: \(error.localizedDescription)"
-            )
-        }
-
-        _ = bridge.refreshConnectivity()
-
-        let transferResponse = bridge.sendFiles(
-            toPeerId: peerID,
-            filePaths: stagedFiles.map(\.path),
-            note: claimed.note
-        )
-        let startedTransfer: NativeFileTransfer
-        do {
-            startedTransfer = try SharedNativeCapture.decode(transferResponse)
-        } catch {
-            // Peer unreachable or offline: requeue entry durably for main app handoff.
-            SharedImportQueue.requeueInterrupted(id: claimed.id)
-            return .queued(
-                title: "Queued for \(peerName)",
-                detail: "Could not reach \(peerName) from the Share Sheet (\(error.localizedDescription)). Open UniSync when \(peerName) is online to send."
-            )
-        }
-
-        let deadline = Date().addingTimeInterval(10.0)
-        while Date() < deadline && !Task.isCancelled {
-            if let list: [NativeFileTransfer] = try? SharedNativeCapture.decode(bridge.listTransfers()),
-               let current = list.first(where: { $0.id == startedTransfer.id }) {
-                switch current.status {
-                case "completed":
-                    SharedImportQueue.markCompleted(id: claimed.id)
-                    return .delivered(
-                        title: "Delivered to \(peerName)",
-                        detail: "Sent \(current.total_files) \(current.total_files == 1 ? "file" : "files") directly to \(peerName)."
-                    )
-                case "declined":
-                    SharedImportQueue.markFailed(id: claimed.id, message: "\(peerName) declined the transfer.")
-                    return .queued(
-                        title: "Transfer Declined",
-                        detail: "\(peerName) declined the transfer. You can retry or discard it in UniSync."
-                    )
-                case "failed", "cancelled":
-                    let reason = current.error ?? "Transfer did not finish."
-                    SharedImportQueue.requeueInterrupted(id: claimed.id)
-                    return .queued(
-                        title: "Queued for \(peerName)",
-                        detail: "\(reason) Saved in the queue so you can retry from UniSync."
-                    )
-                default:
-                    break
-                }
-            }
-            try? await Task.sleep(for: .milliseconds(350))
-        }
-
-        // Extension time budget expired while offered/transferring: cancel transient extension session
-        // cleanly and requeue the durable entry so the host app can complete delivery truthfully.
-        _ = bridge.cancelTransfer(id: startedTransfer.id, reason: "Extension time limit reached; queued for UniSync app")
-        SharedImportQueue.requeueInterrupted(id: claimed.id)
-        return .queued(
-            title: "Queued for \(peerName)",
-            detail: "The transfer did not finish within the Share Sheet's brief execution window. Open UniSync and keep it open to complete delivery to \(peerName)."
         )
     }
 
@@ -566,6 +550,7 @@ private struct ShareExtensionRootView: View {
                             EmptyView()
                         } else {
                             Button("Cancel", action: onCancel)
+                                .disabled(model.isSaving)
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
@@ -702,13 +687,69 @@ private struct ShareExtensionRootView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
 
-                        if model.destination == .directTransfer, let peers = model.snapshot?.peers {
-                            Picker("Recipient", selection: $model.selectedPeerID) {
-                                ForEach(peers) { peer in
-                                    Text("\(peer.name) · \(peer.transportTitle)")
-                                        .tag(Optional(peer.deviceId))
+                        if model.destination == .directTransfer {
+                            let peers = model.availablePeers
+                            HStack {
+                                Text("Recipients · \(model.selectedPeers.count) selected")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if peers.count > 1 {
+                                    Button(model.allPeersSelected ? "Clear all" : "Select all") {
+                                        if model.allPeersSelected {
+                                            model.clearPeerSelection()
+                                        } else {
+                                            model.selectAllPeers()
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.borderless)
+                                    .frame(minHeight: 44)
                                 }
                             }
+
+                            ForEach(peers) { peer in
+                                let selected = model.isPeerSelected(peer.deviceId)
+                                Button {
+                                    model.togglePeerSelection(peer.deviceId)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(
+                                                selected
+                                                    ? appearance.accent.solid(for: effectiveScheme)
+                                                    : UniSyncTokens.color("text.tertiary", effectiveScheme)
+                                            )
+                                            .accessibilityHidden(true)
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(peer.name)
+                                                .font(.body.weight(selected ? .semibold : .regular))
+                                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
+                                            HStack(spacing: 6) {
+                                                Circle()
+                                                    .fill(
+                                                        peer.online
+                                                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
+                                                            : UniSyncTokens.color("text.disabled", effectiveScheme)
+                                                    )
+                                                    .frame(width: 6, height: 6)
+                                                Text(peer.transportTitle)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(peer.name), \(peer.transportTitle)")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+
                             TextField("Optional note", text: $model.note, axis: .vertical)
                         }
                     }
@@ -785,7 +826,7 @@ private struct ShareExtensionRootView: View {
                     }
                 }
                 .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                .disabled(isSending || model.items.isEmpty || (model.destination == .directTransfer && model.selectedPeer == nil))
+                .disabled(isSending || model.items.isEmpty || (model.destination == .directTransfer && model.selectedPeers.isEmpty))
                 .accessibilityIdentifier("shareExtension.submit")
             }
             .padding(.horizontal, 16)
@@ -795,8 +836,15 @@ private struct ShareExtensionRootView: View {
     }
 
     private var primaryActionTitle: String {
-        if model.destination == .directTransfer, let peer = model.selectedPeer {
-            return "Send to \(peer.name)"
+        if model.destination == .directTransfer {
+            let count = model.selectedPeers.count
+            if count == 0 {
+                return "Choose recipients"
+            }
+            if count == 1, let peer = model.selectedPeers.first {
+                return "Queue for \(peer.name)"
+            }
+            return "Queue for \(count) devices"
         }
         return "Share to UniSync"
     }
@@ -805,8 +853,15 @@ private struct ShareExtensionRootView: View {
         if !model.hasSharedProfile {
             return "Open UniSync once to finish setup. Shared items will wait safely until you do."
         }
-        if model.destination == .directTransfer, let peer = model.selectedPeer {
-            return "Sends directly to \(peer.name) now. If \(peer.name) is offline, it waits safely for UniSync."
+        if model.destination == .directTransfer {
+            let count = model.selectedPeers.count
+            if count == 0 {
+                return "Select one or more paired devices to send these files."
+            }
+            return "Your files stay on this device until you confirm the send in UniSync."
+        }
+        if model.items.contains(where: { $0.relativePath != nil }) && !model.canSendToPeer {
+            return "This saves to Clipboard and syncs with your Circle. To send directly, share files only and choose a paired device."
         }
         if model.snapshot?.hasCircle == true {
             return "Syncs right away while UniSync is closed, or waits safely until a paired device is online."

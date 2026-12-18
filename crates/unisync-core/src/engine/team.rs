@@ -28,7 +28,6 @@ use crate::team_shield::{
     screen_batch, BatchShieldReport, OcrStatus, ShieldContext, ShieldVerdict,
     DEFAULT_OVERRIDDEN_SECRET_TTL_MS,
 };
-use rusqlite::OptionalExtension;
 use crate::team_storage::{
     StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
     TeamDispatchItemDecision, TeamDispatchItemRow, TeamDispatchRow, TeamDispatchStatus,
@@ -1269,6 +1268,34 @@ impl UniSyncEngine {
         Ok(out)
     }
 
+    fn can_approve_team_join(&self, circle: &TeamCircleManager, now: u64) -> bool {
+        !circle.is_dissolved()
+            && circle.policy().expires_at_ms.is_none_or(|exp| exp > now)
+            && circle.find_device(&self.device_id()).is_some_and(|(member, _)| {
+                matches!(member.role, TeamRole::Host | TeamRole::CoHost)
+            })
+    }
+
+    /// Both sides need to recover the verification prompt after the app resumes.
+    pub fn pending_team_nearby_joins(&self) -> Vec<TeamNearbyJoinPrompt> {
+        let now = now_unix_ms();
+        let mut prompts: Vec<_> = self.team_runtime
+            .pending_nearby_joins
+            .lock()
+            .expect("pending nearby joins lock")
+            .values()
+            .filter(|p| !p.prompt.incoming || p.response.is_some())
+            .map(|pending| pending.prompt.clone())
+            .collect();
+        let circles = self.team_circles.read().expect("team_circles lock");
+        prompts.retain(|p| {
+            now.saturating_sub(p.requested_at_ms) < TEAM_NEARBY_APPROVAL_WINDOW.as_millis() as u64
+                && (!p.incoming || circles.get(&p.team_circle_id)
+                    .is_some_and(|circle| self.can_approve_team_join(circle, now)))
+        });
+        prompts
+    }
+
     /// Lists all active, non-expired Team Circles with live member presence, roles, room codes,
     /// and pending Nearby Host Approval join requests.
     pub fn list_team_circles(&self) -> Result<Vec<TeamCircleView>, EngineError> {
@@ -1421,13 +1448,9 @@ impl UniSyncEngine {
         };
 
         let pending_join_requests: Vec<TeamNearbyJoinPrompt> = self
-            .team_runtime
-            .pending_nearby_joins
-            .lock()
-            .expect("pending nearby joins lock")
-            .values()
-            .filter(|p| p.prompt.team_circle_id == team_circle_id && p.prompt.incoming)
-            .map(|p| p.prompt.clone())
+            .pending_team_nearby_joins()
+            .into_iter()
+            .filter(|p| p.team_circle_id == team_circle_id && p.incoming)
             .collect();
 
         let status = if mgr.is_dissolved() {
@@ -1489,6 +1512,23 @@ impl UniSyncEngine {
         Ok(())
     }
 
+    fn team_join_address(&self, addr: &SocketAddr) -> bool {
+        if addr.port() == 0 || !self.dialable(addr) {
+            return false;
+        }
+        let ip = addr.ip().to_canonical();
+        if ip.is_loopback() {
+            return self.local_quic_addr().ip().is_loopback();
+        }
+        match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local()
+                || super::connectivity::route_tier(ip) == TransportTier::MeshVpn,
+            IpAddr::V6(v6) => v6.is_unique_local()
+                || (v6.is_unicast_link_local()
+                    && matches!(addr, SocketAddr::V6(addr) if addr.scope_id() != 0)),
+        }
+    }
+
     /// Joins a LAN Team Circle using either a `unisync://team/v1/...` QR invite URI or a 6-digit Room Code
     /// (locating the Host via `_unisync-team._tcp.local.` discovered rooms).
     pub async fn join_team_circle_code(
@@ -1515,7 +1555,7 @@ impl UniSyncEngine {
                     continue;
                 };
                 let addr = SocketAddr::new(ip, ep.port);
-                if !self.dialable(&addr) {
+                if !self.team_join_address(&addr) {
                     continue;
                 }
                 match self
@@ -1546,7 +1586,7 @@ impl UniSyncEngine {
                     .ok()
                     .map(|ip| SocketAddr::new(ip, e.port))
             })
-            .filter(|addr| self.dialable(addr))
+            .filter(|addr| self.team_join_address(addr))
             .collect();
         if let Some(room) = self
             .team_runtime
@@ -1559,7 +1599,7 @@ impl UniSyncEngine {
             for ep in room.endpoints {
                 if let Ok(ip) = ep.ip.parse::<IpAddr>() {
                     let addr = SocketAddr::new(ip, ep.port);
-                    if self.dialable(&addr) && !addrs.contains(&addr) {
+                    if self.team_join_address(&addr) && !addrs.contains(&addr) {
                         addrs.push(addr);
                     }
                 }
@@ -1619,6 +1659,9 @@ impl UniSyncEngine {
         mode: TeamJoinMode,
         secret_bytes: &[u8],
     ) -> Result<TeamCircleView, EngineError> {
+        if !self.team_join_address(&host_addr) {
+            return Err(EngineError::State("Invalid Team host address".into()));
+        }
         let now = now_unix_ms();
         let user_keys = self
             .team_runtime
@@ -1747,7 +1790,7 @@ impl UniSyncEngine {
                     r.endpoints.iter().find_map(|e| {
                         let ip = e.ip.parse::<IpAddr>().ok()?;
                         let sock = SocketAddr::new(ip, e.port);
-                        self.dialable(&sock).then_some(sock)
+                        self.team_join_address(&sock).then_some(sock)
                     })
                 })
                 .ok_or_else(|| {
@@ -1755,6 +1798,9 @@ impl UniSyncEngine {
                 })?,
         };
 
+        if !self.team_join_address(&target_addr) {
+            return Err(EngineError::State("Invalid nearby Team address".into()));
+        }
         let conn = timeout(
             TEAM_HANDSHAKE_TIMEOUT,
             self.quic.connect_team_nearby(target_addr),
@@ -1876,6 +1922,9 @@ impl UniSyncEngine {
         request_id: Uuid,
         approve: bool,
     ) -> Result<(), EngineError> {
+        if approve && !self.pending_team_nearby_joins().iter().any(|p| p.request_id == request_id && p.incoming) {
+            return Err(EngineError::State("Team approval is no longer available".into()));
+        }
         let sender = {
             let mut pending = self
                 .team_runtime
@@ -2151,6 +2200,39 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         plan: TeamDispatchPlan,
     ) -> Result<TeamDispatchBatchReceipt, EngineError> {
+        self.dispatch_team_batch_inner(plan, None).await
+    }
+
+    /// Changes to the payload, classification, or Space invalidate prior review.
+    pub fn team_clip_review_version(record: &PasteRecord, space: SpaceId) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(record.id.as_bytes());
+        hash.update(&record.content_hash);
+        hash.update(&record.updated_hlc.physical_ms.to_le_bytes());
+        hash.update(&record.updated_hlc.logical.to_le_bytes());
+        hash.update(&record.updated_hlc.node_id.0);
+        hash.update(&[space.as_u8()]);
+        if let Some(text) = &record.ocr_text {
+            hash.update(text.as_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
+    /// Require the same versions used by the native preview and Shield approval.
+    pub async fn dispatch_reviewed_team_batch(
+        self: &Arc<Self>,
+        plan: TeamDispatchPlan,
+        versions: HashMap<Uuid, String>,
+        target: SpaceId,
+    ) -> Result<TeamDispatchBatchReceipt, EngineError> {
+        self.dispatch_team_batch_inner(plan, Some((versions, target))).await
+    }
+
+    async fn dispatch_team_batch_inner(
+        self: &Arc<Self>,
+        plan: TeamDispatchPlan,
+        review: Option<(HashMap<Uuid, String>, SpaceId)>,
+    ) -> Result<TeamDispatchBatchReceipt, EngineError> {
         let now = now_unix_ms();
         if plan.routes.is_empty() {
             return Err(EngineError::State(
@@ -2199,6 +2281,24 @@ impl UniSyncEngine {
                 total_target_devices.saturating_add(route.recipient_device_ids.len() as u32);
         }
 
+        // Freeze the whole batch before creating any receipts. A concurrent edit
+        // must never substitute new bytes for a previously approved item ID.
+        let mut sources = HashMap::with_capacity(unique_items.len());
+        let mut source_spaces = HashMap::with_capacity(unique_items.len());
+        for &id in &unique_items {
+            let (record, space) = self.storage.get_visible_item_with_space(id, now)?
+                .ok_or_else(|| EngineError::State("Clip unavailable. Review the selection.".into()))?;
+            if let Some((versions, _)) = &review {
+                if versions.get(&id) != Some(&Self::team_clip_review_version(&record, space))
+                    || !self.item_in_active_space(id)?
+                {
+                    return Err(EngineError::State("A clip changed. Review the selection again.".into()));
+                }
+            }
+            source_spaces.insert(id, space);
+            sources.insert(id, record);
+        }
+
         self.storage.create_dispatch_batch(&TeamDispatchBatchRow {
             batch_id,
             team_circle_id: plan.team_circle_id,
@@ -2230,13 +2330,7 @@ impl UniSyncEngine {
                 })?;
 
             // Load source PasteRecords for this route.
-            let mut records = Vec::with_capacity(route.item_ids.len());
-            for &item_id in &route.item_ids {
-                let rec = self.storage.get_item(item_id)?.ok_or_else(|| {
-                    EngineError::State(format!("Clip {item_id} not found for dispatch"))
-                })?;
-                records.push(rec);
-            }
+            let records: Vec<_> = route.item_ids.iter().map(|id| sources[id].clone()).collect();
             let overridden_set: HashSet<Uuid> =
                 route.overridden_secret_item_ids.iter().copied().collect();
             let has_overridden = records.iter().any(|r| overridden_set.contains(&r.id));
@@ -2335,7 +2429,10 @@ impl UniSyncEngine {
                     updated_at_ms: now,
                 };
                 self.storage.insert_team_dispatch(&dispatch_row)?;
-                self.storage.insert_team_dispatch_items(&item_rows)?;
+                self.storage.insert_dispatch_manifest(
+                    &item_rows,
+                    review.as_ref().map(|(_, target)| (&source_spaces, *target)),
+                )?;
 
                 self.team_runtime
                     .outgoing_dispatches
@@ -2428,6 +2525,31 @@ impl UniSyncEngine {
             return;
         };
 
+        // A queued or recovered dispatch cannot inherit consent for edited content.
+        if items.is_empty() || items.len() != row.total_items as usize {
+            self.fail_outgoing_dispatch(dispatch_id, "Incomplete manifest. Review and send again.");
+            return;
+        }
+        let Ok(reviewed) = self.storage.dispatch_review_spaces(dispatch_id) else {
+            self.fail_outgoing_dispatch(dispatch_id, "Cannot verify the original Spaces.");
+            return;
+        };
+        for item in &items {
+            let current = item.source_paste_id.and_then(|id| {
+                self.storage.get_visible_item_with_space(id, now_unix_ms()).ok().flatten()
+            });
+            if current.is_none_or(|(record, space)| {
+                record.content_hash != item.content_hash || (!reviewed.is_empty()
+                    && reviewed.get(&item.item_index).is_none_or(|(source, target)| {
+                        *source != space || (self.get_spaces_state().work_safe
+                            && (space != SpaceId::Work || *target != SpaceId::Work))
+                    }))
+            }) {
+                self.fail_outgoing_dispatch(dispatch_id, "Source changed. Review and send again.");
+                return;
+            }
+        }
+
         // Ensure /unisync/team/1 connection strictly keyed by (recipient_device_id, team_circle_id).
         let conn = match self
             .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
@@ -2471,7 +2593,12 @@ impl UniSyncEngine {
                         overridden_indices.insert(it.item_index);
                     }
                     if let Some(src_id) = it.source_paste_id {
-                        if let Ok(Some(rec)) = self.storage.get_item(src_id) {
+                        if let Ok(Some((rec, _))) = self.storage.get_visible_item_with_space(src_id, now_unix_ms()) {
+                            if rec.content_hash != it.content_hash {
+                                drop(out);
+                                self.fail_outgoing_dispatch(dispatch_id, "Source changed. Review and send again.");
+                                return;
+                            }
                             let (ph, bl) = extract_planned_blobs(&rec);
                             if let Some(h) = ph {
                                 item_primary_blob_hashes.insert(it.item_index, h);
@@ -2482,6 +2609,11 @@ impl UniSyncEngine {
                             source_records.insert(it.item_index, rec);
                         }
                     }
+                }
+                if source_records.len() != items.len() {
+                    drop(out);
+                    self.fail_outgoing_dispatch(dispatch_id, "Source unavailable. Review and send again.");
+                    return;
                 }
                 let flag = Arc::new(AtomicBool::new(false));
                 out.insert(
@@ -2565,15 +2697,11 @@ impl UniSyncEngine {
         let decision = match timeout(TEAM_CONSENT_WAIT_TIMEOUT, consent_rx).await {
             Ok(Ok(d)) => d,
             Ok(Err(_)) => {
-                let status = if cancel_flag.load(Ordering::Acquire) {
-                    TeamDispatchStatus::Cancelled
-                } else {
-                    TeamDispatchStatus::Failed
-                };
-                let _ = self
-                    .storage
-                    .update_team_dispatch_status(dispatch_id, status, None, now_unix_ms());
-                self.update_batch_receipt_device(dispatch_id, |r| r.status = status);
+                // Cancellation owns the terminal state. Dropping its sender also
+                // wakes this waiter and must not erase a newer status or reason.
+                if !cancel_flag.load(Ordering::Acquire) {
+                    self.fail_outgoing_dispatch(dispatch_id, "Consent channel closed");
+                }
                 return;
             }
             Err(_) => {
@@ -3014,6 +3142,40 @@ impl UniSyncEngine {
         Ok(())
     }
 
+    fn team_sender_active(&self, team: TeamCircleId, user: UserId, device: DeviceId) -> bool {
+        let circles = self.team_circles.read().expect("team_circles lock");
+        circles.get(&team).is_some_and(|circle| {
+            !circle.is_dissolved() && circle.is_active_device(&self.device_id())
+                && circle.policy().expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
+                && circle.find_device(&device).is_some_and(|(member, _)| member.profile.user_id == user)
+        })
+    }
+
+    fn team_offer_current(&self, offer: &TeamArrivalOfferSnapshot) -> bool {
+        offer.expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
+            && self.team_sender_active(offer.team_circle_id, offer.sender_user_id, offer.sender_device_id)
+    }
+
+    /// Change local sender trust only for a current member, and notify other views.
+    pub fn set_team_sender_auto_accept(
+        &self,
+        team: TeamCircleId,
+        user: UserId,
+        enabled: bool,
+    ) -> Result<usize, EngineError> {
+        let circles = self.team_circles.read().expect("team_circles lock");
+        if !circles.get(&team).is_some_and(|circle| {
+            !circle.is_dissolved() && circle.is_active_device(&self.device_id())
+                && circle.policy().expires_at_ms.is_none_or(|exp| exp > now_unix_ms())
+                && circle.is_active_user(&user)
+        }) {
+            return Err(EngineError::State("Team member no longer available".into()));
+        }
+        let changed = self.storage.set_team_sender_auto_accept(team, user, enabled)?;
+        let _ = self.events.send(EngineEvent::TeamCirclesChanged);
+        Ok(changed)
+    }
+
     /// Returns all currently awaiting-consent incoming Team dispatch offers.
     pub fn list_pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot> {
         let mut offers: Vec<TeamArrivalOfferSnapshot> = self
@@ -3024,6 +3186,7 @@ impl UniSyncEngine {
             .values()
             .map(|p| p.snapshot.clone())
             .collect();
+        offers.retain(|offer| self.team_offer_current(offer));
         offers.sort_by_key(|a| std::cmp::Reverse(a.offered_at_ms));
         offers
     }
@@ -3069,6 +3232,9 @@ impl UniSyncEngine {
         let tid = offer.snapshot.team_circle_id;
         let sender_dev = offer.snapshot.sender_device_id;
 
+        if action != TeamOfferAction::Decline && !self.team_offer_current(&offer.snapshot) {
+            return Err(EngineError::State("Team offer is no longer available".into()));
+        }
         if auto_accept_sender && action != TeamOfferAction::Decline {
             let _ = self.storage.set_team_sender_auto_accept(
                 tid,
@@ -3292,6 +3458,16 @@ impl UniSyncEngine {
 
         // Copy any blobs referenced by the Team Inbox item into Personal BlobStore before promotion.
         if let Some(inbox_item) = self.load_team_inbox_item(team_item_id)? {
+            let dispatch = self.load_team_dispatch(inbox_item.dispatch_id)?
+                .ok_or_else(|| EngineError::State("Team dispatch is unavailable".into()))?;
+            if inbox_item.is_dismissed || inbox_item.expires_at_ms.is_some_and(|exp| exp <= now_unix_ms())
+                || inbox_item.team_circle_id != dispatch.team_circle_id
+                || inbox_item.sender_user_id != dispatch.sender_user_id
+                || dispatch.recipient_device_id != self.device_id()
+                || !self.team_sender_active(dispatch.team_circle_id, dispatch.sender_user_id, dispatch.sender_device_id)
+            {
+                return Err(EngineError::State("Team item no longer available".into()));
+            }
             for rep in &inbox_item.payload.representations {
                 if let Some(bref) = &rep.blob_ref {
                     self.copy_team_blob_to_personal(&bref.blob_hash);
@@ -3356,6 +3532,21 @@ impl UniSyncEngine {
         Ok(changed)
     }
 
+    /// Count deliveries without loading their individual clip previews.
+    pub fn unread_team_deliveries(&self) -> Result<usize, EngineError> {
+        let count: i64 = self.storage.with_conn(|conn| {
+            let count = conn.query_row(
+                "SELECT COUNT(DISTINCT dispatch_id) FROM team_inbox_items
+                 WHERE is_dismissed = 0 AND is_read = 0
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+                rusqlite::params![now_unix_ms() as i64],
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })?;
+        Ok(count.max(0) as usize)
+    }
+
     pub(super) fn count_unread_team_inbox(&self, now_ms: u64) -> Result<usize, EngineError> {
         let count: i64 = self.storage.with_conn(|conn| {
             let c = conn.query_row(
@@ -3391,38 +3582,14 @@ impl UniSyncEngine {
         &self,
         dispatch_id: DispatchId,
     ) -> Result<Option<TeamDispatchRow>, EngineError> {
-        let tid_opt: Option<TeamCircleId> = self.storage.with_conn(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT team_circle_id FROM team_dispatches WHERE dispatch_id = ?1",
-                    rusqlite::params![dispatch_id.0.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match raw {
-                Some(hex_s) => Ok(TeamCircleId::from_hex(&hex_s).ok()),
-                None => Ok(None),
-            }
-        })?;
-        let Some(tid) = tid_opt else {
-            return Ok(None);
-        };
-        Ok(self
-            .storage
-            .list_recent_team_dispatches(tid, 500)?
-            .into_iter()
-            .find(|r| r.dispatch_id == dispatch_id))
+        Ok(self.storage.get_team_dispatch(dispatch_id)?)
     }
 
     fn load_team_inbox_item(
         &self,
         team_item_id: Uuid,
     ) -> Result<Option<TeamInboxItemRow>, EngineError> {
-        Ok(self
-            .storage
-            .list_team_inbox_items(None, true, 0, 500, 0)?
-            .into_iter()
-            .find(|r| r.team_item_id == team_item_id))
+        Ok(self.storage.get_team_inbox_item(team_item_id)?)
     }
 
     // ── QUIC /unisync/team/* Connection & Stream Handlers (Personal/Team Firewall) ──────────────
@@ -3476,7 +3643,8 @@ impl UniSyncEngine {
 
         let bound = self.local_quic_addr();
         addrs.retain(|addr| {
-            self.dialable(addr)
+            addr.port() != 0 && self.dialable(addr)
+                && !matches!(addr.ip().to_canonical(), IpAddr::V4(v4) if v4.is_broadcast())
                 && is_team_peer_addr_allowed(
                     addr.ip(),
                     None,
@@ -4428,6 +4596,11 @@ impl UniSyncEngine {
         };
 
         let now = now_unix_ms();
+        if col.expires_at_ms.is_some_and(|exp| exp <= now)
+            || !self.team_sender_active(col.team_circle_id, col.sender_user_id, col.sender_device_id)
+        {
+            return;
+        }
         let mut verified_items = Vec::new();
         let mut total_bytes = 0u64;
 
@@ -4941,6 +5114,9 @@ impl UniSyncEngine {
             let mgr = reg
                 .get_mut(&team_circle_id)
                 .ok_or_else(|| "Team Circle no longer active".to_string())?;
+            if !self.can_approve_team_join(mgr, now_unix_ms()) {
+                return Err("Team approval is no longer available".into());
+            }
             let mut next = mgr.clone();
             let assigned_role = next
                 .role_of_user(&joiner_user.user_id)

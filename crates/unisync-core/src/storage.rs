@@ -1685,6 +1685,23 @@ impl Storage {
         &self,
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        self.read_item_spaces(item_ids, false)
+    }
+
+    /// Read the immutable origin separately from the outgoing grant cache.
+    pub(crate) fn get_item_space_origins(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        self.read_item_spaces(item_ids, true)
+    }
+
+    fn read_item_spaces(
+        &self,
+        item_ids: &[Uuid],
+        origins: bool,
+    ) -> Result<HashMap<Uuid, (SpaceId, bool)>, StorageError> {
+        let flag = if origins { "received_bridge" } else { "is_bridged" };
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1693,7 +1710,7 @@ impl Storage {
         for chunk in item_ids.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT id, space_id, is_bridged != 0 FROM paste_items WHERE id IN ({placeholders})"
+                "SELECT id, space_id, {flag} != 0 FROM paste_items WHERE id IN ({placeholders})"
             );
             let id_strings: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
             let params_refs: Vec<&dyn rusqlite::ToSql> = id_strings
@@ -3069,14 +3086,19 @@ impl Storage {
 
     /// Computes active (non-deleted, non-expired) item counts by `PasteType` and `SmartLens`.
     pub fn count_summary(&self) -> Result<StorageCountSummary, StorageError> {
+        self.count_summary_in_space(None)
+    }
+
+    pub fn count_summary_in_space(&self, space: Option<SpaceId>) -> Result<StorageCountSummary, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let now = now_unix_ms() as i64;
         let mut stmt = conn.prepare(
             "SELECT record_cbor FROM paste_items
              WHERE is_deleted = 0 AND local_only_deleted = 0
-               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+               AND (?2 IS NULL OR space_id = ?2)",
         )?;
-        let rows = stmt.query_map(params![now], |r| r.get::<_, Vec<u8>>(0))?;
+        let rows = stmt.query_map(params![now, space.map(|id| id.as_u8())], |r| r.get::<_, Vec<u8>>(0))?;
         let mut summary = StorageCountSummary::default();
         for lens in SmartLens::ALL {
             summary.by_smart_lens.insert(lens, 0);
@@ -3279,7 +3301,7 @@ impl Storage {
         ).optional()?.unwrap_or(false))
     }
 
-    pub(crate) fn is_clipboard_item_visible(&self, item: Uuid) -> Result<bool, StorageError> {
+    pub fn is_clipboard_item_visible(&self, item: Uuid) -> Result<bool, StorageError> {
         Ok(self.conn.lock().expect("db lock").query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM paste_items

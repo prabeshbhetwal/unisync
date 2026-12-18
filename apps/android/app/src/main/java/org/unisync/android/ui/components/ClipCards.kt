@@ -44,7 +44,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -69,7 +68,6 @@ import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.middleTruncate
-import org.unisync.android.ui.state.openUrl
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.rememberThumbnailBitmap
@@ -139,9 +137,8 @@ fun ColorSwatch(color: Color, modifier: Modifier = Modifier, size: Dp = 28.dp) {
 }
 
 @Composable
-private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String) {
+private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, onOpenLink: () -> Unit) {
     val c = UniSyncTheme.colors
-    val context = LocalContext.current
     val text = item.displayText()
     when (kind) {
         ClipKind.CODE -> {
@@ -216,7 +213,7 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String) 
                 UniSyncIconButton(
                     icon = UniSyncIcons.Open,
                     contentDescription = "Open link in browser",
-                    onClick = { openUrl(context, url) },
+                    onClick = onOpenLink,
                     tint = c.accent.fg
                 )
             }
@@ -518,7 +515,8 @@ private fun InlineExpandedDrawer(
     onCopyCleanUrl: () -> Unit,
     onRequestAttachment: (AttachmentRequest) -> Unit,
     onRaiseDownloadLimit: (() -> Unit)?,
-    onExtractOcr: () -> Unit,
+    onOpenCleanLink: () -> Unit,
+    onCopyFencedCode: () -> Unit,
     onTogglePin: () -> Unit,
     onShare: () -> Unit,
     onOpenDetail: () -> Unit,
@@ -526,7 +524,6 @@ private fun InlineExpandedDrawer(
     onDelete: () -> Unit
 ) {
     val c = UniSyncTheme.colors
-    val context = LocalContext.current
     val text = item.displayText()
     val jwtEntity = remember(item.detectedEntities) {
         item.detectedEntities.firstOrNull { it.kind == DetectedEntityKind.JWT }
@@ -547,6 +544,15 @@ private fun InlineExpandedDrawer(
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // OCR is synced metadata and can be copied before downloading the original.
+        if (kind == ClipKind.IMAGE && !item.ocrText.isNullOrBlank()) {
+            InlineActionChip(
+                label = "Copy OCR text",
+                icon = UniSyncIcons.Ocr,
+                tone = InlineChipTone.PRIMARY,
+                onClick = { onCopyValue(item.ocrText) }
+            )
+        }
         when {
             item.isAttachment && !item.blobCached -> {
                 Text(
@@ -664,12 +670,6 @@ private fun InlineExpandedDrawer(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     InlineActionChip(
-                        label = if (item.ocrText.isNullOrBlank()) "Extract Text (OCR)" else "Copy OCR Text",
-                        icon = UniSyncIcons.Ocr,
-                        tone = InlineChipTone.PRIMARY,
-                        onClick = onExtractOcr
-                    )
-                    InlineActionChip(
                         label = "Copy",
                         icon = UniSyncIcons.Copy,
                         onClick = onCopy
@@ -722,7 +722,7 @@ private fun InlineExpandedDrawer(
                     InlineActionChip(
                         label = "Open",
                         icon = UniSyncIcons.Open,
-                        onClick = { openUrl(context, cleaned) }
+                        onClick = onOpenCleanLink
                     )
                     InlineActionChip(
                         label = "Share",
@@ -899,10 +899,7 @@ private fun InlineExpandedDrawer(
                     InlineActionChip(
                         label = "Markdown Fence",
                         icon = UniSyncIcons.TypeCode,
-                        onClick = {
-                            val lang = item.codeLanguage.orEmpty()
-                            onCopyValue("```$lang\n$text\n```")
-                        }
+                        onClick = onCopyFencedCode
                     )
                 }
             }
@@ -1002,6 +999,8 @@ fun ClipCard(
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onOpenDetail: () -> Unit,
+    onOpenLink: (clean: Boolean) -> Unit,
+    onCopyFencedCode: () -> Unit,
     modifier: Modifier = Modifier,
     onCopyPlain: () -> Unit = onCopy,
     onActivateEntity: (DetectedEntity) -> Unit = {},
@@ -1013,11 +1012,9 @@ fun ClipCard(
     onRequestAttachment: (AttachmentRequest) -> Unit = {},
     onRaiseDownloadLimit: (() -> Unit)? = null,
     onCopyValue: (String) -> Unit = {},
-    onCopyCleanUrl: () -> Unit = onCopy,
-    onExtractOcr: () -> Unit = {}
+    onCopyCleanUrl: () -> Unit = onCopy
 ) {
     val c = UniSyncTheme.colors
-    val context = LocalContext.current
     val kind = item.kind()
     val hasRichFormat = kind == ClipKind.RICH || item.clipboardHtml != null
     var plainMode by remember(item.id) { mutableStateOf(false) }
@@ -1047,7 +1044,7 @@ fun ClipCard(
         add(CustomAccessibilityAction("Share") { onShare(); true })
         if (kind == ClipKind.URL) {
             add(CustomAccessibilityAction("Copy clean URL") { onCopyCleanUrl(); true })
-            add(CustomAccessibilityAction("Open link") { openUrl(context, cleanTrackingUrl(item.displayText())); true })
+            add(CustomAccessibilityAction("Open link") { onOpenLink(true); true })
         }
         add(CustomAccessibilityAction("Remove") { onDelete(); true })
     }
@@ -1107,7 +1104,7 @@ fun ClipCard(
             if (hasRichFormat) {
                 RichFormatToggle(plainSelected = plainMode, onToggle = { plainMode = it })
             }
-            CardBody(item, kind, descriptionLabel = label)
+            CardBody(item, kind, descriptionLabel = label, onOpenLink = { onOpenLink(false) })
             SmartEntityChipsRow(
                 entities = item.detectedEntities,
                 onActivate = onActivateEntity
@@ -1126,7 +1123,8 @@ fun ClipCard(
                     onCopyCleanUrl = onCopyCleanUrl,
                     onRequestAttachment = onRequestAttachment,
                     onRaiseDownloadLimit = onRaiseDownloadLimit,
-                    onExtractOcr = onExtractOcr,
+                    onOpenCleanLink = { onOpenLink(true) },
+                    onCopyFencedCode = onCopyFencedCode,
                     onTogglePin = onTogglePin,
                     onShare = onShare,
                     onOpenDetail = onOpenDetail,

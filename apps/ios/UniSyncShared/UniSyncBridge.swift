@@ -82,6 +82,7 @@ private let c_stop = unisync_ffi_stop_engine
 private let c_status = unisync_ffi_get_status
 private let c_refresh_connectivity = unisync_ffi_refresh_connectivity
 private let c_search = unisync_ffi_search_items
+private let c_workspace = unisync_ffi_workspace
 private let c_capture_text = unisync_ffi_capture_ios_text
 private let c_capture_image = unisync_ffi_capture_ios_image
 private let c_capture_files = unisync_ffi_capture_ios_files
@@ -132,6 +133,7 @@ private let c_free = unisync_ffi_free_string
 @_silgen_name("unisync_ffi_get_status") private func c_status() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_refresh_connectivity") private func c_refresh_connectivity() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_search_items") private func c_search(_ query: UnsafePointer<CChar>?, _ pinned: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_workspace") private func c_workspace(_ operation: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_capture_ios_text") private func c_capture_text(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_capture_ios_image") private func c_capture_image(_ bytes: UnsafePointer<UInt8>?, _ length: Int, _ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_capture_ios_files") private func c_capture_files(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
@@ -253,6 +255,16 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func status() -> String {
         #if UNISYNC_FFI_LINKED
         return take(c_status())
+        #else
+        return unavailable
+        #endif
+    }
+
+    func workspace(_ operation: String, _ arguments: String) -> String {
+        #if UNISYNC_FFI_LINKED
+        return operation.withCString { op in
+            arguments.withCString { args in take(c_workspace(op, args)) }
+        }
         #else
         return unavailable
         #endif

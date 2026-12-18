@@ -120,6 +120,20 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+                if !hasUnsavedChanges && operation == nil && store.nativeReady {
+                    ClipSpaceControls(itemID: item.id) { dismiss() }
+                    Section("Workspace") {
+                        SyncClipMenu(itemID: item.id)
+                        NavigationLink("Send to Team") {
+                            TeamDispatchView(initialIDs: [item.id.uuidString]).navigationTitle("Send to Team")
+                        }
+                        NavigationLink("Copied Stack") {
+                            CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")
+                        }
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
                 if attachment {
                     Section("Actions") {
                         if !available {
@@ -186,8 +200,9 @@ struct PasteDetailSheet: View {
                         DetectedEntityActionsBar(
                             entities: item.resolvedDetectedEntities,
                             onCopy: { value, toast in
-                                store.writeLocalText(value, toastMessage: toast, promoteItemID: item.id)
-                            }
+                                copyText(value, toastMessage: toast, promoteItemID: item.id)
+                            },
+                            onOpenURL: { url in store.whenVisible(item.id) { openURL(url) } }
                         )
                         if let jwt = item.decodedJWT() {
                             VStack(alignment: .leading, spacing: 6) {
@@ -204,7 +219,7 @@ struct PasteDetailSheet: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                 Button("Copy Decoded Payload", systemImage: "doc.on.doc") {
-                                    store.writeLocalText(jwt.payloadJSON, toastMessage: "Copied JWT Payload", promoteItemID: item.id)
+                                    copyText(jwt.payloadJSON, toastMessage: "Copied JWT Payload", promoteItemID: item.id)
                                 }
                                 .frame(minHeight: 44)
                             }
@@ -225,7 +240,7 @@ struct PasteDetailSheet: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                 Button("Copy Pretty JSON", systemImage: "curlybraces") {
-                                    store.writeLocalText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
+                                    copyText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
                                 }
                                 .frame(minHeight: 44)
                             }
@@ -236,6 +251,9 @@ struct PasteDetailSheet: View {
 
                 if item.type == .url {
                     Section("Link Actions") {
+                        if let title = liveItem.urlTitle, !title.isEmpty {
+                            Text(verbatim: title).font(.headline).lineLimit(3)
+                        }
                         if item.hasCleanableTrackingURL, let clean = item.cleanURLString {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Tracking parameters detected")
@@ -247,13 +265,13 @@ struct PasteDetailSheet: View {
                                     .textSelection(.enabled)
                             }
                             Button("Copy Clean URL", systemImage: "sparkles") {
-                                store.writeLocalText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
+                                copyText(clean, toastMessage: "Copied Clean URL", promoteItemID: item.id)
                             }
                             .frame(minHeight: 44)
                         }
-                        if let url = URL(string: item.cleanURLString ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        if let clean = item.cleanURLString, let url = URL(string: clean) {
                             Button("Open in Browser", systemImage: "safari") {
-                                openURL(url)
+                                store.whenVisible(item.id) { openURL(url) }
                             }
                             .frame(minHeight: 44)
                         }
@@ -313,11 +331,9 @@ struct PasteDetailSheet: View {
                             }
                         }
 
-                        if !attachment {
-                            if editing {
-                                ShareLink(item: item.text)
-                            } else if let fullText {
-                                ShareLink(item: fullText)
+                        if !attachment && editing {
+                            Button("Share", systemImage: "square.and.arrow.up") {
+                                store.whenVisible(item.id) { presentActivityController(items: [item.text]) }
                             }
                         }
                         Button((store.nativeMode ? liveItem.pinned : item.pinned) ? "Unpin" : "Pin", systemImage: "pin") {
@@ -569,7 +585,7 @@ struct PasteDetailSheet: View {
         switch action {
         case .readText:
             let text = try await store.fullText(item)
-            try Task.checkCancellation()
+            try await store.requireVisible(item.id)
             fullText = text
             item.text = text
         case .keepOffline:
@@ -583,9 +599,10 @@ struct PasteDetailSheet: View {
                 try Task.checkCancellation()
                 imageBytes = data
             }
+            try await store.requireVisible(item.id)
             if action == .recognise {
                 let text = try await Task.detached(priority: .userInitiated) { try ClipboardImageOCR.recognise(data) }.value
-                try Task.checkCancellation()
+                try await store.requireVisible(item.id)
                 recognition = text
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     store.saveOcrText(for: item.id, text: text)
@@ -602,6 +619,7 @@ struct PasteDetailSheet: View {
                 guard !files.isEmpty else { throw CocoaError(.fileNoSuchFile) }
                 attachments = files
             }
+            try await store.requireVisible(item.id)
             switch action {
             case .open:
                 previewURL = attachments.first
@@ -615,8 +633,15 @@ struct PasteDetailSheet: View {
         }
     }
 
-    private func copyText(_ value: String, promoteItemID: UUID? = nil) {
-        store.writeLocalText(value, toastMessage: "Copied", promoteItemID: promoteItemID)
+    private func copyText(_ value: String, toastMessage: String = "Copied", promoteItemID: UUID? = nil) {
+        Task {
+            do {
+                try await store.requireVisible(item.id)
+                store.writeLocalText(value, toastMessage: toastMessage, promoteItemID: promoteItemID)
+            } catch {
+                dismiss()
+            }
+        }
     }
 
     private func presentDocumentExporter(urls: [URL]) {
@@ -695,12 +720,12 @@ struct ClipboardShareView: View {
             do {
                 if item.type == .file || item.type == .image {
                     let urls = try await store.prepareAttachments(item)
-                    try Task.checkCancellation()
+                    try await store.requireVisible(item.id)
                     guard !urls.isEmpty else { throw CocoaError(.fileNoSuchFile) }
                     shareItems = urls
                 } else {
                     let text = try await store.fullText(item)
-                    try Task.checkCancellation()
+                    try await store.requireVisible(item.id)
                     shareItems = [text]
                 }
             } catch { if !Task.isCancelled { errorText = error.localizedDescription } }

@@ -77,6 +77,8 @@ object UniSyncPrefs {
     const val KEY_ONBOARDING_DONE = "onboardingDone"
     const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
+    const val KEY_REMOTE_ARRIVALS = "remoteArrivalBanners"
+    const val KEY_LINK_PREVIEWS = "linkTitlePreviews"
     const val KEY_SHIZUKU_CAPTURE = "shizukuCapture"
     const val KEY_AUTO_CAPTURE_ON_OPEN = "autoCaptureOnOpen"
     const val KEY_LOCAL_ONLY_DELETES = "localOnlyDeletes"
@@ -305,6 +307,10 @@ class UniSyncPrefsState(private val appContext: Context) {
         private set
     var onboardingDone by mutableStateOf(UniSyncPrefs.onboardingDone(appContext))
         private set
+    var remoteArrivals by mutableStateOf(UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_REMOTE_ARRIVALS, true))
+        private set
+    var linkPreviews by mutableStateOf(UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_LINK_PREVIEWS, false))
+        private set
     var automaticClipboardSync by mutableStateOf(UniSyncPrefs.automaticClipboardSync(appContext))
         private set
     var shizukuCapture by mutableStateOf(UniSyncPrefs.shizukuCapture(appContext))
@@ -345,6 +351,16 @@ class UniSyncPrefsState(private val appContext: Context) {
     fun updateOnboardingDone(done: Boolean) {
         onboardingDone = done
         UniSyncPrefs.setOnboardingDone(appContext, done)
+    }
+
+    fun updateRemoteArrivals(value: Boolean) {
+        remoteArrivals = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_REMOTE_ARRIVALS, value)
+    }
+
+    fun updateLinkPreviews(value: Boolean) {
+        linkPreviews = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_LINK_PREVIEWS, value)
     }
 
     fun updateAutomaticClipboardSync(value: Boolean) {

@@ -244,7 +244,7 @@ public struct OtpConfig: Codable, Equatable, Sendable {
         customRules: []
     )
 
-    public static let ttlPresetSeconds: [UInt64] = [60, 180, 300, 600, 900]
+    public static let ttlPresetSeconds: [UInt64] = [60, 120, 180, 300, 600, 900]
 
     enum CodingKeys: String, CodingKey {
         case enabled
@@ -446,6 +446,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var mimeType: String? = nil
     public var codeLanguage: String? = nil
     public var ocrText: String? = nil
+    public var urlTitle: String? = nil
     public var imageWidth: Int? = nil
     public var imageHeight: Int? = nil
     public var clipboardHTML: String? = nil
@@ -458,7 +459,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, type, text, pinned, tags, originDeviceId, updatedDeviceId
         case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds, gatedPeerIds
-        case byteSize, data, fileName, mimeType, codeLanguage, ocrText
+        case byteSize, data, fileName, mimeType, codeLanguage, ocrText, urlTitle
         case imageWidth, imageHeight, clipboardHTML, clipboardRTF
         case otpInfo, expiresAtMs, smartLens, detectedEntities
     }
@@ -485,6 +486,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         mimeType: String? = nil,
         codeLanguage: String? = nil,
         ocrText: String? = nil,
+        urlTitle: String? = nil,
         imageWidth: Int? = nil,
         imageHeight: Int? = nil,
         clipboardHTML: String? = nil,
@@ -515,6 +517,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.mimeType = mimeType
         self.codeLanguage = codeLanguage
         self.ocrText = ocrText
+        self.urlTitle = urlTitle
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
         self.clipboardHTML = clipboardHTML
@@ -549,6 +552,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
         self.codeLanguage = try c.decodeIfPresent(String.self, forKey: .codeLanguage)
         self.ocrText = try c.decodeIfPresent(String.self, forKey: .ocrText)
+        self.urlTitle = try c.decodeIfPresent(String.self, forKey: .urlTitle)
         self.imageWidth = try c.decodeIfPresent(Int.self, forKey: .imageWidth)
         self.imageHeight = try c.decodeIfPresent(Int.self, forKey: .imageHeight)
         self.clipboardHTML = try c.decodeIfPresent(String.self, forKey: .clipboardHTML)

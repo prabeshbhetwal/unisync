@@ -1,6 +1,10 @@
 # UniSync Android R8 / ProGuard rules
 # Keep all JNI entry points, native callbacks, hardware keystore bridge, Compose, CameraX, and ZXing.
 
+# Offline OCR calls these Java wrappers by name from JNI.
+-keep class com.googlecode.tesseract.android.** { *; }
+-keep class com.googlecode.leptonica.android.** { *; }
+
 # Rust JNI bridge (libunisync_ffi.so calls into UniSyncBridge and NativeCallback)
 -keep class org.unisync.android.nativebridge.UniSyncBridge {
     native <methods>;

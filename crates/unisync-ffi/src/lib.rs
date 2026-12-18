@@ -26,14 +26,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::runtime::{Builder, Runtime};
 use unisync_core::engine::{DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS};
+use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_core::{
     check_sparkle_appcast, classify_smart_lens, detect_entities, download_and_verify_update,
     pinned_sparkle_public_key, ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe,
     CryptoError, EngineConfig, EngineEvent, OtpCaptureInput, OtpConfig, PlatformSecretVault,
-    SearchFilter, SecretVault, StoredSecrets, TransferSnapshot, UniSyncEngine, UpdateTarget,
+    SecretVault, ShelfSearchFilter, StoredSecrets, TransferSnapshot, UniSyncEngine, UpdateTarget,
     DEFAULT_SPARKLE_FEED_URL,
 };
-use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
@@ -42,6 +42,8 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+
+mod workspace;
 
 /// Maximum image payload accepted across FFI in a single call (64 MiB).
 const MAX_FFI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -189,14 +191,18 @@ impl WrappedFileSecretVault {
     }
 
     fn read_sealed(&self) -> Result<StoredSecrets, CryptoError> {
-        let raw = std::fs::read(&self.sealed_path).map_err(|e| CryptoError::Vault(e.to_string()))?;
-        if raw.len() <= WRAPPED_VAULT_MAGIC.len() || &raw[..WRAPPED_VAULT_MAGIC.len()] != WRAPPED_VAULT_MAGIC {
+        let raw =
+            std::fs::read(&self.sealed_path).map_err(|e| CryptoError::Vault(e.to_string()))?;
+        if raw.len() <= WRAPPED_VAULT_MAGIC.len()
+            || &raw[..WRAPPED_VAULT_MAGIC.len()] != WRAPPED_VAULT_MAGIC
+        {
             return Err(CryptoError::Vault(
                 "sealed identity vault has an invalid header".into(),
             ));
         }
         let plain = Zeroizing::new(self.cipher.unprotect(&raw[WRAPPED_VAULT_MAGIC.len()..])?);
-        ciborium::from_reader(plain.as_slice()).map_err(|e| CryptoError::Serialization(e.to_string()))
+        ciborium::from_reader(plain.as_slice())
+            .map_err(|e| CryptoError::Serialization(e.to_string()))
     }
 }
 
@@ -373,7 +379,9 @@ fn engine_info_json(engine: &UniSyncEngine, already_running: bool) -> serde_json
 }
 
 fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Value {
-    let (confirmed, gated) = engine.clipboard_delivery_receipts(rec.id).unwrap_or_default();
+    let (confirmed, gated) = engine
+        .clipboard_delivery_receipts(rec.id)
+        .unwrap_or_default();
     let origin_name = engine
         .active_members()
         .into_iter()
@@ -587,6 +595,9 @@ fn forward_events(
         loop {
             match rx.recv().await {
                 Ok(EngineEvent::RemotePasteReceived(rec)) => {
+                    if workspace::require_visible(&eng_clone, rec.id).is_err() {
+                        continue;
+                    }
                     let _ = cb_tx.try_send(CallbackDispatch::IosEvent(
                         IOS_EVENT_REMOTE_PASTE,
                         Some(rec.id.to_string()),
@@ -812,6 +823,7 @@ pub mod core_bridge {
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
         let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
+        workspace::controls::apply_persisted_config(&mut cfg);
         cfg.enable_clipboard_download_worker = !low_memory;
         #[cfg(not(test))]
         {
@@ -959,7 +971,13 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&id) else {
             return err_str("invalid clipboard item ID");
         };
-        match on_runtime(move |engine| async move { engine.keep_clipboard_item_offline(id).await }) {
+        match on_runtime(move |engine| async move {
+            workspace::require_visible(&engine, id)?;
+            engine
+                .keep_clipboard_item_offline(id)
+                .await
+                .map_err(|e| e.to_string())
+        }) {
             Ok(Ok(())) => ok_str(serde_json::json!({ "kept_offline": true })),
             Ok(Err(error)) => err_str(error.to_string()),
             Err(e) => err_str(e),
@@ -974,6 +992,9 @@ pub mod core_bridge {
         let Some(engine) = engine else {
             return err_str("engine not started");
         };
+        if let Err(reason) = workspace::require_visible(&engine, id) {
+            return err_str(reason);
+        }
         let (eligible, gated) = match engine.clipboard_delivery_audience(id) {
             Ok(audience) => audience,
             Err(error) => return err_str(error.to_string()),
@@ -1042,16 +1063,40 @@ pub mod core_bridge {
         }
     }
 
+    pub fn workspace_request(operation: String, arguments: String) -> String {
+        let arguments = Zeroizing::new(arguments);
+        let Ok(args @ serde_json::Value::Object(_)) = serde_json::from_str(&arguments) else {
+            return err_str("Expected a workspace argument object");
+        };
+        match on_runtime(move |engine| workspace::request(engine, operation, args)) {
+            Ok(Ok(result)) => ok_str(result),
+            Ok(Err(error)) => err_str(error),
+            Err(error) => err_str(error),
+        }
+    }
+
     pub fn search_items(query: Option<String>, pinned_only: bool, limit: u32) -> String {
         let query = query.filter(|q| !q.is_empty());
         match with_engine(|engine| {
-            match engine.search(&SearchFilter {
+            match engine.search_extended(&ShelfSearchFilter {
                 query,
                 pinned_only,
                 limit,
+                space_id: workspace::scope(engine),
                 ..Default::default()
             }) {
-                Ok(items) => {
+                Ok(mut items) => {
+                    let spaces = engine.get_spaces_state();
+                    if spaces.enabled && spaces.work_safe {
+                        let ids: Vec<_> = items.iter().map(|item| item.id).collect();
+                        let Ok(info) = engine.get_items_space_info(&ids) else {
+                            return err_str("Could not verify Work Safe visibility");
+                        };
+                        items.retain(|item| {
+                            info.get(&item.id)
+                                .is_some_and(|i| i.space_id == unisync_protocol::SpaceId::Work)
+                        });
+                    }
                     let list: Vec<serde_json::Value> =
                         items.iter().map(|r| record_to_json(engine, r)).collect();
                     ok_str(list)
@@ -1073,6 +1118,14 @@ pub mod core_bridge {
         capture_text_representations(text, html, None, source_app, is_sensitive, Vec::new())
     }
 
+    fn capture_result(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> serde_json::Value {
+        let mut result = record_to_json(engine, rec);
+        if engine.local_profile().platform == PlatformKind::Ios {
+            result["capture_ticket"] = serde_json::json!(workspace::share::issue(engine, rec));
+        }
+        result
+    }
+
     pub(super) fn capture_text_representations(
         text: String,
         html: Option<String>,
@@ -1090,7 +1143,7 @@ pub mod core_bridge {
                 ..Default::default()
             };
             match engine.capture_local_text(text, html, rtf, &probe).await {
-                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(Some(rec)) => ok_str(capture_result(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
             }
@@ -1149,7 +1202,7 @@ pub mod core_bridge {
                 .capture_local_image(bytes, mime_type, None, None, thumbnail, &probe)
                 .await
             {
-                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(Some(rec)) => ok_str(capture_result(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
             }
@@ -1196,7 +1249,7 @@ pub mod core_bridge {
             }
             match engine.capture_local_files(paths, &probe).await {
                 Ok(Some(rec)) => {
-                    let mut result = record_to_json(&engine, &rec);
+                    let mut result = capture_result(&engine, &rec);
                     if report_retained {
                         result["retained_paths"] = serde_json::json!(retained);
                     }
@@ -1341,6 +1394,9 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid item_id");
         };
+        if let Err(error) = workspace::require_visible(&engine, id) {
+            return err_str(error);
+        }
         let rec = match engine.storage().get_item(id) {
             Ok(Some(rec)) if !rec.is_deleted => rec,
             Ok(_) => return err_str("item not found"),
@@ -1388,6 +1444,9 @@ pub mod core_bridge {
             return err_str("invalid item_id");
         };
         on_runtime(move |engine| async move {
+            if let Err(error) = workspace::require_visible(&engine, id) {
+                return err_str(error);
+            }
             let mut rec = match engine.storage().get_item(id) {
                 Ok(Some(rec)) if !rec.is_deleted => rec,
                 Ok(_) => return err_str("item not found"),
@@ -1447,7 +1506,8 @@ pub mod core_bridge {
             Err(e) => return err_str(format!("invalid paths json: {e}")),
         };
         let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        match on_runtime(move |eng| async move { eng.send_files_to_peer(peer_id, pbs, note).await }) {
+        match on_runtime(move |eng| async move { eng.send_files_to_peer(peer_id, pbs, note).await })
+        {
             Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
             Ok(Err(e)) => err_str(e.to_string()),
             // The worker may have persisted the offer before the runtime stopped.
@@ -1577,10 +1637,7 @@ pub mod core_bridge {
         }
     }
 
-    pub fn download_verified_update_current(
-        feed_url: Option<String>,
-        dest_dir: String,
-    ) -> String {
+    pub fn download_verified_update_current(feed_url: Option<String>, dest_dir: String) -> String {
         let target = UpdateTarget::current();
         download_verified_update(target.os, target.arch, feed_url, dest_dir)
     }
@@ -1607,7 +1664,9 @@ pub mod core_bridge {
                     .iter()
                     .min_by_key(|ep| {
                         let name = ep.interface_name.as_deref().unwrap_or_default();
-                        !(name.starts_with("wlan") || name.starts_with("eth") || name.starts_with("en"))
+                        !(name.starts_with("wlan")
+                            || name.starts_with("eth")
+                            || name.starts_with("en"))
                     })
                     .and_then(|ep| format_socket(&ep.ip, ep.port));
                 ok_str(serde_json::json!({
@@ -1690,10 +1749,12 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&request_id) else {
             return err_str("invalid request_id");
         };
-        match with_engine(|engine| match engine.respond_to_nearby_pairing(id, approve) {
-            Ok(()) => ok_str(serde_json::json!({ "responded": true })),
-            Err(error) => err_str(error.to_string()),
-        }) {
+        match with_engine(
+            |engine| match engine.respond_to_nearby_pairing(id, approve) {
+                Ok(()) => ok_str(serde_json::json!({ "responded": true })),
+                Err(error) => err_str(error.to_string()),
+            },
+        ) {
             Ok(resp) => resp,
             Err(e) => err_str(e),
         }
@@ -1732,7 +1793,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.delete_item(id, local_only).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.delete_item(id, local_only).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "deleted": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1743,7 +1807,12 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.restore_item(id).await }) {
+        match on_runtime(move |eng| async move {
+            if !eng.item_in_active_space(id)? {
+                return Err(unisync_core::EngineError::State("Item unavailable in the current Space".into()));
+            }
+            eng.restore_item(id).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "restored": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1755,6 +1824,9 @@ pub mod core_bridge {
             return err_str("invalid uuid");
         };
         match on_runtime(move |eng| async move {
+            if workspace::require_visible(&eng, id).is_err() {
+                return Ok(None);
+            }
             let promoted = eng.promote_item(id).await?;
             Ok::<_, unisync_core::EngineError>(promoted.map(|rec| record_to_json(&eng, &rec)))
         }) {
@@ -1771,7 +1843,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.edit_text(id, new_text, new_html).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.edit_text(id, new_text, new_html).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "edited": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1786,7 +1861,10 @@ pub mod core_bridge {
             Ok(v) => v,
             Err(e) => return err_str(format!("invalid tags json: {e}")),
         };
-        match on_runtime(move |eng| async move { eng.set_tags(id, tags).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.set_tags(id, tags).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "updated": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1797,7 +1875,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.set_ocr_text(id, ocr_text).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.set_ocr_text(id, ocr_text).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "updated": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1809,7 +1890,8 @@ pub mod core_bridge {
             Ok(valid) => valid,
             Err(e) => return err_str(e.to_string()),
         };
-        match on_runtime(move |engine| async move { engine.update_device_name_async(clean).await }) {
+        match on_runtime(move |engine| async move { engine.update_device_name_async(clean).await })
+        {
             Ok(Ok(updated)) => ok_str(serde_json::json!({ "device_name": updated })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1820,7 +1902,10 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(&item_id) else {
             return err_str("invalid uuid");
         };
-        match on_runtime(move |eng| async move { eng.set_pinned(id, pinned).await }) {
+        match on_runtime(move |eng| async move {
+            workspace::require_visible(&eng, id).map_err(unisync_core::EngineError::State)?;
+            eng.set_pinned(id, pinned).await
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "pinned": pinned, "changed": changed })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1886,7 +1971,13 @@ pub mod core_bridge {
         let Ok(id) = Uuid::parse_str(item_id.trim()) else {
             return err_str("invalid item_id");
         };
-        match on_runtime(move |engine| async move { engine.consume_otp(id, burn).await }) {
+        match on_runtime(move |engine| async move {
+            workspace::require_visible(&engine, id)?;
+            engine
+                .consume_otp(id, burn)
+                .await
+                .map_err(|e| e.to_string())
+        }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "consumed": changed, "burned": burn })),
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
@@ -1898,8 +1989,10 @@ pub mod core_bridge {
             return err_str("invalid item_id");
         };
         match on_runtime(move |engine| async move {
+            workspace::require_visible(&engine, id).map_err(unisync_core::EngineError::State)?;
             engine.dismiss_otp(id, suppress_sender).await
-        }) {
+        })
+        {
             Ok(Ok(changed)) => ok_str(serde_json::json!({
                 "dismissed": changed,
                 "suppressed": suppress_sender
@@ -1911,7 +2004,8 @@ pub mod core_bridge {
 
     pub fn list_active_otps() -> String {
         match with_engine(|engine| match engine.list_active_otps() {
-            Ok(items) => {
+            Ok(mut items) => {
+                items.retain(|item| workspace::require_visible(engine, item.id).is_ok());
                 let list: Vec<serde_json::Value> =
                     items.iter().map(|r| record_to_json(engine, r)).collect();
                 ok_str(list)
@@ -1945,9 +2039,14 @@ pub mod core_bridge {
     }
 
     pub fn smart_lens_counts() -> String {
-        match with_engine(|engine| match engine.smart_lens_counts() {
-            Ok(counts) => ok_str(counts),
-            Err(e) => err_str(e.to_string()),
+        match with_engine(|engine| {
+            match engine
+                .storage()
+                .count_summary_in_space(workspace::scope(engine))
+            {
+                Ok(counts) => ok_str(counts.by_smart_lens),
+                Err(e) => err_str(e.to_string()),
+            }
         }) {
             Ok(resp) => resp,
             Err(e) => err_str(e),
@@ -2195,6 +2294,26 @@ pub unsafe extern "C" fn unisync_ios_rebase_clipboard_paths(
 #[no_mangle]
 pub extern "C" fn unisync_ffi_refresh_connectivity() -> *mut c_char {
     into_c_string(ffi_guard(core_bridge::refresh_connectivity))
+}
+
+/// Dispatches an allowlisted mobile workspace operation.
+///
+/// # Safety
+/// Both pointers must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_workspace(
+    operation: *const c_char,
+    args: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        match (
+            required_c_str(operation, "operation"),
+            required_c_str(args, "arguments"),
+        ) {
+            (Ok(op), Ok(json)) => core_bridge::workspace_request(op, json),
+            _ => err_str("Invalid workspace request"),
+        }
+    }))
 }
 
 /// Searches encrypted clipboard history.
@@ -2541,9 +2660,11 @@ pub unsafe extern "C" fn unisync_ffi_set_ocr_text(
 /// `device_name` must be a valid NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_set_device_name(device_name: *const c_char) -> *mut c_char {
-    into_c_string(ffi_guard(|| match required_c_str(device_name, "device_name") {
-        Ok(name) => core_bridge::set_device_name(name),
-        Err(e) => err_str(e),
+    into_c_string(ffi_guard(|| {
+        match required_c_str(device_name, "device_name") {
+            Ok(name) => core_bridge::set_device_name(name),
+            Err(e) => err_str(e),
+        }
     }))
 }
 
@@ -2619,9 +2740,11 @@ pub unsafe extern "C" fn unisync_ffi_respond_to_nearby_pairing(
     request_id: *const c_char,
     approve: bool,
 ) -> *mut c_char {
-    into_c_string(ffi_guard(|| match required_c_str(request_id, "request_id") {
-        Ok(id) => core_bridge::respond_to_nearby_pairing(id, approve),
-        Err(e) => err_str(e),
+    into_c_string(ffi_guard(|| {
+        match required_c_str(request_id, "request_id") {
+            Ok(id) => core_bridge::respond_to_nearby_pairing(id, approve),
+            Err(e) => err_str(e),
+        }
     }))
 }
 
@@ -2802,9 +2925,11 @@ pub unsafe extern "C" fn unisync_ffi_check_for_updates(feed_url: *const c_char) 
 /// `input_json` must be a valid NUL-terminated UTF-8 JSON string matching `OtpCaptureInput`.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_capture_otp(input_json: *const c_char) -> *mut c_char {
-    into_c_string(ffi_guard(|| match required_c_str(input_json, "input_json") {
-        Ok(v) => core_bridge::capture_otp(v),
-        Err(e) => err_str(e),
+    into_c_string(ffi_guard(|| {
+        match required_c_str(input_json, "input_json") {
+            Ok(v) => core_bridge::capture_otp(v),
+            Err(e) => err_str(e),
+        }
     }))
 }
 
@@ -2848,9 +2973,11 @@ pub extern "C" fn unisync_ffi_get_otp_config() -> *mut c_char {
 /// `config_json` must be a valid NUL-terminated UTF-8 JSON string matching `OtpConfig`.
 #[no_mangle]
 pub unsafe extern "C" fn unisync_ffi_set_otp_config(config_json: *const c_char) -> *mut c_char {
-    into_c_string(ffi_guard(|| match required_c_str(config_json, "config_json") {
-        Ok(v) => core_bridge::set_otp_config(v),
-        Err(e) => err_str(e),
+    into_c_string(ffi_guard(|| {
+        match required_c_str(config_json, "config_json") {
+            Ok(v) => core_bridge::set_otp_config(v),
+            Err(e) => err_str(e),
+        }
     }))
 }
 
@@ -2888,9 +3015,9 @@ mod android_jni {
                 .vm
                 .attach_current_thread()
                 .map_err(|e| CryptoError::Vault(format!("JNI attach failed: {e}")))?;
-            let j_in = env
-                .byte_array_from_slice(input)
-                .map_err(|e| CryptoError::Vault(format!("JNI byte array allocation failed: {e}")))?;
+            let j_in = env.byte_array_from_slice(input).map_err(|e| {
+                CryptoError::Vault(format!("JNI byte array allocation failed: {e}"))
+            })?;
             // Kotlin `object AndroidKeystoreVault` compiles `@JvmStatic` methods as
             // `public static final` only (no instance method). Prefer static dispatch on the
             // vault's class when available and fall back to instance dispatch for custom objects.
@@ -3232,6 +3359,19 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         let resp = ffi_guard(core_bridge::refresh_connectivity);
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeWorkspace(
+        mut env: JNIEnv,
+        _class: JClass,
+        operation: JString,
+        args: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            core_bridge::workspace_request(get_str(&mut env, operation), get_str(&mut env, args))
+        });
         ret_str(&mut env, resp)
     }
 
@@ -3828,7 +3968,11 @@ mod clipboard_tests {
                 _ => None,
             }
         };
-        if let Some(sender) = IOS_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(sender) = IOS_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = sender.send((kind, id));
         }
     }
@@ -4417,7 +4561,9 @@ mod clipboard_tests {
             .to_string(),
         )
         .unwrap();
-        let captured = data(take(unsafe { unisync_ffi_capture_ios_text(input_c.as_ptr()) }));
+        let captured = data(take(unsafe {
+            unisync_ffi_capture_ios_text(input_c.as_ptr())
+        }));
         let id_c = CString::new(captured["id"].as_str().unwrap()).unwrap();
         let hydrated = data(take(unsafe { unisync_ffi_item_text(id_c.as_ptr()) }));
         assert_eq!(hydrated["text"].as_str(), Some(large_text.as_str()));
@@ -4477,6 +4623,96 @@ mod clipboard_tests {
     }
 
     #[test]
+    fn workspace_ffi_rejects_malformed_input_and_stale_or_hidden_ids() {
+        let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        data(core_bridge::start_engine(
+            dir.path().to_string_lossy().into_owned(),
+            "Workspace Test".into(),
+            PlatformKind::Ios,
+            0,
+            None,
+            None,
+        ));
+        let _stop = StopEngine;
+        let request = |op: &str, args: &str| -> serde_json::Value {
+            let op = CString::new(op).unwrap();
+            let args = CString::new(args).unwrap();
+            serde_json::from_str(&take(unsafe {
+                unisync_ffi_workspace(op.as_ptr(), args.as_ptr())
+            }))
+            .unwrap()
+        };
+        assert_eq!(request("workspace.summary", "{}")["data"]["spaces"], false);
+        for invalid in ["[]", "invalid-private-argument", "null"] {
+            let reply = request("workspace.summary", invalid);
+            assert_eq!(reply["ok"], false);
+            assert!(!reply.to_string().contains(invalid));
+        }
+        assert_eq!(request("workspace.unknown", "{}")["ok"], false);
+        let captured = data(core_bridge::capture_text(
+            "Synthetic personal clip".into(),
+            None,
+            None,
+            false,
+        ));
+        let id = captured["id"].as_str().unwrap();
+        let args = serde_json::json!({"item_id": id}).to_string();
+        let (engine, handle) = {
+            let guard = lock_slot();
+            let runtime = guard.as_ref().unwrap();
+            (runtime.engine.clone(), runtime.rt.handle().clone())
+        };
+        engine.set_spaces_enabled(true).unwrap();
+        let share = serde_json::json!({"item_id": id, "ticket": captured["capture_ticket"], "tags": ["synthetic"]}).to_string();
+        engine.set_active_space_scope(unisync_core::SpaceScope::Work).unwrap();
+        assert_eq!(request("workspace.visible", &args)["ok"], false);
+        assert_eq!(request("share.delivery", &args)["ok"], false);
+        assert_eq!(request("share.delivery", &share)["ok"], true);
+        assert_eq!(request("share.tag", &share)["ok"], true);
+        assert_eq!(request("share.tag", &share)["ok"], false);
+        handle
+            .block_on(engine.bridge_clip_once(
+                Uuid::parse_str(id).unwrap(),
+                unisync_protocol::SpaceId::Work,
+                900,
+            ))
+            .unwrap();
+        engine
+            .set_active_space_scope(unisync_core::SpaceScope::Work)
+            .unwrap();
+        assert_eq!(request("workspace.visible", &args)["ok"], true);
+        engine.set_work_safe(true).unwrap();
+        assert_eq!(request("share.delivery", &share)["ok"], false);
+        assert_eq!(request("workspace.visible", &args)["ok"], false);
+        assert_eq!(request("workspace.sync", &args)["ok"], false);
+        for rejected in [
+            core_bridge::delete_item(id.into(), false),
+            core_bridge::edit_text(id.into(), "blocked".into(), None),
+            core_bridge::set_pinned(id.into(), true),
+            core_bridge::set_tags(id.into(), "[]".into()),
+            core_bridge::set_ocr_text(id.into(), "blocked".into()),
+            core_bridge::clipboard_delivery_status(id.into()),
+        ] {
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&rejected).unwrap()["ok"], false);
+        }
+        assert_eq!(
+            data(core_bridge::search_items(None, false, 10)),
+            serde_json::json!([])
+        );
+        assert!(!core_bridge::item_text(id).contains("Synthetic personal clip"));
+        assert_eq!(
+            data(core_bridge::promote_item(id.to_string()))["promoted"],
+            false
+        );
+        engine.set_work_safe(false).unwrap();
+        engine.set_spaces_enabled(false).unwrap();
+        assert_eq!(request("workspace.visible", &args)["ok"], true);
+        data(core_bridge::delete_item(id.to_string(), true));
+        assert_eq!(request("workspace.visible", &args)["ok"], false);
+    }
+
+    #[test]
     fn ffi_promote_item_reorders_history_without_duplication_and_exposes_updated_device_id() {
         let _fixture = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
@@ -4514,7 +4750,9 @@ mod clipboard_tests {
 
         // Promote first clip via C-ABI unisync_ffi_promote_item
         let first_id_c = CString::new(first_id.as_str()).unwrap();
-        let promoted = data(take(unsafe { unisync_ffi_promote_item(first_id_c.as_ptr()) }));
+        let promoted = data(take(unsafe {
+            unisync_ffi_promote_item(first_id_c.as_ptr())
+        }));
         assert_eq!(promoted["promoted"], true);
         assert_eq!(promoted["item"]["id"], first_id);
         assert_eq!(promoted["item"]["updated_device_id"], self_device_id);
@@ -4531,7 +4769,9 @@ mod clipboard_tests {
 
         // Unknown UUID returns promoted: false cleanly
         let missing_c = CString::new(Uuid::now_v7().to_string()).unwrap();
-        let missing = data(take(unsafe { unisync_ffi_promote_item(missing_c.as_ptr()) }));
+        let missing = data(take(unsafe {
+            unisync_ffi_promote_item(missing_c.as_ptr())
+        }));
         assert_eq!(missing["promoted"], false);
         assert!(missing["item"].is_null());
     }
@@ -4543,11 +4783,8 @@ mod clipboard_tests {
         let peer_profile = dir.path().join("mac-peer");
         let mobile_profile = dir.path().join("android-mobile");
 
-        let mut peer_cfg = EngineConfig::default_for(
-            peer_profile,
-            "PraBookPro".into(),
-            PlatformKind::MacOs,
-        );
+        let mut peer_cfg =
+            EngineConfig::default_for(peer_profile, "PraBookPro".into(), PlatformKind::MacOs);
         peer_cfg.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
         peer_cfg.enable_mdns = false;
         peer_cfg.enable_iroh = false;
@@ -4600,10 +4837,8 @@ mod clipboard_tests {
         }
 
         // Rename via FFI from non-Tokio thread -> must propagate LIVE to Mac peer immediately!
-        let renamed_resp: serde_json::Value = serde_json::from_str(&core_bridge::set_device_name(
-            "Prabesh24Ultra".into(),
-        ))
-        .unwrap();
+        let renamed_resp: serde_json::Value =
+            serde_json::from_str(&core_bridge::set_device_name("Prabesh24Ultra".into())).unwrap();
         assert_eq!(renamed_resp["ok"], true, "rename failed: {renamed_resp}");
         assert_eq!(renamed_resp["data"]["device_name"], "Prabesh24Ultra");
 
@@ -4668,11 +4903,8 @@ mod clipboard_tests {
         assert!(!isolated.enable_iroh);
 
         // Selective disable flags leave non-disabled transports intact.
-        let mut mdns_off = EngineConfig::default_for(
-            dir.path().to_path_buf(),
-            "iPhone".into(),
-            PlatformKind::Ios,
-        );
+        let mut mdns_off =
+            EngineConfig::default_for(dir.path().to_path_buf(), "iPhone".into(), PlatformKind::Ios);
         configure_mobile_network(&mut mdns_off, 15555, false, true, false);
         assert_eq!(
             mdns_off.bind_addr,

@@ -9,6 +9,9 @@ struct SettingsView: View {
     @State private var deviceNameDraft = ""
     @State private var relayURLDraft = ""
     @State private var relayTokenDraft = ""
+    @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
+    @AppStorage("workspace.linkPreviews") private var linkPreviews = false
+    @State private var savingPreviewPreference = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -66,6 +69,22 @@ struct SettingsView: View {
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
                 Section("Privacy & Security") {
+                    Toggle("Arrival banners", isOn: $remoteArrivals)
+                    Toggle("Fetch link titles", isOn: Binding(get: { linkPreviews }, set: { enabled in
+                        savingPreviewPreference = true
+                        Task {
+                            defer { savingPreviewPreference = false }
+                            do {
+                                _ = try await MobileWorkspace.request("workspace.linkPreviews", ["enabled": enabled])
+                                linkPreviews = enabled
+                            } catch {
+                                store.showToast("Couldn’t change link previews", kind: .warning)
+                            }
+                        }
+                    }))
+                    .disabled(savingPreviewPreference || !store.nativeReady)
+                    Text("Fetching a title visits the eligible public URL when you copy it. The site sees your network address and the title can sync with the clip.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     E2EEStatusChip(status: store.circle, accessibilityID: nil)
                     Label {
                         Text("Device keys stay encrypted on this device and are excluded from iCloud backups.")
@@ -76,6 +95,14 @@ struct SettingsView: View {
                             .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
                             .accessibilityHidden(true)
                     }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+
+                Section("Workspace") {
+                    NavigationLink("Spaces") { SpacesView().navigationTitle("Spaces") }
+                    NavigationLink("Email codes") { MailCodesView().navigationTitle("Email codes") }
+                    NavigationLink("Storage & transfers") { StorageControlsView().navigationTitle("Storage & transfers") }
+                    NavigationLink("Encrypted backup") { VaultBackupView().navigationTitle("Encrypted backup") }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
@@ -196,6 +223,17 @@ struct SettingsView: View {
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
             .accessibilityIdentifier("settings.automaticClipboardSync")
+
+            Toggle(isOn: $store.localOnlyDeletes) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Local-only deletes")
+                    Text("Remove clips from this device and keep them on your other devices.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(appearance.accent.solid(for: effectiveScheme))
+            .accessibilityIdentifier("settings.localOnlyDeletes")
 
             if store.activeClipboardPolicy == nil {
                 if let error = store.policyError {
@@ -402,6 +440,8 @@ struct SettingsView: View {
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
             .accessibilityIdentifier("settings.otp.ttl")
+
+            OtpRuleSettings()
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {

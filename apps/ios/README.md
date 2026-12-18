@@ -8,6 +8,14 @@ Use the `UniSync` scheme with an installed iPhone Simulator runtime, or `UniSync
 bash apps/ios/test-simulator.sh apps/ios/UniSync.xcodeproj "$PWD/target/release/unisync"
 ```
 
+## Teams and personal devices
+
+Open **Teams → Teams & members** to create a team or join by invitation. Allow local network access for nearby discovery. Review incoming offers in **Team Inbox** and use **Send to Team** to send clips. Team items stay separate from personal history until explicitly promoted.
+
+Open **Transfers** to send files to several of your own paired devices. Each recipient has an independent result. If you choose recipients in the Share extension, open Transfers to review and send the queued files. Retry failed recipients without resending to those that already accepted the transfer.
+
+**Spaces**, **Quick Shelf** and **Copied Stack** are under Teams. You can open the shelf, inbox or stack from Shortcuts.
+
 ## Clipboard & Sync, Keep Offline, and Transfers
 
 - **Clipboard & Sync policy** (Settings → Clipboard & Sync) controls receiving-device behavior:

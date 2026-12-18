@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -15,11 +16,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -39,6 +44,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -92,10 +99,8 @@ fun OtpSettingsSection(
     var healthTick by remember { mutableIntStateOf(0) }
     var runningTest by remember { mutableStateOf(false) }
     var lastTestSummary by remember { mutableStateOf<String?>(null) }
-    var showAddRuleDialog by remember { mutableStateOf(false) }
-    var ruleNameDraft by remember { mutableStateOf("") }
-    var rulePatternDraft by remember { mutableStateOf("") }
-    var ruleServiceDraft by remember { mutableStateOf("") }
+    var editingRule by remember { mutableStateOf<CustomOtpRule?>(null) }
+    var showExpiration by remember { mutableStateOf(false) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         healthTick++
@@ -118,11 +123,14 @@ fun OtpSettingsSection(
             result.onSuccess { saved ->
                 OtpCaptureCoordinator.syncConfigPrefs(context, saved)
                 onOtpConfigUpdated(saved)
+                MailCodes.resume(context.applicationContext)
                 if (successToast != null) {
                     actions.confirmFeedback()
                     actions.message(successToast)
                 }
             }.onFailure { err ->
+                OtpCaptureCoordinator.syncConfigPrefs(context, otpConfig)
+                onOtpConfigUpdated(otpConfig)
                 actions.rejectFeedback()
                 actions.message(err.message ?: "Couldn't save OTP setting")
             }
@@ -145,16 +153,28 @@ fun OtpSettingsSection(
         healthTick++
     }
 
-    if (showAddRuleDialog) {
+    editingRule?.let { rule ->
+        val existing = otpConfig.customRules.any { it.id == rule.id }
+        var ruleNameDraft by remember(rule.id) { mutableStateOf(rule.name) }
+        var rulePatternDraft by remember(rule.id) { mutableStateOf(rule.pattern) }
+        var ruleServiceDraft by remember(rule.id) { mutableStateOf(rule.serviceHint.orEmpty()) }
+        val pattern = rulePatternDraft.trim()
+        val patternError = remember(pattern) {
+            when {
+                pattern.encodeToByteArray().size > 512 -> "Use at most 512 bytes."
+                runCatching { Regex(pattern) }.isFailure -> "Check the regular expression."
+                else -> null
+            }
+        }
         AlertDialog(
-            onDismissRequest = { showAddRuleDialog = false },
+            onDismissRequest = { editingRule = null },
             containerColor = c.surface.floating,
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Add custom OTP rule") },
+            title = { Text(if (existing) "Edit custom OTP rule" else "Add custom OTP rule") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         "Match regional or enterprise verification formats with a regular expression. Capture group 1 extracts the code.",
                         style = MaterialTheme.typography.bodySmall
@@ -174,6 +194,8 @@ fun OtpSettingsSection(
                         onValueChange = { rulePatternDraft = it },
                         label = { Text("Regex pattern") },
                         placeholder = { Text("ACME-(\\d{6})") },
+                        isError = patternError != null,
+                        supportingText = patternError?.let { { Text(it) } },
                         singleLine = true,
                         textStyle = UniSyncCode.copy(color = c.text.primary),
                         shape = RoundedCornerShape(8.dp),
@@ -193,28 +215,25 @@ fun OtpSettingsSection(
                 }
             },
             confirmButton = {
-                val valid = ruleNameDraft.isNotBlank() && rulePatternDraft.isNotBlank()
+                val valid = ruleNameDraft.isNotBlank() && pattern.isNotEmpty() && patternError == null
                 TextButton(
                     enabled = valid,
                     onClick = {
-                        val rule = CustomOtpRule(
-                            id = UUID.randomUUID().toString(),
+                        val saved = rule.copy(
                             name = ruleNameDraft.trim(),
-                            pattern = rulePatternDraft.trim(),
-                            serviceHint = ruleServiceDraft.trim().takeIf { it.isNotEmpty() },
-                            enabled = true
+                            pattern = pattern,
+                            serviceHint = ruleServiceDraft.trim().ifEmpty { null }
                         )
-                        val updated = otpConfig.copy(customRules = otpConfig.customRules + rule)
-                        ruleNameDraft = ""
-                        rulePatternDraft = ""
-                        ruleServiceDraft = ""
-                        showAddRuleDialog = false
-                        persistConfig(updated, "Custom OTP rule added")
+                        val rules = if (existing) {
+                            otpConfig.customRules.map { if (it.id == saved.id) saved else it }
+                        } else otpConfig.customRules + saved
+                        editingRule = null
+                        persistConfig(otpConfig.copy(customRules = rules), "Custom OTP rule saved")
                     }
                 ) { Text("Save", color = c.accent.fg) }
             },
             dismissButton = {
-                TextButton(onClick = { showAddRuleDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { editingRule = null }) { Text("Cancel") }
             }
         )
     }
@@ -299,8 +318,30 @@ fun OtpSettingsSection(
         )
         SettingsDivider()
         SettingRow(
+            title = "Code expiration",
+            subtitle = "Default lifetime when a message gives no expiration time.",
+            onClick = { showExpiration = true },
+            trailing = {
+                Box {
+                    UniSyncPill("${otpConfig.defaultTtlSecs / 60} min", style = PillStyle.ACCENT, uppercase = false)
+                    DropdownMenu(expanded = showExpiration, onDismissRequest = { showExpiration = false }) {
+                        listOf(120L, 300L, 600L).forEach { seconds ->
+                            DropdownMenuItem(
+                                text = { Text("${seconds / 60} min") },
+                                onClick = {
+                                    showExpiration = false
+                                    persistConfig(otpConfig.copy(defaultTtlSecs = seconds))
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        )
+        SettingsDivider()
+        SettingRow(
             title = "Auto-clear clipboard on expiry",
-            subtitle = "Removes expired OTPs automatically after ${otpConfig.defaultTtlSecs / 60} min.",
+            subtitle = "Clears a copied code when it expires.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -461,9 +502,12 @@ fun OtpSettingsSection(
             subtitle = if (otpConfig.customRules.isEmpty()) {
                 "Add optional regex rules for regional banks or enterprise SSO."
             } else {
-                "${otpConfig.customRules.size} custom rule(s) active."
+                "${otpConfig.customRules.count { it.enabled }} of ${otpConfig.customRules.size} enabled"
             },
-            onClick = { showAddRuleDialog = true },
+            onClick = {
+                if (otpConfig.customRules.size >= 64) actions.message("You can save up to 64 rules")
+                else editingRule = CustomOtpRule(UUID.randomUUID().toString(), "", "")
+            },
             trailing = {
                 UniSyncPill("Add rule", style = PillStyle.ACCENT, icon = UniSyncIcons.Rules, uppercase = false)
             }
@@ -482,8 +526,22 @@ fun OtpSettingsSection(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(rule.name, style = MaterialTheme.typography.labelLarge, color = c.text.primary)
+                    rule.serviceHint?.let { Text(it, style = UniSyncCaption, color = c.text.secondary) }
                     Text(rule.pattern, style = UniSyncCode, color = c.text.secondary)
                 }
+                UniSyncSwitch(
+                    checked = rule.enabled,
+                    modifier = Modifier.semantics { contentDescription = "Enable rule ${rule.name}" },
+                    onCheckedChange = { enabled ->
+                        val rules = otpConfig.customRules.map { if (it.id == rule.id) it.copy(enabled = enabled) else it }
+                        persistConfig(otpConfig.copy(customRules = rules))
+                    }
+                )
+                UniSyncIconButton(
+                    icon = UniSyncIcons.Edit,
+                    contentDescription = "Edit rule ${rule.name}",
+                    onClick = { editingRule = rule }
+                )
                 UniSyncIconButton(
                     icon = UniSyncIcons.Delete,
                     contentDescription = "Remove rule ${rule.name}",
@@ -494,6 +552,13 @@ fun OtpSettingsSection(
                     tint = c.status.danger.fg
                 )
             }
+        }
+
+        SuppressedOtpSources("Suppressed senders", otpConfig.suppressedSenders) { sender ->
+            persistConfig(otpConfig.copy(suppressedSenders = otpConfig.suppressedSenders - sender), "Sender allowed")
+        }
+        SuppressedOtpSources("Suppressed apps", otpConfig.suppressedApps) { app ->
+            persistConfig(otpConfig.copy(suppressedApps = otpConfig.suppressedApps - app), "App allowed")
         }
 
         SettingsDivider()
@@ -565,6 +630,18 @@ fun OtpSettingsSection(
                     color = c.accent.fg
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SuppressedOtpSources(title: String, sources: List<String>, onAllow: (String) -> Unit) {
+    if (sources.isEmpty()) return
+    SettingsDivider()
+    Text(title, style = MaterialTheme.typography.titleSmall, color = UniSyncTheme.colors.text.primary)
+    sources.forEach { source ->
+        SettingRow(title = source, onClick = { onAllow(source) }) {
+            UniSyncPill("Allow", style = PillStyle.ACCENT, uppercase = false)
         }
     }
 }

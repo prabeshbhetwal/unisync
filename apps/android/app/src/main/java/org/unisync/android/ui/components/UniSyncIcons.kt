@@ -1,6 +1,8 @@
 package org.unisync.android.ui.components
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.Bolt
@@ -83,6 +85,8 @@ object UniSyncIcons {
     val ClipboardOutlined: ImageVector get() = Icons.Outlined.ContentPaste
     val Copy: ImageVector get() = Icons.Rounded.ContentCopy
     val Circle: ImageVector get() = Icons.Rounded.Devices
+    val Teams: ImageVector get() = Icons.Rounded.Groups
+    val TeamsOutlined: ImageVector get() = Icons.Outlined.Groups
     val CircleOutlined: ImageVector get() = Icons.Outlined.Devices
     val Capture: ImageVector get() = Icons.Rounded.Bolt
     val CaptureOutlined: ImageVector get() = Icons.Outlined.Bolt

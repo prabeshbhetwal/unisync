@@ -576,7 +576,7 @@ private struct QRCodeCardView: View {
     }
 }
 
-private struct QRScannerSheetView: View {
+struct QRScannerSheetView: View {
     let onScan: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 

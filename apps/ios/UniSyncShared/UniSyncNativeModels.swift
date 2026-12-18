@@ -1,10 +1,23 @@
 import Foundation
 
 // JSON envelopes and records emitted by crates/unisync-ffi's C ABI.
-struct NativeResult<Value: Decodable & Sendable>: Decodable, Sendable {
-    let ok: Bool
-    let data: Value?
-    let error: String?
+public struct NativeResult<Value: Decodable & Sendable>: Decodable, Sendable {
+    public let ok: Bool
+    public let data: Value?
+    public let error: String?
+    public let unconfirmed: Bool?
+
+    public init(
+        ok: Bool,
+        data: Value? = nil,
+        error: String? = nil,
+        unconfirmed: Bool? = nil
+    ) {
+        self.ok = ok
+        self.data = data
+        self.error = error
+        self.unconfirmed = unconfirmed
+    }
 }
 
 struct NativeRecord: Decodable, Sendable {
@@ -30,6 +43,7 @@ struct NativeRecord: Decodable, Sendable {
     let gated_peer_ids: [String]?
     let mime_type: String?
     let ocr_text: String?
+    var url_title: String? = nil
     let image_width: Int?
     let image_height: Int?
     let expires_at_ms: UInt64?
@@ -72,6 +86,7 @@ struct NativeRecord: Decodable, Sendable {
             mimeType: mime_type,
             codeLanguage: code_language,
             ocrText: ocr_text,
+            urlTitle: url_title,
             imageWidth: image_width,
             imageHeight: image_height,
             otpInfo: otp_info,
@@ -152,6 +167,7 @@ struct NativeNearbyPairingResult: Decodable, Sendable { let peer_name: String }
 struct NativeNearbyPairingDecision: Decodable, Sendable { let responded: Bool }
 struct NativeCapture: Decodable, Sendable {
     let id: UUID?
+    let capture_ticket: UUID?
     let suppressed: Bool?
 }
 struct NativePair: Decodable, Sendable { let peer_name: String; let peer_id: String }
@@ -262,21 +278,84 @@ struct NativePinOffer: Decodable, Sendable {
     }
 }
 
-struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
-    let transfer_id: String
-    let direction: String
-    let peer_device_id: String
-    let peer_device_name: String
-    let total_files: Int
-    let completed_files: Int
-    let total_bytes: Int64
-    let transferred_bytes: Int64
-    let bytes_per_sec: Int64
-    let status: String
-    let current_file: String?
-    let note: String?
-    let error: String?
-    var id: String { transfer_id }
+public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
+    public static let terminalStatuses: Set<String> = ["completed", "failed", "cancelled", "declined"]
+
+    public let transfer_id: String
+    public let direction: String
+    public let peer_device_id: String
+    public let peer_device_name: String
+    public let total_files: Int
+    public let completed_files: Int
+    public let total_bytes: Int64
+    public let transferred_bytes: Int64
+    public let bytes_per_sec: Int64
+    public let status: String
+    public let current_file: String?
+    public let note: String?
+    public let error: String?
+    public let needs_sources: Bool?
+    public let eta_secs: Int64?
+    public let save_dir: String?
+    public let saved_paths: [String]?
+    public let created_at_ms: UInt64?
+    public let updated_at_ms: UInt64?
+
+    public var id: String { transfer_id }
+    public var needsSources: Bool { needs_sources ?? false }
+    public var isTerminal: Bool { Self.terminalStatuses.contains(status) }
+    public var isActive: Bool { status == "offered" || status == "transferring" }
+    public var retainsStagedSources: Bool { direction == "outgoing" && (!isTerminal || needsSources) }
+    public var resolvedSavedPaths: [String] { saved_paths ?? [] }
+
+    public var progressFraction: Double {
+        if total_bytes > 0 {
+            return min(max(Double(transferred_bytes) / Double(total_bytes), 0.0), 1.0)
+        }
+        return status == "completed" ? 1.0 : 0.0
+    }
+
+    public init(
+        transfer_id: String,
+        direction: String,
+        peer_device_id: String,
+        peer_device_name: String,
+        total_files: Int,
+        completed_files: Int,
+        total_bytes: Int64,
+        transferred_bytes: Int64,
+        bytes_per_sec: Int64,
+        status: String,
+        current_file: String? = nil,
+        note: String? = nil,
+        error: String? = nil,
+        needs_sources: Bool? = nil,
+        eta_secs: Int64? = nil,
+        save_dir: String? = nil,
+        saved_paths: [String]? = nil,
+        created_at_ms: UInt64? = nil,
+        updated_at_ms: UInt64? = nil
+    ) {
+        self.transfer_id = transfer_id
+        self.direction = direction
+        self.peer_device_id = peer_device_id
+        self.peer_device_name = peer_device_name
+        self.total_files = total_files
+        self.completed_files = completed_files
+        self.total_bytes = total_bytes
+        self.transferred_bytes = transferred_bytes
+        self.bytes_per_sec = bytes_per_sec
+        self.status = status
+        self.current_file = current_file
+        self.note = note
+        self.error = error
+        self.needs_sources = needs_sources
+        self.eta_secs = eta_secs
+        self.save_dir = save_dir
+        self.saved_paths = saved_paths
+        self.created_at_ms = created_at_ms
+        self.updated_at_ms = updated_at_ms
+    }
 }
 
 struct NativeUpdateCheck: Decodable, Sendable {

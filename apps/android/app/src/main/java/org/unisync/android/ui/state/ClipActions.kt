@@ -43,6 +43,7 @@ class ClipActions internal constructor(
     private val chooseFile: (List<LocalAttachment>, FileAction) -> Unit
 ) {
     private val attachmentRequests = mutableStateMapOf<String, AttachmentRequest>()
+    internal val localOnlyDeletes get() = prefs.localOnlyDeletes
 
     fun confirmFeedback() = hapticConfirm()
 
@@ -55,7 +56,8 @@ class ClipActions internal constructor(
         }
     }
 
-    private suspend fun hydrateText(item: PasteItem): Pair<String, String?> {
+    private suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
+        if (!isVisible(item)) return null
         val previewBytes = item.previewText.encodeToByteArray().size.toLong()
         if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
             return item.previewText to item.clipboardHtml
@@ -63,7 +65,12 @@ class ClipActions internal constructor(
         val hydrated = withContext(Dispatchers.IO) {
             runCatching { UniSyncBridge.itemText(item.id) }.getOrNull()
         }
-        return (hydrated?.text ?: item.previewText) to (hydrated?.html ?: item.clipboardHtml)
+        if (!isVisible(item)) return null
+        if (hydrated == null) {
+            message("Couldn’t load the complete clip")
+            return null
+        }
+        return (hydrated.text ?: item.previewText) to (hydrated.html ?: item.clipboardHtml)
     }
 
     private fun promoteInBackground(item: PasteItem) {
@@ -82,7 +89,7 @@ class ClipActions internal constructor(
             withAttachments(item) { performFileAction(it, FileAction.COPY, sourceItem = item) }
         } else {
             scope.launch {
-                val (fullText, fullHtml) = hydrateText(item)
+                val (fullText, fullHtml) = hydrateText(item) ?: return@launch
                 val ok = runCatching { context.writeTextClip("UniSync", fullText, fullHtml) }.isSuccess
                 if (ok) {
                     hapticConfirm()
@@ -97,7 +104,7 @@ class ClipActions internal constructor(
 
     fun copyAsPlainText(item: PasteItem) {
         scope.launch {
-            val (fullText, _) = hydrateText(item)
+            val (fullText, _) = hydrateText(item) ?: return@launch
             val ok = runCatching { context.writeTextClip("UniSync", fullText, html = null) }.isSuccess
             if (ok) {
                 hapticConfirm()
@@ -109,19 +116,49 @@ class ClipActions internal constructor(
         }
     }
 
-    fun copyValue(value: String, sourceItem: PasteItem? = null) {
+    private suspend fun isVisible(item: PasteItem): Boolean {
+        val visible = withContext(Dispatchers.IO) { UniSyncBridge.visibleInWorkspace(item.id) }
+        if (!visible) message("This clip is no longer available in the current Space")
+        return visible
+    }
+
+    internal fun whenVisible(item: PasteItem, action: () -> Unit) {
+        scope.launch {
+            if (isVisible(item)) action()
+        }
+    }
+
+    fun copyValue(
+        value: String,
+        sourceItem: PasteItem,
+        promote: Boolean = sourceItem.kind() == ClipKind.COLOR
+    ) = whenVisible(sourceItem) {
         val ok = runCatching { context.writeTextClip("UniSync", value) }.isSuccess
         if (ok) {
             hapticConfirm()
-            sourceItem?.let { promoteInBackground(it) }
+            if (promote) promoteInBackground(sourceItem)
         } else {
             hapticReject()
         }
         message(if (ok) "Copied" else "Couldn't copy this value")
     }
 
-    fun copyCleanUrl(item: PasteItem) {
-        val raw = item.displayText().trim()
+    fun openClipUrl(item: PasteItem, clean: Boolean) {
+        scope.launch {
+            val raw = hydrateText(item)?.first?.trim() ?: return@launch
+            openUrl(context, if (clean) cleanTrackingUrl(raw) else raw)
+        }
+    }
+
+    fun copyFencedCode(item: PasteItem) {
+        scope.launch {
+            val text = hydrateText(item)?.first ?: return@launch
+            copyValue("```${item.codeLanguage.orEmpty()}\n$text\n```", sourceItem = item)
+        }
+    }
+
+    fun copyCleanUrl(item: PasteItem) = scope.launch {
+        val raw = hydrateText(item)?.first?.trim() ?: return@launch
         val cleaned = cleanTrackingUrl(raw)
         val ok = runCatching { context.writeTextClip("UniSync", cleaned) }.isSuccess
         if (ok) {
@@ -160,40 +197,27 @@ class ClipActions internal constructor(
         }
     }
 
-    fun extractImageOcr(item: PasteItem) {
-        val existing = item.ocrText?.trim()
-        if (!existing.isNullOrEmpty()) {
-            val ok = runCatching { context.writeTextClip("UniSync OCR", existing) }.isSuccess
-            if (ok) {
-                hapticConfirm()
-                promoteInBackground(item)
-                message("Extracted text copied")
-            } else {
-                hapticReject()
-                message("Couldn't copy extracted text")
-            }
-            return
-        }
-        if (item.isAttachment && !item.blobCached) {
-            requestAttachment(item, AttachmentRequest.DOWNLOAD)
-            return
-        }
-        hapticConfirm()
-        message("OCR text syncs automatically when extracted on a paired desktop.")
-    }
-
     fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
         val otp = item.otpInfo ?: return copy(item)
-        val ok = runCatching { context.writeTextClip("UniSync Code", otp.normalizedCode, sensitive = true) }.isSuccess
-        if (ok) {
-            hapticConfirm()
-            scope.launch(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burn = burnAfterPaste) }
+        scope.launch {
+            if (!isVisible(item)) return@launch
+            val ok = runCatching {
+                context.writeTextClip("UniSync Code", otp.normalizedCode, sensitive = true)
+            }.isSuccess
+            if (!ok) {
+                hapticReject()
+                message("Couldn't copy verification code")
+                return@launch
             }
-            message(if (burnAfterPaste) "Code copied & burned" else "Verification code copied")
-        } else {
-            hapticReject()
-            message("Couldn't copy verification code")
+            hapticConfirm()
+            val consumed = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burnAfterPaste).optBoolean("ok") }.getOrDefault(false)
+            }
+            message(when {
+                !burnAfterPaste -> "Verification code copied"
+                consumed -> "Code copied & burned"
+                else -> "Code copied but could not be burned"
+            })
         }
     }
 
@@ -229,11 +253,11 @@ class ClipActions internal constructor(
         }
     }
 
-    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem? = null) {
+    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem) = whenVisible(sourceItem) {
         if (!entity.actionUrl.isNullOrBlank() && openEntityAction(context, entity)) {
             hapticConfirm()
         } else {
-            copyValue(entity.value, sourceItem = sourceItem)
+            copyValue(entity.value, sourceItem = sourceItem, promote = true)
         }
     }
 
@@ -249,7 +273,7 @@ class ClipActions internal constructor(
             withAttachments(item) { performFileAction(it, FileAction.SHARE) }
         } else {
             scope.launch {
-                val (fullText, _) = hydrateText(item)
+                val (fullText, _) = hydrateText(item) ?: return@launch
                 if (runCatching { shareText(context, fullText) }.isFailure) {
                     hapticReject()
                     message("Couldn't share this clip")
@@ -320,6 +344,7 @@ class ClipActions internal constructor(
         attachmentRequests[item.id] = request
         scope.launch {
             try {
+                if (!isVisible(item)) return@launch
                 when (request) {
                     AttachmentRequest.DOWNLOAD -> {
                         ClipboardFiles.get(context, item)
@@ -354,7 +379,8 @@ class ClipActions internal constructor(
         scope.launch {
             if (!item.blobCached) message("Downloading from your Circle…")
             try {
-                action(ClipboardFiles.get(context, item))
+                val files = ClipboardFiles.get(context, item)
+                if (isVisible(item)) action(files)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

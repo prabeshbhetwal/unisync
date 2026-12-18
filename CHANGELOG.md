@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-19
+
+### Added
+- Android and iOS now have a **Teams** tab. Create or join a team, manage members, review offers in **Team Inbox**, and send clips with **Split & Route**.
+- Use **Spaces** to separate Personal and Work clips, **Quick Shelf** to search by device, and **Copied Stack** to paste in order. Android launcher shortcuts and iOS Shortcuts open these tools directly.
+- Select multiple devices in iPhone and iPad **Transfers** and track the result for each recipient.
+- Mobile Settings now includes encrypted history backup and restore, storage limits, and optional email verification codes. The backup limit is 64 MiB. Restored clips enter Personal.
+- Search the full mobile history, manage verification code rules and remove sender blocks. Clear unpinned history for one Space on this device.
+- Zoom in on Android images, edit tags and extract English text offline. Open, save or share received files on iPhone and iPad.
+
+### Changed
+- Android capture methods moved to **Settings**. The lightning button still captures immediately.
+- Teams asks you to review a clip again if it changes before you send it.
+- Hide the app’s content without changing capture, sync or notification settings.
+
 ## [0.10.1] - 2026-12-18
 
 ### Fixed

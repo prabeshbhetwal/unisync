@@ -36,6 +36,33 @@ fn test_probe(app_id: Option<&str>, app_name: Option<&str>) -> ClipboardProbe {
     }
 }
 
+#[tokio::test]
+async fn personal_mail_codes_never_follow_the_foreground_work_filter() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(loopback_config(dir.path(), "Mail fixture")).await.unwrap();
+    let mut cfg = engine.otp_config();
+    cfg.enabled = true;
+    engine.set_otp_config(cfg).unwrap();
+    let input = OtpCaptureInput {
+        raw_text: "Your verification code is 651927".into(),
+        title: None,
+        sender: None,
+        app_id: None,
+        app_name: None,
+        channel: OtpChannel::Imap,
+        received_at_ms: now_unix_ms(),
+    };
+    engine.set_work_safe(true).unwrap();
+    for channel in [OtpChannel::Imap, OtpChannel::Sms, OtpChannel::Notification, OtpChannel::Shortcut, OtpChannel::Email] {
+        assert!(engine.capture_otp(OtpCaptureInput { channel, ..input.clone() }).await.unwrap().is_none());
+    }
+    engine.set_work_safe(false).unwrap();
+    let item = engine.capture_otp(input).await.unwrap().expect("mail code");
+    assert_eq!(engine.get_item_space_info(item.id).unwrap().space_id, SpaceId::Personal);
+    assert!(!engine.item_in_active_space(item.id).unwrap());
+    engine.shutdown();
+}
+
 async fn pair_personal_engines(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
     let offer = host
         .start_pairing_acceptor(PairingMode::Pin6, 60)

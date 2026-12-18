@@ -409,7 +409,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
 
     async fn command(&mut self, cmd: &str) -> Result<(String, Vec<ImapResponseItem>), ImapError> {
         let tag = self.next_tag();
-        self.write_raw(&format!("{tag} {cmd}\r\n")).await?;
+        let wire = zeroize::Zeroizing::new(format!("{tag} {cmd}\r\n"));
+        self.write_raw(&wire).await?;
         let mut untagged = Vec::new();
         let ok_prefix = format!("{tag} OK");
         let no_prefix = format!("{tag} NO");
@@ -440,11 +441,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
     }
 
     async fn login(&mut self, username: &str, password: &str) -> Result<(), ImapError> {
-        let cmd = format!(
+        let quoted = zeroize::Zeroizing::new(quote_imap_string(password));
+        let cmd = zeroize::Zeroizing::new(format!(
             "LOGIN {} {}",
             quote_imap_string(username),
-            quote_imap_string(password)
-        );
+            quoted.as_str()
+        ));
         self.command(&cmd)
             .await
             .map(|_| ())
@@ -758,18 +760,26 @@ where
     F: Fn(OtpCaptureInput) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    config.validate()?;
+    struct WatcherConfig(ImapOtpConfig);
+    impl Drop for WatcherConfig {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.0.password);
+        }
+    }
+    let protected = WatcherConfig(config);
+    protected.0.validate()?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let callback = Arc::new(on_capture);
 
     let task = tokio::spawn(async move {
+        let config = &protected.0;
         let mut seen_uids: HashSet<u32> = HashSet::new();
         let mut seen_order: VecDeque<u32> = VecDeque::new();
         let poll_interval = config.effective_poll_interval();
 
         while !*stop_rx.borrow() {
             match run_imap_watch_session(
-                &config,
+                config,
                 &mut seen_uids,
                 &mut seen_order,
                 poll_interval,
@@ -779,8 +789,8 @@ where
             .await
             {
                 Ok(()) => {}
-                Err(err) => {
-                    warn!("IMAP OTP watcher cycle error (will retry): {err}");
+                Err(_) => {
+                    warn!("IMAP OTP watcher cycle failed, retrying");
                 }
             }
 

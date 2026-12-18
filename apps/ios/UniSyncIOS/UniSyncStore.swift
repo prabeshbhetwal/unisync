@@ -10,6 +10,7 @@ enum NativeStoreState: Equatable, Sendable { case local, starting, ready, suspen
 struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     let id: String
     let direction: String
+    let peerDeviceId: String
     let peerName: String
     let totalFiles: Int
     let completedFiles: Int
@@ -17,6 +18,33 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     let totalBytes: Int64
     let interruptedAt: Date
     let reason: String
+    let batchID: UUID?
+
+    init(
+        id: String,
+        direction: String,
+        peerDeviceId: String = "",
+        peerName: String,
+        totalFiles: Int,
+        completedFiles: Int,
+        transferredBytes: Int64,
+        totalBytes: Int64,
+        interruptedAt: Date,
+        reason: String,
+        batchID: UUID? = nil
+    ) {
+        self.id = id
+        self.direction = direction
+        self.peerDeviceId = peerDeviceId
+        self.peerName = peerName
+        self.totalFiles = totalFiles
+        self.completedFiles = completedFiles
+        self.transferredBytes = transferredBytes
+        self.totalBytes = totalBytes
+        self.interruptedAt = interruptedAt
+        self.reason = reason
+        self.batchID = batchID
+    }
 }
 
 @MainActor final class UniSyncStore: ObservableObject {
@@ -27,6 +55,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     @Published var items: [PasteItem] = []
+    @Published private(set) var workspaceSummary: WorkspaceSummary?
     @Published var circle = CircleStatus()
     @Published private(set) var nearbyDevices: [NativeNearbyDevice] = []
     @Published private(set) var nearbyPairing: NativeNearbyPairing?
@@ -37,9 +66,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var capturing = false {
         didSet { updateCircleSyncingFlag() }
     }
-    @Published var query = ""
-    @Published var filter: FeedFilter = .all
-    @Published var selectedPeerFilterID: String? = nil
+    @Published var query = "" {
+        didSet { if oldValue != query { resetHistory(debounce: true) } }
+    }
+    @Published var filter: FeedFilter = .all {
+        didSet { if oldValue != filter { resetHistory() } }
+    }
+    @Published var selectedPeerFilterID: String? {
+        didSet { if oldValue != selectedPeerFilterID { resetHistory() } }
+    }
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var historyError = false
+    @Published private(set) var historyCursor: String?
+    private var historyTask: Task<Void, Never>?
+    private var recentPage: ClipboardHistoryPage?
+    private var historyIDs: Set<UUID>?
+    private var reloadHistoryPending = false
+    private var refreshAfterPage = false
     @Published var selected: [UUID] = []
     @Published private(set) var downloadingItemIDs: Set<UUID> = []
     @Published private(set) var extractingOcrIDs: Set<UUID> = []
@@ -52,6 +95,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var hapticSuccessCount = 0
     @Published private(set) var hapticSelectionCount = 0
     @Published private(set) var hapticWarningCount = 0
+    @Published var localOnlyDeletes: Bool {
+        didSet { sharedDefaults.set(localOnlyDeletes, forKey: Self.localOnlyDeletesKey) }
+    }
     @Published var automaticClipboardSync: Bool {
         didSet {
             guard automaticClipboardSync != oldValue else { return }
@@ -63,12 +109,18 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published var transfers: [NativeFileTransfer] = [] {
         didSet { updateCircleSyncingFlag() }
     }
+    @Published private(set) var sendBatches: [SendBatchState] = [] {
+        didSet { updateCircleSyncingFlag() }
+    }
+    @Published private(set) var retryingBatchRecipients: Set<String> = []
     @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
     @Published var autoAcceptTransfers = true
     @Published var updateInfo: NativeUpdateCheck?
     @Published var checkingUpdates = false
     private var lastUpdateCheck = Date.distantPast
-    @Published private(set) var nativeState: NativeStoreState = .local
+    @Published private(set) var nativeState: NativeStoreState = .local {
+        didSet { updateCircleSyncingFlag() }
+    }
     @Published private(set) var clipboardPolicyState: ClipboardDownloadPolicyState = .iosDefault
     @Published private(set) var policyLoaded = false
     @Published private(set) var savingPolicy = false
@@ -87,6 +139,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var revealedOtpIDs: Set<UUID> = []
     @Published var otpStatusMessage: String?
 
+    private nonisolated static let localOnlyDeletesKey = "unisync.localOnlyDeletes"
     private nonisolated static let deviceNameKey = "unisync.deviceName"
     private nonisolated static let relayURLKey = "unisync.relayURL"
     private nonisolated static let relayTokenVault = SharedKeychainVault(
@@ -94,6 +147,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         account: "offline-relay-token-v1"
     )
 
+    private var deletionWrites: [UUID: Task<Bool, Never>] = [:]
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
     private var statusToastDismissTask: Task<Void, Never>?
@@ -119,12 +173,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var localDeviceID: String?
     private var relayConfigured = false
     private var pinUpdates: Set<UUID> = []
+    private var materializationPurge: Task<Void, Never>?
     private var materializedItems: [UUID: [URL]] = [:]
     private var materializationTasks: [UUID: Task<[URL], Error>] = [:] {
         didSet { updateCircleSyncingFlag() }
     }
-    private var transferStages: [String: URL] = [:]
     private var ownerLock: DataDirOwnerLock?
+    private var preparingTransfers = 0
+    private var queueDrainRequested = false
     private var queueObserver: ShareQueueDarwinObserver?
     #if canImport(UIKit)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -156,13 +212,31 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     var hasActiveTransfers: Bool {
-        transfers.contains { $0.status == "offered" || $0.status == "transferring" }
+        switch nativeState {
+        case .suspending, .suspended, .failed:
+            return false
+        case .local, .starting, .ready:
+            return transfers.contains { $0.isActive }
+                || preparingTransfers > 0 || !retryingBatchRecipients.isEmpty
+                || sendBatches.contains { $0.activeCount > 0 }
+        }
+    }
+
+    var trackedBatchTransferIDs: Set<String> {
+        sendBatches.reduce(into: Set<String>()) { result, batch in
+            result.formUnion(batch.trackedTransferIds)
+        }
+    }
+
+    func isRetryingRecipient(batchID: UUID, peerID: String) -> Bool {
+        retryingBatchRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
     }
 
     init() {
         let defaults = UniSyncSharedContainer.sharedDefaults()
         UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(shared: defaults)
         self.sharedDefaults = defaults
+        self.localOnlyDeletes = defaults.bool(forKey: Self.localOnlyDeletesKey)
         self.automaticClipboardSync = defaults.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool ?? true
         #if canImport(UIKit)
         let defaultName = UIDevice.current.name
@@ -196,6 +270,104 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         startNativeEngine(isInitialLaunch: true)
     }
 
+    private var historyQuery: ClipboardHistoryQuery {
+        ClipboardHistoryQuery(
+            text: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            filter: filter,
+            deviceID: selectedPeerFilterID == "local-self" ? localDeviceID : selectedPeerFilterID
+        )
+    }
+
+    private nonisolated static func fetchHistory(
+        _ query: ClipboardHistoryQuery, cursor: String? = nil
+    ) throws -> ClipboardHistoryPage {
+        let args = try query.arguments(cursor: cursor)
+        return try decode(UniSyncIOSBridge.shared.workspace("shelf.query", args))
+    }
+
+    private func matchesWorkspace(_ page: ClipboardHistoryPage) -> Bool {
+        guard let summary = workspaceSummary else { return false }
+        return page.spaces == summary.spaces && page.scope == summary.scope && page.workSafe == summary.work_safe
+    }
+
+    // Keep the unfiltered head available to arrivals, Copied Stack and Quick Shelf.
+    // Only the matching IDs belong in the feed. Both sets use the same mutable rows.
+    private func displayHistory(_ rows: [PasteItem], cursor: String?) {
+        let matches = Set(rows.map(\.id))
+        historyIDs = historyQuery == ClipboardHistoryQuery() ? nil : matches
+        historyCursor = cursor
+        var combined = historyIDs == nil ? rows : recentPage?.appending(to: rows) ?? rows
+        if !deletionWrites.isEmpty { combined.removeAll { deletionWrites[$0.id] != nil } }
+        if items != combined { items = combined }
+        selected.removeAll { !matches.contains($0) }
+    }
+
+    private func resetHistory(debounce: Bool = false) {
+        guard nativeMode else { return }
+        historyTask?.cancel()
+        historyTask = nil
+        refreshAfterPage = false
+        loadingHistory = false
+        historyError = false
+        selected = []
+        if historyQuery == ClipboardHistoryQuery(), let recentPage {
+            displayHistory(recentPage.items, cursor: recentPage.cursor)
+        } else {
+            displayHistory([], cursor: nil)
+            if nativeReady, recentPage != nil { loadHistory(debounce: debounce) }
+        }
+    }
+
+    func loadHistory(debounce: Bool = false, refreshing: Bool = false) {
+        guard nativeReady else { return }
+        if loadingHistory {
+            if refreshing { refreshAfterPage = true }
+            return
+        }
+        let request = historyQuery
+        let start = refreshing ? nil : historyCursor
+        let targetCount = refreshing ? filtered.count : 0
+        loadingHistory = true
+        historyError = false
+        historyTask = Task { [weak self] in
+            do {
+                if debounce && !request.text.isEmpty { try await Task.sleep(for: .milliseconds(250)) }
+                guard let self, !Task.isCancelled else { return }
+                var rows = start == nil ? [] : self.filtered
+                var cursor = start
+                // Rebuild the loaded range after mutations without losing the user's place.
+                repeat {
+                    let page = try await Task.detached(priority: .userInitiated) { [cursor] in
+                        try Self.fetchHistory(request, cursor: cursor)
+                    }.value
+                    guard !Task.isCancelled, self.nativeReady, request == self.historyQuery else { return }
+                    guard self.matchesWorkspace(page) else {
+                        self.resetStaleHistory()
+                        self.refresh()
+                        return
+                    }
+                    rows = page.appending(to: rows)
+                    cursor = page.cursor
+                } while cursor != nil && rows.count < targetCount
+                self.displayHistory(rows, cursor: cursor)
+            } catch {
+                guard !Task.isCancelled else { return }
+                if refreshing { self?.displayHistory([], cursor: nil) }
+                self?.historyError = true
+            }
+            self?.loadingHistory = false
+            if self?.refreshAfterPage == true {
+                self?.refreshAfterPage = false
+                self?.loadHistory(refreshing: true)
+            }
+        }
+    }
+
+    private func resetStaleHistory() {
+        recentPage = nil
+        resetHistory()
+    }
+
     var filtered: [PasteItem] {
         let now = Date()
         let activePeer = selectedPeerFilterID.flatMap { peerID in
@@ -204,6 +376,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         return items.filter { item in
             if item.isOtp && item.isOtpExpired(at: now) {
                 return false
+            }
+            if nativeMode {
+                // FTS may have matched tags, OCR, or words outside the preview.
+                return historyIDs?.contains(item.id) ?? true
             }
             if let peerID = selectedPeerFilterID {
                 if peerID == "local-self" {
@@ -298,6 +474,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let recognised = try await Task.detached(priority: .userInitiated) {
                     try ClipboardImageOCR.recognise(bytes)
                 }.value
+                try await self.requireVisible(item.id)
                 let trimmed = recognised.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     self.showToast("No text found in image", symbol: "text.viewfinder", kind: .info)
@@ -360,10 +537,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func toggleRevealOtp(_ item: PasteItem) {
-        if revealedOtpIDs.contains(item.id) {
-            revealedOtpIDs.remove(item.id)
-        } else {
-            revealedOtpIDs.insert(item.id)
+        if revealedOtpIDs.remove(item.id) == nil {
+            whenVisible(item.id) { self.revealedOtpIDs.insert(item.id) }
         }
         hapticSelectionCount += 1
     }
@@ -481,7 +656,6 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         let activeDeviceName = deviceName
         let savedRelayURL = relayURL
-        let transferRoot = cacheDirectory.appending(path: "transfer-staging", directoryHint: .isDirectory)
 
         startEngineTask?.cancel()
         startEngineTask = Task { [weak self] in
@@ -543,10 +717,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
                             bridge.cleanupClipboardImports()
-                            if isInitialLaunch {
-                                // The outgoing transfer worker and its local source map are process-local.
-                                try? FileManager.default.removeItem(at: transferRoot)
-                            }
+                            // Do not wipe transfer staging on launch: Rust's TransferJournal retains
+                            // pending/resumable outgoing offers (`needs_sources`) across restarts.
+                            // SendStageManager sweeps orphaned directories only after a confirmed idle snapshot.
                         }
                         return .success((lock, startResult))
                     } catch {
@@ -575,7 +748,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self.publishRuntimeSnapshot(active: self.appActive)
                 self.refresh()
                 self.startPresencePoll()
+                if UserDefaults.standard.bool(forKey: "workspace.linkPreviews") {
+                    _ = try? await MobileWorkspace.request("workspace.linkPreviews", ["enabled": true])
+                }
                 self.drainSharedQueue()
+                Task { await MailCodes.resume() }
             case .failure(let error):
                 if error is CancellationError { return }
                 self.nativeState = .failed
@@ -614,6 +791,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 startNativeEngine(isInitialLaunch: false)
             } else {
                 noteForeground()
+                if nativeReady { Task { await MailCodes.resume() } }
             }
             publishRuntimeSnapshot(active: true)
         } else {
@@ -654,9 +832,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let deadline = Date().addingTimeInterval(20)
                 while Date() < deadline && !Task.isCancelled && !self.appActive {
                     if self.nativeReady {
-                        let listResponse = await Task.detached { UniSyncIOSBridge.shared.listTransfers() }.value
-                        if let list: [NativeFileTransfer] = try? Self.decode(listResponse) {
-                            self.applyTransfers(list)
+                        let refreshed = await Task.detached {
+                            let bridge = UniSyncIOSBridge.shared
+                            let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
+                            let list = SendStageManager.shared.refreshTransfers(
+                                listTransfers: { bridge.listTransfers() },
+                                fetchPairedPeerIds: { pairedIDs }
+                            )
+                            return (list, pairedIDs)
+                        }.value
+                        if let list = refreshed.0 {
+                            self.applyTransfers(list, pairedPeerIDs: refreshed.1)
                         }
                     }
                     if !self.hasActiveTransfers && self.materializationTasks.isEmpty && !self.capturing {
@@ -691,6 +877,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         presencePoll = nil
         refreshTask?.cancel()
         refreshTask = nil
+        resetStaleHistory()
 
         if nativeState == .ready || nativeState == .starting {
             nativeState = .suspending
@@ -724,20 +911,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     private func recordInterruptedTransfers(reason: String) {
-        let active = transfers.filter { $0.status == "offered" || $0.status == "transferring" }
+        let active = transfers.filter { $0.isActive }
         guard !active.isEmpty else { return }
         let now = Date()
         for transfer in active {
+            let matchedBatchID = sendBatches.first(where: { $0.trackedTransferIds.contains(transfer.id) })?.id
             let record = InterruptedTransferRecord(
                 id: transfer.id,
                 direction: transfer.direction,
+                peerDeviceId: transfer.peer_device_id,
                 peerName: transfer.peer_device_name,
                 totalFiles: transfer.total_files,
                 completedFiles: transfer.completed_files,
                 transferredBytes: transfer.transferred_bytes,
                 totalBytes: transfer.total_bytes,
                 interruptedAt: now,
-                reason: reason
+                reason: reason,
+                batchID: matchedBatchID
             )
             if let idx = interruptedTransfers.firstIndex(where: { $0.id == record.id }) {
                 interruptedTransfers[idx] = record
@@ -746,7 +936,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }
         }
         // Clear stale active entries from the in-memory list so UI never displays a frozen "Transferring" row.
-        transfers.removeAll { $0.status == "offered" || $0.status == "transferring" }
+        // Staged files and live send batches remain preserved so accepted offers can auto-resume or be retried.
+        transfers.removeAll { $0.isActive }
     }
 
     func dismissInterruptedTransfer(_ id: String) {
@@ -791,28 +982,52 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Refresh, Policy & Events
 
-    func refresh() {
+    func refresh(reloadHistory: Bool = true) {
         guard nativeReady else { return }
         refreshPending = true
+        reloadHistoryPending = reloadHistoryPending || reloadHistory
         guard refreshTask == nil else { return }
         refreshTask = Task { [weak self] in
             while let self, self.refreshPending {
                 self.refreshPending = false
+                let reloadHistory = self.reloadHistoryPending
+                self.reloadHistoryPending = false
                 let arrival = self.pendingArrival
                 self.statusGeneration += 1
                 let statusGen = self.statusGeneration
                 let responses = await Task.detached {
                     let bridge = UniSyncIOSBridge.shared
+                    let searchResp = Result { try Self.fetchHistory(ClipboardHistoryQuery()) }
+                    let statusResp = bridge.status()
+                    let pairedPeerIDs = Self.fetchPairedPeerIDs(fromStatusJSON: statusResp)
+                    let refreshedTransfers = SendStageManager.shared.refreshTransfers(
+                        listTransfers: { bridge.listTransfers() },
+                        fetchPairedPeerIds: { pairedPeerIDs }
+                    )
                     return (
-                        bridge.search(limit: 200),
-                        bridge.status(),
-                        bridge.listTransfers(),
+                        searchResp,
+                        statusResp,
+                        refreshedTransfers,
                         bridge.clipboardDownloadPolicy(),
                         bridge.listActiveOtps(),
                         bridge.getOtpConfig(),
-                        bridge.smartLensCounts()
+                        bridge.smartLensCounts(),
+                        bridge.workspace("workspace.summary", "{}"),
+                        pairedPeerIDs
                     )
                 }.value
+
+                guard !Task.isCancelled, self.nativeReady else { return }
+                let summary: WorkspaceSummary? = try? Self.decode(responses.7)
+                if let summary, summary != self.workspaceSummary {
+                    if summary.work_safe && self.workspaceSummary?.work_safe != true {
+                        self.purgeMaterializedClips()
+                    }
+                    if self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
+                        Task { await MailCodes.resume() }
+                    }
+                    self.workspaceSummary = summary
+                }
 
                 if let policyState: ClipboardDownloadPolicyState = try? Self.decode(responses.3) {
                     if policyState != self.clipboardPolicyState {
@@ -839,9 +1054,27 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 }
 
                 do {
-                    let records: [NativeRecord] = try Self.decode(responses.0)
-                    let items = records.map(\.item)
-                    if items != self.items { self.items = items }
+                    let page = try responses.0.get()
+                    guard summary != nil, self.matchesWorkspace(page) else {
+                        throw NativeError(message: "Space changed. Refresh clipboard history.")
+                    }
+                    let items = page.items
+                    let changed = page != self.recentPage
+                    let scopeChanged = self.recentPage.map { !self.matchesWorkspace($0) } ?? true
+                    self.recentPage = page
+                    if scopeChanged {
+                        self.resetHistory()
+                    } else if changed || reloadHistory {
+                        if self.historyQuery == ClipboardHistoryQuery(), !self.loadingHistory,
+                           self.items.count <= page.items.count {
+                            self.displayHistory(page.items, cursor: page.cursor)
+                        } else {
+                            self.loadHistory(refreshing: true)
+                        }
+                    }
+                    if let shown = self.arrival, !items.contains(where: { $0.id == shown.item.id }) {
+                        self.dismissArrival()
+                    }
                     if self.appActive, let arrival, self.pendingArrival == arrival,
                        let item = items.first(where: { $0.id == arrival.id }) {
                         self.presentArrival(item)
@@ -855,11 +1088,16 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         }
                     }
                 } catch {
+                    self.resetStaleHistory()
+                    self.activeOtps = []
+                    self.selected = []
+                    self.smartLensCounts = .empty
+                    self.dismissArrival()
                     self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
                 }
 
-                if let list: [NativeFileTransfer] = try? Self.decode(responses.2) {
-                    self.applyTransfers(list)
+                if let list = responses.2 {
+                    self.applyTransfers(list, pairedPeerIDs: responses.8)
                 }
             }
             self?.refreshTask = nil
@@ -1151,8 +1389,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
         Task { [weak self] in
             let entries = await Task.detached(priority: .utility) {
-                SharedImportQueue.recoverInterruptedImports()
-                return SharedImportQueue.listEntries()
+                SharedImportQueue.listEntries()
             }.value
             guard let self else { return }
             if entries != self.sharedQueueEntries {
@@ -1167,12 +1404,21 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             refreshSharedQueueSnapshot()
             return
         }
-        guard queueDrainTask == nil else { return }
+        guard queueDrainTask == nil else {
+            queueDrainRequested = true
+            return
+        }
         let profileDir = profileDirectory
 
         queueDrainTask = Task { [weak self] in
-            defer { self?.queueDrainTask = nil }
             guard let self else { return }
+            defer {
+                self.queueDrainTask = nil
+                if self.queueDrainRequested {
+                    self.queueDrainRequested = false
+                    self.drainSharedQueue()
+                }
+            }
 
             let initialEntries = await Task.detached(priority: .utility) {
                 SharedImportQueue.recoverInterruptedImports()
@@ -1196,9 +1442,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let claimed = await Task.detached(priority: .userInitiated) {
                     SharedImportQueue.claimNextQueuedEntry()
                 }.value
-                guard let entry = claimed else { break }
-
                 self.sharedQueueEntries = await Task.detached { SharedImportQueue.listEntries() }.value
+                guard let entry = claimed else { break }
 
                 switch entry.destination {
                 case .clipboard:
@@ -1218,27 +1463,71 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     }
 
                 case .directTransfer:
+                    let failure: String?
                     do {
-                        guard let peerID = entry.targetPeerId, !peerID.isEmpty else {
-                            throw NativeError(message: "The queued transfer has no recipient device.")
-                        }
                         let urls = try await Task.detached(priority: .userInitiated) {
                             try SharedNativeCapture.resolveDirectTransferFiles(for: entry)
                         }.value
-                        try await self.startFileTransfer(toPeerId: peerID, urls: urls, note: entry.note)
-                        await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
-                    } catch is CancellationError {
-                        await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
-                        break
+                        _ = try await self.startFileTransferBatchOffer(
+                            toPeerIds: entry.pendingRecipients.map(\.deviceId),
+                            urls: urls,
+                            note: entry.note,
+                            retainBatchPin: true,
+                            recordBatchOnAllFailed: false,
+                            queueClaim: entry
+                        )
+                        failure = nil
                     } catch {
-                        await Task.detached {
-                            SharedImportQueue.markFailed(id: entry.id, message: error.localizedDescription)
+                        failure = error.localizedDescription
+                    }
+
+                    // Only the per-device checkpoints decide which recipients can be retried.
+                    // An I/O error here must leave the claim intact for conservative recovery.
+                    do {
+                        try await Task.detached {
+                            try SharedImportQueue.finishDirectTransfer(entry, error: failure)
                         }.value
+                    } catch {
+                        self.message = "Could not update the file queue. Check active transfers before sending again."
                     }
                 }
 
                 self.sharedQueueEntries = await Task.detached { SharedImportQueue.listEntries() }.value
             }
+        }
+    }
+
+    func confirmQueuedSend(_ entry: SharedQueueEntry) {
+        guard nativeReady, appActive else { return }
+        Task { [weak self] in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try SharedImportQueue.confirmSend(entry)
+                }.value
+                self?.drainSharedQueue()
+            } catch {
+                self?.message = error.localizedDescription
+                self?.refreshSharedQueueSnapshot()
+            }
+        }
+    }
+
+    func discardQueuedTransfer(_ entry: SharedQueueEntry) {
+        Task { [weak self] in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let transfers: [NativeFileTransfer]
+                    if entry.unconfirmedPeerIds.isEmpty {
+                        transfers = []
+                    } else {
+                        transfers = try Self.decode(UniSyncIOSBridge.shared.listTransfers())
+                    }
+                    try SharedImportQueue.discardTransfer(entry, transfers: transfers)
+                }.value
+            } catch {
+                self?.message = error.localizedDescription
+            }
+            self?.refreshSharedQueueSnapshot()
         }
     }
 
@@ -1284,6 +1573,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             do {
                 let saved: OtpConfig = try Self.decode(response)
                 self.otpConfig = saved
+                await MailCodes.resume()
             } catch {
                 self.message = "Could not save OTP settings: \(error.localizedDescription)"
             }
@@ -1358,64 +1648,77 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func copyOtp(_ item: PasteItem) {
-        let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
-        #if canImport(UIKit)
-        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
-        if let exp = item.expiresAt, exp > Date() {
-            options[.expirationDate] = exp
-        }
-        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: code]], options: options)
-        ownPasteboardChange = UIPasteboard.general.changeCount
-        lastObservedPasteboardChangeCount = ownPasteboardChange
-        #endif
-        hapticSuccessCount += 1
-        let burn = otpConfig.burnAfterPaste
-        if burn {
-            items.removeAll { $0.id == item.id }
-            activeOtps.removeAll { $0.id == item.id }
-            showToast("Copied & burned code", symbol: "flame.fill", kind: .success)
-        } else {
-            showToast("Copied verification code", symbol: "key.fill", kind: .success)
-        }
-        guard nativeReady else { return }
-        Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
-                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
-            }.value
-            guard let self else { return }
-            _ = try? Self.decode(response) as NativeOtpConsumeResult
-            self.refresh()
-        }
+        copyCode(item, burn: otpConfig.burnAfterPaste)
     }
 
     func copyAndBurnOtp(_ item: PasteItem) {
-        let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
-        #if canImport(UIKit)
-        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
-        if let exp = item.expiresAt, exp > Date() {
-            options[.expirationDate] = exp
+        copyCode(item, burn: true)
+    }
+
+    func requireVisible(_ id: UUID) async throws {
+        if nativeMode {
+            guard nativeReady else { throw NativeError(message: "The native engine is not ready.") }
+            let result = try await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
+            guard nativeReady, result["visible"] as? Bool == true, deletionWrites[id] == nil else {
+                throw NativeError(message: "Clip unavailable in this Space.")
+            }
         }
-        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: code]], options: options)
-        ownPasteboardChange = UIPasteboard.general.changeCount
-        lastObservedPasteboardChangeCount = ownPasteboardChange
-        #endif
-        items.removeAll { $0.id == item.id }
-        activeOtps.removeAll { $0.id == item.id }
-        revealedOtpIDs.remove(item.id)
-        hapticSuccessCount += 1
-        showToast("Copied & burned code", symbol: "flame.fill", kind: .success)
-        guard nativeReady else { return }
-        Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
-                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true)
-            }.value
-            guard let self else { return }
-            _ = try? Self.decode(response) as NativeOtpConsumeResult
-            self.refresh()
+        try Task.checkCancellation()
+    }
+
+    func whenVisible(_ id: UUID, perform: @escaping @MainActor () -> Void) {
+        Task {
+            do {
+                try await requireVisible(id)
+                perform()
+            } catch is CancellationError {
+                return
+            } catch {
+                refresh()
+                showToast("Clip unavailable in this Space", symbol: "lock.fill", kind: .warning)
+            }
         }
     }
+
+    func copyDerivedText(_ value: String, from item: PasteItem, toast: String) {
+        whenVisible(item.id) {
+            self.writeLocalText(value, expirationDate: item.expiresAt, toastMessage: toast, promoteItemID: item.id)
+        }
+    }
+
+    private func copyCode(_ item: PasteItem, burn: Bool) {
+        Task {
+            do {
+                try await requireVisible(item.id)
+                guard item.expiresAt.map({ $0 > Date() }) ?? true else { return }
+                let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !code.isEmpty else { return }
+                #if canImport(UIKit)
+                writeLocalText(code, expirationDate: item.expiresAt, toastMessage: nil)
+                #else
+                return
+                #endif
+                if nativeReady {
+                    let response = await Task.detached(priority: .userInitiated) {
+                        UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
+                    }.value
+                    let _: NativeOtpConsumeResult = try Self.decode(response)
+                    refresh()
+                }
+                if burn {
+                    items.removeAll { $0.id == item.id }
+                    activeOtps.removeAll { $0.id == item.id }
+                    revealedOtpIDs.remove(item.id)
+                }
+                showToast(burn ? "Copied & burned code" : "Copied verification code",
+                          symbol: burn ? "flame.fill" : "key.fill", kind: .success)
+            } catch {
+                refresh()
+                message = "Could not complete the code action. Check the current Space and code expiry."
+            }
+        }
+    }
+
 
     func burnOtp(_ item: PasteItem) {
         items.removeAll { $0.id == item.id }
@@ -1499,7 +1802,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
-                if self?.appActive == true { self?.refresh() }
+                if self?.appActive == true { self?.refresh(reloadHistory: false) }
             }
         }
     }
@@ -1745,8 +2048,26 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     /// Writes local-only text to `UIPasteboard.general` tagged with `com.unisync.origin`
     /// and updates `ownPasteboardChange` + `lastObservedPasteboardChangeCount` so UniSync
     /// never mistakes its own write for an external local copy or echo.
+    func writeInboxClipboard(_ data: Data, typeIdentifier: String, sensitive: Bool) {
+        #if canImport(UIKit)
+        let board = UIPasteboard.general
+        var values: [String: Any] = [typeIdentifier: data, ClipboardProvider.origin: Data([1])]
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        if sensitive {
+            values["org.nspasteboard.ConcealedType"] = Data()
+            values["org.nspasteboard.TransientType"] = Data()
+            options[.expirationDate] = Date().addingTimeInterval(60)
+        }
+        board.setItems([values], options: options)
+        ownPasteboardChange = board.changeCount
+        lastObservedPasteboardChangeCount = board.changeCount
+        hapticSuccessCount += 1
+        #endif
+    }
+
     func writeLocalText(
         _ value: String,
+        html: String? = nil,
         expirationDate: Date? = nil,
         toastMessage: String? = "Copied",
         promoteItemID: UUID? = nil
@@ -1757,10 +2078,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let expirationDate {
             options[.expirationDate] = expirationDate
         }
-        pasteboard.setItems(
-            [[UTType.utf8PlainText.identifier: value, ClipboardProvider.origin: Data([1])]],
-            options: options
-        )
+        var values: [String: Any] = [UTType.utf8PlainText.identifier: value, ClipboardProvider.origin: Data([1])]
+        if let html, !html.isEmpty { values[UTType.html.identifier] = Data(html.utf8) }
+        pasteboard.setItems([values], options: options)
         ownPasteboardChange = pasteboard.changeCount
         lastObservedPasteboardChangeCount = pasteboard.changeCount
         hapticSuccessCount += 1
@@ -1841,22 +2161,28 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
-    private func writeClipboard(
+    func writeClipboard(
         _ item: PasteItem,
         plainText: Bool,
-        canWriteText: () -> Bool = { true }
+        canWriteText: () -> Bool = { true },
+        beforeWrite: @MainActor () async throws -> Void = {}
     ) async throws {
+        try await requireVisible(item.id)
         let pasteboard = UIPasteboard.general
         switch item.type {
         case .file:
             let urls = try await prepareAttachments(item)
             let providers = try urls.map(ClipboardProvider.fileProvider)
+            try await requireVisible(item.id)
+            try await beforeWrite()
             try Task.checkCancellation()
             pasteboard.setItemProviders(providers, localOnly: true, expirationDate: nil)
         case .image:
             let bytes = try await fullImageData(item)
             let type = ClipboardProvider.imageType(bytes) ?? item.mimeType.flatMap { UTType(mimeType: $0) }
             guard let type else { throw NativeError(message: "The image format could not be identified.") }
+            try await requireVisible(item.id)
+            try await beforeWrite()
             try Task.checkCancellation()
             pasteboard.setItems([[type.identifier: bytes, ClipboardProvider.origin: Data([1])]], options: [.localOnly: true])
         default:
@@ -1874,6 +2200,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 if let rtf = content.rtf_b64 { values[UTType.rtf.identifier] = rtf }
             }
             guard values.count > 1 else { throw NativeError(message: "No text representation is available.") }
+            try await requireVisible(item.id)
+            try await beforeWrite()
             try Task.checkCancellation()
             guard canWriteText() else { return }
             pasteboard.setItems([values], options: [.localOnly: true])
@@ -1909,24 +2237,59 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard let url = try await prepareAttachments(item).first else {
             throw NativeError(message: "Image data is unavailable.")
         }
-        return try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+        let bytes = try await Task.detached { try Data(contentsOf: url, options: .mappedIfSafe) }.value
+        try await requireVisible(item.id)
+        return bytes
+    }
+
+    func purgeMaterializedClips(_ ids: Set<UUID>? = nil) {
+        guard ids?.isEmpty != true else { return }
+        materializedItems = materializedItems.filter { !(ids?.contains($0.key) ?? true) }
+        let writers = materializationTasks.filter { ids?.contains($0.key) ?? true }
+        for (id, writer) in writers {
+            writer.cancel()
+            materializationTasks[id] = nil
+        }
+        // A native download can finish after cancellation. Drain it before removal,
+        // and let any new materialization wait for the removal to finish.
+        let previous = materializationPurge
+        let cache = ClipboardMaterializationCache(cacheDirectory: cacheDirectory)
+        materializationPurge = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            for writer in writers.values { _ = await writer.result }
+            do { try cache.purge(ids) }
+            catch { await self?.showToast("Couldn’t clear cached clip files", kind: .warning) }
+        }
     }
 
     func prepareAttachments(_ item: PasteItem) async throws -> [URL] {
         guard item.type == .file || item.type == .image else {
             throw NativeError(message: "This item has no attachments.")
         }
+        try await requireVisible(item.id)
         if let urls = materializedItems[item.id], urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
             return urls
         }
-        if let task = materializationTasks[item.id] { return try await task.value }
+        if let task = materializationTasks[item.id] {
+            let urls = try await task.value
+            try await requireVisible(item.id)
+            guard !task.isCancelled else { throw CancellationError() }
+            return urls
+        }
         guard !nativeMode || nativeReady else { throw NativeError(message: "The native engine is not ready.") }
         let native = nativeReady
-        let directory = cacheDirectory.appending(path: "clipboard-materialized/\(item.id.uuidString)", directoryHint: .isDirectory)
-        let task = Task.detached { try Self.materialize(item, native: native, at: directory) }
+        let directory = ClipboardMaterializationCache(cacheDirectory: cacheDirectory).directory(for: item.id)
+        let purge = materializationPurge
+        let task = Task.detached {
+            await purge?.value
+            try Task.checkCancellation()
+            return try Self.materialize(item, native: native, at: directory)
+        }
         materializationTasks[item.id] = task
-        defer { materializationTasks[item.id] = nil }
+        defer { if materializationTasks[item.id] == task { materializationTasks[item.id] = nil } }
         let urls = try await task.value
+        try await requireVisible(item.id)
+        guard materializationTasks[item.id] == task else { throw CancellationError() }
         materializedItems[item.id] = urls
         itemErrors[item.id] = nil
         if native, let index = items.firstIndex(where: { $0.id == item.id }) { items[index].cached = true }
@@ -2212,8 +2575,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             message = "The native engine is not ready."
             return
         }
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items.remove(at: index)
+        guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil else { return }
+        // A detail opened from Quick Shelf can refer to a clip outside the loaded feed.
+        let index = items.firstIndex(where: { $0.id == item.id }) ?? items.count
+        guard index < items.count || nativeReady else { return }
+        if index < items.count { items.remove(at: index) }
         selected.removeAll { $0 == item.id }
         let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
         pendingDeletes.append(toast)
@@ -2240,14 +2606,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         if nativeMode {
             let itemID = item.id
-            Task { [weak self] in
+            let localOnly = localOnlyDeletes
+            deletionWrites[itemID] = Task { [weak self] in
                 let response = await Task.detached(priority: .userInitiated) {
-                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: false)
+                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: localOnly)
                 }.value
-                guard let self else { return }
+                guard let self else { return false }
+                self.deletionWrites[itemID] = nil
                 do {
-                    let _: NativeDeleteResult = try Self.decode(response)
+                    let result: NativeDeleteResult = try Self.decode(response)
+                    guard result.deleted else { throw NativeError(message: "Clip was not removed.") }
+                    self.purgeMaterializedClips([itemID])
                     self.refresh()
+                    return true
                 } catch {
                     self.deleteTasks[itemID]?.cancel()
                     self.deleteTasks[itemID] = nil
@@ -2255,10 +2626,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     if self.visibleDeleteToast?.id == toast.id {
                         self.dismissDeleteToast()
                     }
-                    if !self.items.contains(where: { $0.id == itemID }) {
-                        self.items.insert(item, at: min(index, self.items.count))
-                    }
+                    // Never reinsert a snapshot after a Space change.
+                    self.refresh()
                     self.message = "Could not delete item: \(error.localizedDescription)"
+                    return false
                 }
             }
         }
@@ -2271,22 +2642,25 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if visibleDeleteToast?.id == deletion.id {
             dismissDeleteToast()
         }
-        if !items.contains(where: { $0.id == deletion.item.id }) {
-            items.insert(deletion.item, at: min(deletion.index, items.count))
-        }
         guard nativeMode else {
+            if !items.contains(where: { $0.id == deletion.item.id }) {
+                items.insert(deletion.item, at: min(deletion.index, items.count))
+            }
             hapticSuccessCount += 1
             showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
             return
         }
         let itemID = deletion.item.id
+        let write = deletionWrites[itemID]
         Task { [weak self] in
+            if let write, await !write.value { return }
             let response = await Task.detached(priority: .userInitiated) {
                 UniSyncIOSBridge.shared.restoreItem(itemID)
             }.value
             guard let self else { return }
             do {
-                let _: NativeRestoreResult = try Self.decode(response)
+                let result: NativeRestoreResult = try Self.decode(response)
+                guard result.restored else { throw NativeError(message: "Clip was not restored.") }
                 self.hapticSuccessCount += 1
                 self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
                 self.refresh()
@@ -2304,6 +2678,15 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Direct File Transfers
 
+    private nonisolated static func retryKey(batchID: UUID, peerID: String) -> String {
+        "\(batchID.uuidString):\(peerID)"
+    }
+
+    private nonisolated static func fetchPairedPeerIDs(fromStatusJSON statusJSON: String) -> Set<String>? {
+        guard let status: NativeStatus = try? Self.decode(statusJSON) else { return nil }
+        return Set(status.peers.filter { !$0.is_self }.map(\.device_id))
+    }
+
     func sendFiles(toPeerId peerId: String, urls: [URL], note: String? = nil) {
         Task { [weak self] in
             guard let self else { return }
@@ -2313,37 +2696,375 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func startFileTransfer(toPeerId peerId: String, urls: [URL], note: String? = nil) async throws {
+        let offer = try await startFileTransferBatchOffer(
+            toPeerIds: [peerId],
+            urls: urls,
+            note: note,
+            retainBatchPin: true,
+            recordBatchOnAllFailed: false
+        )
+        if offer.startedCount == 0 && offer.unconfirmedCount == 0 {
+            let detail = offer.batch.recipients.first?.errorMessage
+                ?? (offer.feedbackMessage.isEmpty ? "Could not start file transfer." : offer.feedbackMessage)
+            throw NativeError(message: detail)
+        }
+    }
+
+    @discardableResult
+    func startFileTransferBatch(
+        toPeerIds peerIds: [String],
+        urls: [URL],
+        note: String? = nil
+    ) async throws -> SendBatchState {
+        let offer = try await startFileTransferBatchOffer(
+            toPeerIds: peerIds,
+            urls: urls,
+            note: note,
+            retainBatchPin: true,
+            recordBatchOnAllFailed: true
+        )
+        if offer.startedCount == 0 && offer.unconfirmedCount == 0 && offer.batch.retryablePeerIds.isEmpty {
+            let detail = offer.feedbackMessage.isEmpty ? "Could not start file transfer." : offer.feedbackMessage
+            throw NativeError(message: detail)
+        }
+        return sendBatches.first(where: { $0.id == offer.batch.id }) ?? offer.batch
+    }
+
+    private func startFileTransferBatchOffer(
+        toPeerIds peerIds: [String],
+        urls: [URL],
+        note: String?,
+        retainBatchPin: Bool,
+        recordBatchOnAllFailed: Bool,
+        queueClaim: SharedQueueEntry? = nil
+    ) async throws -> SendBatchOfferResult {
         guard nativeReady else { throw NativeError(message: "Sending files requires the native engine.") }
         guard !urls.isEmpty else { throw NativeError(message: "Choose files or folders to send.") }
-        let staging = cacheDirectory.appending(path: "transfer-staging/\(UUID().uuidString)", directoryHint: .isDirectory)
-        let transfer: NativeFileTransfer = try await Task.detached {
-            do {
-                let paths = try urls.map { try ClipboardFiles.stage($0, in: staging).path }
-                return try Self.decode(UniSyncIOSBridge.shared.sendFiles(toPeerId: peerId, filePaths: paths, note: note))
-            } catch {
-                try? FileManager.default.removeItem(at: staging)
-                throw error
+        var seenPeerIDs = Set<String>()
+        let uniquePeerIDs = peerIds.filter { !$0.isEmpty && seenPeerIDs.insert($0).inserted }
+        guard !uniquePeerIDs.isEmpty else { throw NativeError(message: "Choose at least one recipient device.") }
+
+        let cleanNote: String? = {
+            guard let note else { return nil }
+            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+
+        preparingTransfers += 1
+        defer { preparingTransfers -= 1 }
+        let outcome: (offer: SendBatchOfferResult, refreshedTransfers: [NativeFileTransfer]?, pairedPeerIDs: Set<String>) =
+            try await Task.detached(priority: .userInitiated) {
+                let stage = try SendStageManager.shared.stage(urls: urls, requireAll: queueClaim != nil)
+                guard !stage.stagedPaths.isEmpty else {
+                    throw NativeError(message: "Couldn't read the selected files. Try picking them again.")
+                }
+
+                let bridge = UniSyncIOSBridge.shared
+                let statusJSON = bridge.status()
+                guard let status: NativeStatus = try? Self.decode(statusJSON) else {
+                    SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                    throw NativeError(message: "Couldn't check paired devices. Try again when sync is running.")
+                }
+
+                let pairedPeers = status.peers.filter { !$0.is_self }.map(\.peer)
+                let pairedPeerIDs = Set(pairedPeers.map(\.deviceId))
+
+                let offer = await SendBatchCoordinator.offerToRecipients(
+                    stage: stage,
+                    requestedPeerIds: uniquePeerIDs,
+                    peers: pairedPeers,
+                    note: cleanNote,
+                    stageManager: SendStageManager.shared,
+                    retainBatchPin: retainBatchPin
+                ) { peerID, paths, offerNote in
+                    if let queueClaim {
+                        return SharedImportQueue.offerQueuedFile(claim: queueClaim, peerId: peerID) {
+                            bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+                        }
+                    }
+                    return bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+                }
+
+                let refreshed = SendStageManager.shared.refreshTransfers(
+                    listTransfers: { bridge.listTransfers() },
+                    fetchPairedPeerIds: { pairedPeerIDs }
+                )
+                return (offer, refreshed, pairedPeerIDs)
+            }.value
+
+        let offer = outcome.offer
+        let visibleBatch: SendBatchState?
+        if queueClaim != nil {
+            visibleBatch = offer.startedBatch
+        } else if offer.startedCount > 0 || offer.unconfirmedCount > 0
+                    || (recordBatchOnAllFailed && !offer.batch.retryablePeerIds.isEmpty) {
+            visibleBatch = offer.batch
+        } else {
+            visibleBatch = nil
+        }
+        if let visibleBatch {
+            sendBatches.insert(visibleBatch, at: 0)
+        } else if let token = offer.batch.retainToken, let stageDir = offer.batch.stageDir {
+            Task.detached(priority: .utility) {
+                SendStageManager.shared.releaseRetainToken(token, for: stageDir)
             }
+        }
+
+        if let refreshed = outcome.refreshedTransfers {
+            applyTransfers(refreshed, pairedPeerIDs: outcome.pairedPeerIDs)
+        }
+
+        if offer.startedCount > 0 && offer.failedPeerIds.isEmpty && offer.unconfirmedCount == 0 {
+            hapticSuccessCount += 1
+            let toastText = offer.feedbackMessage.isEmpty ? "File transfer started" : offer.feedbackMessage
+            showToast(toastText, symbol: "paperplane.fill", kind: .success)
+        } else if visibleBatch != nil || queueClaim != nil {
+            hapticWarningCount += 1
+            let toastText = offer.feedbackMessage.isEmpty ? "Some transfers could not start" : offer.feedbackMessage
+            showToast(toastText, symbol: "exclamationmark.triangle.fill", kind: .warning)
+        }
+
+        refresh()
+        return offer
+    }
+
+    func queueFileTransferOffline(
+        toPeers peers: [CirclePeer],
+        urls: [URL],
+        note: String? = nil
+    ) async throws {
+        guard UniSyncSharedContainer.isAvailable else {
+            throw NativeError(message: "Offline file queue is unavailable right now.")
+        }
+        guard !urls.isEmpty else {
+            throw NativeError(message: "Choose files or folders to queue.")
+        }
+        var seen = Set<String>()
+        let recipients = peers.compactMap { peer -> SharedTransferRecipient? in
+            guard !peer.deviceId.isEmpty, seen.insert(peer.deviceId).inserted else { return nil }
+            return SharedTransferRecipient(deviceId: peer.deviceId, name: peer.name)
+        }
+        guard !recipients.isEmpty else {
+            throw NativeError(message: "Choose at least one recipient device.")
+        }
+
+        let cleanNote: String? = {
+            guard let note else { return nil }
+            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+
+        let entry = try await Task.detached(priority: .userInitiated) {
+            try SharedImportQueue.enqueueDirectTransfer(
+                urls: urls,
+                recipients: recipients,
+                note: cleanNote
+            )
         }.value
-        transferStages[transfer.id] = staging
-        if transfers.contains(where: { $0.id == transfer.id }) { applyTransfers(transfers) }
+
+        // The engine may have come online while the file provider was copying.
+        drainSharedQueue()
         hapticSuccessCount += 1
-        showToast("File transfer started", symbol: "paperplane.fill", kind: .success)
+        let targetSummary = entry.recipientSummaryLabel
+            ?? (recipients.count == 1 ? recipients[0].name : "\(recipients.count) devices")
+        showToast("Queued for \(targetSummary)", symbol: "clock.badge.checkmark", kind: .success)
+    }
+
+    func retryBatchRecipient(batchID: UUID, peerID: String) async {
+        await retryBatchRecipients(batchID: batchID, peerIDs: [peerID])
+    }
+
+    func retryFailedRecipients(in batchID: UUID) async {
+        guard let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
+        await retryBatchRecipients(batchID: batchID, peerIDs: batch.retryablePeerIds)
+    }
+
+    private func retryBatchRecipients(batchID: UUID, peerIDs requestedPeerIDs: [String]) async {
+        guard nativeReady else {
+            hapticWarningCount += 1
+            showToast("Wait for UniSync to reconnect before retrying.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+            return
+        }
+        guard let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
+        let targetPeerIDs = requestedPeerIDs.filter { peerID in
+            batch.canRetry(peerId: peerID)
+                && !retryingBatchRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
+        }
+        guard !targetPeerIDs.isEmpty else { return }
+
+        let keys = targetPeerIDs.map { Self.retryKey(batchID: batchID, peerID: $0) }
+        for key in keys { retryingBatchRecipients.insert(key) }
+        defer {
+            for key in keys { retryingBatchRecipients.remove(key) }
+        }
+
+        typealias RetryOutcome = (updated: SendBatchState, refreshed: [NativeFileTransfer]?, pairedPeerIDs: Set<String>?)
+        let outcome = await Task.detached(priority: .userInitiated) { () -> RetryOutcome in
+            let bridge = UniSyncIOSBridge.shared
+            let statusJSON = bridge.status()
+            guard let status: NativeStatus = try? Self.decode(statusJSON) else {
+                return (batch, nil, nil)
+            }
+            let peers = status.peers.filter { !$0.is_self }.map(\.peer)
+            let pairedIDs = Set(peers.map(\.deviceId))
+
+            // The previous failure may already be resuming, or completed, by the time
+            // the user taps Retry. Require a fresh matching receipt before re-offering.
+            guard let latest: [NativeFileTransfer] = try? Self.decode(bridge.listTransfers()) else {
+                return (batch, nil, nil)
+            }
+            var verified = batch
+            verified.reconcile(with: latest, pairedPeerIds: pairedIDs)
+            let eligible = targetPeerIDs.filter { peerID in
+                guard let previous = batch.recipients.first(where: { $0.peerId == peerID })?.transferId else {
+                    return true
+                }
+                return latest.contains {
+                    $0.transfer_id == previous && $0.direction == "outgoing" && $0.peer_device_id == peerID
+                }
+            }
+            let updated = await SendBatchCoordinator.retryRecipients(
+                batch: verified,
+                peerIds: eligible,
+                peers: peers,
+                stageManager: SendStageManager.shared
+            ) { peerID, paths, offerNote in
+                bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+            }
+
+            let refreshed = SendStageManager.shared.refreshTransfers(
+                listTransfers: { bridge.listTransfers() },
+                fetchPairedPeerIds: { pairedIDs }
+            )
+            return (updated, refreshed, pairedIDs)
+        }.value
+
+        guard outcome.pairedPeerIDs != nil else {
+            showToast("Couldn’t verify transfer status. Try again when connected.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+            return
+        }
+        var startedCount = 0
+        var unconfirmedCount = 0
+        if let idx = sendBatches.firstIndex(where: { $0.id == batchID }) {
+            var current = sendBatches[idx]
+            for peerID in targetPeerIDs {
+                if let updatedRecipient = outcome.updated.recipients.first(where: { $0.peerId == peerID }),
+                   let recipientIndex = current.recipients.firstIndex(where: { $0.peerId == peerID }) {
+                    current.recipients[recipientIndex] = updatedRecipient
+                    let previousID = batch.recipients.first(where: { $0.peerId == peerID })?.transferId
+                    if updatedRecipient.transferId != previousID && (updatedRecipient.phase.isActive || updatedRecipient.phase.isCompleted) {
+                        startedCount += 1
+                        interruptedTransfers.removeAll { $0.batchID == batchID && $0.peerDeviceId == peerID }
+                    } else if updatedRecipient.phase.isUnconfirmed {
+                        unconfirmedCount += 1
+                    }
+                }
+            }
+            if outcome.updated.stageDir == nil {
+                current.stageDir = nil
+            }
+            if outcome.updated.retainToken == nil {
+                current.retainToken = nil
+            }
+            sendBatches[idx] = current
+        }
+
+        if let refreshed = outcome.refreshed {
+            applyTransfers(refreshed, pairedPeerIDs: outcome.pairedPeerIDs)
+        }
+
+        if startedCount == targetPeerIDs.count {
+            hapticSuccessCount += 1
+            if targetPeerIDs.count == 1,
+               let name = batch.recipients.first(where: { $0.peerId == targetPeerIDs[0] })?.peerName {
+                showToast("Retrying transfer to \(name)", symbol: "arrow.clockwise", kind: .success)
+            } else {
+                showToast("Retrying \(startedCount) \(startedCount == 1 ? "device" : "devices")", symbol: "arrow.clockwise", kind: .success)
+            }
+        } else if startedCount > 0 {
+            hapticWarningCount += 1
+            showToast("Retried \(startedCount) of \(targetPeerIDs.count) devices", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        } else if unconfirmedCount > 0 {
+            hapticWarningCount += 1
+            showToast("Check active transfers before retrying", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        } else {
+            hapticWarningCount += 1
+            showToast("Retry could not start. Check device connection.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        }
+
         refresh()
     }
 
-    private func applyTransfers(_ list: [NativeFileTransfer]) {
+    func cancelBatch(_ batchID: UUID) {
+        guard nativeReady, let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
+        let transferIDs = batch.cancellableTransferIds
+        guard !transferIDs.isEmpty else { return }
+        Task { [weak self] in
+            await Task.detached(priority: .userInitiated) {
+                let bridge = UniSyncIOSBridge.shared
+                for id in transferIDs {
+                    _ = bridge.cancelTransfer(id: id, reason: "Cancelled")
+                }
+            }.value
+            self?.refresh()
+        }
+    }
+
+    func dismissBatch(_ batchID: UUID) {
+        guard let idx = sendBatches.firstIndex(where: { $0.id == batchID }) else { return }
+        let batch = sendBatches.remove(at: idx)
+        if let token = batch.retainToken, let stageDir = batch.stageDir {
+            let nativeAvailable = nativeReady
+            Task.detached(priority: .utility) {
+                SendStageManager.shared.releaseRetainToken(token, for: stageDir)
+                if nativeAvailable {
+                    let bridge = UniSyncIOSBridge.shared
+                    let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
+                    _ = SendStageManager.shared.refreshTransfers(
+                        listTransfers: { bridge.listTransfers() },
+                        fetchPairedPeerIds: { pairedIDs }
+                    )
+                }
+            }
+        }
+    }
+
+    private func applyTransfers(_ list: [NativeFileTransfer], pairedPeerIDs: Set<String>? = nil) {
         transfers = list
-        let finished = Set(["completed", "declined", "cancelled", "failed"])
-        let completedIDs = Set(list.filter { $0.status == "completed" }.map(\.id))
-        if !completedIDs.isEmpty {
-            interruptedTransfers.removeAll { completedIDs.contains($0.id) }
+        let resolvedIDs = Set(
+            list.filter { $0.isActive || $0.status == "completed" || $0.status == "cancelled" }
+                .map(\.id)
+        )
+        if !resolvedIDs.isEmpty {
+            interruptedTransfers.removeAll { resolvedIDs.contains($0.id) }
         }
-        let released = list.compactMap { transfer in
-            finished.contains(transfer.status) ? transferStages.removeValue(forKey: transfer.id) : nil
+
+        var tokensToRelease: [(UUID, URL)] = []
+        for idx in sendBatches.indices {
+            sendBatches[idx].reconcile(with: list, pairedPeerIds: pairedPeerIDs)
+            if sendBatches[idx].isAllCompleted,
+               let token = sendBatches[idx].retainToken,
+               let stageDir = sendBatches[idx].stageDir {
+                sendBatches[idx].retainToken = nil
+                tokensToRelease.append((token, stageDir))
+            }
         }
-        if !released.isEmpty {
-            Task.detached { for url in released { try? FileManager.default.removeItem(at: url) } }
+
+        if !tokensToRelease.isEmpty {
+            let nativeAvailable = nativeReady
+            Task.detached(priority: .utility) { [tokensToRelease] in
+                for (token, stageDir) in tokensToRelease {
+                    SendStageManager.shared.releaseRetainToken(token, for: stageDir)
+                }
+                if nativeAvailable {
+                    let bridge = UniSyncIOSBridge.shared
+                    let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
+                    _ = SendStageManager.shared.refreshTransfers(
+                        listTransfers: { bridge.listTransfers() },
+                        fetchPairedPeerIds: { pairedIDs }
+                    )
+                }
+            }
         }
     }
 

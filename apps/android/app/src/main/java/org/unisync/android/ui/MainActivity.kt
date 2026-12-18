@@ -44,7 +44,11 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestedTab = intent?.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
+        requestedTab = if (savedInstanceState == null) {
+            intent?.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
+        } else {
+            savedInstanceState.getString(UniSyncForegroundService.EXTRA_OPEN_TAB)
+        }
         startProfile()
 
         clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
@@ -82,7 +86,10 @@ class MainActivity : ComponentActivity() {
                     widthSizeClass = windowSizeClass.widthSizeClass,
                     profileReady = profileReady,
                     requestedTab = requestedTab,
-                    onConsumeRequestedTab = { requestedTab = null },
+                    onConsumeRequestedTab = {
+                        requestedTab = null
+                        intent?.removeExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
+                    },
                     onEnsureProfile = {
                         if (!profileReady) {
                             migration.startFresh(this)
@@ -93,6 +100,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Only a request still waiting for Compose should survive recreation.
+        requestedTab?.let { outState.putString(UniSyncForegroundService.EXTRA_OPEN_TAB, it) }
     }
 
     override fun onNewIntent(intent: Intent) {

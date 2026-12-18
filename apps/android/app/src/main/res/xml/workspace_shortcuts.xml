@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="shelf" android:shortcutShortLabel="@string/shortcut_shelf">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
+            android:targetClass="org.unisync.android.ui.MainActivity">
+            <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="shelf" />
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="inbox" android:shortcutShortLabel="@string/shortcut_inbox">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
+            android:targetClass="org.unisync.android.ui.MainActivity">
+            <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="inbox" />
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="stack" android:shortcutShortLabel="@string/shortcut_stack">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
+            android:targetClass="org.unisync.android.ui.MainActivity">
+            <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="stack" />
+        </intent>
+    </shortcut>
+</shortcuts>

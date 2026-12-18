@@ -25,7 +25,7 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
-/// Initializes all 8 completely disjoint Team Circle SQLCipher tables & indexes idempotently.
+/// Initializes the Team Circle SQLCipher tables and indexes idempotently.
 pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         r#"
@@ -141,6 +141,17 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             verified_blake3 BLOB,
             summary_cbor BLOB NOT NULL,
             PRIMARY KEY (dispatch_id, item_index)
+        );
+
+        -- Local-only review context. Never include Space membership in a wire summary.
+        CREATE TABLE IF NOT EXISTS team_dispatch_spaces (
+            dispatch_id TEXT NOT NULL,
+            item_index INTEGER NOT NULL,
+            source_space INTEGER NOT NULL CHECK(source_space IN (0, 1)),
+            target_space INTEGER NOT NULL CHECK(target_space IN (0, 1)),
+            PRIMARY KEY (dispatch_id, item_index),
+            FOREIGN KEY (dispatch_id, item_index)
+                REFERENCES team_dispatch_items(dispatch_id, item_index) ON DELETE CASCADE
         );
 
         CREATE INDEX IF NOT EXISTS idx_team_dispatch_blob_grant
@@ -1225,6 +1236,14 @@ impl Storage {
         &self,
         items: &[TeamDispatchItemRow],
     ) -> Result<(), StorageError> {
+        self.insert_dispatch_manifest(items, None)
+    }
+
+    pub(crate) fn insert_dispatch_manifest(
+        &self,
+        items: &[TeamDispatchItemRow],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+    ) -> Result<(), StorageError> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1261,10 +1280,39 @@ impl Storage {
                         item.verified_blake3.as_ref().map(|h| h.as_slice()),
                         summary_cbor,
                     ])?;
+                    if let Some((spaces, target)) = review {
+                        let source = item.source_paste_id.and_then(|id| spaces.get(&id))
+                            .ok_or_else(|| StorageError::Corrupt("Missing reviewed Space".into()))?;
+                        tx.execute(
+                            "INSERT INTO team_dispatch_spaces
+                             (dispatch_id, item_index, source_space, target_space) VALUES (?1, ?2, ?3, ?4)",
+                            params![item.dispatch_id.0.to_string(), item.item_index, source.as_u8(), target.as_u8()],
+                        )?;
+                    }
                 }
             }
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    /// Source and destination as reviewed, keyed by the immutable manifest index.
+    pub fn dispatch_review_spaces(
+        &self,
+        id: DispatchId,
+    ) -> Result<HashMap<u32, (SpaceId, SpaceId)>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT item_index, source_space, target_space FROM team_dispatch_spaces WHERE dispatch_id = ?1",
+            )?;
+            let mut rows = stmt.query(params![id.0.to_string()])?;
+            let mut spaces = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let decode = |v| SpaceId::from_u8(v)
+                    .ok_or_else(|| StorageError::Corrupt("Invalid reviewed Space".into()));
+                spaces.insert(row.get(0)?, (decode(row.get(1)?)?, decode(row.get(2)?)?));
+            }
+            Ok(spaces)
         })
     }
 
@@ -1396,6 +1444,27 @@ impl Storage {
                 out.push(row??);
             }
             Ok(out)
+        })
+    }
+
+    pub fn get_team_dispatch(
+        &self,
+        dispatch_id: DispatchId,
+    ) -> Result<Option<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE dispatch_id = ?1",
+                params![dispatch_id.0.to_string()],
+                row_to_team_dispatch,
+            )
+            .optional()?
+            .transpose()
         })
     }
 
@@ -1691,6 +1760,28 @@ impl Storage {
             }
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    pub fn get_team_inbox_item(
+        &self,
+        team_item_id: Uuid,
+    ) -> Result<Option<TeamInboxItemRow>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT team_item_id, dispatch_id, team_circle_id,
+                        sender_user_id, sender_user_name, sender_device_name,
+                        primary_type, title_preview, content_hash, total_size_bytes,
+                        marked_sensitive != 0, is_read != 0, is_dismissed != 0,
+                        promoted_paste_id, saved_file_dir, expires_at_ms,
+                        received_at_ms, payload_cbor
+                 FROM team_inbox_items
+                 WHERE team_item_id = ?1",
+                params![team_item_id.to_string()],
+                row_to_team_inbox_item,
+            )
+            .optional()?
+            .transpose()
         })
     }
 

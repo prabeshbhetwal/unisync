@@ -191,6 +191,8 @@ impl From<&SpacesState> for PersistedSpacesConfig {
 pub struct ItemSpaceInfo {
     pub space_id: SpaceId,
     pub is_bridged: bool,
+    #[serde(default)]
+    pub is_received_bridge: bool,
     pub bridged_expires_at_ms: Option<u64>,
 }
 
@@ -199,6 +201,7 @@ impl Default for ItemSpaceInfo {
         Self {
             space_id: SpaceId::Personal,
             is_bridged: false,
+            is_received_bridge: false,
             bridged_expires_at_ms: None,
         }
     }
@@ -465,6 +468,9 @@ impl UniSyncEngine {
             SpacesRuntime::persist_state(&self.storage, &st)?;
             st.clone()
         };
+        if next.work_safe {
+            self.stop_imap_watcher();
+        }
         let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
         Ok(next)
     }
@@ -540,6 +546,9 @@ impl UniSyncEngine {
             *state = next.clone();
             (next, update)
         };
+        if device_id == self.device_id() && role == DeviceSpaceRole::Work {
+            self.stop_imap_watcher();
+        }
         if let Some(ep) = update {
             let _ = self.events.send(EngineEvent::CircleUpdated {
                 circle_id: ep.body.circle_id,
@@ -591,9 +600,9 @@ impl UniSyncEngine {
         item_id: Uuid,
         space_id: SpaceId,
     ) -> Result<bool, EngineError> {
-        let Some(_existing) = self.storage.get_item(item_id)? else {
+        if !self.storage.is_clipboard_item_visible(item_id)? || self.storage.outbound_space(item_id)?.is_none() {
             return Ok(false);
-        };
+        }
         let mutation = PasteMutation::SetSpace {
             item_id,
             space_id,
@@ -629,6 +638,9 @@ impl UniSyncEngine {
         target_space: SpaceId,
         ttl_secs: u64,
     ) -> Result<BridgedItemEnvelope, EngineError> {
+        if !self.storage.is_clipboard_item_visible(item_id)? {
+            return Err(EngineError::State("Clip not available".into()));
+        }
         let record = self
             .storage
             .get_item(item_id)?
@@ -676,24 +688,7 @@ impl UniSyncEngine {
 
     /// Reads `(space_id, is_bridged, bridged_expires_at_ms)` for a single clipboard item.
     pub fn get_item_space_info(&self, item_id: Uuid) -> Result<ItemSpaceInfo, EngineError> {
-        let (space_id, db_bridged) = self
-            .storage
-            .get_item_space(item_id)?
-            .unwrap_or((SpaceId::Personal, false));
-        let now = now_unix_ms();
-        let grant_exp = self
-            .spaces_runtime
-            .bridged_grants
-            .read()
-            .expect("bridge lock")
-            .get(&item_id)
-            .filter(|g| g.expires_at_ms.is_none_or(|exp| exp > now))
-            .and_then(|g| g.expires_at_ms);
-        Ok(ItemSpaceInfo {
-            space_id,
-            is_bridged: db_bridged || grant_exp.is_some(),
-            bridged_expires_at_ms: grant_exp,
-        })
+        Ok(self.get_items_space_info(&[item_id])?.remove(&item_id).unwrap_or_default())
     }
 
     /// Batch-loads `ItemSpaceInfo` for many clipboard items.
@@ -701,7 +696,7 @@ impl UniSyncEngine {
         &self,
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, ItemSpaceInfo>, EngineError> {
-        let raw = self.storage.get_items_spaces(item_ids)?;
+        let raw = self.storage.get_item_space_origins(item_ids)?;
         let now = now_unix_ms();
         let grants = self
             .spaces_runtime
@@ -710,7 +705,7 @@ impl UniSyncEngine {
             .expect("bridge lock");
         let mut out = HashMap::with_capacity(item_ids.len());
         for &id in item_ids {
-            let (space_id, db_bridged) = raw
+            let (space_id, is_received_bridge) = raw
                 .get(&id)
                 .copied()
                 .unwrap_or((SpaceId::Personal, false));
@@ -721,7 +716,8 @@ impl UniSyncEngine {
                 id,
                 ItemSpaceInfo {
                     space_id,
-                    is_bridged: db_bridged || active_grant.is_some(),
+                    is_bridged: is_received_bridge || active_grant.is_some(),
+                    is_received_bridge,
                     bridged_expires_at_ms: active_grant.and_then(|g| g.expires_at_ms),
                 },
             );
@@ -783,6 +779,26 @@ impl UniSyncEngine {
             return profile_mask & override_role.to_mask();
         }
         profile_mask
+    }
+
+    /// A bridge may be valid for replication while Work Safe still hides its source.
+    pub fn item_in_active_space(&self, item_id: Uuid) -> Result<bool, EngineError> {
+        let state = self.get_spaces_state();
+        if !state.enabled {
+            return Ok(true);
+        }
+        let target = if state.work_safe {
+            SpaceId::Work
+        } else if let Some(space) = state.active_scope.to_space_id() {
+            space
+        } else {
+            return Ok(true);
+        };
+        let Some((source, _)) = self.storage.get_item_space(item_id)? else {
+            return Ok(false);
+        };
+        Ok(source == target || (!state.work_safe && self.active_bridge_grant(item_id, now_unix_ms())
+            .is_some_and(|grant| grant.source_space == source && grant.target_space == target)))
     }
 
     /// Returns an active, unexpired `BridgedItemEnvelope` for `item_id` if one exists.
@@ -1533,6 +1549,9 @@ impl UniSyncEngine {
                 }
             })
             .collect();
+        if let Some(target_space) = space_filter {
+            archived_devices.retain(|tab| tab.space_role.allows(target_space));
+        }
         archived_devices.sort_by(|a, b| {
             b.total_clips
                 .cmp(&a.total_clips)

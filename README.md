@@ -16,21 +16,33 @@
 
 ## Devices and Teams
 
-**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android, open **Transfers**, check one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. If an offer fails, the affected paired devices stay selected. Pick the files again to retry.
+**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android and iOS, open **Transfers**, select one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. Check individual results before retrying.
 
 | Feature | Desktop (Mac, Windows, Linux) | Android | iPhone and iPad |
 | --- | --- | --- | --- |
 | Personal Circle, clipboard history and download rules | Yes | Yes | Yes |
-| Direct file transfer recipients | One or more | One or more | One at a time |
-| LAN Teams, Team Inbox and Split & Route | Yes | Unavailable | Unavailable |
-| Personal and Work Spaces, Quick Shelf and Copied Stack | Yes | Unavailable | Unavailable |
+| Direct file transfer recipients | One or more | One or more | One or more |
+| LAN Teams, Team Inbox and Split & Route | Yes | Yes | Yes |
+| Personal and Work Spaces, Quick Shelf and Copied Stack | Yes | Yes | Yes |
+| Encrypted history backup and restore | Yes | Up to 64 MiB | Up to 64 MiB |
+| Opt-in IMAP verification codes | Yes | While the engine runs | While the engine runs |
+| Image text recognition | Platform OCR | On-device English | Apple Vision |
+| Search, tags and local-only deletes | Yes | Yes | Yes |
 
 On desktop, select **+ Team** beside **Devices** to create or join a team. Once you join, the button shows the team name or team count. **Team Inbox** appears when you belong to a team or have an inbox item. Pairing a personal device does not automatically share its clipboard with teammates.
+
+On mobile, open **Teams → Teams & members** to create or join a room. Review offers in **Team Inbox**. Accepted items stay separate from personal history until you choose to save them there. Open **Send to Team** for a batch or use **Split & Route** to choose recipients for individual clips. Room discovery requires local network access. If discovery is unavailable, use a direct invitation.
+
+The same tab contains **Spaces**, **Quick Shelf** and **Copied Stack**. Work Safe hides Personal clips. App-based routing works only when the capture source supplies an app identifier. To paste several items, copy the next item from the stack and paste it in the destination app. Long-press the Android launcher icon or use iOS Shortcuts to open the shelf, inbox or stack directly.
+
+In **Settings**, manage retention, email codes and encrypted backups. Email codes go to Personal even when the foreground filter is Work. Work Safe and Work-only devices pause mail capture. Restoring a history backup merges clips into the current profile. Archives omit Space assignments, so new records enter Personal. The backup does not replace device credentials or Team membership.
+
+Desktop integrations that run external programs, host a local MCP server, register browser native messaging, intercept system-wide keys or simulate paste into other apps remain desktop features. Mobile clients use the system share sheet and shortcuts. Opening a tool or revealing hidden content does not change capture and sync preferences.
 
 ## Background clipboard and downloads
 
 - On macOS, Windows, and Linux, closing the UniSync window leaves sync running in the menu bar or system tray. Choose **Quit UniSync** to stop it. **Start at login** is available in Settings.
-- On Android 10 and later, background sync keeps paired devices connected. [Android limits clipboard reads](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data) to the focused app or the selected keyboard. To send a photo with your usual keyboard, choose **Gallery → Share → UniSync**. If you already copied it, tap **Sync Clipboard** in Quick Settings or open UniSync and choose **Capture → Grab current clipboard now**.
+- On Android 10 and later, background sync keeps paired devices connected. [Android limits clipboard reads](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data) to the focused app or the selected keyboard. To send a photo with your usual keyboard, choose **Gallery → Share → UniSync**. If you already copied it, tap **Sync Clipboard** in Quick Settings or tap the lightning button on UniSync’s Clipboard tab.
 - On iPhone and iPad, use **Share → UniSync** (even when closed via the App Group Share Extension) or tap **Paste** inside UniSync.
 - In **Clipboard & Sync**, choose **Off (history only)**, **Text and links only**, or **Text + attachments**. New desktop and mobile rules allow automatic downloads up to **100 MB** per copied selection. Existing saved rules stay in effect.
 - Under **Text + attachments**, use **Set a custom limit** to change the combined size in MB. Switch it off for unlimited automatic downloads by size. Choose **Apply to all paired devices** to share the rule across your Circle. Older versions can show unlimited as a very large numeric limit.

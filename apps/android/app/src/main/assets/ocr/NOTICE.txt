@@ -1,0 +1,13 @@
+UniSync runs English image text recognition on this device.
+
+Tesseract4Android 4.9.0 and Tesseract OCR use the Apache License 2.0
+in LICENSE.txt. The Java and JNI wrappers derive from tess-two.
+https://github.com/adaptech-cz/Tesseract4Android/tree/15c534717b1cb58261b58d4e4c1200c7f81f668c
+
+The English recognition model uses the Apache License 2.0 in LICENSE.txt.
+https://github.com/tesseract-ocr/tessdata_fast/blob/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata
+SHA-256 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
+
+Leptonica and libpng notices are in leptonica-license.txt and libpng-license.txt.
+This software is based in part on the work of the Independent JPEG Group.
+See libjpeg-readme.txt for its notices.

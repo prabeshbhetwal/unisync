@@ -1114,6 +1114,11 @@ impl UniSyncEngine {
         self.config.write().expect("cfg lock").url_previews_enabled = enabled;
     }
 
+    pub fn storage_directories(&self) -> (PathBuf, PathBuf) {
+        let cfg = self.config.read().expect("cfg lock");
+        (cfg.data_dir.clone(), cfg.download_dir.clone())
+    }
+
     pub fn set_retention_policy(&self, media_ttl_ms: u64, max_storage_bytes: u64) {
         let mut cfg = self.config.write().expect("cfg lock");
         cfg.media_ttl_ms = media_ttl_ms;
@@ -1223,8 +1228,12 @@ impl UniSyncEngine {
         self.connectivity.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(());
         #[cfg(feature = "iroh-transport")]
-        if let Some(transport) = self.iroh.write().expect("iroh lock").take() {
-            self.close_iroh_transport(transport);
+        {
+            // Endpoint shutdown can wait on workers which still need the transport lock.
+            let transport = self.iroh.write().expect("iroh lock").take();
+            if let Some(transport) = transport {
+                self.close_iroh_transport(transport);
+            }
         }
         if let Some(mdns) = self.mdns.lock().expect("mdns lock").take() {
             mdns.shutdown();
@@ -2539,6 +2548,23 @@ impl UniSyncEngine {
     // Cross-Device Mutations (Delete, Pin, Tag, Edit, OCR)
     // -------------------------------------------------------------------------
 
+    /// Commit only the reviewed local selection. Keep routing fixed through the
+    /// transaction, then notify local views without queuing remote deletions.
+    pub fn clear_unpinned_local(&self, token: &str) -> Result<usize, EngineError> {
+        let hlc = self.clock.tick();
+        let ids = {
+            let state = self.spaces_runtime.state.read().expect("spaces lock");
+            self.storage.clear_unpinned_local(&state, token, hlc)?
+        };
+        for &item_id in &ids {
+            let _ = self.events.send(EngineEvent::ItemMutated(PasteMutation::Delete { item_id, hlc }));
+        }
+        if !ids.is_empty() {
+            self.replica_wake.notify_one();
+        }
+        Ok(ids.len())
+    }
+
     pub async fn delete_item(
         self: &Arc<Self>,
         item_id: Uuid,
@@ -2694,6 +2720,9 @@ impl UniSyncEngine {
         let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
         save_otp_config_file(&data_dir, &sanitized)?;
         *self.otp_config.write().expect("otp cfg lock") = sanitized.clone();
+        if !sanitized.enabled {
+            self.stop_imap_watcher();
+        }
         Ok(sanitized)
     }
 
@@ -2705,6 +2734,14 @@ impl UniSyncEngine {
         input: OtpCaptureInput,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let cfg = self.otp_config();
+        // Passive sources have no foreground Work context. Only an explicit
+        // clipboard capture follows the selected Space and its routing rules.
+        let personal_source = input.channel != OtpChannel::Clipboard;
+        if personal_source && (self.get_spaces_state().work_safe
+            || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0)
+        {
+            return Ok(None);
+        }
         let Some(extracted) = extract_otp(&input, &cfg) else {
             return Ok(None);
         };
@@ -2749,24 +2786,45 @@ impl UniSyncEngine {
         };
 
         let scope = SharingScope::Circle;
-        let resolved_space = self.resolve_space_for_capture(&rec).space;
+        // Background code captures must never follow the foreground Work filter.
+        let resolved_space = if personal_source {
+            unisync_protocol::SpaceId::Personal
+        } else {
+            self.resolve_space_for_capture(&rec).space
+        };
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
         let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
             .then(|| self.browser_relay_key(scope, &rec))
             .flatten();
-        let outcome = self.storage.insert_paste_inner(
-            &rec,
-            &[],
-            &crate::storage::PasteSideIndex::default(),
-            true,
-            scope,
-            &peers,
-            browser_relay_key.as_deref(),
-            cfg.dedup_window_secs,
-            Some((resolved_space, false)),
-        )?;
+        let outcome = {
+            // The route lookup awaits peers. Recheck opt-in and hold the privacy
+            // settings through the synchronous insert, never through an await.
+            let _privacy = if personal_source {
+                let otp = self.otp_config.read().expect("otp cfg lock");
+                let spaces = self.spaces_runtime.state.read().expect("spaces lock");
+                if !otp.enabled || spaces.work_safe ||
+                    spaces.device_roles.get(&self.device_id().to_hex()) == Some(&DeviceSpaceRole::Work)
+                {
+                    return Ok(None);
+                }
+                Some((otp, spaces))
+            } else {
+                None
+            };
+            self.storage.insert_paste_inner(
+                &rec,
+                &[],
+                &crate::storage::PasteSideIndex::default(),
+                true,
+                scope,
+                &peers,
+                browser_relay_key.as_deref(),
+                cfg.dedup_window_secs,
+                Some((resolved_space, false)),
+            )?
+        };
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             _ => return Ok(None),
@@ -2859,18 +2917,30 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         config: ImapOtpConfig,
     ) -> Result<(), EngineError> {
-        self.stop_imap_watcher();
+        let mut watcher = self.imap_watcher.lock().expect("imap watcher lock");
+        if !self.otp_config().enabled || self.get_spaces_state().work_safe
+            || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0
+        {
+            return Err(EngineError::State("Mail codes are paused".into()));
+        }
+        if let Some(mut previous) = watcher.take() {
+            previous.stop();
+        }
         let eng = Arc::clone(self);
         let handle = spawn_imap_watcher(config, move |input| {
             let eng = Arc::clone(&eng);
             async move {
-                if let Err(err) = eng.capture_otp(input).await {
-                    warn!("failed capturing IMAP OTP: {err}");
+                if !eng.get_spaces_state().work_safe && eng.capture_otp(input).await.is_err() {
+                    warn!("Failed to capture a mail code");
                 }
             }
         })?;
-        *self.imap_watcher.lock().expect("imap watcher lock") = Some(handle);
+        *watcher = Some(handle);
         Ok(())
+    }
+
+    pub fn imap_watcher_running(&self) -> bool {
+        self.imap_watcher.lock().expect("imap watcher lock").is_some()
     }
 
     /// Stops the local IMAP OTP watcher if running.

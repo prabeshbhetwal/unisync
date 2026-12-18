@@ -32,6 +32,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_unisync._tcp</string>
+		<string>_unisync-team._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan pairing QR codes shown on your other UniSync devices to connect them to your Circle.</string>

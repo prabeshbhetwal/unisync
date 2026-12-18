@@ -20,6 +20,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
+import java.nio.file.Files
 import java.util.ArrayList
 import java.util.Locale
 import java.util.UUID
@@ -62,8 +63,33 @@ internal object ClipboardFiles {
     internal val lock = Mutex()
     private val materialized = LruCache<String, List<LocalAttachment>>(32)
 
+    /** Remove deleted, expired and out-of-scope materializations, never active
+     * transfers, Inbox shares, or attachments still visible to the caller. */
+    suspend fun pruneUnavailable(
+        context: Context,
+        visible: (String) -> Boolean = UniSyncBridge::visibleInWorkspace
+    ) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val root = File(context.cacheDir, "clipboard-items")
+            if (Files.isSymbolicLink(root.toPath())) return@withLock
+            root.listFiles()?.forEach { entry ->
+                val id = runCatching { UUID.fromString(entry.name) }.getOrNull() ?: return@forEach
+                if (entry.name != id.toString() || visible(entry.name)) return@forEach
+                // Files.walk does not follow symbolic links.
+                runCatching {
+                    Files.walk(entry.toPath()).use { paths ->
+                        paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                    }
+                }
+                materialized.evictAll()
+            }
+            Unit
+        }
+    }
+
     suspend fun get(context: Context, item: PasteItem): List<LocalAttachment> = withContext(Dispatchers.IO) {
         lock.withLock {
+            check(UniSyncBridge.visibleInWorkspace(item.id)) { "Attachment unavailable" }
             val engineId = UUID.fromString(item.id)
             val image = item.primaryType.equals("Image", ignoreCase = true)
             val key = "${context.cacheDir}/$engineId/${item.fileName.orEmpty()}"
@@ -94,6 +120,7 @@ internal object ClipboardFiles {
                 }.toList()
             }
             check(files.isNotEmpty()) { "This selection has no files" }
+            check(UniSyncBridge.visibleInWorkspace(item.id)) { "Attachment unavailable" }
             materialized.put(key, files)
             files
         }

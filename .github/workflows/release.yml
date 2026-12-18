@@ -26,8 +26,18 @@ jobs:
     name: Frontend builds and unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      ios_changed: ${{ steps.changes.outputs.ios_changed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git diff --quiet HEAD^ HEAD -- apps/ios crates/unisync-ffi/include; then
+            echo 'ios_changed=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: oven-sh/setup-bun@v2
       - uses: actions/cache@v4
         with:
@@ -389,6 +399,24 @@ jobs:
         with:
           name: unisync-android-apk
           path: apps/android/out-apk/*.apk
+
+  ios-typecheck:
+    name: Typecheck iOS app and share extension
+    needs: lint
+    if: github.event_name == 'pull_request' && needs.lint.outputs.ios_changed == 'true'
+    timeout-minutes: 10
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Swift 6 sources against the iOS SDK
+        run: |
+          echo 'module UniSyncFFI { header "unisync_ffi.h" export * }' > crates/unisync-ffi/include/module.modulemap
+          for target in UniSyncIOS UniSyncShareExtension; do
+            flags=()
+            if [[ "$target" == UniSyncShareExtension ]]; then flags+=(-application-extension); fi
+            xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -D UNISYNC_FFI_LINKED \
+              -I crates/unisync-ffi/include -target arm64-apple-ios17.0-simulator "${flags[@]}" apps/ios/UniSyncShared/*.swift apps/ios/"$target"/*.swift
+          done
 
   ios-xcframework:
     name: Build iOS XCFramework & Verify SwiftUI (arm64 + Simulator)

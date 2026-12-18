@@ -43,6 +43,8 @@ class UpgradeGuideTest {
         assertTrue(takeUpgradeTips(prefs, "0.8.0", tips).isEmpty())
         assertTrue(takeUpgradeTips(prefs, "dev", tips).isEmpty())
         assertEquals(listOf("attachment-limit", "second"), takeUpgradeTips(prefs, "0.10.1", tips).map { it.id })
+        assertEquals(listOf("mobile-workspace"), takeUpgradeTips(prefs, "0.11.0", tips).map { it.id })
+        assertTrue(takeUpgradeTips(prefs, "0.11.0", tips).isEmpty())
         assertEquals(listOf("later"), takeUpgradeTips(prefs, "1.0.0", tips).map { it.id })
     }
 }

@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import UIKit
 
 @available(iOS 16.0, *)
 enum OtpChannelAppEnum: String, AppEnum {
@@ -68,11 +69,13 @@ struct CaptureOtpIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        let defaultDeviceName = await MainActor.run { UIDevice.current.name }
         let outcome = await Task.detached(priority: .userInitiated) {
             OtpCapturePipeline.capture(
                 messageText: messageText,
                 sender: sender,
-                channel: channel.modelChannel
+                channel: channel.modelChannel,
+                defaultDeviceName: defaultDeviceName
             )
         }.value
         return .result(dialog: IntentDialog(stringLiteral: outcome.dialogMessage))
@@ -84,6 +87,12 @@ struct UniSyncShortcutsProvider: AppShortcutsProvider {
     static var shortcutTileColor: ShortcutTileColor { .teal }
 
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: OpenWorkspaceIntent(),
+            phrases: ["Open \(\.$tool) in \(.applicationName)"],
+            shortTitle: "Open workspace",
+            systemImageName: "tray.2"
+        )
         AppShortcut(
             intent: CaptureOtpIntent(),
             phrases: [

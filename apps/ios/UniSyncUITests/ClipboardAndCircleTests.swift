@@ -21,6 +21,19 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    func testTeamsAndPersonalCircleAreSeparateDestinations() {
+        let app = launchApp()
+        let teams = app.tabBars.buttons["Teams"]
+        XCTAssertTrue(teams.waitForExistence(timeout: 10))
+        teams.tap()
+        for title in ["Teams & members", "Team Inbox", "Send to Team", "Spaces", "Quick Shelf", "Copied Stack"] {
+            XCTAssertTrue(app.buttons[title].firstMatch.waitForExistence(timeout: 5), title)
+        }
+        app.tabBars.buttons["Circle"].tap()
+        XCTAssertFalse(teams.isSelected)
+    }
+
+    @MainActor
     func testClipboardPasteAndIndependentPinnedDestination() {
         let fixture = "UniSync simulator clipboard " + UUID().uuidString
         UIPasteboard.general.string = fixture

@@ -101,6 +101,8 @@ fun SettingsScreen(
     otpConfig: OtpConfig = OtpConfig(),
     onOtpConfigUpdated: (OtpConfig) -> Unit = {},
     onOpenCodes: () -> Unit = {},
+    onWorkspace: (org.unisync.android.ui.WorkspacePage) -> Unit = {},
+    onCaptureSettings: () -> Unit = {},
     initialUpdate: UpdateCheckInfo? = null,
     onUpdateChecked: (UpdateCheckInfo) -> Unit = {},
     listState: LazyListState = rememberLazyListState()
@@ -269,6 +271,7 @@ fun SettingsScreen(
     ) {
         item {
             SettingsGroup("Clipboard sync", UniSyncIcons.Clipboard) {
+                SettingRow("Capture methods", subtitle = "Keyboard, Quick Settings and background capture", onClick = onCaptureSettings)
                 SettingRow(
                     title = "Automatic clipboard sync",
                     subtitle = if (prefs.automaticClipboardSync) {
@@ -345,6 +348,10 @@ fun SettingsScreen(
 
         item {
             SettingsGroup("Storage", UniSyncIcons.Storage) {
+                SettingRow("Storage & transfers", subtitle = "Retention, cleanup and completed transfers",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.STORAGE) })
+                SettingRow("Encrypted backup", subtitle = "Export or restore clipboard history",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.BACKUP) })
                 SettingRow(
                     title = "Encrypted history",
                     subtitle = "Stored only on this phone, encrypted at rest.",
@@ -372,6 +379,32 @@ fun SettingsScreen(
 
         item {
             SettingsGroup("Privacy", UniSyncIcons.Privacy) {
+                SettingRow(
+                    title = "Arrival banners",
+                    subtitle = "Show a banner in UniSync when another device sends a clip.",
+                    trailing = { UniSyncSwitch(prefs.remoteArrivals, prefs::updateRemoteArrivals) }
+                )
+                SettingRow(
+                    title = "Fetch link titles",
+                    subtitle = "Visit eligible public URLs when you copy them. The site sees your network address and the title can sync with the clip.",
+                    trailing = {
+                        UniSyncSwitch(prefs.linkPreviews, { enabled ->
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
+                                    }
+                                }
+                                if (result.isSuccess) prefs.updateLinkPreviews(enabled)
+                                else actions.message("Couldn’t change link previews")
+                            }
+                        })
+                    }
+                )
+                SettingRow("Spaces", subtitle = "Personal, Work and routing rules",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
+                SettingRow("Email codes", subtitle = "Manage optional IMAP verification codes",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.MAIL) })
                 SettingRow(
                     title = "Capture clipboard when UniSync opens",
                     subtitle = if (prefs.automaticClipboardSync) {

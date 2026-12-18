@@ -1,0 +1,187 @@
+package org.unisync.android.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.background
+import androidx.compose.material3.Button
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.unisync.android.nativebridge.PeerInfo
+import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.screens.CopiedStackScreen
+import org.unisync.android.ui.screens.MailCodesScreen
+import org.unisync.android.ui.screens.QuickShelfScreen
+import org.unisync.android.ui.screens.SpacesScreen
+import org.unisync.android.ui.screens.StorageControlsScreen
+import org.unisync.android.ui.screens.TeamDispatchScreen
+import org.unisync.android.ui.screens.TeamInboxScreen
+import org.unisync.android.ui.screens.TeamsScreen
+import org.unisync.android.ui.screens.VaultBackupScreen
+import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.theme.UniSyncSpacing
+import org.unisync.android.ui.theme.UniSyncTheme
+
+enum class WorkspacePage(val title: String) {
+    MEMBERS("Teams & members"), INBOX("Team Inbox"), DISPATCH("Send to Team"),
+    SPACES("Spaces"), SHELF("Quick Shelf"), STACK("Copied Stack"),
+    BACKUP("Encrypted backup"), MAIL("Email codes"), STORAGE("Storage & transfers")
+}
+
+internal data class WorkspaceSummary(
+    val inbox: Int = 0,
+    val requests: Int = 0,
+    val space: String? = null,
+    val mailPaused: Boolean = false
+) {
+    companion object {
+        fun from(data: JSONObject) = WorkspaceSummary(
+            inbox = data.optInt("offers") + data.optInt("unread"),
+            requests = data.optInt("requests"),
+            mailPaused = data.optBoolean("work_safe") || data.optBoolean("work_only"),
+            space = when {
+                !data.optBoolean("spaces") -> null
+                data.optBoolean("work_safe") -> "Work Safe"
+                data.optString("scope") == "work" -> "Work"
+                data.optString("scope") == "personal" -> "Personal"
+                else -> "Both spaces"
+            }
+        )
+    }
+}
+
+@Composable
+internal fun HiddenWorkspace(reveal: () -> Unit) {
+    val c = UniSyncTheme.colors
+    Column(
+        Modifier.fillMaxSize().background(c.surface.canvas).padding(UniSyncSpacing.screen),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)
+    ) {
+        Icon(UniSyncIcons.VisibilityOff, null, tint = c.accent.fg)
+        Text("Content hidden", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+        Text("Capture, sync and notifications keep their current settings.", color = c.text.secondary)
+        Button(onClick = reveal) { Text("Show content") }
+    }
+}
+
+@Composable
+internal fun WorkspaceHome(
+    summary: WorkspaceSummary,
+    listState: LazyListState,
+    open: (WorkspacePage) -> Unit
+) {
+    LazyColumn(
+        state = listState, modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(UniSyncSpacing.screen),
+        verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
+    ) {
+        item {
+            SettingsGroup("Teams", UniSyncIcons.Teams) {
+                SettingRow("Teams & members", subtitle = if (summary.requests > 0) {
+                    "Join requests · ${summary.requests}"
+                } else "Create or join a team and manage access", onClick = { open(WorkspacePage.MEMBERS) })
+                SettingRow("Team Inbox", subtitle = if (summary.inbox > 0) {
+                    "Offers and unread deliveries · ${summary.inbox}"
+                } else "Review offers separately from your clipboard", onClick = { open(WorkspacePage.INBOX) })
+                SettingRow("Send to Team", subtitle = "Send together or use Split & Route",
+                    onClick = { open(WorkspacePage.DISPATCH) })
+            }
+        }
+        item {
+            SettingsGroup("Clipboard tools", UniSyncIcons.Clipboard) {
+                SettingRow("Spaces", subtitle = summary.space ?: "Separate personal and work clips",
+                    onClick = { open(WorkspacePage.SPACES) })
+                SettingRow("Quick Shelf", subtitle = "Find clips by device", onClick = { open(WorkspacePage.SHELF) })
+                SettingRow("Copied Stack", subtitle = "Queue clips to paste in sequence",
+                    onClick = { open(WorkspacePage.STACK) })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WorkspaceDetail(page: WorkspacePage, initialIds: List<String>, actions: ClipActions, back: () -> Unit) {
+    BackHandler(onBack = back)
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = back) { Icon(UniSyncIcons.ArrowBack, "Back") }
+            Text(page.title, style = MaterialTheme.typography.titleLarge, color = UniSyncTheme.colors.text.primary)
+        }
+        val content = Modifier.fillMaxWidth().weight(1f)
+        when (page) {
+            WorkspacePage.MEMBERS -> TeamsScreen(actions, content)
+            WorkspacePage.INBOX -> TeamInboxScreen(actions, content)
+            WorkspacePage.DISPATCH -> TeamDispatchScreen(actions, content, initialIds = initialIds)
+            WorkspacePage.SPACES -> SpacesScreen(actions, content)
+            WorkspacePage.SHELF -> QuickShelfScreen(actions, content)
+            WorkspacePage.STACK -> CopiedStackScreen(actions, content, initialIds = initialIds)
+            WorkspacePage.BACKUP -> VaultBackupScreen(actions, content)
+            WorkspacePage.MAIL -> MailCodesScreen(actions, content)
+            WorkspacePage.STORAGE -> StorageControlsScreen(actions, content)
+        }
+    }
+}
+
+@Composable
+internal fun SyncClipMenu(id: String, peers: List<PeerInfo>, actions: ClipActions) {
+    val targets = peers.filterNot { it.isSelf }
+    if (targets.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+    var sending by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    Box {
+        TextButton(enabled = !sending, onClick = { expanded = true }) { Text("Sync to device") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            targets.forEach { peer ->
+                DropdownMenuItem(text = { Text(peer.deviceName) }, onClick = {
+                    expanded = false
+                    sending = true
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                UniSyncBridge.workspace("workspace.sync",
+                                    JSONObject().put("item_id", id).put("device_id", peer.deviceId)
+                                ).getBoolean("acknowledged")
+                            }
+                        }
+                        sending = false
+                        actions.message(result.fold(
+                            onSuccess = { if (it) "Synced to ${peer.deviceName}" else "Waiting for ${peer.deviceName} to confirm" },
+                            onFailure = { it.message ?: "Couldn’t sync this clip" }
+                        ))
+                    }
+                })
+            }
+        }
+    }
+}
