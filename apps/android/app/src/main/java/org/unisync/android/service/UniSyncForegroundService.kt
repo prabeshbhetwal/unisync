@@ -20,6 +20,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -75,6 +76,7 @@ class UniSyncForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var promoted = false
+    private var engineReady = false
     private val destroyed = AtomicBoolean(false)
     private val multicastGuard = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -86,6 +88,7 @@ class UniSyncForegroundService : Service() {
     private var receiverRegistered = false
     private var reconnectDebounceJob: Job? = null
     private var engineJob: Job? = null
+    private var engineAttempt = -1L
     private val incomingPasteQueue = IncomingPasteQueue()
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -127,6 +130,7 @@ class UniSyncForegroundService : Service() {
 
         override fun onLost(network: Network) {
             refreshWifiState()
+            scheduleConnectivityRefresh()
         }
     }
 
@@ -146,6 +150,7 @@ class UniSyncForegroundService : Service() {
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
                     refreshWifiState()
+                    scheduleConnectivityRefresh()
                 }
             }
         }
@@ -163,8 +168,11 @@ class UniSyncForegroundService : Service() {
             )
         }.isSuccess
         if (!promoted) {
-            mutableEngineState.value = EngineState.FAILED
-            stopSelf()
+            synchronized(UniSyncForegroundService) {
+                clearPendingStart()
+                if (!stoppedByUser.get()) mutableEngineState.value = EngineState.FAILED
+                stopSelf()
+            }
             return
         }
 
@@ -360,13 +368,19 @@ class UniSyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stoppedByUser.set(true)
-            stopSelf()
+            markStopped()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         if (!promoted) return START_NOT_STICKY
-        if (engineJob?.isActive != true) {
-            mutableEngineState.value = EngineState.STARTING
+        val attempt = acceptStart(engineReady)
+        if (attempt == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (engineJob?.isActive != true || (!engineReady && engineAttempt != attempt)) {
+            engineJob?.cancel()
+            engineAttempt = attempt
             engineJob = scope.launch(Dispatchers.Main.immediate) {
                 val ready = withContext(nativeLifecycleDispatcher) {
                     val dataDir = profileDirectory(this@UniSyncForegroundService)
@@ -395,11 +409,17 @@ class UniSyncForegroundService : Service() {
                     started
                 }
                 if (!ready) {
-                    mutableEngineState.value = EngineState.FAILED
-                    stopSelf()
+                    synchronized(UniSyncForegroundService) {
+                        if (attempt == stopGeneration &&
+                            mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.FAILED)
+                        ) stopSelf()
+                    }
                     return@launch
                 }
-                mutableEngineState.value = EngineState.READY
+                engineReady = true
+                mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.READY)
+                // Initial network and resume callbacks can arrive before native startup.
+                scheduleConnectivityRefresh()
                 while (isActive) {
                     runCatching { ClipboardCapture.cleanupImports() }
                     delay(5 * 60 * 1_000L)
@@ -453,9 +473,7 @@ class UniSyncForegroundService : Service() {
             clipboardManager(this).removePrimaryClipChangedListener(legacyClipboardListener)
         }
         scope.cancel()
-        if (promoted && mutableEngineState.value != EngineState.FAILED) {
-            mutableEngineState.value = EngineState.STOPPED
-        }
+        markDestroyed()
         releaseMulticastLock()
         if (engineJob != null) nativeCleanupScope.launch { runCatching { UniSyncBridge.stop() } }
         getSystemService(NotificationManager::class.java)?.apply {
@@ -499,6 +517,7 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    @Synchronized
     private fun scheduleConnectivityRefresh() {
         if (engineState.value != EngineState.READY) return
         reconnectDebounceJob?.cancel()
@@ -636,27 +655,80 @@ class UniSyncForegroundService : Service() {
 
         fun hasProfile(context: Context): Boolean = profileDirectory(context).isDirectory
 
+        // A queued Android intent is not proof the service has begun startup.
+        // Suppress duplicate requests briefly, then allow retry even if Android
+        // discarded the first request without a lifecycle callback.
+        private var pendingUntil = 0L
+        // An earlier native start can finish after Stop and a new start request.
+        private var stopGeneration = 0L
+
+        @Synchronized
+        private fun clearPendingStart() {
+            pendingUntil = 0L
+        }
+
+        @Synchronized
+        private fun acceptStart(engineReady: Boolean): Long? {
+            clearPendingStart()
+            if (stoppedByUser.get()) return null
+            mutableEngineState.value = if (engineReady) EngineState.READY else EngineState.STARTING
+            return stopGeneration
+        }
+
+        @Synchronized
+        private fun markDestroyed() {
+            if (mutableEngineState.value != EngineState.FAILED) {
+                mutableEngineState.value = EngineState.STOPPED
+            }
+            // An explicit restart may already be queued for the next instance.
+        }
+
+        @Synchronized
+        private fun markStopped() {
+            stopGeneration++
+            stoppedByUser.set(true)
+            clearPendingStart()
+            mutableEngineState.value = EngineState.STOPPED
+        }
+
+        @Synchronized
+        internal fun resetLifecycleForTesting() {
+            markStopped()
+            stoppedByUser.set(false)
+        }
+
+        @Synchronized
         fun start(context: Context): Boolean {
             stoppedByUser.set(false)
             return requestStart(context)
         }
 
-        internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
-            if (explicit) start(context) else !stoppedByUser.get() && requestStart(context)
+        // Resume a lost service only while the activity is visible. Honour notification Stop.
+        @Synchronized
+        internal fun resumeIfAllowed(context: Context): Boolean =
+            !stoppedByUser.get() && requestStart(context)
 
+        internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
+            if (explicit) start(context) else resumeIfAllowed(context)
+
+        @Synchronized
         internal fun stop(context: Context) {
-            stoppedByUser.set(true)
+            markStopped()
             context.stopService(Intent(context, UniSyncForegroundService::class.java))
         }
 
         private fun requestStart(context: Context): Boolean {
             if (!profileDirectory(context).isDirectory) return false
             if (engineState.value == EngineState.STARTING || engineState.value == EngineState.READY) return true
-            return runCatching {
-                context.startForegroundService(Intent(context, UniSyncForegroundService::class.java))
-                mutableEngineState.value = EngineState.STARTING
-                true
+            val now = SystemClock.elapsedRealtime()
+            if (now < pendingUntil) return true
+            mutableEngineState.value = EngineState.STOPPED
+            pendingUntil = now + 10_000L
+            val queued = runCatching {
+                context.startForegroundService(Intent(context, UniSyncForegroundService::class.java)) != null
             }.getOrDefault(false)
+            if (!queued) clearPendingStart()
+            return queued
         }
     }
 }

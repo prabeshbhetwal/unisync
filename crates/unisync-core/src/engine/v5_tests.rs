@@ -1335,3 +1335,573 @@ async fn shelf_tabs_deterministic_colors_ranking_prefs_archived_and_unread_team_
     eng_b.shutdown();
     eng_c.shutdown();
 }
+
+#[tokio::test]
+async fn mixed_version_android_reconnect_preserves_personal_and_gates_spaces() {
+    // The receiver supports new features so an accidental identity/Work send is observable.
+    // It announces the 0.7.1 Android profile until its in-place upgrade below.
+    let desktop_dir = tempdir().unwrap();
+    let phone_dir = tempdir().unwrap();
+    let desktop = UniSyncEngine::start(loopback_config(desktop_dir.path(), "Desktop"))
+        .await
+        .unwrap();
+    let mut cfg = loopback_config(phone_dir.path(), "Android");
+    cfg.platform = PlatformKind::Android;
+    cfg.app_version = "0.7.1".into();
+    let phone = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let id = phone.device_id();
+    let original = phone.user_identity().display_name;
+    desktop
+        .set_user_display_name("Before pairing".into())
+        .await
+        .unwrap();
+    pair_personal_engines(&desktop, &phone).await;
+    assert!(!desktop.peer_links.read().await[&id].supports_spaces);
+    desktop
+        .set_user_display_name("After pairing".into())
+        .await
+        .unwrap();
+
+    desktop.set_spaces_enabled(true).unwrap();
+    desktop
+        .upsert_space_routing_rule(SpaceRoutingRule {
+            rule_id: "work".into(),
+            match_kind: SpaceRuleMatchKind::AppId,
+            pattern: "work.exe".into(),
+            target_space: SpaceId::Work,
+            priority: 100,
+            enabled: true,
+        })
+        .unwrap();
+    let work = desktop
+        .capture_manual_text(
+            "private".into(),
+            None,
+            None,
+            &test_probe(Some("work.exe"), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(desktop.sync_clip_to_peer(work.id, id).await.is_err());
+    let before = desktop.circle_snapshot().unwrap().latest_epoch;
+    let error = desktop
+        .set_device_space_role(desktop.device_id(), DeviceSpaceRole::Personal)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Update Android"));
+    assert_eq!(
+        desktop.local_allowed_spaces(),
+        unisync_protocol::SPACE_MASK_DUAL
+    );
+    assert_eq!(desktop.circle_snapshot().unwrap().latest_epoch, before);
+    let personal = desktop
+        .capture_manual_text("shared".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        desktop
+            .clipboard_delivery_acks(personal.id)
+            .unwrap()
+            .contains(&id)
+    })
+    .await;
+    assert_eq!(phone.user_identity().display_name, original);
+    assert!(phone.storage.get_item(work.id).unwrap().is_none());
+    assert!(phone.storage.get_item(personal.id).unwrap().is_some());
+    assert!(desktop.sync_clip_to_peer(personal.id, id).await.unwrap());
+
+    // A Personal revision with a SetSpace mutation must still get a matching legacy ACK.
+    desktop
+        .set_clip_space(personal.id, SpaceId::Personal)
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        desktop
+            .clipboard_delivery_acks(personal.id)
+            .unwrap()
+            .contains(&id)
+    })
+    .await;
+    let (circle, _) = desktop.circle_id_and_epoch().unwrap();
+    assert!(phone
+        .storage
+        .replica_for_delivery(circle, personal.id)
+        .unwrap()
+        .unwrap()
+        .mutations
+        .is_empty());
+    phone.shutdown();
+    drop(phone);
+    wait_for_condition(Duration::from_secs(5), || async {
+        desktop.connected_peers().await.is_empty()
+    })
+    .await;
+    let pending = desktop
+        .capture_manual_text("offline".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!desktop.sync_clip_to_peer(pending.id, id).await.unwrap());
+    assert!(desktop
+        .clipboard_delivery_acks(pending.id)
+        .unwrap()
+        .is_empty());
+    let page = desktop
+        .storage
+        .pending_mailbox_replicas(
+            circle,
+            id,
+            PlatformKind::Android,
+            "test",
+            &desktop.replica_audience(&desktop.member_profile(id).unwrap(), false),
+            1,
+        )
+        .unwrap();
+    assert_eq!(page[0].base.id, pending.id);
+
+    cfg.app_version = "0.8.0".into();
+    let upgraded = UniSyncEngine::start(cfg).await.unwrap();
+    assert_eq!(upgraded.device_id(), id);
+    upgraded
+        .connect_peer_quic(desktop.device_id(), desktop.local_quic_addr())
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(6), || async {
+        desktop
+            .clipboard_delivery_acks(pending.id)
+            .unwrap()
+            .contains(&id)
+            && desktop
+                .clipboard_delivery_acks(work.id)
+                .unwrap()
+                .contains(&id)
+    })
+    .await;
+    assert_eq!(desktop.member_profile(id).unwrap().app_version, "0.7.1");
+    assert_eq!(
+        upgraded.storage.get_item_space(work.id).unwrap(),
+        Some((SpaceId::Work, false))
+    );
+    desktop
+        .set_user_display_name("Updated desktop".into())
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        upgraded.user_identity().display_name == "Updated desktop"
+    })
+    .await;
+    desktop
+        .set_device_space_role(desktop.device_id(), DeviceSpaceRole::Personal)
+        .await
+        .unwrap();
+    upgraded.shutdown();
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_pairing_and_startup_cannot_sign_incompatible_profiles() {
+    let dir = tempdir().unwrap();
+    let cfg = loopback_config(&dir.path().join("desktop"), "Desktop");
+    let desktop = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let mut old = loopback_config(&dir.path().join("old"), "Old Android");
+    old.app_version = "0.7.1".into();
+    old.platform = PlatformKind::Android;
+    let old = UniSyncEngine::start(old).await.unwrap();
+    let solo = UniSyncEngine::start(loopback_config(&dir.path().join("solo"), "Solo"))
+        .await
+        .unwrap();
+    solo.set_device_space_role(solo.device_id(), DeviceSpaceRole::Work)
+        .await
+        .unwrap();
+
+    // Old joiner would reject the signed snapshot after admission.
+    let before = solo.circle_snapshot().unwrap();
+    let pin = solo
+        .start_pairing_acceptor(PairingMode::Pin6, 60)
+        .unwrap()
+        .pin6
+        .unwrap();
+    assert!(old
+        .pair_with_pin(solo.local_quic_addr(), &pin)
+        .await
+        .is_err());
+    assert_eq!(
+        solo.storage.load_circle_snapshot().unwrap().unwrap(),
+        before
+    );
+    assert_eq!(solo.circle_snapshot().unwrap(), before);
+
+    pair_personal_engines(&desktop, &old).await;
+    let mixed = desktop.circle_snapshot().unwrap();
+    let pin = desktop
+        .start_pairing_acceptor(PairingMode::Pin6, 60)
+        .unwrap()
+        .pin6
+        .unwrap();
+    assert!(solo
+        .pair_with_pin(desktop.local_quic_addr(), &pin)
+        .await
+        .is_err());
+    assert_eq!(desktop.circle_snapshot().unwrap(), mixed);
+    assert_eq!(
+        desktop.storage.load_circle_snapshot().unwrap().unwrap(),
+        mixed
+    );
+
+    // Simulate a preference written by the old implementation before a crash.
+    desktop.set_spaces_enabled(true).unwrap();
+    let key = "spaces_state_v1";
+    let mut prefs: serde_json::Value =
+        serde_json::from_str(&desktop.storage.read_config(key).unwrap().unwrap()).unwrap();
+    prefs["device_roles"][desktop.device_id().to_hex()] = "work".into();
+    desktop
+        .storage
+        .write_config(key, &prefs.to_string())
+        .unwrap();
+    old.shutdown();
+    solo.shutdown();
+    desktop.shutdown();
+    drop(desktop);
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    assert_eq!(
+        restarted.local_allowed_spaces(),
+        unisync_protocol::SPACE_MASK_WORK
+    );
+    assert_eq!(restarted.circle_snapshot().unwrap(), mixed);
+    assert!(restarted.try_update_device_name("Renamed".into()).is_err());
+    assert_eq!(restarted.circle_snapshot().unwrap(), mixed);
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_bridges_and_manual_retry_do_not_leak_work() {
+    let dir = tempdir().unwrap();
+    let cfg = loopback_config(&dir.path().join("sender"), "Sender");
+    let sender = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let other_cfg = loopback_config(&dir.path().join("other"), "Other");
+    let other = UniSyncEngine::start(other_cfg.clone()).await.unwrap();
+    let mut legacy = loopback_config(&dir.path().join("phone"), "Phone");
+    legacy.platform = PlatformKind::Android;
+    legacy.app_version = "0.7.1".into();
+    let phone = UniSyncEngine::start(legacy).await.unwrap();
+    let id = phone.device_id();
+    pair_personal_engines(&sender, &phone).await;
+    pair_personal_engines(&sender, &other).await;
+    // A local recipient override restricts routing without creating a signed role.
+    sender
+        .set_device_space_role(other.device_id(), DeviceSpaceRole::Personal)
+        .await
+        .unwrap();
+    let personal = sender
+        .capture_manual_text("native".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    sender
+        .bridge_clip_once(personal.id, SpaceId::Work, 1)
+        .await
+        .unwrap();
+    assert!(sender
+        .clipboard_delivery_audience(personal.id)
+        .unwrap()
+        .0
+        .contains(&id));
+
+    // Consume a live claim without transmitting, then explicitly Beam during cooldown.
+    let (circle, _) = sender.circle_id_and_epoch().unwrap();
+    sender
+        .storage
+        .promote_item_with_offers(
+            personal.id,
+            sender.clock.tick(),
+            Uuid::now_v7(),
+            &[id],
+            None,
+        )
+        .unwrap();
+    let now = now_unix_ms() as i64;
+    assert!(sender
+        .storage
+        .claim_live_offer(circle, id, PlatformKind::Android, personal.id, now)
+        .unwrap()
+        .is_some());
+    assert!(sender
+        .storage
+        .claim_live_offer(circle, id, PlatformKind::Android, personal.id, now)
+        .unwrap()
+        .is_none());
+    assert!(sender.sync_clip_to_peer(personal.id, id).await.unwrap());
+
+    sender.set_work_safe(true).unwrap();
+    let work = sender
+        .capture_manual_text(
+            "private bridge".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sender.storage.outbound_space(work.id).unwrap(),
+        Some(SpaceId::Work)
+    );
+    assert!(sender
+        .clipboard_delivery_audience(work.id)
+        .unwrap()
+        .0
+        .is_empty());
+    sender
+        .bridge_clip_once(work.id, SpaceId::Personal, 900)
+        .await
+        .unwrap();
+    assert_eq!(
+        sender.clipboard_delivery_audience(work.id).unwrap().0,
+        vec![other.device_id()]
+    );
+    wait_for_condition(Duration::from_secs(5), || async {
+        other.storage.get_item(work.id).unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        other.storage.get_item_space(work.id).unwrap(),
+        Some((SpaceId::Personal, true))
+    );
+    // A local copy of a received bridge must create neither kind of offer.
+    *other.relay.write().unwrap() = Some(RelayClient::new("http://127.0.0.1:1", None));
+    let promoted = other.promote_item(work.id).await.unwrap().unwrap();
+    *other.relay.write().unwrap() = None;
+    assert!(promoted.updated_hlc > work.updated_hlc);
+    let offers: i64 = other.storage.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM replica_live_offer WHERE item_id = ?1)
+                  + (SELECT COUNT(*) FROM browser_relay_offer WHERE item_id = ?1)",
+            [work.id.to_string()], |row| row.get(0),
+        )?)
+    }).unwrap();
+    assert_eq!(offers, 0);
+    assert!(other.sync_clip_to_peer(work.id, id).await.is_err());
+    assert!(other
+        .clipboard_delivery_audience(work.id)
+        .unwrap()
+        .1
+        .contains(&id));
+    assert!(phone.storage.get_item(work.id).unwrap().is_none());
+    sender.shutdown();
+    other.shutdown();
+    phone.shutdown();
+    drop(sender);
+    drop(other);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    let other = UniSyncEngine::start(other_cfg).await.unwrap();
+    assert_eq!(
+        restarted.storage.get_item_space(personal.id).unwrap(),
+        Some((SpaceId::Personal, false))
+    );
+    assert_eq!(other.storage.outbound_space(work.id).unwrap(), None);
+    assert!(other.sync_clip_to_peer(work.id, id).await.is_err());
+    restarted.shutdown();
+    other.shutdown();
+}
+
+#[tokio::test]
+async fn spaces_search_page_work_safe_and_bridged_clips_multi_page() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(loopback_config(dir.path(), "Dual-Paging"))
+        .await
+        .unwrap();
+    engine.set_spaces_enabled(true).unwrap();
+
+    // Capture 6 chronological clips with explicit spaces so ordering spans 3 pages (limit = 2):
+    // Oldest -> Newest:
+    //   1. p_bridged_old (Personal, bridged into Work -> MUST appear on page 2!)
+    //   2. w1 (Work)
+    //   3. p_private (Personal, NOT bridged -> MUST NEVER appear in Work / WorkSafe)
+    //   4. w2 (Work)
+    //   5. p_bridged_mid (Personal, bridged into Work -> appears between w2 and w3!)
+    //   6. w3 (Work)
+    let capture_in_space = |text: String, space: SpaceId| {
+        let eng = Arc::clone(&engine);
+        async move {
+            let rec = eng
+                .capture_manual_text(text, None, None, &test_probe(None, None))
+                .await
+                .unwrap()
+                .unwrap();
+            eng.set_clip_space(rec.id, space).await.unwrap();
+            // Brief sleep so physical_ms/logical strictly advance deterministically
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            rec
+        }
+    };
+
+    let p_bridged_old = capture_in_space("bridge_canary alpha old".into(), SpaceId::Personal).await;
+    let w1 = capture_in_space("work_canary alpha one".into(), SpaceId::Work).await;
+    let p_private = capture_in_space("private_secret alpha hidden".into(), SpaceId::Personal).await;
+    let w2 = capture_in_space("work_canary alpha two".into(), SpaceId::Work).await;
+    let p_bridged_mid = capture_in_space("bridge_canary alpha mid".into(), SpaceId::Personal).await;
+    let w3 = capture_in_space("work_canary alpha three".into(), SpaceId::Work).await;
+
+    engine
+        .bridge_clip_once(p_bridged_old.id, SpaceId::Work, 900)
+        .await
+        .unwrap();
+    engine
+        .bridge_clip_once(p_bridged_mid.id, SpaceId::Work, 900)
+        .await
+        .unwrap();
+
+    // Multi-page traversal of Work Space (limit = 2): expects all 5 visible clips in exact order
+    // [w3, p_bridged_mid, w2, w1, p_bridged_old] across 3 pages with total_count == 5!
+    let work_filter = ShelfSearchFilter::default()
+        .with_space(SpaceId::Work)
+        .with_limit(2);
+    let mut cursor = None;
+    let mut collected = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = engine
+            .search_page(&work_filter, cursor.as_ref(), true)
+            .unwrap();
+        assert_eq!(page.total_count, Some(5));
+        collected.extend(page.items.iter().map(|r| r.id));
+        pages += 1;
+        if !page.has_more {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some());
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        collected,
+        vec![w3.id, p_bridged_mid.id, w2.id, w1.id, p_bridged_old.id]
+    );
+    assert!(!collected.contains(&p_private.id));
+
+    // FTS query matches bridged clips consistently across pages too
+    let fts_page = engine
+        .search_page(
+            &ShelfSearchFilter::default()
+                .with_space(SpaceId::Work)
+                .with_query("bridge_canary")
+                .with_limit(1),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(fts_page.total_count, Some(2));
+    assert!(fts_page.has_more);
+    assert_eq!(fts_page.items[0].id, p_bridged_mid.id);
+    let fts_page2 = engine
+        .search_page(
+            &ShelfSearchFilter::default()
+                .with_space(SpaceId::Work)
+                .with_query("bridge_canary")
+                .with_limit(1),
+            fts_page.next_cursor.as_ref(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(fts_page2.total_count, Some(2));
+    assert!(!fts_page2.has_more);
+    assert_eq!(fts_page2.items[0].id, p_bridged_old.id);
+
+    // WorkSafe clamps `space_id = None` AND `space_id = Some(Personal)` to Work Space across pages!
+    engine.set_work_safe(true).unwrap();
+    let ws_page = engine
+        .search_page(
+            &ShelfSearchFilter::default()
+                .with_space(SpaceId::Personal)
+                .with_limit(10),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(ws_page.total_count, Some(5));
+    assert!(!ws_page.items.iter().any(|r| r.id == p_private.id));
+    assert_eq!(
+        ws_page.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![w3.id, p_bridged_mid.id, w2.id, w1.id, p_bridged_old.id]
+    );
+
+    // Locally deleting a bridged clip removes it immediately from Work pages and total_count
+    engine.delete_item(p_bridged_old.id, true).await.unwrap();
+    let after_del = engine
+        .search_page(&ShelfSearchFilter::default().with_limit(10), None, true)
+        .unwrap();
+    assert_eq!(after_del.total_count, Some(4));
+    assert!(!after_del.items.iter().any(|r| r.id == p_bridged_old.id));
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_indirect_upgrade_uses_latest_signed_profile_without_hello() {
+    let dir = tempdir().unwrap();
+    let desktop = UniSyncEngine::start(loopback_config(dir.path(), "Desktop")).await.unwrap();
+    let phone = DeviceIdentity::generate();
+    let id = phone.device_id();
+    let mut profile = build_local_profile(&phone, &loopback_config(dir.path(), "Phone"),
+        "127.0.0.1:1".parse().unwrap(), None, unisync_protocol::SPACE_MASK_DUAL);
+    profile.endpoints.clear();
+    profile.platform = PlatformKind::Android;
+    profile.app_version = "0.7.1".into();
+    let mut signed = desktop.circle.read().unwrap().as_ref().unwrap().clone();
+    let circle = signed.circle_id();
+    let add = signed.add_member(&desktop.identity, profile.clone()).unwrap();
+    desktop.apply_circle_sync(id, circle, false, vec![add], None, CircleSyncMode::Push).await.unwrap();
+    assert!(!desktop.last_known_spaces_support(&profile));
+    let mut upgraded = profile.clone().with_allowed_spaces(unisync_protocol::SPACE_MASK_WORK);
+    upgraded.app_version = "0.8.0".into();
+    // An authenticated replacement must not be vetoed by its own prior profile.
+    assert!(desktop.connectivity.validate_profile(&desktop.storage, &signed, desktop.device_id(), &upgraded).is_ok());
+    let update = signed.update_profile(&phone, upgraded).unwrap();
+    desktop.apply_circle_sync(id, circle, false, vec![update], None, CircleSyncMode::Push).await.unwrap();
+    assert!(desktop.storage.peer_contact(circle, id).unwrap().is_none());
+    let current = desktop.member_profile(id).unwrap();
+    assert!(desktop.last_known_spaces_support(&current));
+    desktop.set_work_safe(true).unwrap();
+    let item = desktop.capture_manual_text("work after upgrade".into(), None, None,
+        &ClipboardProbe::default()).await.unwrap().unwrap();
+    assert_eq!(desktop.clipboard_delivery_audience(item.id).unwrap().0, vec![id]);
+    desktop.set_device_space_role(desktop.device_id(), DeviceSpaceRole::Work).await.unwrap();
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_version_revocation_forgets_hello_before_same_key_readmission() {
+    let dir = tempdir().unwrap();
+    let cfg = loopback_config(&dir.path().join("desktop"), "Desktop");
+    let desktop = UniSyncEngine::start(cfg.clone()).await.unwrap();
+    let phone = UniSyncEngine::start(loopback_config(&dir.path().join("phone"), "Phone")).await.unwrap();
+    pair_personal_engines(&desktop, &phone).await;
+    let id = phone.device_id();
+    let circle = desktop.circle_id_and_epoch().unwrap().0;
+    let mut older = phone.local_profile();
+    older.app_version = "0.7.1".into();
+    older.endpoints.clear();
+    let observed = || {
+        let raw = desktop.storage.peer_contact(circle, id).unwrap().unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["supports_spaces"].as_bool()
+    };
+    assert_eq!(observed(), Some(true));
+    phone.shutdown();
+    desktop.revoke_device(id, "fixture").await.unwrap();
+    assert_eq!(observed(), None);
+    let mut signed = desktop.circle.read().unwrap().as_ref().unwrap().clone();
+    let admission = signed.add_member(&desktop.identity, older.clone()).unwrap();
+    desktop.apply_circle_sync(id, circle, false, vec![admission], None, CircleSyncMode::Push).await.unwrap();
+    assert!(!desktop.last_known_spaces_support(&older));
+    assert!(desktop.set_device_space_role(desktop.device_id(), DeviceSpaceRole::Personal).await.is_err());
+    desktop.shutdown();
+    drop(desktop);
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    assert!(!restarted.last_known_spaces_support(&older));
+    restarted.shutdown();
+}

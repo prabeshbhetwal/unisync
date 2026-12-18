@@ -129,9 +129,17 @@ async fn read_mailbox(client: &RelayClient, tag: &str) -> Vec<MailboxEntry> {
 fn delivered_ids(entries: &[MailboxEntry], route: CircleId, key: &[u8; 32]) -> HashSet<Uuid> {
     entries
         .iter()
-        .map(
+        .filter_map(
             |entry| match open_relay_envelope(route, key, &entry.envelope).unwrap() {
-                WireMessage::ReplicaPush { state, live: false } => state.base.id,
+                WireMessage::ReplicaPush {
+                    state,
+                    live: false,
+                    bridge_source: None,
+                } => Some(state.base.id),
+                // The first mailbox publication also carries the signed Circle head.
+                WireMessage::CircleSyncResponse {
+                    full_chain: true, key_grant: None, epochs, ..
+                } if !epochs.is_empty() => None,
                 message => panic!("unexpected outgoing mailbox message: {message:?}"),
             },
         )
@@ -173,8 +181,10 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     let http = RelayClient::new(url.clone(), Some(TOKEN.into()));
     let (sender_identity, sender_profile, sender_config) =
         test_device(&data.path().join("sender"), PlatformKind::Windows);
-    let (receiver_identity, receiver_profile, receiver_config) =
-        test_device(&data.path().join("receiver"), PlatformKind::Linux);
+    let (receiver_identity, mut receiver_profile, mut receiver_config) =
+        test_device(&data.path().join("receiver"), PlatformKind::Android);
+    receiver_config.app_version = "0.7.1".into();
+    receiver_profile.app_version = receiver_config.app_version.clone();
     let (apple_identity, apple_profile, apple_config) =
         test_device(&data.path().join("apple"), PlatformKind::MacOs);
     let mut membership = CircleManager::create(&sender_identity, sender_profile).unwrap();
@@ -219,7 +229,12 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     let sender = UniSyncEngine::start(sender_config.clone()).await.unwrap();
     let mut public_ids = HashSet::new();
     for index in 0..10 {
-        public_ids.insert(capture(&sender, format!("offline record {index}"), &[]).await);
+        let id = capture(&sender, format!("offline record {index}"), &[]).await;
+        if index == 0 {
+            // An explicit Personal marker needs a legacy projection and a translated ACK.
+            sender.set_clip_space(id, SpaceId::Personal).await.unwrap();
+        }
+        public_ids.insert(id);
     }
     let tombstone = capture(&sender, "offline delete".into(), &[]).await;
     public_ids.insert(tombstone);
@@ -252,7 +267,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         || async {
             let receiver = read_mailbox(&http, &receiver_tag).await;
             let apple = read_mailbox(&http, &apple_tag).await;
-            (receiver.len() == receiver_ids.len() && apple.len() == public_ids.len())
+            (receiver.len() == receiver_ids.len() + 1 && apple.len() == public_ids.len() + 1)
                 .then_some((receiver, apple))
         },
     )
@@ -265,6 +280,15 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         delivered_ids(&uploaded.1, apple_route, &apple_key),
         public_ids
     );
+    let has_space_marker = |entries: &[MailboxEntry], route, key| {
+        entries.iter().any(|entry| {
+            matches!(open_relay_envelope(route, key, &entry.envelope).unwrap(),
+                WireMessage::ReplicaPush { state, .. } if state.mutations.iter()
+                    .any(|m| matches!(m, PasteMutation::SetSpace { .. })))
+        })
+    };
+    assert!(!has_space_marker(&uploaded.0, receiver_route, &receiver_key));
+    assert!(has_space_marker(&uploaded.1, apple_route, &apple_key));
     // The unchanged web reader polls the original circle-wide route for PushPaste.
     let browser = http
         .poll_messages(circle, epoch, &snapshot.circle_secret_epoch_key, 0)
@@ -353,6 +377,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         epoch,
         &receiver_key,
         &WireMessage::ReplicaPush {
+            bridge_source: None,
             state: Box::new(duplicate),
             live: true,
         },
@@ -401,15 +426,22 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     let pending = |peer, platform| {
         sender
             .storage
-            .pending_replicas(circle, peer, platform, "", 32)
+            .pending_replicas(
+                circle,
+                peer,
+                platform,
+                &crate::storage::ReplicaAudience::all(),
+                "",
+                32,
+            )
             .unwrap()
             .len()
     };
-    assert_eq!(pending(recipient, PlatformKind::Linux), receiver_ids.len());
+    assert_eq!(pending(recipient, PlatformKind::Android), receiver_ids.len());
     sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
     eventually(
         "sender reads reverse-mailbox acknowledgments after its restart",
-        || async { (pending(recipient, PlatformKind::Linux) == 0).then_some(()) },
+        || async { (pending(recipient, PlatformKind::Android) == 0).then_some(()) },
     )
     .await;
     assert_eq!(
@@ -449,7 +481,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     )
     .unwrap();
     assert!(reopened
-        .pending_replicas(circle, recipient, PlatformKind::Linux, "", 32)
+        .pending_replicas(
+            circle,
+            recipient,
+            PlatformKind::Android,
+            &crate::storage::ReplicaAudience::all(),
+            "",
+            32
+        )
         .unwrap()
         .is_empty());
 }

@@ -119,6 +119,8 @@ pub struct EngineConfig {
     pub os_version: String,
     pub app_version: String,
     pub bind_addr: SocketAddr,
+    /// Short-lived extension processes leave pending downloads for the full app.
+    pub enable_clipboard_download_worker: bool,
     pub enable_mdns: bool,
     pub enable_iroh: bool,
     pub relay_url: Option<String>,
@@ -172,6 +174,7 @@ impl EngineConfig {
             os_version: std::env::consts::OS.to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_QUIC_PORT),
+            enable_clipboard_download_worker: true,
             enable_mdns: true,
             enable_iroh: true,
             relay_url: None,
@@ -194,6 +197,7 @@ pub enum EngineEvent {
     LocalPasteCaptured(PasteRecord),
     RemotePasteReceived(PasteRecord),
     RemoteHistoryUpdated(PasteRecord),
+    ClipboardDeliveryChanged(Uuid),
     ItemMutated(PasteMutation),
     PeerConnected {
         device_id: DeviceId,
@@ -316,6 +320,7 @@ struct ActivePeerLink {
     device_id: DeviceId,
     tier: TransportTier,
     remote_boot_id: Option<Uuid>,
+    supports_spaces: bool,
     established_at: Instant,
     quic: Option<quinn::Connection>,
     #[cfg(feature = "iroh-transport")]
@@ -639,6 +644,7 @@ impl UniSyncEngine {
 
         // Load existing circle from SQLCipher (reconciling local device_name / allowed_spaces if needed)
         // or found a fresh circle (epoch 0).
+        let connectivity = Connectivity::default();
         let circle_mgr = match existing_circle {
             Some(mut mgr) => {
                 let needs_profile_sync = mgr.find_member(&device_id).is_some_and(|m| {
@@ -658,7 +664,10 @@ impl UniSyncEngine {
                         mgr = fresh;
                     } else if mgr.is_active_member(&device_id) {
                         let mut next = mgr.clone();
-                        if next.update_profile(&identity, prof).is_ok()
+                        if connectivity
+                            .validate_profile(&storage, &mgr, device_id, &prof)
+                            .is_ok()
+                            && next.update_profile(&identity, prof).is_ok()
                             && storage.save_circle_snapshot(next.snapshot()).is_ok()
                         {
                             mgr = next;
@@ -729,7 +738,7 @@ impl UniSyncEngine {
             nearby_pairing: NearbyPairing::default(),
             reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: Arc::new(AsyncRwLock::new(HashMap::new())),
-            connectivity: Connectivity::default(),
+            connectivity,
             replica_pages: Mutex::new(HashMap::new()),
             replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
@@ -746,7 +755,9 @@ impl UniSyncEngine {
 
         engine.start_connectivity();
         engine.start_team_mdns();
-        engine.start_clipboard_download_worker();
+        if config.enable_clipboard_download_worker {
+            engine.start_clipboard_download_worker();
+        }
 
         // Spawn direct QUIC incoming accept loop
         {
@@ -984,7 +995,6 @@ impl UniSyncEngine {
         }
 
         self.config.write().expect("cfg lock").device_name = clean.clone();
-        let prof = self.local_profile();
         struct LocalRenameOutcome {
             epoch: Option<CircleEpoch>,
             circle_id: CircleId,
@@ -992,8 +1002,9 @@ impl UniSyncEngine {
             member_count: usize,
         }
 
-        let update_result: Result<Option<LocalRenameOutcome>, EngineError> = {
+        let update_result: Result<Option<LocalRenameOutcome>, EngineError> = (|| {
             let mut guard = self.circle.write().expect("circle lock");
+            let prof = self.local_profile();
             match guard.as_mut() {
                 Some(c) if c.current_epoch() == 0 && c.active_members().len() == 1 => {
                     let fresh = CircleManager::create(&self.identity, prof)?;
@@ -1009,6 +1020,9 @@ impl UniSyncEngine {
                 }
                 Some(c) if c.is_active_member(&self_id) => {
                     let mut next = c.clone();
+                    self.connectivity
+                        .validate_profile(&self.storage, c, self_id, &prof)
+                        .map_err(EngineError::State)?;
                     let ep = next.update_profile(&self.identity, prof)?;
                     self.storage.save_circle_snapshot(next.snapshot())?;
                     let info = LocalRenameOutcome {
@@ -1022,11 +1036,12 @@ impl UniSyncEngine {
                 }
                 Some(_) | None => Ok(None),
             }
-        };
+        })();
 
         let update_event = match update_result {
             Ok(ev) => ev,
             Err(err) => {
+                let _ = self.storage.write_config(LOCAL_DEVICE_NAME_KEY, &prev_name);
                 self.config.write().expect("cfg lock").device_name = prev_name;
                 return Err(err);
             }
@@ -2415,9 +2430,11 @@ impl UniSyncEngine {
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
-        let browser_relay_key = self.browser_relay_key(scope, &rec);
+        let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
+            .then(|| self.browser_relay_key(scope, &rec))
+            .flatten();
         let dedup_window_secs = self.otp_config().dedup_window_secs;
-        let outcome = self.storage.insert_paste_with_offers_and_otp_window(
+        let outcome = self.storage.insert_paste_inner(
             &rec,
             local_refs,
             extra,
@@ -2426,6 +2443,7 @@ impl UniSyncEngine {
             &peers,
             browser_relay_key.as_deref(),
             dedup_window_secs,
+            Some((resolved_space, false)),
         )?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
@@ -2436,19 +2454,6 @@ impl UniSyncEngine {
                 return Ok(None);
             }
         };
-
-        if resolved_space != unisync_protocol::SpaceId::Personal {
-            self.storage
-                .set_item_space(saved.id, resolved_space, false)?;
-            let set_space_mut = PasteMutation::SetSpace {
-                item_id: saved.id,
-                space_id: resolved_space,
-                hlc: saved.updated_hlc,
-            };
-            let _ = self
-                .storage
-                .apply_mutation_inner(&set_space_mut, false, false)?;
-        }
 
         self.materialized_clipboard
             .lock()
@@ -2482,17 +2487,15 @@ impl UniSyncEngine {
         }
         let promoted_hlc = self.clock.tick();
         let scope = self.storage.item_replication_scope(item_id)?;
-        let (item_space, _) = self
-            .storage
-            .get_item_space(item_id)?
-            .unwrap_or((unisync_protocol::SpaceId::Personal, false));
-        let active_bridge = self.active_bridge_grant(item_id, now_unix_ms());
-        let (peers, browser_relay_key) = match scope {
-            Some(scope) if scope != SharingScope::Local => (
-                self.live_replica_recipients_for_space(scope, item_space, active_bridge.as_ref())
-                    .await,
-                self.browser_relay_key(scope, &existing),
-            ),
+        let (peers, browser_relay_key) = match (scope, self.storage.outbound_space(item_id)?) {
+            (Some(scope), Some(space)) if scope != SharingScope::Local => {
+                let grant = self.active_bridge_grant(item_id, now_unix_ms());
+                let peers = self.live_replica_recipients_for_space(scope, space, grant.as_ref()).await;
+                let browser = (space == unisync_protocol::SpaceId::Personal)
+                    .then(|| self.browser_relay_key(scope, &existing))
+                    .flatten();
+                (peers, browser)
+            }
             _ => (Vec::new(), None),
         };
         let capture_id = Uuid::now_v7();
@@ -2744,8 +2747,10 @@ impl UniSyncEngine {
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
-        let browser_relay_key = self.browser_relay_key(scope, &rec);
-        let outcome = self.storage.insert_paste_with_offers_and_otp_window(
+        let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
+            .then(|| self.browser_relay_key(scope, &rec))
+            .flatten();
+        let outcome = self.storage.insert_paste_inner(
             &rec,
             &[],
             &crate::storage::PasteSideIndex::default(),
@@ -2754,24 +2759,12 @@ impl UniSyncEngine {
             &peers,
             browser_relay_key.as_deref(),
             cfg.dedup_window_secs,
+            Some((resolved_space, false)),
         )?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
             _ => return Ok(None),
         };
-
-        if resolved_space != unisync_protocol::SpaceId::Personal {
-            self.storage
-                .set_item_space(saved.id, resolved_space, false)?;
-            let set_space_mut = PasteMutation::SetSpace {
-                item_id: saved.id,
-                space_id: resolved_space,
-                hlc: saved.updated_hlc,
-            };
-            let _ = self
-                .storage
-                .apply_mutation_inner(&set_space_mut, false, false)?;
-        }
 
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
         self.publish_live_replica(saved.id, &peers).await;
@@ -2959,6 +2952,41 @@ impl UniSyncEngine {
     // Lazy On-Demand Remote File Pull (1 MiB chunks + BLAKE3 verification)
     // -------------------------------------------------------------------------
 
+    /// Reads a verified, size-bounded blob from the cache or a local file reference.
+    /// A miss never contacts a peer, so automatic previews can respect download policy.
+    pub fn read_local_blob(
+        &self,
+        blob_hash: [u8; 32],
+        expected_size: u64,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        if expected_size > crate::blob_store::MAX_MEMORY_BLOB_BYTES {
+            return Err(EngineError::State(
+                "blob exceeds in-memory limit; fetch to a file".into(),
+            ));
+        }
+        if let Ok(bytes) = self.blob_store.get_bytes_bounded(&blob_hash, expected_size) {
+            if bytes.len() as u64 == expected_size {
+                return Ok(Some(bytes));
+            }
+        }
+        for path in self.storage.local_ref_paths(&blob_hash)? {
+            use std::io::Read;
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut bytes = Vec::new();
+                if file.take(expected_size + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 == expected_size
+                    && blake3::hash(&bytes).as_bytes() == &blob_hash
+                {
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Fetches a remote blob lazily in 1 MiB chunks from the fastest connected peer,
     /// verifies its BLAKE3 digest, caches it encrypted locally, and returns the verified bytes.
     pub async fn pull_remote_blob(
@@ -2968,27 +2996,8 @@ impl UniSyncEngine {
         expected_size: u64,
         preferred_peer: Option<DeviceId>,
     ) -> Result<Vec<u8>, EngineError> {
-        if expected_size > crate::blob_store::MAX_MEMORY_BLOB_BYTES {
-            return Err(EngineError::State(
-                "blob exceeds in-memory limit; fetch to a file".into(),
-            ));
-        }
-        if let Ok(bytes) = self.blob_store.get_bytes_bounded(&blob_hash, expected_size) {
-            if bytes.len() as u64 == expected_size {
-                return Ok(bytes);
-            }
-        }
-        for path in self.storage.local_ref_paths(&blob_hash)? {
-            use std::io::Read;
-            if let Ok(file) = std::fs::File::open(path) {
-                let mut bytes = Vec::new();
-                if file.take(expected_size + 1).read_to_end(&mut bytes).is_ok()
-                    && bytes.len() as u64 == expected_size
-                    && blake3::hash(&bytes).as_bytes() == &blob_hash
-                {
-                    return Ok(bytes);
-                }
-            }
+        if let Some(bytes) = self.read_local_blob(blob_hash, expected_size)? {
+            return Ok(bytes);
         }
 
         // Choose candidate peers ordered by preference & transport tier (LAN -> MeshVPN -> iroh)
@@ -3033,11 +3042,8 @@ impl UniSyncEngine {
             .find(|r| r.rep_type == PasteType::File && r.mime_type != SPILLED_MANIFEST_MIME)
             .and_then(|r| r.blob_ref.as_ref())
             .ok_or_else(|| EngineError::State("missing file representation".into()))?;
-        let spilled_manifest_ref = record
-            .representations
-            .iter()
-            .find(|r| r.rep_type == PasteType::File && r.mime_type == SPILLED_MANIFEST_MIME)
-            .and_then(|r| r.blob_ref.as_ref());
+        let spilled_manifest_ref = clipboard_download::spilled_manifest(record)
+            .map_err(|reason| EngineError::State(reason.into()))?;
 
         // Resolve manifest entries: inline or pulled from spilled CBOR manifest blob.
         let resolved_manifest: Vec<FileEntry> = if !blob.file_manifest.is_empty() {
@@ -3053,6 +3059,15 @@ impl UniSyncEngine {
                 .await?;
             let entries: Vec<FileEntry> = ciborium::from_reader(manifest_bytes.as_slice())
                 .map_err(|e| EngineError::State(format!("invalid spilled manifest: {e}")))?;
+            // The automatic download decision used the advertised total. Verify it
+            // before requesting any file from a separately fetched manifest.
+            let total = entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .try_fold(0u64, |sum, entry| sum.checked_add(entry.size_bytes));
+            if total != Some(blob.total_size_bytes) {
+                return Err(EngineError::State("spilled manifest size mismatch".into()));
+            }
             for entry in &entries {
                 validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
             }
@@ -4401,6 +4416,7 @@ impl UniSyncEngine {
             session: Uuid::new_v4(),
             tier: connectivity::route_tier(addr.ip()),
             remote_boot_id: None,
+            supports_spaces: false,
             established_at: Instant::now(),
             quic: Some(conn),
             #[cfg(feature = "iroh-transport")]
@@ -4442,6 +4458,7 @@ impl UniSyncEngine {
                 session: Uuid::nil(),
                 tier: connectivity::route_tier(conn.remote_address().ip()),
                 remote_boot_id: None,
+                supports_spaces: false,
                 established_at: Instant::now(),
                 quic: Some(conn),
                 #[cfg(feature = "iroh-transport")]
@@ -4597,6 +4614,9 @@ impl UniSyncEngine {
                     ));
                 }
                 let mut next = current.clone();
+                self.connectivity
+                    .validate_profile(&self.storage, current, self.device_id(), profile)
+                    .map_err(PairingError::Spake2)?;
                 next.add_member(identity, profile.clone())?;
                 self.storage
                     .save_circle_snapshot(next.snapshot())
@@ -4677,6 +4697,7 @@ impl UniSyncEngine {
             session: Uuid::new_v4(),
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
+            supports_spaces: false,
             established_at: Instant::now(),
             quic: None,
             iroh: Some(conn),
@@ -4706,6 +4727,7 @@ impl UniSyncEngine {
             session: Uuid::nil(),
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
+            supports_spaces: false,
             established_at: Instant::now(),
             quic: None,
             iroh: Some(conn),
@@ -4748,8 +4770,8 @@ impl UniSyncEngine {
                     WireMessage::ClipboardDownloadPolicyExchange { circle_id, update }
                 })
             }
-            WireMessage::ReplicaPush { state, live } => {
-                match self.receive_replica(from_peer, *state, live) {
+            WireMessage::ReplicaPush { state, live, bridge_source } => {
+                match self.receive_replica(from_peer, *state, live, bridge_source) {
                     Ok(reply) => reply,
                     Err(error) => {
                         warn!("rejected replica from {from_peer}: {error}");
@@ -4879,8 +4901,15 @@ impl UniSyncEngine {
                 length,
                 ..
             } => {
+                let supports_spaces = self
+                    .peer_links
+                    .read()
+                    .await
+                    .get(&from_peer)
+                    .is_some_and(|link| link.supports_spaces);
                 let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
-                    self.can_replicate_item_to_peer(item_id, &peer).0
+                    self.can_replicate_item_to_peer(item_id, &peer, supports_spaces)
+                        .0
                         && self
                             .storage
                             .may_serve_replica_blob(
@@ -5281,10 +5310,32 @@ impl UniSyncEngine {
                                 }
                             }
                             ReplayOp::Add(member) => {
+                                if let Err(reason) = self.connectivity.validate_profile(
+                                    &self.storage,
+                                    &next,
+                                    self_id,
+                                    &member,
+                                ) {
+                                    warn!(
+                                        "skipping incompatible orphaned Circle operation: {reason}"
+                                    );
+                                    continue;
+                                }
                                 let ep = next.add_member(&self.identity, member)?;
                                 replayed.push((ep, false));
                             }
                             ReplayOp::UpdateProfile(profile) => {
+                                if let Err(reason) = self.connectivity.validate_profile(
+                                    &self.storage,
+                                    &next,
+                                    self_id,
+                                    &profile,
+                                ) {
+                                    warn!(
+                                        "skipping incompatible orphaned Circle operation: {reason}"
+                                    );
+                                    continue;
+                                }
                                 let ep = next.update_profile(&self.identity, profile)?;
                                 replayed.push((ep, false));
                             }
@@ -5553,6 +5604,10 @@ impl UniSyncEngine {
         link: &ActivePeerLink,
         msg: &WireMessage,
     ) -> Result<(), NetworkError> {
+        // Both on-connect and profile-edit identity sync use this path.
+        if !link.supports_spaces && matches!(msg, WireMessage::PersonalUserIdentitySync { .. }) {
+            return Ok(());
+        }
         if let Some(conn) = &link.quic {
             return self.send_quic_message(conn, msg).await;
         }

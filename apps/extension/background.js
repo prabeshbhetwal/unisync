@@ -27,22 +27,29 @@ let otpCache = { items: null, fetchedAt: 0, desktopActive: false };
 let otpSettingsCache = null;
 let spaceSettingsCache = null;
 
+function parseRelease(value) {
+  const match = String(value).trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/i);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") || [] };
+}
+
 function compareSemver(a, b) {
-  const pa = String(a || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "0.0.0")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
-    if (da !== db) return da > db ? 1 : -1;
+  const left = parseRelease(a);
+  const right = parseRelease(b);
+  if (!left || !right) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (left.core[i] !== right.core[i]) return Math.sign(left.core[i] - right.core[i]);
   }
-  return 0;
+  if (!left.pre.length || !right.pre.length) return Math.sign(right.pre.length - left.pre.length);
+  for (let i = 0; i < Math.min(left.pre.length, right.pre.length); i++) {
+    const x = left.pre[i], y = right.pre[i];
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    if (nx && ny) return Math.sign(Number(x) - Number(y));
+    if (nx !== ny) return nx ? -1 : 1;
+    return x > y ? 1 : -1;
+  }
+  return Math.sign(left.pre.length - right.pre.length);
 }
 
 function validateHttpsUrl(raw) {
@@ -77,7 +84,9 @@ function parseAppcastForBrowser(xmlText) {
       block.match(/<sparkle:version>([^<]+)<\/sparkle:version>/i) ||
       attrs.match(/sparkle:version="([^"]+)"/i);
     const version = (shortVerMatch?.[1] || verMatch?.[1] || "").trim();
-    if (!version || !safeUrl) continue;
+    const release = parseRelease(version);
+    if (!release || !safeUrl) continue;
+    if (release.pre.length && !parseRelease(extension.runtime.getManifest().version)?.pre.length) continue;
 
     if (!best || compareSemver(version, best.version) > 0) {
       best = {
@@ -88,6 +97,26 @@ function parseAppcastForBrowser(xmlText) {
     }
   }
   return best;
+}
+
+// The popup can reopen many times a day. Keep network I/O off the vault queue.
+async function automaticUpdateNotice() {
+  const storage = extension.storage.local;
+  const { unisync_last_update_check: last, unisync_update_attempt: attempt } =
+    await storage.get(["unisync_last_update_check", "unisync_update_attempt"]);
+  const current = extension.runtime.getManifest().version;
+  const cached = last?.currentVersion === current && last.feedUrl === DEFAULT_APPCAST_URL
+    ? last : null;
+  let info = cached;
+  const now = Date.now();
+  if ((!cached || now - cached.checkedAt >= 86_400_000) &&
+      (!attempt || now - attempt >= 3_600_000)) {
+    await storage.set({ unisync_update_attempt: now });
+    const result = await checkSparkleUpdates();
+    if (result.ok) info = result;
+  }
+  const { unisync_dismissed_update: dismissed } = await storage.get("unisync_dismissed_update");
+  return info?.updateAvailable && info.latestVersion !== dismissed ? info : null;
 }
 
 async function checkSparkleUpdates(customUrl) {
@@ -116,23 +145,14 @@ async function checkSparkleUpdates(customUrl) {
     }
     const xml = await resp.text();
     const latest = parseAppcastForBrowser(xml);
-    if (!latest) {
-      return {
-        ok: true,
-        currentVersion,
-        latestVersion: currentVersion,
-        updateAvailable: false,
-        feedUrl,
-      };
-    }
-    const updateAvailable = compareSemver(latest.version, currentVersion) > 0;
+    const updateAvailable = !!latest && compareSemver(latest.version, currentVersion) > 0;
     const result = {
       ok: true,
       currentVersion,
-      latestVersion: latest.version,
+      latestVersion: latest?.version ?? currentVersion,
       updateAvailable,
-      downloadUrl: latest.downloadUrl,
-      hasSparkleSignature: Boolean(latest.edSignature),
+      downloadUrl: latest?.downloadUrl,
+      hasSparkleSignature: Boolean(latest?.edSignature),
       checkedAt: Date.now(),
       feedUrl,
     };
@@ -1095,7 +1115,9 @@ function enqueueVault(msg) {
 
 async function dispatchAsync(msg) {
   const action = String(msg?.type || "");
-  if (action === "CHECK_UPDATES") return checkSparkleUpdates(msg.feedUrl);
+  if (action === "CHECK_UPDATES") {
+    return msg.automatic ? automaticUpdateNotice() : checkSparkleUpdates(msg.feedUrl);
+  }
   if (action === "PROBE_DESKTOP") return probe(Boolean(msg.force));
 
   if (action === "get_active_otps" || action === "GET_ACTIVE_OTPS") {

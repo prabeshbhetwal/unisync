@@ -373,6 +373,7 @@ fn engine_info_json(engine: &UniSyncEngine, already_running: bool) -> serde_json
 }
 
 fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Value {
+    let (confirmed, gated) = engine.clipboard_delivery_receipts(rec.id).unwrap_or_default();
     let origin_name = engine
         .active_members()
         .into_iter()
@@ -399,10 +400,8 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "code_language": rec.code_language,
         "is_pinned": rec.is_pinned,
         "kept_offline": engine.clipboard_item_kept_offline(rec.id),
-        "acked_peer_ids": engine
-            .clipboard_delivery_acks(rec.id)
-            .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>())
-            .unwrap_or_default(),
+        "gated_peer_ids": gated.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+        "acked_peer_ids": confirmed.into_iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
         "tags": rec.tags,
         "ocr_text": rec.ocr_text,
         "url_title": rec.url_title,
@@ -813,6 +812,7 @@ pub mod core_bridge {
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
         let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
+        cfg.enable_clipboard_download_worker = !low_memory;
         #[cfg(not(test))]
         {
             configure_mobile_network(
@@ -974,9 +974,15 @@ pub mod core_bridge {
         let Some(engine) = engine else {
             return err_str("engine not started");
         };
+        let (eligible, gated) = match engine.clipboard_delivery_audience(id) {
+            Ok(audience) => audience,
+            Err(error) => return err_str(error.to_string()),
+        };
         match engine.clipboard_delivery_acks(id) {
             Ok(peers) => ok_str(serde_json::json!({
-                "acknowledged_device_ids": peers.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>()
+                "eligible_peer_ids": eligible.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>(),
+                "gated_peer_ids": gated.iter().map(|peer| peer.to_hex()).collect::<Vec<_>>(),
+                "acknowledged_device_ids": peers.iter().filter(|peer| eligible.contains(peer)).map(|peer| peer.to_hex()).collect::<Vec<_>>()
             })),
             Err(error) => err_str(error.to_string()),
         }

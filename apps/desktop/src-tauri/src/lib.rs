@@ -1,5 +1,3 @@
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -18,12 +16,12 @@ use tauri::{
 use tracing::{info, warn};
 use unisync_core::{
     apply_verified_update, check_sparkle_appcast, classify_smart_lens, detect_entities,
-    download_and_verify_update, pinned_sparkle_public_key, test_imap_connection, BlobStore,
-    ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe, DiscoveredPeer,
-    EngineConfig, EngineEvent, ImapTestResult, ItemSpaceInfo, OtpCaptureInput, OtpConfig,
-    PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder, TransferDirection,
-    TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget, DEFAULT_PIN_PAIRING_TTL_SECS,
-    DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
+    download_and_verify_update, pinned_sparkle_public_key, test_imap_connection,
+    ClipKindFilter, ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe,
+    DiscoveredPeer, EngineConfig, EngineEvent, HistoryCursor, ImapTestResult, ItemSpaceInfo,
+    OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder,
+    TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
+    DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_mcp::{load_or_create_mcp_token, spawn_http_mcp_server, McpHandler, RunningMcpHttp};
 use unisync_plugins::{PluginAction, PluginError, PluginHost, PluginInput};
@@ -38,6 +36,8 @@ use uuid::Uuid;
 
 mod file_actions;
 mod hotkeys;
+mod image_preview;
+mod image_viewer_tools;
 mod manual_capture;
 mod native_security;
 mod otp_bridge;
@@ -69,7 +69,6 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 #[cfg(windows)]
 use unisync_platform_windows::{
     clear_clipboard_if_matches, get_foreground_hwnd, notification_access_status,
-    recognize_text_from_image_bytes,
     request_notification_access as win_request_notification_access, restore_foreground_hwnd,
     set_autostart as platform_set_autostart, simulate_paste_ctrl_v, write_otp_to_clipboard,
     NotificationStatusReport, WindowsClipboardService, WindowsNotificationWatcher,
@@ -80,7 +79,6 @@ use unisync_platform_macos::{
     check_messages_access, check_native_sparkle_updates,
     clear_pasteboard_if_matches as mac_clear_pasteboard_if_matches,
     deactivate_and_restore_previous_app, is_accessibility_trusted, is_native_sparkle_available,
-    recognize_text_from_image_bytes as mac_vision_ocr, recognize_text_thoroughly,
     remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
     start_native_sparkle, write_otp_to_pasteboard as mac_write_otp_to_pasteboard,
     write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
@@ -91,9 +89,8 @@ use unisync_platform_macos::{
 #[cfg(target_os = "linux")]
 use unisync_platform_linux::{
     is_wayland_exclusion_limited, open_path_in_os as linux_open_path,
-    open_url_in_os as linux_open_url, recognize_text_from_image_bytes as linux_tesseract_ocr,
-    set_autostart as linux_set_autostart, simulate_paste_ctrl_v as linux_simulate_paste_ctrl_v,
-    LinuxClipboardService,
+    open_url_in_os as linux_open_url, set_autostart as linux_set_autostart,
+    simulate_paste_ctrl_v as linux_simulate_paste_ctrl_v, LinuxClipboardService,
 };
 
 fn default_true() -> bool {
@@ -118,7 +115,7 @@ fn default_download_dir(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| data_dir.join("received-files"))
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Theme {
     #[default]
@@ -127,7 +124,7 @@ enum Theme {
     Light,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Accent {
     #[default]
@@ -139,7 +136,7 @@ enum Accent {
     Amber,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Density {
     #[default]
@@ -147,12 +144,40 @@ enum Density {
     Compact,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+fn deserialize_lossy_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            warn!("ignoring invalid appearance preference value ({err}); falling back to default");
+            Ok(T::default())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Appearance {
+    #[serde(deserialize_with = "deserialize_lossy_or_default")]
     theme: Theme,
+    #[serde(deserialize_with = "deserialize_lossy_or_default")]
     accent: Accent,
+    #[serde(deserialize_with = "deserialize_lossy_or_default")]
     density: Density,
+}
+
+fn parse_desktop_prefs(raw: &str) -> DesktopPrefs {
+    match serde_json::from_str(raw) {
+        Ok(prefs) => prefs,
+        Err(err) => {
+            warn!("failed parsing desktop_prefs.json ({err}); falling back to defaults");
+            DesktopPrefs::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +368,7 @@ pub(crate) struct PasteItemDto {
     blob_cached_locally: bool,
     kept_offline: bool,
     acked_peer_ids: Vec<String>,
+    gated_peer_ids: Vec<String>,
     otp_info: Option<OtpInfo>,
     expires_at_ms: Option<u64>,
     smart_lens: String,
@@ -351,6 +377,14 @@ pub(crate) struct PasteItemDto {
     is_bridged: bool,
     bridged_expires_at_ms: Option<u64>,
     ocr_status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HistoryPageDto {
+    items: Vec<PasteItemDto>,
+    next_cursor: Option<String>,
+    has_more: bool,
+    total_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -553,6 +587,7 @@ struct StatusDto {
     media_ttl_days: u32,
     max_storage_mb: u32,
     sparkle_backend: String,
+    native_sparkle_active: bool,
     sparkle_feed_url: String,
     auto_check_updates: bool,
     mcp_running: bool,
@@ -815,6 +850,7 @@ impl AppState {
             media_ttl_days: prefs.media_ttl_days,
             max_storage_mb: prefs.max_storage_mb,
             sparkle_backend: sparkle_backend_label(),
+            native_sparkle_active: native_sparkle_active(),
             sparkle_feed_url: prefs.sparkle_feed_url,
             auto_check_updates: prefs.auto_check_updates,
             mcp_running,
@@ -849,107 +885,7 @@ impl AppState {
         rec: &PasteRecord,
         space_info: ItemSpaceInfo,
     ) -> PasteItemDto {
-        let html_content = rec
-            .representations
-            .iter()
-            .find(|r| r.rep_type == PasteType::Html)
-            .and_then(|r| r.inline_data.as_ref())
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|s| s.to_string());
-
-        let blob_ref = rec
-            .representations
-            .iter()
-            .filter(|rep| rep.rep_type == rec.primary_type)
-            .find_map(|rep| rep.blob_ref.as_ref())
-            .or_else(|| rec.representations.iter().find_map(|rep| rep.blob_ref.as_ref()));
-        let rich_source = html_content.clone().or_else(|| {
-            rec.representations
-                .iter()
-                .find(|r| r.rep_type == PasteType::Rtf)
-                .and_then(|r| r.inline_data.as_ref())
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        });
-
-        let (file_name, file_entries, thumbnail_data_url, blob_cached_locally) = match blob_ref {
-            Some(b) => {
-                let thumb = b
-                    .thumbnail_bytes
-                    .as_ref()
-                    .map(|bytes| format!("data:image/png;base64,{}", B64.encode(bytes)));
-                let cached = self.engine.bundle_available(b);
-                let entries = b
-                    .file_manifest
-                    .iter()
-                    .map(|e| FileEntryDto {
-                        relative_path: e.relative_path.clone(),
-                        size_bytes: e.size_bytes,
-                        is_dir: e.is_dir,
-                    })
-                    .collect();
-                (b.file_name.clone(), entries, thumb, cached)
-            }
-            None => (None, Vec::new(), None, true),
-        };
-
-        let ocr_status = if rec.primary_type != PasteType::Image {
-            "none"
-        } else if rec
-            .ocr_text
-            .as_deref()
-            .is_some_and(|text| !text.trim().is_empty())
-        {
-            "ready"
-        } else {
-            "pending"
-        };
-
-        PasteItemDto {
-            id: rec.id.to_string(),
-            origin_device_id: rec.origin_device_id.to_hex(),
-            origin_device_name: self.peer_name_for(rec.origin_device_id),
-            created_ms: rec.created_hlc.physical_ms,
-            updated_ms: rec.updated_hlc.physical_ms,
-            primary_type: format!("{:?}", rec.primary_type),
-            preview_text: rec.plain_text_preview().unwrap_or_default(),
-            html_content,
-            rich_source,
-            source_app_id: rec.source_app_id.clone(),
-            source_app_name: rec.source_app_name.clone(),
-            is_code_snippet: rec.is_code_snippet,
-            code_language: rec.code_language.clone(),
-            color_info: rec.color_info.clone(),
-            is_pinned: rec.is_pinned,
-            tags: rec.tags.clone(),
-            ocr_text: rec.ocr_text.clone(),
-            url_title: rec.url_title.clone(),
-            total_size_bytes: rec.total_size_bytes,
-            file_name,
-            file_entries,
-            thumbnail_data_url,
-            image_width: blob_ref.and_then(|blob| blob.image_width),
-            image_height: blob_ref.and_then(|blob| blob.image_height),
-            mime_type: rec
-                .representations
-                .iter()
-                .find(|r| r.rep_type == rec.primary_type)
-                .map(|r| r.mime_type.clone()),
-            blob_cached_locally,
-            kept_offline: self.engine.clipboard_item_kept_offline(rec.id),
-            acked_peer_ids: self
-                .engine
-                .clipboard_delivery_acks(rec.id)
-                .map(|ids| ids.into_iter().map(|id| id.to_hex()).collect())
-                .unwrap_or_default(),
-            otp_info: rec.otp_info.clone(),
-            expires_at_ms: rec.expires_at_ms,
-            smart_lens: classify_smart_lens(rec).as_str().to_string(),
-            detected_entities: detect_entities(rec),
-            space_id: SpaceIdDto::from(space_info.space_id),
-            is_bridged: space_info.is_bridged,
-            bridged_expires_at_ms: space_info.bridged_expires_at_ms,
-            ocr_status,
-        }
+        record_to_dto_for_engine(&self.engine, rec, space_info)
     }
 
     pub(crate) async fn write_to_os_clipboard(
@@ -998,6 +934,11 @@ impl AppState {
             svc.write_record_and_wait(rec, plain_text_only)
                 .await
                 .map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (rec, plain_text_only);
+            Err("Clipboard writes are not supported on this desktop platform".into())
         }
     }
 }
@@ -1057,10 +998,7 @@ pub(crate) fn build_ambient_hud_state(state: &Arc<AppState>) -> overlay_windows:
         .map(v5_commands::team::team_arrival_offer_to_dto)
         .filter_map(|dto| serde_json::to_value(dto).ok())
         .collect();
-    let privacy_veil = {
-        let prefs = read_unpoisoned(&state.prefs);
-        !prefs.remote_arrivals && !prefs.capture_enabled
-    };
+    let privacy_veil = state.overlays.content_hidden();
     let work_safe = state.engine.get_spaces_state().work_safe;
     let mask_otp_by_default = state.engine.otp_config().mask_by_default;
 
@@ -1471,15 +1409,10 @@ fn trigger_quick_overlay_from_hotkey(
         return;
     }
 
-    let privacy_veil = {
-        let prefs = read_unpoisoned(&state.prefs);
-        !prefs.remote_arrivals && !prefs.capture_enabled
-    };
     let work_safe = state.engine.get_spaces_state().work_safe;
 
     if already_open {
         let partial = overlay_windows::OverlayOpenPartialPayload {
-            privacy_veil: Some(privacy_veil),
             work_safe: Some(work_safe),
             ..Default::default()
         };
@@ -1490,7 +1423,6 @@ fn trigger_quick_overlay_from_hotkey(
         }
     } else {
         let mut payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
-        payload.privacy_veil = Some(privacy_veil);
         payload.work_safe = Some(work_safe);
         if let Err(err) = overlay_windows::open_quick_overlay(app, &state.overlays, payload) {
             warn!("failed opening quick-overlay via hotkey: {err}");
@@ -2100,20 +2032,31 @@ async fn set_appearance(
     accent: Accent,
     density: Density,
 ) -> Result<(), String> {
-    let snapshot = {
+    let next = Appearance {
+        theme,
+        accent,
+        density,
+    };
+    let (previous, snapshot) = {
         let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.appearance = Appearance {
-            theme,
-            accent,
-            density,
-        };
-        prefs.clone()
+        let previous = prefs.appearance;
+        prefs.appearance = next;
+        (previous, prefs.clone())
     };
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
+    let write_res = tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())
+        .and_then(|res| res);
+    if let Err(err) = write_res {
+        let mut prefs = write_unpoisoned(&state.prefs);
+        if prefs.appearance == next {
+            prefs.appearance = previous;
+        }
+        return Err(err);
+    }
     apply_theme(&app, theme);
+    let _ = app.emit(overlay_windows::EVENT_APPEARANCE_CHANGED, next);
     Ok(())
 }
 
@@ -2157,7 +2100,6 @@ async fn keep_clipboard_item_offline(
 
 #[tauri::command]
 async fn set_remote_arrivals(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
@@ -2170,7 +2112,6 @@ async fn set_remote_arrivals(
     tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
         .await
         .map_err(|e| e.to_string())??;
-    sync_ambient_hud(&app, state.inner());
     Ok(())
 }
 
@@ -2231,23 +2172,138 @@ async fn capture_now(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
 }
 
 fn batch_records_to_dtos(state: &AppState, records: &[PasteRecord]) -> Vec<PasteItemDto> {
+    batch_records_to_dtos_for_engine(&state.engine, records)
+}
+
+fn peer_name_for_engine(engine: &UniSyncEngine, id: DeviceId) -> String {
+    engine
+        .active_members()
+        .into_iter()
+        .find(|m| m.device_id == id)
+        .map(|m| m.device_name)
+        .unwrap_or_else(|| id.to_hex()[..8].to_string())
+}
+
+fn record_to_dto_for_engine(
+    engine: &UniSyncEngine,
+    rec: &PasteRecord,
+    space_info: ItemSpaceInfo,
+) -> PasteItemDto {
+    let (confirmed, gated) = engine.clipboard_delivery_receipts(rec.id).unwrap_or_default();
+    let html_content = rec
+        .representations
+        .iter()
+        .find(|r| r.rep_type == PasteType::Html)
+        .and_then(|r| r.inline_data.as_ref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|s| s.to_string());
+
+    let blob_ref = rec
+        .representations
+        .iter()
+        .filter(|rep| rep.rep_type == rec.primary_type)
+        .find_map(|rep| rep.blob_ref.as_ref())
+        .or_else(|| rec.representations.iter().find_map(|rep| rep.blob_ref.as_ref()));
+    let rich_source = html_content.clone().or_else(|| {
+        rec.representations
+            .iter()
+            .find(|r| r.rep_type == PasteType::Rtf)
+            .and_then(|r| r.inline_data.as_ref())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    });
+
+    let (file_name, file_entries, thumbnail_data_url, blob_cached_locally) = match blob_ref {
+        Some(b) => {
+            let thumb = b.thumbnail_bytes.as_deref().and_then(image_preview::thumbnail);
+            let cached = engine.bundle_available(b);
+            let entries = b
+                .file_manifest
+                .iter()
+                .map(|e| FileEntryDto {
+                    relative_path: e.relative_path.clone(),
+                    size_bytes: e.size_bytes,
+                    is_dir: e.is_dir,
+                })
+                .collect();
+            (b.file_name.clone(), entries, thumb, cached)
+        }
+        None => (None, Vec::new(), None, true),
+    };
+
+    let ocr_status = if rec.primary_type != PasteType::Image {
+        "none"
+    } else if rec
+        .ocr_text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        "ready"
+    } else {
+        "pending"
+    };
+
+    PasteItemDto {
+        id: rec.id.to_string(),
+        origin_device_id: rec.origin_device_id.to_hex(),
+        origin_device_name: peer_name_for_engine(engine, rec.origin_device_id),
+        created_ms: rec.created_hlc.physical_ms,
+        updated_ms: rec.updated_hlc.physical_ms,
+        primary_type: format!("{:?}", rec.primary_type),
+        preview_text: rec.plain_text_preview().unwrap_or_default(),
+        html_content,
+        rich_source,
+        source_app_id: rec.source_app_id.clone(),
+        source_app_name: rec.source_app_name.clone(),
+        is_code_snippet: rec.is_code_snippet,
+        code_language: rec.code_language.clone(),
+        color_info: rec.color_info.clone(),
+        is_pinned: rec.is_pinned,
+        tags: rec.tags.clone(),
+        ocr_text: rec.ocr_text.clone(),
+        url_title: rec.url_title.clone(),
+        total_size_bytes: rec.total_size_bytes,
+        file_name,
+        file_entries,
+        thumbnail_data_url,
+        image_width: blob_ref.and_then(|blob| blob.image_width),
+        image_height: blob_ref.and_then(|blob| blob.image_height),
+        mime_type: rec
+            .representations
+            .iter()
+            .find(|r| r.rep_type == rec.primary_type)
+            .map(|r| r.mime_type.clone()),
+        blob_cached_locally,
+        kept_offline: engine.clipboard_item_kept_offline(rec.id),
+        gated_peer_ids: gated.into_iter().map(|id| id.to_hex()).collect(),
+        acked_peer_ids: confirmed.into_iter().map(|id| id.to_hex()).collect(),
+        otp_info: rec.otp_info.clone(),
+        expires_at_ms: rec.expires_at_ms,
+        smart_lens: classify_smart_lens(rec).as_str().to_string(),
+        detected_entities: detect_entities(rec),
+        space_id: SpaceIdDto::from(space_info.space_id),
+        is_bridged: space_info.is_bridged,
+        bridged_expires_at_ms: space_info.bridged_expires_at_ms,
+        ocr_status,
+    }
+}
+
+fn batch_records_to_dtos_for_engine(
+    engine: &UniSyncEngine,
+    records: &[PasteRecord],
+) -> Vec<PasteItemDto> {
     let ids: Vec<Uuid> = records.iter().map(|r| r.id).collect();
-    let space_map = state
-        .engine
-        .get_items_space_info(&ids)
-        .unwrap_or_default();
+    let space_map = engine.get_items_space_info(&ids).unwrap_or_default();
     records
         .iter()
         .map(|record| {
             let info = space_map.get(&record.id).copied().unwrap_or_default();
-            state.record_to_dto_with_space(record, info)
+            record_to_dto_for_engine(engine, record, info)
         })
         .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_search_items(
-    state: Arc<AppState>,
+fn build_shelf_search_filter(
     query: Option<String>,
     tag: Option<String>,
     paste_type: Option<String>,
@@ -2259,7 +2315,7 @@ async fn run_search_items(
     sort_order: Option<String>,
     limit: u32,
     offset: u32,
-) -> Result<Vec<PasteItemDto>, String> {
+) -> Result<ShelfSearchFilter, String> {
     let pt = paste_type.as_deref().and_then(|s| match s {
         "Text" => Some(PasteType::Text),
         "Url" => Some(PasteType::Url),
@@ -2274,6 +2330,16 @@ async fn run_search_items(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .and_then(SmartLens::from_str_loose);
+    let trimmed_kind = kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (effective_paste_type, effective_clip_kind) =
+        if parsed_lens.is_none() && trimmed_kind.is_some() {
+            (None, trimmed_kind.and_then(ClipKindFilter::from_str_loose))
+        } else {
+            (pt, None)
+        };
     let parsed_origin = match origin_device_id
         .as_deref()
         .map(str::trim)
@@ -2300,10 +2366,15 @@ async fn run_search_items(
         Some("chronological") | Some("chronological_only") => SortOrder::ChronologicalOnly,
         _ => SortOrder::PinnedFirst,
     };
-    let mut filter = ShelfSearchFilter {
+    let normalized_tag = tag
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(ShelfSearchFilter {
         query,
-        tag,
-        paste_type: pt,
+        tag: normalized_tag,
+        paste_type: effective_paste_type,
+        clip_kind: effective_clip_kind,
         smart_lens: parsed_lens,
         active_otp_only: false,
         pinned_only,
@@ -2312,57 +2383,129 @@ async fn run_search_items(
         origin_device_id: parsed_origin,
         space_id: parsed_space,
         sort_order: parsed_sort,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_search_items_page(
+    engine: &UniSyncEngine,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: bool,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+    include_total: Option<bool>,
+) -> Result<HistoryPageDto, String> {
+    let effective_limit = limit.unwrap_or(60).clamp(1, 500);
+    let filter = build_shelf_search_filter(
+        query,
+        tag,
+        paste_type,
+        kind,
+        smart_lens,
+        pinned_only,
+        origin_device_id,
+        space_id,
+        sort_order,
+        effective_limit,
+        0,
+    )?;
+    let parsed_cursor = match cursor {
+        Some(raw) => Some(HistoryCursor::decode(&raw).map_err(|e| e.to_string())?),
+        None => None,
     };
+    let should_include_total = include_total
+        .unwrap_or_else(|| parsed_cursor.is_none() || !filter.uses_post_filter_lens());
+    let page = engine
+        .search_page(&filter, parsed_cursor.as_ref(), should_include_total)
+        .map_err(|e| e.to_string())?;
+    Ok(HistoryPageDto {
+        items: batch_records_to_dtos_for_engine(engine, &page.items),
+        next_cursor: page.next_cursor.map(|c| c.encode()),
+        has_more: page.has_more,
+        total_count: page.total_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_search_items(
+    state: Arc<AppState>,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: bool,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<PasteItemDto>, String> {
+    let filter = build_shelf_search_filter(
+        query,
+        tag,
+        paste_type,
+        kind,
+        smart_lens,
+        pinned_only,
+        origin_device_id,
+        space_id,
+        sort_order,
+        limit,
+        offset,
+    )?;
     tokio::task::spawn_blocking(move || {
-        if parsed_lens.is_some() || kind.is_none() {
-            let records = state
-                .engine
-                .search_extended(&filter)
-                .map_err(|e| e.to_string())?;
-            return Ok(batch_records_to_dtos(&state, &records));
-        }
-        let kind = kind.expect("checked is_some above");
-        filter.paste_type = match kind.as_str() {
-            "Text" | "Code" => Some(PasteType::Text),
-            "Url" => Some(PasteType::Url),
-            "Image" => Some(PasteType::Image),
-            "File" => Some(PasteType::File),
-            "Color" => Some(PasteType::Color),
-            _ => None,
-        };
-        if !matches!(kind.as_str(), "Text" | "Code" | "Rich") {
-            let records = state
-                .engine
-                .search_extended(&filter)
-                .map_err(|e| e.to_string())?;
-            return Ok(batch_records_to_dtos(&state, &records));
-        }
-        let mut skip = offset as usize;
-        let take = if limit == 0 { 50 } else { limit.min(500) } as usize;
-        let mut matched: Vec<PasteRecord> = Vec::with_capacity(take);
-        filter.limit = 100;
-        filter.offset = 0;
-        loop {
-            let batch = state
-                .engine
-                .search_extended(&filter)
-                .map_err(|e| e.to_string())?;
-            let finished = batch.len() < filter.limit as usize;
-            for record in batch.into_iter().filter(|record| clip_kind(record) == kind) {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    matched.push(record);
-                    if matched.len() == take {
-                        return Ok(batch_records_to_dtos(&state, &matched));
-                    }
-                }
-            }
-            if finished {
-                return Ok(batch_records_to_dtos(&state, &matched));
-            }
-            filter.offset += filter.limit;
-        }
+        let records = state
+            .engine
+            .search_extended(&filter)
+            .map_err(|e| e.to_string())?;
+        Ok(batch_records_to_dtos(&state, &records))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn search_items_page(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+    tag: Option<String>,
+    paste_type: Option<String>,
+    kind: Option<String>,
+    smart_lens: Option<String>,
+    pinned_only: Option<bool>,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+    sort_order: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+    include_total: Option<bool>,
+) -> Result<HistoryPageDto, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        execute_search_items_page(
+            &engine,
+            query,
+            tag,
+            paste_type,
+            kind,
+            smart_lens,
+            pinned_only.unwrap_or(false),
+            origin_device_id,
+            space_id,
+            sort_order,
+            limit,
+            cursor,
+            include_total,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2516,48 +2659,6 @@ async fn get_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Pa
         .map_err(|e| e.to_string())?
 }
 
-fn read_cached_image_bytes(
-    engine: &UniSyncEngine,
-    blob: &unisync_protocol::BlobRef,
-    max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    if blob.total_size_bytes > max_bytes {
-        return Err("This image exceeds the full-size preview limit".into());
-    }
-    if let Ok(bytes) = engine.blob_store().get_bytes(&blob.blob_hash) {
-        if bytes.len() as u64 == blob.total_size_bytes {
-            return Ok(bytes);
-        }
-    }
-    let refs = engine
-        .storage()
-        .local_ref_paths(&blob.blob_hash)
-        .map_err(|e| e.to_string())?;
-    for path in refs {
-        if !path.is_file() {
-            continue;
-        }
-        let Ok((hash, size)) = BlobStore::hash_local_file(&path) else {
-            continue;
-        };
-        if hash != blob.blob_hash || size != blob.total_size_bytes {
-            continue;
-        }
-        if let Ok(file) = std::fs::File::open(&path) {
-            let mut bytes = Vec::new();
-            if file
-                .take(blob.total_size_bytes.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .is_ok()
-                && bytes.len() as u64 == blob.total_size_bytes
-            {
-                return Ok(bytes);
-            }
-        }
-    }
-    Err("Image is not downloaded on this device yet".into())
-}
-
 #[tauri::command]
 async fn get_image(
     app: AppHandle,
@@ -2566,55 +2667,10 @@ async fn get_image(
     cached_only: Option<bool>,
 ) -> Result<String, String> {
     let record = state.record(&item_id)?;
-    let image = record
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .ok_or("No image is available")?;
-    let mime = match image.mime_type.as_str() {
-        mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
-        | "image/tiff") => mime,
-        _ => return Err("This image format cannot be previewed".into()),
-    };
-    let preview_only = cached_only.unwrap_or(false);
-    let max_bytes = (if preview_only { 4u64 } else { 32u64 }) * 1024 * 1024;
-    let Some(blob) = image.blob_ref.as_ref() else {
-        let inline = image
-            .inline_data
-            .as_ref()
-            .ok_or("No image data is available")?;
-        if inline.len() as u64 > max_bytes {
-            return Err("This image exceeds the full-size preview limit".into());
-        }
-        return Ok(format!("data:{mime};base64,{}", B64.encode(inline)));
-    };
-    if blob.total_size_bytes > max_bytes {
-        return Err("This image exceeds the full-size preview limit".into());
-    }
-    let bytes = if preview_only {
-        let engine = state.engine.clone();
-        let blob_clone = blob.clone();
-        tokio::task::spawn_blocking(move || read_cached_image_bytes(&engine, &blob_clone, max_bytes))
-            .await
-            .map_err(|e| e.to_string())??
-    } else {
-        let pulled = state
-            .engine
-            .pull_remote_blob(
-                record.id,
-                blob.blob_hash,
-                blob.total_size_bytes,
-                Some(record.origin_device_id),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+    image_preview::load(&state.engine, record, cached_only.unwrap_or(false), || {
         let _ = app.emit("unisync://changed", ());
-        pulled
-    };
-    let mime_owned = mime.to_string();
-    tokio::task::spawn_blocking(move || format!("data:{mime_owned};base64,{}", B64.encode(bytes)))
-        .await
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2713,6 +2769,7 @@ async fn copy_otp_item(
     item_id: String,
 ) -> Result<String, String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     write_ephemeral_otp_clipboard(state.inner(), &rec).await
 }
@@ -2802,6 +2859,7 @@ async fn paste_otp_item(
     item_id: String,
 ) -> Result<(), String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     let rec_id = rec.id;
     let fallback_codes = rec
@@ -3102,6 +3160,7 @@ async fn paste_item(
     promote: Option<bool>,
 ) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let rec = state.record(&item_id)?;
     let rec_id = rec.id;
     state.write_to_os_clipboard(rec, plain_text_only).await?;
@@ -3147,6 +3206,7 @@ async fn copy_value(
     promote_item_id: Option<String>,
 ) -> Result<Option<PasteItemDto>, String> {
     let _paste = state.paste_lock.lock().await;
+    state.overlays.require_visible_content()?;
     let device = state.engine.device_id();
     let stamp = HlcTimestamp::zero(device);
     let size = value.len() as u64;
@@ -3189,6 +3249,26 @@ async fn copy_value(
         }
     }
     Ok(None)
+}
+
+#[tauri::command]
+async fn copy_image_bytes(
+    state: State<'_, Arc<AppState>>,
+    image_base64: String,
+    mime_type: Option<String>,
+) -> Result<(), String> {
+    let payload = tokio::task::spawn_blocking(move || {
+        image_viewer_tools::decode_and_validate_image_payload(&image_base64, mime_type.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to decode image payload: {e}"))??;
+
+    let _paste = state.paste_lock.lock().await;
+    let device = state.engine.device_id();
+    // Write strictly to the local OS clipboard with UniSync's origin marker + self-write
+    // suppression; never store a blob, mutate history DB, or upload/sync.
+    let record = image_viewer_tools::build_local_image_clipboard_record(device, payload);
+    state.write_to_os_clipboard(record, false).await
 }
 
 /// Retired legacy `920ms` sleep loop (`CD-07`): loads selected items into `PasteStackState`
@@ -3303,7 +3383,6 @@ async fn edit_text(
 }
 
 #[tauri::command]
-#[cfg(any(windows, target_os = "macos"))]
 async fn run_ocr(
     state: State<'_, Arc<AppState>>,
     item_id: String,
@@ -3332,119 +3411,31 @@ async fn run_ocr(
         .await
         .map_err(|e| e.to_string())?;
 
-    #[cfg(windows)]
-    let text = tokio::task::spawn_blocking(move || recognize_text_from_image_bytes(&bytes))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    #[cfg(target_os = "macos")]
-    let text = tokio::task::spawn_blocking(move || {
-        if thorough {
-            recognize_text_thoroughly(&bytes)
-        } else {
-            mac_vision_ocr(&bytes)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    let text = image_viewer_tools::run_local_ocr_on_bytes(bytes, thorough).await?;
     if !text.is_empty() {
         let _ = state.engine.set_ocr_text(id, text.clone()).await;
     }
     Ok(text)
 }
 
+#[tauri::command]
+async fn run_ocr_image_bytes(
+    image_base64: String,
+    thorough: Option<bool>,
+) -> Result<String, String> {
+    let payload = tokio::task::spawn_blocking(move || {
+        image_viewer_tools::decode_and_validate_image_payload(&image_base64, None)
+    })
+    .await
+    .map_err(|e| format!("Failed to decode image payload: {e}"))??;
+
+    // Runs strictly local platform OCR without mutating history records or touching the network.
+    image_viewer_tools::run_local_ocr_on_bytes(payload.bytes, thorough.unwrap_or_default()).await
+}
+
 // -----------------------------------------------------------------------------
 // Tauri Commands — Pairing & Device Circle
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-#[cfg(target_os = "linux")]
-async fn run_ocr(
-    state: State<'_, Arc<AppState>>,
-    item_id: String,
-    thorough: Option<bool>,
-) -> Result<String, String> {
-    let rec = state.record(&item_id)?;
-    let thorough = thorough.unwrap_or_default();
-    if let Some(text) = rec.ocr_text.as_ref().filter(|_| !thorough) {
-        return Ok(text.clone());
-    }
-    let blob = rec
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .and_then(|rep| rep.blob_ref.as_ref())
-        .ok_or("No image is available")?;
-    let bytes = state
-        .engine
-        .pull_remote_blob(
-            rec.id,
-            blob.blob_hash,
-            blob.total_size_bytes,
-            Some(rec.origin_device_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let text = tokio::task::spawn_blocking(move || linux_tesseract_ocr(&bytes))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    if !text.is_empty() {
-        let _ = state.engine.set_ocr_text(rec.id, text.clone()).await;
-    }
-    Ok(text)
-}
-
-#[tauri::command]
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-async fn run_ocr(state: State<'_, Arc<AppState>>, item_id: String) -> Result<String, String> {
-    use tokio::io::AsyncWriteExt;
-    let rec = state.record(&item_id)?;
-    let blob = rec
-        .representations
-        .iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .and_then(|rep| rep.blob_ref.as_ref())
-        .ok_or("No image is available")?;
-    let mut child = tokio::process::Command::new("tesseract")
-        .args(["stdin", "stdout"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Install Tesseract to extract text on this desktop".to_string())?;
-    let bytes = state
-        .engine
-        .pull_remote_blob(
-            rec.id,
-            blob.blob_hash,
-            blob.total_size_bytes,
-            Some(rec.origin_device_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut input = child.stdin.take().ok_or("OCR input is unavailable")?;
-    let (write, output) = tokio::join!(
-        async move { input.write_all(&bytes).await },
-        child.wait_with_output()
-    );
-    write.map_err(|e| e.to_string())?;
-    let output = output.map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Tesseract could not read this image".into());
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if !text.is_empty() {
-        state
-            .engine
-            .set_ocr_text(rec.id, text.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(text)
-}
 
 #[tauri::command]
 fn start_pairing_acceptor(
@@ -3560,6 +3551,20 @@ async fn get_discovered_peers(
             .then_with(|| a.device_id.cmp(&b.device_id))
     });
     Ok(peers)
+}
+
+#[tauri::command]
+async fn sync_clip_to_peer(
+    state: State<'_, Arc<AppState>>,
+    item_id: Uuid,
+    device_id: String,
+) -> Result<bool, String> {
+    let id = DeviceId::from_hex(&device_id).map_err(|e| e.to_string())?;
+    state
+        .engine
+        .sync_clip_to_peer(item_id, id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3721,7 +3726,6 @@ async fn apply_capture_enabled(
         warn!("failed saving desktop preferences: {error}");
     }
     refresh_tray(app, state).await;
-    sync_ambient_hud(app, state);
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -3873,7 +3877,7 @@ async fn check_for_updates(
         update_available: res.update_available,
         feed_url: res.feed_url,
         backend: sparkle_backend_label(),
-        native_sparkle_active: native_sparkle_active(),
+        native_sparkle_active: false,
         signature_verification_ready: res.signature_verification_ready,
         release_notes: res.release_notes,
         pub_date: res.pub_date,
@@ -4704,7 +4708,7 @@ pub fn run() {
 
     let mut prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(|s| parse_desktop_prefs(&s))
         .unwrap_or_default();
 
     let device_name = prefs
@@ -5625,8 +5629,10 @@ pub fn run() {
             capture_now,
             history_summary,
             search_items,
+            search_items_page,
             list_items,
             get_item,
+            sync_clip_to_peer,
             get_image,
             file_item_action,
             open_link,
@@ -5647,6 +5653,7 @@ pub fn run() {
             hide_otp_pill,
             paste_item,
             copy_value,
+            copy_image_bytes,
             paste_sequential,
             capture_dropped_files,
             delete_item,
@@ -5655,6 +5662,7 @@ pub fn run() {
             set_tags,
             edit_text,
             run_ocr,
+            run_ocr_image_bytes,
             start_pairing_acceptor,
             cancel_pairing_acceptor,
             reset_pairing_lockout,
@@ -5735,7 +5743,9 @@ pub fn run() {
             v5_commands::stack::paste_stack_next,
             v5_commands::stack::clear_paste_stack,
             v5_commands::stack::undo_paste_stack_pop,
-            // Aether v5.1 — Lean 4-Label Window Orchestration, Hotkeys & Drag Staging (9)
+            // Window orchestration, content visibility, hotkeys and drag staging
+            v5_commands::overlay::get_content_hidden,
+            v5_commands::overlay::set_content_hidden,
             v5_commands::overlay::open_quick_overlay,
             v5_commands::overlay::hide_quick_overlay,
             v5_commands::overlay::switch_quick_overlay_mode,
@@ -5767,7 +5777,6 @@ pub fn run() {
 mod tests {
     use super::*;
     use unisync_core::ClipboardDownloadMode;
-    use unisync_protocol::BlobRef;
 
     #[test]
     fn toggle_only_hides_when_visible_unminimized_and_focused() {
@@ -5859,7 +5868,10 @@ mod tests {
         assert_eq!(reopened.excluded_apps, ["Private app"]);
     }
 
-    async fn test_engine(name: &str, platform: PlatformKind) -> (tempfile::TempDir, Arc<UniSyncEngine>) {
+    pub(super) async fn test_engine(
+        name: &str,
+        platform: PlatformKind,
+    ) -> (tempfile::TempDir, Arc<UniSyncEngine>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut cfg = EngineConfig::default_for(dir.path().to_path_buf(), name.into(), platform);
         cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -5933,42 +5945,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_cached_image_bytes_reads_only_local_blobs_and_refs_without_network_pull() {
+    async fn cached_image_reads_only_verified_local_blobs_and_refs_without_network_pull() {
         let (_dir, engine) = test_engine("Desktop-Image-Cache-QA", PlatformKind::Windows).await;
 
-        let missing = BlobRef {
-            blob_hash: [0xAB; 32],
-            total_size_bytes: 16,
-            file_name: None,
-            file_manifest: Vec::new(),
-            thumbnail_bytes: None,
-            image_width: Some(1),
-            image_height: Some(1),
-        };
-        assert!(read_cached_image_bytes(&engine, &missing, 4 * 1024 * 1024).is_err());
-
-        let sample = b"\x89PNG\r\n\x1a\ncached-image-bytes".to_vec();
-        let hash = engine.blob_store().put_bytes(&sample).expect("put blob");
-        let cached = BlobRef {
-            blob_hash: hash,
-            total_size_bytes: sample.len() as u64,
-            file_name: None,
-            file_manifest: Vec::new(),
-            thumbnail_bytes: None,
-            image_width: Some(1),
-            image_height: Some(1),
-        };
-        assert_eq!(
-            read_cached_image_bytes(&engine, &cached, 4 * 1024 * 1024).expect("cached read"),
-            sample
-        );
-        // Oversized preview is rejected even when cached.
-        assert!(read_cached_image_bytes(&engine, &cached, 4).is_err());
-
-        // Local ref fallback works without touching the network (and Keep offline persists it).
         let ref_dir = tempfile::tempdir().expect("ref dir");
         let ref_path = ref_dir.path().join("local-ref.png");
-        let ref_bytes = b"\x89PNG\r\n\x1a\nlocal-ref-image-bytes".to_vec();
+        let ref_bytes = include_bytes!("../icons/32x32.png").to_vec();
         std::fs::write(&ref_path, &ref_bytes).expect("write ref file");
         let probe = ClipboardProbe {
             source_app_name: Some("QA".into()),
@@ -5978,8 +5960,8 @@ mod tests {
             .capture_local_image(
                 ref_bytes.clone(),
                 "image/png".into(),
-                Some(1),
-                Some(1),
+                Some(32),
+                Some(32),
                 None,
                 &probe,
             )
@@ -5992,19 +5974,40 @@ mod tests {
             .find(|r| r.rep_type == PasteType::Image)
             .and_then(|r| r.blob_ref.clone())
             .expect("image blob ref");
-        // Remove encrypted cache copy so read_cached_image_bytes must resolve via local ref path.
+        let preview = |record| image_preview::load(&engine, record, true, || panic!("network pull"));
+        let cached = preview(captured.clone()).await.unwrap();
+        assert!(cached.starts_with("data:image/png;base64,"));
+        assert!(engine
+            .read_local_blob(ref_blob.blob_hash, 4)
+            .unwrap()
+            .is_none());
+        let mut oversized = captured.clone();
+        oversized.representations[0]
+            .blob_ref
+            .as_mut()
+            .unwrap()
+            .total_size_bytes = u64::MAX;
+        assert!(preview(oversized).await.unwrap_err().contains("limit"));
+
+        // Remove the cache copy so the preview must resolve via a verified local reference.
         engine
             .blob_store()
             .delete_blob(&ref_blob.blob_hash)
             .expect("delete blob cache copy");
+        assert!(preview(captured.clone()).await.is_err());
         engine
             .storage()
-            .remember_components(captured.id, &[(ref_blob.blob_hash, ref_path)])
+            .remember_components(captured.id, &[(ref_blob.blob_hash, ref_path.clone())])
             .expect("remember ref");
-        assert_eq!(
-            read_cached_image_bytes(&engine, &ref_blob, 4 * 1024 * 1024).expect("local ref read"),
-            ref_bytes
-        );
+        assert_eq!(preview(captured.clone()).await.unwrap(), cached);
+        let mut changed = ref_bytes.clone();
+        changed[0] ^= 1;
+        std::fs::write(&ref_path, changed).unwrap();
+        assert!(engine
+            .read_local_blob(ref_blob.blob_hash, ref_blob.total_size_bytes)
+            .unwrap()
+            .is_none());
+        std::fs::write(&ref_path, ref_bytes).unwrap();
         assert!(!engine.clipboard_item_kept_offline(captured.id));
         engine
             .keep_clipboard_item_offline(captured.id)
@@ -6179,6 +6182,467 @@ mod tests {
         let tab_dto = v5_commands::shelf::shelf_tab_state_to_dto(tab_state);
         assert_eq!(tab_dto.active_team_circles_count, 1);
         assert!(tab_dto.spaces_enabled);
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn desktop_prefs_appearance_round_trips_all_accents_themes_and_densities() {
+        let all_accents = [
+            (Accent::Indigo, "indigo"),
+            (Accent::Teal, "teal"),
+            (Accent::Sky, "sky"),
+            (Accent::Violet, "violet"),
+            (Accent::Emerald, "emerald"),
+            (Accent::Amber, "amber"),
+        ];
+        let all_themes = [
+            (Theme::System, "system"),
+            (Theme::Dark, "dark"),
+            (Theme::Light, "light"),
+        ];
+        let all_densities = [
+            (Density::Comfortable, "comfortable"),
+            (Density::Compact, "compact"),
+        ];
+
+        for (accent, accent_wire) in all_accents {
+            for (theme, theme_wire) in all_themes {
+                for (density, density_wire) in all_densities {
+                    let prefs = DesktopPrefs {
+                        setup_completed: true,
+                        device_name: Some("Workstation".into()),
+                        appearance: Appearance {
+                            theme,
+                            accent,
+                            density,
+                        },
+                        ..DesktopPrefs::default()
+                    };
+                    let raw = serde_json::to_string_pretty(&prefs).expect("serialize DesktopPrefs");
+                    let value: serde_json::Value =
+                        serde_json::from_str(&raw).expect("parse serialized json");
+                    assert_eq!(value["accent"], accent_wire);
+                    assert_eq!(value["theme"], theme_wire);
+                    assert_eq!(value["density"], density_wire);
+
+                    let reopened = parse_desktop_prefs(&raw);
+                    assert_eq!(
+                        reopened.appearance,
+                        Appearance {
+                            theme,
+                            accent,
+                            density,
+                        }
+                    );
+                    assert!(reopened.setup_completed);
+                    assert_eq!(reopened.device_name.as_deref(), Some("Workstation"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_prefs_appearance_falls_back_gracefully_without_wiping_sibling_prefs() {
+        // Missing appearance keys fall back to defaults while preserving sibling prefs.
+        let missing = parse_desktop_prefs(
+            r#"{
+                "setup_completed": true,
+                "device_name": "Studio Mac",
+                "excluded_apps": ["1Password"]
+            }"#,
+        );
+        assert_eq!(missing.appearance, Appearance::default());
+        assert!(missing.setup_completed);
+        assert_eq!(missing.device_name.as_deref(), Some("Studio Mac"));
+        assert_eq!(missing.excluded_apps, ["1Password"]);
+
+        // Null, unknown string (including UI labels like "cobalt"), and wrong-type values fall back
+        // per-field while preserving sibling appearance fields and all other DesktopPrefs.
+        let invalid_cases = [
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": null,
+                "density": "compact"
+            }),
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": "cobalt",
+                "density": "compact"
+            }),
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": 42,
+                "density": "compact"
+            }),
+            serde_json::json!({
+                "setup_completed": true,
+                "device_name": "PrabeshPC",
+                "excluded_apps": ["Bitwarden"],
+                "theme": "light",
+                "accent": { "name": "teal" },
+                "density": "compact"
+            }),
+        ];
+        for case in invalid_cases {
+            let parsed = parse_desktop_prefs(&case.to_string());
+            assert_eq!(parsed.appearance.accent, Accent::Indigo);
+            assert_eq!(parsed.appearance.theme, Theme::Light);
+            assert_eq!(parsed.appearance.density, Density::Compact);
+            assert!(parsed.setup_completed);
+            assert_eq!(parsed.device_name.as_deref(), Some("PrabeshPC"));
+            assert_eq!(parsed.excluded_apps, ["Bitwarden"]);
+        }
+
+        // Invalid theme and density also fall back independently while preserving valid accent.
+        let bad_theme_and_density = parse_desktop_prefs(
+            r#"{
+                "setup_completed": true,
+                "device_name": "PraBookPro",
+                "theme": "obsidian",
+                "accent": "emerald",
+                "density": 99
+            }"#,
+        );
+        assert_eq!(
+            bad_theme_and_density.appearance,
+            Appearance {
+                theme: Theme::System,
+                accent: Accent::Emerald,
+                density: Density::Comfortable,
+            }
+        );
+        assert!(bad_theme_and_density.setup_completed);
+        assert_eq!(
+            bad_theme_and_density.device_name.as_deref(),
+            Some("PraBookPro")
+        );
+
+        // Completely malformed JSON still falls back to DesktopPrefs::default() without panicking.
+        assert_eq!(
+            parse_desktop_prefs("{not valid json").appearance,
+            Appearance::default()
+        );
+    }
+
+    #[test]
+    fn appearance_enums_reject_invalid_ipc_values_and_match_event_wire_name() {
+        assert_eq!(
+            overlay_windows::EVENT_APPEARANCE_CHANGED,
+            "unisync://appearance-changed"
+        );
+        assert!(serde_json::from_str::<Accent>("\"cobalt\"").is_err());
+        assert!(serde_json::from_str::<Accent>("\"Indigo\"").is_err());
+        assert!(serde_json::from_str::<Accent>("null").is_err());
+        assert!(serde_json::from_str::<Theme>("\"obsidian\"").is_err());
+        assert!(serde_json::from_str::<Density>("\"spacious\"").is_err());
+    }
+
+    #[tokio::test]
+    async fn search_items_page_helper_and_dto_contract_cover_paging_filters_and_errors() {
+        let (_dir, engine) = test_engine("Desktop-Paging-QA", PlatformKind::Windows).await;
+
+        let probe = ClipboardProbe::default();
+        let text1 = engine
+            .capture_manual_text("plain paragraph alpha".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let code1 = engine
+            .capture_manual_text(
+                "fn solve(x: usize) -> usize {\n    return x + 1;\n}".into(),
+                None,
+                None,
+                &probe,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let email1 = engine
+            .capture_manual_text("Contact ops@unisync.dev for help".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let email2 = engine
+            .capture_manual_text("Contact dev@unisync.dev for docs".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let rich1 = engine
+            .capture_manual_text(
+                "styled heading".into(),
+                Some("<h1>styled heading</h1>".into()),
+                None,
+                &probe,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Default page (limit None -> 60) + exact JSON DTO shape matching `types.ts`
+        let full = execute_search_items_page(
+            &engine, None, None, None, None, None, false, None, None, None, None, None, None,
+        )
+        .expect("full page");
+        assert_eq!(full.items.len(), 5);
+        assert!(!full.has_more);
+        assert!(full.next_cursor.is_none());
+        assert_eq!(full.total_count, Some(5));
+
+        let json = serde_json::to_value(&full).expect("serialize HistoryPageDto");
+        assert!(json["items"].is_array());
+        assert!(json["next_cursor"].is_null());
+        assert_eq!(json["has_more"], false);
+        assert_eq!(json["total_count"], 5);
+
+        // 2. Multi-page cursor paging with limit = 2 (SQL-native includes fresh total_count on all pages)
+        let p0 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(2),
+            None,
+            None,
+        )
+        .expect("page 0");
+        assert_eq!(p0.items.len(), 2);
+        assert!(p0.has_more);
+        assert_eq!(p0.total_count, Some(5));
+        let c0 = p0.next_cursor.clone().expect("cursor 0");
+
+        let p1 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(2),
+            Some(c0.clone()),
+            None,
+        )
+        .expect("page 1");
+        assert_eq!(p1.items.len(), 2);
+        assert!(p1.has_more);
+        assert_eq!(p1.total_count, Some(5));
+        let c1 = p1.next_cursor.clone().expect("cursor 1");
+
+        let p2 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(2),
+            Some(c1),
+            None,
+        )
+        .expect("page 2");
+        assert_eq!(p2.items.len(), 1);
+        assert!(!p2.has_more);
+        assert!(p2.next_cursor.is_none());
+        assert_eq!(p2.total_count, Some(5));
+
+        let all_ids: Vec<String> = p0
+            .items
+            .iter()
+            .chain(p1.items.iter())
+            .chain(p2.items.iter())
+            .map(|dto| dto.id.clone())
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                rich1.id.to_string(),
+                email2.id.to_string(),
+                email1.id.to_string(),
+                code1.id.to_string(),
+                text1.id.to_string(),
+            ]
+        );
+
+        // 3. Limit clamping: limit = Some(0) clamps to 1
+        let clamped = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(0),
+            None,
+            None,
+        )
+        .expect("clamped page");
+        assert_eq!(clamped.items.len(), 1);
+        assert!(clamped.has_more);
+
+        // 4. SQL-native `kind` filters ("Code", "Rich", "Text")
+        let code_page = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            Some("Code".into()),
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        )
+        .expect("code page");
+        assert_eq!(code_page.total_count, Some(1));
+        assert_eq!(code_page.items[0].id, code1.id.to_string());
+
+        let rich_page = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            Some("Rich".into()),
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+        )
+        .expect("rich page");
+        assert_eq!(rich_page.total_count, Some(1));
+        assert_eq!(rich_page.items[0].id, rich1.id.to_string());
+
+        // 5. Regex SmartLens (`web_contacts`): include_total defaults to true on page 0, false on page 1
+        let lens0 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            Some("web_contacts".into()),
+            false,
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        )
+        .expect("lens page 0");
+        assert_eq!(lens0.total_count, Some(2));
+        assert!(lens0.has_more);
+        assert_eq!(lens0.items[0].id, email2.id.to_string());
+
+        let lens1 = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            Some("web_contacts".into()),
+            false,
+            None,
+            None,
+            None,
+            Some(1),
+            lens0.next_cursor.clone(),
+            None,
+        )
+        .expect("lens page 1");
+        assert_eq!(lens1.total_count, None);
+        assert!(!lens1.has_more);
+        assert_eq!(lens1.items[0].id, email1.id.to_string());
+
+        // Explicit `include_total = Some(true)` overrides default on cursor page
+        let lens1_with_total = execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            Some("web_contacts".into()),
+            false,
+            None,
+            None,
+            None,
+            Some(1),
+            lens0.next_cursor,
+            Some(true),
+        )
+        .expect("lens page 1 explicit total");
+        assert_eq!(lens1_with_total.total_count, Some(2));
+
+        // 6. Malformed & sort_order-mismatched cursors return clean Err
+        assert!(execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(10),
+            Some("not-a-valid-cursor".into()),
+            None,
+        )
+        .is_err());
+
+        assert!(execute_search_items_page(
+            &engine,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some("chronological".into()),
+            Some(10),
+            Some(c0), // PinnedFirst cursor passed to ChronologicalOnly query!
+            None,
+        )
+        .is_err());
 
         engine.shutdown();
     }

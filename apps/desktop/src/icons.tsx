@@ -1,5 +1,6 @@
-import { forwardRef, useId, type CSSProperties, type SVGProps } from "react";
+import { forwardRef, type CSSProperties, type SVGProps } from "react";
 import type { Icon as SolarSvgIcon } from "@solar-icons/react/lib/types";
+import { Brand, type BrandProps } from "./brand";
 
 import { MagnifierIcon as MagnifierLinear } from "@solar-icons/react/linear/magnifier";
 import { MagnifierIcon as MagnifierBoldDuotone } from "@solar-icons/react/bold-duotone/magnifier";
@@ -187,6 +188,14 @@ import { Logout2Icon as LogoutLinear } from "@solar-icons/react/linear/logout-2"
 import { Logout2Icon as LogoutBoldDuotone } from "@solar-icons/react/bold-duotone/logout-2";
 import { ForbiddenCircleIcon as ForbiddenLinear } from "@solar-icons/react/linear/forbidden-circle";
 import { ForbiddenCircleIcon as ForbiddenBoldDuotone } from "@solar-icons/react/bold-duotone/forbidden-circle";
+import { CropMinimalisticIcon as CropLinear } from "@solar-icons/react/linear/crop-minimalistic";
+import { CropMinimalisticIcon as CropBoldDuotone } from "@solar-icons/react/bold-duotone/crop-minimalistic";
+import { HandGrabIcon as HandLinear } from "@solar-icons/react/linear/hand-grab";
+import { HandGrabIcon as HandBoldDuotone } from "@solar-icons/react/bold-duotone/hand-grab";
+import { MagnifierZoomInIcon as ZoomInLinear } from "@solar-icons/react/linear/magnifier-zoom-in";
+import { MagnifierZoomInIcon as ZoomInBoldDuotone } from "@solar-icons/react/bold-duotone/magnifier-zoom-in";
+import { MagnifierZoomOutIcon as ZoomOutLinear } from "@solar-icons/react/linear/magnifier-zoom-out";
+import { MagnifierZoomOutIcon as ZoomOutBoldDuotone } from "@solar-icons/react/bold-duotone/magnifier-zoom-out";
 
 export type SolarRegisterWeight = "Linear" | "BoldDuotone";
 
@@ -358,6 +367,10 @@ export const CommandIcon = createTwoRegisterIcon("CommandIcon", CommandLinear, C
 export const PaperclipIcon = createTwoRegisterIcon("PaperclipIcon", PaperclipLinear, PaperclipBoldDuotone);
 export const LogoutIcon = createTwoRegisterIcon("LogoutIcon", LogoutLinear, LogoutBoldDuotone);
 export const ForbiddenIcon = createTwoRegisterIcon("ForbiddenIcon", ForbiddenLinear, ForbiddenBoldDuotone);
+export const CropIcon = createTwoRegisterIcon("CropIcon", CropLinear, CropBoldDuotone);
+export const HandIcon = createTwoRegisterIcon("HandIcon", HandLinear, HandBoldDuotone);
+export const ZoomInIcon = createTwoRegisterIcon("ZoomInIcon", ZoomInLinear, ZoomInBoldDuotone);
+export const ZoomOutIcon = createTwoRegisterIcon("ZoomOutIcon", ZoomOutLinear, ZoomOutBoldDuotone);
 
 /* =============================================================================
    DOMAIN-SPECIFIC WRAPPERS (CD-13 & CD-16 TWO-REGISTER HARDWARE / CONTENT / MARKS)
@@ -432,51 +445,27 @@ export function ContentKindIcon({
   return <DocumentTextIcon active={active} size={size} color={color} className={className} {...rest} />;
 }
 
-export interface BrandPrismMarkProps extends Omit<SVGProps<SVGSVGElement>, "ref"> {
-  size?: number;
-}
+export type BrandPrismMarkProps = BrandProps;
 
 /**
- * UniSync Aether v5.1 Prism Monolith Mark — Obsidian/Pearl specular bevel
- * framing the Emerald-Cyan refractive light core.
+ * Backward-compatible UniSync brand mark export.
+ * Delegates to `Brand` so all callers render the official packaged app icon.
  */
-export function BrandPrismMark({ size = 20, className, style, ...rest }: BrandPrismMarkProps) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+export function BrandPrismMark({
+  size = 20,
+  className,
+  style,
+  decorative,
+  label,
+}: BrandPrismMarkProps) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 32 32"
-      fill="none"
-      aria-hidden="true"
-      className={className ? `brand-prism-mark ${className}` : "brand-prism-mark"}
-      style={{ flexShrink: 0, display: "block", ...style }}
-      {...rest}
-    >
-      <defs>
-        <linearGradient id={`${uid}-rim`} x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#E8EEF8" />
-          <stop offset="35%" stopColor="#2FE39A" />
-          <stop offset="70%" stopColor="#67E3F9" />
-          <stop offset="100%" stopColor="#F5D5A6" />
-        </linearGradient>
-        <linearGradient id={`${uid}-core`} x1="10" y1="10" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="55%" stopColor="#2FE39A" />
-          <stop offset="100%" stopColor="#67E3F9" />
-        </linearGradient>
-      </defs>
-      <rect x="1" y="1" width="30" height="30" rx="9" fill={`url(#${uid}-rim)`} />
-      <rect x="4" y="4" width="24" height="24" rx="6.5" fill="var(--void, #07090C)" />
-      <path
-        d="M16 9.2L22.8 16L16 22.8L9.2 16L16 9.2Z"
-        fill={`url(#${uid}-core)`}
-        fillOpacity="0.22"
-        stroke={`url(#${uid}-core)`}
-        strokeWidth="1.5"
-      />
-      <circle cx="16" cy="16" r="2.75" fill={`url(#${uid}-core)`} />
-    </svg>
+    <Brand
+      size={size}
+      className={className}
+      style={style}
+      decorative={decorative}
+      label={label}
+    />
   );
 }
 

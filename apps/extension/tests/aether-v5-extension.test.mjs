@@ -448,3 +448,45 @@ test("background.js propagates browser_profile_hint, tab_domain, and space over 
   assert.equal(captureCall.msg.browser_profile_hint, "Work Profile");
   assert.equal("tab_domain" in captureCall.msg, false);
 });
+
+test("automatic update checks respect a dismissed version, upgrades and manual review", async () => {
+  let version = "0.7.1";
+  let latest = "0.8.0";
+  let requests = 0;
+  const data = {};
+  const chrome = {
+    runtime: { getManifest: () => ({ version }), onMessage: { addListener() {} } },
+    storage: {
+      onChanged: { addListener() {} },
+      local: { get: async () => data, set: async values => Object.assign(data, values) },
+    },
+  };
+  const sandbox = {
+    chrome, URL, AbortSignal,
+    fetch: async () => {
+      requests++;
+      return { ok: true, text: async () =>
+        `<item><sparkle:version>${latest}</sparkle:version><enclosure sparkle:os="browser" url="https://example.test/build.zip" /></item>` };
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(extDir, "background.js"), "utf8"), sandbox);
+  assert.ok(sandbox.compareSemver("v0.8.0", "0.8.0-beta.2") > 0);
+  assert.ok(sandbox.compareSemver("0.8.0-rc.1", "0.8.0") < 0);
+  assert.ok(sandbox.compareSemver("0.8.0-beta.10", "0.8.0-beta.2") > 0);
+  assert.equal(sandbox.compareSemver("0.8.0+45", "0.8.0"), 0);
+  assert.equal(sandbox.parseAppcastForBrowser(
+    '<item><sparkle:version>1.0.0-rc.1</sparkle:version><enclosure sparkle:os="browser" url="https://example.test/beta.zip"/></item>'
+  ), null);
+  const automatic = () => sandbox.dispatchAsync({ type: "CHECK_UPDATES", automatic: true });
+  assert.equal((await automatic()).latestVersion, "0.8.0");
+  data.unisync_dismissed_update = "0.8.0";
+  assert.equal(await automatic(), null);
+  assert.equal(requests, 1);
+  assert.equal((await sandbox.dispatchAsync({ type: "CHECK_UPDATES" })).updateAvailable, true);
+  latest = "0.8.1";
+  data.unisync_last_update_check.checkedAt = 0;
+  data.unisync_update_attempt = 0;
+  assert.equal((await automatic()).latestVersion, latest);
+  version = latest;
+  assert.equal(await automatic(), null);
+});

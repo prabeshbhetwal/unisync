@@ -1,3 +1,5 @@
+import { needsAttachment } from "./clipboard-policy";
+import { HiddenOverlay } from "./PrivacyToggle";
 import {
   useCallback,
   useEffect,
@@ -14,6 +16,29 @@ import {
   getDeviceTintSlot,
   screenItemsLocally,
 } from "./api";
+import {
+  anchorFromElementRect,
+  anchorFromPointer,
+  buildClipContextMenuSections,
+  buildTeamInboxContextMenuSections,
+  getSafeContextMenuHeader,
+  getSafeTeamContextMenuHeader,
+  isContextMenuKeyboardShortcut,
+  isEditableContextTarget,
+  isMacCtrlContextClick,
+  isMacPlatform,
+  isMultiSelectModifier,
+  resolveContextMenuTarget,
+  resolveFocusedClipId,
+  type ClipContextActionId,
+  type ClipContextMenuAnchor,
+  type ContextMenuEntry,
+  type TeamContextActionId,
+} from "./clip-context-menu";
+import { ClipContextMenu } from "./ClipContextMenu";
+import { resolveClipSpace } from "./history";
+import type { OverlayDeleteOptions } from "./QuickOverlayHost";
+import { resolveTeamCopyPayload } from "./TeamInbox";
 import {
   ArrowUpRightIcon,
   CheckIcon,
@@ -41,6 +66,7 @@ import type {
   DeviceHitCountDto,
   DeviceTabDto,
   PasteItemDto,
+  PasteStackStateDto,
   PeerDto,
   ShelfTabStateDto,
   SpaceId,
@@ -62,11 +88,6 @@ const TYPE_FILTER_OPTIONS: readonly { id: ShelfTypeFilter; label: string }[] = [
   { id: "text", label: "Text" },
 ];
 
-const TEN_MB = 10 * 1024 * 1024;
-
-function isMacOs(): boolean {
-  return typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
-}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -198,12 +219,38 @@ interface ContextMenuState {
   renameDraft: string;
 }
 
+interface QuickShelfClipContextMenuState {
+  mode: "single" | "multi";
+  itemIds: string[];
+  anchorItemId: string;
+  preserveSelection: boolean;
+  anchor: ClipContextMenuAnchor;
+  trigger: "pointer" | "keyboard";
+  restoreFocusEl: HTMLElement | null;
+}
+
+interface QuickShelfTeamContextMenuState {
+  teamItemId: string;
+  anchor: ClipContextMenuAnchor;
+  trigger: "pointer" | "keyboard";
+  restoreFocusEl: HTMLElement | null;
+}
+
+interface QuickShelfToastState {
+  title: string;
+  detail?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
 export interface QuickShelfProps {
   items: PasteItemDto[];
   activeOtps: PasteItemDto[];
   tabState: ShelfTabStateDto | null;
   teamBundles: TeamInboxBundleDto[];
   peers: PeerDto[];
+  pasteStack?: PasteStackStateDto;
+  onPasteStackChange?: (next: PasteStackStateDto) => void;
   query: string;
   onQueryChange: (q: string) => void;
   activeDeviceId: string | null;
@@ -212,27 +259,36 @@ export interface QuickShelfProps {
   onSpaceScopeChange: (space: SpaceScope) => void;
   workSafe: boolean;
   privacyVeil: boolean;
-  onUnveil?: () => void;
   targetAppName?: string | null;
   targetIsElevated?: boolean;
   canAutoPaste?: boolean;
   bareDigitsFastPaste?: boolean;
   sessionNonce?: number;
+  isDeleteConfirmOpen?: boolean;
   onPasteItem: (item: PasteItemDto, opts: { plainTextOnly: boolean; autoPaste: boolean }) => void;
   onPinItem: (itemId: string, pinned: boolean) => void;
+  onPinItems?: (itemIds: string[], pinned: boolean) => void;
   onDeleteItem: (itemId: string) => void;
+  onDeleteItems?: (items: PasteItemDto[], options?: OverlayDeleteOptions) => void;
   onSwitchToStack: () => void;
   onEscalateMain: (itemId?: string) => void;
   onDismiss: () => void;
   onRefresh?: () => void;
 }
 
-export function QuickShelf({
+export function QuickShelf(props: QuickShelfProps) {
+  if (props.privacyVeil) return <HiddenOverlay onDismiss={props.onDismiss} />;
+  return <VisibleQuickShelf {...props} />;
+}
+
+function VisibleQuickShelf({
   items,
   activeOtps,
   tabState,
   teamBundles,
   peers,
+  pasteStack,
+  onPasteStackChange,
   query,
   onQueryChange,
   activeDeviceId,
@@ -241,21 +297,23 @@ export function QuickShelf({
   onSpaceScopeChange,
   workSafe,
   privacyVeil,
-  onUnveil,
   targetAppName = null,
   targetIsElevated = false,
   canAutoPaste = true,
   bareDigitsFastPaste = false,
   sessionNonce = 0,
+  isDeleteConfirmOpen = false,
   onPasteItem,
   onPinItem,
+  onPinItems,
   onDeleteItem,
+  onDeleteItems,
   onSwitchToStack,
   onEscalateMain,
   onDismiss,
   onRefresh,
 }: QuickShelfProps) {
-  const isMac = useMemo(() => isMacOs(), []);
+  const isMac = useMemo(() => isMacPlatform(), []);
   const modSymbol = isMac ? "⌘" : "Ctrl+";
 
   // Active tab: "all" | "pinned" | "team" | <device_id>
@@ -273,23 +331,43 @@ export function QuickShelf({
   const [isDraggingOut, setIsDraggingOut] = useState(false);
   const [dragTargetDevId, setDragTargetDevId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [clipCtxMenu, setClipCtxMenu] = useState<QuickShelfClipContextMenuState | null>(null);
+  const [teamCtxMenu, setTeamCtxMenu] = useState<QuickShelfTeamContextMenuState | null>(null);
+  const [revealedTeamIds, setRevealedTeamIds] = useState<Record<string, boolean>>({});
   const [remoteHits, setRemoteHits] = useState<DeviceHitCountDto[]>([]);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<QuickShelfToastState | null>(null);
   const [viewportW, setViewportW] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
+  const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const teamCardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const toastTimer = useRef(0);
+  const privacyVeilRef = useRef(privacyVeil);
+  privacyVeilRef.current = privacyVeil;
   // Open-session order freeze (CD-10 / §4.2): prevents tabs shuffling under cursor/hotkeys while open
   const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: "", ids: [] });
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToastMsg(null), 2200);
-  }, []);
+  const showToast = useCallback(
+    (
+      title: string,
+      opts?: { detail?: string; actionLabel?: string; onAction?: () => void },
+    ) => {
+      const veiled = privacyVeilRef.current;
+      setToast({
+        title,
+        detail: veiled ? undefined : opts?.detail,
+        actionLabel: veiled ? undefined : opts?.actionLabel,
+        onAction: veiled ? undefined : opts?.onAction,
+      });
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+    },
+    [],
+  );
 
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
@@ -408,22 +486,36 @@ export function QuickShelf({
   const isDeviceTab = activeTab !== "all" && activeTab !== "pinned" && activeTab !== "team";
   const activeDeviceObj = isDeviceTab ? deviceById.get(activeTab) ?? null : null;
 
-  // Merge active unexpired OTPs into personal clip list
+  // Merge active unexpired OTPs into personal clip list (strictly enforce Work Safe isolation)
   const mergedPersonalItems = useMemo(() => {
     const map = new Map<string, PasteItemDto>();
     for (const otp of activeOtps) {
-      if (!otp.expires_at_ms || otp.expires_at_ms > nowMs) map.set(otp.id, otp);
+      if (!otp.expires_at_ms || otp.expires_at_ms > nowMs) {
+        if (spacesEnabled && workSafe && itemSpaceOf(otp) !== "work") continue;
+        map.set(otp.id, otp);
+      }
     }
     for (const it of items) {
+      if (spacesEnabled && workSafe && itemSpaceOf(it) !== "work") continue;
       if (!map.has(it.id)) map.set(it.id, it);
     }
     return Array.from(map.values());
-  }, [activeOtps, items, nowMs]);
+  }, [activeOtps, items, nowMs, spacesEnabled, workSafe]);
 
   const itemById = useMemo(
     () => new Map(mergedPersonalItems.map((it) => [it.id, it])),
     [mergedPersonalItems],
   );
+
+  // Drop non-work selections immediately whenever Work Safe engages
+  useEffect(() => {
+    if (spacesEnabled && workSafe) {
+      setSelectedIds((prev) => {
+        const next = prev.filter((id) => itemById.has(id));
+        return next.length === prev.length ? prev : next;
+      });
+    }
+  }, [spacesEnabled, workSafe, itemById]);
 
   // Team Inbox flattened items when Team tab is active
   const visibleTeamItems: Array<{ item: TeamInboxItemDto; bundle: TeamInboxBundleDto }> = useMemo(() => {
@@ -551,6 +643,8 @@ export function QuickShelf({
       setOverflowOpen(false);
       setTypeMenuOpen(false);
       setCtxMenu(null);
+      setClipCtxMenu(null);
+      setTeamCtxMenu(null);
       if (next === "pinned" || next === "team") {
         setUtilityTab(next);
         setEphemeralDevId(null);
@@ -583,15 +677,100 @@ export function QuickShelf({
     selectTab("all");
   }, [spacesEnabled, workSafe, effectiveSpace, onSpaceScopeChange, selectTab, showToast]);
 
+  const effectiveCanAutoPaste = canAutoPaste && !targetIsElevated;
+
+  // Target pool preserves cross-tab multiselection when right-clicking a selected card
+  const targetPool = useMemo(() => {
+    const seen = new Set(visiblePersonalCards.map((c) => c.id));
+    const crossTabSelected = selectionMeta.items.filter((it) => !seen.has(it.id));
+    return crossTabSelected.length > 0
+      ? [...visiblePersonalCards, ...crossTabSelected]
+      : visiblePersonalCards;
+  }, [visiblePersonalCards, selectionMeta.items]);
+
+  const applyBatchPin = useCallback(
+    (ids: string[], pinned: boolean) => {
+      if (ids.length === 0) return;
+      if (onPinItems) {
+        onPinItems(ids, pinned);
+      } else {
+        for (const id of ids) {
+          onPinItem(id, pinned);
+        }
+      }
+      showToast(pinned ? `Pinned ${ids.length} clips` : `Unpinned ${ids.length} clips`);
+    },
+    [onPinItems, onPinItem, showToast],
+  );
+
+  const handleRequestDelete = useCallback(
+    (targets: PasteItemDto[], options?: OverlayDeleteOptions) => {
+      if (targets.length === 0) return;
+      if (onDeleteItems) {
+        onDeleteItems(targets, options);
+        return;
+      }
+      for (const item of targets) {
+        onDeleteItem(item.id);
+      }
+      options?.onConfirmed?.();
+    },
+    [onDeleteItems, onDeleteItem],
+  );
+
+  const toggleEnqueue = useCallback(
+    (item: PasteItemDto) => {
+      const exists = Boolean(pasteStack?.items.some((q) => q.item_id === item.id));
+      if (exists) {
+        void api.dequeuePasteStack(item.id).then(
+          (next) => {
+            onPasteStackChange?.(next);
+            showToast("Removed from Paste Stack");
+          },
+          () => showToast("Couldn't update Paste Stack"),
+        );
+      } else {
+        void api
+          .enqueuePasteStack(item.id, {
+            preview_text: item.file_name || item.preview_text,
+            primary_type: item.primary_type,
+            origin_device_name: item.origin_device_name,
+            is_otp: Boolean(item.otp_info),
+            expires_at_ms: item.expires_at_ms ?? null,
+          })
+          .then(
+            (next) => {
+              onPasteStackChange?.(next);
+              showToast("Added to Paste Stack");
+            },
+            () => showToast("Couldn't update Paste Stack"),
+          );
+      }
+    },
+    [pasteStack?.items, onPasteStackChange, showToast],
+  );
+
+  const isUncachedOffline = useCallback(
+    (item: PasteItemDto): boolean => {
+      const originDev = deviceById.get(item.origin_device_id);
+      return (
+        needsAttachment(item) &&
+        Boolean(originDev && !originDev.online)
+      );
+    },
+    [deviceById],
+  );
+
   const handleLoadSelectionToStack = useCallback(() => {
     if (selectedIds.length < 2) return;
     void api
       .loadPasteStack(selectedIds, "fifo", selectionMeta.items)
-      .then(() => {
+      .then((next) => {
+        onPasteStackChange?.(next);
         setSelectedIds([]);
         onDismiss();
       });
-  }, [selectedIds, selectionMeta.items, onDismiss]);
+  }, [selectedIds, selectionMeta.items, onPasteStackChange, onDismiss]);
 
   const handleShareToTeam = useCallback(() => {
     if (selectedIds.length === 0) return;
@@ -604,20 +783,670 @@ export function QuickShelf({
   const handleBatchPin = useCallback(() => {
     if (selectedIds.length === 0) return;
     const allPinned = selectionMeta.items.every((it) => it.is_pinned);
-    for (const id of selectedIds) {
-      onPinItem(id, !allPinned);
-    }
-    showToast(allPinned ? `Unpinned ${selectedIds.length} clips` : `Pinned ${selectedIds.length} clips`);
-  }, [selectedIds, selectionMeta.items, onPinItem, showToast]);
+    applyBatchPin(selectedIds, !allPinned);
+  }, [selectedIds, selectionMeta.items, applyBatchPin]);
 
   const handleBatchDelete = useCallback(() => {
-    if (selectedIds.length === 0) return;
-    for (const id of selectedIds) {
-      onDeleteItem(id);
+    if (selectionMeta.items.length === 0) return;
+    handleRequestDelete(selectionMeta.items, {
+      onConfirmed: () => setSelectedIds([]),
+    });
+  }, [selectionMeta.items, handleRequestDelete]);
+
+  // Live derived state for personal/multi clip context menu
+  const resolvedClipMenu = useMemo(() => {
+    if (!clipCtxMenu || privacyVeil || activeTab === "team") return null;
+    const liveItems = clipCtxMenu.itemIds
+      .map((id) => itemById.get(id))
+      .filter((it): it is PasteItemDto => Boolean(it));
+    if (liveItems.length === 0) return null;
+    if (clipCtxMenu.mode === "multi" && liveItems.length < 2) return null;
+    const anchorVisible = visiblePersonalCards.some((c) => c.id === clipCtxMenu.anchorItemId);
+    if (clipCtxMenu.mode === "single" && !anchorVisible) return null;
+
+    const primaryItem = itemById.get(clipCtxMenu.anchorItemId) ?? liveItems[0] ?? null;
+    if (!primaryItem) return null;
+
+    const header = getSafeContextMenuHeader(liveItems);
+    const inPasteStack = Boolean(pasteStack?.items.some((q) => q.item_id === primaryItem.id));
+    const sections = buildClipContextMenuSections({
+      mode: clipCtxMenu.mode,
+      items: liveItems,
+      primaryItem,
+      surface: "quick-shelf",
+      capabilities: {
+        nativeClipboard: effectiveCanAutoPaste,
+        canAutoPaste: effectiveCanAutoPaste,
+        canToggleOtpMask: false,
+        canImageViewer: false,
+        canOcr: false,
+        canKeepOffline: true,
+        canOpenFile: true,
+        canDownloadFile: true,
+        canToggleJwtDecode: false,
+        canTogglePlainDiff: false,
+        canEdit: false,
+        canPasteStack: true,
+        inPasteStack,
+        canSequentialPaste: true,
+        spacesEnabled,
+        workSafe,
+        canQuickLook: true,
+        canOpenInMain: true,
+        canDeliveryProof: false,
+        canSelectToggle: true,
+        isSelected: selectedIds.includes(primaryItem.id),
+        canTeamDispatch: true,
+        canClearSelection: true,
+        canOpenActionUrl: true,
+        isMac,
+      },
+    });
+    if (sections.length === 0) return null;
+
+    return {
+      mode: clipCtxMenu.mode,
+      items: liveItems,
+      primaryItem,
+      anchorItemId: clipCtxMenu.anchorItemId,
+      preserveSelection: clipCtxMenu.preserveSelection,
+      anchor: clipCtxMenu.anchor,
+      trigger: clipCtxMenu.trigger,
+      restoreFocusEl: clipCtxMenu.restoreFocusEl,
+      header,
+      sections,
+    };
+  }, [
+    clipCtxMenu,
+    privacyVeil,
+    activeTab,
+    itemById,
+    visiblePersonalCards,
+    pasteStack?.items,
+    effectiveCanAutoPaste,
+    spacesEnabled,
+    workSafe,
+    selectedIds,
+    isMac,
+  ]);
+
+  // Live derived state for isolated Team Inbox clip context menu
+  const resolvedTeamMenu = useMemo(() => {
+    if (!teamCtxMenu || privacyVeil || activeTab !== "team") return null;
+    const found = visibleTeamItems.find((entry) => entry.item.team_item_id === teamCtxMenu.teamItemId);
+    if (!found) return null;
+    const revealed = Boolean(revealedTeamIds[found.item.team_item_id]);
+    const header = getSafeTeamContextMenuHeader(found.item, revealed);
+    const sections = buildTeamInboxContextMenuSections(found.item, { revealed });
+    return {
+      item: found.item,
+      revealed,
+      anchor: teamCtxMenu.anchor,
+      trigger: teamCtxMenu.trigger,
+      restoreFocusEl: teamCtxMenu.restoreFocusEl,
+      header,
+      sections,
+    };
+  }, [teamCtxMenu, privacyVeil, activeTab, visibleTeamItems, revealedTeamIds]);
+
+  // Immediately close menus, clear toasts, & reset revealed sensitive Team previews on Privacy Veil or new session
+  useEffect(() => {
+    if (privacyVeil) {
+      setClipCtxMenu(null);
+      setTeamCtxMenu(null);
+      setCtxMenu(null);
+      setQuickLookId(null);
+      setRevealedTeamIds({});
+      setToast(null);
+      window.clearTimeout(toastTimer.current);
     }
-    showToast(`Deleted ${selectedIds.length} clips`);
-    setSelectedIds([]);
-  }, [selectedIds, onDeleteItem, showToast]);
+  }, [privacyVeil]);
+
+  useEffect(() => {
+    setClipCtxMenu(null);
+    setTeamCtxMenu(null);
+    setCtxMenu(null);
+    setRevealedTeamIds({});
+  }, [sessionNonce]);
+
+  // Close clip/team context menu immediately if target card disappears or tab changes
+  useEffect(() => {
+    if (clipCtxMenu && !resolvedClipMenu) {
+      setClipCtxMenu(null);
+    }
+  }, [clipCtxMenu, resolvedClipMenu]);
+
+  useEffect(() => {
+    if (teamCtxMenu && !resolvedTeamMenu) {
+      setTeamCtxMenu(null);
+    }
+  }, [teamCtxMenu, resolvedTeamMenu]);
+
+  const escalateClipToMain = useCallback(
+    (item?: PasteItemDto | null, fallbackId?: string) => {
+      if (item) {
+        if (workSafe && resolveClipSpace(item) !== "work") {
+          showToast("Work Safe is ON · Personal Space locked");
+          return;
+        }
+        setQuickLookId(null);
+        onEscalateMain(item.id);
+        return;
+      }
+      setQuickLookId(null);
+      onEscalateMain(fallbackId);
+    },
+    [workSafe, showToast, onEscalateMain],
+  );
+
+  const copyTeamInboxItem = useCallback(
+    (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+      const payload = resolveTeamCopyPayload(item, explicitCopyValue);
+      if (!payload) {
+        showToast(
+          item.primary_type === "Image"
+            ? "Save image to My Clips to copy full image"
+            : "Nothing to copy",
+        );
+        return;
+      }
+      void api.copyValue(payload.value, null).then(
+        () => showToast(`${payload.toastTitle} (Team Inbox isolated)`),
+        () => showToast("Couldn't copy team clip"),
+      );
+    },
+    [showToast],
+  );
+
+  const openClipContextMenuForPointer = useCallback(
+    (e: ReactMouseEvent<HTMLElement>, item: PasteItemDto) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (privacyVeil) return;
+      const resolved = resolveContextMenuTarget({
+        clickedId: item.id,
+        activeId: focusedId,
+        selectedIds,
+        visibleItems: targetPool,
+        trigger: "pointer",
+      });
+      if (!resolved) return;
+
+      setCtxMenu(null);
+      setTeamCtxMenu(null);
+      setOverflowOpen(false);
+      setTypeMenuOpen(false);
+      setFocusedId(resolved.anchorItemId);
+
+      const anchorEl = cardRefs.current.get(resolved.anchorItemId) ?? (e.currentTarget as HTMLElement);
+      setClipCtxMenu({
+        mode: resolved.mode,
+        itemIds: resolved.items.map((it) => it.id),
+        anchorItemId: resolved.anchorItemId,
+        preserveSelection: resolved.preserveSelection,
+        anchor: anchorFromPointer(e.clientX, e.clientY),
+        trigger: "pointer",
+        restoreFocusEl: anchorEl,
+      });
+    },
+    [privacyVeil, focusedId, selectedIds, targetPool],
+  );
+
+  const openTeamContextMenuForPointer = useCallback(
+    (e: ReactMouseEvent<HTMLElement>, item: TeamInboxItemDto) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (privacyVeil) return;
+      setCtxMenu(null);
+      setClipCtxMenu(null);
+      setOverflowOpen(false);
+      setTypeMenuOpen(false);
+      setFocusedId(item.team_item_id);
+
+      const anchorEl =
+        teamCardRefs.current.get(item.team_item_id) ?? (e.currentTarget as HTMLElement);
+      setTeamCtxMenu({
+        teamItemId: item.team_item_id,
+        anchor: anchorFromPointer(e.clientX, e.clientY),
+        trigger: "pointer",
+        restoreFocusEl: anchorEl,
+      });
+    },
+    [privacyVeil],
+  );
+
+  const handleClipContextAction = useCallback(
+    (entry: ContextMenuEntry<ClipContextActionId>) => {
+      if (!resolvedClipMenu) return;
+      const { primaryItem, items: menuItems, preserveSelection, restoreFocusEl } = resolvedClipMenu;
+
+      // Preserve QuickShelf's numbered selection order when acting on cross-tab multiselection
+      const orderedMultiItems = preserveSelection
+        ? (() => {
+            const byMenuId = new Map(menuItems.map((it) => [it.id, it]));
+            const ordered: PasteItemDto[] = [];
+            for (const id of selectedIds) {
+              const found = byMenuId.get(id);
+              if (found) {
+                ordered.push(found);
+                byMenuId.delete(id);
+              }
+            }
+            for (const remaining of byMenuId.values()) {
+              ordered.push(remaining);
+            }
+            return ordered;
+          })()
+        : menuItems;
+      const orderedMultiIds = orderedMultiItems.map((it) => it.id);
+
+      switch (entry.id) {
+        case "paste-otp":
+          onPasteItem(primaryItem, { plainTextOnly: false, autoPaste: true });
+          break;
+        case "copy-otp":
+          onPasteItem(primaryItem, { plainTextOnly: false, autoPaste: false });
+          break;
+        case "toggle-otp-mask":
+          break;
+        case "burn-otp":
+          void api.consumeOtp(primaryItem.id, true).then(
+            () => {
+              showToast("Verification code burned");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't burn verification code"),
+          );
+          break;
+        case "dismiss-otp":
+          void api.dismissOtp(primaryItem.id, false).then(
+            () => {
+              showToast("Dismissed verification code");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't dismiss verification code"),
+          );
+          break;
+        case "dismiss-otp-suppress":
+          void api.dismissOtp(primaryItem.id, true).then(
+            () => {
+              showToast("Dismissed and muted sender");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't dismiss verification code"),
+          );
+          break;
+        case "copy":
+          if (isUncachedOffline(primaryItem)) {
+            showToast(
+              `Needs ${primaryItem.origin_device_name} online · ${formatBytes(primaryItem.total_size_bytes)}`,
+            );
+            break;
+          }
+          onPasteItem(primaryItem, { plainTextOnly: false, autoPaste: false });
+          break;
+        case "auto-paste":
+          if (isUncachedOffline(primaryItem)) {
+            showToast(
+              `Needs ${primaryItem.origin_device_name} online · ${formatBytes(primaryItem.total_size_bytes)}`,
+            );
+            break;
+          }
+          onPasteItem(primaryItem, { plainTextOnly: false, autoPaste: true });
+          break;
+        case "copy-plain":
+          onPasteItem(primaryItem, { plainTextOnly: true, autoPaste: false });
+          break;
+        case "paste-plain":
+          onPasteItem(primaryItem, { plainTextOnly: true, autoPaste: true });
+          break;
+        case "open-link":
+          void api.openLink(primaryItem.id).then(
+            () => onDismiss(),
+            () => showToast("Couldn't open link"),
+          );
+          break;
+        case "copy-clean-url":
+          void api.copyValue(entry.meta?.copyValue ?? primaryItem.preview_text, null).then(
+            () => showToast("Copied clean link"),
+            () => showToast("Couldn't copy link"),
+          );
+          break;
+        case "copy-markdown-link":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied Markdown link"),
+              () => showToast("Couldn't copy link"),
+            );
+          }
+          break;
+        case "view-image":
+          setQuickLookId(primaryItem.id);
+          break;
+        case "run-ocr":
+          void api.runOcr(primaryItem.id, false).then(
+            () => {
+              showToast("Extracted text from image");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't extract text"),
+          );
+          break;
+        case "copy-ocr":
+          if (primaryItem.ocr_text) {
+            void api.copyValue(primaryItem.ocr_text, null).then(
+              () => showToast("Copied extracted text"),
+              () => showToast("Couldn't copy extracted text"),
+            );
+          }
+          break;
+        case "keep-offline":
+          void api.keepClipboardItemOffline(primaryItem.id).then(
+            () => {
+              showToast("Kept offline");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't keep offline"),
+          );
+          break;
+        case "open-file":
+          void api.fileItemAction(primaryItem.id, "open").then(
+            () => onDismiss(),
+            () => showToast("Couldn't open file"),
+          );
+          break;
+        case "download-file":
+          void api.fileItemAction(primaryItem.id, "download").then(
+            (savedPath) => {
+              const veiled = privacyVeilRef.current;
+              showToast(
+                "Saved to Downloads",
+                !veiled && savedPath
+                  ? {
+                      detail: savedPath,
+                      actionLabel: isMac ? "Reveal" : "Show",
+                      onAction: () => {
+                        void api
+                          .revealPath(savedPath)
+                          .catch(() => showToast("Couldn't reveal file"));
+                      },
+                    }
+                  : undefined,
+              );
+              onRefresh?.();
+            },
+            () => showToast("Couldn't download file"),
+          );
+          break;
+        case "copy-color-hex":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied HEX"),
+              () => showToast("Couldn't copy color"),
+            );
+          }
+          break;
+        case "copy-color-rgb":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied RGB"),
+              () => showToast("Couldn't copy color"),
+            );
+          }
+          break;
+        case "copy-color-oklch":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied OKLCH"),
+              () => showToast("Couldn't copy color"),
+            );
+          }
+          break;
+        case "copy-json-pretty":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied formatted JSON"),
+              () => showToast("Couldn't copy JSON"),
+            );
+          }
+          break;
+        case "copy-json-minify":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied minified JSON"),
+              () => showToast("Couldn't copy JSON"),
+            );
+          }
+          break;
+        case "toggle-jwt-decode":
+          break;
+        case "copy-jwt-claims":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied JWT claims"),
+              () => showToast("Couldn't copy JWT claims"),
+            );
+          }
+          break;
+        case "copy-code-fence":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied Markdown fence"),
+              () => showToast("Couldn't copy code"),
+            );
+          }
+          break;
+        case "open-entity-action":
+          if (entry.meta?.actionUrl) {
+            void api.openActionUrl(entry.meta.actionUrl).then(
+              () => onDismiss(),
+              () => showToast("Couldn't open action"),
+            );
+          }
+          break;
+        case "toggle-plain-diff":
+        case "edit-text":
+        case "delivery-proof":
+          break;
+        case "toggle-pin":
+          onPinItem(primaryItem.id, !primaryItem.is_pinned);
+          showToast(primaryItem.is_pinned ? "Unpinned clip" : "Pinned clip");
+          break;
+        case "toggle-paste-stack":
+          toggleEnqueue(primaryItem);
+          break;
+        case "move-space-work":
+          void api.setClipSpace(primaryItem.id, "work").then(
+            () => {
+              showToast("Moved to Work Space");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't move clip"),
+          );
+          break;
+        case "move-space-personal":
+          if (!workSafe) {
+            void api.setClipSpace(primaryItem.id, "personal").then(
+              () => {
+                showToast("Moved to Personal Space");
+                onRefresh?.();
+              },
+              () => showToast("Couldn't move clip"),
+            );
+          }
+          break;
+        case "bridge-space-once":
+          if (!workSafe) {
+            const targetSpace: SpaceId =
+              entry.meta?.targetSpace ?? (resolveClipSpace(primaryItem) === "work" ? "personal" : "work");
+            void api.bridgeClipOnce(primaryItem.id, targetSpace, 900).then(
+              () => {
+                showToast(
+                  targetSpace === "work" ? "Bridged to Work (15m)" : "Bridged to Personal (15m)",
+                );
+                onRefresh?.();
+              },
+              () => showToast("Couldn't bridge clip"),
+            );
+          }
+          break;
+        case "quick-look":
+          setQuickLookId(primaryItem.id);
+          break;
+        case "open-in-main":
+          escalateClipToMain(primaryItem);
+          break;
+        case "toggle-select":
+          toggleSelectId(primaryItem.id);
+          break;
+        case "team-dispatch":
+          void api.openTeamDispatchWithItems([primaryItem.id]).then(
+            () => onDismiss(),
+            () => showToast("Couldn't open Team Dispatch"),
+          );
+          break;
+        case "remove":
+          handleRequestDelete([primaryItem], {
+            restoreFocusEl,
+            onConfirmed: () => {
+              setSelectedIds((prev) => prev.filter((id) => id !== primaryItem.id));
+            },
+          });
+          break;
+        case "load-paste-stack":
+          void api.loadPasteStack(orderedMultiIds, "fifo", orderedMultiItems).then(
+            (next) => {
+              onPasteStackChange?.(next);
+              setSelectedIds([]);
+              onDismiss();
+            },
+            () => showToast("Couldn't load Paste Stack"),
+          );
+          break;
+        case "paste-sequential":
+          void api.pasteSequential(orderedMultiIds, false).then(
+            () => {
+              setSelectedIds([]);
+              onDismiss();
+            },
+            () => showToast("Couldn't paste sequentially"),
+          );
+          break;
+        case "batch-pin":
+          applyBatchPin(orderedMultiIds, true);
+          break;
+        case "batch-unpin":
+          applyBatchPin(orderedMultiIds, false);
+          break;
+        case "batch-move-work":
+          void Promise.allSettled(
+            orderedMultiItems.map((it) => api.setClipSpace(it.id, "work")),
+          ).then(() => {
+            showToast(`Moved ${orderedMultiItems.length} clips to Work Space`);
+            onRefresh?.();
+          });
+          break;
+        case "batch-move-personal":
+          if (!workSafe) {
+            void Promise.allSettled(
+              orderedMultiItems.map((it) => api.setClipSpace(it.id, "personal")),
+            ).then(() => {
+              showToast(`Moved ${orderedMultiItems.length} clips to Personal Space`);
+              onRefresh?.();
+            });
+          }
+          break;
+        case "batch-team-dispatch":
+          void api.openTeamDispatchWithItems(orderedMultiIds).then(
+            () => {
+              setSelectedIds([]);
+              onDismiss();
+            },
+            () => showToast("Couldn't open Team Dispatch"),
+          );
+          break;
+        case "clear-selection":
+          setSelectedIds([]);
+          break;
+        case "batch-remove":
+          handleRequestDelete(orderedMultiItems, {
+            restoreFocusEl,
+            onConfirmed: () => setSelectedIds([]),
+          });
+          break;
+        default: {
+          const _exhaustive: never = entry.id;
+          return _exhaustive;
+        }
+      }
+    },
+    [
+      resolvedClipMenu,
+      selectedIds,
+      onPasteItem,
+      showToast,
+      onRefresh,
+      isUncachedOffline,
+      onDismiss,
+      onPinItem,
+      toggleEnqueue,
+      workSafe,
+      isMac,
+      escalateClipToMain,
+      toggleSelectId,
+      handleRequestDelete,
+      onPasteStackChange,
+      applyBatchPin,
+    ],
+  );
+
+  const handleTeamContextAction = useCallback(
+    (entry: ContextMenuEntry<TeamContextActionId>) => {
+      if (!resolvedTeamMenu) return;
+      const { item } = resolvedTeamMenu;
+      switch (entry.id) {
+        case "team-copy":
+          copyTeamInboxItem(item, entry.meta?.copyValue);
+          break;
+        case "team-save":
+          if (!item.promoted_paste_id) {
+            const targetSpace: SpaceId | null = spacesEnabled
+              ? effectiveSpace === "work"
+                ? "work"
+                : "personal"
+              : null;
+            void api.promoteTeamItem(item.team_item_id, targetSpace).then(
+              () => {
+                showToast("Saved to My Clips");
+                onRefresh?.();
+              },
+              () => showToast("Couldn't save team clip"),
+            );
+          }
+          break;
+        case "team-toggle-reveal":
+          setRevealedTeamIds((prev) => ({
+            ...prev,
+            [item.team_item_id]: !prev[item.team_item_id],
+          }));
+          break;
+        case "team-dismiss":
+          void api.dismissTeamInboxItem(item.team_item_id).then(
+            () => {
+              showToast("Dismissed from Team Inbox");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't dismiss team clip"),
+          );
+          break;
+        default: {
+          const _exhaustive: never = entry.id;
+          return _exhaustive;
+        }
+      }
+    },
+    [resolvedTeamMenu, spacesEnabled, effectiveSpace, copyTeamInboxItem, showToast, onRefresh],
+  );
 
   // Complete Quick Shelf Keyboard Contract (CD-01 – CD-07, CD-10, CD-18)
   useEffect(() => {
@@ -629,11 +1458,108 @@ export function QuickShelf({
     ];
 
     const onKeyDown = (e: KeyboardEvent) => {
+      // Guard global shortcuts, CD-03 Type-Anywhere, and Escape dismissal while a context menu or confirm dialog is open
+      if (clipCtxMenu || teamCtxMenu || isDeleteConfirmOpen) {
+        return;
+      }
+
       const mod = e.metaKey || e.ctrlKey;
       const lower = e.key.toLowerCase();
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement;
+
+      // Keyboard context-menu invocation (Shift+F10 / ContextMenu) on focused card
+      if (isContextMenuKeyboardShortcut(e)) {
+        if (
+          privacyVeil ||
+          quickLookId ||
+          overflowOpen ||
+          typeMenuOpen ||
+          ctxMenu?.renaming ||
+          isEditableContextTarget(e.target) ||
+          isEditableContextTarget(document.activeElement)
+        ) {
+          return;
+        }
+        const focusedRowId = resolveFocusedClipId(e.target, document.activeElement);
+        if (activeTab === "team") {
+          const target =
+            (focusedRowId
+              ? visibleTeamItems.find((entry) => entry.item.team_item_id === focusedRowId)
+              : undefined) ??
+            visibleTeamItems.find((entry) => entry.item.team_item_id === focusedId) ??
+            visibleTeamItems[0];
+          if (target) {
+            e.preventDefault();
+            const cardEl = teamCardRefs.current.get(target.item.team_item_id) ?? null;
+            const restoreFocusEl =
+              e.target instanceof HTMLElement && cardEl?.contains(e.target)
+                ? e.target
+                : document.activeElement instanceof HTMLElement &&
+                    cardEl?.contains(document.activeElement)
+                  ? document.activeElement
+                  : cardEl;
+            const anchor = cardEl
+              ? anchorFromElementRect(cardEl.getBoundingClientRect())
+              : drawerRef.current
+                ? anchorFromElementRect(drawerRef.current.getBoundingClientRect())
+                : anchorFromPointer(16, 60);
+            setCtxMenu(null);
+            setClipCtxMenu(null);
+            setOverflowOpen(false);
+            setTypeMenuOpen(false);
+            setTeamCtxMenu({
+              teamItemId: target.item.team_item_id,
+              anchor,
+              trigger: "keyboard",
+              restoreFocusEl,
+            });
+          }
+          return;
+        }
+
+        const resolved = resolveContextMenuTarget({
+          focusedId: focusedRowId,
+          activeId: focusedId,
+          selectedIds,
+          visibleItems: targetPool,
+          trigger: "keyboard",
+        });
+        if (resolved) {
+          e.preventDefault();
+          const cardEl =
+            cardRefs.current.get(resolved.anchorItemId) ??
+            (focusedRowId ? cardRefs.current.get(focusedRowId) ?? null : null) ??
+            (focusedId ? cardRefs.current.get(focusedId) ?? null : null);
+          const restoreFocusEl =
+            e.target instanceof HTMLElement && cardEl?.contains(e.target)
+              ? e.target
+              : document.activeElement instanceof HTMLElement &&
+                  cardEl?.contains(document.activeElement)
+                ? document.activeElement
+                : cardEl;
+          const anchor = cardEl
+            ? anchorFromElementRect(cardEl.getBoundingClientRect())
+            : drawerRef.current
+              ? anchorFromElementRect(drawerRef.current.getBoundingClientRect())
+              : anchorFromPointer(16, 60);
+          setCtxMenu(null);
+          setTeamCtxMenu(null);
+          setOverflowOpen(false);
+          setTypeMenuOpen(false);
+          setClipCtxMenu({
+            mode: resolved.mode,
+            itemIds: resolved.items.map((it) => it.id),
+            anchorItemId: resolved.anchorItemId,
+            preserveSelection: resolved.preserveSelection,
+            anchor,
+            trigger: "keyboard",
+            restoreFocusEl,
+          });
+        }
+        return;
+      }
 
       // CD-18: ⌘` / Ctrl+` Space flip
       if (mod && (e.key === "`" || e.code === "Backquote")) {
@@ -652,8 +1578,12 @@ export function QuickShelf({
       // Escalate to Main Split: ⌘O / Ctrl+O
       if (mod && !e.shiftKey && lower === "o") {
         e.preventDefault();
-        setQuickLookId(null);
-        onEscalateMain(focusedId ?? undefined);
+        if (activeTab === "team") {
+          escalateClipToMain(null);
+        } else {
+          const focusedClip = focusedId ? itemById.get(focusedId) ?? null : null;
+          escalateClipToMain(focusedClip);
+        }
         return;
       }
 
@@ -773,7 +1703,15 @@ export function QuickShelf({
       }
       if (((mod && e.key === "Backspace") || (e.shiftKey && e.key === "Delete")) && focusedId && activeTab !== "team") {
         e.preventDefault();
-        onDeleteItem(focusedId);
+        const target = itemById.get(focusedId);
+        if (target) {
+          handleRequestDelete([target], {
+            restoreFocusEl: cardRefs.current.get(target.id) ?? null,
+            onConfirmed: () => {
+              setSelectedIds((prev) => prev.filter((id) => id !== target.id));
+            },
+          });
+        }
         return;
       }
 
@@ -824,8 +1762,24 @@ export function QuickShelf({
         return;
       }
 
-      // Arrow left/right navigation (Shift+Arrow extends multi-select)
-      if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !inInput && activeTab !== "team") {
+      // Arrow left/right navigation (Shift+Arrow extends multi-select on personal tabs)
+      if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !inInput) {
+        if (activeTab === "team") {
+          if (visibleTeamItems.length === 0) return;
+          e.preventDefault();
+          const idx = Math.max(
+            0,
+            visibleTeamItems.findIndex((t) => t.item.team_item_id === focusedId),
+          );
+          const delta = e.key === "ArrowRight" ? 1 : -1;
+          const nextIdx = Math.max(0, Math.min(visibleTeamItems.length - 1, idx + delta));
+          const nextTeam = visibleTeamItems[nextIdx];
+          if (nextTeam) {
+            setFocusedId(nextTeam.item.team_item_id);
+            teamCardRefs.current.get(nextTeam.item.team_item_id)?.focus({ preventScroll: false });
+          }
+          return;
+        }
         if (visiblePersonalCards.length === 0) return;
         e.preventDefault();
         const idx = Math.max(0, visiblePersonalCards.findIndex((c) => c.id === focusedId));
@@ -834,6 +1788,7 @@ export function QuickShelf({
         const nextCard = visiblePersonalCards[nextIdx];
         if (nextCard) {
           setFocusedId(nextCard.id);
+          cardRefs.current.get(nextCard.id)?.focus({ preventScroll: false });
           if (e.shiftKey) {
             setSelectedIds((prev) => (prev.includes(nextCard.id) ? prev : [...prev, nextCard.id]));
           }
@@ -847,8 +1802,7 @@ export function QuickShelf({
           const found = visibleTeamItems.find((t) => t.item.team_item_id === focusedId);
           if (found) {
             e.preventDefault();
-            void api.copyValue(found.item.preview_text, null);
-            showToast(`Copied "${found.item.file_name || "Team clip"}" (Team Inbox isolated)`);
+            copyTeamInboxItem(found.item);
           }
           return;
         }
@@ -856,12 +1810,11 @@ export function QuickShelf({
         if (card) {
           e.preventDefault();
           const originDev = deviceById.get(card.origin_device_id);
-          const uncachedOfflineLarge =
-            !card.blob_cached_locally &&
-            card.total_size_bytes > TEN_MB &&
+          const uncachedOffline =
+            needsAttachment(card) &&
             originDev &&
             !originDev.online;
-          if (uncachedOfflineLarge) {
+          if (uncachedOffline) {
             showToast(`Needs ${originDev.display_name} online · ${formatBytes(card.total_size_bytes)}`);
             return;
           }
@@ -906,10 +1859,16 @@ export function QuickShelf({
     visiblePersonalCards,
     visibleTeamItems,
     focusedId,
-    selectedIds.length,
+    selectedIds,
+    targetPool,
+    privacyVeil,
     query,
     totalRemoteHitCount,
     ctxMenu,
+    clipCtxMenu,
+    teamCtxMenu,
+    revealedTeamIds,
+    isDeleteConfirmOpen,
     overflowOpen,
     typeMenuOpen,
     quickLookId,
@@ -918,13 +1877,14 @@ export function QuickShelf({
     deviceById,
     cycleSpace,
     onSwitchToStack,
-    onEscalateMain,
+    escalateClipToMain,
+    copyTeamInboxItem,
     handleShareToTeam,
     handleLoadSelectionToStack,
     selectTab,
     onPasteItem,
     onPinItem,
-    onDeleteItem,
+    handleRequestDelete,
     toggleSelectId,
     onQueryChange,
     onDismiss,
@@ -946,6 +1906,22 @@ export function QuickShelf({
     setDragTargetDevId(null);
   };
 
+  const syncSelection = async (ids: string[], device: DeviceTabDto) => {
+    if (device.is_self) return;
+    let confirmed = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        if (await api.syncClipToPeer(id, device.device_id)) confirmed++;
+      } catch {
+        failed++;
+      }
+    }
+    const pending = ids.length - confirmed - failed;
+    showToast(`${device.display_name} · ${confirmed} confirmed · ${pending} pending${failed ? ` · ${failed} unavailable` : ""}`);
+    onRefresh?.();
+  };
+
   // Drag-onto-device-tab beam handler
   const handleTabDrop = (e: DragEvent<HTMLButtonElement>, targetDev: DeviceTabDto) => {
     e.preventDefault();
@@ -955,11 +1931,9 @@ export function QuickShelf({
     if (clipIdsRaw) {
       try {
         const ids = JSON.parse(clipIdsRaw) as string[];
-        showToast(
-          targetDev.online
-            ? `Beaming ${ids.length} clip${ids.length === 1 ? "" : "s"} → ${targetDev.display_name}`
-            : `Queued ${ids.length} clip${ids.length === 1 ? "" : "s"} for ${targetDev.display_name} (offline)`,
-        );
+        if (Array.isArray(ids) && ids.length && ids.every(id => typeof id === "string")) {
+          void syncSelection(ids, targetDev);
+        }
       } catch {
         // ignore parse error
       }
@@ -967,12 +1941,17 @@ export function QuickShelf({
     }
     const droppedFiles = Array.from(e.dataTransfer.files || []);
     if (droppedFiles.length > 0) {
-      showToast(`Initiating QUIC transfer (${droppedFiles.length} file${droppedFiles.length === 1 ? "" : "s"}) → ${targetDev.display_name}`);
+      showToast("Use Transfers to send files to this device");
     }
   };
 
   const handleDeviceContextMenu = (e: ReactMouseEvent<HTMLButtonElement>, dev: DeviceTabDto) => {
     e.preventDefault();
+    e.stopPropagation();
+    setClipCtxMenu(null);
+    setTeamCtxMenu(null);
+    setOverflowOpen(false);
+    setTypeMenuOpen(false);
     setCtxMenu({
       device: dev,
       x: Math.min(e.clientX, Math.max(24, viewportW - 220)),
@@ -1124,7 +2103,7 @@ export function QuickShelf({
 
     if (item.primary_type === "File") {
       const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4) || "FILE";
-      const uncachedLarge = !item.blob_cached_locally && item.total_size_bytes > TEN_MB;
+      const uncached = !item.blob_cached_locally;
       return (
         <>
           <div
@@ -1165,13 +2144,13 @@ export function QuickShelf({
             className="mono trunc"
             style={{
               fontSize: 9,
-              color: uncachedLarge ? "var(--sig-amber)" : "var(--sig-em)",
+              color: uncached ? "var(--sig-amber)" : "var(--sig-em)",
             }}
           >
-            {uncachedLarge && originOffline
+            {uncached && originOffline
               ? `Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`
-              : uncachedLarge
-                ? "Metadata-first (>10 MB)"
+              : uncached
+                ? "Available on demand"
                 : "Cached locally"}
           </div>
         </>
@@ -1294,14 +2273,15 @@ export function QuickShelf({
       {/* CD-08 Read-Only Space Quick Look Magnifier */}
       {quickLookItem && (
         <QuickLookMagnifier
+          key={quickLookItem.id}
           item={quickLookItem}
           onPaste={(it) => {
             setQuickLookId(null);
             onPasteItem(it, { plainTextOnly: false, autoPaste: true });
           }}
           onInspectInMain={(id) => {
-            setQuickLookId(null);
-            onEscalateMain(id);
+            const target = itemById.get(id) ?? null;
+            escalateClipToMain(target, target ? undefined : id);
           }}
           onCopyOcr={(text) => {
             void api.copyValue(text, null);
@@ -1429,12 +2409,12 @@ export function QuickShelf({
                   ))}
                 </div>
               </div>
-              {selectedIds.length > 0 && (
+              {!ctxMenu.device.is_self && selectedIds.length > 0 && (
                 <button
                   type="button"
                   className="dropdown-item"
                   onClick={() => {
-                    showToast(`Beaming ${selectedIds.length} clips → ${ctxMenu.device.display_name}`);
+                    void syncSelection(selectedIds, ctxMenu.device);
                     setCtxMenu(null);
                   }}
                 >
@@ -1458,6 +2438,7 @@ export function QuickShelf({
       )}
 
       <section
+        ref={drawerRef}
         className={`quick-shelf-drawer${selectedIds.length > 0 ? " qs-has-sel" : ""}${
           isDraggingOut ? " dragging-out" : ""
         }`}
@@ -1469,8 +2450,13 @@ export function QuickShelf({
           opacity: isDraggingOut ? 0.45 : 1,
         }}
         aria-label="Quick Shelf bottom overlay"
-        onClick={() => {
+        onClick={(e) => {
+          if (isMacCtrlContextClick(e, isMac)) return;
           if (ctxMenu) setCtxMenu(null);
+        }}
+        onContextMenu={(e) => {
+          if (isEditableContextTarget(e.target)) return;
+          e.preventDefault();
         }}
       >
         {/* ROW 1 (44px): 3-Zone Bounded Strip — ZERO scroll, ZERO Select toggle, ZERO Main button (CD-10) */}
@@ -1529,7 +2515,13 @@ export function QuickShelf({
                     dragTargetDevId === dev.device_id ? " drag-target" : ""
                   }`}
                   title={`${dev.display_name} · ${dev.online ? "Online" : "Offline"} (${shortcutHint}) · Right-click for options`}
-                  onClick={() => selectTab(dev.device_id)}
+                  onClick={(e) => {
+                    if (isMacCtrlContextClick(e, isMac)) {
+                      e.stopPropagation();
+                      return;
+                    }
+                    selectTab(dev.device_id);
+                  }}
                   onContextMenu={(e) => handleDeviceContextMenu(e, dev)}
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -1562,8 +2554,12 @@ export function QuickShelf({
                       role="button"
                       tabIndex={-1}
                       title="Pin this device into Zone B"
-                      style={{ color: "var(--sig-em)", display: "inline-flex" }}
+                      style={{ color: "var(--us-accent-fg)", display: "inline-flex" }}
                       onClick={(e) => {
+                        if (isMacCtrlContextClick(e, isMac)) {
+                          e.stopPropagation();
+                          return;
+                        }
                         e.stopPropagation();
                         void api
                           .setDeviceTabPref({ device_id: dev.device_id, is_pinned_tab: true })
@@ -1713,23 +2709,14 @@ export function QuickShelf({
         </div>
 
         {/* ROW 2 (188px): Context-Adaptive 216x164px Card Rail (or Privacy Veil / Escape Rail) */}
-        <div className="qs-row2">
-          {privacyVeil ? (
-            <div className="qs-veil-rail" style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 14 }}>
-              <LockIcon active size={20} color="var(--sig-amber)" />
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 620 }}>Privacy Veil Engaged</div>
-                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
-                  Clipboard optically shielded for screen sharing.
-                </div>
-              </div>
-              {onUnveil && (
-                <button type="button" className="btn sm pri" onClick={onUnveil}>
-                  Resume Live Sync
-                </button>
-              )}
-            </div>
-          ) : activeTab === "team" ? (
+        <div
+          className="qs-row2"
+          onContextMenu={(e) => {
+            if (isEditableContextTarget(e.target)) return;
+            e.preventDefault();
+          }}
+        >
+          {activeTab === "team" ? (
             visibleTeamItems.length === 0 ? (
               <div className="qs-escape-rail">
                 <div>
@@ -1743,61 +2730,123 @@ export function QuickShelf({
                 </button>
               </div>
             ) : (
-              visibleTeamItems.map(({ item, bundle }) => (
-                <article
-                  key={item.team_item_id}
-                  className={`qs-card${focusedId === item.team_item_id ? " focused" : ""}`}
-                  onClick={() => {
-                    setFocusedId(item.team_item_id);
-                    void api.copyValue(item.preview_text, null);
-                    showToast(`Copied "${item.file_name || "Team item"}" (Team Inbox isolated)`);
-                  }}
-                >
-                  <div className="qs-card-hairline" style={{ background: "var(--sig-cyan)" }} />
-                  <header className="qs-card-head">
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                      <TeamDiamondMark size={9} />
-                      <span className="caps trunc" style={{ color: "var(--sig-cyan)" }}>
-                        {bundle.team_circle_name}
-                      </span>
-                    </div>
-                    <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)" }}>
-                      {formatBytes(item.total_size_bytes)}
-                    </span>
-                  </header>
-                  <div className="qs-card-body">
-                    <div
-                      style={{
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        display: "-webkit-box",
-                        WebkitLineClamp: 3,
-                        WebkitBoxOrient: "vertical",
-                        overflow: "hidden",
-                      }}
-                    >
-                      {item.file_name || item.preview_text}
-                    </div>
-                  </div>
-                  <footer className="qs-card-foot" style={{ fontSize: 10, color: "var(--ink-2)" }}>
-                    <span className="trunc">{bundle.sender_display_name}</span>
-                    <button
-                      type="button"
-                      className="btn xs cyan"
-                      style={{ height: 18, fontSize: 9, padding: "0 5px" }}
-                      onClick={(e) => {
+              visibleTeamItems.map(({ item, bundle }) => {
+                const isRevealed = Boolean(revealedTeamIds[item.team_item_id]);
+                const isShieldedPreview = item.marked_sensitive && !isRevealed;
+                const isCtxTarget = resolvedTeamMenu?.item.team_item_id === item.team_item_id;
+                return (
+                  <article
+                    key={item.team_item_id}
+                    data-clip-id={item.team_item_id}
+                    ref={(node) => {
+                      if (node) teamCardRefs.current.set(item.team_item_id, node);
+                      else teamCardRefs.current.delete(item.team_item_id);
+                    }}
+                    tabIndex={focusedId === item.team_item_id ? 0 : -1}
+                    className={`qs-card${focusedId === item.team_item_id ? " focused" : ""}${
+                      isCtxTarget ? " ctx-target" : ""
+                    }`}
+                    onFocus={() => setFocusedId(item.team_item_id)}
+                    onMouseEnter={() => {
+                      if (!clipCtxMenu && !teamCtxMenu) setFocusedId(item.team_item_id);
+                    }}
+                    onContextMenu={(e) => openTeamContextMenuForPointer(e, item)}
+                    onClick={(e) => {
+                      if (isMacCtrlContextClick(e, isMac)) {
                         e.stopPropagation();
-                        void api.promoteTeamItem(item.team_item_id).then(() => {
-                          showToast("Saved to My Clips");
-                          onRefresh?.();
-                        });
-                      }}
-                    >
-                      {item.promoted_paste_id ? "Saved" : "Save"}
-                    </button>
-                  </footer>
-                </article>
-              ))
+                        return;
+                      }
+                      setFocusedId(item.team_item_id);
+                      copyTeamInboxItem(item);
+                    }}
+                  >
+                    <div className="qs-card-hairline" style={{ background: "var(--sig-cyan)" }} />
+                    <header className="qs-card-head">
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                        <TeamDiamondMark size={9} />
+                        <span className="caps trunc" style={{ color: "var(--sig-cyan)" }}>
+                          {bundle.team_circle_name}
+                        </span>
+                      </div>
+                      <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+                        {formatBytes(item.total_size_bytes)}
+                      </span>
+                    </header>
+                    <div className="qs-card-body">
+                      {isShieldedPreview ? (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "flex-start",
+                            gap: 5,
+                            padding: "6px 8px",
+                            borderRadius: 8,
+                            background: "var(--sig-amber-sub)",
+                            border: "1px solid var(--sig-amber-bdr)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 5,
+                              fontSize: 10.5,
+                              fontWeight: 620,
+                              color: "var(--sig-amber)",
+                            }}
+                          >
+                            <ShieldWarningIcon size={12} color="var(--sig-amber)" />
+                            <span>Shielded team clip</span>
+                          </div>
+                          <span className="mono" style={{ fontSize: 9, color: "var(--ink-2)" }}>
+                            Right-click to reveal
+                          </span>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            display: "-webkit-box",
+                            WebkitLineClamp: 3,
+                            WebkitBoxOrient: "vertical",
+                            overflow: "hidden",
+                          }}
+                        >
+                          {item.file_name || item.preview_text}
+                        </div>
+                      )}
+                    </div>
+                    <footer className="qs-card-foot" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+                      <span className="trunc">{bundle.sender_display_name}</span>
+                      <button
+                        type="button"
+                        className="btn xs cyan"
+                        style={{ height: 18, fontSize: 9, padding: "0 5px" }}
+                        onClick={(e) => {
+                          if (isMacCtrlContextClick(e, isMac)) {
+                            e.stopPropagation();
+                            return;
+                          }
+                          e.stopPropagation();
+                          const targetSpace: SpaceId | null = spacesEnabled
+                            ? effectiveSpace === "work"
+                              ? "work"
+                              : "personal"
+                            : null;
+                          void api.promoteTeamItem(item.team_item_id, targetSpace).then(() => {
+                            showToast("Saved to My Clips");
+                            onRefresh?.();
+                          });
+                        }}
+                      >
+                        {item.promoted_paste_id ? "Saved" : "Save"}
+                      </button>
+                    </footer>
+                  </article>
+                );
+              })
             )
           ) : visiblePersonalCards.length === 0 ? (
             <div className="qs-escape-rail">
@@ -1846,28 +2895,42 @@ export function QuickShelf({
                 originDev ? originDev.color_slot : getDeviceTintSlot(item.origin_device_id),
               );
               const showTopHairline = !isDeviceTab;
+              const isCtxTarget = resolvedClipMenu?.anchorItemId === item.id;
 
               return (
                 <article
                   key={item.id}
+                  data-clip-id={item.id}
+                  ref={(node) => {
+                    if (node) cardRefs.current.set(item.id, node);
+                    else cardRefs.current.delete(item.id);
+                  }}
+                  tabIndex={focusedId === item.id ? 0 : -1}
                   className={`qs-card${focusedId === item.id ? " focused" : ""}${
                     isSelected ? " selected" : ""
-                  }`}
+                  }${isCtxTarget ? " ctx-target" : ""}`}
                   draggable
+                  onFocus={() => setFocusedId(item.id)}
                   onDragStart={(e) => handleCardDragStart(e, item)}
                   onDragEnd={handleCardDragEnd}
-                  onMouseEnter={() => setFocusedId(item.id)}
+                  onMouseEnter={() => {
+                    if (!clipCtxMenu && !teamCtxMenu) setFocusedId(item.id);
+                  }}
+                  onContextMenu={(e) => openClipContextMenuForPointer(e, item)}
                   onClick={(e) => {
-                    if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                    if (isMacCtrlContextClick(e, isMac)) {
+                      e.stopPropagation();
+                      return;
+                    }
+                    if (isMultiSelectModifier(e, isMac) || e.shiftKey) {
                       toggleSelectId(item.id);
                       return;
                     }
                     setFocusedId(item.id);
-                    const uncachedOfflineLarge =
-                      !item.blob_cached_locally &&
-                      item.total_size_bytes > TEN_MB &&
+                    const uncachedOffline =
+                      needsAttachment(item) &&
                       !originOnline;
-                    if (uncachedOfflineLarge) {
+                    if (uncachedOffline) {
                       showToast(`Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`);
                       return;
                     }
@@ -1902,6 +2965,10 @@ export function QuickShelf({
                         title="Read-only Quick Look (Space)"
                         aria-label="Quick Look"
                         onClick={(e) => {
+                          if (isMacCtrlContextClick(e, isMac)) {
+                            e.stopPropagation();
+                            return;
+                          }
                           e.stopPropagation();
                           setQuickLookId(item.id);
                         }}
@@ -1921,6 +2988,10 @@ export function QuickShelf({
                         title={`Select across tabs (${modSymbol}+Click or ⇧Space)`}
                         aria-label={isSelected ? `Deselect item ${ordIdx + 1}` : "Select item"}
                         onClick={(e) => {
+                          if (isMacCtrlContextClick(e, isMac)) {
+                            e.stopPropagation();
+                            return;
+                          }
                           e.stopPropagation();
                           toggleSelectId(item.id);
                         }}
@@ -1994,7 +3065,7 @@ export function QuickShelf({
         {selectedIds.length > 0 ? (
           <footer className="qs-row3 morph-sel" aria-label="Multi-select action dock">
             <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-              <span className="dot cyan" aria-hidden="true" />
+              <span className="dot accent" aria-hidden="true" />
               <span className="mono trunc" style={{ fontWeight: 660, color: "var(--ink-1)" }}>
                 {selectedIds.length} selected · {selectionMeta.deviceCount} device
                 {selectionMeta.deviceCount === 1 ? "" : "s"}
@@ -2026,7 +3097,7 @@ export function QuickShelf({
               {selectedIds.length >= 2 && (
                 <button
                   type="button"
-                  className="btn sm em"
+                  className="btn sm accent"
                   title={`Load selected clips into FIFO Paste Stack (${modSymbol}⇧E)`}
                   onClick={handleLoadSelectionToStack}
                 >
@@ -2075,10 +3146,22 @@ export function QuickShelf({
         ) : (
           <footer className="qs-row3">
             <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ink-2)", minWidth: 0 }}>
-              {toastMsg ? (
-                <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
-                  {toastMsg}
-                </span>
+              {toast ? (
+                <>
+                  <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
+                    {!privacyVeil && toast.detail ? `${toast.title} · ${toast.detail}` : toast.title}
+                  </span>
+                  {!privacyVeil && toast.actionLabel && toast.onAction && (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      style={{ height: 18, padding: "0 6px", fontSize: 9.5, flexShrink: 0 }}
+                      onClick={toast.onAction}
+                    >
+                      {toast.actionLabel}
+                    </button>
+                  )}
+                </>
               ) : activeDeviceObj && !activeDeviceObj.online ? (
                 <>
                   <span className="dot off" aria-hidden="true" />
@@ -2104,7 +3187,14 @@ export function QuickShelf({
               type="button"
               className="btn xs"
               title={`Open in Main Split (${modSymbol}O)`}
-              onClick={() => onEscalateMain(focusedId ?? undefined)}
+              onClick={() => {
+                if (activeTab === "team") {
+                  escalateClipToMain(null);
+                } else {
+                  const focusedClip = focusedId ? itemById.get(focusedId) ?? null : null;
+                  escalateClipToMain(focusedClip);
+                }
+              }}
             >
               <ArrowUpRightIcon size={11} />
               <span>Main</span>
@@ -2112,6 +3202,30 @@ export function QuickShelf({
           </footer>
         )}
       </section>
+
+      <ClipContextMenu
+        open={Boolean(resolvedClipMenu)}
+        anchor={resolvedClipMenu?.anchor ?? null}
+        sections={resolvedClipMenu?.sections ?? []}
+        header={resolvedClipMenu?.header ?? null}
+        privacyVeil={privacyVeil}
+        restoreFocusEl={resolvedClipMenu?.restoreFocusEl ?? null}
+        initialFocus={resolvedClipMenu?.trigger === "keyboard" ? "first" : "menu"}
+        onSelect={handleClipContextAction}
+        onClose={() => setClipCtxMenu(null)}
+      />
+
+      <ClipContextMenu<TeamContextActionId>
+        open={Boolean(resolvedTeamMenu)}
+        anchor={resolvedTeamMenu?.anchor ?? null}
+        sections={resolvedTeamMenu?.sections ?? []}
+        header={resolvedTeamMenu?.header ?? null}
+        privacyVeil={privacyVeil}
+        restoreFocusEl={resolvedTeamMenu?.restoreFocusEl ?? null}
+        initialFocus={resolvedTeamMenu?.trigger === "keyboard" ? "first" : "menu"}
+        onSelect={handleTeamContextAction}
+        onClose={() => setTeamCtxMenu(null)}
+      />
     </div>
   );
 }

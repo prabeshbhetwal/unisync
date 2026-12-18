@@ -517,7 +517,7 @@ private fun InlineExpandedDrawer(
     onCopyValue: (String) -> Unit,
     onCopyCleanUrl: () -> Unit,
     onRequestAttachment: (AttachmentRequest) -> Unit,
-    onRaiseDownloadLimit: () -> Unit,
+    onRaiseDownloadLimit: (() -> Unit)?,
     onExtractOcr: () -> Unit,
     onTogglePin: () -> Unit,
     onShare: () -> Unit,
@@ -552,6 +552,8 @@ private fun InlineExpandedDrawer(
                 Text(
                     text = if (attachmentRequest != null) {
                         "Downloading from your Circle…"
+                    } else if (onRaiseDownloadLimit == null) {
+                        "Metadata synced · Available on demand"
                     } else {
                         "Metadata synced · Held above auto-sync limit (${formatBytes(item.totalSizeBytes)})"
                     },
@@ -581,12 +583,14 @@ private fun InlineExpandedDrawer(
                             onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) }
                         )
                     }
-                    InlineActionChip(
-                        label = "Raise Limit",
-                        icon = UniSyncIcons.Rules,
-                        enabled = attachmentRequest == null,
-                        onClick = onRaiseDownloadLimit
-                    )
+                    if (onRaiseDownloadLimit != null) {
+                        InlineActionChip(
+                            label = "Raise Limit",
+                            icon = UniSyncIcons.Rules,
+                            enabled = attachmentRequest == null,
+                            onClick = onRaiseDownloadLimit
+                        )
+                    }
                 }
             }
 
@@ -1007,7 +1011,7 @@ fun ClipCard(
     onToggleExpand: () -> Unit = {},
     attachmentRequest: AttachmentRequest? = null,
     onRequestAttachment: (AttachmentRequest) -> Unit = {},
-    onRaiseDownloadLimit: () -> Unit = {},
+    onRaiseDownloadLimit: (() -> Unit)? = null,
     onCopyValue: (String) -> Unit = {},
     onCopyCleanUrl: () -> Unit = onCopy,
     onExtractOcr: () -> Unit = {}

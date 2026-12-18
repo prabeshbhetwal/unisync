@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import { useSyncedAppearance } from "./appearance";
+import { useContentPrivacy } from "./privacy";
 import {
   CheckDoubleIcon,
   CheckIcon,
@@ -16,7 +17,6 @@ import { OtpPillCard } from "./OtpPill";
 import { DEFAULT_OTP_CONFIG } from "./smart";
 import type {
   AmbientHudStateDto,
-  Appearance,
   OtpConfigDto,
   PasteItemDto,
   PasteStackStateDto,
@@ -87,7 +87,7 @@ export function PasteStackHudPill({
       role="status"
       aria-label="Sequential Paste Stack HUD"
     >
-      <span className="dot" aria-hidden="true" />
+      <span className="dot accent" aria-hidden="true" />
       {justCompleted && stack.items.length === 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           <CheckDoubleIcon active size={13} color="var(--sig-em)" />
@@ -99,7 +99,7 @@ export function PasteStackHudPill({
         <>
           <button
             type="button"
-            className="btn xs em mono"
+            className="btn xs accent mono"
             style={{ height: 22, padding: "0 6px", fontSize: 9.5 }}
             title="Switch between FIFO and LIFO order"
             onClick={onToggleMode}
@@ -461,7 +461,7 @@ const EMPTY_STACK: PasteStackStateDto = {
 };
 
 export function AmbientHudWindow() {
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
+  const { hidden } = useContentPrivacy();
   const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [activeOtps, setActiveOtps] = useState<PasteItemDto[]>([]);
   const [otpIndex, setOtpIndex] = useState(0);
@@ -476,7 +476,7 @@ export function AmbientHudWindow() {
   const copyTimer = useRef(0);
   const doneTimer = useRef(0);
 
-  useAppearance(appearance);
+  useSyncedAppearance();
 
   useEffect(() => {
     document.documentElement.dataset.window = "ambient-hud";
@@ -491,23 +491,18 @@ export function AmbientHudWindow() {
 
   const refreshState = useCallback(async () => {
     try {
-      const [otps, stack, status] = await Promise.all([
+      const [otps, stack] = await Promise.all([
         api.listActiveOtps().catch(() => [] as PasteItemDto[]),
         api.getPasteStackState().catch(() => EMPTY_STACK),
-        api.getStatus().catch(() => null),
       ]);
       setActiveOtps(otps.filter((item) => Boolean(item.otp_info)));
       setPasteStack(stack);
-      if (status) {
-        setPrivacyVeil(!status.remote_arrivals && !status.capture_enabled);
-      }
     } catch {
       // Non-fatal in non-Tauri preview
     }
   }, []);
 
   useEffect(() => {
-    void api.getAppearance().then(setAppearance, () => {});
     void api.getOtpConfig().then(setOtpConfig, () => {});
     void refreshState();
   }, [refreshState]);
@@ -573,10 +568,10 @@ export function AmbientHudWindow() {
   );
   const currentOtp = activeOtps[safeOtpIndex] ?? null;
 
-  const showOtp = Boolean(currentOtp) && !privacyVeil;
+  if (hidden || privacyVeil) return null;
+  const showOtp = Boolean(currentOtp);
   const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone;
-  // CD-15: Hard-suppress rich Team Arrival Blade when Privacy Veil is ON!
-  const visibleOffers = privacyVeil ? [] : pendingOffers;
+  const visibleOffers = pendingOffers;
 
   const handleOtpPaste = async () => {
     if (otpBusy || !currentOtp) return;

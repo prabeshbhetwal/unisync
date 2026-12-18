@@ -728,6 +728,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1943,6 +1949,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gio"
 version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2559,12 +2575,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -6537,7 +6566,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "unisync-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "clap",
@@ -6562,7 +6591,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "age",
  "argon2",
@@ -6611,10 +6640,11 @@ dependencies = [
 
 [[package]]
 name = "unisync-desktop"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "directories",
+ "image",
  "rustix",
  "serde",
  "serde_json",
@@ -6642,7 +6672,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-desktop-clipboard"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "tempfile",
  "tokio",
@@ -6652,7 +6682,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-ffi"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "android_logger",
  "base64 0.22.1",
@@ -6673,7 +6703,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-mcp"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "clap",
@@ -6695,7 +6725,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-platform-linux"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "image",
@@ -6714,7 +6744,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-platform-macos"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -6736,7 +6766,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-platform-windows"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "hex",
  "image",
@@ -6755,7 +6785,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-plugins"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "hex",
@@ -6771,14 +6801,14 @@ dependencies = [
 
 [[package]]
 name = "unisync-presence"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "unisync-protocol"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -6792,7 +6822,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-relay"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "clap",
@@ -6813,7 +6843,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-sqlcipher"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cc",
  "sqlcipher-src",

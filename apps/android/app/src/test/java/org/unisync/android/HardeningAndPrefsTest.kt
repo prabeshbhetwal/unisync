@@ -81,6 +81,7 @@ class HardeningAndPrefsTest {
 
     @Before
     fun setUp() {
+        UniSyncForegroundService.resetLifecycleForTesting()
         AndroidKeystoreVault.setKeyProviderForTesting(InMemoryAesKeyProvider())
         ClipboardCapture.resetCacheForTesting()
         ClipboardGrabActivity.focusTimeoutMs = ClipboardGrabActivity.DEFAULT_FOCUS_TIMEOUT_MS
@@ -88,6 +89,7 @@ class HardeningAndPrefsTest {
 
     @After
     fun tearDown() {
+        UniSyncForegroundService.resetLifecycleForTesting()
         AndroidKeystoreVault.resetKeyProviderForTesting()
         ClipboardCapture.resetCacheForTesting()
         ClipboardGrabActivity.focusTimeoutMs = ClipboardGrabActivity.DEFAULT_FOCUS_TIMEOUT_MS
@@ -428,18 +430,60 @@ class HardeningAndPrefsTest {
     }
 
     @Test
+    fun notificationStopAllowsExplicitRestartBeforeDestroy() {
+        assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        val state = ReflectionHelpers.getStaticField<kotlinx.coroutines.flow.MutableStateFlow<UniSyncForegroundService.EngineState>>(
+            UniSyncForegroundService::class.java, "mutableEngineState"
+        )
+        state.value = UniSyncForegroundService.EngineState.READY
+        service.onStartCommand(Intent(UniSyncForegroundService.ACTION_STOP), 0, 1)
+        assertEquals(UniSyncForegroundService.EngineState.STOPPED, state.value)
+        assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        assertTrue(UniSyncForegroundService.start(context))
+        assertNotNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
+        service.onDestroy()
+        assertTrue(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
+    }
+
+    @Test
+    fun droppedAndCancelledServiceRequestsCanBeRetried() {
+        val app = shadowOf(RuntimeEnvironment.getApplication())
+        assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
+        assertTrue(UniSyncForegroundService.start(context))
+        assertNotNull(app.nextStartedService)
+        assertEquals(UniSyncForegroundService.EngineState.STOPPED, UniSyncForegroundService.engineState.value)
+        android.os.SystemClock.sleep(10_001)
+        assertTrue(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNotNull(app.nextStartedService)
+        UniSyncForegroundService.stop(context)
+        assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        assertTrue(UniSyncForegroundService.start(context))
+        assertNotNull(app.nextStartedService)
+    }
+
+    @Test
     fun bootReceiverHandlesBootCompletedAndPackageReplaced() {
         val receiver = BootReceiver()
         // Without profile, no service is started.
         receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
-        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedService)
+        val app = shadowOf(RuntimeEnvironment.getApplication())
+        assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(app.nextStartedService)
 
         // With profile present, MY_PACKAGE_REPLACED starts UniSyncForegroundService.
         assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
+        UniSyncForegroundService.stop(context)
+        assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(app.nextStartedService)
         receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
-        val started = shadowOf(RuntimeEnvironment.getApplication()).nextStartedService
+        val started = app.nextStartedService
         assertNotNull(started)
         assertEquals(UniSyncForegroundService::class.java.name, started.component?.className)
+        // A resume while the start request is pending must not launch a duplicate service.
+        assertTrue(UniSyncForegroundService.resumeIfAllowed(context))
+        assertNull(app.nextStartedService)
     }
 
     @Test

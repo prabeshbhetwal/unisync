@@ -504,9 +504,18 @@ for (const info of files.values()) {
     if (!ALLOWED_LITERALS.has(m[1].toUpperCase())) warn(info.file, `raw color literal 0x${m[1]} (not a design token)`);
   }
 }
+// Launcher art follows the packaged app icon independently of the UI theme.
+const launcherSvg = readFileSync(join(repoRoot, "assets/icon.svg"), "utf8");
+const gradient = launcherSvg.match(/<linearGradient id="us-bg"[^>]*>([\s\S]*?)<\/linearGradient>/)?.[1] ?? "";
+const stops = [...gradient.matchAll(/stop-color="#([0-9a-f]{6})"/gi)].map(m => m[1].toUpperCase());
 // XML brand colors
 for (const f of xmlFiles) {
   const s = readFileSync(f, "utf8");
+  if (f.endsWith("ic_launcher_background.xml")) {
+    const colors = [...s.matchAll(/android:color="#FF([0-9a-f]{6})"/gi)].map(m => m[1].toUpperCase());
+    if (!stops.length || colors.join() !== stops.join()) err(f, "launcher gradient must match assets/icon.svg");
+    continue;
+  }
   for (const m of s.matchAll(/#([0-9A-Fa-f]{6,8})\b/g)) {
     const hex = m[1].toUpperCase();
     const rgb = hex.length === 8 ? hex.slice(2) : hex;

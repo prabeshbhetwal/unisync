@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   api,
@@ -6,7 +6,31 @@ import {
   getDeviceTintSlot,
   screenItemLocally,
 } from "./api";
-import { defaults, useAppearance } from "./appearance";
+import {
+  APPEARANCE_STORAGE_KEY,
+  normalizeAppearance,
+  readCachedAppearance,
+  useAppearance,
+  writeCachedAppearance,
+} from "./appearance";
+import { Brand } from "./brand";
+import { ClipContextMenu } from "./ClipContextMenu";
+import {
+  anchorFromElementRect,
+  anchorFromPointer,
+  buildClipContextMenuSections,
+  getSafeContextMenuHeader,
+  isContextMenuKeyboardShortcut,
+  isEditableContextTarget,
+  isMacCtrlContextClick,
+  isMultiSelectModifier,
+  resolveContextMenuTarget,
+  resolveFocusedClipId,
+  type ClipContextActionId,
+  type ClipContextMenuAnchor,
+  type ContextMenuEntry,
+  type ContextMenuTrigger,
+} from "./clip-context-menu";
 import {
   CodePreview,
   colorContrast,
@@ -15,7 +39,6 @@ import {
   fileName,
   formatSize,
   imageDetails,
-  ImageViewer,
   kindOf,
   linkDetails,
   OtpCountdownBadge,
@@ -24,16 +47,30 @@ import {
   timeAgo,
 } from "./clips";
 import {
-  historySectionFor,
+  reconcileFocusMainItem,
   resolveClipSpace,
   useHistory,
+  type FocusMainItemFiltersState,
   type PendingRemoval,
 } from "./history";
+import {
+  AUTO_LOAD_THRESHOLD_PX,
+  captureScrollAnchors,
+  computeRestoredScrollTop,
+  formatSelectToggleLabel,
+  getHistoryFooterView,
+  isNearBottom,
+  needsShortListFill,
+  SCROLL_ANCHOR_TOP_EPSILON_PX,
+  shouldPrefetchForKeyboard,
+  type HistoryFooterView,
+  type ScrollAnchor,
+  type VisibleRowRect,
+} from "./history-paging";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
   BoltIcon,
-  BrandPrismMark,
   CheckDoubleIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -56,7 +93,6 @@ import {
   LayersIcon,
   LinkIcon,
   LockIcon,
-  MaximizeIcon,
   PaletteIcon,
   PinIcon,
   PlatformIcon,
@@ -78,7 +114,11 @@ import {
   TrashIcon,
   UploadIcon,
 } from "./icons";
+import { InlineImagePreview } from "./InlineImagePreview";
 import { VerificationMotif } from "./motif";
+import { useContentPrivacy } from "./privacy";
+import { isPrivacyShortcut, PrivacyToggle } from "./PrivacyToggle";
+import { useUpgradeGuide } from "./UpgradeGuide";
 import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
 import {
   ConfirmModal,
@@ -108,10 +148,12 @@ import type {
   Arrival,
   ClipKind,
   DiscoveredPeerDto,
+  PeerDto,
   FileTransferDto,
   HotkeyPrefsDto,
   OtpConfigDto,
   PasteItemDto,
+  PasteStackStateDto,
   PluginDto,
   SpaceId,
   SpaceScope,
@@ -143,6 +185,14 @@ interface Confirmation {
   action?: string;
   confirm: () => void;
 }
+interface MainClipContextMenuState {
+  mode: "single" | "multi";
+  targetIds: string[];
+  primaryId: string;
+  anchor: ClipContextMenuAnchor;
+  trigger: ContextMenuTrigger;
+  restoreFocusEl: HTMLElement | null;
+}
 type ContentFilterId = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text" | "pinned";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -153,12 +203,42 @@ const SHELF_KBD = IS_MAC ? "⌘⇧V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+
 const TEAM_KBD = IS_MAC ? "⌘⇧S" : "Ctrl+Shift+S";
 const LOAD_STACK_KBD = IS_MAC ? "⌘⇧E" : "Ctrl+Shift+E";
 const SPACE_KBD = IS_MAC ? "⌘`" : "Ctrl+`";
+const DISMISSED_UPDATE_KEY = "unisync.dismissed_update";
 const WHISPER_KEY = "unisync.v5.day1_whisper_dismissed";
+
+export function shouldPromptForUpdate(
+  info: Pick<UpdateCheckDto, "current_version" | "latest_version" | "update_available"> | null,
+  dismissed: string | null,
+): boolean {
+  return !!info?.update_available && !!info.latest_version &&
+    info.latest_version !== info.current_version && info.latest_version !== dismissed;
+}
 
 export function shouldOpenSettingsShortcut(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
 ): boolean {
   return !event.isComposing && !event.altKey && (event.metaKey || event.ctrlKey) && event.key === ",";
+}
+
+/** Redacts content-bearing toast details and action buttons whenever Privacy Veil is active. */
+export function redactToastForPrivacyVeil<
+  T extends { title: string; detail?: string; actionLabel?: string; arrival?: unknown },
+>(
+  toast: T,
+  privacyVeil: boolean,
+): { title: string; detail?: string; showAction: boolean } {
+  if (!privacyVeil) {
+    return {
+      title: toast.title,
+      detail: toast.detail,
+      showAction: Boolean(toast.actionLabel),
+    };
+  }
+  return {
+    title: toast.arrival ? "Clip synced (hidden by Privacy Veil)" : toast.title,
+    detail: undefined,
+    showAction: false,
+  };
 }
 
 function formatSecCountdown(seconds: number) {
@@ -196,6 +276,63 @@ function RemovalChip({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => v
       <ClockIcon size={11} aria-hidden="true" />
       <span>Undo ({batch.ids.length}) · {formatSecCountdown(seconds)}</span>
     </button>
+  );
+}
+
+export function HistoryStreamFooter({
+  view,
+  onRetryLoadMore,
+  onLoadMoreManual,
+}: {
+  view: HistoryFooterView;
+  onRetryLoadMore: () => void;
+  onLoadMoreManual: () => void;
+}) {
+  if (view.kind === "hidden") return null;
+  if (view.kind === "loading") {
+    return (
+      <div className="history-stream-footer" role="status" aria-live="polite" data-paging-state="loading">
+        <span className="history-load-dot" aria-hidden="true" />
+        <span>{view.text}</span>
+        {view.countText && <span className="mono history-stream-count">{view.countText}</span>}
+      </div>
+    );
+  }
+  if (view.kind === "error") {
+    return (
+      <div className="history-stream-footer is-error" role="alert" data-paging-state="error">
+        <span className="history-stream-err-copy" title={view.detail}>
+          <AlertTriangleIcon size={12} color="var(--sig-rose)" aria-hidden="true" />
+          <span className="trunc">{view.text}</span>
+        </span>
+        <button type="button" className="btn xs rose" onClick={onRetryLoadMore}>
+          <RefreshIcon size={11} aria-hidden="true" />
+          <span>{view.actionLabel}</span>
+        </button>
+      </div>
+    );
+  }
+  if (view.kind === "manual-fallback") {
+    return (
+      <div className="history-stream-footer" data-paging-state="manual-fallback">
+        <span className="mono history-stream-count">{view.text}</span>
+        <button type="button" className="btn xs" onClick={onLoadMoreManual}>
+          {view.actionLabel}
+        </button>
+      </div>
+    );
+  }
+  if (view.kind === "more-available") {
+    return (
+      <div className="history-stream-footer is-subtle" data-paging-state="more-available">
+        <span className="mono history-stream-count">{view.text}</span>
+      </div>
+    );
+  }
+  return (
+    <div className="history-stream-footer is-end" data-paging-state="end">
+      <span className="mono history-stream-count">{view.text}</span>
+    </div>
   );
 }
 
@@ -458,7 +595,7 @@ function OnboardingFlow({
         <header className="top-bar">
           <div className="top-left">
             <div className="brand">
-              <BrandPrismMark size={20} />
+              <Brand size={20} />
               <span>UniSync</span>
             </div>
           </div>
@@ -472,7 +609,7 @@ function OnboardingFlow({
         {step === "welcome" ? (
           <main className="welcome-stage">
             <div className="prism-monolith" aria-hidden="true">
-              <BrandPrismMark size={52} />
+              <Brand size={52} />
             </div>
             <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
               UniSync Aether v5.1 · Local-First Encrypted Bridge
@@ -590,14 +727,15 @@ function OnboardingFlow({
                   }}
                 >
                   <input
-                    style={{ flex: 1, minWidth: 140, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    className="focusable-input"
+                    style={{ flex: 1, minWidth: 140, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", fontSize: 11 }}
                     value={pinAddr}
                     onChange={e => setPinAddr(e.target.value)}
                     placeholder="Device IP:port or node ID"
                   />
                   <input
-                    className="mono"
-                    style={{ width: 92, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    className="mono focusable-input"
+                    style={{ width: 92, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", fontSize: 11 }}
                     value={pinCode}
                     maxLength={6}
                     onChange={e => setPinCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
@@ -615,7 +753,8 @@ function OnboardingFlow({
                 <label className="setting-row">
                   <span className="setting-label"><span>This device name</span></span>
                   <input
-                    style={{ width: 185, height: 26, padding: "0 8px", borderRadius: 7, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 11 }}
+                    className="focusable-input"
+                    style={{ width: 185, height: 26, padding: "0 8px", borderRadius: 7, background: "var(--surface-well)", fontSize: 11 }}
                     value={deviceName}
                     maxLength={64}
                     onChange={e => setDeviceName(e.target.value)}
@@ -670,12 +809,15 @@ export default function App() {
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState(() => {
+    try { return window.localStorage.getItem(DISMISSED_UPDATE_KEY); } catch { return null; }
+  });
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressDto | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [failure, setFailure] = useState("");
   const [version, setVersion] = useState(0);
-  const [appearance, setAppearance] = useState<Appearance>(defaults);
+  const [appearance, setAppearance] = useState<Appearance>(() => readCachedAppearance());
 
   // Aether v5.1 State
   const [spacesState, setSpacesState] = useState<SpacesStateDto>({
@@ -704,6 +846,10 @@ export default function App() {
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [proofModalOpen, setProofModalOpen] = useState(false);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
+  const [pasteStack, setPasteStack] = useState<PasteStackStateDto | null>(null);
+  const [clipCtxMenu, setClipCtxMenu] = useState<MainClipContextMenuState | null>(null);
+  const [ctxOcrById, setCtxOcrById] = useState<Record<string, string>>({});
+  const [pendingFocusItemId, setPendingFocusItemId] = useState<string | null>(null);
 
   // Team Circle, Inbox & Split-Route Dispatch Studio
   const [circles, setCircles] = useState<TeamCircleDto[]>([]);
@@ -720,7 +866,11 @@ export default function App() {
   const [veiledTeamOffers, setVeiledTeamOffers] = useState<TeamArrivalOfferDto[]>([]);
 
   // Privacy Veil & Hotkey Prefs
-  const [privacyVeil, setPrivacyVeil] = useState(false);
+  const privacy = useContentPrivacy();
+  const privacyVeil = privacy.hidden;
+  const hiddenHeading = useRef<HTMLHeadingElement>(null);
+  const hideButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [hotkeyPrefs, setHotkeyPrefs] = useState<HotkeyPrefsDto>({
     preset: "standard",
     copied_stack: "Alt+Shift+V",
@@ -733,6 +883,7 @@ export default function App() {
 
   // Detail Stage Interactive State
   const [ocrLensOpen, setOcrLensOpen] = useState(false);
+  const [openImageId, setOpenImageId] = useState<string | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrLiveText, setOcrLiveText] = useState<string | null>(null);
   const [jwtDecodedView, setJwtDecodedView] = useState(false);
@@ -742,8 +893,6 @@ export default function App() {
   const [otpMaskOverride, setOtpMaskOverride] = useState<boolean | null>(null);
   const [editDraft, setEditDraft] = useState<{ itemId: string; text: string; html: string } | null>(null);
   const [editSaving, setEditSaving] = useState(false);
-  const [fullImageSrc, setFullImageSrc] = useState<string | null>(null);
-  const [imageViewerOpen, setImageViewerOpen] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
   const [runningPluginId, setRunningPluginId] = useState<string | null>(null);
 
@@ -764,7 +913,10 @@ export default function App() {
   const [historyDragActive, setHistoryDragActive] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
-  const masterListRef = useRef<HTMLDivElement>(null);
+  const masterScrollRef = useRef<HTMLDivElement>(null);
+  const historySentinelRef = useRef<HTMLDivElement>(null);
+  const pendingScrollAnchorsRef = useRef<ScrollAnchor[]>([]);
+  const historyLoadMoreAutoRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
   const startup = useRef(true);
   const updateCheckedOnBoot = useRef(false);
   const setupCompletedRef = useRef(false);
@@ -774,14 +926,112 @@ export default function App() {
   const statusRequest = useRef(0);
   const transferRequest = useRef(0);
   const appearanceWrites = useRef(Promise.resolve());
-  const savedAppearance = useRef(defaults);
+  const savedAppearance = useRef<Appearance>(appearance);
+  const appearanceDirtyRef = useRef(false);
+  const pendingAppearanceWrites = useRef(0);
+  const appearanceWriteSeq = useRef(0);
   const toastId = useRef(0);
   const toastTimers = useRef(new Map<number, number>());
+  const ctxOcrByIdRef = useRef<Record<string, string>>({});
+  const ctxOcrReqRef = useRef(0);
+  const activeClipIdRef = useRef<string | null>(null);
+  const focusMainItemRef = useRef<(itemId: string) => void>(() => {});
+  const focusMainReqRef = useRef(0);
+  const focusFilterStateRef = useRef<FocusMainItemFiltersState>({
+    query: "",
+    kind: null,
+    smartLens: null,
+    tag: "",
+    pinned: false,
+    originDeviceId: null,
+    spacesEnabled: false,
+    workSafe: false,
+    activeSpace: "personal",
+    splitScope: "clips",
+  });
+  const visibleItemsRef = useRef<PasteItemDto[]>([]);
+  const allItemsRef = useRef<PasteItemDto[]>([]);
 
   setupCompletedRef.current = Boolean(status?.setup_completed);
   privacyVeilRef.current = privacyVeil;
   remoteArrivalsRef.current = Boolean(status?.remote_arrivals);
+  ctxOcrByIdRef.current = ctxOcrById;
   useAppearance(appearance);
+
+  // Fast authoritative appearance hydration + live cross-window sync
+  useEffect(() => {
+    let disposed = false;
+    const applyIncoming = (raw: unknown, isLive: boolean) => {
+      if (disposed || (isLive && pendingAppearanceWrites.current > 0)) return;
+      if (!isLive && appearanceDirtyRef.current) return;
+      if (isLive) {
+        appearanceDirtyRef.current = true;
+        startup.current = false;
+      }
+      const normalized = normalizeAppearance(raw);
+      savedAppearance.current = normalized;
+      writeCachedAppearance(normalized);
+      if (!disposed) {
+        setAppearance(prev =>
+          prev.theme === normalized.theme &&
+          prev.accent === normalized.accent &&
+          prev.density === normalized.density
+            ? prev
+            : normalized,
+        );
+      }
+    };
+
+    const unlistenPromise = api.onAppearanceChanged(next => {
+      applyIncoming(next, true);
+    });
+    void unlistenPromise.catch(() => {});
+
+    void api.getAppearance().then(
+      current => applyIncoming(current, false),
+      () => {},
+    );
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== APPEARANCE_STORAGE_KEY) return;
+      applyIncoming(readCachedAppearance(), true);
+    };
+    window.addEventListener("storage", onStorage);
+
+    return () => {
+      disposed = true;
+      void unlistenPromise.then(unlisten => unlisten(), () => {});
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (privacy.loading || !status?.setup_completed) return;
+    if (privacyVeil) {
+      // Focus the message, never a reveal button that Space or Enter could activate.
+      hiddenHeading.current?.focus();
+      restoreFocus.current = true;
+      for (const timer of toastTimers.current.values()) window.clearTimeout(timer);
+      toastTimers.current.clear();
+      setToasts([]);
+      setDevicesOpen(false);
+      setTeamPopoverOpen(false);
+      setMoreFiltersOpen(false);
+      setHistoryDragActive(false);
+      setSettingsOpen(false);
+      setPairModalOpen(false);
+      setTeamCircleModal(prev => prev.open ? { ...prev, open: false } : prev);
+      setClipCtxMenu(null);
+      setOpenImageId(null);
+      setOcrLensOpen(false);
+      setOcrLiveText(null);
+      setProofModalOpen(false);
+      setDispatchStudioOpen(false);
+      setConfirm(null);
+    } else if (restoreFocus.current) {
+      restoreFocus.current = false;
+      hideButton.current?.focus();
+    }
+  }, [privacyVeil, privacy.loading, status?.setup_completed]);
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
@@ -806,12 +1056,26 @@ export default function App() {
       detail?: string,
       opts?: { arrival?: Arrival; tone?: ToastTone; actionLabel?: string; onAction?: () => void },
     ) => {
+      if (privacyVeilRef.current) return;
       const id = ++toastId.current;
       const tone: ToastTone = opts?.tone ?? "em";
+      const veiled = privacyVeilRef.current;
+      const safeTitle = veiled && opts?.arrival ? "Clip synced (hidden by Privacy Veil)" : title;
+      const safeDetail = veiled ? undefined : detail;
+      const safeActionLabel = veiled ? undefined : opts?.actionLabel;
+      const safeOnAction = veiled ? undefined : opts?.onAction;
       setToasts(prev => {
         const next: Toast[] = [
           ...prev,
-          { id, title, detail, arrival: opts?.arrival, tone, actionLabel: opts?.actionLabel, onAction: opts?.onAction },
+          {
+            id,
+            title: safeTitle,
+            detail: safeDetail,
+            arrival: veiled ? undefined : opts?.arrival,
+            tone,
+            actionLabel: safeActionLabel,
+            onAction: safeOnAction,
+          },
         ];
         if (next.length > 3) {
           for (const dropped of next.slice(0, next.length - 3)) {
@@ -822,12 +1086,41 @@ export default function App() {
         }
         return next;
       });
-      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), opts?.onAction ? 6500 : 3400));
+      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), safeOnAction ? 6500 : 3400));
     },
     [dismissToast],
   );
 
   const refresh = useCallback(() => setVersion(c => c + 1), []);
+
+  const captureLiveScrollAnchor = useCallback(() => {
+    const scrollEl = masterScrollRef.current;
+    if (!scrollEl || scrollEl.scrollTop <= SCROLL_ANCHOR_TOP_EPSILON_PX) {
+      pendingScrollAnchorsRef.current = [];
+      return;
+    }
+    const containerTop = scrollEl.getBoundingClientRect().top;
+    const rowEls = scrollEl.querySelectorAll<HTMLElement>("[data-clip-id]");
+    const rows: VisibleRowRect[] = [];
+    for (const el of rowEls) {
+      const itemId = el.dataset.clipId;
+      if (!itemId) continue;
+      const rect = el.getBoundingClientRect();
+      rows.push({ itemId, top: rect.top, bottom: rect.bottom });
+    }
+    pendingScrollAnchorsRef.current = captureScrollAnchors(
+      scrollEl.scrollTop,
+      containerTop,
+      rows,
+    );
+  }, []);
+
+  const resetMasterScroll = useCallback(() => {
+    pendingScrollAnchorsRef.current = [];
+    if (masterScrollRef.current) {
+      masterScrollRef.current.scrollTop = 0;
+    }
+  }, []);
 
   const effectiveSpaceScope: SpaceScope = spacesState.work_safe ? "work" : activeSpace;
 
@@ -842,7 +1135,131 @@ export default function App() {
     refresh,
     notify: (title, detail) => notify(title, detail),
     confirm: setConfirm,
+    onBeforeLiveUpdate: captureLiveScrollAnchor,
+    onScopeReset: resetMasterScroll,
   });
+
+  historyLoadMoreAutoRef.current = history.loadMoreAuto;
+
+  // WebKit/WebView-safe scroll position restoration on live arrivals/edits while scrolled down
+  useLayoutEffect(() => {
+    const anchors = pendingScrollAnchorsRef.current;
+    if (anchors.length === 0) return;
+    pendingScrollAnchorsRef.current = [];
+    const scrollEl = masterScrollRef.current;
+    if (!scrollEl) return;
+    const containerTop = scrollEl.getBoundingClientRect().top;
+    const restored = computeRestoredScrollTop({
+      anchors,
+      currentScrollTop: scrollEl.scrollTop,
+      containerTop,
+      resolveRowTop: itemId => {
+        const el = document.getElementById(`clip-${itemId}`);
+        return el && scrollEl.contains(el) ? el.getBoundingClientRect().top : null;
+      },
+    });
+    if (restored !== null) {
+      scrollEl.scrollTop = restored;
+    }
+  }, [history.items]);
+
+  // Automatic paging on scroll near bottom, fast scroll, and viewport resize (.master-scroll)
+  useEffect(() => {
+    if (!status?.setup_completed || privacyVeil || splitScope !== "clips") return;
+    const scrollEl = masterScrollRef.current;
+    const sentinelEl = historySentinelRef.current;
+    if (!scrollEl) return;
+
+    const checkBottom = () => {
+      const metrics = {
+        scrollTop: scrollEl.scrollTop,
+        clientHeight: scrollEl.clientHeight,
+        scrollHeight: scrollEl.scrollHeight,
+      };
+      if (isNearBottom(metrics, AUTO_LOAD_THRESHOLD_PX)) {
+        void historyLoadMoreAutoRef.current();
+      }
+    };
+
+    scrollEl.addEventListener("scroll", checkBottom, { passive: true });
+
+    let io: IntersectionObserver | null = null;
+    if (sentinelEl && typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(
+        entries => {
+          if (entries.some(entry => entry.isIntersecting)) {
+            void historyLoadMoreAutoRef.current();
+          }
+        },
+        {
+          root: scrollEl,
+          rootMargin: `0px 0px ${AUTO_LOAD_THRESHOLD_PX}px 0px`,
+          threshold: 0,
+        },
+      );
+      io.observe(sentinelEl);
+    }
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        checkBottom();
+      });
+      ro.observe(scrollEl);
+    }
+
+    return () => {
+      scrollEl.removeEventListener("scroll", checkBottom);
+      io?.disconnect();
+      ro?.disconnect();
+    };
+  }, [status?.setup_completed, privacyVeil, splitScope]);
+
+  // Post-settle short-list auto-fill & fast-scroll continuation check
+  useEffect(() => {
+    if (
+      !status?.setup_completed ||
+      privacyVeil ||
+      splitScope !== "clips" ||
+      history.loading ||
+      history.loadingMore ||
+      history.refreshing ||
+      !history.hasMore ||
+      Boolean(history.loadMoreError) ||
+      history.autoFillPaused
+    ) {
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const scrollEl = masterScrollRef.current;
+      if (!scrollEl) return;
+      const metrics = {
+        scrollTop: scrollEl.scrollTop,
+        clientHeight: scrollEl.clientHeight,
+        scrollHeight: scrollEl.scrollHeight,
+      };
+      if (
+        needsShortListFill(metrics, AUTO_LOAD_THRESHOLD_PX) ||
+        isNearBottom(metrics, AUTO_LOAD_THRESHOLD_PX)
+      ) {
+        void historyLoadMoreAutoRef.current();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    status?.setup_completed,
+    privacyVeil,
+    splitScope,
+    history.scopeKey,
+    history.nextCursor,
+    history.items.length,
+    history.hasMore,
+    history.loading,
+    history.loadingMore,
+    history.refreshing,
+    history.loadMoreError,
+    history.autoFillPaused,
+  ]);
 
   // Load status, transfers, plugins, spaces, team circles, team inbox, hotkeys
   const loadStatus = useCallback(async () => {
@@ -853,9 +1270,22 @@ export default function App() {
       setStatus(current);
       setFailure("");
       if (startup.current) {
-        const initial = { theme: current.theme, accent: current.accent, density: current.density };
-        setAppearance(initial);
-        savedAppearance.current = initial;
+        if (!appearanceDirtyRef.current && pendingAppearanceWrites.current === 0) {
+          const initial = normalizeAppearance({
+            theme: current.theme,
+            accent: current.accent,
+            density: current.density,
+          });
+          savedAppearance.current = initial;
+          writeCachedAppearance(initial);
+          setAppearance(prev =>
+            prev.theme === initial.theme &&
+            prev.accent === initial.accent &&
+            prev.density === initial.density
+              ? prev
+              : initial,
+          );
+        }
         startup.current = false;
       }
     } catch (error) {
@@ -910,6 +1340,7 @@ export default function App() {
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
     void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
+    void api.getPasteStackState().then(setPasteStack, () => {});
     void refreshCircles();
     void refreshTeamInbox();
   }, [refreshCircles, refreshTeamInbox]);
@@ -924,6 +1355,8 @@ export default function App() {
     setCheckingUpdate(true);
     try {
       const info = await api.checkForUpdates(null, interactiveNative);
+      // Native Sparkle owns interactive checks and returns no release metadata.
+      if (interactiveNative && info.native_sparkle_active) return;
       setUpdateInfo(info);
       if (interactiveNative) {
         notify(
@@ -953,14 +1386,104 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (status?.setup_completed && status.auto_check_updates && !updateCheckedOnBoot.current) {
+    if (!status?.setup_completed || !status.auto_check_updates || status.native_sparkle_active) return;
+    if (!updateCheckedOnBoot.current) {
       updateCheckedOnBoot.current = true;
       void checkUpdates(false);
     }
-  }, [status?.setup_completed, status?.auto_check_updates, checkUpdates]);
+    const timer = window.setInterval(() => void checkUpdates(false), 24 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [status?.setup_completed, status?.auto_check_updates, status?.native_sparkle_active, checkUpdates]);
 
-  const setActiveItem = history.setActive;
   copyActionRef.current = history.actions.copy;
+  visibleItemsRef.current = history.items;
+  allItemsRef.current = history.allItems;
+  focusFilterStateRef.current = {
+    query: history.query,
+    kind: history.kind,
+    smartLens: history.smartLens,
+    tag: history.tag,
+    pinned: history.pinned,
+    originDeviceId: deviceFilterId,
+    spacesEnabled: spacesState.enabled,
+    workSafe: spacesState.work_safe,
+    activeSpace: effectiveSpaceScope,
+    splitScope,
+  };
+  focusMainItemRef.current = (rawItemId: string) => {
+    const itemId = rawItemId.trim();
+    if (!itemId) {
+      setSplitScope("clips");
+      return;
+    }
+    const reqSeq = ++focusMainReqRef.current;
+    void (async () => {
+      let targetItem =
+        visibleItemsRef.current.find(it => it.id === itemId) ??
+        allItemsRef.current.find(it => it.id === itemId) ??
+        null;
+      if (!targetItem) {
+        try {
+          targetItem = await api.getItem(itemId);
+        } catch (err) {
+          if (focusMainReqRef.current === reqSeq) {
+            notify(
+              "Couldn't open clip",
+              privacyVeilRef.current ? undefined : String(err),
+              { tone: "error" },
+            );
+          }
+          return;
+        }
+      }
+      if (focusMainReqRef.current !== reqSeq || !targetItem) return;
+
+      const visibleIds = new Set(visibleItemsRef.current.map(it => it.id));
+      const plan = reconcileFocusMainItem(targetItem, focusFilterStateRef.current, visibleIds);
+      if (plan.blockedByWorkSafe) {
+        setPendingFocusItemId(null);
+        notify(
+          plan.reason ?? "Clip is in Personal Space (Work Safe active)",
+          "Disable Work Safe to view Personal clips",
+          { tone: "amb" },
+        );
+        return;
+      }
+
+      if (plan.switchToClipsView) {
+        setSplitScope("clips");
+      }
+      if (plan.nextSpace) {
+        setActiveSpace(plan.nextSpace);
+      }
+      if (plan.clearOriginDeviceId) {
+        setDeviceFilterId(null);
+      }
+      if (plan.clearKind || plan.clearSmartLens || plan.clearPinned) {
+        setContentFilter("all");
+        setMoreFiltersOpen(false);
+      }
+      const filterPatch: Parameters<typeof history.filters>[0] = {};
+      if (plan.clearQuery) filterPatch.query = "";
+      if (plan.clearKind) filterPatch.kind = null;
+      if (plan.clearSmartLens) filterPatch.smartLens = null;
+      if (plan.clearTag) filterPatch.tag = "";
+      if (plan.clearPinned) filterPatch.pinned = false;
+      if (Object.keys(filterPatch).length > 0) {
+        history.filters(filterPatch);
+      }
+
+      if (visibleIds.has(itemId) && !plan.needsFilterReset && !plan.switchToClipsView) {
+        setPendingFocusItemId(null);
+        history.select(itemId);
+        window.requestAnimationFrame(() => {
+          document.getElementById(`clip-${itemId}`)?.scrollIntoView({ block: "nearest" });
+        });
+      } else {
+        setPendingFocusItemId(itemId);
+      }
+    })();
+  };
 
   // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
@@ -994,6 +1517,7 @@ export default function App() {
         }
       }),
       api.onPickerShown(next => {
+        if (privacyVeilRef.current) return;
         if (next === "settings") {
           setSettingsTab("general");
           setSettingsOpen(true);
@@ -1019,6 +1543,7 @@ export default function App() {
       }),
       api.onUpdateProgress(p => setUpdateProgress(p)),
       api.onShowUpdateTab(() => {
+        if (privacyVeilRef.current) return;
         setSettingsTab("updates");
         setSettingsOpen(true);
         void checkUpdates(true);
@@ -1027,16 +1552,20 @@ export default function App() {
       api.onOtpExpired(() => refresh()),
       api.onOtpConfigChanged(cfg => setOtpConfig(cfg)),
       api.onTeamDispatchOpen(({ itemIds }) => {
+        if (privacyVeilRef.current) return;
         setDispatchStagedIds(itemIds);
         setDispatchStudioOpen(true);
       }),
       api.onFocusMainItem(({ itemId }) => {
-        setSplitScope("clips");
-        setActiveItem(itemId);
+        if (privacyVeilRef.current) return;
+        focusMainItemRef.current(itemId);
       }),
       api.onSpacesChanged(st => {
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
+      }),
+      api.onPasteStackChanged(nextStack => {
+        setPasteStack(nextStack);
       }),
       api.onTeamOfferArrival(offer => {
         if (privacyVeilRef.current) {
@@ -1052,7 +1581,7 @@ export default function App() {
       window.clearTimeout(refreshTimer);
       for (const l of stop) void l.then(un => un(), () => {});
     };
-  }, [refresh, checkUpdates, notify, refreshTeamInbox, setActiveItem]);
+  }, [refresh, checkUpdates, notify, refreshTeamInbox]);
 
   // Native OS file drag-and-drop into Main Split captures into clipboard history
   useEffect(() => {
@@ -1060,6 +1589,7 @@ export default function App() {
     let unlisten: (() => void) | null = null;
     void getCurrentWebview()
       .onDragDropEvent(event => {
+        if (privacyVeilRef.current) return;
         const type = event.payload.type;
         if (type === "enter" || type === "over") {
           setHistoryDragActive(setupCompletedRef.current);
@@ -1093,15 +1623,27 @@ export default function App() {
     }
   }, [notify, refresh]);
 
-  const changeAppearance = useCallback((next: Appearance) => {
+  const changeAppearance = useCallback((nextRaw: Appearance) => {
+    const next = normalizeAppearance(nextRaw);
+    const seq = ++appearanceWriteSeq.current;
+    startup.current = false;
+    appearanceDirtyRef.current = true;
+    pendingAppearanceWrites.current += 1;
     setAppearance(next);
+    writeCachedAppearance(next);
     appearanceWrites.current = appearanceWrites.current.then(async () => {
       try {
         await api.setAppearance(next);
         savedAppearance.current = next;
       } catch (error) {
-        setAppearance(cur => (cur === next ? savedAppearance.current : cur));
+        if (seq === appearanceWriteSeq.current) {
+          const fallback = savedAppearance.current;
+          writeCachedAppearance(fallback);
+          setAppearance(fallback);
+        }
         notify("Couldn't save appearance", String(error), { tone: "error" });
+      } finally {
+        pendingAppearanceWrites.current = Math.max(0, pendingAppearanceWrites.current - 1);
       }
     });
   }, [notify]);
@@ -1146,20 +1688,62 @@ export default function App() {
 
   // Reset detail-stage local state when active item changes
   const selectedItem = history.activeItem ?? null;
+  const visibleImageId = useRef<string | undefined>(undefined);
+  visibleImageId.current = privacyVeil ? undefined : selectedItem?.id;
+
+  const syncToDevice = async (itemId: string, peer: PeerDto) => {
+    try {
+      const confirmed = await api.syncClipToPeer(itemId, peer.device_id);
+      notify(
+        confirmed ? `Confirmed by ${peer.device_name}` : `Waiting for ${peer.device_name}`,
+        confirmed ? "Clip revision acknowledged" : "UniSync retries unconfirmed clips automatically",
+        { tone: confirmed ? "em" : "amb" },
+      );
+      refresh();
+    } catch (error) {
+      notify("Could not sync clip", String(error), { tone: "error" });
+    }
+  };
   useEffect(() => {
     setOcrLensOpen(false);
     setOcrLiveText(null);
     setJwtDecodedView(false);
     setRichPlainView(false);
-    setEditDraft(null);
+    setEditDraft(prev => (prev && prev.itemId === selectedItem?.id ? prev : null));
     setOtpMaskOverride(null);
-    setFullImageSrc(null);
-    setImageViewerOpen(false);
   }, [selectedItem?.id]);
+
+  activeClipIdRef.current = selectedItem?.id ?? null;
+
+  // Complete deferred `Open in main window` selection once reconciled filters expose the item
+  useEffect(() => {
+    if (!pendingFocusItemId || splitScope !== "clips") return;
+    const found = history.items.find(it => it.id === pendingFocusItemId);
+    if (!found) return;
+    if (spacesState.enabled && spacesState.work_safe && resolveClipSpace(found) !== "work") {
+      setPendingFocusItemId(null);
+      return;
+    }
+    const targetId = pendingFocusItemId;
+    setPendingFocusItemId(null);
+    history.select(targetId);
+    window.requestAnimationFrame(() => {
+      document.getElementById(`clip-${targetId}`)?.scrollIntoView({ block: "nearest" });
+    });
+  }, [pendingFocusItemId, splitScope, history.items, history.select, spacesState.enabled, spacesState.work_safe]);
+
+  useEffect(() => {
+    if (!pendingFocusItemId) return;
+    const timer = window.setTimeout(() => {
+      setPendingFocusItemId(current => (current === pendingFocusItemId ? null : current));
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [pendingFocusItemId]);
 
   // Open Team Dispatch Studio with explicit staged IDs (CD-01, CD-11)
   const openDispatchWithIds = useCallback(
     (ids: string[]) => {
+      if (privacyVeilRef.current) return;
       if (circles.length === 0) {
         setTeamCircleModal({ open: true, tab: "create" });
         notify("Create or join a LAN Team Circle first", "Your selection is preserved once connected", { tone: "cyan" });
@@ -1248,11 +1832,40 @@ export default function App() {
     setActiveSpace(prev => (prev === "personal" ? "work" : prev === "work" ? "both" : "personal"));
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
+  function hideContent() {
+    if (privacy.saving) return;
+    privacyVeilRef.current = true;
+    void privacy.change(true);
+  }
+
+  useEffect(() => {
+    if (!privacyVeil && veiledTeamOffers.length > 0) {
+      setVeiledTeamOffers([]);
+      void refreshTeamInbox();
+    }
+  }, [privacyVeil, veiledTeamOffers.length, refreshTeamInbox]);
+
   // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
+  // The keyed preview owns the download. Consume the menu request in this
+  // render cycle so revisiting the same item cannot reopen its viewer.
+  useEffect(() => {
+    if (openImageId) setOpenImageId(null);
+  }, [openImageId]);
+
+  const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
+  const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
+  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
-    if (!status?.setup_completed || event.isComposing) return;
-    if (settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || confirm) {
+    if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
+    if (isPrivacyShortcut(event, IS_MAC)) {
+      event.preventDefault();
+      hideContent();
+      return;
+    }
+
+    if (clipCtxMenu) return;
+    if (hasBlockingModal || document.querySelector("[data-image-viewer]")) {
       return;
     }
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -1334,13 +1947,69 @@ export default function App() {
 
     if (splitScope !== "clips") return;
 
-    // Arrow Up/Down navigation (+ Shift range selection)
+    // Keyboard context menu invocation (Shift+F10 / ContextMenu)
+    if (!privacyVeil && !isEditableContextTarget(event.target) && isContextMenuKeyboardShortcut(event)) {
+      event.preventDefault();
+      const focusedId = resolveFocusedClipId(event.target, document.activeElement);
+      const ctxTarget = resolveContextMenuTarget({
+        focusedId,
+        activeId: selectedItem?.id ?? null,
+        selectedIds: history.multi,
+        visibleItems: history.items,
+        trigger: "keyboard",
+      });
+      if (!ctxTarget) return;
+      const rowEl = document.getElementById(`clip-${ctxTarget.primaryItem.id}`);
+      const focusedEl =
+        event.target instanceof HTMLElement && rowEl?.contains(event.target)
+          ? event.target
+          : document.activeElement instanceof HTMLElement && rowEl?.contains(document.activeElement)
+            ? document.activeElement
+            : rowEl;
+      const anchor = rowEl
+        ? anchorFromElementRect(rowEl.getBoundingClientRect())
+        : masterScrollRef.current
+          ? anchorFromElementRect(masterScrollRef.current.getBoundingClientRect())
+          : anchorFromPointer(160, 140);
+      setDevicesOpen(false);
+      setTeamPopoverOpen(false);
+      setMoreFiltersOpen(false);
+      setClipCtxMenu({
+        mode: ctxTarget.mode,
+        targetIds: ctxTarget.items.map(it => it.id),
+        primaryId: ctxTarget.primaryItem.id,
+        anchor,
+        trigger: "keyboard",
+        restoreFocusEl: focusedEl,
+      });
+      return;
+    }
+
+    // Arrow Up/Down navigation (+ Shift range selection, scroll-into-view, near-end prefetch)
     if ((!inInput || inSearch) && (key === "arrowup" || key === "arrowdown")) {
       event.preventDefault();
+      if (history.items.length === 0) return;
       const idx = history.items.findIndex(i => i.id === selectedItem?.id);
-      const next = history.items[Math.min(Math.max(idx + (key === "arrowup" ? -1 : 1), 0), history.items.length - 1)];
+      const baseIdx = idx >= 0 ? idx : 0;
+      const nextIdx = Math.min(Math.max(baseIdx + (key === "arrowup" ? -1 : 1), 0), history.items.length - 1);
+      const next = history.items[nextIdx];
       if (next) {
         history.select(next.id, event.shiftKey ? "range" : undefined);
+        if (!inSearch && masterScrollRef.current?.contains(document.activeElement)) {
+          window.requestAnimationFrame(() => {
+            document.getElementById(`clip-${next.id}`)?.focus({ preventScroll: false });
+          });
+        } else {
+          window.requestAnimationFrame(() => {
+            document.getElementById(`clip-${next.id}`)?.scrollIntoView({ block: "nearest" });
+          });
+        }
+        if (
+          key === "arrowdown" &&
+          shouldPrefetchForKeyboard(nextIdx, history.items.length, history.hasMore)
+        ) {
+          void history.loadMoreAuto();
+        }
       }
       return;
     }
@@ -1374,6 +2043,7 @@ export default function App() {
     }
 
     if (key === "enter") {
+      if (target?.closest('button, a[href], [role="button"], [role="menuitem"]')) return;
       event.preventDefault();
       history.actions.copy(selectedItem, event.shiftKey, false);
     } else if ((mod && key === "p") || (!mod && key === "p")) {
@@ -1429,20 +2099,32 @@ export default function App() {
     };
   }, [windowWidth, activeOtpCount]);
 
-  // Group clips chronologically for Master Stream
-  const groupedItems = useMemo(() => {
-    const order = ["Pinned", "Today", "Yesterday", "Earlier"] as const;
-    const buckets = new Map<string, PasteItemDto[]>();
-    for (const item of history.items) {
-      const label = historySectionFor(item, history.now);
-      const arr = buckets.get(label) ?? [];
-      arr.push(item);
-      buckets.set(label, arr);
-    }
-    return order
-      .map(label => ({ label, items: buckets.get(label) ?? [] }))
-      .filter(g => g.items.length > 0);
-  }, [history.items, history.now]);
+  // Group clips chronologically for Master Stream with truthful truncated-tail counts
+  const groupedItems = history.groups;
+
+  const selectedIdSet = useMemo(() => new Set(history.multi), [history.multi]);
+
+  const historyFooterView = useMemo(
+    () =>
+      getHistoryFooterView({
+        visibleCount: history.items.length,
+        totalCount: history.totalCount,
+        hasMore: history.hasMore,
+        loadingInitial: history.loading,
+        loadingMore: history.loadingMore,
+        loadMoreError: history.loadMoreError || null,
+        autoFillPaused: history.autoFillPaused,
+      }),
+    [
+      history.items.length,
+      history.totalCount,
+      history.hasMore,
+      history.loading,
+      history.loadingMore,
+      history.loadMoreError,
+      history.autoFillPaused,
+    ],
+  );
 
   // Device fleet for Blip-style Devices ▾ popover
   const sortedPeers = useMemo(() => sortCirclePeers(status?.peers ?? []), [status?.peers]);
@@ -1491,8 +2173,20 @@ export default function App() {
     [selectedItem],
   );
   const selectedJwt = useMemo(() => {
-    const ent = selectedItem?.detected_entities?.find(e => e.kind === "jwt");
-    return ent ? parseJwtEntity(ent) : null;
+    if (!selectedItem || selectedItem.otp_info) return null;
+    const ent = selectedItem.detected_entities?.find(e => e.kind === "jwt");
+    if (ent) return parseJwtEntity(ent);
+    const trimmed = selectedItem.preview_text.trim();
+    if (/^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(trimmed)) {
+      return parseJwtEntity({
+        kind: "jwt",
+        value: trimmed,
+        label: "JWT",
+        action_url: null,
+        metadata: null,
+      });
+    }
+    return null;
   }, [selectedItem]);
   const selectedJson = useMemo(
     () => (selectedItem && !selectedItem.otp_info ? inspectJsonText(selectedItem.preview_text) : null),
@@ -1520,13 +2214,445 @@ export default function App() {
     [circles, activeCircleId],
   );
 
+  // Main Split Clip Context Menu resolution, auto-close, declarative builder & action dispatch
+  const resolvedCtxTarget = useMemo(() => {
+    if (!clipCtxMenu) return null;
+    const byId = new Map(history.items.map(item => [item.id, item]));
+    const liveItems = clipCtxMenu.targetIds
+      .map(id => byId.get(id))
+      .filter((item): item is PasteItemDto => Boolean(item));
+    if (liveItems.length !== clipCtxMenu.targetIds.length || liveItems.length === 0) {
+      return null;
+    }
+    if (clipCtxMenu.mode === "multi" && liveItems.length < 2) {
+      return null;
+    }
+    const primaryItem = byId.get(clipCtxMenu.primaryId) ?? liveItems[0];
+    if (!primaryItem) return null;
+    return {
+      mode: clipCtxMenu.mode,
+      items: liveItems,
+      primaryItem,
+    };
+  }, [clipCtxMenu, history.items]);
+
+  useEffect(() => {
+    if (!clipCtxMenu) return;
+    if (privacyVeil || hasBlockingModal || splitScope !== "clips" || !resolvedCtxTarget) {
+      setClipCtxMenu(null);
+    }
+  }, [clipCtxMenu, privacyVeil, hasBlockingModal, splitScope, resolvedCtxTarget]);
+
+  const ctxMenuHeader = useMemo(
+    () => (resolvedCtxTarget ? getSafeContextMenuHeader(resolvedCtxTarget.items) : null),
+    [resolvedCtxTarget],
+  );
+
+  const ctxMenuSections = useMemo(() => {
+    if (!resolvedCtxTarget) return [];
+    const primary = resolvedCtxTarget.primaryItem;
+    const cachedOcr = ctxOcrById[primary.id];
+    const menuPrimary = cachedOcr && !primary.ocr_text ? { ...primary, ocr_text: cachedOcr } : primary;
+    const isPrimarySelected = selectedItem?.id === primary.id;
+    return buildClipContextMenuSections({
+      mode: resolvedCtxTarget.mode,
+      items: resolvedCtxTarget.items,
+      primaryItem: menuPrimary,
+      surface: "main",
+      capabilities: {
+        nativeClipboard: Boolean(status?.native_clipboard),
+        canAutoPaste: Boolean(status?.native_clipboard),
+        canToggleOtpMask: true,
+        otpMasked: isPrimarySelected
+          ? (otpMaskOverride ?? otpConfig.mask_by_default)
+          : otpConfig.mask_by_default,
+        canImageViewer: true,
+        canOcr: true,
+        canKeepOffline: true,
+        canOpenFile: true,
+        canDownloadFile: true,
+        canToggleJwtDecode: true,
+        jwtDecoded: Boolean(isPrimarySelected && jwtDecodedView),
+        canTogglePlainDiff: true,
+        richPlainView: Boolean(isPrimarySelected && richPlainView),
+        canEdit: true,
+        canPasteStack: true,
+        inPasteStack: Boolean(pasteStack?.items.some(i => i.item_id === primary.id)),
+        canSequentialPaste: Boolean(status?.native_clipboard),
+        spacesEnabled: spacesState.enabled,
+        workSafe: spacesState.work_safe,
+        canQuickLook: false,
+        canOpenInMain: false,
+        canDeliveryProof: true,
+        canSelectToggle: true,
+        isSelected: history.multi.includes(primary.id),
+        canTeamDispatch: true,
+        canClearSelection: history.multi.length > 0,
+        canOpenActionUrl: true,
+        isMac: IS_MAC,
+      },
+    });
+  }, [
+    resolvedCtxTarget,
+    ctxOcrById,
+    selectedItem?.id,
+    status?.native_clipboard,
+    otpMaskOverride,
+    otpConfig.mask_by_default,
+    jwtDecodedView,
+    richPlainView,
+    pasteStack,
+    spacesState.enabled,
+    spacesState.work_safe,
+    history.multi,
+  ]);
+
+  const closeClipCtxMenu = useCallback(() => {
+    setClipCtxMenu(null);
+  }, []);
+
+  const handleMainContextMenuSelect = useCallback((entry: ContextMenuEntry<ClipContextActionId>) => {
+    if (!resolvedCtxTarget) return;
+    const item = resolvedCtxTarget.primaryItem;
+    const targetItems = resolvedCtxTarget.items;
+
+    switch (entry.id) {
+      // Single OTP
+      case "paste-otp":
+        history.actions.pasteOtp?.(item);
+        break;
+      case "copy-otp":
+        history.actions.copyOtp?.(item);
+        break;
+      case "toggle-otp-mask":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setOtpMaskOverride(prev => !(prev ?? otpConfig.mask_by_default));
+        break;
+      case "burn-otp":
+        history.actions.burnOtp?.(item);
+        break;
+      case "dismiss-otp":
+        history.actions.dismissOtp?.(item, false);
+        break;
+      case "dismiss-otp-suppress":
+        history.actions.dismissOtp?.(item, true);
+        break;
+
+      // Single non-OTP Copy / Paste
+      case "copy":
+        history.actions.copy(item, false, false);
+        break;
+      case "auto-paste":
+        history.actions.copy(item, false, true);
+        break;
+      case "copy-plain":
+        history.actions.copy(item, true, false);
+        break;
+      case "paste-plain":
+        history.actions.copy(item, true, true);
+        break;
+
+      // Single type-specific smart actions
+      case "open-link":
+        void api.openLink(item.id).catch(err =>
+          notify("Couldn't open link", String(err), { tone: "error" }),
+        );
+        break;
+      case "copy-clean-url": {
+        const clean = entry.meta?.copyValue ?? stripTrackingParams(item.preview_text).cleanUrl;
+        copyValue(clean, (t, d) => notify(t, d), "Clean link copied");
+        break;
+      }
+      case "copy-markdown-link":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Markdown link copied");
+        }
+        break;
+      case "view-image":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setOpenImageId(item.id);
+        break;
+      case "run-ocr": {
+        const targetId = item.id;
+        const reqSeq = ++ctxOcrReqRef.current;
+        if (selectedItem?.id !== targetId) {
+          history.select(targetId);
+          activeClipIdRef.current = targetId;
+        }
+        void (async () => {
+          setOcrBusy(true);
+          try {
+            const text = await api.runOcr(targetId, false);
+            if (text) {
+              ctxOcrByIdRef.current = { ...ctxOcrByIdRef.current, [targetId]: text };
+              setCtxOcrById(prev => ({ ...prev, [targetId]: text }));
+            }
+            if (ctxOcrReqRef.current === reqSeq && activeClipIdRef.current === targetId && visibleImageId.current === targetId) {
+              setOcrLiveText(text || "No text detected.");
+              setOcrLensOpen(true);
+            }
+            notify(text ? "Text extracted (OCR)" : "No text detected");
+            refresh();
+          } catch (err) {
+            if (ctxOcrReqRef.current === reqSeq) {
+              notify("OCR failed", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
+            }
+          } finally {
+            if (ctxOcrReqRef.current === reqSeq) {
+              setOcrBusy(false);
+            }
+          }
+        })();
+        break;
+      }
+      case "copy-ocr": {
+        const ocrText = ctxOcrByIdRef.current[item.id] ?? ctxOcrById[item.id] ?? item.ocr_text;
+        if (ocrText) {
+          copyValue(ocrText, (t, d) => notify(t, d), "Extracted text copied");
+        }
+        break;
+      }
+      case "keep-offline":
+        void run(async () => {
+          const updated = await api.keepClipboardItemOffline(item.id);
+          if (updated) history.actions.patchItem?.(updated);
+        }, "Kept offline");
+        break;
+      case "open-file":
+        void run(() => api.fileItemAction(item.id, "open"));
+        break;
+      case "download-file":
+        void (async () => {
+          try {
+            const savedPath = await api.fileItemAction(item.id, "download");
+            const veiled = privacyVeilRef.current;
+            notify(
+              "Saved to Downloads",
+              veiled ? undefined : savedPath || undefined,
+              !veiled && savedPath
+                ? {
+                    actionLabel: IS_MAC ? "Reveal in Finder" : "Show file",
+                    onAction: () => {
+                      void api.revealPath(savedPath).catch(err =>
+                        notify("Couldn't reveal file", privacyVeilRef.current ? undefined : String(err), { tone: "error" }),
+                      );
+                    },
+                  }
+                : undefined,
+            );
+            refresh();
+          } catch (err) {
+            notify("Couldn't download file", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "copy-color-hex":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied HEX");
+        }
+        break;
+      case "copy-color-rgb":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied RGB");
+        }
+        break;
+      case "copy-color-oklch":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied OKLCH");
+        }
+        break;
+      case "copy-json-pretty":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Formatted JSON copied");
+        }
+        break;
+      case "copy-json-minify":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Minified JSON copied");
+        }
+        break;
+      case "toggle-jwt-decode":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setJwtDecodedView(v => !v);
+        break;
+      case "copy-jwt-claims":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "JWT claims copied");
+        }
+        break;
+      case "copy-code-fence":
+        if (entry.meta?.copyValue) {
+          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Markdown fence copied");
+        }
+        break;
+      case "open-entity-action":
+        if (entry.meta?.actionUrl) {
+          history.actions.openActionUrl?.(entry.meta.actionUrl);
+        }
+        break;
+      case "toggle-plain-diff":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setRichPlainView(v => !v);
+        break;
+      case "edit-text":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        else history.setActive(item.id);
+        setEditDraft({
+          itemId: item.id,
+          text: item.preview_text,
+          html: item.html_content ?? "",
+        });
+        break;
+
+      // Single organize & workflow
+      case "toggle-pin":
+        history.actions.pin(item);
+        break;
+      case "toggle-paste-stack":
+        void (async () => {
+          try {
+            const currentStack = pasteStack ?? (await api.getPasteStackState().catch(() => null));
+            const inStack = Boolean(currentStack?.items.some(i => i.item_id === item.id));
+            const next = inStack
+              ? await api.dequeuePasteStack(item.id)
+              : await api.enqueuePasteStack(item.id, {
+                  preview_text: item.preview_text,
+                  primary_type: item.primary_type,
+                  origin_device_name: item.origin_device_name,
+                  is_otp: Boolean(item.otp_info),
+                  expires_at_ms: item.expires_at_ms ?? null,
+                });
+            setPasteStack(next);
+            notify(inStack ? "Removed from Paste Stack" : "Added to Paste Stack");
+          } catch (err) {
+            notify("Couldn't update Paste Stack", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "move-space-work":
+        void moveClipSpace(item, "work");
+        break;
+      case "move-space-personal":
+        if (!spacesState.work_safe) {
+          void moveClipSpace(item, "personal");
+        }
+        break;
+      case "bridge-space-once":
+        if (!spacesState.work_safe) {
+          void bridgeClipOnce(item);
+        }
+        break;
+      case "quick-look":
+      case "open-in-main":
+        break;
+      case "delivery-proof":
+        if (selectedItem?.id !== item.id) history.select(item.id);
+        setProofModalOpen(true);
+        break;
+      case "toggle-select":
+        history.toggle(item.id, true);
+        break;
+      case "team-dispatch":
+        openDispatchWithIds([item.id]);
+        break;
+
+      // Single destructive
+      case "remove":
+        history.actions.remove([item]);
+        break;
+
+      // Multi-selection batch actions
+      case "load-paste-stack":
+        void history.loadSelectedToStack(targetItems.map(it => it.id));
+        break;
+      case "paste-sequential":
+        void (async () => {
+          try {
+            await api.pasteSequential(targetItems.map(it => it.id), false);
+            notify(`Pasting ${targetItems.length} clips sequentially`);
+          } catch (err) {
+            notify("Couldn't paste sequentially", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "batch-pin":
+        void history.setPinnedBatch(targetItems, true);
+        break;
+      case "batch-unpin":
+        void history.setPinnedBatch(targetItems, false);
+        break;
+      case "batch-move-work":
+        void (async () => {
+          try {
+            const toMove = targetItems.filter(it => (it.space_id ?? resolveClipSpace(it)) !== "work");
+            for (const it of toMove) {
+              await api.setClipSpace(it.id, "work");
+              history.actions.patchItem?.({ ...it, space_id: "work" });
+            }
+            notify(`Moved ${toMove.length || targetItems.length} clips to Work Space`, undefined, { tone: "info" });
+            history.clearSelection();
+            refresh();
+          } catch (err) {
+            notify("Couldn't move clips to Work Space", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "batch-move-personal":
+        if (spacesState.work_safe) break;
+        void (async () => {
+          try {
+            const toMove = targetItems.filter(it => (it.space_id ?? resolveClipSpace(it)) !== "personal");
+            for (const it of toMove) {
+              await api.setClipSpace(it.id, "personal");
+              history.actions.patchItem?.({ ...it, space_id: "personal" });
+            }
+            notify(`Moved ${toMove.length || targetItems.length} clips to Personal Space`, undefined, { tone: "em" });
+            history.clearSelection();
+            refresh();
+          } catch (err) {
+            notify("Couldn't move clips to Personal Space", String(err), { tone: "error" });
+          }
+        })();
+        break;
+      case "batch-team-dispatch":
+        openDispatchWithIds(targetItems.map(it => it.id));
+        break;
+      case "clear-selection":
+        history.clearSelection();
+        break;
+      case "batch-remove":
+        history.actions.remove(targetItems);
+        break;
+      default: {
+        const _exhaustive: never = entry.id;
+        void _exhaustive;
+      }
+    }
+  }, [
+    resolvedCtxTarget,
+    history,
+    selectedItem?.id,
+    otpConfig.mask_by_default,
+    notify,
+    ocrBusy,
+    ocrLiveText,
+    ctxOcrById,
+    refresh,
+    run,
+    pasteStack,
+    moveClipSpace,
+    spacesState.work_safe,
+    bridgeClipOnce,
+    openDispatchWithIds,
+  ]);
+
   // Startup / Failure Splash
   if (!status) {
     return (
       <div className="aether-app">
         <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
           <main className="welcome-stage">
-            <div className="prism-monolith"><BrandPrismMark size={48} /></div>
+            <div className="prism-monolith" aria-hidden="true"><Brand size={48} /></div>
             <h1 className="prism-title" style={{ fontSize: 22 }}>UniSync</h1>
             <p style={{ fontSize: 12, color: "var(--ink-2)" }} role="status">
               {failure ? "Couldn't connect to local UniSync engine" : "Opening encrypted vault…"}
@@ -1580,6 +2706,46 @@ export default function App() {
     );
   }
 
+  // Replace the entire interactive shell, including popovers, dialogs and toasts.
+  if (privacyVeil) {
+    if (privacy.loading) return null;
+    const showContent = () => void privacy.change(false);
+    return (
+      <div className="aether-app">
+        <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
+          <header className="top-bar">
+            <div className="brand"><Brand size={20} /> UniSync</div>
+          </header>
+          <main className="veil-stage">
+            <div className="veil-card" id="privacyVeilCard">
+              <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
+              <h1 ref={hiddenHeading} tabIndex={-1} style={{ fontSize: 16, fontWeight: 630 }}>Content hidden</h1>
+              {privacy.failed ? (
+                <div role="alert">
+                  {privacy.failed === "show" ? "Couldn’t show content. Your clips are still hidden."
+                    : privacy.failed === "read" ? "Couldn’t check privacy settings. Content is hidden here."
+                    : "Couldn’t confirm privacy in other windows."}
+                  <button type="button" className="btn sm" disabled={privacy.saving} onClick={privacy.retry}>Retry</button>
+                </div>
+              ) : (
+                <p role="status" style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
+                  Clipboard history, previews and codes are hidden across UniSync. Capture and sync settings stay the same.
+                </p>
+              )}
+              {veiledTeamOffers.length > 0 && (
+                <span>{veiledTeamOffers.length} Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting</span>
+              )}
+              <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving || privacy.failed === "read"} onToggle={showContent} className="btn pri" />
+            </div>
+          </main>
+          <footer className="bottom-bar" style={{ justifyContent: "flex-end" }}>
+            <PrivacyToggle hidden isMac={IS_MAC} disabled={privacy.saving || privacy.failed === "read"} onToggle={showContent} />
+          </footer>
+        </div>
+      </div>
+    );
+  }
+
   const pendingIncomingTransfers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
   const overflowFilterActive = overflowChips.some(c => c.id === contentFilter);
   const selectedSpaceId: SpaceId = selectedItem ? selectedItem.space_id ?? resolveClipSpace(selectedItem) : "personal";
@@ -1613,8 +2779,8 @@ export default function App() {
         <header className="top-bar">
           <div className="top-left">
             <div className="brand">
-              <BrandPrismMark size={20} />
-              <span className="hide-sm">UniSync</span>
+              <Brand size={20} />
+              <span className="brand-wordmark">UniSync</span>
             </div>
 
             {showScopeBar && (
@@ -1771,58 +2937,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* =================================================================
-            PRIVACY VEIL STAGE (CD-15 Edge Case B: Hard-Suppresses Previews)
-            ================================================================= */}
-        {privacyVeil ? (
-          <div className="veil-stage">
-            <div className="veil-card" id="privacyVeilCard">
-              <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
-              <span className="caps" style={{ color: "var(--sig-amber)" }}>Privacy Veil Engaged</span>
-              <div style={{ fontSize: 16, fontWeight: 630 }}>Clipboard &amp; Arrivals Optically Shielded</div>
-              <p style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>
-                Safe for screen sharing and presentations. Clip history, thumbnails, filenames, and rich Team Arrival Blades are hard-suppressed while Veil is ON.
-              </p>
-              {veiledTeamOffers.length > 0 && (
-                <div
-                  style={{
-                    width: "100%",
-                    padding: "8px 11px",
-                    borderRadius: 10,
-                    background: "var(--sig-cyan-sub)",
-                    border: "1px solid var(--sig-cyan-bdr)",
-                    color: "var(--sig-cyan)",
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 6,
-                  }}
-                >
-                  <TeamDiamondMark size={9} />
-                  <span>
-                    {veiledTeamOffers.length} shielded Team {veiledTeamOffers.length === 1 ? "arrival" : "arrivals"} waiting · Unveil to review
-                  </span>
-                </div>
-              )}
-              <button
-                type="button"
-                className="btn pri"
-                style={{ marginTop: 4 }}
-                onClick={() => {
-                  setPrivacyVeil(false);
-                  if (veiledTeamOffers.length > 0) {
-                    setVeiledTeamOffers([]);
-                    void refreshTeamInbox();
-                  }
-                }}
-              >
-                Unveil &amp; Resume Live View
-              </button>
-            </div>
-          </div>
-        ) : splitScope === "team-inbox" ? (
+        {splitScope === "team-inbox" ? (
           /* ===============================================================
              ISOLATED TEAM INBOX VIEW (CD-14)
              =============================================================== */
@@ -1830,6 +2945,7 @@ export default function App() {
             bundles={teamInbox}
             spacesEnabled={spacesState.enabled}
             defaultPromoteSpace={effectiveSpaceScope === "work" ? "work" : "personal"}
+            privacyVeil={privacyVeil}
             onRefreshInbox={refreshTeamInbox}
             onRefreshHistory={refresh}
             onBackToMyClips={() => setSplitScope("clips")}
@@ -1930,9 +3046,13 @@ export default function App() {
             <div className="split-layout">
               {/* LEFT: MASTER STREAM (274–332px) */}
               <aside
-                ref={masterListRef}
                 className={`master-pane ${history.multi.length > 0 ? "has-selection" : ""}`}
                 aria-label="Clipboard history list"
+                onContextMenu={e => {
+                  if (!isEditableContextTarget(e.target)) {
+                    e.preventDefault();
+                  }
+                }}
               >
                 {historyDragActive && (
                   <div
@@ -1940,9 +3060,9 @@ export default function App() {
                       margin: "8px 8px 0",
                       padding: "8px 10px",
                       borderRadius: 10,
-                      background: "var(--sig-em-sub)",
-                      border: "1px dashed var(--sig-em-bdr)",
-                      color: "var(--sig-em)",
+                      background: "var(--us-accent-subtle)",
+                      border: "1px dashed var(--us-accent-border)",
+                      color: "var(--us-accent-fg)",
                       fontSize: 11,
                       fontWeight: 600,
                       display: "flex",
@@ -1954,16 +3074,23 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="master-scroll">
+                <div ref={masterScrollRef} className="master-scroll">
                   {history.loading ? (
                     <div style={{ padding: "28px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
                       Loading encrypted clips…
                     </div>
                   ) : history.listError ? (
-                    <div style={{ padding: "20px 12px", textAlign: "center", color: "var(--sig-rose)", fontSize: 11.5 }}>
-                      {history.listError}
+                    <div className="history-initial-error" role="alert" data-paging-state="initial-error">
+                      <AlertTriangleIcon size={16} color="var(--sig-rose)" aria-hidden="true" />
+                      <span>Couldn&apos;t load clipboard history</span>
+                      <small className="mono" style={{ color: "var(--ink-3)", wordBreak: "break-word" }}>
+                        {history.listError}
+                      </small>
+                      <button type="button" className="btn xs rose" onClick={history.retry}>
+                        <RefreshIcon size={11} aria-hidden="true" /> Retry
+                      </button>
                     </div>
-                  ) : history.items.length === 0 ? (
+                  ) : history.items.length === 0 && !history.hasMore && !history.loadMoreError ? (
                     <div style={{ padding: "32px 14px", textAlign: "center", color: "var(--ink-3)", fontSize: 12, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
                       <span>
                         {history.query
@@ -1988,24 +3115,27 @@ export default function App() {
                     groupedItems.map((group, gIdx) => (
                       <div key={group.label}>
                         <div className="group-lbl">
-                          <span>
-                            {group.label} · <span className="mono">{group.items.length}</span>
+                          <span title={group.mayHaveMore ? "More older clips load automatically as you scroll" : undefined}>
+                            {group.label} · <span className="mono">{group.countLabel}</span>
                           </span>
                           {gIdx === 0 && history.items.length > 0 && (
                             <button
                               type="button"
-                              className="btn xs cyan"
+                              className="btn xs accent"
                               onClick={() => history.selectAllVisible(history.items)}
                             >
-                              {history.multi.length === history.items.length
-                                ? `Clear ${history.items.length}`
-                                : `Select ${history.items.length}`}
+                              {formatSelectToggleLabel({
+                                visibleCount: history.items.length,
+                                allVisibleSelected: history.allVisibleSelected,
+                                hasMore: history.hasMore,
+                                variant: "header",
+                              })}
                             </button>
                           )}
                         </div>
                         {group.items.map(item => {
                           const isActive = selectedItem?.id === item.id;
-                          const isChecked = history.multi.includes(item.id);
+                          const isChecked = selectedIdSet.has(item.id);
                           const itemSpace: SpaceId = item.space_id ?? resolveClipSpace(item);
                           const isWork = spacesState.enabled && itemSpace === "work";
                           const isSensitive =
@@ -2014,19 +3144,24 @@ export default function App() {
                           const receipt = status
                             ? computeDeliveryReceipt(item, status.peers, status.clipboard_download_policy)
                             : null;
+                          const isCtxTarget = clipCtxMenu?.primaryId === item.id;
                           return (
                             <div
                               key={item.id}
                               id={`clip-${item.id}`}
+                              data-clip-id={item.id}
+                              tabIndex={isActive ? 0 : -1}
                               className={[
                                 "list-row",
                                 isActive ? (isWork ? "on work-on" : "on") : "",
                                 isChecked ? "checked" : "",
+                                isCtxTarget ? "ctx-target" : "",
                               ]
                                 .filter(Boolean)
                                 .join(" ")}
                               onClick={e => {
-                                if (e.metaKey || e.ctrlKey) {
+                                if (isMacCtrlContextClick(e)) return;
+                                if (isMultiSelectModifier(e)) {
                                   history.select(item.id, "toggle");
                                 } else if (e.shiftKey) {
                                   history.select(item.id, "range");
@@ -2034,13 +3169,41 @@ export default function App() {
                                   history.select(item.id);
                                 }
                               }}
-                              onDoubleClick={() => history.actions.copy(item, false, false)}
+                              onDoubleClick={e => {
+                                if (isMacCtrlContextClick(e)) return;
+                                history.actions.copy(item, false, false);
+                              }}
+                              onContextMenu={e => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (privacyVeil) return;
+                                const target = resolveContextMenuTarget({
+                                  clickedId: item.id,
+                                  activeId: selectedItem?.id ?? null,
+                                  selectedIds: history.multi,
+                                  visibleItems: history.items,
+                                  trigger: "pointer",
+                                });
+                                if (!target) return;
+                                setDevicesOpen(false);
+                                setTeamPopoverOpen(false);
+                                setMoreFiltersOpen(false);
+                                setClipCtxMenu({
+                                  mode: target.mode,
+                                  targetIds: target.items.map(it => it.id),
+                                  primaryId: target.primaryItem.id,
+                                  anchor: anchorFromPointer(e.clientX, e.clientY),
+                                  trigger: "pointer",
+                                  restoreFocusEl: e.currentTarget,
+                                });
+                              }}
                             >
                               <button
                                 type="button"
                                 className={`row-chk ${isChecked ? "on" : ""}`}
                                 aria-label={`Select ${clipDisplayTitle(item)}`}
                                 onClick={e => {
+                                  if (isMacCtrlContextClick(e)) return;
                                   e.stopPropagation();
                                   history.toggle(item.id);
                                 }}
@@ -2056,7 +3219,7 @@ export default function App() {
                                   )}
                                   {item.is_pinned && <PinIcon size={10} active color="var(--ink-3)" />}
                                 </div>
-                                <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)", marginTop: 1, display: "flex", alignItems: "center", gap: 4 }}>
+                                <div className="mono trunc" style={{ fontSize: 9.5, color: isActive || isChecked ? "var(--ink-2)" : "var(--ink-3)", marginTop: 1, display: "flex", alignItems: "center", gap: 4 }}>
                                   {spacesState.enabled && effectiveSpaceScope === "both" && (
                                     <span className={`dot ${itemSpace === "work" ? "work" : ""}`} style={{ width: 5, height: 5, boxShadow: "none" }} />
                                   )}
@@ -2086,16 +3249,14 @@ export default function App() {
                     ))
                   )}
 
-                  {history.hasMore && (
-                    <button
-                      type="button"
-                      className="btn xs"
-                      style={{ alignSelf: "center", marginTop: 8 }}
-                      onClick={history.loadMore}
-                    >
-                      Load more clips
-                    </button>
+                  {!history.loading && !history.listError && (
+                    <HistoryStreamFooter
+                      view={historyFooterView}
+                      onRetryLoadMore={() => { void history.retryLoadMore(); }}
+                      onLoadMoreManual={() => { void history.loadMore(); }}
+                    />
                   )}
+                  <div ref={historySentinelRef} className="history-load-sentinel" aria-hidden="true" />
                 </div>
               </aside>
 
@@ -2196,99 +3357,58 @@ export default function App() {
                           onDismissOtp={sup => history.actions.dismissOtp?.(selectedItem, sup)}
                         />
                       ) : kindOf(selectedItem) === "Image" ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <div className="detail-image-frame" style={{ height: 156, position: "relative" }}>
-                            {fullImageSrc || selectedItem.thumbnail_data_url ? (
-                              <img
-                                src={fullImageSrc ?? selectedItem.thumbnail_data_url ?? undefined}
-                                alt={selectedItem.file_name || "Captured image"}
-                                style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
-                              />
-                            ) : (
-                              <div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-3)" }}>
-                                <ImageIcon size={28} />
-                              </div>
-                            )}
-                            {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
-                              <div className="ocr-lens-box">
-                                <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
-                                <span className="mono" style={{ fontSize: 10.5, color: "#F3F5FA", lineHeight: 1.45, overflowY: "auto" }}>
-                                  {ocrLiveText ?? selectedItem.ocr_text}
-                                </span>
-                                <div style={{ display: "flex", gap: 5, marginTop: 4 }}>
-                                  <button
-                                    type="button"
-                                    className="btn xs em"
-                                    onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, (t, d) => notify(t, d), "OCR text copied")}
-                                  >
-                                    <CopyIcon size={11} /> Copy OCR
-                                  </button>
-                                  <button type="button" className="btn xs" onClick={() => setOcrLensOpen(false)}>
-                                    Close Lens
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-                            {!ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
-                              <span
-                                className="mono"
-                                style={{
-                                  position: "absolute",
-                                  right: 8,
-                                  bottom: 7,
-                                  fontSize: 9.5,
-                                  padding: "2px 7px",
-                                  borderRadius: 6,
-                                  background: "rgba(7,9,12,0.82)",
-                                  border: "1px solid var(--sig-iris-bdr)",
-                                  color: "var(--sig-iris)",
-                                }}
-                              >
-                                OCR Indexed
+                        <InlineImagePreview
+                          openRequested={openImageId === selectedItem.id}
+                          onNotify={(title, detail, tone) =>
+                            notify(title, detail, tone === "error" ? { tone: "error" } : undefined)
+                          }
+                          item={selectedItem}
+                          onKeepOffline={() =>
+                            void run(async () => {
+                              const updated = await api.keepClipboardItemOffline(selectedItem.id);
+                              if (updated) history.actions.patchItem?.(updated);
+                            }, "Kept offline")
+                          }
+                        >
+                          {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
+                            <div className="ocr-lens-box">
+                              <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
+                              <span className="mono ocr-lens-text" tabIndex={0}>
+                                {ocrLiveText ?? selectedItem.ocr_text}
                               </span>
-                            )}
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                            <span style={{ fontSize: 12.5, fontWeight: 600 }} className="trunc">
-                              {selectedItem.file_name || "Clipboard Image"}
-                            </span>
-                            <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
-                              <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>{imageDetails(selectedItem)}</span>
-                              <button
-                                type="button"
-                                className="btn xs"
-                                onClick={async () => {
-                                  try {
-                                    const img = fullImageSrc || (await api.getImage(selectedItem.id));
-                                    setFullImageSrc(img);
-                                    setImageViewerOpen(true);
-                                  } catch (err) {
-                                    notify("Couldn't load full-size image", String(err), { tone: "error" });
-                                  }
-                                }}
-                              >
-                                <MaximizeIcon size={11} /> Full Size
-                              </button>
-                              {!selectedItem.kept_offline && (
+                              <div style={{ display: "flex", gap: 5, marginTop: 4 }}>
                                 <button
                                   type="button"
-                                  className="btn xs"
-                                  onClick={() =>
-                                    void run(async () => {
-                                      const updated = await api.keepClipboardItemOffline(selectedItem.id);
-                                      if (updated) history.actions.patchItem?.(updated);
-                                    }, "Kept offline")
-                                  }
+                                  className="btn xs em"
+                                  onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, (t, d) => notify(t, d), "OCR text copied")}
                                 >
-                                  <HardDriveIcon size={11} /> Keep Offline
+                                  <CopyIcon size={11} /> Copy OCR
                                 </button>
-                              )}
+                                <button type="button" className="btn xs" onClick={() => setOcrLensOpen(false)}>
+                                  Close Lens
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                          {imageViewerOpen && fullImageSrc && (
-                            <ImageViewer image={fullImageSrc} onClose={() => setImageViewerOpen(false)} />
                           )}
-                        </div>
+                          {!ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
+                            <span
+                              className="mono"
+                              style={{
+                                position: "absolute",
+                                right: 8,
+                                bottom: 7,
+                                fontSize: 9.5,
+                                padding: "2px 7px",
+                                borderRadius: 6,
+                                background: "rgba(7,9,12,0.82)",
+                                border: "1px solid var(--sig-iris-bdr)",
+                                color: "var(--sig-iris)",
+                              }}
+                            >
+                              OCR Indexed
+                            </span>
+                          )}
+                        </InlineImagePreview>
                       ) : kindOf(selectedItem) === "Color" && selectedColorBundle && selectedColorVals ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           <div
@@ -2585,7 +3705,8 @@ export default function App() {
                             }}
                           >
                             <input
-                              style={{ width: 84, height: 21, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", border: "1px solid var(--rim)", fontSize: 10 }}
+                              className="focusable-input"
+                              style={{ width: 84, height: 21, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", fontSize: 10 }}
                               value={tagDraft}
                               onChange={e => setTagDraft(e.target.value)}
                               placeholder="+ Tag"
@@ -2629,7 +3750,7 @@ export default function App() {
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <span className="caps">Quick Beam · Personal &amp; Team</span>
                         <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                          {onlinePeerCount}/{sortedPeers.length || 1} personal
+                          {onlinePeerCount}/{sortedPeers.length || 1} online · Personal
                           {activeCircle ? ` · ${activeCircle.online_member_count} team` : ""}
                         </span>
                       </div>
@@ -2639,14 +3760,7 @@ export default function App() {
                             key={peer.device_id}
                             type="button"
                             className="qb-pill"
-                            onClick={() => {
-                              history.actions.copy(selectedItem, false, false);
-                              notify(
-                                peer.connected ? `Synced to ${peer.device_name}` : `Queued for ${peer.device_name}`,
-                                peer.connected ? "Direct E2EE Personal Circle" : "Delivers automatically on reconnect",
-                                { tone: peer.connected ? "em" : "amb" },
-                              );
-                            }}
+                            onClick={() => void syncToDevice(selectedItem.id, peer)}
                           >
                             <span className={`dot ${peer.connected ? "" : "off"}`} />
                             <span>{peer.device_name}</span>
@@ -2714,13 +3828,14 @@ export default function App() {
                           <button
                             type="button"
                             className="btn"
-                            onClick={() =>
+                            onClick={() => {
+                              history.setActive(selectedItem.id);
                               setEditDraft({
                                 itemId: selectedItem.id,
                                 text: selectedItem.preview_text,
                                 html: selectedItem.html_content ?? "",
-                              })
-                            }
+                              });
+                            }}
                           >
                             <EditIcon size={12} /> Edit
                           </button>
@@ -2741,6 +3856,7 @@ export default function App() {
                               setOcrBusy(true);
                               try {
                                 const text = await api.runOcr(selectedItem.id, false);
+                                if (visibleImageId.current !== selectedItem.id) return;
                                 setOcrLiveText(text || "No text detected.");
                                 setOcrLensOpen(true);
                                 refresh();
@@ -2792,16 +3908,22 @@ export default function App() {
               {/* FLOATING SELECTION DOCK (42px · ONLY when selectedCount >= 1) */}
               {history.multi.length > 0 && (
                 <div className="selection-dock" role="region" aria-label="Multi-select action dock">
-                  <span className="dot cyan" />
+                  <span className="dot accent" />
                   <span className="mono" style={{ fontSize: 11, fontWeight: 660, color: "var(--ink-1)" }}>
                     {history.multi.length} selected
+                    {history.hasMore && history.allVisibleSelected ? " (loaded)" : ""}
                   </span>
                   <button
                     type="button"
                     className="btn xs"
                     onClick={() => history.selectAllVisible(history.items)}
                   >
-                    {history.multi.length === history.items.length ? "None" : "Select All"}
+                    {formatSelectToggleLabel({
+                      visibleCount: history.items.length,
+                      allVisibleSelected: history.allVisibleSelected,
+                      hasMore: history.hasMore,
+                      variant: "dock",
+                    })}
                   </button>
                   <button type="button" className="btn xs" onClick={history.clearSelection}>
                     Clear
@@ -2809,7 +3931,7 @@ export default function App() {
                   {history.multi.length >= 2 && (
                     <button
                       type="button"
-                      className="btn sm em"
+                      className="btn sm accent"
                       onClick={() => void history.loadSelectedToStack(history.multi)}
                     >
                       <LayersIcon size={12} /> Load Stack <span className="mono hide-sm" style={{ opacity: 0.7 }}>{LOAD_STACK_KBD}</span>
@@ -2838,7 +3960,8 @@ export default function App() {
                     className="btn sm"
                     onClick={() => {
                       const chosen = history.items.filter(i => history.multi.includes(i.id));
-                      for (const it of chosen) history.actions.pin(it);
+                      const allPinned = chosen.length > 0 && chosen.every(i => i.is_pinned);
+                      void history.setPinnedBatch(chosen, !allPinned);
                     }}
                   >
                     <PinIcon size={12} /> Pin
@@ -2916,7 +4039,7 @@ export default function App() {
                 const role = spacesState.device_roles[peer.device_id] ?? peer.space_role ?? "dual";
                 const isFiltered = deviceFilterId === peer.device_id;
                 return (
-                  <div className="dev-row" key={peer.device_id} style={{ borderColor: isFiltered ? "var(--sig-em-bdr)" : undefined }}>
+                  <div className={`dev-row${isFiltered ? " is-active" : ""}`} key={peer.device_id}>
                     <div
                       style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, cursor: "pointer", flex: 1 }}
                       onClick={() => {
@@ -2951,10 +4074,7 @@ export default function App() {
                       <button
                         type="button"
                         className={`btn xs ${summary.online ? "em" : "amb"}`}
-                        onClick={() => {
-                          history.actions.copy(selectedItem, false, false);
-                          notify(summary.online ? `Beamed to ${peer.device_name}` : `Queued for ${peer.device_name}`);
-                        }}
+                        onClick={() => void syncToDevice(selectedItem.id, peer)}
                       >
                         {summary.online ? "Beam" : "Queue"}
                       </button>
@@ -3011,10 +4131,10 @@ export default function App() {
             ================================================================= */}
         <footer className="bottom-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-            <span className={`dot ${privacyVeil ? "amb" : ""}`} />
+            <span className="dot" />
             <span className="mono trunc" style={{ color: "var(--ink-2)" }}>
               {remotePeers.length > 0
-                ? `${onlinePeerCount}/${sortedPeers.length} synced · E2EE`
+                ? `${onlinePeerCount}/${sortedPeers.length} online · E2EE`
                 : "Local Vault · E2EE"}
             </span>
             {!whisperDismissed && remotePeers.length === 0 && (
@@ -3035,27 +4155,52 @@ export default function App() {
             )}
           </div>
 
-          <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
-            <button
-              type="button"
-              className="mono"
-              style={{ fontSize: 10, color: "var(--ink-3)" }}
-              title="Open Quick Copied Stack"
-              onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
-            >
-              {STACK_KBD} Stack
-            </button>
-            <span>·</span>
-            <button
-              type="button"
-              className="mono"
-              style={{ fontSize: 10, color: "var(--ink-3)" }}
-              title="Open Quick Shelf"
-              onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe, privacy_veil: privacyVeil })}
-            >
-              {SHELF_KBD} Shelf
-            </button>
-          </div>
+          {status.auto_check_updates && updateInfo && !installingUpdate &&
+            shouldPromptForUpdate(updateInfo, dismissedUpdate) ? (
+            <div role="status" style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn xs pri"
+                title="Review release notes and update options"
+                onClick={() => { setSettingsTab("updates"); setSettingsOpen(true); }}
+              >
+                Review update · v{updateInfo.latest_version}
+              </button>
+              <button
+                type="button"
+                className="btn xs"
+                onClick={() => {
+                  setDismissedUpdate(updateInfo.latest_version);
+                  try { window.localStorage.setItem(DISMISSED_UPDATE_KEY, updateInfo.latest_version); }
+                  catch { /* Remain dismissed for this session. */ }
+                }}
+              >
+                Not now
+              </button>
+            </div>
+          ) : (
+            <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
+              <button
+                type="button"
+                className="mono"
+                style={{ fontSize: 10, color: "var(--ink-3)" }}
+                title="Open Quick Copied Stack"
+                onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })}
+              >
+                {STACK_KBD} Stack
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                className="mono"
+                style={{ fontSize: 10, color: "var(--ink-3)" }}
+                title="Open Quick Shelf"
+                onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })}
+              >
+                {SHELF_KBD} Shelf
+              </button>
+            </div>
+          )}
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {history.recentRemoval && <RemovalChip batch={history.recentRemoval} onUndo={history.undo} />}
@@ -3086,15 +4231,7 @@ export default function App() {
                 </span>
               </button>
             )}
-            <button
-              type="button"
-              className={`rocker ${privacyVeil ? "veiled" : ""}`}
-              title="Privacy Veil optically shields clipboard & hard-suppresses rich Team Arrival Blades (CD-15)"
-              onClick={() => setPrivacyVeil(v => !v)}
-            >
-              <span className="rocker-knob" />
-              <span>{privacyVeil ? "Veil" : "Live"}</span>
-            </button>
+            <PrivacyToggle hidden={false} isMac={IS_MAC} buttonRef={hideButton} onToggle={hideContent} />
           </div>
         </footer>
 
@@ -3218,6 +4355,11 @@ export default function App() {
           }}
           hotkeyPrefs={hotkeyPrefs}
           onHotkeyPrefsChange={setHotkeyPrefs}
+          onClipboardPolicyChange={saved => {
+            // Invalidate any device poll started before the native save returned.
+            statusRequest.current++;
+            setStatus(current => current && { ...current, clipboard_download_policy: saved });
+          }}
           transfers={transfers}
           plugins={plugins}
           onRefreshPlugins={refreshPlugins}
@@ -3236,6 +4378,7 @@ export default function App() {
           removeUnpinned={history.clearUnpinned}
         />
 
+        {upgradeGuide}
         {status.nearby_pairing?.incoming && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run} />
         )}
@@ -3254,50 +4397,72 @@ export default function App() {
           />
         )}
 
+        <ClipContextMenu<ClipContextActionId>
+          open={Boolean(
+            clipCtxMenu &&
+              resolvedCtxTarget &&
+              !privacyVeil &&
+              splitScope === "clips" &&
+              !hasBlockingModal,
+          )}
+          anchor={clipCtxMenu?.anchor ?? null}
+          sections={ctxMenuSections}
+          header={ctxMenuHeader}
+          privacyVeil={privacyVeil}
+          restoreFocusEl={clipCtxMenu?.restoreFocusEl ?? null}
+          skipRestoreFocus={Boolean(editDraft || hasBlockingModal)}
+          initialFocus={clipCtxMenu?.trigger === "keyboard" ? "first" : "menu"}
+          onSelect={handleMainContextMenuSelect}
+          onClose={closeClipCtxMenu}
+        />
+
         {/* TOAST HOST */}
         {toasts.length > 0 && (
           <div className="toast-host" aria-live="polite" style={{ pointerEvents: "auto" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
-              {toasts.map(toast => (
-                <div
-                  key={toast.id}
-                  className={`toast-pill ${toast.tone === "amb" || toast.tone === "error" ? "amb" : toast.tone === "cyan" ? "cyan" : ""}`}
-                >
-                  {toast.tone === "error" ? (
-                    <AlertTriangleIcon size={13} color="var(--sig-rose)" />
-                  ) : toast.tone === "cyan" ? (
-                    <TeamDiamondMark size={9} />
-                  ) : toast.tone === "amb" ? (
-                    <ClockIcon size={12} color="var(--sig-amber)" />
-                  ) : (
-                    <CheckDoubleIcon size={12} color="var(--sig-em)" />
-                  )}
-                  <span>
-                    <strong>{toast.title}</strong>
-                    {toast.detail ? ` · ${toast.detail}` : ""}
-                  </span>
-                  {toast.actionLabel && toast.onAction && (
+              {toasts.map(toast => {
+                const displayToast = redactToastForPrivacyVeil(toast, privacyVeil);
+                return (
+                  <div
+                    key={toast.id}
+                    className={`toast-pill ${toast.tone === "amb" || toast.tone === "error" ? "amb" : toast.tone === "cyan" ? "cyan" : ""}`}
+                  >
+                    {toast.tone === "error" ? (
+                      <AlertTriangleIcon size={13} color="var(--sig-rose)" />
+                    ) : toast.tone === "cyan" ? (
+                      <TeamDiamondMark size={9} />
+                    ) : toast.tone === "amb" ? (
+                      <ClockIcon size={12} color="var(--sig-amber)" />
+                    ) : (
+                      <CheckDoubleIcon size={12} color="var(--sig-em)" />
+                    )}
+                    <span>
+                      <strong>{displayToast.title}</strong>
+                      {displayToast.detail ? ` · ${displayToast.detail}` : ""}
+                    </span>
+                    {displayToast.showAction && toast.actionLabel && toast.onAction && (
+                      <button
+                        type="button"
+                        className="btn xs em"
+                        onClick={() => {
+                          toast.onAction?.();
+                          dismissToast(toast.id);
+                        }}
+                      >
+                        {toast.actionLabel}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn xs em"
-                      onClick={() => {
-                        toast.onAction?.();
-                        dismissToast(toast.id);
-                      }}
+                      style={{ color: "var(--ink-3)", display: "inline-flex" }}
+                      aria-label="Dismiss"
+                      onClick={() => dismissToast(toast.id)}
                     >
-                      {toast.actionLabel}
+                      <CloseIcon size={11} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    style={{ color: "var(--ink-3)", display: "inline-flex" }}
-                    aria-label="Dismiss"
-                    onClick={() => dismissToast(toast.id)}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                </div>
-              ))}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

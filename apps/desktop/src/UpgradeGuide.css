@@ -1,0 +1,15 @@
+dialog.upgrade-guide {
+  margin: auto;
+  color: var(--ink-1);
+  overflow: hidden;
+}
+dialog.upgrade-guide:not([open]) { display: none; }
+.upgrade-guide::backdrop { background: var(--scrim); backdrop-filter: blur(8px); }
+.upgrade-guide h2 { font-size: 18px; font-weight: 640; }
+.upgrade-guide ul { overflow-y: auto; border-radius: 8px; }
+.upgrade-guide ul:focus-visible { outline-color: var(--us-accent-ring); }
+.upgrade-guide li { display: flex; gap: 12px; padding: 7px 6px; font-size: 13px; }
+.upgrade-guide li + li { border-top: var(--hairline); }
+.upgrade-guide li svg { margin-top: 2px; flex-shrink: 0; color: var(--us-accent-fg); }
+.upgrade-guide p { margin-top: 3px; font-size: 12px; line-height: 1.45; color: var(--ink-2); }
+.upgrade-guide button { align-self: flex-end; min-width: 80px; flex-shrink: 0; }

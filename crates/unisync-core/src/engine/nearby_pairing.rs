@@ -368,6 +368,9 @@ impl UniSyncEngine {
                     ));
                 }
                 let mut next = current.clone();
+                self.connectivity
+                    .validate_profile(&self.storage, current, self.device_id(), &remote.profile)
+                    .map_err(pairing_error)?;
                 next.add_member(&self.identity, remote.profile.clone())?;
                 self.storage.save_circle_snapshot(next.snapshot())?;
                 *current = next;
@@ -702,6 +705,27 @@ mod tests {
         })
         .await
         .expect("both devices established a trusted LAN session");
+    }
+
+    #[tokio::test]
+    async fn mixed_version_nearby_approval_does_not_create_ghost_members() {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::Linux).await;
+        let phone = start(&dirs.path().join("phone"), "Phone", PlatformKind::Android).await;
+        phone.config.write().unwrap().app_version = "0.7.1".into();
+        host.set_device_space_role(host.device_id(), crate::DeviceSpaceRole::Personal)
+            .await
+            .unwrap();
+        let before = host.circle_snapshot().unwrap();
+        assert!(decide(&phone, &host, true, Duration::ZERO).await.is_err());
+        assert_eq!(host.circle_snapshot().unwrap(), before);
+        assert_eq!(
+            host.storage.load_circle_snapshot().unwrap().unwrap(),
+            before
+        );
+        assert_eq!(phone.active_members().len(), 1);
+        host.shutdown();
+        phone.shutdown();
     }
 
     #[tokio::test]

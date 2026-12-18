@@ -14,7 +14,7 @@ public enum ClipboardDownloadMode: String, CaseIterable, Codable, Identifiable, 
         case .textOnly:
             return "Text and links only"
         case .sizeLimit:
-            return "Up to size limit"
+            return "Text + attachments"
         }
     }
 
@@ -25,7 +25,7 @@ public enum ClipboardDownloadMode: String, CaseIterable, Codable, Identifiable, 
         case .textOnly:
             return "Text & links"
         case .sizeLimit:
-            return "Size limit"
+            return "Attachments"
         }
     }
 
@@ -39,8 +39,8 @@ public enum ClipboardDownloadMode: String, CaseIterable, Codable, Identifiable, 
                 : "Attachments stay manual. Use the history to copy incoming items."
         case .sizeLimit:
             return automaticClipboardSync
-                ? "Auto-downloads attachments up to the limit and prepares incoming text for Paste when there is no newer local copy."
-                : "Auto-downloads attachments up to the limit. Use the history to copy incoming items."
+                ? "Auto-downloads attachments and prepares incoming text for Paste when there is no newer local copy."
+                : "Auto-downloads attachments. Use the history to copy incoming items."
         }
     }
 
@@ -58,7 +58,9 @@ public enum ClipboardDownloadMode: String, CaseIterable, Codable, Identifiable, 
 
 public struct ClipboardDownloadPolicy: Codable, Equatable, Sendable {
     public static let mib: UInt64 = 1_048_576
-    public static let defaultIOSLimitBytes: UInt64 = 5 * mib
+    public static let defaultIOSLimitBytes: UInt64 = 100 * mib
+    // The signed v1 size_limit field is also read by JavaScript peers.
+    public static let unlimitedBytes: UInt64 = 9_007_199_254_740_991
     public static let presetMiBValues: [Int] = [1, 5, 10, 25, 50, 100]
 
     public var mode: ClipboardDownloadMode
@@ -84,18 +86,42 @@ public struct ClipboardDownloadPolicy: Codable, Equatable, Sendable {
         case .off, .textOnly:
             return ClipboardDownloadPolicy(mode: mode, limitBytes: 0)
         case .sizeLimit:
-            return ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: max(1, limitBytes))
+            return self
         }
     }
 
+    public var isUnlimited: Bool {
+        mode == .sizeLimit && limitBytes == Self.unlimitedBytes
+    }
+
+    public var isValid: Bool {
+        mode == .sizeLimit ? (1...UInt64(Int64.max)).contains(limitBytes) : limitBytes == 0
+    }
+
     public var allowsAutoTextPaste: Bool {
-        mode == .textOnly || mode == .sizeLimit
+        isValid && mode != .off
+    }
+
+    public static func limitInput(_ bytes: UInt64) -> String {
+        NSDecimalNumber(decimal: Decimal(bytes) / Decimal(mib)).stringValue
+    }
+
+    public static func parseLimitMiB(_ input: String) -> UInt64? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard text.range(of: #"^(?:[0-9]{1,10}(?:\.[0-9]{1,20})?|\.[0-9]{1,20})$"#, options: .regularExpression) != nil,
+              let value = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        var bytes = value * Decimal(mib)
+        guard bytes >= 1, bytes < Decimal(unlimitedBytes) else { return nil }
+        var wholeBytes = Decimal()
+        NSDecimalRound(&wholeBytes, &bytes, 0, .down)
+        return NSDecimalNumber(decimal: wholeBytes).uint64Value
     }
 
     /// Receiving-device eligibility check against a copied item's total attachment byte count.
     public func allowsAutoDownload(totalAttachmentBytes: UInt64?) -> Bool {
-        guard mode == .sizeLimit, limitBytes > 0, let totalAttachmentBytes else { return false }
-        return totalAttachmentBytes <= limitBytes
+        guard mode == .sizeLimit, isValid, let totalAttachmentBytes,
+              totalAttachmentBytes <= UInt64(Int64.max) else { return false }
+        return isUnlimited || totalAttachmentBytes <= limitBytes
     }
 
     public var summaryText: String {
@@ -105,6 +131,7 @@ public struct ClipboardDownloadPolicy: Codable, Equatable, Sendable {
         case .textOnly:
             return "Text and links only"
         case .sizeLimit:
+            if isUnlimited { return "Text + attachments · Unlimited" }
             return "Text + attachments up to \(Self.formatLimit(limitBytes))"
         }
     }

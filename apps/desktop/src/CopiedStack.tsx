@@ -1,5 +1,31 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { HiddenOverlay } from "./PrivacyToggle";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { api, getClipSpaceOverride } from "./api";
+import {
+  anchorFromElementRect,
+  anchorFromPointer,
+  buildClipContextMenuSections,
+  getSafeContextMenuHeader,
+  isContextMenuKeyboardShortcut,
+  isEditableContextTarget,
+  isMacCtrlContextClick,
+  isMacPlatform,
+  resolveContextMenuTarget,
+  resolveFocusedClipId,
+  type ClipContextActionId,
+  type ClipContextMenuAnchor,
+  type ContextMenuEntry,
+} from "./clip-context-menu";
+import { ClipContextMenu } from "./ClipContextMenu";
+import { resolveClipSpace } from "./history";
+import type { OverlayDeleteOptions } from "./QuickOverlayHost";
 import {
   CheckIcon,
   CloseIcon,
@@ -173,6 +199,21 @@ function matchesStackSearch(item: PasteItemDto, rawQuery: string): boolean {
   return true;
 }
 
+interface CopiedStackContextMenuState {
+  itemId: string;
+  anchorItemId: string;
+  anchor: ClipContextMenuAnchor;
+  trigger: "pointer" | "keyboard";
+  restoreFocusEl: HTMLElement | null;
+}
+
+interface CopiedStackToastState {
+  title: string;
+  detail?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
 export interface CopiedStackProps {
   /** Personal Circle clips ONLY (CD-14: strict zero Team Inbox wall). */
   items: PasteItemDto[];
@@ -188,22 +229,29 @@ export interface CopiedStackProps {
   defaultSpaceScope: SpaceScope;
   workSafe: boolean;
   privacyVeil: boolean;
-  onUnveil?: () => void;
   targetAppName?: string | null;
   targetAppId?: string | null;
   targetIsElevated?: boolean;
   canAutoPaste?: boolean;
   peekSide?: "right" | "left";
   bareDigitsFastPaste?: boolean;
+  isDeleteConfirmOpen?: boolean;
   onPasteItem: (item: PasteItemDto, opts: { plainTextOnly: boolean; autoPaste: boolean }) => void;
   onPinItem: (itemId: string, pinned: boolean) => void;
   onDeleteItem: (itemId: string) => void;
+  onDeleteItems?: (items: PasteItemDto[], options?: OverlayDeleteOptions) => void;
   onSwitchToShelf: () => void;
   onEscalateMain: (itemId?: string) => void;
   onDismiss: () => void;
+  onRefresh?: () => void;
 }
 
-export function CopiedStack({
+export function CopiedStack(props: CopiedStackProps) {
+  if (props.privacyVeil) return <HiddenOverlay onDismiss={props.onDismiss} />;
+  return <VisibleCopiedStack {...props} />;
+}
+
+function VisibleCopiedStack({
   items,
   activeOtps,
   devices,
@@ -217,31 +265,58 @@ export function CopiedStack({
   defaultSpaceScope,
   workSafe,
   privacyVeil,
-  onUnveil,
   targetAppName = null,
   targetAppId = null,
   targetIsElevated = false,
   canAutoPaste = true,
   peekSide = "right",
   bareDigitsFastPaste = false,
+  isDeleteConfirmOpen = false,
   onPasteItem,
   onPinItem,
   onDeleteItem,
+  onDeleteItems,
   onSwitchToShelf,
   onEscalateMain,
   onDismiss,
+  onRefresh,
 }: CopiedStackProps) {
   const [focusIdx, setFocusIdx] = useState(0);
   const [peekOpen, setPeekOpen] = useState(false);
   const [peekOtherSpace, setPeekOtherSpace] = useState(false);
   const [joinMenuOpen, setJoinMenuOpen] = useState(false);
   const [copiedOcr, setCopiedOcr] = useState(false);
+  const [toast, setToast] = useState<CopiedStackToastState | null>(null);
+  const [clipCtxMenu, setClipCtxMenu] = useState<CopiedStackContextMenuState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const stackRef = useRef<HTMLElement>(null);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const ocrTimer = useRef(0);
+  const toastTimer = useRef(0);
+  const privacyVeilRef = useRef(privacyVeil);
+  privacyVeilRef.current = privacyVeil;
 
-  const isMac = useMemo(() => typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent), []);
+  const isMac = useMemo(() => isMacPlatform(), []);
   const modSymbol = isMac ? "⌘" : "Ctrl+";
+
+  const showToast = useCallback(
+    (
+      title: string,
+      opts?: { detail?: string; actionLabel?: string; onAction?: () => void },
+    ) => {
+      const veiled = privacyVeilRef.current;
+      setToast({
+        title,
+        detail: veiled ? undefined : opts?.detail,
+        actionLabel: veiled ? undefined : opts?.actionLabel,
+        onAction: veiled ? undefined : opts?.onAction,
+      });
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+    },
+    [],
+  );
 
   // 1Hz live countdown for active 2FA Slot-1 OTP
   useEffect(() => {
@@ -251,7 +326,13 @@ export function CopiedStack({
     return () => window.clearInterval(t);
   }, [activeOtps.length, items]);
 
-  useEffect(() => () => window.clearTimeout(ocrTimer.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(ocrTimer.current);
+      window.clearTimeout(toastTimer.current);
+    },
+    [],
+  );
 
   // Auto-scope Space from foreground app (CD-18)
   const nativeSpace: SpaceId = useMemo(
@@ -408,14 +489,503 @@ export function CopiedStack({
     [pasteStack.items, pasteStack.mode, onPasteStackChange],
   );
 
+  const handleRequestDelete = useCallback(
+    (targets: PasteItemDto[], options?: OverlayDeleteOptions) => {
+      if (targets.length === 0) return;
+      if (onDeleteItems) {
+        onDeleteItems(targets, options);
+        return;
+      }
+      for (const item of targets) {
+        onDeleteItem(item.id);
+      }
+      options?.onConfirmed?.();
+    },
+    [onDeleteItems, onDeleteItem],
+  );
+
+  const effectiveCanAutoPaste = canAutoPaste && !targetIsElevated;
+
+  // Live derived context menu state for targeted stack row
+  const resolvedClipMenu = useMemo(() => {
+    if (!clipCtxMenu || privacyVeil) return null;
+    const itemIndex = visibleRows.findIndex((row) => row.id === clipCtxMenu.itemId);
+    if (itemIndex < 0) return null;
+    const item = visibleRows[itemIndex];
+    const header = getSafeContextMenuHeader([item]);
+    const inPasteStack = pasteStack.items.some((q) => q.item_id === item.id);
+    const sections = buildClipContextMenuSections({
+      mode: "single",
+      items: [item],
+      primaryItem: item,
+      surface: "copied-stack",
+      capabilities: {
+        nativeClipboard: effectiveCanAutoPaste,
+        canAutoPaste: effectiveCanAutoPaste,
+        canToggleOtpMask: false,
+        canImageViewer: false,
+        canOcr: false,
+        canKeepOffline: true,
+        canOpenFile: true,
+        canDownloadFile: true,
+        canToggleJwtDecode: false,
+        canTogglePlainDiff: false,
+        canEdit: false,
+        canPasteStack: true,
+        inPasteStack,
+        canSequentialPaste: false,
+        spacesEnabled,
+        workSafe,
+        canQuickLook: true,
+        canOpenInMain: true,
+        canDeliveryProof: false,
+        canSelectToggle: false,
+        isSelected: false,
+        canTeamDispatch: true,
+        canClearSelection: false,
+        canOpenActionUrl: true,
+        isMac,
+      },
+    });
+    if (sections.length === 0) return null;
+    return {
+      item,
+      itemIndex,
+      anchorItemId: clipCtxMenu.anchorItemId,
+      anchor: clipCtxMenu.anchor,
+      trigger: clipCtxMenu.trigger,
+      restoreFocusEl: clipCtxMenu.restoreFocusEl,
+      header,
+      sections,
+    };
+  }, [
+    clipCtxMenu,
+    privacyVeil,
+    visibleRows,
+    pasteStack.items,
+    effectiveCanAutoPaste,
+    spacesEnabled,
+    workSafe,
+    isMac,
+  ]);
+
+  // Close menus/peek/toasts immediately if Privacy Veil engages or targeted row disappears
+  useEffect(() => {
+    if (privacyVeil) {
+      setClipCtxMenu(null);
+      setJoinMenuOpen(false);
+      setPeekOpen(false);
+      setToast(null);
+      window.clearTimeout(toastTimer.current);
+    }
+  }, [privacyVeil]);
+
+  useEffect(() => {
+    if (clipCtxMenu && !resolvedClipMenu) {
+      setClipCtxMenu(null);
+    }
+  }, [clipCtxMenu, resolvedClipMenu]);
+
+  const escalateClipToMain = useCallback(
+    (item?: PasteItemDto | null) => {
+      if (item && workSafe && resolveClipSpace(item) !== "work") {
+        showToast("Work Safe is ON · Personal Space locked");
+        return;
+      }
+      onEscalateMain(item?.id);
+    },
+    [workSafe, showToast, onEscalateMain],
+  );
+
+  const openRowContextMenu = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, item: PasteItemDto, rowIdx: number) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (privacyVeil) return;
+      const resolved = resolveContextMenuTarget({
+        clickedId: item.id,
+        activeId: focusedItem?.id ?? null,
+        selectedIds: [],
+        visibleItems: visibleRows,
+        trigger: "pointer",
+      });
+      if (!resolved) return;
+
+      setJoinMenuOpen(false);
+      setFocusIdx(rowIdx);
+      const rowEl = rowRefs.current.get(resolved.anchorItemId) ?? e.currentTarget;
+      setClipCtxMenu({
+        itemId: resolved.primaryItem.id,
+        anchorItemId: resolved.anchorItemId,
+        anchor: anchorFromPointer(e.clientX, e.clientY),
+        trigger: "pointer",
+        restoreFocusEl: rowEl,
+      });
+    },
+    [privacyVeil, focusedItem?.id, visibleRows],
+  );
+
+  const handleClipContextAction = useCallback(
+    (entry: ContextMenuEntry<ClipContextActionId>) => {
+      if (!resolvedClipMenu) return;
+      const { item, itemIndex, restoreFocusEl } = resolvedClipMenu;
+
+      switch (entry.id) {
+        case "paste-otp":
+          triggerPaste(item, { plainTextOnly: false, autoPaste: true });
+          break;
+        case "copy-otp":
+          triggerPaste(item, { plainTextOnly: false, autoPaste: false });
+          break;
+        case "toggle-otp-mask":
+          break;
+        case "burn-otp":
+          void api.consumeOtp(item.id, true).then(
+            () => {
+              showToast("Verification code burned");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't burn verification code"),
+          );
+          break;
+        case "dismiss-otp":
+          void api.dismissOtp(item.id, false).then(
+            () => {
+              showToast("Dismissed verification code");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't dismiss verification code"),
+          );
+          break;
+        case "dismiss-otp-suppress":
+          void api.dismissOtp(item.id, true).then(
+            () => {
+              showToast("Dismissed and muted sender");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't dismiss verification code"),
+          );
+          break;
+        case "copy":
+          triggerPaste(item, { plainTextOnly: false, autoPaste: false });
+          break;
+        case "auto-paste":
+          triggerPaste(item, { plainTextOnly: false, autoPaste: true });
+          break;
+        case "copy-plain":
+          triggerPaste(item, { plainTextOnly: true, autoPaste: false });
+          break;
+        case "paste-plain":
+          triggerPaste(item, { plainTextOnly: true, autoPaste: true });
+          break;
+        case "open-link":
+          void api.openLink(item.id).then(
+            () => onDismiss(),
+            () => showToast("Couldn't open link"),
+          );
+          break;
+        case "copy-clean-url":
+          void api.copyValue(entry.meta?.copyValue ?? item.preview_text, null).then(
+            () => showToast("Copied clean link"),
+            () => showToast("Couldn't copy link"),
+          );
+          break;
+        case "copy-markdown-link":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied Markdown link"),
+              () => showToast("Couldn't copy link"),
+            );
+          }
+          break;
+        case "view-image":
+          setFocusIdx(itemIndex);
+          setPeekOpen(true);
+          break;
+        case "run-ocr":
+          void api.runOcr(item.id, false).then(
+            () => {
+              showToast("Extracted text from image");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't extract text"),
+          );
+          break;
+        case "copy-ocr":
+          if (item.ocr_text) {
+            void api.copyValue(item.ocr_text, null).then(
+              () => showToast("Copied extracted text"),
+              () => showToast("Couldn't copy extracted text"),
+            );
+          }
+          break;
+        case "keep-offline":
+          void api.keepClipboardItemOffline(item.id).then(
+            () => {
+              showToast("Kept offline");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't keep offline"),
+          );
+          break;
+        case "open-file":
+          void api.fileItemAction(item.id, "open").then(
+            () => onDismiss(),
+            () => showToast("Couldn't open file"),
+          );
+          break;
+        case "download-file":
+          void api.fileItemAction(item.id, "download").then(
+            (savedPath) => {
+              const veiled = privacyVeilRef.current;
+              showToast(
+                "Saved to Downloads",
+                !veiled && savedPath
+                  ? {
+                      detail: savedPath,
+                      actionLabel: isMac ? "Reveal" : "Show",
+                      onAction: () => {
+                        void api
+                          .revealPath(savedPath)
+                          .catch(() => showToast("Couldn't reveal file"));
+                      },
+                    }
+                  : undefined,
+              );
+              onRefresh?.();
+            },
+            () => showToast("Couldn't download file"),
+          );
+          break;
+        case "copy-color-hex":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied HEX"),
+              () => showToast("Couldn't copy color"),
+            );
+          }
+          break;
+        case "copy-color-rgb":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied RGB"),
+              () => showToast("Couldn't copy color"),
+            );
+          }
+          break;
+        case "copy-color-oklch":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied OKLCH"),
+              () => showToast("Couldn't copy color"),
+            );
+          }
+          break;
+        case "copy-json-pretty":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied formatted JSON"),
+              () => showToast("Couldn't copy JSON"),
+            );
+          }
+          break;
+        case "copy-json-minify":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied minified JSON"),
+              () => showToast("Couldn't copy JSON"),
+            );
+          }
+          break;
+        case "toggle-jwt-decode":
+          break;
+        case "copy-jwt-claims":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied JWT claims"),
+              () => showToast("Couldn't copy JWT claims"),
+            );
+          }
+          break;
+        case "copy-code-fence":
+          if (entry.meta?.copyValue) {
+            void api.copyValue(entry.meta.copyValue, null).then(
+              () => showToast("Copied Markdown fence"),
+              () => showToast("Couldn't copy code"),
+            );
+          }
+          break;
+        case "open-entity-action":
+          if (entry.meta?.actionUrl) {
+            void api.openActionUrl(entry.meta.actionUrl).then(
+              () => onDismiss(),
+              () => showToast("Couldn't open action"),
+            );
+          }
+          break;
+        case "toggle-plain-diff":
+        case "edit-text":
+        case "delivery-proof":
+        case "toggle-select":
+          break;
+        case "toggle-pin":
+          onPinItem(item.id, !item.is_pinned);
+          showToast(item.is_pinned ? "Unpinned clip" : "Pinned clip");
+          break;
+        case "toggle-paste-stack": {
+          const alreadyInStack = pasteStack.items.some((q) => q.item_id === item.id);
+          toggleEnqueue(item);
+          showToast(alreadyInStack ? "Removed from Paste Stack" : "Added to Paste Stack");
+          break;
+        }
+        case "move-space-work":
+          void api.setClipSpace(item.id, "work").then(
+            () => {
+              showToast("Moved to Work Space");
+              onRefresh?.();
+            },
+            () => showToast("Couldn't move clip"),
+          );
+          break;
+        case "move-space-personal":
+          if (!workSafe) {
+            void api.setClipSpace(item.id, "personal").then(
+              () => {
+                showToast("Moved to Personal Space");
+                onRefresh?.();
+              },
+              () => showToast("Couldn't move clip"),
+            );
+          }
+          break;
+        case "bridge-space-once":
+          if (!workSafe) {
+            const targetSpace: SpaceId =
+              entry.meta?.targetSpace ?? (resolveClipSpace(item) === "work" ? "personal" : "work");
+            void api.bridgeClipOnce(item.id, targetSpace, 900).then(
+              () => {
+                showToast(
+                  targetSpace === "work" ? "Bridged to Work (15m)" : "Bridged to Personal (15m)",
+                );
+                onRefresh?.();
+              },
+              () => showToast("Couldn't bridge clip"),
+            );
+          }
+          break;
+        case "quick-look":
+          setFocusIdx(itemIndex);
+          setPeekOpen(true);
+          break;
+        case "open-in-main":
+          escalateClipToMain(item);
+          break;
+        case "team-dispatch":
+          void api.openTeamDispatchWithItems([item.id]).then(
+            () => onDismiss(),
+            () => showToast("Couldn't open Team Dispatch"),
+          );
+          break;
+        case "remove":
+          handleRequestDelete([item], { restoreFocusEl });
+          break;
+        case "load-paste-stack":
+        case "paste-sequential":
+        case "batch-pin":
+        case "batch-unpin":
+        case "batch-move-work":
+        case "batch-move-personal":
+        case "batch-team-dispatch":
+        case "clear-selection":
+        case "batch-remove":
+          break;
+        default: {
+          const _exhaustive: never = entry.id;
+          return _exhaustive;
+        }
+      }
+    },
+    [
+      resolvedClipMenu,
+      triggerPaste,
+      showToast,
+      onRefresh,
+      onDismiss,
+      onPinItem,
+      pasteStack.items,
+      toggleEnqueue,
+      workSafe,
+      isMac,
+      escalateClipToMain,
+      handleRequestDelete,
+    ],
+  );
+
   // Strict Type-Anywhere + Conflict-Free Keyboard Contract (CD-03, CD-04, CD-18)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Guard global shortcuts, CD-03 Type-Anywhere, and Escape dismissal while a context menu or confirm dialog is open
+      if (clipCtxMenu || isDeleteConfirmOpen) {
+        return;
+      }
+
       const mod = e.metaKey || e.ctrlKey;
       const lower = e.key.toLowerCase();
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement;
+
+      // Keyboard context-menu invocation (Shift+F10 / ContextMenu) on focused row
+      if (isContextMenuKeyboardShortcut(e)) {
+        if (
+          privacyVeil ||
+          isEditableContextTarget(e.target) ||
+          isEditableContextTarget(document.activeElement)
+        ) {
+          return;
+        }
+        const focusedRowId = resolveFocusedClipId(e.target, document.activeElement);
+        const resolved = resolveContextMenuTarget({
+          focusedId: focusedRowId,
+          activeId: focusedItem?.id ?? null,
+          selectedIds: [],
+          visibleItems: visibleRows,
+          trigger: "keyboard",
+        });
+        if (resolved) {
+          e.preventDefault();
+          const rowEl = rowRefs.current.get(resolved.anchorItemId) ?? null;
+          const restoreFocusEl =
+            e.target instanceof HTMLElement && rowEl?.contains(e.target)
+              ? e.target
+              : document.activeElement instanceof HTMLElement &&
+                  rowEl?.contains(document.activeElement)
+                ? document.activeElement
+                : rowEl;
+          const anchor = rowEl
+            ? anchorFromElementRect(rowEl.getBoundingClientRect())
+            : stackRef.current
+              ? anchorFromElementRect(stackRef.current.getBoundingClientRect())
+              : anchorFromPointer(16, 60);
+          setJoinMenuOpen(false);
+          setClipCtxMenu({
+            itemId: resolved.primaryItem.id,
+            anchorItemId: resolved.anchorItemId,
+            anchor,
+            trigger: "keyboard",
+            restoreFocusEl,
+          });
+        }
+        return;
+      }
+
+      // Focus search input cleanly with ⌘K / ⌘F / Ctrl+K / Ctrl+F
+      if (mod && !e.shiftKey && !e.altKey && (lower === "k" || lower === "f")) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
 
       // CD-18: ⌘` / Ctrl+` Cross-Space Peek
       if (mod && (e.key === "`" || e.code === "Backquote")) {
@@ -450,7 +1020,7 @@ export function CopiedStack({
       // Escalate to Main Split: ⌘O / Ctrl+O
       if (mod && !e.shiftKey && lower === "o") {
         e.preventDefault();
-        onEscalateMain(focusedItem?.id);
+        escalateClipToMain(focusedItem);
         return;
       }
 
@@ -481,7 +1051,9 @@ export function CopiedStack({
       }
       if (mod && e.key === "Backspace" && focusedItem) {
         e.preventDefault();
-        onDeleteItem(focusedItem.id);
+        handleRequestDelete([focusedItem], {
+          restoreFocusEl: rowRefs.current.get(focusedItem.id) ?? null,
+        });
         return;
       }
 
@@ -519,20 +1091,52 @@ export function CopiedStack({
         return;
       }
 
-      // Arrow navigation & Enter paste
+      // Arrow navigation & Enter paste (transfers DOM focus between search input and .stack-row)
+      const focusRowByIndex = (nextIdx: number) => {
+        setFocusIdx(nextIdx);
+        const nextRowItem = visibleRows[nextIdx];
+        if (!nextRowItem) return;
+        const rowEl = rowRefs.current.get(nextRowItem.id);
+        if (rowEl && typeof rowEl.focus === "function") {
+          try {
+            rowEl.focus({ preventScroll: false });
+          } catch {
+            rowEl.focus();
+          }
+          rowEl.scrollIntoView?.({ block: "nearest" });
+        }
+      };
+
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setFocusIdx((i) => (visibleRows.length ? (i + 1) % visibleRows.length : 0));
+        if (visibleRows.length > 0) {
+          focusRowByIndex((safeFocusIdx + 1) % visibleRows.length);
+        }
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setFocusIdx((i) => (visibleRows.length ? (i - 1 + visibleRows.length) % visibleRows.length : 0));
+        if (visibleRows.length > 0) {
+          if (!inInput && safeFocusIdx === 0 && searchInputRef.current) {
+            searchInputRef.current.focus();
+            return;
+          }
+          focusRowByIndex((safeFocusIdx - 1 + visibleRows.length) % visibleRows.length);
+        }
         return;
       }
       if (e.key === "Enter" && focusedItem) {
         e.preventDefault();
         triggerPaste(focusedItem, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey });
+        return;
+      }
+
+      // Return focus to search when pressing unmodified Backspace from a focused row with an active query
+      if (!inInput && !mod && !e.altKey && !e.ctrlKey && e.key === "Backspace" && query.length > 0) {
+        e.preventDefault();
+        onQueryChange(query.slice(0, -1));
+        setFocusIdx(0);
+        searchInputRef.current?.focus();
         return;
       }
 
@@ -587,19 +1191,23 @@ export function CopiedStack({
     pasteStack.armed,
     pasteStack.items.length,
     focusedItem,
+    safeFocusIdx,
     visibleRows,
     bareDigitsFastPaste,
+    privacyVeil,
+    clipCtxMenu,
+    isDeleteConfirmOpen,
     query,
     joinMenuOpen,
     peekOpen,
     popNext,
     onSwitchToShelf,
-    onEscalateMain,
+    escalateClipToMain,
     toggleArmStack,
     toggleEnqueue,
     flipQueueMode,
     onPinItem,
-    onDeleteItem,
+    handleRequestDelete,
     triggerPaste,
     cycleDevice,
     onQueryChange,
@@ -906,7 +1514,7 @@ export function CopiedStack({
           <button
             type="button"
             className="btn xs"
-            onClick={() => onEscalateMain(focusedItem.id)}
+            onClick={() => escalateClipToMain(focusedItem)}
           >
             <MaximizeIcon size={10} />
             <span>Main {modSymbol}O</span>
@@ -934,6 +1542,7 @@ export function CopiedStack({
       }}
     >
       <section
+        ref={stackRef}
         className={`stack-popover${spacesEnabled && effectiveSpace === "work" ? " space-work" : ""}`}
         style={{
           position: "relative",
@@ -941,6 +1550,10 @@ export function CopiedStack({
         }}
         role="dialog"
         aria-label="Quick Copied Stack"
+        onContextMenu={(e) => {
+          if (isEditableContextTarget(e.target)) return;
+          e.preventDefault();
+        }}
       >
         {/* 38px Micro-Header */}
         <header className="stack-head">
@@ -997,7 +1610,7 @@ export function CopiedStack({
 
           <button
             type="button"
-            className={`btn xs icon-only${showQueueBar ? " em" : ""}`}
+            className={`btn xs icon-only${showQueueBar ? " accent" : ""}`}
             title={`Arm / Disarm Paste Stack (${modSymbol}⇧E)`}
             aria-label="Toggle Paste Stack queue"
             onClick={toggleArmStack}
@@ -1046,7 +1659,7 @@ export function CopiedStack({
             <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
               <button
                 type="button"
-                className="btn xs em mono"
+                className="btn xs accent mono"
                 title={`Flip FIFO / LIFO (${modSymbol}S)`}
                 onClick={flipQueueMode}
               >
@@ -1116,21 +1729,16 @@ export function CopiedStack({
         )}
 
         {/* Privacy Veil OR Max 8 42px Heterogeneous Personal Rows */}
-        {privacyVeil ? (
-          <div style={{ padding: "22px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
-            <LockIcon active size={20} color="var(--sig-amber)" />
-            <div style={{ fontSize: 12, fontWeight: 620 }}>Privacy Veil Active</div>
-            <div style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
-              Clipboard history is optically shielded.
-            </div>
-            {onUnveil && (
-              <button type="button" className="btn sm pri" onClick={onUnveil}>
-                Resume Live Sync
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="stack-list" role="listbox" aria-label="Recent Personal clips">
+        {privacyVeil ? null : (
+          <div
+            className="stack-list"
+            role="listbox"
+            aria-label="Recent Personal clips"
+            onContextMenu={(e) => {
+              if (isEditableContextTarget(e.target)) return;
+              e.preventDefault();
+            }}
+          >
             {visibleRows.length === 0 ? (
               <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 11 }}>
                 {query.trim()
@@ -1146,17 +1754,29 @@ export function CopiedStack({
                 const isNext = inQueue && qPos === 1;
                 const { title, sub, subColor, otpProgress } = renderRowTitleAndSub(item);
                 const isFocused = idx === safeFocusIdx;
+                const isCtxTarget = resolvedClipMenu?.anchorItemId === item.id;
 
                 return (
                   <div
                     key={item.id}
-                    className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}`}
+                    data-clip-id={item.id}
+                    ref={(node) => {
+                      if (node) rowRefs.current.set(item.id, node);
+                      else rowRefs.current.delete(item.id);
+                    }}
+                    tabIndex={isFocused ? 0 : -1}
+                    className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}${isCtxTarget ? " ctx-target" : ""}`}
                     role="option"
                     aria-selected={isFocused}
-                    onMouseEnter={() => setFocusIdx(idx)}
-                    onClick={(e) =>
-                      triggerPaste(item, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey })
-                    }
+                    onFocus={() => setFocusIdx(idx)}
+                    onMouseEnter={() => {
+                      if (!clipCtxMenu) setFocusIdx(idx);
+                    }}
+                    onContextMenu={(e) => openRowContextMenu(e, item, idx)}
+                    onClick={(e) => {
+                      if (isMacCtrlContextClick(e, isMac)) return;
+                      triggerPaste(item, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey });
+                    }}
                   >
                     {renderOpticalAnchor(item)}
 
@@ -1173,10 +1793,14 @@ export function CopiedStack({
                       {(showQueueBar || isFocused) && (
                         <button
                           type="button"
-                          className={`btn xs${inQueue ? " em" : ""}`}
+                          className={`btn xs${inQueue ? " accent" : ""}`}
                           style={{ height: 19, padding: "0 5px", fontSize: 9 }}
                           title={inQueue ? `Dequeue (${modSymbol}E)` : `Enqueue to Paste Stack (${modSymbol}E)`}
                           onClick={(e) => {
+                            if (isMacCtrlContextClick(e, isMac)) {
+                              e.stopPropagation();
+                              return;
+                            }
                             e.stopPropagation();
                             toggleEnqueue(item);
                           }}
@@ -1205,9 +1829,27 @@ export function CopiedStack({
 
         {/* 26px Truthful Micro-Footer */}
         <footer className="stack-foot mono">
-          <span className="trunc">
-            {footerPasteHint} · ⇧↵ Plain
-          </span>
+          {toast ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
+              <span className="trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
+                {!privacyVeil && toast.detail ? `${toast.title} · ${toast.detail}` : toast.title}
+              </span>
+              {!privacyVeil && toast.actionLabel && toast.onAction && (
+                <button
+                  type="button"
+                  className="btn xs"
+                  style={{ height: 17, padding: "0 5px", fontSize: 9, flexShrink: 0 }}
+                  onClick={toast.onAction}
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
+            </div>
+          ) : (
+            <span className="trunc">
+              {footerPasteHint} · ⇧↵ Plain
+            </span>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <button
               type="button"
@@ -1230,7 +1872,7 @@ export function CopiedStack({
             <button
               type="button"
               className="mono"
-              style={{ fontSize: 9.5, color: "var(--sig-em)" }}
+              style={{ fontSize: 9.5, color: "var(--us-accent-fg)" }}
               onClick={onSwitchToShelf}
               title="Swap to Quick Shelf (<4ms)"
             >
@@ -1241,6 +1883,18 @@ export function CopiedStack({
       </section>
 
       {peekNode}
+
+      <ClipContextMenu
+        open={Boolean(resolvedClipMenu)}
+        anchor={resolvedClipMenu?.anchor ?? null}
+        sections={resolvedClipMenu?.sections ?? []}
+        header={resolvedClipMenu?.header ?? null}
+        privacyVeil={privacyVeil}
+        restoreFocusEl={resolvedClipMenu?.restoreFocusEl ?? null}
+        initialFocus={resolvedClipMenu?.trigger === "keyboard" ? "first" : "menu"}
+        onSelect={handleClipContextAction}
+        onClose={() => setClipCtxMenu(null)}
+      />
     </div>
   );
 }

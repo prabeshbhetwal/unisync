@@ -13,6 +13,7 @@ import type {
   DeviceTabPrefUpdate,
   DiscoveredPeerDto,
   FileTransferDto,
+  HistoryPageDto,
   HistorySummary,
   HotkeyPrefsDto,
   ImapOtpConfigInputDto,
@@ -613,6 +614,111 @@ export function getClipSpaceOverride(itemId: string): {
   return fallbackState.clipSpaces[itemId] ?? null;
 }
 
+export interface SearchItemsPageParams {
+  query?: string;
+  tag?: string | null;
+  pasteType?: PasteType | null;
+  kind?: ClipKind | null;
+  smartLens?: SmartLens | null;
+  pinnedOnly?: boolean;
+  originDeviceId?: string | null;
+  spaceId?: SpaceId | null;
+  sortOrder?: "pinned_first" | "chronological";
+  limit?: number;
+  cursor?: string | null;
+  includeTotal?: boolean;
+}
+
+const FALLBACK_CURSOR_PREFIX = "offset:";
+const MAX_FALLBACK_PAGE_LIMIT = 499;
+
+function isMissingCommandError(error: unknown, command: string): boolean {
+  const msg = String(error ?? "").toLowerCase();
+  return (
+    msg.includes(`command ${command.toLowerCase()} not found`) ||
+    msg.includes("unknown command")
+  );
+}
+
+function decodeFallbackOffsetCursor(cursor?: string | null): number {
+  if (!cursor) return 0;
+  if (!cursor.startsWith(FALLBACK_CURSOR_PREFIX)) return 0;
+  const parsed = Number.parseInt(cursor.slice(FALLBACK_CURSOR_PREFIX.length), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function encodeFallbackOffsetCursor(offset: number): string {
+  return `${FALLBACK_CURSOR_PREFIX}${Math.max(0, Math.trunc(offset))}`;
+}
+
+export function sliceFallbackSearchPage(params: {
+  probePage: readonly PasteItemDto[];
+  limit: number;
+  offset: number;
+  spaceId?: SpaceId | null;
+  now?: number;
+  resolveOverride?: (itemId: string) => {
+    space_id: SpaceId;
+    is_bridged?: boolean;
+    bridged_expires_at_ms?: number | null;
+  } | null;
+}): HistoryPageDto {
+  const effectiveLimit = Math.max(1, Math.min(MAX_FALLBACK_PAGE_LIMIT, Math.trunc(params.limit)));
+  const hasMore = params.probePage.length > effectiveLimit;
+  const pageWindow = params.probePage.slice(0, effectiveLimit);
+  const now = params.now ?? Date.now();
+  const getOverride = params.resolveOverride ?? getClipSpaceOverride;
+  const items = params.spaceId
+    ? pageWindow.filter((clip) => {
+        const override = getOverride(clip.id);
+        const clipSpace = override?.space_id ?? clip.space_id ?? "personal";
+        if (clipSpace === params.spaceId) return true;
+        const bridged = override?.is_bridged ?? clip.is_bridged ?? false;
+        const bridgedExp = override?.bridged_expires_at_ms ?? clip.bridged_expires_at_ms ?? null;
+        return Boolean(bridged && (!bridgedExp || bridgedExp > now));
+      })
+    : pageWindow;
+  // Older engines overlay bridges only on their first Space page. They
+  // consume a display slot but do not advance the underlying database offset.
+  const bridges = params.offset === 0 && params.spaceId
+    ? pageWindow.filter(clip => clip.is_bridged && clip.space_id && clip.space_id !== params.spaceId).length
+    : 0;
+  const consumed = Math.max(1, effectiveLimit - bridges);
+  return {
+    items,
+    next_cursor: hasMore ? encodeFallbackOffsetCursor(params.offset + consumed) : null,
+    has_more: hasMore,
+    total_count: null,
+  };
+}
+
+async function fallbackSearchItemsPage(
+  params: SearchItemsPageParams,
+  limit: number,
+): Promise<HistoryPageDto> {
+  const effectiveLimit = Math.max(1, Math.min(MAX_FALLBACK_PAGE_LIMIT, Math.trunc(limit)));
+  const offset = decodeFallbackOffsetCursor(params.cursor);
+  const probePage = await invoke<PasteItemDto[]>("search_items", {
+    query: params.query || null,
+    tag: params.tag || null,
+    pasteType: params.pasteType || null,
+    kind: params.kind || null,
+    smartLens: params.smartLens || null,
+    pinnedOnly: params.pinnedOnly ?? false,
+    originDeviceId: params.originDeviceId ?? null,
+    spaceId: params.spaceId ?? null,
+    sortOrder: params.sortOrder ?? null,
+    limit: effectiveLimit + 1,
+    offset,
+  });
+  return sliceFallbackSearchPage({
+    probePage,
+    limit: effectiveLimit,
+    offset,
+    spaceId: params.spaceId ?? null,
+  });
+}
+
 export const api = {
   // ===========================================================================
   // Existing UniSync IPC Commands (100% Preserved)
@@ -647,6 +753,32 @@ export const api = {
       limit: params.limit ?? 80,
       offset: params.offset ?? 0,
     }),
+
+  searchItemsPage: async (params: SearchItemsPageParams): Promise<HistoryPageDto> => {
+    const limit = Math.max(1, Math.min(500, params.limit ?? 60));
+    const args = {
+      query: params.query || null,
+      tag: params.tag || null,
+      pasteType: params.pasteType || null,
+      kind: params.kind || null,
+      smartLens: params.smartLens || null,
+      pinnedOnly: params.pinnedOnly ?? false,
+      originDeviceId: params.originDeviceId ?? null,
+      spaceId: params.spaceId ?? null,
+      sortOrder: params.sortOrder ?? null,
+      limit,
+      cursor: params.cursor ?? null,
+      includeTotal: params.includeTotal ?? null,
+    };
+    try {
+      return await invoke<HistoryPageDto>("search_items_page", args);
+    } catch (error) {
+      if (!isMissingCommandError(error, "search_items_page")) {
+        throw error;
+      }
+      return fallbackSearchItemsPage(params, limit);
+    }
+  },
 
   listItems: (params: {
     query?: string;
@@ -687,6 +819,8 @@ export const api = {
     }),
   keepClipboardItemOffline: (itemId: string) =>
     invoke<PasteItemDto>("keep_clipboard_item_offline", { itemId }),
+  syncClipToPeer: (itemId: string, deviceId: string) =>
+    invoke<boolean>("sync_clip_to_peer", { itemId, deviceId }),
   captureNow: () => invoke<boolean>("capture_now"),
   getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
   getImage: (itemId: string, cachedOnly = false) => invoke<string>("get_image", { itemId, cachedOnly }),
@@ -764,6 +898,16 @@ export const api = {
     }),
 
   runOcr: (itemId: string, thorough = false) => invoke<string>("run_ocr", { itemId, thorough }),
+  copyImageBytes: (imageBase64: string, mimeType?: string | null) =>
+    invoke<void>("copy_image_bytes", {
+      imageBase64,
+      mimeType: mimeType ?? null,
+    }),
+  runOcrImageBytes: (imageBase64: string, thorough = false) =>
+    invoke<string>("run_ocr_image_bytes", {
+      imageBase64,
+      thorough,
+    }),
 
   // Pairing & Circle
   startPairingAcceptor: (mode: "Pin6" | "QrSecret") =>
@@ -1539,39 +1683,23 @@ export const api = {
       },
     ),
 
+  // A native refusal must not be replaced with an unsigned local role.
   setDeviceSpaceRole: (deviceId: string, role: DeviceSpaceRole) =>
-    invokeWithFallback<SpacesStateDto>(
-      "set_device_space_role",
-      { deviceId, role },
-      () => {
-        fallbackState.spaces = {
-          ...fallbackState.spaces,
-          device_roles: {
-            ...fallbackState.spaces.device_roles,
-            [deviceId]: role,
-          },
-        };
-        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
-        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
-        return { ...fallbackState.spaces };
-      },
-    ),
+    invoke<SpacesStateDto>("set_device_space_role", { deviceId, role }),
 
-  upsertSpaceRoutingRule: (rule: SpaceRoutingRuleDto) =>
-    invokeWithFallback<SpacesStateDto>(
-      "upsert_space_routing_rule",
-      { rule },
-      () => {
-        const exists = fallbackState.spaces.routing_rules.some((r) => r.rule_id === rule.rule_id);
-        const routing_rules = exists
-          ? fallbackState.spaces.routing_rules.map((r) => (r.rule_id === rule.rule_id ? rule : r))
-          : [...fallbackState.spaces.routing_rules, rule];
-        fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
-        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
-        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
-        return { ...fallbackState.spaces };
-      },
-    ),
+  upsertSpaceRoutingRule: async (rule: SpaceRoutingRuleDto) => {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      return invoke<SpacesStateDto>("upsert_space_routing_rule", { rule });
+    }
+    const rules = fallbackState.spaces.routing_rules;
+    const routing_rules = rules.some(r => r.rule_id === rule.rule_id)
+      ? rules.map(r => r.rule_id === rule.rule_id ? rule : r)
+      : [...rules, rule];
+    fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
+    saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
+    emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
+    return { ...fallbackState.spaces };
+  },
 
   // --- Sequential Paste Stack (FIFO / LIFO · CD-04, CD-07) ---
   getPasteStackState: () =>
@@ -1881,4 +2009,7 @@ export const api = {
 
   onSpacesChanged: (handler: (state: SpacesStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<SpacesStateDto>("unisync://spaces-changed", handler),
+
+  onAppearanceChanged: (handler: (appearance: Appearance) => void): Promise<UnlistenFn> =>
+    listenWithFallback<Appearance>("unisync://appearance-changed", handler),
 };

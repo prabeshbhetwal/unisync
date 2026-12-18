@@ -579,6 +579,13 @@ export interface HistorySummary {
   tags: [string, number][];
   pinned: number;
 }
+
+export interface HistoryPageDto {
+  items: PasteItemDto[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_count: number | null;
+}
 export interface Arrival {
   item_id: string;
   origin_device_name: string;
@@ -629,6 +636,7 @@ export interface PasteItemDto {
   blob_cached_locally: boolean;
   kept_offline: boolean;
   acked_peer_ids?: string[];
+  gated_peer_ids?: string[];
   otp_info?: OtpInfoDto | null;
   expires_at_ms?: number | null;
   smart_lens?: SmartLens;
@@ -770,6 +778,7 @@ export interface StatusDto extends Appearance {
   media_ttl_days: number;
   max_storage_mb: number;
   sparkle_backend: string;
+  native_sparkle_active?: boolean;
   sparkle_feed_url: string;
   auto_check_updates: boolean;
   mcp_running: boolean;

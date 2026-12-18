@@ -5,10 +5,13 @@ import "@fontsource-variable/geist-mono";
 import "./styles.css";
 import App from "./App";
 import { AmbientHudWindow } from "./AmbientHud";
+import { hydrateAppearanceBeforeRender } from "./appearance";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { OtpPillWindow } from "./OtpPill";
 import { QuickOverlayHost } from "./QuickOverlayHost";
 import { ShelfPopoverWindow } from "./ShelfPopover";
+
+hydrateAppearanceBeforeRender();
 
 const params = new URLSearchParams(window.location.search);
 const windowRoute = params.get("window");

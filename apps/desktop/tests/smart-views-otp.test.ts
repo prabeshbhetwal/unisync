@@ -9,6 +9,7 @@ import {
   resolveClipSpace,
   sortWithOtpPriority,
 } from "../src/history";
+import { shouldPromptForUpdate } from "../src/App";
 import { OtpPillCard } from "../src/OtpPill";
 import { OtpSettingsSection } from "../src/OtpSettingsSection";
 import { computeBlake3DisplayHash, computeDeliveryReceipt, DeliveryReceiptBadge } from "../src/receipts";
@@ -214,8 +215,9 @@ describe("Smart Actions, History & Spaces Helpers", () => {
 
     const policy: ClipboardDownloadPolicyState = {
       effective: { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
-      override_policy: null,
-      platform_default: { mode: "size_limit", limit_bytes: 50 * MIB_BYTES },
+      local: { mode: "size_limit", limit_bytes: 10 * MIB_BYTES },
+      shared: null,
+      uses_shared: false,
     };
     const overLimitFile = makeItem({
       primary_type: "File",
@@ -319,10 +321,77 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
     );
   });
 
+  test("custom caps round-trip bytes and never interpret malformed input as unlimited", () => {
+    for (const bytes of [1, 1024, 100 * MIB_BYTES, 251 * MIB_BYTES + 1, 2048 * MIB_BYTES, Number.MAX_SAFE_INTEGER - 1]) {
+      const input = limitBytesToMibInput(bytes, "Linux");
+      expect(buildClipboardPolicy("size_limit", input).policy?.limit_bytes).toBe(bytes);
+    }
+    expect(buildClipboardPolicy("size_limit", "317,5").policy?.limit_bytes).toBe(317.5 * MIB_BYTES);
+    for (const input of ["", "0", "-1", "NaN", "Infinity", "1e3", "0xff", "0.0000001", "8589934592", "8589934591.99999904632568359375"]) {
+      expect(buildClipboardPolicy("size_limit", input).policy).toBeNull();
+    }
+  });
+
+  test("only attachment mode can opt into unlimited and only real caps can be raised", () => {
+    const item = makeItem({ primary_type: "File", blob_cached_locally: false, total_size_bytes: 512 * MIB_BYTES });
+    for (const mode of ["size_limit", "off", "text_only"] as const) {
+      const effective = buildClipboardPolicy(mode, "", false).policy!;
+      expect(effective.limit_bytes).toBe(mode === "size_limit" ? Number.MAX_SAFE_INTEGER : 0);
+      const policy = { effective, local: effective, shared: null, uses_shared: false };
+      expect(getSmartActionSpec(item, { policy }).raiseLimitBytes).toBeNull();
+      expect(getSmartActionSpec(item, { policy }).isOverLimit).toBe(false);
+      const receipt = computeDeliveryReceipt(item, [], policy);
+      expect(receipt.exceedsPolicyBytes).toBe(false);
+      expect(receipt.limitLabel).toBeNull();
+    }
+    expect(describeClipboardPolicy(buildClipboardPolicy("size_limit", "0", false).policy!)).toContain("Unlimited");
+  });
+
+  test("automatic update prompts dismiss one release without suppressing later updates", () => {
+    const release = { current_version: "0.7.1", latest_version: "0.8.0", update_available: true };
+    expect(shouldPromptForUpdate(release, null)).toBe(true);
+    expect(shouldPromptForUpdate(release, "0.8.0")).toBe(false);
+    expect(shouldPromptForUpdate({ ...release, latest_version: "0.8.1" }, "0.8.0")).toBe(true);
+    expect(shouldPromptForUpdate({ ...release, update_available: false }, null)).toBe(false);
+    expect(shouldPromptForUpdate(null, null)).toBe(false);
+  });
+
+  test("presence and revision receipts remain independent for an older Android peer", () => {
+    const desktop = makePeer({ device_id: "desktop", connected: true });
+    const self = makePeer({ device_id: "self", is_self: true });
+    const phone = makePeer({ device_id: "phone", platform: "Android", connected: false, seen_on_lan: true });
+    const item = makeItem({ origin_device_id: "self", acked_peer_ids: ["desktop"] });
+    const pending = computeDeliveryReceipt(item, [self, desktop, phone]);
+    expect(pending.countLabel).toBe("2/3");
+    expect(pending.summaryText).toContain("unconfirmed");
+    expect(pending.rows.find(row => row.deviceId === "phone")?.connected).toBe(false);
+    const connected = computeDeliveryReceipt(item, [self, desktop, { ...phone, connected: true }]);
+    expect(connected.countLabel).toBe("2/3");
+    const received = computeDeliveryReceipt({ ...item, acked_peer_ids: ["desktop", "phone"] }, [self, desktop, phone]);
+    expect(received.countLabel).toBe("3/3");
+    expect(received.onlineRemoteCount).toBe(1);
+    const work = computeDeliveryReceipt({
+      ...item, origin_device_id: "phone", gated_peer_ids: ["phone"], acked_peer_ids: ["desktop", "phone"],
+    }, [self, desktop, phone]);
+    expect(work.countLabel).toBe("2/2");
+    expect(work.rows.map(row => row.deviceId)).toEqual(["self", "desktop", "phone"]);
+    expect(work.rows.find(row => row.deviceId === "phone")).toMatchObject({
+      gated: true, acked: false, statusLabel: "Not eligible",
+    });
+    const edited = computeDeliveryReceipt({ ...item, origin_device_id: "phone" }, [self, desktop, phone]);
+    expect(edited.rows.find(row => row.deviceId === "phone")?.acked).toBe(false);
+    expect(edited.countLabel).toBe("2/3");
+    const incompatible = peerPresenceSummary({
+      ...phone, last_error: "signed Circle history contains Space roles; update the peer to reconcile",
+    });
+    expect(incompatible.online).toBe(false);
+    expect(incompatible.statusLabel).toBe("Update needed");
+  });
+
   test("SettingsModal policy, countdown, initials, and peer sorting helpers", () => {
     expect(defaultLimitMibForPlatform("Windows")).toBe(100);
-    expect(defaultLimitMibForPlatform("macOS")).toBe(50);
-    expect(defaultLimitMibForPlatform("iOS")).toBe(5);
+    expect(defaultLimitMibForPlatform("macOS")).toBe(100);
+    expect(defaultLimitMibForPlatform("iOS")).toBe(100);
     expect(formatPolicyLimit(50 * MIB_BYTES)).toBe("50 MB");
     expect(formatPolicyLimit(1024 * MIB_BYTES)).toBe("1 GB");
     expect(describeClipboardPolicy({ mode: "off", limit_bytes: 0 })).toBe("Off (history only)");

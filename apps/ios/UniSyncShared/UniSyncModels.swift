@@ -439,6 +439,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var cached = true
     public var keptOffline = false
     public var ackedPeerIds: [String] = []
+    public var gatedPeerIds: [String] = []
     public var byteSize: Int? = nil
     public var data: Data? = nil
     public var fileName: String? = nil
@@ -456,7 +457,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, type, text, pinned, tags, originDeviceId, updatedDeviceId
-        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds
+        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds, gatedPeerIds
         case byteSize, data, fileName, mimeType, codeLanguage, ocrText
         case imageWidth, imageHeight, clipboardHTML, clipboardRTF
         case otpInfo, expiresAtMs, smartLens, detectedEntities
@@ -477,6 +478,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         cached: Bool = true,
         keptOffline: Bool = false,
         ackedPeerIds: [String] = [],
+        gatedPeerIds: [String] = [],
         byteSize: Int? = nil,
         data: Data? = nil,
         fileName: String? = nil,
@@ -506,6 +508,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.cached = cached
         self.keptOffline = keptOffline
         self.ackedPeerIds = ackedPeerIds
+        self.gatedPeerIds = gatedPeerIds
         self.byteSize = byteSize
         self.data = data
         self.fileName = fileName
@@ -538,6 +541,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? created
         self.cached = try c.decodeIfPresent(Bool.self, forKey: .cached) ?? true
         self.keptOffline = try c.decodeIfPresent(Bool.self, forKey: .keptOffline) ?? false
+        self.gatedPeerIds = try c.decodeIfPresent([String].self, forKey: .gatedPeerIds) ?? []
         self.ackedPeerIds = try c.decodeIfPresent([String].self, forKey: .ackedPeerIds) ?? []
         self.byteSize = try c.decodeIfPresent(Int.self, forKey: .byteSize)
         self.data = try c.decodeIfPresent(Data.self, forKey: .data)
@@ -785,7 +789,7 @@ public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
         case .online(let acked, let total):
             return "\(acked)/\(total)"
         case .sizeLimit:
-            return "Limit"
+            return "On demand"
         case .allDevices(let total):
             return "\(total)/\(total)"
         }
@@ -796,11 +800,11 @@ public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
         case .local:
             return "Saved locally on this device only"
         case .online(let acked, let total):
-            return "Delivered to \(acked) of \(total) paired devices; remaining devices queued"
+            return "Confirmed on \(acked) of \(total) eligible devices"
         case .sizeLimit:
-            return "Metadata synced; held above auto-sync size limit"
+            return "Attachment available on demand"
         case .allDevices(let total):
-            return "Delivered to all \(total) paired devices in your Circle"
+            return "Confirmed on all \(total) eligible devices"
         }
     }
 }
@@ -809,13 +813,19 @@ public enum PeerReceiptStatus: Equatable, Hashable, Sendable {
     case origin
     case cached
     case sleepingQueued
+    case gated
+    case unconfirmed
+    case metadata
     case onDemand
 
     public var label: String {
         switch self {
         case .origin: "Origin"
         case .cached: "Cached"
-        case .sleepingQueued: "Sleeping · Queued"
+        case .sleepingQueued: "Offline · Unconfirmed"
+        case .gated: "Not eligible"
+        case .unconfirmed: "Online · Unconfirmed"
+        case .metadata: "Metadata confirmed"
         case .onDemand: "On demand"
         }
     }
@@ -825,6 +835,9 @@ public enum PeerReceiptStatus: Equatable, Hashable, Sendable {
         case .origin: "arrow.up.circle.fill"
         case .cached: "checkmark.circle.fill"
         case .sleepingQueued: "moon.zzz.fill"
+        case .gated: "minus.circle"
+        case .unconfirmed: "clock"
+        case .metadata: "checkmark.circle"
         case .onDemand: "icloud.and.arrow.down"
         }
     }
@@ -953,11 +966,9 @@ public extension PasteItem {
         if let localDeviceId, let originDeviceId, originDeviceId == localDeviceId {
             return false
         }
-        if let downloadPolicy {
-            let size = byteSize.map { UInt64(max(0, $0)) }
-            return !downloadPolicy.allowsAutoDownload(totalAttachmentBytes: size)
-        }
-        return true
+        guard let downloadPolicy, downloadPolicy.mode == .sizeLimit, downloadPolicy.isValid,
+              !downloadPolicy.isUnlimited, let byteSize, byteSize >= 0 else { return false }
+        return UInt64(byteSize) > downloadPolicy.limitBytes
     }
 
     /// Computes the truthful v2.0 `12pt` circular delivery receipt state from real `ackedPeerIds`,
@@ -967,11 +978,12 @@ public extension PasteItem {
         localDeviceId: String? = nil,
         downloadPolicy: ClipboardDownloadPolicy? = nil
     ) -> DeliveryReceiptState {
-        if isHeldAboveSizeLimit(localDeviceId: localDeviceId, downloadPolicy: downloadPolicy) {
+        if (type == .image || type == .file) && !cached && !keptOffline {
             return .sizeLimit
         }
 
         let remotePeers = peers.filter { peer in
+            if gatedPeerIds.contains(peer.deviceId) { return false }
             guard let localDeviceId else { return true }
             return peer.deviceId != localDeviceId
         }
@@ -980,16 +992,12 @@ public extension PasteItem {
         }
 
         let remoteIDs = Set(remotePeers.map(\.deviceId))
-        var confirmed = Set(ackedPeerIds).intersection(remoteIDs)
-        if let originDeviceId, remoteIDs.contains(originDeviceId) {
-            confirmed.insert(originDeviceId)
-        }
-
+        let confirmed = Set(ackedPeerIds).intersection(remoteIDs)
         if confirmed.count >= remotePeers.count {
-            return .allDevices(total: remotePeers.count)
+            return .allDevices(total: remotePeers.count + 1)
         }
         if !confirmed.isEmpty {
-            return .online(acked: confirmed.count, total: remotePeers.count)
+            return .online(acked: confirmed.count + 1, total: remotePeers.count + 1)
         }
         return .local
     }
@@ -1034,26 +1042,15 @@ public extension PasteItem {
         )
 
         let ackedSet = Set(ackedPeerIds)
-        let remotePeers = peers.filter { peer in
-            guard let localDeviceId else { return true }
-            return peer.deviceId != localDeviceId
-        }
         let isAttachment = type == .file || type == .image
-        let overLimitForPeers = isAttachment
-            && (downloadPolicy.map { !$0.allowsAutoDownload(totalAttachmentBytes: byteSize.map { UInt64(max(0, $0)) }) } ?? false)
-
-        for peer in remotePeers {
+        for peer in peers where peer.deviceId != localDeviceId {
             let status: PeerReceiptStatus
-            if let originDeviceId, originDeviceId == peer.deviceId {
-                status = .origin
+            if gatedPeerIds.contains(peer.deviceId) {
+                status = .gated
             } else if ackedSet.contains(peer.deviceId) {
-                status = .cached
-            } else if !peer.online {
-                status = .sleepingQueued
-            } else if isAttachment && (overLimitForPeers || !cached) {
-                status = .onDemand
+                status = isAttachment ? .metadata : (peer.deviceId == originDeviceId ? .origin : .cached)
             } else {
-                status = .sleepingQueued
+                status = peer.online ? .unconfirmed : .sleepingQueued
             }
 
             entries.append(
@@ -1208,8 +1205,9 @@ public extension PasteItem {
                 return candidate
             }
         }
-        let mibCount = max(1, (bytes / ClipboardDownloadPolicy.mib) + 1)
-        return min(1024, mibCount) * ClipboardDownloadPolicy.mib
+        let mib = ClipboardDownloadPolicy.mib
+        let rounded = ((bytes + mib - 1) / mib) * mib
+        return min(rounded, ClipboardDownloadPolicy.unlimitedBytes - 1)
     }
 }
 

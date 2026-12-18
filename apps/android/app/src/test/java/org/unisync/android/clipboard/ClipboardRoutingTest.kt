@@ -313,6 +313,21 @@ class ClipboardRoutingTest {
     }
 
     @Test
+    fun sharedUnlimitedPolicyPreservesLocalLegacyChoice() {
+        val state = parseClipboardDownloadPolicyState(JSONObject(
+            """{
+                "local":{"mode":"size_limit","limit_bytes":10485760},
+                "shared":{"mode":"size_limit","limit_bytes":9007199254740991},
+                "effective":{"mode":"size_limit","limit_bytes":9007199254740991},
+                "uses_shared":true
+            }"""
+        ))
+        assertEquals(10_485_760L, state.local.limitBytes)
+        assertTrue(state.effective.unlimited)
+        assertEquals(state.shared, state.effective)
+    }
+
+    @Test
     fun policyUsesEffectiveRuleEvenWhenDifferentFromLocal() {
         val state = parseClipboardDownloadPolicyState(JSONObject(
             """{

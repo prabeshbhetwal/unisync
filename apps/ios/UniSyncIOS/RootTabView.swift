@@ -6,12 +6,17 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboarding.complete") private var onboardingComplete = false
+    @State private var upgradeGuide: UpgradeGuide?
+    @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     @State private var incomingPairing: NativeNearbyPairing?
     @State private var alertMessage: String?
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
+        let canShowGuide = scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true
+            && store.message == nil && alertMessage == nil
 
         TabView(selection: $tab) {
             ClipboardFeedView()
@@ -31,12 +36,30 @@ struct RootTabView: View {
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .tint(appearance.accent.fg(for: effectiveScheme))
+        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active, initial: true) { _, ready in
+            if ready { store.checkForUpdates(automatic: true) }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if tab != 3, let update = store.updateInfo, update.update_available,
+               update.latest_version != dismissedVersion {
+                HStack {
+                    Text("UniSync v\(update.latest_version) available")
+                        .font(.subheadline)
+                    Spacer()
+                    Button("Review") { tab = 3 }
+                    Button("Not now") { dismissedVersion = update.latest_version }
+                }
+                .padding(.horizontal)
+                .frame(minHeight: 44)
+                .background(.thinMaterial)
+            }
+        }
         .onChange(of: store.requestedTab) { _, target in
             guard let target else { return }
             tab = target
             store.requestedTab = nil
         }
-        .onChange(of: store.nearbyPairing) { _, prompt in
+        .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
             incomingPairing = prompt?.incoming == true ? prompt : nil
         }
         .overlay(alignment: .top) {
@@ -90,11 +113,24 @@ struct RootTabView: View {
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
         }
+        .onChange(of: canShowGuide || !onboardingComplete, initial: true) { _, ready in
+            guard ready, upgradeGuide == nil else { return }
+            upgradeGuide = UpgradeGuide.take(
+                installed: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                onboardingComplete: onboardingComplete,
+                deferUntilPresented: true
+            )
+        }
+        .sheet(item: $upgradeGuide) { guide in
+            UpgradeGuideView(guide: guide) { tab = 3 }
+                .onAppear { guide.markPresented() }
+                .tint(appearance.accent.fg(for: effectiveScheme))
+        }
         .onChange(of: store.message, initial: true) { _, message in
             alertMessage = message
         }
         .alert("UniSync", isPresented: Binding(
-            get: { alertMessage != nil },
+            get: { alertMessage != nil && upgradeGuide == nil && incomingPairing == nil },
             set: { presented in
                 if !presented {
                     alertMessage = nil
@@ -110,7 +146,7 @@ struct RootTabView: View {
             Text(alertMessage ?? "")
         }
         .alert("Pair with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
-            get: { incomingPairing != nil },
+            get: { incomingPairing != nil && upgradeGuide == nil },
             set: { if !$0 { incomingPairing = nil } }
         ), presenting: incomingPairing) { prompt in
             Button("Approve") { store.respondToNearbyPairing(prompt, approve: true) }

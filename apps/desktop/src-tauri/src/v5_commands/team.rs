@@ -1,7 +1,7 @@
 //! LAN Team Circle, SPAKE2 / Nearby Join, 6-Layer Sensitive Item Shield,
 //! Split-Route Selective Batch Dispatch, and Quarantined Team Inbox Tauri IPC commands.
 
-use crate::overlay_windows;
+use crate::{image_preview, overlay_windows};
 use crate::v5_commands::dtos::{
     shield_verdict_to_findings, FileEntryDto, OpenTeamDispatchEvent, RespondTeamOfferActionDto,
     ShieldFindingDto, SpaceIdDto, TeamArrivalOfferDto, TeamArrivalOfferItemDto, TeamCircleDto,
@@ -12,8 +12,6 @@ use crate::v5_commands::dtos::{
     EVENT_TEAM_RECEIPT,
 };
 use crate::AppState;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -187,8 +185,8 @@ pub fn team_arrival_offer_to_dto(snap: TeamArrivalOfferSnapshot) -> TeamArrivalO
                 total_size_bytes: it.total_size_bytes,
                 thumbnail_data_url: it
                     .thumbnail_bytes
-                    .as_ref()
-                    .map(|b| format!("data:image/png;base64,{}", B64.encode(b))),
+                    .as_deref()
+                    .and_then(image_preview::thumbnail),
                 marked_sensitive: it.marked_sensitive,
             })
             .collect(),
@@ -226,9 +224,7 @@ fn team_inbox_item_to_dto(view: TeamInboxItemView) -> TeamInboxItemDto {
                     is_dir: e.is_dir,
                 })
                 .collect(),
-            b.thumbnail_bytes
-                .as_ref()
-                .map(|bytes| format!("data:image/png;base64,{}", B64.encode(bytes))),
+            b.thumbnail_bytes.as_deref().and_then(image_preview::thumbnail),
             b.image_width,
             b.image_height,
         ),

@@ -67,6 +67,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published var autoAcceptTransfers = true
     @Published var updateInfo: NativeUpdateCheck?
     @Published var checkingUpdates = false
+    private var lastUpdateCheck = Date.distantPast
     @Published private(set) var nativeState: NativeStoreState = .local
     @Published private(set) var clipboardPolicyState: ClipboardDownloadPolicyState = .iosDefault
     @Published private(set) var policyLoaded = false
@@ -232,7 +233,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         item.deliveryReceiptState(
             peers: circle.peers,
             localDeviceId: localDeviceID,
-            downloadPolicy: clipboardPolicyState.effective
+            downloadPolicy: activeClipboardPolicy
         )
     }
 
@@ -241,20 +242,24 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             peers: circle.peers,
             localDeviceId: localDeviceID,
             localDeviceName: deviceName,
-            downloadPolicy: clipboardPolicyState.effective
+            downloadPolicy: activeClipboardPolicy
         )
     }
 
     func refreshDeliveryStatus(for itemID: UUID) {
         guard nativeMode, nativeReady else { return }
         Task { [weak self] in
-            let acked = await Task.detached(priority: .utility) {
-                UniSyncIOSBridge.shared.decodedDeliveryAckPeerIDs(for: itemID)
+            let status = await Task.detached(priority: .utility) {
+                UniSyncIOSBridge.parseDeliveryStatus(from: UniSyncIOSBridge.shared.clipboardDeliveryStatus(itemID))
             }.value
-            guard let self, let acked else { return }
-            if let index = self.items.firstIndex(where: { $0.id == itemID }),
-               self.items[index].ackedPeerIds != acked {
-                self.items[index].ackedPeerIds = acked
+            guard let self, let status,
+                  let index = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+            var item = self.items[index]
+            let gated = status.gated_peer_ids ?? item.gatedPeerIds
+            if item.ackedPeerIds != status.acknowledged_device_ids || item.gatedPeerIds != gated {
+                item.ackedPeerIds = status.acknowledged_device_ids
+                item.gatedPeerIds = gated
+                self.items[index] = item
             }
         }
     }
@@ -308,7 +313,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
+    var activeClipboardPolicy: ClipboardDownloadPolicy? {
+        !nativeMode || policyLoaded ? clipboardPolicyState.effective : nil
+    }
+
     func raiseAutoSyncLimit(to limitBytes: UInt64) {
+        guard let active = activeClipboardPolicy else { return }
+        guard active.mode == .sizeLimit, !active.isUnlimited,
+              limitBytes > active.limitBytes, limitBytes < ClipboardDownloadPolicy.unlimitedBytes else { return }
         let clamped = max(ClipboardDownloadPolicy.mib, limitBytes)
         updateClipboardDownloadPolicy(
             ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: clamped),
@@ -872,13 +884,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func updateClipboardDownloadPolicy(_ policy: ClipboardDownloadPolicy, applyToCircle: Bool) {
         let normalized = policy.normalized
+        guard normalized.isValid else {
+            policyError = "Enter a valid attachment size."
+            return
+        }
         policyError = nil
         policyStatusMessage = nil
 
         guard nativeMode else {
             let newShared = applyToCircle ? normalized : clipboardPolicyState.shared
             clipboardPolicyState = ClipboardDownloadPolicyState(
-                local: normalized,
+                local: applyToCircle ? clipboardPolicyState.local : normalized,
                 shared: newShared,
                 effective: normalized,
                 usesShared: applyToCircle
@@ -923,7 +939,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let localDeviceID, let origin = item.originDeviceId, origin == localDeviceID {
             return true
         }
-        guard let bytes = item.byteSize, bytes >= 0 else { return false }
+        guard !nativeMode || policyLoaded, let bytes = item.byteSize, bytes >= 0 else { return false }
         return clipboardPolicyState.effective.allowsAutoDownload(totalAttachmentBytes: UInt64(bytes))
     }
 
@@ -976,7 +992,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     private func canAutoApplyRemotePaste(generation: Int) -> Bool {
         appActive && automaticClipboardSync && generation == automaticPasteGeneration
-            && clipboardPolicyState.effective.allowsAutoTextPaste
+            && (!nativeMode || policyLoaded) && clipboardPolicyState.effective.allowsAutoTextPaste
     }
 
     func keepItemOffline(_ item: PasteItem) async throws {
@@ -2363,7 +2379,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Updates
 
-    func checkForUpdates() {
+    func checkForUpdates(automatic: Bool = false) {
+        guard nativeReady, !checkingUpdates,
+              ProcessInfo.processInfo.environment["UNISYNC_LOOPBACK_ONLY"] != "1" else { return }
+        if automatic && Date().timeIntervalSince(lastUpdateCheck) < 86_400 { return }
+        lastUpdateCheck = Date()
         checkingUpdates = true
         Task { [weak self] in
             let response = await Task.detached { UniSyncIOSBridge.shared.checkForUpdates() }.value
@@ -2372,12 +2392,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             do {
                 let info: NativeUpdateCheck = try Self.decode(response)
                 self.updateInfo = info
+                guard !automatic else { return }
                 if info.update_available {
                     self.showToast("Update available: v\(info.latest_version)", symbol: "arrow.down.circle.fill", kind: .info)
                 } else {
                     self.showToast("Up to date (v\(info.current_version))", symbol: "checkmark.circle.fill", kind: .success)
                 }
             } catch {
+                guard !automatic else { return }
                 self.message = "Update check: \(error.localizedDescription)"
             }
         }

@@ -91,6 +91,28 @@ final class UniSyncSharedTests: XCTestCase {
         secondLock.release()
     }
 
+    func testCustomAttachmentLimitAndUnlimitedCircleRule() throws {
+        let mib = ClipboardDownloadPolicy.mib
+        let unlimited = ClipboardDownloadPolicy.unlimitedBytes
+        for bytes in [1, 1024, 251 * mib + 1, 2048 * mib, unlimited - 1] {
+            let input = ClipboardDownloadPolicy.limitInput(bytes)
+            XCTAssertEqual(ClipboardDownloadPolicy.parseLimitMiB(input), bytes)
+        }
+        XCTAssertEqual(ClipboardDownloadPolicy.parseLimitMiB("317,5"), 317 * mib + mib / 2)
+        for value in ["", "0", "-1", "1e3", "NaN", "0.0000001", "8589934592", ClipboardDownloadPolicy.limitInput(unlimited)] {
+            XCTAssertNil(ClipboardDownloadPolicy.parseLimitMiB(value))
+        }
+
+        let json = #"{"local":{"mode":"size_limit","limit_bytes":5242880},"shared":{"mode":"size_limit","limit_bytes":9007199254740991},"effective":{"mode":"size_limit","limit_bytes":9007199254740991},"uses_shared":true}"#
+        let state = try JSONDecoder().decode(ClipboardDownloadPolicyState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.local.limitBytes, 5 * mib)
+        XCTAssertTrue(state.effective.isUnlimited)
+        XCTAssertTrue(state.effective.allowsAutoDownload(totalAttachmentBytes: unlimited + 1))
+        XCTAssertFalse(state.effective.allowsAutoDownload(totalAttachmentBytes: nil))
+        XCTAssertFalse(state.effective.allowsAutoDownload(totalAttachmentBytes: UInt64.max))
+        XCTAssertFalse(ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: 0).normalized.isValid)
+    }
+
     func testClipboardDownloadPolicyNormalizationAndReceivingDeviceEnforcement() throws {
         let off = ClipboardDownloadPolicy(mode: .off, limitBytes: 999).normalized
         XCTAssertEqual(off.limitBytes, 0)
@@ -104,10 +126,10 @@ final class UniSyncSharedTests: XCTestCase {
 
         let iosDefault = ClipboardDownloadPolicy.iosDefault
         XCTAssertEqual(iosDefault.mode, .sizeLimit)
-        XCTAssertEqual(iosDefault.limitBytes, 5 * 1_048_576)
+        XCTAssertEqual(iosDefault.limitBytes, 100 * 1_048_576)
         XCTAssertTrue(iosDefault.allowsAutoTextPaste)
-        XCTAssertTrue(iosDefault.allowsAutoDownload(totalAttachmentBytes: 5 * 1_048_576))
-        XCTAssertFalse(iosDefault.allowsAutoDownload(totalAttachmentBytes: 5 * 1_048_576 + 1))
+        XCTAssertTrue(iosDefault.allowsAutoDownload(totalAttachmentBytes: 100 * 1_048_576))
+        XCTAssertFalse(iosDefault.allowsAutoDownload(totalAttachmentBytes: 100 * 1_048_576 + 1))
         XCTAssertFalse(iosDefault.allowsAutoDownload(totalAttachmentBytes: nil))
 
         let json = #"{"local":{"mode":"text_only","limit_bytes":0},"shared":{"mode":"size_limit","limit_bytes":5242880},"effective":{"mode":"size_limit","limit_bytes":5242880},"uses_shared":true}"#
@@ -701,7 +723,7 @@ final class UniSyncSharedTests: XCTestCase {
         onlineItem.ackedPeerIds = ["mac-1", "pc-2"]
         XCTAssertEqual(
             onlineItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
-            .online(acked: 2, total: 3)
+            .online(acked: 3, total: 4)
         )
         let onlineBreakdown = onlineItem.peerReceiptBreakdown(
             peers: peers,
@@ -714,12 +736,17 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "pc-2" })?.status, .cached)
         XCTAssertEqual(onlineBreakdown.first(where: { $0.id == "win-3" })?.status, .sleepingQueued)
 
-        // 3. `.allDevices(total:)` when 100% of paired Circle devices acknowledge receipt.
+        var restrictedItem = onlineItem
+        restrictedItem.gatedPeerIds = ["win-3"]
+        XCTAssertEqual(restrictedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self"), .allDevices(total: 3))
+        XCTAssertEqual(restrictedItem.peerReceiptBreakdown(peers: peers, localDeviceId: "ios-self").first { $0.id == "win-3" }?.status, .gated)
+
+        // 3. All eligible peers have acknowledged the clip.
         var allAckedItem = localItem
         allAckedItem.ackedPeerIds = ["mac-1", "pc-2", "win-3"]
         XCTAssertEqual(
             allAckedItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
-            .allDevices(total: 3)
+            .allDevices(total: 4)
         )
 
         // 4. `.sizeLimit` when remote file exceeds auto-sync limit and is not cached locally.
@@ -738,6 +765,12 @@ final class UniSyncSharedTests: XCTestCase {
             largeFile.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
             .sizeLimit
         )
+        XCTAssertFalse(largeFile.isHeldAboveSizeLimit(downloadPolicy: .init(mode: .textOnly, limitBytes: 0)))
+        XCTAssertFalse(largeFile.isHeldAboveSizeLimit(downloadPolicy: .init(mode: .off, limitBytes: 0)))
+        XCTAssertFalse(largeFile.isHeldAboveSizeLimit(downloadPolicy: .init(mode: .sizeLimit, limitBytes: ClipboardDownloadPolicy.unlimitedBytes)))
+        var hugeFile = largeFile
+        hugeFile.byteSize = 2048 * Int(ClipboardDownloadPolicy.mib) + 1
+        XCTAssertEqual(hugeFile.nextSuggestedSizeLimitBytes, 2049 * ClipboardDownloadPolicy.mib)
         let limitBreakdown = largeFile.peerReceiptBreakdown(
             peers: peers,
             localDeviceId: "ios-self",
@@ -745,8 +778,8 @@ final class UniSyncSharedTests: XCTestCase {
             downloadPolicy: policy
         )
         XCTAssertEqual(limitBreakdown.first(where: { $0.isSelf })?.status, .onDemand)
-        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "pc-2" })?.status, .origin)
-        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "mac-1" })?.status, .cached)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "pc-2" })?.status, .unconfirmed)
+        XCTAssertEqual(limitBreakdown.first(where: { $0.id == "mac-1" })?.status, .metadata)
         XCTAssertEqual(limitBreakdown.first(where: { $0.id == "win-3" })?.status, .sleepingQueued)
 
         // Once downloaded (`cached = true`), receipt transitions cleanly out of `.sizeLimit`.
@@ -755,7 +788,7 @@ final class UniSyncSharedTests: XCTestCase {
         pulledFile.ackedPeerIds = ["mac-1", "win-3"]
         XCTAssertEqual(
             pulledFile.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy),
-            .allDevices(total: 3)
+            .online(acked: 3, total: 4)
         )
     }
 

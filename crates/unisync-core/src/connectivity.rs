@@ -33,6 +33,14 @@ impl UniSyncEngine {
         self.connectivity.wake.notify_one();
     }
 
+    /// Coalesce a selection of pending clips into a single reconnect attempt.
+    pub(super) fn retry_peer(&self, id: DeviceId) {
+        let mut peers = self.connectivity.peers.lock().expect("peer lock");
+        peers.entry(id).or_default().diagnostics.next_retry_ms = None;
+        drop(peers);
+        self.connectivity.wake.notify_one();
+    }
+
     /// Re-advertises mDNS TXT metadata (e.g. updated local device name) without disrupting
     /// live peer connections or iroh transports.
     pub(super) fn refresh_mdns_advertisement(&self) {
@@ -533,6 +541,7 @@ pub struct PeerDiagnostics {
 #[derive(Default)]
 struct PeerState {
     diagnostics: PeerDiagnostics,
+    spaces_support: Option<(CircleId, u64, bool)>,
     failures: u8,
     last_upgrade_attempt_ms: Option<u64>,
     dial: Arc<AsyncMutex<()>>,
@@ -553,6 +562,100 @@ pub(super) struct Contact {
     observed: u64,
     addresses: Vec<SocketAddr>,
     pub(super) iroh: Option<String>,
+    #[serde(default)]
+    supports_spaces: Option<bool>,
+}
+
+// Both releases use protocol 1. Only use the authenticated session's current
+// build for optional 0.8 features. The signed pairing profile can be years old.
+fn supports_spaces(version: &str) -> bool {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = version.split('.');
+    let valid = parts
+        .by_ref()
+        .take(3)
+        .filter(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        })
+        .count()
+        == 3
+        && parts.next().is_none();
+    valid && !crate::updater::is_newer_version("0.8.0", version)
+}
+
+impl Connectivity {
+    // Called under the Circle write lock too. Never acquire the Circle or async
+    // links lock here. A pairing profile can predate the last authenticated Hello.
+    pub(super) fn supports_spaces_in(
+        &self,
+        storage: &Storage,
+        circle: CircleId,
+        peer: &DeviceProfile,
+    ) -> bool {
+        let mut peers = self.peers.lock().expect("peer lock");
+        let entry = peers.entry(peer.device_id).or_default();
+        let revision = storage.membership_revision();
+        if let Some((id, cached_revision, supported)) = entry.spaces_support {
+            if id == circle && revision == cached_revision {
+                return supported;
+            }
+        }
+        let supported = match storage.peer_contact(circle, peer.device_id) {
+            Ok(raw) => raw
+                .and_then(|s| serde_json::from_str::<Contact>(&s).ok())
+                .and_then(|c| c.supports_spaces)
+                .unwrap_or_else(|| supports_spaces(&peer.app_version)),
+            Err(_) => return false,
+        };
+        entry.spaces_support = Some((circle, revision, supported));
+        supported
+    }
+
+    // Check before signing, including replayed admissions and renames. Once a
+    // restricted profile has been signed, even reverting to Dual leaves that
+    // epoch in the chain that an older joining decoder must verify.
+    pub(super) fn validate_profile(
+        &self,
+        storage: &Storage,
+        circle: &CircleManager,
+        local: DeviceId,
+        proposed: &DeviceProfile,
+    ) -> Result<(), String> {
+        let restricted = proposed.allowed_spaces != unisync_protocol::SPACE_MASK_DUAL;
+        if proposed.device_id != local
+            && !supports_spaces(&proposed.app_version)
+            && (restricted || has_restricted_history(circle))
+        {
+            return Err(format!(
+                "Update {} to UniSync 0.8.0 or later before pairing with this Circle",
+                proposed.device_name
+            ));
+        }
+        if restricted {
+            for peer in circle
+                .active_members()
+                .iter()
+                .filter(|p| p.device_id != local && p.device_id != proposed.device_id)
+            {
+                if !self.supports_spaces_in(storage, circle.circle_id(), peer) {
+                    return Err(format!("Update {} to UniSync 0.8.0 or later and reconnect before changing Space roles", peer.device_name));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_restricted_history(circle: &CircleManager) -> bool {
+    circle.snapshot().epoch_chain.iter().any(|epoch| {
+        epoch
+            .body
+            .members
+            .iter()
+            .any(|member| member.allowed_spaces != unisync_protocol::SPACE_MASK_DUAL)
+    })
 }
 
 pub(super) fn route_tier(ip: IpAddr) -> TransportTier {
@@ -776,6 +879,15 @@ impl UniSyncEngine {
             .unwrap_or_default()
     }
 
+    // Prefer the last authenticated Hello for offline delivery. A signed pairing
+    // profile is the fallback for contacts saved before capability tracking.
+    pub(super) fn last_known_spaces_support(&self, peer: &DeviceProfile) -> bool {
+        self.circle_id_and_epoch().is_ok_and(|(id, _)| {
+            self.connectivity
+                .supports_spaces_in(&self.storage, id, peer)
+        })
+    }
+
     pub(super) fn record_connect_error(&self, id: DeviceId, error: &EngineError) {
         let mut peers = self.connectivity.peers.lock().expect("peer lock");
         let state = peers.entry(id).or_default();
@@ -976,15 +1088,33 @@ impl UniSyncEngine {
         };
         if let Some(remote_hash) = head_hash {
             if remote_hash != local_hash {
-                self.align_circle_heads(
-                    link.device_id,
-                    circle_id,
-                    circle_epoch,
-                    remote_hash,
-                    &mut send,
-                    &mut recv,
-                )
-                .await?;
+                let result = self
+                    .align_circle_heads(
+                        link.device_id,
+                        circle_id,
+                        circle_epoch,
+                        remote_hash,
+                        &mut send,
+                        &mut recv,
+                    )
+                    .await;
+                // Existing signed history cannot be rewritten for an old decoder.
+                // Preserve verification and tell the owner how to recover.
+                if result.is_err()
+                    && !supports_spaces(&device.app_version)
+                    && self
+                        .circle
+                        .read()
+                        .expect("circle lock")
+                        .as_ref()
+                        .is_some_and(has_restricted_history)
+                {
+                    return Err(EngineError::State(
+                        "signed Circle history contains Space roles; update the peer to reconcile"
+                            .into(),
+                    ));
+                }
+                result?;
             }
         } else if local_epoch != circle_epoch {
             return Err(EngineError::State(
@@ -1153,7 +1283,13 @@ impl UniSyncEngine {
                     "circle or engine changed during handshake".into(),
                 ));
             }
-            let verified_member = self.member_profile(id)?;
+            // Publish the capability and membership atomically with respect to signers.
+            let membership = self.circle.read().expect("circle lock");
+            let verified_member = membership
+                .as_ref()
+                .filter(|c| c.circle_id() == circle)
+                .and_then(|c| c.find_member(&id))
+                .ok_or(NetworkError::UntrustedPeer(id))?;
             if let Some(current) = links.get(&id) {
                 if selection.retain(current, &link) {
                     link.close(b"duplicate connection");
@@ -1161,18 +1297,26 @@ impl UniSyncEngine {
                 }
                 current.close(b"superseded connection");
             }
+            // Clear the prior generation before serving any streams. A legacy
+            // SyncSummary can arrive while Circle reconciliation is still running.
+            self.legacy_replica_peers
+                .lock()
+                .expect("legacy replicas")
+                .remove(&id);
+            link.supports_spaces = supports_spaces(&profile.app_version);
             link.established_at = Instant::now();
             links.insert(id, link.clone());
             info!(peer = %id, route = ?link.tier, session = %link.session, "sync session ready");
             let mut peers = self.connectivity.peers.lock().expect("peer lock");
             let state = peers.entry(id).or_default();
+            state.spaces_support = Some((circle, self.storage.membership_revision(), link.supports_spaces));
             state.failures = 0;
             state.diagnostics.last_connected_ms = Some(now);
             state.diagnostics.last_error = None;
             state.diagnostics.next_retry_ms = None;
             let _ = self.events.send(EngineEvent::PeerConnected {
                 device_id: id,
-                device_name: verified_member.device_name,
+                device_name: verified_member.device_name.clone(),
                 tier: link.tier,
             });
         }
@@ -1185,6 +1329,7 @@ impl UniSyncEngine {
         let contact = Contact {
             observed: now,
             addresses,
+            supports_spaces: Some(link.supports_spaces),
             iroh: hint.filter(|s| s.len() <= 8192),
         };
         if let Ok(json) = serde_json::to_string(&contact) {
@@ -1296,6 +1441,16 @@ impl UniSyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_features_require_a_known_capable_build() {
+        for version in ["", "dev", "0.7.1", "0.7.99", "0.8", "0.8.bad", "1.0.0.0"] {
+            assert!(!supports_spaces(version), "{version}");
+        }
+        for version in ["0.8.0", "v0.8.1", "0.10.0", "1.0.0"] {
+            assert!(supports_spaces(version), "{version}");
+        }
+    }
 
     #[test]
     fn session_abandoned_distinguishes_parallel_dials_from_restarts_and_half_open_drops() {

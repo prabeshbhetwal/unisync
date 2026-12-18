@@ -14,9 +14,44 @@ use tauri::{AppHandle, Emitter, State};
 use unisync_protocol::PasteType;
 use uuid::Uuid;
 
-fn effective_privacy_veil(state: &Arc<AppState>) -> bool {
-    let prefs = read_unpoisoned(&state.prefs);
-    !prefs.remote_arrivals && !prefs.capture_enabled
+#[tauri::command]
+pub fn get_content_hidden(state: State<'_, Arc<AppState>>) -> bool {
+    state.overlays.content_hidden()
+}
+
+#[tauri::command]
+pub async fn set_content_hidden(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    hidden: bool,
+) -> Result<(), String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Err("Change content visibility in the main window".into());
+    }
+    // Serialize privacy transitions with present_overlay without blocking the UI thread.
+    let main_app = app.clone();
+    let main_state = state.inner().clone();
+    let (done, completion) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let runtime = &main_state.overlays;
+        runtime.set_content_hidden(hidden);
+        if hidden {
+            overlay_windows::hide_quick_overlay(&main_app, runtime);
+            overlay_windows::hide_shelf_popover(&main_app, runtime);
+            overlay_windows::hide_ambient_hud(&main_app, runtime);
+        }
+        let _ = done.send(main_app.emit("unisync://content-hidden", hidden));
+    })
+    .map_err(|err| err.to_string())?;
+    completion
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
+    if !hidden {
+        crate::sync_ambient_hud(&app, state.inner());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -25,9 +60,6 @@ pub fn open_quick_overlay(
     state: State<'_, Arc<AppState>>,
     mut payload: OverlayOpenPayload,
 ) -> Result<(), String> {
-    if payload.privacy_veil.is_none() {
-        payload.privacy_veil = Some(effective_privacy_veil(state.inner()));
-    }
     if payload.work_safe.is_none() {
         payload.work_safe = Some(state.engine.get_spaces_state().work_safe);
     }
@@ -48,9 +80,6 @@ pub fn switch_quick_overlay_mode(
     payload: Option<OverlayOpenPartialPayload>,
 ) -> Result<(), String> {
     let mut partial = payload.unwrap_or_default();
-    if partial.privacy_veil.is_none() {
-        partial.privacy_veil = Some(effective_privacy_veil(state.inner()));
-    }
     if partial.work_safe.is_none() {
         partial.work_safe = Some(state.engine.get_spaces_state().work_safe);
     }
@@ -157,6 +186,7 @@ pub async fn stage_items_for_drag(
     state: State<'_, Arc<AppState>>,
     item_ids: Vec<String>,
 ) -> Result<StagedDragResult, String> {
+    state.overlays.require_visible_content()?;
     if item_ids.is_empty() {
         return overlay_windows::stage_items_for_drag(&state.data_dir, &[]);
     }
@@ -165,9 +195,12 @@ pub async fn stage_items_for_drag(
     let mut direct_staged_dirs: Vec<String> = Vec::new();
 
     for (idx, item_id) in item_ids.iter().enumerate() {
+        state.overlays.require_visible_content()?;
         let rec = state.record(item_id)?;
+        let rec = unisync_core::UniSyncEngine::large_image_file(&rec).unwrap_or(rec);
         match rec.primary_type {
             PasteType::File => {
+                state.overlays.require_visible_content()?;
                 // Stage file bundles into a `drag-` prefixed subfolder so the 15m drag GC sweeps them.
                 let bundle_dir = state
                     .data_dir
@@ -248,9 +281,10 @@ pub async fn stage_items_for_drag(
         }
     }
 
-    let data_dir = state.data_dir.clone();
+    let state = state.inner().clone();
     let mut result = tokio::task::spawn_blocking(move || {
-        overlay_windows::stage_items_for_drag(&data_dir, &stage_items)
+        state.overlays.require_visible_content()?;
+        overlay_windows::stage_items_for_drag(&state.data_dir, &stage_items)
     })
     .await
     .map_err(|e| e.to_string())??;

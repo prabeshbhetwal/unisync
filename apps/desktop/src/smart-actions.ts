@@ -1,3 +1,4 @@
+import { attachmentLimit, UNLIMITED_ATTACHMENT_BYTES } from "./clipboard-policy";
 import { inspectJsonText, parseJwtEntity } from "./smart";
 import type {
   ClipboardDownloadPolicyState,
@@ -285,23 +286,21 @@ export function getSmartActionSpec(
   const kind = detectSmartKind(item);
   const colorFmtIndex = Math.max(0, Math.min(3, options.colorFmtIndex ?? 0));
   const nativeClipboard = options.nativeClipboard ?? true;
-  const effectivePolicy = options.policy?.effective;
-  const currentLimitBytes =
-    effectivePolicy?.mode === "size_limit" ? effectivePolicy.limit_bytes : 10 * MIB_BYTES;
+  const limit = attachmentLimit(options.policy?.effective);
+  const exceedsLimit = !item.blob_cached_locally && limit !== null && item.total_size_bytes > limit;
+  const suggested = exceedsLimit ? nextDownloadLimitBytes(limit, item.total_size_bytes) : null;
+  const higherLimit = suggested && suggested < UNLIMITED_ATTACHMENT_BYTES ? suggested : null;
 
   if (kind === "file") {
     const sizeText = formatCompactSize(item.total_size_bytes);
-    const isOverLimit = !item.blob_cached_locally;
-    const raiseLimitBytes = isOverLimit
-      ? nextDownloadLimitBytes(currentLimitBytes, item.total_size_bytes)
-      : null;
+    const raiseLimitBytes = higherLimit;
     const raiseLimitLabel = raiseLimitBytes
       ? `${Math.round(raiseLimitBytes / MIB_BYTES)} MB`
       : null;
     const name = item.file_name || item.file_entries[0]?.relative_path || "file";
     const ext = name.includes(".") ? name.split(".").at(-1)?.toUpperCase().slice(0, 6) : null;
 
-    if (isOverLimit) {
+    if (!item.blob_cached_locally) {
       const chips: SmartActionChip[] = [
         { id: "file-download", label: `Download ${sizeText}`, primary: true },
         { id: "file-keep", label: "Keep Offline" },
@@ -317,7 +316,7 @@ export function getSmartActionSpec(
         label: `Download (${sizeText})`,
         shortLabel: "Download",
         primaryAction: "file-download",
-        isOverLimit: true,
+        isOverLimit: exceedsLimit,
         raiseLimitBytes,
         raiseLimitLabel,
         cleanUrl: null,
@@ -420,7 +419,6 @@ export function getSmartActionSpec(
 
   if (kind === "image") {
     const hasOcr = Boolean(options.ocrExtracted || item.ocr_text);
-    const isOverLimit = !item.blob_cached_locally;
     const fmt = item.mime_type?.split("/")[1]?.toUpperCase() || "PNG";
     const dims =
       item.image_width && item.image_height
@@ -439,8 +437,8 @@ export function getSmartActionSpec(
       label: hasOcr ? "Copy OCR Text" : "Extract Text (OCR)",
       shortLabel: hasOcr ? "Copy OCR" : "Extract OCR",
       primaryAction: "img-ocr",
-      isOverLimit,
-      raiseLimitBytes: isOverLimit ? nextDownloadLimitBytes(currentLimitBytes, item.total_size_bytes) : null,
+      isOverLimit: exceedsLimit,
+      raiseLimitBytes: higherLimit,
       raiseLimitLabel: null,
       cleanUrl: null,
       colorFormats: null,

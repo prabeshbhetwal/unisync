@@ -86,13 +86,13 @@ sealed class DeliveryReceiptState {
     /** Saved locally on this device only (no remote peer has acknowledged yet). */
     data object Local : DeliveryReceiptState()
 
-    /** Delivered to online Circle peers while at least one paired peer is sleeping/queued. */
+    /** Confirmed by some eligible devices. */
     data class Online(val acked: Int, val total: Int) : DeliveryReceiptState()
 
     /** Metadata synced, but attachment payload exceeds auto-sync limit and is held on demand. */
     data object SizeLimit : DeliveryReceiptState()
 
-    /** 100 % of Circle devices have confirmed receipt. */
+    /** All eligible devices have confirmed receipt. */
     data class AllDevices(val total: Int) : DeliveryReceiptState()
 }
 
@@ -100,7 +100,11 @@ sealed class DeliveryReceiptState {
 enum class PeerDeliveryStatus(val label: String) {
     ORIGIN("Origin"),
     CACHED("Cached"),
-    SLEEPING_QUEUED("Sleeping · Queued"),
+    CONFIRMED("Confirmed"),
+    METADATA("Metadata confirmed"),
+    ONLINE_UNCONFIRMED("Online · Unconfirmed"),
+    OFFLINE_UNCONFIRMED("Offline · Unconfirmed"),
+    GATED("Not eligible"),
     ON_DEMAND("On demand")
 }
 

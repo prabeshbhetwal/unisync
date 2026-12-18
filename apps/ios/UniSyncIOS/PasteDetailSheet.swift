@@ -129,7 +129,7 @@ struct PasteDetailSheet: View {
                             Button("Keep Offline", systemImage: "arrow.down.to.line.circle") { operation = .keepOffline }
                                 .accessibilityIdentifier("detail.keepOffline")
                         }
-                        if liveItem.isHeldAboveSizeLimit(localDeviceId: store.currentLocalDeviceID, downloadPolicy: store.clipboardPolicyState.effective) {
+                        if liveItem.isHeldAboveSizeLimit(localDeviceId: store.currentLocalDeviceID, downloadPolicy: store.activeClipboardPolicy) {
                             let suggested = ClipboardDownloadPolicy.formatLimit(liveItem.nextSuggestedSizeLimitBytes)
                             Button("Raise Auto-Sync Limit to \(suggested)", systemImage: "arrow.up.circle") {
                                 store.raiseAutoSyncLimit(to: liveItem.nextSuggestedSizeLimitBytes)
@@ -425,7 +425,9 @@ struct PasteDetailSheet: View {
         if available {
             return "Cached on this device. Choose Keep Offline to protect it from automatic cache cleanup."
         }
-        let policy = store.clipboardPolicyState.effective
+        guard let policy = store.activeClipboardPolicy else {
+            return "Use Download or Keep Offline to retrieve the original while the clipboard rule is unavailable."
+        }
         if !store.canAutoDownload(liveItem) {
             switch policy.mode {
             case .off:
@@ -433,6 +435,9 @@ struct PasteDetailSheet: View {
             case .textOnly:
                 return "Clipboard sync is set to text and links only. Use Download or Keep Offline to retrieve this attachment."
             case .sizeLimit:
+                guard let bytes = liveItem.byteSize, bytes >= 0, !policy.isUnlimited else {
+                    return "Attachment size unavailable. Use Download or Keep Offline to retrieve it."
+                }
                 return "This item exceeds your \(ClipboardDownloadPolicy.formatLimit(policy.limitBytes)) auto-download limit. Keep \(item.sourceDevice) online and tap Download or Keep Offline."
             }
         }

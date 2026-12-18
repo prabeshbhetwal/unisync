@@ -55,13 +55,21 @@ ${theme("light", ':root[data-theme="light"]')}`;
 
 const host = process.env.TAURI_DEV_HOST;
 
+function insertAfterLeadingImports(source: string, injected: string): string {
+  const leading = /^(?:(?:\s|\/\*[\s\S]*?\*\/)*(?:@charset\s+[^;]+;|@import\s+[^;]+;))+/;
+  const match = source.match(leading);
+  if (!match) return `${injected}\n${source}`;
+  const idx = match[0].length;
+  return `${source.slice(0, idx)}\n${injected}\n${source.slice(idx)}`;
+}
+
 export default defineConfig({
   plugins: [{
     name: "unisync-design-tokens",
     enforce: "pre",
     transform(source, id) {
       const cleanId = id.split("?")[0].replace(/\\/g, "/");
-      if (cleanId.endsWith("/src/styles.css")) return `${source}\n${palette}`;
+      if (cleanId.endsWith("/src/styles.css")) return insertAfterLeadingImports(source, palette);
     },
   }, react(), tailwindcss()],
   clearScreen: false,

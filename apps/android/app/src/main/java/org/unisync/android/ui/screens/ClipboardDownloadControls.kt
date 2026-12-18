@@ -13,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -36,26 +37,18 @@ import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.ClipboardDownloadPolicyState
+import org.unisync.android.nativebridge.DEFAULT_LIMIT_BYTES
+import org.unisync.android.nativebridge.UNLIMITED_ATTACHMENT_BYTES
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.asLimitBytes
+import org.unisync.android.nativebridge.asMiB
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.theme.UniSyncTheme
-import java.math.RoundingMode
-
-private const val DEFAULT_ANDROID_LIMIT_MIB = "10"
-private val bytesPerMiB = 1_048_576.toBigDecimal()
-
-private fun Long.asMiB(): String =
-    toBigDecimal().divide(bytesPerMiB).stripTrailingZeros().toPlainString()
-
-private fun String.asLimitBytes(): Long? = runCatching {
-    require(length <= 40 && all { it in '0'..'9' || it == '.' || it == ',' })
-    replace(',', '.').toBigDecimal().multiply(bytesPerMiB)
-        .setScale(0, RoundingMode.DOWN).longValueExact().takeIf { it > 0 }
-}.getOrNull()
 
 private fun ClipboardDownloadPolicy.label(): String =
-    if (mode == ClipboardDownloadMode.SIZE_LIMIT) "Up to ${limitBytes.asMiB()} MB"
+    if (unlimited) "Text + attachments · Unlimited"
+    else if (mode == ClipboardDownloadMode.SIZE_LIMIT) "Up to ${limitBytes.asMiB()} MB"
     else mode.label
 
 @Composable
@@ -65,8 +58,6 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     val engine by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
     var rules by remember { mutableStateOf<ClipboardDownloadPolicyState?>(null) }
-    var modeDraft by rememberSaveable { mutableStateOf<ClipboardDownloadMode?>(null) }
-    var limitDraft by rememberSaveable { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
@@ -95,11 +86,18 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
         return
     }
 
-    val mode = modeDraft ?: current.effective.mode
+    var limitDraft by rememberSaveable(current.effective) { mutableStateOf<String?>(null) }
+    var lastLimit by rememberSaveable { mutableStateOf(DEFAULT_LIMIT_BYTES) }
+    val mode = current.effective.mode
+    val limited = !current.effective.unlimited
     val limit = limitDraft ?: listOf(current.effective, current.local)
-        .firstOrNull { it.mode == ClipboardDownloadMode.SIZE_LIMIT }?.limitBytes?.asMiB()
-        ?: DEFAULT_ANDROID_LIMIT_MIB
-    val limitBytes = if (mode == ClipboardDownloadMode.SIZE_LIMIT) limit.asLimitBytes() else 0L
+        .firstOrNull { it.mode == ClipboardDownloadMode.SIZE_LIMIT && !it.unlimited }?.limitBytes?.asMiB()
+        ?: lastLimit.asMiB()
+    val limitBytes = when {
+        mode != ClipboardDownloadMode.SIZE_LIMIT -> 0L
+        !limited -> UNLIMITED_ATTACHMENT_BYTES
+        else -> limit.asLimitBytes()
+    }
     val policy = limitBytes?.let { ClipboardDownloadPolicy(mode, it) }
 
     fun savePolicy(selected: ClipboardDownloadPolicy, applyToCircle: Boolean) {
@@ -110,8 +108,10 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                 runCatching { UniSyncBridge.setClipboardDownloadPolicy(selected, applyToCircle) }
             }
             result.onSuccess {
+                if (mode == ClipboardDownloadMode.SIZE_LIMIT && limited) {
+                    lastLimit = current.effective.limitBytes
+                }
                 rules = it
-                modeDraft = null
                 limitDraft = null
                 feedback = if (applyToCircle) "Rule shared with your paired devices." else "Rule saved for this device."
             }.onFailure { feedback = "Couldn't save the rule. Try again." }
@@ -124,9 +124,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
         savePolicy(selected, applyToCircle)
     }
 
-    val limitDirty = mode == ClipboardDownloadMode.SIZE_LIMIT &&
-        limitBytes != null &&
-        (current.effective.mode != ClipboardDownloadMode.SIZE_LIMIT || current.effective.limitBytes != limitBytes)
+    val limitDirty = limitBytes != null && current.effective.limitBytes != limitBytes
 
     Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val source = if (current.usesShared) "Paired devices" else "This device"
@@ -141,10 +139,10 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                         .selectable(
                             selected = mode == option,
                             onClick = {
-                                modeDraft = option
-                                feedback = null
-                                val nextBytes = if (option == ClipboardDownloadMode.SIZE_LIMIT) limit.asLimitBytes() else 0L
-                                if (nextBytes != null) {
+                                if (mode != option) {
+                                    val nextBytes = if (option == ClipboardDownloadMode.SIZE_LIMIT) {
+                                        limit.asLimitBytes() ?: DEFAULT_LIMIT_BYTES
+                                    } else 0L
                                     savePolicy(ClipboardDownloadPolicy(option, nextBytes), applyToCircle = false)
                                 }
                             },
@@ -161,6 +159,21 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
             }
         }
         if (mode == ClipboardDownloadMode.SIZE_LIMIT) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Set a custom limit", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = limited,
+                    enabled = !saving,
+                    onCheckedChange = { enabled ->
+                        val bytes = if (enabled) {
+                            limit.asLimitBytes() ?: DEFAULT_LIMIT_BYTES
+                        } else UNLIMITED_ATTACHMENT_BYTES
+                        savePolicy(ClipboardDownloadPolicy(mode, bytes), applyToCircle = false)
+                    }
+                )
+            }
+        }
+        if (mode == ClipboardDownloadMode.SIZE_LIMIT && limited) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -175,6 +188,9 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                     label = { Text("Limit per clipboard item (MB)") },
                     singleLine = true,
                     isError = limitBytes == null,
+                    supportingText = if (limitBytes == null) {
+                        { Text("Enter a positive size in MB, at least 1 byte and below 8 PB.") }
+                    } else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     colors = uniSyncFieldColors(),
                     enabled = !saving,
@@ -193,7 +209,11 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
             when (mode) {
                 ClipboardDownloadMode.OFF -> "Incoming items stay in history. Download is available on each attachment."
                 ClipboardDownloadMode.TEXT_ONLY -> "Text is ready for Paste when UniSync can check for a newer local copy."
-                ClipboardDownloadMode.SIZE_LIMIT -> "Prepares text for Paste and downloads attachments when their combined size fits the limit."
+                ClipboardDownloadMode.SIZE_LIMIT -> if (limited) {
+                    "Downloads attachments when their combined size fits the limit."
+                } else {
+                    "Unlimited by size. Large attachments can use more data and storage."
+                }
             },
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary

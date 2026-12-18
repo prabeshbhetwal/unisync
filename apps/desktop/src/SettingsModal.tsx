@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import { api, getDeviceTint, getDeviceTintSlot } from "./api";
@@ -8,6 +8,7 @@ import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./cli
 import {
   ArrowRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   ClipboardIcon,
   CloseIcon,
   CopyIcon,
@@ -39,6 +40,8 @@ import {
 } from "./icons";
 import { VerificationMotif } from "./motif";
 import { OtpSettingsSection } from "./OtpSettingsSection";
+import { privacyShortcutLabel } from "./PrivacyToggle";
+import { UNLIMITED_ATTACHMENT_BYTES } from "./clipboard-policy";
 import type {
   Appearance,
   ClipboardDownloadMode,
@@ -66,7 +69,6 @@ type Notify = (title: string, detail?: string) => void;
 type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
 
 export const MIB_BYTES = 1024 * 1024;
-export const CLIPBOARD_POLICY_PRESETS_MIB = [5, 10, 25, 50, 100, 250] as const;
 const PIN_ROTATION_DEFAULT_SECS = 30;
 const QR_OFFER_DEFAULT_SECS = 180;
 const TRANSPORT_ORDER = ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null] as const;
@@ -87,14 +89,8 @@ export type SettingsTabId =
 // Preserved Shared Helpers (migrated from legacy workspace.tsx)
 // =============================================================================
 
-export function defaultLimitMibForPlatform(platform: string): number {
-  const normalized = platform.trim().toLowerCase();
-  if (normalized.includes("win")) return 100;
-  if (normalized.includes("mac")) return 50;
-  if (normalized.includes("linux")) return 25;
-  if (normalized.includes("android")) return 10;
-  if (normalized.includes("ios")) return 5;
-  return 50;
+export function defaultLimitMibForPlatform(_platform: string): number {
+  return 100;
 }
 
 export function formatPolicyLimit(bytes: number): string {
@@ -116,14 +112,17 @@ export function describeClipboardPolicy(policy: ClipboardDownloadPolicy): string
     case "text_only":
       return "Text and links only";
     case "size_limit":
+      if (policy.limit_bytes === UNLIMITED_ATTACHMENT_BYTES) return "Text + attachments · Unlimited";
       return `Text + attachments up to ${formatPolicyLimit(policy.limit_bytes)}`;
   }
 }
 
 export function limitBytesToMibInput(bytes: number, platform: string): string {
-  if (Number.isFinite(bytes) && bytes > 0) {
-    const mib = bytes / MIB_BYTES;
-    return Number.isInteger(mib) ? String(mib) : String(Number(mib.toFixed(2)));
+  if (Number.isInteger(bytes) && bytes > 0 && bytes !== UNLIMITED_ATTACHMENT_BYTES) {
+    // One byte is 5^20 / 10^20 MiB. Keep existing byte limits exact, even below 1 KB.
+    const whole = Math.floor(bytes / MIB_BYTES);
+    const fraction = (BigInt(bytes % MIB_BYTES) * 5n ** 20n).toString().padStart(20, "0").replace(/0+$/, "");
+    return String(whole) + (fraction ? "." + fraction : "");
   }
   return String(defaultLimitMibForPlatform(platform));
 }
@@ -131,19 +130,24 @@ export function limitBytesToMibInput(bytes: number, platform: string): string {
 export function buildClipboardPolicy(
   mode: ClipboardDownloadMode,
   limitMibRaw: string,
+  limited = true,
 ): { policy: ClipboardDownloadPolicy | null; error: string | null } {
   if (mode === "off" || mode === "text_only") {
     return { policy: { mode, limit_bytes: 0 }, error: null };
   }
-  const trimmed = limitMibRaw.trim();
-  const parsed = Number(trimmed);
-  if (!trimmed || !Number.isFinite(parsed) || parsed <= 0) {
-    return { policy: null, error: "Enter an attachment size limit greater than 0 MB." };
+  if (mode !== "size_limit") return { policy: null, error: "Unknown clipboard rule." };
+  if (!limited) return { policy: { mode, limit_bytes: UNLIMITED_ATTACHMENT_BYTES }, error: null };
+
+  const value = limitMibRaw.trim().replace(",", ".");
+  if (/^(?:[0-9]{1,10}(?:\.[0-9]{1,20})?|\.[0-9]{1,20})$/.test(value)) {
+    const [whole, fraction = ""] = value.split(".");
+    // Round down to whole bytes without passing through floating point.
+    const bytes = BigInt(whole + fraction) * BigInt(MIB_BYTES) / (10n ** BigInt(fraction.length));
+    if (bytes > 0n && bytes < BigInt(UNLIMITED_ATTACHMENT_BYTES)) {
+      return { policy: { mode, limit_bytes: Number(bytes) }, error: null };
+    }
   }
-  if (parsed > 1_048_576) {
-    return { policy: null, error: "Size limit must be 1,048,576 MB (1 TB) or less." };
-  }
-  return { policy: { mode: "size_limit", limit_bytes: Math.round(parsed * MIB_BYTES) }, error: null };
+  return { policy: null, error: "Enter a positive size in MB, at least 1 byte and below 8 PB." };
 }
 
 export function formatCountdown(seconds: number): string {
@@ -207,6 +211,9 @@ export function peerPresenceSummary(peer: PeerDto, now = Date.now()) {
               : "Online";
     const latency = peer.latency_ms != null ? ` · ${peer.latency_ms.toFixed(1)} ms` : "";
     return { statusLabel: tier, detail: `${peer.platform} · ${tier}${latency}`, online: true };
+  }
+  if (peer.last_error?.includes("update the peer to reconcile")) {
+    return { statusLabel: "Update needed", detail: `${peer.platform} · Update and reopen UniSync on this device`, online: false };
   }
   if (peer.seen_on_lan) {
     return { statusLabel: "Nearby", detail: `${peer.platform} · Seen on LAN`, online: false };
@@ -748,6 +755,7 @@ export interface SettingsModalProps {
   onSpacesStateChange: (next: SpacesStateDto) => void;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
+  onClipboardPolicyChange: (next: ClipboardDownloadPolicyState) => void;
   transfers: FileTransferDto[];
   plugins: PluginDto[];
   onRefreshPlugins: () => Promise<void>;
@@ -808,6 +816,10 @@ function formatRecordedShortcut(event: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
+export function canSubmitSpaceRoutingRule(pattern: string, adding = false): boolean {
+  return !adding && pattern.trim().length > 0;
+}
+
 export function SettingsModal({
   open: isOpen,
   initialTab = "general",
@@ -819,6 +831,7 @@ export function SettingsModal({
   onSpacesStateChange,
   hotkeyPrefs,
   onHotkeyPrefsChange,
+  onClipboardPolicyChange,
   transfers,
   plugins,
   onRefreshPlugins,
@@ -850,6 +863,8 @@ export function SettingsModal({
   const [ruleKind, setRuleKind] = useState<SpaceRoutingMatchKind>("app_id");
   const [rulePattern, setRulePattern] = useState("");
   const [ruleTarget, setRuleTarget] = useState<SpaceId>("work");
+  const [addingRule, setAddingRule] = useState(false);
+  const rulePatternInput = useRef<HTMLInputElement>(null);
 
   // Clipboard download policy
   const policyState: ClipboardDownloadPolicyState = status.clipboard_download_policy ?? {
@@ -858,10 +873,19 @@ export function SettingsModal({
     effective: { mode: "size_limit", limit_bytes: defaultLimitMibForPlatform(status.platform) * MIB_BYTES },
     uses_shared: false,
   };
-  const [draftPolicyMode, setDraftPolicyMode] = useState<ClipboardDownloadMode>(policyState.effective.mode);
-  const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState<string>(() =>
-    limitBytesToMibInput(policyState.effective.limit_bytes, status.platform),
+  const { mode: draftPolicyMode, limit_bytes: activeBytes } = policyState.effective;
+  const limited = activeBytes !== UNLIMITED_ATTACHMENT_BYTES;
+  const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState(() =>
+    limitBytesToMibInput(activeBytes, status.platform),
   );
+  useEffect(() => {
+    setDraftPolicyLimitMib(previous => {
+      if (activeBytes > 0 && limited) return limitBytesToMibInput(activeBytes, status.platform);
+      return buildClipboardPolicy("size_limit", previous).policy ? previous : String(defaultLimitMibForPlatform(status.platform));
+    });
+    setPolicyError("");
+  }, [activeBytes, limited, status.platform, isOpen]);
+  const draftPolicy = buildClipboardPolicy(draftPolicyMode, draftPolicyLimitMib, limited);
   const [policySaving, setPolicySaving] = useState<"local" | "circle" | null>(null);
   const [policyError, setPolicyError] = useState("");
 
@@ -934,8 +958,8 @@ export function SettingsModal({
 
   if (!isOpen) return null;
 
-  async function saveClipboardPolicy(applyToCircle: boolean, mode = draftPolicyMode, limitRaw = draftPolicyLimitMib) {
-    const built = buildClipboardPolicy(mode, limitRaw);
+  async function saveClipboardPolicy(applyToCircle: boolean, mode = draftPolicyMode, limitEnabled = limited) {
+    const built = buildClipboardPolicy(mode, draftPolicyLimitMib, limitEnabled);
     if (!built.policy) {
       setPolicyError(built.error || "Invalid policy");
       return;
@@ -943,9 +967,9 @@ export function SettingsModal({
     setPolicyError("");
     setPolicySaving(applyToCircle ? "circle" : "local");
     try {
-      await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      const saved = await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      onClipboardPolicyChange(saved);
       notify(applyToCircle ? "Applied clipboard rule to Circle" : "Clipboard rule updated");
-      await run(async () => {});
     } catch (err) {
       setPolicyError(String(err));
       notify("Couldn't save clipboard rule", String(err));
@@ -971,20 +995,35 @@ export function SettingsModal({
     notify(`Applied "${p.name}" preset`);
   }
 
+  const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
+
   async function handleAddSpaceRule() {
-    if (!rulePattern.trim()) return;
-    const rule: SpaceRoutingRuleDto = {
-      rule_id: `rule-${Date.now().toString(36)}`,
-      match_kind: ruleKind,
-      pattern: rulePattern.trim(),
-      target_space: ruleTarget,
-      priority: spacesState.routing_rules.length * 10 + 10,
-      enabled: true,
-    };
-    const next = await api.upsertSpaceRoutingRule(rule);
-    onSpacesStateChange(next);
-    setRulePattern("");
-    notify("Space routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+    if (!canAddRule) return;
+    const field = rulePatternInput.current;
+    const restoreFocus = field?.form?.contains(document.activeElement);
+    setAddingRule(true);
+    try {
+      const rule: SpaceRoutingRuleDto = {
+        rule_id: `rule-${Date.now().toString(36)}`,
+        match_kind: ruleKind,
+        pattern: rulePattern.trim(),
+        target_space: ruleTarget,
+        priority: spacesState.routing_rules.length * 10 + 10,
+        enabled: true,
+      };
+      const next = await api.upsertSpaceRoutingRule(rule);
+      onSpacesStateChange(next);
+      setRulePattern("");
+      notify("Space routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+    } catch (err) {
+      notify("Couldn't add routing rule", String(err));
+    } finally {
+      setAddingRule(false);
+      // Disabling a focused submit button can send focus to the document.
+      if (restoreFocus) requestAnimationFrame(() => {
+        if (document.activeElement === document.body && field?.isConnected) field.focus();
+      });
+    }
   }
 
   async function handlePickTransferFiles(directory: boolean) {
@@ -1083,7 +1122,7 @@ export function SettingsModal({
       <div className="settings-modal" onClick={e => e.stopPropagation()}>
         <header className="settings-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <SettingsIcon size={16} active color="var(--sig-em)" />
+            <SettingsIcon size={16} active color="var(--us-accent-fg)" />
             <strong style={{ fontSize: 13.5 }}>Settings</strong>
             <span className="kbd">v{status.app_version}</span>
           </div>
@@ -1161,13 +1200,11 @@ export function SettingsModal({
                   <AppearanceControls value={appearance} change={changeAppearance} />
                 </div>
 
-                <div className="settings-card">
+                <div className="settings-card retention-card">
                   <div className="ws-section-head">
                     <strong>Vault Retention &amp; Storage</strong>
                   </div>
                   <form
-                    className="ws-field-grid"
-                    style={{ alignItems: "end" }}
                     onSubmit={e => {
                       e.preventDefault();
                       const days = Math.max(1, Math.min(365, Math.round(Number(ttlDays) || 7)));
@@ -1185,7 +1222,7 @@ export function SettingsModal({
                       <span>Storage limit (MB)</span>
                       <input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} />
                     </label>
-                    <button type="submit" className="btn sm">Save Policy</button>
+                    <button type="submit" className="btn">Save Policy</button>
                   </form>
                   <div className="ws-settings-divider" />
                   <div className="setting-row">
@@ -1193,7 +1230,7 @@ export function SettingsModal({
                       <span>Clear unpinned clipboard history</span>
                       <small>Includes 60-second undo grace window.</small>
                     </span>
-                    <button type="button" className="btn sm rose" onClick={removeUnpinned}>
+                    <button type="button" className="btn rose" onClick={removeUnpinned}>
                       <TrashIcon size={12} /> Clear Unpinned…
                     </button>
                   </div>
@@ -1276,11 +1313,10 @@ export function SettingsModal({
                                 key={r}
                                 type="button"
                                 className={role === r ? (r === "work" ? "on-work" : r === "personal" ? "on-em" : "on") : ""}
-                                onClick={async () => {
+                                onClick={() => void run(async () => {
                                   const next = await api.setDeviceSpaceRole(peer.device_id, r);
                                   onSpacesStateChange(next);
-                                  notify(`${peer.device_name} set to ${r}`);
-                                }}
+                                }, `${peer.device_name} set to ${r}`)}
                               >
                                 {r === "personal" ? "Personal" : r === "work" ? "Work" : "Dual"}
                               </button>
@@ -1319,35 +1355,62 @@ export function SettingsModal({
                       </div>
                     ))}
                   </div>
-                  <form
-                    style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
-                    onSubmit={e => {
-                      e.preventDefault();
-                      void handleAddSpaceRule();
-                    }}
-                  >
-                    <select value={ruleKind} onChange={e => setRuleKind(e.target.value as SpaceRoutingMatchKind)}>
-                      <option value="app_id">App</option>
-                      <option value="domain">Domain</option>
-                      <option value="browser_profile">Browser Profile</option>
-                      <option value="wifi_ssid">Wi-Fi SSID</option>
-                      <option value="os_focus">OS Focus</option>
-                      <option value="schedule">Work Hours</option>
-                    </select>
-                    <input
-                      style={{ flex: 1, minWidth: 140 }}
-                      value={rulePattern}
-                      onChange={e => setRulePattern(e.target.value)}
-                      placeholder="Pattern (e.g. Figma, linear.app, Office-WiFi)"
-                    />
-                    <select value={ruleTarget} onChange={e => setRuleTarget(e.target.value as SpaceId)}>
-                      <option value="work">→ Work Space</option>
-                      <option value="personal">→ Personal Space</option>
-                    </select>
-                    <button type="submit" className="btn sm" disabled={!rulePattern.trim()}>
-                      <PlusIcon size={12} /> Add
-                    </button>
-                  </form>
+                  <div className="routing-controls-wrap">
+                    <form
+                      className="routing-controls-form"
+                      aria-label="Add auto-routing rule"
+                      onSubmit={e => {
+                        e.preventDefault();
+                        void handleAddSpaceRule();
+                      }}
+                    >
+                      <div className="routing-select-wrap">
+                        <select
+                          aria-label="Routing match type"
+                          disabled={addingRule}
+                          value={ruleKind}
+                          onChange={e => setRuleKind(e.target.value as SpaceRoutingMatchKind)}
+                        >
+                          <option value="app_id">App</option>
+                          <option value="domain">Domain</option>
+                          <option value="browser_profile">Browser Profile</option>
+                          <option value="wifi_ssid">Wi-Fi SSID</option>
+                          <option value="os_focus">OS Focus</option>
+                          <option value="schedule">Work Hours</option>
+                        </select>
+                        <ChevronDownIcon size={12} aria-hidden="true" />
+                      </div>
+
+                      <input
+                        ref={rulePatternInput}
+                        type="text"
+                        aria-label="Routing match pattern"
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={addingRule}
+                        value={rulePattern}
+                        onChange={e => setRulePattern(e.target.value)}
+                        placeholder="Pattern (e.g. Figma, linear.app, Office-WiFi)"
+                      />
+
+                      <div className="routing-select-wrap">
+                        <select
+                          aria-label="Target space"
+                          disabled={addingRule}
+                          value={ruleTarget}
+                          onChange={e => setRuleTarget(e.target.value as SpaceId)}
+                        >
+                          <option value="work">→ Work Space</option>
+                          <option value="personal">→ Personal Space</option>
+                        </select>
+                        <ChevronDownIcon size={12} aria-hidden="true" />
+                      </div>
+
+                      <button type="submit" className="btn" disabled={!canAddRule}>
+                        <PlusIcon size={12} aria-hidden="true" /> {addingRule ? "Adding…" : "Add"}
+                      </button>
+                    </form>
+                  </div>
                 </div>
               </>
             )}
@@ -1368,12 +1431,10 @@ export function SettingsModal({
                         <button
                           key={pid}
                           type="button"
-                          className={`dev-row`}
+                          className={`dev-row${active ? " is-active" : ""}`}
                           style={{
                             flexDirection: "column",
                             alignItems: "flex-start",
-                            borderColor: active ? "var(--sig-em-bdr)" : "var(--rim-lo)",
-                            background: active ? "var(--sig-em-sub)" : "var(--surface-well)",
                             textAlign: "left",
                             padding: 9,
                           }}
@@ -1471,6 +1532,7 @@ export function SettingsModal({
                     <div><span className="kbd">{IS_MAC ? "⌘S" : "Ctrl+S"}</span> Flip FIFO / LIFO in Stack</div>
                     <div><span className="kbd">{IS_MAC ? "⌘`" : "Ctrl+`"}</span> Switch / Peek Space</div>
                     <div><span className="kbd">{IS_MAC ? "⌘⇧I" : "Ctrl+Shift+I"}</span> Toggle Team Inbox</div>
+                    <div><span className="kbd">{privacyShortcutLabel(IS_MAC)}</span> Hide content across UniSync (main window)</div>
                   </div>
                 </div>
               </>
@@ -1539,28 +1601,25 @@ export function SettingsModal({
 
                   <div className="ws-settings-divider" />
                   <div className="setting-row">
-                    <strong style={{ fontSize: 12 }}>Automatic Paste &amp; Download Limit</strong>
+                    <strong style={{ fontSize: 12 }}>Automatic paste &amp; downloads</strong>
                     <span className="kbd">{describeClipboardPolicy(policyState.effective)}</span>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {(
                       [
                         ["off", "Off (history only)", "Save incoming clips without modifying this device's clipboard."],
-                        ["text_only", "Text and links only", "Auto-apply text/links; images and files stay on demand."],
-                        ["size_limit", "Text + attachments up to limit", "Auto-apply attachments below threshold; larger files stay metadata-first."],
+                        ["text_only", "Text and links only", "Apply text and links automatically. Download attachments manually."],
+                        ["size_limit", "Text + attachments", "Download incoming images and files automatically."],
                       ] as const
                     ).map(([mode, title, desc]) => (
-                      <label key={mode} className="dev-row" style={{ cursor: "pointer", borderColor: draftPolicyMode === mode ? "var(--sig-em-bdr)" : undefined }}>
+                      <label key={mode} className={`dev-row${draftPolicyMode === mode ? " is-active" : ""}`} style={{ cursor: "pointer" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <input
                             type="radio"
                             name="clip-dl-policy"
                             checked={draftPolicyMode === mode}
                             disabled={policySaving !== null}
-                            onChange={() => {
-                              setDraftPolicyMode(mode);
-                              void saveClipboardPolicy(false, mode, draftPolicyLimitMib);
-                            }}
+                            onChange={() => void saveClipboardPolicy(false, mode)}
                           />
                           <div>
                             <div style={{ fontSize: 11.5, fontWeight: 590 }}>{title}</div>
@@ -1572,49 +1631,51 @@ export function SettingsModal({
                   </div>
                   {draftPolicyMode === "size_limit" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                        {CLIPBOARD_POLICY_PRESETS_MIB.map(mb => (
-                          <button
-                            key={mb}
-                            type="button"
-                            className={`btn xs ${Number(draftPolicyLimitMib) === mb ? "em" : ""}`}
-                            onClick={() => {
-                              const next = String(mb);
-                              setDraftPolicyLimitMib(next);
-                              void saveClipboardPolicy(false, "size_limit", next);
-                            }}
-                          >
-                            {mb} MB
-                          </button>
-                        ))}
-                      </div>
-                      <form
-                        style={{ display: "flex", gap: 6, alignItems: "center" }}
-                        onSubmit={e => {
-                          e.preventDefault();
-                          void saveClipboardPolicy(false, "size_limit", draftPolicyLimitMib);
-                        }}
-                      >
+                      <label className="setting-row">
+                        <span className="setting-label"><span>Set a custom limit</span></span>
                         <input
-                          type="number"
-                          min={0.1}
-                          max={1048576}
-                          step="any"
-                          style={{ width: 120 }}
-                          value={draftPolicyLimitMib}
-                          onChange={e => setDraftPolicyLimitMib(e.target.value)}
-                          aria-label="Custom limit in MB"
+                          type="checkbox"
+                          role="switch"
+                          className="switch"
+                          checked={limited}
+                          disabled={policySaving !== null}
+                          onChange={e => void saveClipboardPolicy(false, "size_limit", e.target.checked)}
                         />
-                        <span style={{ fontSize: 11, color: "var(--ink-3)" }}>MB custom limit</span>
-                        <button type="submit" className="btn xs">Apply</button>
-                      </form>
+                      </label>
+                      {limited ? (
+                        <form
+                          className="attachment-limit-form"
+                          onSubmit={e => {
+                            e.preventDefault();
+                            void saveClipboardPolicy(false);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            style={{ width: 120 }}
+                            value={draftPolicyLimitMib}
+                            onChange={e => {
+                              setDraftPolicyLimitMib(e.target.value);
+                              setPolicyError("");
+                            }}
+                            disabled={policySaving !== null}
+                            aria-invalid={!draftPolicy.policy}
+                            aria-label="Custom limit in MB"
+                          />
+                          <span style={{ fontSize: 11, color: "var(--ink-3)" }}>MB per clipboard item</span>
+                          <button type="submit" className="btn" disabled={!draftPolicy.policy || policySaving !== null}>Apply</button>
+                        </form>
+                      ) : (
+                        <small>Unlimited by size. Large attachments can use more data and storage.</small>
+                      )}
                     </div>
                   )}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <button type="button" className="btn sm" disabled={policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
+                  <div className="attachment-limit-form">
+                    <button type="button" className="btn" disabled={!draftPolicy.policy || policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
                       {policySaving === "circle" ? "Applying to Circle…" : "Apply to all paired devices"}
                     </button>
-                    {policyError && <small style={{ color: "var(--sig-rose)" }}>{policyError}</small>}
+                    {(policyError || draftPolicy.error) && <small role="alert" style={{ color: "var(--sig-rose)" }}>{policyError || draftPolicy.error}</small>}
                   </div>
                 </div>
 
@@ -1786,7 +1847,7 @@ export function SettingsModal({
                           <button
                             key={peer.device_id}
                             type="button"
-                            className={`btn xs ${checked ? "em" : ""}`}
+                            className={`btn xs ${checked ? "accent" : ""}`}
                             onClick={() =>
                               setSendPeerIds(prev =>
                                 prev.includes(peer.device_id)
@@ -2143,7 +2204,7 @@ export function SettingsModal({
                   {backupMode && (
                     <form
                       className="dev-row"
-                      style={{ flexDirection: "column", alignItems: "stretch", gap: 7, borderColor: "var(--sig-em-bdr)" }}
+                      style={{ flexDirection: "column", alignItems: "stretch", gap: 7, borderColor: "var(--us-accent-border)" }}
                       onSubmit={e => {
                         e.preventDefault();
                         void handleBackupAction();
