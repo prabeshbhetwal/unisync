@@ -54,8 +54,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.ImageText
 import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.DetectedEntityKind
@@ -109,6 +111,46 @@ private fun CopyChipRow(label: String, value: String, onCopy: (String) -> Unit) 
             modifier = Modifier.weight(1f)
         )
         UniSyncIconButton(UniSyncIcons.Copy, "Copy $label", onClick = { onCopy(value) })
+    }
+}
+
+private enum class ExtractionState { IDLE, RUNNING, EMPTY, FAILED }
+
+@Composable
+private fun ExtractImageText(item: PasteItem, onExtracted: (String) -> Unit) {
+    val context = LocalContext.current
+    val c = UniSyncTheme.colors
+    var state by remember(item.id) { mutableStateOf(ExtractionState.IDLE) }
+    val running = state == ExtractionState.RUNNING
+    if (running) {
+        // Leaving the sheet, switching clips or receiving synced text cancels this request.
+        LaunchedEffect(item.id) {
+            try {
+                val result = ImageText.extract(context, item)
+                if (result.isNullOrBlank()) state = ExtractionState.EMPTY else onExtracted(result)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                state = ExtractionState.FAILED
+            } catch (_: UnsatisfiedLinkError) {
+                state = ExtractionState.FAILED
+            }
+        }
+    }
+    OutlinedButton(
+        onClick = { state = ExtractionState.RUNNING },
+        enabled = !running,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = CircleShape
+    ) {
+        Icon(UniSyncIcons.Ocr, null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.size(8.dp))
+        Text(if (running) "Extracting text…" else "Extract text")
+    }
+    when (state) {
+        ExtractionState.EMPTY -> Text("No text found.", style = UniSyncCaption, color = c.text.secondary)
+        ExtractionState.FAILED -> Text("Couldn’t extract text. Try again.", style = UniSyncCaption, color = c.status.danger.fg)
+        else -> Unit
     }
 }
 
@@ -250,7 +292,9 @@ private fun DetailBody(
                     UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
-            if (!item.ocrText.isNullOrBlank()) {
+            var extractedText by remember(item.id, item.ocrText) { mutableStateOf<String?>(null) }
+            val imageText = item.ocrText?.takeIf { it.isNotBlank() } ?: extractedText
+            if (!imageText.isNullOrBlank()) {
                 UniSyncCard(modifier = Modifier.fillMaxWidth(), containerColor = c.surface.raised) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -258,26 +302,20 @@ private fun DetailBody(
                     ) {
                         Icon(UniSyncIcons.Ocr, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
                         Text(
-                            "Synced image text",
+                            "Image text",
                             style = MaterialTheme.typography.titleSmall,
                             color = c.text.primary,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
-                            onClick = { onCopyValue(item.ocrText) },
+                            onClick = { onCopyValue(imageText) },
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) { Text("Copy text", color = c.accent.fg) }
                     }
-                    SelectionContainer {
-                        Text(item.ocrText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
-                    }
+                    Text(imageText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
                 }
             } else {
-                Text(
-                    "A paired desktop can extract text from this image. Once synced, you can copy and search it here.",
-                    style = UniSyncCaption,
-                    color = c.text.secondary
-                )
+                ExtractImageText(item) { extractedText = it }
             }
         }
 
