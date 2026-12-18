@@ -251,7 +251,7 @@ struct ClipboardFeedView: View {
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .leading) {
                             pinButton(item)
-                                .tint(UniSyncTokens.color("status.warning.solid", effectiveScheme))
+                                .tint(UniSyncTokens.color("status.warning.solid", .light))
                         }
                         .swipeActions {
                             Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }

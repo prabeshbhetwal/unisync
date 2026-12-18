@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-18
+
+### Fixed
+- Android’s launcher and Recents icon now match the UniSync logo. Android and iOS use the same in-app artwork as desktop.
+- In Android **Transfers**, choose one or more paired devices before picking files. Each recipient gets a separate transfer. A failed offer leaves that device selected for a retry, and a faster transfer no longer removes files needed by another device.
+- iOS now uses the shared light and dark colors, accent palettes and delivery indicators.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

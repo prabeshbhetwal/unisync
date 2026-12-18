@@ -14,7 +14,7 @@ import org.unisync.android.BuildConfig
 import org.unisync.android.security.AndroidKeystoreVault
 import java.util.Locale
 
-/** `theme ∈ { system (default), light, dark }` — DESIGN.md §3.1. */
+/** `theme ∈ { system (default), light, dark }` — DESIGN.md $3.1. */
 enum class ThemeMode(val label: String) {
     SYSTEM("System"),
     DARK("Dark"),
@@ -26,10 +26,10 @@ enum class ThemeMode(val label: String) {
     }
 }
 
-/** `accent ∈ { indigo (default), teal, sky, violet, emerald, amber }` — DESIGN.md §3.6. */
+/** `accent ∈ { indigo (default), teal, sky, violet, emerald, amber }` — DESIGN.md $3.6. */
 enum class AccentName(val label: String) {
     INDIGO("Cobalt"),
-    TEAL("Teal"),
+    TEAL("Aether Cyan"),
     SKY("Sky"),
     VIOLET("Violet"),
     EMERALD("Emerald"),

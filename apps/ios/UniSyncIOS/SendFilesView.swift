@@ -174,7 +174,7 @@ struct SendFilesView: View {
                             if sending {
                                 HStack(spacing: 8) {
                                     ProgressView()
-                                        .tint(appearance.accent.onSolid(for: effectiveScheme))
+                                        .tint(UniSyncTokens.color("text.secondary", effectiveScheme))
                                     Text("Starting transfer…")
                                 }
                                 .frame(maxWidth: .infinity)

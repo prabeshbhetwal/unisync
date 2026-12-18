@@ -4,16 +4,12 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
-import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -22,10 +18,8 @@ import android.widget.TextView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import org.unisync.android.nativebridge.DeliveryReceiptState
-import org.unisync.android.ui.theme.AccentName
 import org.unisync.android.ui.theme.ReceiptTokens
 import org.unisync.android.ui.theme.UniSyncExtendedColors
-import org.unisync.android.ui.theme.UniSyncPalettes
 
 /** Compose token color -> `@ColorInt` for the View-based keyboard. */
 internal fun Color.argb(): Int = toArgb()
@@ -291,97 +285,5 @@ internal fun Context.imeStripChip(
                 }
             )
         }
-    }
-}
-
-/** The "Linked Clipboards" mark (assets/icon.svg, 512 grid) drawn with the Android canvas. */
-internal class MarkView @JvmOverloads constructor(
-    context: Context,
-    attrs: AttributeSet? = null,
-    defStyleAttr: Int = 0
-) : View(context, attrs, defStyleAttr) {
-
-    constructor(context: Context, from: Int, via: Int, to: Int) : this(context) {
-        setBrandColors(from, via, to)
-    }
-
-    private var gradient: LinearGradient = UniSyncPalettes.extended(dark = true, accentName = AccentName.INDIGO).brand.let { b ->
-        buildGradient(b.from.argb(), b.via.argb(), b.to.argb())
-    }
-
-    private fun buildGradient(from: Int, via: Int, to: Int): LinearGradient = LinearGradient(
-        56f, 40f, 456f, 472f,
-        intArrayOf(from, via, to),
-        floatArrayOf(0f, 0.5f, 1f),
-        Shader.TileMode.CLAMP
-    )
-
-    private val tile = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = gradient }
-    private val white = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt()
-        style = Paint.Style.STROKE
-        strokeWidth = 40f
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val whiteFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
-    private val gap = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 64f
-        strokeJoin = Paint.Join.ROUND
-        shader = gradient
-    }
-
-    fun setBrandColors(from: Int, via: Int, to: Int) {
-        gradient = buildGradient(from, via, to)
-        tile.shader = gradient
-        gap.shader = gradient
-        invalidate()
-    }
-
-    private val cardA = RectF(128f, 122f, 304f, 330f)
-    private val cardB = RectF(208f, 186f, 384f, 394f)
-    private val clip = RectF(172f, 94f, 260f, 146f)
-    private val squircle = Path().apply {
-        moveTo(256f, 0f)
-        cubicTo(437f, 0f, 512f, 75f, 512f, 256f)
-        cubicTo(512f, 437f, 437f, 512f, 256f, 512f)
-        cubicTo(75f, 512f, 0f, 437f, 0f, 256f)
-        cubicTo(0f, 75f, 75f, 0f, 256f, 0f)
-        close()
-    }
-    private val crossBottom = Path().apply { addCircle(208f, 330f, 50f, Path.Direction.CW) }
-    private val crossTop = Path().apply { addCircle(304f, 186f, 50f, Path.Direction.CW) }
-    private val stem = Path().apply {
-        moveTo(249f, 262.4f)
-        lineTo(263f, 262.4f)
-        lineTo(266f, 284f)
-        lineTo(246f, 284f)
-        close()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val s = minOf(width, height) / 512f
-        canvas.save()
-        canvas.scale(s, s)
-        canvas.drawPath(squircle, tile)
-        canvas.drawRoundRect(cardA, 44f, 44f, white)
-        canvas.drawRoundRect(cardB, 44f, 44f, white)
-
-        canvas.save()
-        canvas.clipPath(crossBottom)
-        canvas.drawRoundRect(cardB, 44f, 44f, gap)
-        canvas.drawRoundRect(cardB, 44f, 44f, white)
-        canvas.restore()
-
-        canvas.save()
-        canvas.clipPath(crossTop)
-        canvas.drawRoundRect(cardA, 44f, 44f, gap)
-        canvas.drawRoundRect(cardA, 44f, 44f, white)
-        canvas.restore()
-
-        canvas.drawRoundRect(clip, 26f, 26f, whiteFill)
-        canvas.drawCircle(256f, 248f, 16f, whiteFill)
-        canvas.drawPath(stem, whiteFill)
-        canvas.restore()
     }
 }

@@ -1166,6 +1166,11 @@ impl UniSyncEngine {
             .map(|snap| self.resolve_transfer_snapshot(snap))
     }
 
+    /// An accepted outgoing transfer can resume on reconnect even after a network failure.
+    pub fn transfer_needs_sources(&self, id: Uuid) -> bool {
+        self.transfers.needs_outgoing_sources(id)
+    }
+
     pub fn clear_finished_transfers(&self) {
         self.transfers.clear_finished();
     }

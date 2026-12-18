@@ -1467,6 +1467,9 @@ mod tests {
         let mut sources = HashMap::new();
         sources.insert(0, src_file);
         store.insert_outgoing(out_snap, sources, tx).unwrap();
+        assert!(!store.needs_outgoing_sources(out_id));
+        store.update_state(out_id, |entry| entry.sender_accepted = true);
+        assert!(store.needs_outgoing_sources(out_id));
         let (retried, cancel_flag, _notify, _rx2) = store.prepare_retry(out_id).unwrap();
         assert_eq!(retried.status, TransferStatus::Offered);
         assert!(retried.error.is_none());

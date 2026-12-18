@@ -379,11 +379,10 @@ class UniSyncForegroundService : Service() {
         // Observe incoming file transfer offers & clean up completed send-stage directories.
         scope.launch {
             val notifications = getSystemService(NotificationManager::class.java)
-            UniSyncBridge.stateVersion.collectLatest {
-                if (engineState.value != EngineState.READY) return@collectLatest
+            UniSyncBridge.stateVersion.collect {
+                if (engineState.value != EngineState.READY) return@collect
                 delay(200)
-                val transfers = runCatching { UniSyncBridge.listTransfers() }.getOrDefault(emptyList())
-                SendStageManager.cleanupCompletedTransfers(this@UniSyncForegroundService, transfers)
+                val transfers = SendStageManager.refreshTransfers(this@UniSyncForegroundService) ?: return@collect
                 val incomingOffers = transfers.filter { it.direction == "incoming" && it.status == "offered" }
                 if (incomingOffers.isEmpty() || mainHasClipboardFocus.get()) {
                     notifications.cancel(TRANSFER_NOTIFICATION_ID)
@@ -487,7 +486,7 @@ class UniSyncForegroundService : Service() {
 
     private fun applyPersistedEngineSettings() {
         runCatching { cleanBridgeCache(applicationContext) }
-        runCatching { SendStageManager.cleanupOrphanedOnStartup(this) }
+        runCatching { SendStageManager.refreshTransfers(this) }
 
         val savedDeviceName = UniSyncPrefs.deviceName(this).trim()
         if (savedDeviceName.isNotEmpty()) {

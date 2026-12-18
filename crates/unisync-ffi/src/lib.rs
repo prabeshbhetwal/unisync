@@ -1447,13 +1447,11 @@ pub mod core_bridge {
             Err(e) => return err_str(format!("invalid paths json: {e}")),
         };
         let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        match on_runtime(move |eng| async move {
-            eng.ensure_connected(peer_id).await?;
-            eng.send_files_to_peer(peer_id, pbs, note).await
-        }) {
+        match on_runtime(move |eng| async move { eng.send_files_to_peer(peer_id, pbs, note).await }) {
             Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
             Ok(Err(e)) => err_str(e.to_string()),
-            Err(e) => err_str(e),
+            // The worker may have persisted the offer before the runtime stopped.
+            Err(e) => serde_json::json!({"ok": false, "error": e, "unconfirmed": true}).to_string(),
         }
     }
 
@@ -1462,7 +1460,14 @@ pub mod core_bridge {
             let list: Vec<serde_json::Value> = engine
                 .list_transfers()
                 .iter()
-                .map(transfer_to_json)
+                .map(|transfer| {
+                    let mut json = transfer_to_json(transfer);
+                    if transfer.status == unisync_core::TransferStatus::Failed {
+                        json["needs_sources"] =
+                            engine.transfer_needs_sources(transfer.transfer_id).into();
+                    }
+                    json
+                })
                 .collect();
             ok_str(list)
         }) {

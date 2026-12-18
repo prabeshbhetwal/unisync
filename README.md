@@ -14,6 +14,19 @@
 
 ---
 
+## Devices and Teams
+
+**Circle** pairs your own devices for clipboard sync and direct file transfers. On Android, open **Transfers**, check one or more recipients, then choose the files. Each device gets its own progress and cancellation controls. If an offer fails, the affected paired devices stay selected. Pick the files again to retry.
+
+| Feature | Desktop (Mac, Windows, Linux) | Android | iPhone and iPad |
+| --- | --- | --- | --- |
+| Personal Circle, clipboard history and download rules | Yes | Yes | Yes |
+| Direct file transfer recipients | One or more | One or more | One at a time |
+| LAN Teams, Team Inbox and Split & Route | Yes | Unavailable | Unavailable |
+| Personal and Work Spaces, Quick Shelf and Copied Stack | Yes | Unavailable | Unavailable |
+
+On desktop, select **+ Team** beside **Devices** to create or join a team. Once you join, the button shows the team name or team count. **Team Inbox** appears when you belong to a team or have an inbox item. Pairing a personal device does not automatically share its clipboard with teammates.
+
 ## Background clipboard and downloads
 
 - On macOS, Windows, and Linux, closing the UniSync window leaves sync running in the menu bar or system tray. Choose **Quit UniSync** to stop it. **Start at login** is available in Settings.

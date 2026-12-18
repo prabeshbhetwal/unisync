@@ -4,9 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import org.unisync.android.nativebridge.FileTransfer
+import org.unisync.android.nativebridge.UniSyncBridge
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 internal data class StagedSendResult(
     val stageDir: File,
@@ -22,13 +22,15 @@ internal object SendStageManager {
     private const val ROOT_DIR = "send-stage"
     private val TERMINAL_STATUSES = setOf("completed", "failed", "cancelled", "declined")
 
-    private val activeStagingDirs = ConcurrentHashMap.newKeySet<String>()
-    private val transferStageDirs = ConcurrentHashMap<String, File>()
+    private data class Owners(val peersByTransfer: MutableMap<String, String>, val waitForIdle: Boolean)
+
+    // A null entry protects the directory while copying or offering files to more peers.
+    private val pending = mutableMapOf<File, Owners?>()
 
     fun rootDir(context: Context): File = File(context.cacheDir, ROOT_DIR)
 
-    fun hasActiveStaging(): Boolean =
-        activeStagingDirs.isNotEmpty() || transferStageDirs.isNotEmpty()
+    @Synchronized
+    fun hasActiveStaging(): Boolean = pending.isNotEmpty()
 
     fun sanitizeFileName(raw: String?, fallbackPrefix: String = "unisync"): String {
         val cleaned = raw
@@ -69,9 +71,11 @@ internal object SendStageManager {
      * collision-safe deduplicated filenames. Tracks any unreadable URIs in [StagedSendResult.failedCount].
      */
     fun stageUris(context: Context, uris: List<Uri>): StagedSendResult {
-        val stageDir = File(rootDir(context), UUID.randomUUID().toString()).apply { mkdirs() }
-        val key = stageDir.absolutePath
-        activeStagingDirs.add(key)
+        val stageDir = File(rootDir(context), UUID.randomUUID().toString())
+        synchronized(this) {
+            check(stageDir.mkdirs()) { "Couldn't create transfer directory" }
+            pending[stageDir] = null
+        }
         val staged = mutableListOf<String>()
         var failed = 0
         try {
@@ -94,62 +98,67 @@ internal object SendStageManager {
                 }.getOrDefault(false)
                 if (!ok) failed++
             }
-            if (staged.isEmpty()) {
-                stageDir.deleteRecursively()
-                activeStagingDirs.remove(key)
-            }
+            if (staged.isEmpty()) bindOrDiscard(stageDir, emptyMap())
             return StagedSendResult(stageDir, staged, failed)
         } catch (t: Throwable) {
-            stageDir.deleteRecursively()
-            activeStagingDirs.remove(key)
+            bindOrDiscard(stageDir, emptyMap())
             throw t
         }
     }
 
-    /** Binds a staged directory to a started transfer (or deletes it immediately if send failed). */
-    fun bindOrDiscard(stageDir: File, transferId: String?) {
-        activeStagingDirs.remove(stageDir.absolutePath)
-        if (transferId.isNullOrBlank()) {
-            stageDir.deleteRecursively()
+    /** Publish all owners atomically. A single failed offer cannot discard another peer's files. */
+    @Synchronized
+    fun bindOrDiscard(stageDir: File, peersByTransfer: Map<String, String>, waitForIdle: Boolean = false) {
+        if (peersByTransfer.isNotEmpty() || waitForIdle) {
+            pending[stageDir] = Owners(peersByTransfer.toMutableMap(), waitForIdle)
         } else {
-            transferStageDirs[transferId] = stageDir
+            pending.remove(stageDir)
+            stageDir.deleteRecursively()
         }
     }
 
-    /** Removes stage directories for transfers that finished, failed, cancelled, or disappeared. */
-    fun cleanupCompletedTransfers(context: Context, transfers: List<FileTransfer>) {
+    /** Serialize reads with binding so a stale idle snapshot cannot sweep a newer send. */
+    @Synchronized
+    fun refreshTransfers(context: Context): List<FileTransfer>? {
+        val transfers = runCatching { UniSyncBridge.listTransfers() }.getOrNull() ?: return null
+        cleanupCompletedTransfers(context, transfers) {
+            runCatching { UniSyncBridge.getStatus()?.peers?.map { it.deviceId }?.toSet() }.getOrNull()
+        }
+        return transfers
+    }
+
+    @Synchronized
+    internal fun cleanupCompletedTransfers(
+        context: Context,
+        transfers: List<FileTransfer>,
+        pairedIds: () -> Set<String>? = { null }
+    ) {
         val byId = transfers.associateBy { it.transferId }
-        val toRemove = mutableListOf<String>()
-        for ((id, dir) in transferStageDirs) {
-            val t = byId[id]
-            if (t == null || t.status in TERMINAL_STATUSES) {
+        val paired by lazy(pairedIds)
+        val idle = transfers.none {
+            it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources)
+        }
+        val entries = pending.iterator()
+        while (entries.hasNext()) {
+            val (dir, owners) = entries.next()
+            if (owners == null) continue
+            owners.peersByTransfer.entries.removeAll { (id, peer) ->
+                val transfer = byId[id]
+                // A missing transfer alone is not proof of completion. Revocation removes
+                // its native receipt, so check current Circle membership before cleanup.
+                if (transfer == null) paired?.contains(peer) == false
+                else transfer.status in TERMINAL_STATUSES && !transfer.needsSources
+            }
+            if (owners.peersByTransfer.isEmpty() && (idle || !owners.waitForIdle)) {
+                entries.remove()
                 dir.deleteRecursively()
-                toRemove.add(id)
             }
         }
-        toRemove.forEach { transferStageDirs.remove(it) }
 
-        val anyActiveOutgoing = transfers.any {
-            it.direction == "outgoing" && (it.status == "offered" || it.status == "transferring")
-        }
-        if (!anyActiveOutgoing) {
-            sweepOrphans(context)
-        }
-    }
-
-    /** Sweeps stale directories under `send-stage` left from previous app runs on service startup. */
-    fun cleanupOrphanedOnStartup(context: Context) {
-        transferStageDirs.clear()
-        sweepOrphans(context)
-    }
-
-    private fun sweepOrphans(context: Context) {
-        val root = rootDir(context)
-        if (!root.isDirectory) return
-        val protectedPaths = activeStagingDirs.toSet() + transferStageDirs.values.map { it.absolutePath }.toSet()
-        root.listFiles()?.forEach { child ->
-            if (child.absolutePath !in protectedPaths) {
-                runCatching { child.deleteRecursively() }
+        // A service restart may resume an outgoing transfer from a previous process.
+        if (idle) {
+            rootDir(context).listFiles()?.forEach { dir ->
+                if (dir !in pending) dir.deleteRecursively()
             }
         }
     }

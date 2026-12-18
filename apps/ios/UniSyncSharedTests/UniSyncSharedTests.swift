@@ -824,72 +824,80 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertNotNil(jsonItem.prettyPrintedJSON())
     }
 
-    func testV2ThemeTokensMatchDesignTokensJSONParity() throws {
-        // Obsidian Monochrome Dark surfaces + recess
-        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .dark), "#090B0E")
-        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .dark), "#0B0D12")
-        XCTAssertEqual(UniSyncTokens.hex("surface.base", .dark), "#0F1115")
-        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .dark), "#13161D")
-        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .dark), "#151820")
-        XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .dark), "#1C2029")
-        XCTAssertEqual(UniSyncTokens.hex("surface.floating", .dark), "#222733")
-        XCTAssertEqual(UniSyncTokens.hex("text.primary", .dark), "#F4F6FA")
-        XCTAssertEqual(UniSyncTokens.hex("text.secondary", .dark), "#A4ADBD")
-        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .dark), "#959FB2")
+    func testSharedLightAndDarkColors() throws {
+        // Dark surfaces and text
+        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .dark), "#07090C")
+        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .dark), "#07090C")
+        XCTAssertEqual(UniSyncTokens.hex("surface.base", .dark), "#0F1218E6")
+        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .dark), "#080A0EC2")
+        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .dark), "#151921F0")
+        XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .dark), "#1A1E27F2")
+        XCTAssertEqual(UniSyncTokens.hex("surface.floating", .dark), "#1E232DF7")
+        XCTAssertEqual(UniSyncTokens.hex("text.primary", .dark), "#F3F5FA")
+        XCTAssertEqual(UniSyncTokens.hex("text.secondary", .dark), "#A6AEBD")
+        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .dark), "#747E90")
 
-        // Alabaster Paper Light surfaces + recess
-        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .light), "#ECEFF4")
-        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .light), "#F5F7FA")
-        XCTAssertEqual(UniSyncTokens.hex("surface.base", .light), "#FAFBFD")
-        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .light), "#F3F5F9")
-        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .light), "#FFFFFF")
-        XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .light), "#EEF1F6")
-        XCTAssertEqual(UniSyncTokens.hex("surface.floating", .light), "#FFFFFF")
-        XCTAssertEqual(UniSyncTokens.hex("text.primary", .light), "#11141A")
-        XCTAssertEqual(UniSyncTokens.hex("text.secondary", .light), "#525B6A")
-        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#576170")
+        // Light surfaces and text
+        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .light), "#EBE9E4")
+        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .light), "#EBE9E4")
+        XCTAssertEqual(UniSyncTokens.hex("surface.base", .light), "#FAF9F6ED")
+        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .light), "#E2E0DAA6")
+        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .light), "#FFFFFFF7")
+        XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .light), "#FAF9F6F5")
+        XCTAssertEqual(UniSyncTokens.hex("surface.floating", .light), "#FFFFFFFC")
+        XCTAssertEqual(UniSyncTokens.hex("text.primary", .light), "#11141B")
+        XCTAssertEqual(UniSyncTokens.hex("text.secondary", .light), "#4B5361")
+        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#687080")
 
         // Cobalt default accent on preserved `indigo` key
         XCTAssertEqual(AccentPalette.indigo.displayName, "Cobalt")
-        XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .dark), "#245EE2")
-        XCTAssertEqual(AccentPalette.indigo.hex("fg", for: .dark), "#8BB8FF")
-        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .dark), "#172238")
-        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .dark), "#26467F")
-        XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .light), "#1B56D6")
-        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .light), "#EBF2FF")
-        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .light), "#A8C5F8")
+        XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .dark), "#60A5FA")
+        XCTAssertEqual(AccentPalette.indigo.hex("fg", for: .dark), "#60A5FA")
+        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .dark), "#60A5FA24")
+        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .dark), "#60A5FA66")
+        XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .light), "#1D4ED8")
+        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .light), "#1D4ED81C")
+        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .light), "#1D4ED857")
 
-        // Translucent Whisper-Glass Delivery Receipt tokens (`USReceiptTokens`)
+        XCTAssertEqual(AccentPalette.teal.displayName, "Aether Cyan")
+        for palette in AccentPalette.allCases {
+            for key in ["solid", "solidHover", "solidPressed", "onSolid", "fg", "subtle", "border", "ring"] {
+                XCTAssertNotNil(palette.hex(key, for: .dark))
+                XCTAssertNotNil(palette.hex(key, for: .light))
+            }
+        }
+
+        // Delivery receipts
         let darkLocal = USReceiptTokens.local(for: .dark)
         XCTAssertEqual(darkLocal.bgHex, "#00000000")
-        XCTAssertEqual(darkLocal.ringHex, "#9EA7B733")
-        XCTAssertEqual(darkLocal.inkHex, "#9EA7B78F")
+        XCTAssertEqual(darkLocal.ringHex, "#A6AEBD38")
+        XCTAssertEqual(darkLocal.inkHex, "#A6AEBD99")
 
         let darkOnline = USReceiptTokens.online(for: .dark)
-        XCTAssertEqual(darkOnline.ringHex, "#9EA7B75C")
-        XCTAssertEqual(darkOnline.inkHex, "#C4CCDAC7")
+        XCTAssertEqual(darkOnline.ringHex, "#2FE39A61")
+        XCTAssertEqual(darkOnline.inkHex, "#2FE39A")
 
         let darkLimit = USReceiptTokens.limit(for: .dark)
-        XCTAssertEqual(darkLimit.bgHex, "#E59A2414")
-        XCTAssertEqual(darkLimit.ringHex, "#E59A2466")
-        XCTAssertEqual(darkLimit.inkHex, "#F0B34CD6")
+        XCTAssertEqual(darkLimit.bgHex, "#F5B94E21")
+        XCTAssertEqual(darkLimit.ringHex, "#F5B94E61")
+        XCTAssertEqual(darkLimit.inkHex, "#F5B94E")
 
         let darkAll = USReceiptTokens.all(for: .dark)
-        XCTAssertEqual(darkAll.bgHex, "#3B82F62E")
-        XCTAssertEqual(darkAll.bgHoverHex, "#3B82F647")
-        XCTAssertEqual(darkAll.ringHex, "#60A5FA5C")
-        XCTAssertEqual(darkAll.inkHex, "#93C5FDF0")
+        XCTAssertEqual(darkAll.bgHex, "#2FE39A21")
+        XCTAssertEqual(darkAll.bgHoverHex, "#2FE39A38")
+        XCTAssertEqual(darkAll.ringHex, "#2FE39A61")
+        XCTAssertEqual(darkAll.inkHex, "#2FE39A")
 
         let lightAll = USReceiptTokens.all(for: .light)
-        XCTAssertEqual(lightAll.bgHex, "#2563EB1F")
-        XCTAssertEqual(lightAll.bgHoverHex, "#2563EB33")
-        XCTAssertEqual(lightAll.ringHex, "#2563EB4D")
-        XCTAssertEqual(lightAll.inkHex, "#1D4ED8E0")
+        XCTAssertEqual(lightAll.bgHex, "#0E8A581C")
+        XCTAssertEqual(lightAll.bgHoverHex, "#0E8A582E")
+        XCTAssertEqual(lightAll.ringHex, "#0E8A5857")
+        XCTAssertEqual(lightAll.inkHex, "#0E8A58")
 
         let lightLimit = USReceiptTokens.limit(for: .light)
-        XCTAssertEqual(lightLimit.bgHex, "#B453090F")
-        XCTAssertEqual(lightLimit.ringHex, "#B4530957")
-        XCTAssertEqual(lightLimit.inkHex, "#B45309CC")
+        XCTAssertEqual(lightLimit.bgHex, "#A661091C")
+        XCTAssertEqual(lightLimit.ringHex, "#A6610957")
+        XCTAssertEqual(lightLimit.inkHex, "#A66109")
     }
 }
 
