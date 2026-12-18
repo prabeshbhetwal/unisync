@@ -621,17 +621,16 @@ export function normalizeRect(start: Point, end: Point): Rect {
 }
 
 /**
- * Intersects a viewport `Rect` with the displayed image bounds in viewport coordinates.
- * Returns `null` when there is no positive-area intersection or inputs are non-finite.
+ * Computes the intersection of the displayed image bounding box and the visible
+ * viewport `[0, viewportSize.width] × [0, viewportSize.height]` in CSS pixels.
+ * Returns `null` when there is no positive-area overlap or inputs are invalid.
  */
-export function clampViewportRectToImage(
-  rect: Rect,
+export function getVisibleImageRectInViewport(
   imageSize: Size,
   viewportSize: Size,
   transform: ViewerTransform,
 ): Rect | null {
   if (
-    !isValidRect(rect) ||
     !isValidSize(imageSize) ||
     !isValidSize(viewportSize) ||
     !Number.isFinite(transform.scale) ||
@@ -641,14 +640,11 @@ export function clampViewportRectToImage(
   ) {
     return null;
   }
-  if (!(rect.width > 0 && rect.height > 0)) {
-    return null;
-  }
   const imageRect = getImageRectInViewport(imageSize, viewportSize, transform);
-  const left = Math.max(rect.left, imageRect.left);
-  const top = Math.max(rect.top, imageRect.top);
-  const right = Math.min(rect.left + rect.width, imageRect.left + imageRect.width);
-  const bottom = Math.min(rect.top + rect.height, imageRect.top + imageRect.height);
+  const left = Math.max(0, imageRect.left);
+  const top = Math.max(0, imageRect.top);
+  const right = Math.min(viewportSize.width, imageRect.left + imageRect.width);
+  const bottom = Math.min(viewportSize.height, imageRect.top + imageRect.height);
   const width = right - left;
   const height = bottom - top;
   if (!(width > 0 && height > 0) || !Number.isFinite(left) || !Number.isFinite(top)) {
@@ -660,6 +656,107 @@ export function clampViewportRectToImage(
     width: normalizeZero(width),
     height: normalizeZero(height),
   };
+}
+
+/**
+ * Intersects a viewport `Rect` with BOTH the viewport bounds
+ * `[0, viewportSize.width] × [0, viewportSize.height]` and the displayed image
+ * bounds (`getVisibleImageRectInViewport`) in viewport CSS coordinates.
+ * Returns `null` when there is no positive-area intersection or inputs are non-finite.
+ */
+export function clampViewportRectToImage(
+  rect: Rect,
+  imageSize: Size,
+  viewportSize: Size,
+  transform: ViewerTransform,
+): Rect | null {
+  if (!isValidRect(rect) || !(rect.width > 0 && rect.height > 0)) {
+    return null;
+  }
+  const visibleImageRect = getVisibleImageRectInViewport(imageSize, viewportSize, transform);
+  if (!visibleImageRect) {
+    return null;
+  }
+  const left = Math.max(rect.left, visibleImageRect.left);
+  const top = Math.max(rect.top, visibleImageRect.top);
+  const right = Math.min(rect.left + rect.width, visibleImageRect.left + visibleImageRect.width);
+  const bottom = Math.min(rect.top + rect.height, visibleImageRect.top + visibleImageRect.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (!(width > 0 && height > 0) || !Number.isFinite(left) || !Number.isFinite(top)) {
+    return null;
+  }
+  return {
+    left: normalizeZero(left),
+    top: normalizeZero(top),
+    width: normalizeZero(width),
+    height: normalizeZero(height),
+  };
+}
+
+function viewportRectToNaturalCrop(
+  rect: Rect,
+  imageRect: Rect,
+  scale: number,
+  naturalWidth: number,
+  naturalHeight: number,
+): CropRect | null {
+  const natLeft = (rect.left - imageRect.left) / scale;
+  const natTop = (rect.top - imageRect.top) / scale;
+  const natRight = (rect.left + rect.width - imageRect.left) / scale;
+  const natBottom = (rect.top + rect.height - imageRect.top) / scale;
+
+  if (
+    !Number.isFinite(natLeft) ||
+    !Number.isFinite(natTop) ||
+    !Number.isFinite(natRight) ||
+    !Number.isFinite(natBottom)
+  ) {
+    return null;
+  }
+
+  const x1 = clampInt(Math.floor(natLeft + COORD_EPS), 0, naturalWidth);
+  const y1 = clampInt(Math.floor(natTop + COORD_EPS), 0, naturalHeight);
+  const x2 = clampInt(Math.ceil(natRight - COORD_EPS), 0, naturalWidth);
+  const y2 = clampInt(Math.ceil(natBottom - COORD_EPS), 0, naturalHeight);
+
+  const width = x2 - x1;
+  const height = y2 - y1;
+  if (!(width >= 1 && height >= 1)) {
+    return null;
+  }
+
+  return { x: x1, y: y1, width, height };
+}
+
+/**
+ * Returns the integer natural-pixel bounds of the currently visible portion of
+ * the image inside the viewport (using epsilon-stabilized `floor`/`ceil`,
+ * safely clamped to `[0, naturalWidth] × [0, naturalHeight]`).
+ * Returns `null` when no positive-area portion of the image is visible.
+ */
+export function getVisibleCropBounds(
+  imageSize: Size,
+  viewportSize: Size,
+  transform: ViewerTransform,
+): CropRect | null {
+  const visibleRect = getVisibleImageRectInViewport(imageSize, viewportSize, transform);
+  if (!visibleRect) {
+    return null;
+  }
+  const naturalWidth = Math.round(imageSize.width);
+  const naturalHeight = Math.round(imageSize.height);
+  if (!(naturalWidth > 0 && naturalHeight > 0)) {
+    return null;
+  }
+  const imageRect = getImageRectInViewport(imageSize, viewportSize, transform);
+  return viewportRectToNaturalCrop(
+    visibleRect,
+    imageRect,
+    transform.scale,
+    naturalWidth,
+    naturalHeight,
+  );
 }
 
 function resolveSelectionThresholds(
@@ -688,14 +785,16 @@ function resolveSelectionThresholds(
 
 /**
  * Maps a viewport drag selection (`startViewport -> endViewport`) into an integer
- * natural-pixel `CropRect` clamped to `[0, naturalWidth] × [0, naturalHeight]`.
+ * natural-pixel `CropRect` clamped to the visible image bounds within the viewport
+ * (`[0, viewportSize.width] × [0, viewportSize.height] ∩ imageRect`) and
+ * `[0, naturalWidth] × [0, naturalHeight]`.
  *
  * Uses epsilon-stabilized `floor` for min edges and `ceil` for max edges so
  * boundary pixels are not clipped off and exact integer boundaries do not drift
  * under floating-point division.
  *
- * Returns `null` if the selection does not intersect the image or is smaller than
- * the configured minimum viewport / natural pixel thresholds.
+ * Returns `null` if the selection does not intersect the visible image area or is
+ * smaller than the configured minimum viewport / natural pixel thresholds.
  */
 export function viewportSelectionToCropRect(
   startViewport: Point,
@@ -738,32 +837,18 @@ export function viewportSelectionToCropRect(
   }
 
   const imageRect = getImageRectInViewport(imageSize, viewportSize, transform);
-  const natLeft = (intersected.left - imageRect.left) / transform.scale;
-  const natTop = (intersected.top - imageRect.top) / transform.scale;
-  const natRight = (intersected.left + intersected.width - imageRect.left) / transform.scale;
-  const natBottom = (intersected.top + intersected.height - imageRect.top) / transform.scale;
-
-  if (
-    !Number.isFinite(natLeft) ||
-    !Number.isFinite(natTop) ||
-    !Number.isFinite(natRight) ||
-    !Number.isFinite(natBottom)
-  ) {
+  const crop = viewportRectToNaturalCrop(
+    intersected,
+    imageRect,
+    transform.scale,
+    naturalWidth,
+    naturalHeight,
+  );
+  if (!crop || !(crop.width >= minNaturalPx && crop.height >= minNaturalPx)) {
     return null;
   }
 
-  const x1 = clampInt(Math.floor(natLeft + COORD_EPS), 0, naturalWidth);
-  const y1 = clampInt(Math.floor(natTop + COORD_EPS), 0, naturalHeight);
-  const x2 = clampInt(Math.ceil(natRight - COORD_EPS), 0, naturalWidth);
-  const y2 = clampInt(Math.ceil(natBottom - COORD_EPS), 0, naturalHeight);
-
-  const width = x2 - x1;
-  const height = y2 - y1;
-  if (!(width >= minNaturalPx && height >= minNaturalPx)) {
-    return null;
-  }
-
-  return { x: x1, y: y1, width, height };
+  return crop;
 }
 
 /**
@@ -833,5 +918,149 @@ export function nudgeCropRect(
   const dy = Number.isFinite(deltaY) ? Math.trunc(deltaY) : 0;
   const x = clampInt(Math.round(crop.x) + dx, 0, maxW - width);
   const y = clampInt(Math.round(crop.y) + dy, 0, maxH - height);
+  return { x, y, width, height };
+}
+
+/**
+ * Converts a viewport CSS-pixel keyboard step (e.g. `16` CSS px) into a
+ * non-zero integer natural-pixel step, preserving sign and guaranteeing at
+ * least `±1` whenever `viewportDeltaPx !== 0` and `scale > 0`.
+ */
+export function viewportDeltaToNaturalDelta(viewportDeltaPx: number, scale: number): number {
+  if (
+    !Number.isFinite(viewportDeltaPx) ||
+    viewportDeltaPx === 0 ||
+    !Number.isFinite(scale) ||
+    scale <= 0
+  ) {
+    return 0;
+  }
+  const raw = Math.abs(viewportDeltaPx) / scale;
+  if (!Number.isFinite(raw)) {
+    return 0;
+  }
+  const magnitude = Math.max(1, Math.round(raw));
+  return normalizeZero(viewportDeltaPx > 0 ? magnitude : -magnitude);
+}
+
+/**
+ * Creates a centered initial `CropRect` inside the currently visible portion of
+ * the image for keyboard-only region selection.
+ *
+ * Defaults to `fraction = 0.5` of the visible natural image width/height,
+ * respecting `DEFAULT_MIN_SELECTION_NATURAL_PX` and clamped cleanly to
+ * `getVisibleCropBounds(imageSize, viewportSize, transform)`.
+ * Returns `null` if no visible region meets `DEFAULT_MIN_SELECTION_NATURAL_PX`.
+ */
+export function createKeyboardCropRect(
+  imageSize: Size,
+  viewportSize: Size,
+  transform: ViewerTransform,
+  fraction = 0.5,
+): CropRect | null {
+  const visible = getVisibleCropBounds(imageSize, viewportSize, transform);
+  if (!visible) {
+    return null;
+  }
+  if (
+    visible.width < DEFAULT_MIN_SELECTION_NATURAL_PX ||
+    visible.height < DEFAULT_MIN_SELECTION_NATURAL_PX
+  ) {
+    return null;
+  }
+
+  const safeFraction =
+    Number.isFinite(fraction) && fraction > 0 ? Math.min(1, fraction) : 0.5;
+  const width = clampInt(
+    Math.round(visible.width * safeFraction),
+    DEFAULT_MIN_SELECTION_NATURAL_PX,
+    visible.width,
+  );
+  const height = clampInt(
+    Math.round(visible.height * safeFraction),
+    DEFAULT_MIN_SELECTION_NATURAL_PX,
+    visible.height,
+  );
+  const x = clampInt(
+    visible.x + Math.floor((visible.width - width) / 2),
+    visible.x,
+    visible.x + visible.width - width,
+  );
+  const y = clampInt(
+    visible.y + Math.floor((visible.height - height) / 2),
+    visible.y,
+    visible.y + visible.height - height,
+  );
+  return { x, y, width, height };
+}
+
+/**
+ * Moves a `CropRect` by `(dx, dy)` natural pixels while preserving its width
+ * and height (clamped to `bounds` dimensions if larger), keeping the resulting
+ * rectangle strictly inside `bounds`.
+ */
+export function moveCropRectWithinBounds(
+  crop: CropRect,
+  dx: number,
+  dy: number,
+  bounds: CropRect,
+): CropRect {
+  const boundsX = Number.isFinite(bounds.x) ? Math.round(bounds.x) : 0;
+  const boundsY = Number.isFinite(bounds.y) ? Math.round(bounds.y) : 0;
+  const boundsW = Math.max(1, Number.isFinite(bounds.width) ? Math.round(bounds.width) : 1);
+  const boundsH = Math.max(1, Number.isFinite(bounds.height) ? Math.round(bounds.height) : 1);
+
+  const width = clampInt(Number.isFinite(crop.width) ? Math.round(crop.width) : 1, 1, boundsW);
+  const height = clampInt(Number.isFinite(crop.height) ? Math.round(crop.height) : 1, 1, boundsH);
+  const stepX = Number.isFinite(dx) ? Math.round(dx) : 0;
+  const stepY = Number.isFinite(dy) ? Math.round(dy) : 0;
+  const baseX = Number.isFinite(crop.x) ? Math.round(crop.x) : boundsX;
+  const baseY = Number.isFinite(crop.y) ? Math.round(crop.y) : boundsY;
+
+  const x = clampInt(baseX + stepX, boundsX, boundsX + boundsW - width);
+  const y = clampInt(baseY + stepY, boundsY, boundsY + boundsH - height);
+  return { x, y, width, height };
+}
+
+/**
+ * Resizes a `CropRect` from its right and bottom edges by `(dWidth, dHeight)`
+ * natural pixels, clamping strictly inside `bounds` and enforcing `>= minSize`
+ * (capped by `bounds` width/height).
+ */
+export function resizeCropRectWithinBounds(
+  crop: CropRect,
+  dWidth: number,
+  dHeight: number,
+  bounds: CropRect,
+  minSize = DEFAULT_MIN_SELECTION_NATURAL_PX,
+): CropRect {
+  const boundsX = Number.isFinite(bounds.x) ? Math.round(bounds.x) : 0;
+  const boundsY = Number.isFinite(bounds.y) ? Math.round(bounds.y) : 0;
+  const boundsW = Math.max(1, Number.isFinite(bounds.width) ? Math.round(bounds.width) : 1);
+  const boundsH = Math.max(1, Number.isFinite(bounds.height) ? Math.round(bounds.height) : 1);
+  const boundsRight = boundsX + boundsW;
+  const boundsBottom = boundsY + boundsH;
+
+  const requestedMin =
+    Number.isFinite(minSize) && minSize >= 1
+      ? Math.trunc(minSize)
+      : DEFAULT_MIN_SELECTION_NATURAL_PX;
+  const minW = Math.min(requestedMin, boundsW);
+  const minH = Math.min(requestedMin, boundsH);
+
+  const baseX = Number.isFinite(crop.x) ? Math.round(crop.x) : boundsX;
+  const baseY = Number.isFinite(crop.y) ? Math.round(crop.y) : boundsY;
+  const x = clampInt(baseX, boundsX, boundsRight - minW);
+  const y = clampInt(baseY, boundsY, boundsBottom - minH);
+
+  const maxWidth = boundsRight - x;
+  const maxHeight = boundsBottom - y;
+  const baseW = Number.isFinite(crop.width) ? Math.round(crop.width) : minW;
+  const baseH = Number.isFinite(crop.height) ? Math.round(crop.height) : minH;
+  const stepW = Number.isFinite(dWidth) ? Math.round(dWidth) : 0;
+  const stepH = Number.isFinite(dHeight) ? Math.round(dHeight) : 0;
+
+  const width = clampInt(baseW + stepW, minW, maxWidth);
+  const height = clampInt(baseH + stepH, minH, maxHeight);
   return { x, y, width, height };
 }

@@ -20,23 +20,30 @@ import {
   computeFitScale,
   computeResetTransform,
   computeWheelZoomScale,
+  createKeyboardCropRect,
   type CropRect,
   cropRectToViewportRect,
+  DEFAULT_MIN_SELECTION_NATURAL_PX,
   formatZoomPercent,
   getImageRectInViewport,
   getPanBounds,
+  getVisibleCropBounds,
+  getVisibleImageRectInViewport,
   getZoomBounds,
   getZoomPercent,
   imagePointToViewportPoint,
   MAX_ZOOM_RATIO,
   MIN_ZOOM_RATIO,
+  moveCropRectWithinBounds,
   normalizeRect,
   nudgeCropRect,
   panByDelta,
   reconcileTransformOnResize,
+  resizeCropRectWithinBounds,
   type Size,
   stepZoomIn,
   stepZoomOut,
+  viewportDeltaToNaturalDelta,
   viewportPointToImagePoint,
   viewportSelectionToCropRect,
   type ViewerTransform,
@@ -445,13 +452,14 @@ describe("ImageViewer Math — Coordinate Mapping & Region Selection", () => {
       height: 600,
     });
 
-    // Sub-pixel edges round outward (floor min, ceil max) so partial edge pixels are never clipped
+    // Sub-pixel edges round outward (floor min, ceil max) so partial edge pixels are never clipped.
+    // Pick natural coordinates inside the visible viewport at 400% zoom (centered around 800, 600).
     const scale4: ViewerTransform = { scale: 4, panX: 0, panY: 0, mode: "custom" };
-    const subStart = imagePointToViewportPoint({ x: 10.7, y: 20.6 }, img, vp, scale4);
-    const subEnd = imagePointToViewportPoint({ x: 20.2, y: 30.3 }, img, vp, scale4);
+    const subStart = imagePointToViewportPoint({ x: 710.7, y: 550.6 }, img, vp, scale4);
+    const subEnd = imagePointToViewportPoint({ x: 720.2, y: 560.3 }, img, vp, scale4);
     expect(viewportSelectionToCropRect(subStart, subEnd, img, vp, scale4)).toEqual({
-      x: 10,
-      y: 20,
+      x: 710,
+      y: 550,
       width: 11,
       height: 11,
     });
@@ -490,11 +498,151 @@ describe("ImageViewer Math — Coordinate Mapping & Region Selection", () => {
       viewportSelectionToCropRect({ x: 400, y: 350 }, { x: 403, y: 353 }, img, vp, transform),
     ).toBeNull();
 
-    // High zoom (16x): dragging 6 viewport px inside a single natural pixel (< 2 natural px) -> null
+    // High zoom (16x): dragging 6.4 viewport px inside a single visible natural pixel (< 2 natural px) -> null
     const highZoom: ViewerTransform = { scale: 16, panX: 0, panY: 0, mode: "custom" };
-    const p1 = imagePointToViewportPoint({ x: 100.1, y: 100.1 }, img, vp, highZoom);
-    const p2 = imagePointToViewportPoint({ x: 100.5, y: 100.5 }, img, vp, highZoom); // 6.4 viewport px, 1 natural px
+    const p1 = imagePointToViewportPoint({ x: 400.1, y: 300.1 }, img, vp, highZoom);
+    const p2 = imagePointToViewportPoint({ x: 400.5, y: 300.5 }, img, vp, highZoom); // 6.4 viewport px, 1 natural px
+    expect(clampViewportRectToImage(normalizeRect(p1, p2), img, vp, highZoom)?.width).toBeCloseTo(6.4, 6);
     expect(viewportSelectionToCropRect(p1, p2, img, vp, highZoom)).toBeNull();
+  });
+
+  test("Issue 4 regression: dragging beyond the viewport clamps to visible bounds and excludes hidden pixels", () => {
+    // Astra exact scenario: 1600x1200 at Actual size (scale 1) inside an 800x500 viewport.
+    // imageRect = (-400, -350, 1600, 1200); visible natural pixels = x:[400..1200], y:[350..850].
+    const img: Size = { width: 1600, height: 1200 };
+    const vp: Size = { width: 800, height: 500 };
+    const actual: ViewerTransform = computeActualTransform(1);
+
+    // Top overflow: drag 60 CSS px above viewport (y = -60 to y = 120) -> MUST clamp top to y = 0 (natural y = 350)
+    expect(
+      clampViewportRectToImage({ left: 100, top: -60, width: 200, height: 180 }, img, vp, actual),
+    ).toEqual({ left: 100, top: 0, width: 200, height: 120 });
+
+    const topOverflowCrop = viewportSelectionToCropRect(
+      { x: 100, y: -60 },
+      { x: 300, y: 120 },
+      img,
+      vp,
+      actual,
+    );
+    expect(topOverflowCrop).toEqual({ x: 500, y: 350, width: 200, height: 120 });
+    // Identical in reverse drag direction and identical to dragging cleanly to y = 0
+    expect(
+      viewportSelectionToCropRect({ x: 300, y: 120 }, { x: 100, y: -60 }, img, vp, actual),
+    ).toEqual(topOverflowCrop);
+    expect(
+      viewportSelectionToCropRect({ x: 100, y: 0 }, { x: 300, y: 120 }, img, vp, actual),
+    ).toEqual(topOverflowCrop);
+
+    // Left overflow: drag 80 CSS px past left edge -> clamps left to viewport x = 0 (natural x = 400)
+    expect(
+      viewportSelectionToCropRect({ x: -80, y: 100 }, { x: 150, y: 260 }, img, vp, actual),
+    ).toEqual({ x: 400, y: 450, width: 150, height: 160 });
+
+    // Right overflow: drag 90 CSS px past right edge -> clamps right to viewport x = 800 (natural x = 1200)
+    expect(
+      viewportSelectionToCropRect({ x: 640, y: 100 }, { x: 890, y: 260 }, img, vp, actual),
+    ).toEqual({ x: 1040, y: 450, width: 160, height: 160 });
+
+    // Bottom overflow: drag 75 CSS px past bottom edge -> clamps bottom to viewport y = 500 (natural y = 850)
+    expect(
+      viewportSelectionToCropRect({ x: 200, y: 380 }, { x: 420, y: 575 }, img, vp, actual),
+    ).toEqual({ x: 600, y: 730, width: 220, height: 120 });
+
+    // Overflowing all 4 edges simultaneously clamps strictly to visible crop bounds
+    expect(
+      viewportSelectionToCropRect({ x: -60, y: -60 }, { x: 860, y: 560 }, img, vp, actual),
+    ).toEqual({ x: 400, y: 350, width: 800, height: 500 });
+
+    // Drag completely inside off-viewport hidden pixels (inside imageRect, outside viewport) -> null
+    expect(
+      clampViewportRectToImage({ left: -200, top: -200, width: 150, height: 150 }, img, vp, actual),
+    ).toBeNull();
+    expect(
+      viewportSelectionToCropRect({ x: -200, y: -200 }, { x: -50, y: -50 }, img, vp, actual),
+    ).toBeNull();
+
+    // Off-viewport drag with only 2 CSS px inside viewport (< 4px threshold) -> null
+    expect(
+      viewportSelectionToCropRect({ x: 100, y: -60 }, { x: 300, y: 2 }, img, vp, actual),
+    ).toBeNull();
+
+    // Retina DPR=2 Actual size (scale 0.5) on 2000x1600 inside 800x500 viewport:
+    // displayed 1000x800 at (-100, -150) -> visible natural region is x:[200..1800], y:[300..1300].
+    const retinaImg: Size = { width: 2000, height: 1600 };
+    const retinaActual = computeActualTransform(computeActualScale(2));
+    expect(
+      viewportSelectionToCropRect({ x: 100, y: -60 }, { x: 300, y: 120 }, retinaImg, vp, retinaActual),
+    ).toEqual({ x: 400, y: 300, width: 400, height: 240 });
+  });
+
+  test("getVisibleImageRectInViewport and getVisibleCropBounds report visible geometry accurately", () => {
+    const img: Size = { width: 1600, height: 1200 };
+    const vp: Size = { width: 800, height: 500 };
+
+    // 1. Fit mode (entire image visible, pillarboxed inside 800x500 with 0 padding -> scale = 500/1200)
+    const fit = computeResetTransform(img, vp, 1, 0);
+    const fitImgRect = getImageRectInViewport(img, vp, fit);
+    expect(getVisibleImageRectInViewport(img, vp, fit)).toEqual(fitImgRect);
+    expect(getVisibleCropBounds(img, vp, fit)).toEqual({ x: 0, y: 0, width: 1600, height: 1200 });
+
+    // 2. Actual size overflowing viewport on all sides
+    const actual = computeActualTransform(1);
+    expect(getVisibleImageRectInViewport(img, vp, actual)).toEqual({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 500,
+    });
+    expect(getVisibleCropBounds(img, vp, actual)).toEqual({
+      x: 400,
+      y: 350,
+      width: 800,
+      height: 500,
+    });
+
+    // 3. Partial overflow on one axis only (2000x400 panorama at scale 1 inside 800x600, panned -200)
+    const pano: Size = { width: 2000, height: 400 };
+    const vp600: Size = { width: 800, height: 600 };
+    const pannedPano: ViewerTransform = { scale: 1, panX: -200, panY: 0, mode: "actual" };
+    // imageRect = (-800, 100, 2000, 400) -> visible rect = (0, 100, 800, 400)
+    expect(getVisibleImageRectInViewport(pano, vp600, pannedPano)).toEqual({
+      left: 0,
+      top: 100,
+      width: 800,
+      height: 400,
+    });
+    expect(getVisibleCropBounds(pano, vp600, pannedPano)).toEqual({
+      x: 800,
+      y: 0,
+      width: 800,
+      height: 400,
+    });
+
+    // 4. Zoomed 300% + panned with non-integer natural left/right edges (floor/ceil safely inside image)
+    const zoomedPanned: ViewerTransform = { scale: 3, panX: 150, panY: -90, mode: "custom" };
+    expect(getVisibleImageRectInViewport(img, vp600, zoomedPanned)).toEqual({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+    });
+    expect(getVisibleCropBounds(img, vp600, zoomedPanned)).toEqual({
+      x: 616,
+      y: 530,
+      width: 268,
+      height: 200,
+    });
+
+    // 5. Completely off-screen or invalid inputs -> null
+    const offscreen: ViewerTransform = { scale: 1, panX: 5000, panY: 0, mode: "custom" };
+    expect(getVisibleImageRectInViewport(img, vp, offscreen)).toBeNull();
+    expect(getVisibleCropBounds(img, vp, offscreen)).toBeNull();
+    expect(getVisibleImageRectInViewport({ width: 0, height: 100 }, vp, actual)).toBeNull();
+    expect(getVisibleCropBounds(img, { width: 0, height: 500 }, actual)).toBeNull();
+    expect(
+      getVisibleCropBounds(img, vp, { scale: Number.NaN, panX: 0, panY: 0, mode: "custom" }),
+    ).toBeNull();
   });
 
   test("cropRectToViewportRect keeps committed selection locked across subsequent zooms and pans", () => {
@@ -537,15 +685,168 @@ describe("ImageViewer Math — Coordinate Mapping & Region Selection", () => {
     expect(bottomRightNatural.x).toBeCloseTo(committedCrop!.x + committedCrop!.width, 8);
     expect(bottomRightNatural.y).toBeCloseTo(committedCrop!.y + committedCrop!.height, 8);
 
-    // 5. Round-trip back through viewportSelectionToCropRect at the new transform
-    const roundTripped = viewportSelectionToCropRect(
+    // 5. At 300% zoom the projected crop overflows the viewport, so re-selecting its corners
+    // through viewportSelectionToCropRect clamps strictly to the visible viewport bounds.
+    const clippedAt300 = viewportSelectionToCropRect(
       { x: projected.left, y: projected.top },
       { x: projected.left + projected.width, y: projected.top + projected.height },
       img,
       vp,
       zoomedAndPanned,
     );
-    expect(roundTripped).toEqual(committedCrop);
+    expect(clippedAt300).toEqual(getVisibleCropBounds(img, vp, zoomedAndPanned));
+
+    // 6. When the projected crop remains inside the viewport (e.g. 75% zoom), it round-trips identically
+    const zoomed75 = zoomAtViewportPoint(fitTransform, 0.75, { x: 300, y: 225 }, img, vp, 1, 0);
+    const projectedInView = cropRectToViewportRect(committedCrop!, img, vp, zoomed75);
+    expect(
+      viewportSelectionToCropRect(
+        { x: projectedInView.left, y: projectedInView.top },
+        {
+          x: projectedInView.left + projectedInView.width,
+          y: projectedInView.top + projectedInView.height,
+        },
+        img,
+        vp,
+        zoomed75,
+      ),
+    ).toEqual(committedCrop);
+  });
+
+  test("Issue 7 keyboard selection helpers: create, move, resize, and CSS-to-natural step conversion", () => {
+    const img: Size = { width: 1600, height: 1200 };
+    const vp: Size = { width: 800, height: 500 };
+
+    // 1. createKeyboardCropRect at Fit, Actual, and Zoomed+Panned
+    const fitTransform = computeResetTransform(img, { width: 800, height: 600 }, 1, 0);
+    expect(createKeyboardCropRect(img, { width: 800, height: 600 }, fitTransform)).toEqual({
+      x: 400,
+      y: 300,
+      width: 800,
+      height: 600,
+    });
+
+    // Actual size in smaller 800x500 viewport -> visible is x:[400..1200], y:[350..850]
+    const actualTransform = computeActualTransform(1);
+    const actualCrop = createKeyboardCropRect(img, vp, actualTransform);
+    expect(actualCrop).toEqual({ x: 600, y: 475, width: 400, height: 250 });
+
+    // Zoomed 300% + panned inside 800x600 -> visible is { x: 616, y: 530, width: 268, height: 200 }
+    const zoomedPanned: ViewerTransform = { scale: 3, panX: 150, panY: -90, mode: "custom" };
+    const zoomedCrop = createKeyboardCropRect(img, { width: 800, height: 600 }, zoomedPanned);
+    expect(zoomedCrop).toEqual({ x: 683, y: 580, width: 134, height: 100 });
+
+    // Custom fractions, clamping, minimum size, and invalid/too-small images
+    expect(createKeyboardCropRect(img, vp, actualTransform, 0.25)).toEqual({
+      x: 700,
+      y: 537,
+      width: 200,
+      height: 125,
+    });
+    expect(createKeyboardCropRect(img, vp, actualTransform, 2)).toEqual({
+      x: 400,
+      y: 350,
+      width: 800,
+      height: 500,
+    });
+    expect(createKeyboardCropRect(img, vp, actualTransform, Number.NaN)).toEqual(actualCrop);
+    expect(createKeyboardCropRect(img, vp, actualTransform, 0.0001)).toEqual({
+      x: 799,
+      y: 599,
+      width: DEFAULT_MIN_SELECTION_NATURAL_PX,
+      height: DEFAULT_MIN_SELECTION_NATURAL_PX,
+    });
+    expect(
+      createKeyboardCropRect({ width: 2, height: 2 }, vp, actualTransform),
+    ).toEqual({ x: 0, y: 0, width: 2, height: 2 });
+    expect(createKeyboardCropRect({ width: 1, height: 1 }, vp, actualTransform)).toBeNull();
+    expect(
+      createKeyboardCropRect(img, vp, { scale: 1, panX: 5000, panY: 0, mode: "custom" }),
+    ).toBeNull();
+
+    // 2. moveCropRectWithinBounds preserves size and clamps strictly inside visible bounds
+    const visibleBounds: CropRect = { x: 400, y: 350, width: 800, height: 500 };
+    expect(moveCropRectWithinBounds(actualCrop!, 16, -24, visibleBounds)).toEqual({
+      x: 616,
+      y: 451,
+      width: 400,
+      height: 250,
+    });
+    // Clamp against top-left edge of visible bounds
+    expect(moveCropRectWithinBounds(actualCrop!, -500, -500, visibleBounds)).toEqual({
+      x: 400,
+      y: 350,
+      width: 400,
+      height: 250,
+    });
+    // Clamp against bottom-right edge of visible bounds
+    expect(moveCropRectWithinBounds(actualCrop!, 900, 900, visibleBounds)).toEqual({
+      x: 800,
+      y: 600,
+      width: 400,
+      height: 250,
+    });
+    // Crop larger than bounds shrinks to fit strictly inside bounds
+    expect(
+      moveCropRectWithinBounds(
+        { x: 0, y: 0, width: 1200, height: 900 },
+        10,
+        10,
+        { x: 616, y: 530, width: 268, height: 200 },
+      ),
+    ).toEqual({ x: 616, y: 530, width: 268, height: 200 });
+
+    // 3. resizeCropRectWithinBounds grows/shrinks right & bottom edges within bounds & minSize
+    expect(resizeCropRectWithinBounds(actualCrop!, 32, -50, visibleBounds)).toEqual({
+      x: 600,
+      y: 475,
+      width: 432,
+      height: 200,
+    });
+    // Grow past right/bottom edges -> stops at bounds right=1200, bottom=850 without moving (x, y)
+    expect(resizeCropRectWithinBounds(actualCrop!, 2000, 2000, visibleBounds)).toEqual({
+      x: 600,
+      y: 475,
+      width: 600,
+      height: 375,
+    });
+    // Shrink below default minSize (DEFAULT_MIN_SELECTION_NATURAL_PX = 2)
+    expect(resizeCropRectWithinBounds(actualCrop!, -999, -999, visibleBounds)).toEqual({
+      x: 600,
+      y: 475,
+      width: DEFAULT_MIN_SELECTION_NATURAL_PX,
+      height: DEFAULT_MIN_SELECTION_NATURAL_PX,
+    });
+    // Shrink with custom minSize = 16
+    expect(resizeCropRectWithinBounds(actualCrop!, -999, -999, visibleBounds, 16)).toEqual({
+      x: 600,
+      y: 475,
+      width: 16,
+      height: 16,
+    });
+    // Crop whose origin drifted outside bounds after pan stays strictly inside bounds
+    expect(
+      resizeCropRectWithinBounds({ x: 200, y: 100, width: 100, height: 80 }, 20, 10, visibleBounds),
+    ).toEqual({ x: 400, y: 350, width: 120, height: 90 });
+
+    // 4. viewportDeltaToNaturalDelta converts CSS steps into signed non-zero integer natural steps
+    expect(viewportDeltaToNaturalDelta(16, 1)).toBe(16);
+    expect(viewportDeltaToNaturalDelta(-16, 1)).toBe(-16);
+    expect(viewportDeltaToNaturalDelta(16, 0.5)).toBe(32);
+    expect(viewportDeltaToNaturalDelta(-16, 0.5)).toBe(-32);
+    expect(viewportDeltaToNaturalDelta(16, 0.25)).toBe(64);
+    expect(viewportDeltaToNaturalDelta(16, 16)).toBe(1);
+    expect(viewportDeltaToNaturalDelta(4, 16)).toBe(1);
+    expect(viewportDeltaToNaturalDelta(-4, 16)).toBe(-1);
+    expect(viewportDeltaToNaturalDelta(16, 32)).toBe(1);
+    expect(viewportDeltaToNaturalDelta(-16, 32)).toBe(-1);
+    expect(Object.is(viewportDeltaToNaturalDelta(0, 1), 0)).toBe(true);
+    expect(Object.is(viewportDeltaToNaturalDelta(-0, 1), 0)).toBe(true);
+    expect(viewportDeltaToNaturalDelta(Number.NaN, 1)).toBe(0);
+    expect(viewportDeltaToNaturalDelta(Number.POSITIVE_INFINITY, 1)).toBe(0);
+    expect(viewportDeltaToNaturalDelta(16, 0)).toBe(0);
+    expect(viewportDeltaToNaturalDelta(16, -2)).toBe(0);
+    expect(viewportDeltaToNaturalDelta(16, Number.NaN)).toBe(0);
   });
 
   test("clampCropRect and nudgeCropRect preserve integer image bounds", () => {
