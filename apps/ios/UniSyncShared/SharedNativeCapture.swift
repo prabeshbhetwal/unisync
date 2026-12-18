@@ -32,6 +32,18 @@ enum SharedNativeCapture {
     struct CaptureBatchResult: Sendable {
         let capturedItemIDs: [UUID]
         let hasBinaryAttachments: Bool
+        let tickets: [UUID: UUID]
+
+        func deliveryStatus(_ id: UUID, bridge: UniSyncIOSBridge) -> String {
+            guard let ticket = tickets[id] else { return bridge.clipboardDeliveryStatus(id) }
+            return request("share.delivery", id: id, ticket: ticket, bridge: bridge)
+        }
+
+        func request(_ operation: String, id: UUID, ticket: UUID, tags: [String] = [], bridge: UniSyncIOSBridge) -> String {
+            let args: [String: Any] = ["item_id": id.uuidString, "ticket": ticket.uuidString, "tags": tags]
+            guard let data = try? JSONSerialization.data(withJSONObject: args) else { return "{}" }
+            return bridge.workspace(operation, String(decoding: data, as: UTF8.self))
+        }
     }
 
     /// Captures all attachments in `entry` into the running `UniSyncEngine`'s clipboard history.
@@ -48,6 +60,13 @@ enum SharedNativeCapture {
         var fileFormats: [String] = []
         var hasBinaryAttachments = false
         var capturedItemIDs: [UUID] = []
+        var tickets: [UUID: UUID] = [:]
+
+        func remember(_ captured: NativeCapture) {
+            guard let id = captured.id else { return }
+            capturedItemIDs.append(id)
+            tickets[id] = captured.capture_ticket
+        }
 
         defer {
             if createdStaging {
@@ -79,7 +98,7 @@ enum SharedNativeCapture {
                     formats: item.advertisedFormats
                 )
                 let captured: NativeCapture = try decode(bridge.capture(input))
-                if let id = captured.id { capturedItemIDs.append(id) }
+                remember(captured)
 
             case .image:
                 hasBinaryAttachments = true
@@ -105,7 +124,7 @@ enum SharedNativeCapture {
                         formats: item.advertisedFormats
                     )
                     let captured: NativeCapture = try decode(bridge.capture(image: bytes, metadata: metadata))
-                    if let id = captured.id { capturedItemIDs.append(id) }
+                    remember(captured)
                 } else {
                     try ensureStaging()
                     let copied = try copyIntoStaging(fileURL, destinationDir: stagingDir)
@@ -130,22 +149,24 @@ enum SharedNativeCapture {
             let captured: NativeCapture = try decode(
                 bridge.capture(files: NativeFilesInput(paths: stagedFiles.map(\.path), formats: fileFormats))
             )
-            if let id = captured.id { capturedItemIDs.append(id) }
+            remember(captured)
         }
 
+        let batch = CaptureBatchResult(capturedItemIDs: capturedItemIDs, hasBinaryAttachments: hasBinaryAttachments, tickets: tickets)
         let cleanTags = entry.tags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if !cleanTags.isEmpty {
             for itemID in capturedItemIDs {
-                _ = bridge.setTags(itemID, tags: cleanTags)
+                if let ticket = tickets[itemID] {
+                    _ = batch.request("share.tag", id: itemID, ticket: ticket, tags: cleanTags, bridge: bridge)
+                } else {
+                    _ = bridge.setTags(itemID, tags: cleanTags)
+                }
             }
         }
 
-        return CaptureBatchResult(
-            capturedItemIDs: capturedItemIDs,
-            hasBinaryAttachments: hasBinaryAttachments
-        )
+        return batch
     }
 
     /// Resolves all staged attachment file URLs for a `.directTransfer` queue entry.

@@ -50,6 +50,17 @@ use unisync_core::{
 use unisync_protocol::{DeviceId, OtpChannel, PlatformKind, SpaceId, TeamCircleId, UserId};
 use uuid::Uuid;
 
+async fn current_versions(engine: &std::sync::Arc<UniSyncEngine>) -> Value {
+    let pool = dispatch::handle(engine.clone(), "clips", json!({"limit": 100}))
+        .await
+        .unwrap();
+    let mut versions = json!({});
+    for item in pool["clips"].as_array().unwrap() {
+        versions[item["id"].as_str().unwrap()] = item["review_version"].clone();
+    }
+    versions
+}
+
 fn loopback_config(dir: &Path, name: &str) -> EngineConfig {
     let mut cfg =
         EngineConfig::default_for(dir.to_path_buf(), name.to_string(), PlatformKind::Linux);
@@ -523,6 +534,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [secret_work.id.to_string()]
         }),
@@ -536,6 +548,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [secret_work.id.to_string()],
             "shield_policy": "strict",
@@ -551,6 +564,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [secret_work.id.to_string()],
             "shield_policy": "exclude_blocked"
@@ -565,6 +579,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [clean_work.id.to_string(), secret_work.id.to_string()],
             "shield_policy": "exclude_blocked",
@@ -588,6 +603,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [secret_work.id.to_string()],
             "shield_policy": "allow_override",
@@ -645,6 +661,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [personal_note.id.to_string()],
             "target_space": "work"
@@ -656,6 +673,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [personal_note.id.to_string()],
             "target_space": "personal"
@@ -697,6 +715,7 @@ async fn shield_screen_and_all_three_policies_enforce_real_verdicts_and_ttl_cap(
         sender.clone(),
         "split_route",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex, "routes": [{
                 "recipient_user_id": recv.user_identity().user_id.to_hex(),
                 "recipient_device_ids": [recv.device_id().to_hex()],
@@ -836,6 +855,7 @@ async fn team_send_routing_split_route_receipts_and_history_end_to_end() {
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex, "item_ids": [clip_a.id, unavailable.id]
         }),
     )
@@ -856,6 +876,7 @@ async fn team_send_routing_split_route_receipts_and_history_end_to_end() {
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [clip_a.id.to_string()],
             "recipient_user_ids": [maya_uid],
@@ -870,6 +891,7 @@ async fn team_send_routing_split_route_receipts_and_history_end_to_end() {
         sender.clone(),
         "split_route",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "routes": [{
                 "recipient_user_id": UserId([0x99; 16]).to_hex(),
@@ -885,10 +907,28 @@ async fn team_send_routing_split_route_receipts_and_history_end_to_end() {
     let mut maya_events = maya.subscribe();
     let mut alex_events = alex.subscribe();
 
+    let original = current_versions(&sender).await;
+    let mut stale = json!({"team_circle_id": tid_hex, "item_ids": [clip_a.id.to_string()]});
+    assert!(dispatch::handle(sender.clone(), "send", stale.clone())
+        .await
+        .is_err());
+    let before = sender.list_recent_team_receipts(None).len();
+    sender
+        .edit_text(clip_a.id, "Updated synthetic clip".to_owned(), None)
+        .await
+        .unwrap();
+    stale["review_versions"] = original;
+    assert!(dispatch::handle(sender.clone(), "send", stale)
+        .await
+        .unwrap_err()
+        .contains("changed"));
+    assert_eq!(sender.list_recent_team_receipts(None).len(), before);
+
     let team_batch = dispatch::handle(
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [clip_a.id.to_string()],
             "note": "Team update"
@@ -989,6 +1029,7 @@ async fn team_send_routing_split_route_receipts_and_history_end_to_end() {
         sender.clone(),
         "split_route",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "ttl_secs": 900,
             "routes": [
@@ -1069,11 +1110,20 @@ async fn team_send_routing_split_route_receipts_and_history_end_to_end() {
     let maya_incoming = dispatch::handle(
         maya.clone(),
         "history",
-        json!({ "team_circle_id": tid_hex, "direction": "incoming" }),
+        json!({ "team_circle_id": tid_hex, "direction": "incoming", "include_items": true }),
     )
     .await
     .unwrap();
     assert!(maya_incoming["dispatches"].as_array().unwrap().len() >= 2);
+    for dispatch in maya_incoming["dispatches"].as_array().unwrap() {
+        assert!(dispatch["note"].is_null());
+        for item in dispatch["items"].as_array().unwrap() {
+            assert!(matches!(
+                item["title_preview"].as_str(),
+                Some("Unavailable item" | "Sensitive item")
+            ));
+        }
+    }
 
     maya.leave_team_circle(circle.team_circle_id, false)
         .await
@@ -1130,6 +1180,7 @@ async fn cancel_and_retry_enforce_real_state_transitions() {
         sender.clone(),
         "send",
         json!({
+            "review_versions": current_versions(&sender).await,
             "team_circle_id": tid_hex,
             "item_ids": [clip.id.to_string()],
             "recipient_device_ids": [recv.device_id().to_hex()]
@@ -1283,6 +1334,7 @@ async fn persisted_receipts_reconstruct_honestly_after_engine_restart() {
             sender.clone(),
             "send",
             json!({
+                "review_versions": current_versions(&sender).await,
                 "team_circle_id": circle.team_circle_id.to_hex(),
                 "item_ids": [clip.id.to_string()],
                 "ttl_secs": 3600

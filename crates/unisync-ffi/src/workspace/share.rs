@@ -1,0 +1,110 @@
+//! A Share extension can finish its own new capture even when routing puts
+//! it outside the current filter. These tickets cannot be used to read clips.
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use unisync_core::UniSyncEngine;
+use unisync_protocol::{PasteRecord, SpaceId};
+use uuid::Uuid;
+
+const UNAVAILABLE: &str = "Share capture is unavailable";
+const TTL: Duration = Duration::from_secs(120);
+
+struct Capture {
+    owner: Weak<UniSyncEngine>,
+    id: Uuid,
+    ticket: Uuid,
+    hash: [u8; 32],
+    issued: Instant,
+    tagged: bool,
+}
+
+static CAPTURES: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+
+pub(crate) fn issue(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> Uuid {
+    let ticket = Uuid::new_v4();
+    let mut captures = CAPTURES.lock().expect("capture tickets");
+    captures.retain(|c| c.issued.elapsed() < TTL && c.owner.strong_count() > 0 && c.id != rec.id);
+    if captures.len() >= 512 {
+        captures.remove(0);
+    }
+    captures.push(Capture {
+        owner: Arc::downgrade(engine),
+        id: rec.id,
+        ticket,
+        hash: rec.content_hash,
+        issued: Instant::now(),
+        tagged: false,
+    });
+    ticket
+}
+
+pub(super) async fn handle(
+    engine: Arc<UniSyncEngine>,
+    op: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let parse = |field: &str| {
+        args[field]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or(UNAVAILABLE)
+    };
+    let id = parse("item_id")?;
+    let ticket = parse("ticket")?;
+    let hash = {
+        let mut captures = CAPTURES.lock().map_err(|_| UNAVAILABLE)?;
+        let capture = captures
+            .iter_mut()
+            .find(|c| {
+                c.ticket == ticket
+                    && c.id == id
+                    && c.issued.elapsed() < TTL
+                    && c.owner.ptr_eq(&Arc::downgrade(&engine))
+            })
+            .ok_or(UNAVAILABLE)?;
+        if op == "tag" && std::mem::replace(&mut capture.tagged, true) {
+            return Err(UNAVAILABLE.into());
+        }
+        capture.hash
+    };
+    let storage = engine.storage();
+    let space = engine
+        .get_item_space_info(id)
+        .map_err(|_| UNAVAILABLE)?
+        .space_id;
+    if !storage
+        .is_clipboard_item_visible(id)
+        .map_err(|_| UNAVAILABLE)?
+        || (engine.get_spaces_state().work_safe && space != SpaceId::Work)
+        || storage
+            .get_item(id)
+            .map_err(|_| UNAVAILABLE)?
+            .is_none_or(|r| r.content_hash != hash)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    match op {
+        "tag" => {
+            let tags: Vec<String> =
+                serde_json::from_value(args["tags"].clone()).map_err(|_| UNAVAILABLE)?;
+            let changed = engine.set_tags(id, tags).await.map_err(|_| UNAVAILABLE)?;
+            Ok(json!({ "updated": changed }))
+        }
+        "delivery" => {
+            let (eligible, _) = engine
+                .clipboard_delivery_audience(id)
+                .map_err(|_| UNAVAILABLE)?;
+            let acks = engine
+                .clipboard_delivery_acks(id)
+                .map_err(|_| UNAVAILABLE)?;
+            let confirmed: Vec<_> = acks
+                .iter()
+                .filter(|peer| eligible.contains(peer))
+                .map(|peer| peer.to_hex())
+                .collect();
+            Ok(json!({ "acknowledged_device_ids": confirmed }))
+        }
+        _ => Err(UNAVAILABLE.into()),
+    }
+}

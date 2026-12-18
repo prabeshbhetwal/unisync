@@ -244,7 +244,7 @@ public struct OtpConfig: Codable, Equatable, Sendable {
         customRules: []
     )
 
-    public static let ttlPresetSeconds: [UInt64] = [60, 180, 300, 600, 900]
+    public static let ttlPresetSeconds: [UInt64] = [60, 120, 180, 300, 600, 900]
 
     enum CodingKeys: String, CodingKey {
         case enabled

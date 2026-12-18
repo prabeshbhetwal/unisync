@@ -2717,8 +2717,10 @@ impl UniSyncEngine {
         input: OtpCaptureInput,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let cfg = self.otp_config();
-        let from_mail = input.channel == OtpChannel::Imap;
-        if from_mail && (self.get_spaces_state().work_safe
+        // Passive sources have no foreground Work context. Only an explicit
+        // clipboard capture follows the selected Space and its routing rules.
+        let personal_source = input.channel != OtpChannel::Clipboard;
+        if personal_source && (self.get_spaces_state().work_safe
             || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0)
         {
             return Ok(None);
@@ -2767,8 +2769,8 @@ impl UniSyncEngine {
         };
 
         let scope = SharingScope::Circle;
-        // Background mailbox captures must never follow the foreground Work filter.
-        let resolved_space = if from_mail {
+        // Background code captures must never follow the foreground Work filter.
+        let resolved_space = if personal_source {
             unisync_protocol::SpaceId::Personal
         } else {
             self.resolve_space_for_capture(&rec).space
@@ -2782,7 +2784,7 @@ impl UniSyncEngine {
         let outcome = {
             // The route lookup awaits peers. Recheck opt-in and hold the privacy
             // settings through the synchronous insert, never through an await.
-            let _privacy = if from_mail {
+            let _privacy = if personal_source {
                 let otp = self.otp_config.read().expect("otp cfg lock");
                 let spaces = self.spaces_runtime.state.read().expect("spaces lock");
                 if !otp.enabled || spaces.work_safe ||

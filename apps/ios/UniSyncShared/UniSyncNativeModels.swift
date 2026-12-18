@@ -167,6 +167,7 @@ struct NativeNearbyPairingResult: Decodable, Sendable { let peer_name: String }
 struct NativeNearbyPairingDecision: Decodable, Sendable { let responded: Bool }
 struct NativeCapture: Decodable, Sendable {
     let id: UUID?
+    let capture_ticket: UUID?
     let suppressed: Bool?
 }
 struct NativePair: Decodable, Sendable { let peer_name: String; let peer_id: String }

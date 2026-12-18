@@ -361,6 +361,7 @@ fn clip_record_to_json(
 
     json!({
         "id": rec.id.to_string(),
+        "review_version": UniSyncEngine::team_clip_review_version(rec, space_id),
         "primary_type": format!("{:?}", rec.primary_type),
         "preview_text": preview_text,
         "file_name": blob_ref.filter(|_| !sensitive).and_then(|b| b.file_name.clone()),
@@ -561,7 +562,7 @@ async fn handle_send(
         requested_ttl_secs,
         shield_policy,
         target_space,
-        &HashSet::new(),
+        DispatchReview::from_args(args, HashSet::new())?,
         raw_routes,
     )
     .await
@@ -786,7 +787,7 @@ async fn handle_split_route(
         requested_ttl_secs,
         shield_policy,
         target_space,
-        &top_overridden,
+        DispatchReview::from_args(args, top_overridden)?,
         parsed_routes,
     )
     .await
@@ -796,13 +797,40 @@ async fn handle_split_route(
 // Shared Real 6-Layer Shield Screening + Engine Dispatch Execution
 // =============================================================================
 
+struct DispatchReview {
+    overrides: HashSet<Uuid>,
+    versions: HashMap<Uuid, String>,
+}
+
+impl DispatchReview {
+    fn from_args(args: &Map<String, Value>, overrides: HashSet<Uuid>) -> Result<Self, String> {
+        let mut versions = HashMap::new();
+        if let Some(map) = args.get("review_versions").and_then(Value::as_object) {
+            for (key, value) in map {
+                let id = Uuid::parse_str(key).map_err(|_| "Invalid reviewed clip ID")?;
+                let version = value
+                    .as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Invalid reviewed clip version")?;
+                if versions.insert(id, version.to_owned()).is_some() {
+                    return Err("Ambiguous reviewed clip version".into());
+                }
+            }
+        }
+        Ok(Self {
+            overrides,
+            versions,
+        })
+    }
+}
+
 async fn execute_screened_dispatch(
     engine: Arc<UniSyncEngine>,
     team_circle_id: TeamCircleId,
     requested_ttl_secs: u64,
     shield_policy: ShieldPolicy,
     target_space: SpaceId,
-    top_overridden: &HashSet<Uuid>,
+    review: DispatchReview,
     raw_routes: Vec<TeamDispatchRoute>,
 ) -> Result<Value, String> {
     // 1. Collect all unique item IDs in deterministic order.
@@ -850,7 +878,7 @@ async fn execute_screened_dispatch(
     let mut any_overridden = false;
 
     for route in raw_routes {
-        let mut route_override_set: HashSet<Uuid> = top_overridden.clone();
+        let mut route_override_set: HashSet<Uuid> = review.overrides.clone();
         for id in &route.overridden_secret_item_ids {
             route_override_set.insert(*id);
         }
@@ -990,7 +1018,7 @@ async fn execute_screened_dispatch(
     };
 
     let receipt = engine
-        .dispatch_team_batch(core_plan)
+        .dispatch_reviewed_team_batch(core_plan, review.versions)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1286,7 +1314,8 @@ fn history_row_to_json(
         "state": state,
         "cancellable": is_cancellable_status(status),
         "retryable": row.direction == TeamDispatchDirection::Outgoing && is_retryable_status(status),
-        "note": row.note,
+        // Incoming content is only revealed through Team Inbox consent.
+        "note": Value::Null,
         "item_count": row.total_items,
         "accepted_item_count": accepted_item_count,
         "total_bytes": row.total_bytes,
@@ -1299,14 +1328,21 @@ fn history_row_to_json(
     });
 
     if let Some(item_rows) = items {
+        let mut show_note = row.direction == TeamDispatchDirection::Outgoing
+            && item_rows.len() == row.total_items as usize
+            && !item_rows.is_empty()
+            && status != TeamDispatchStatus::Expired;
         let serialized_items: Vec<Value> = item_rows
             .iter()
             .map(|it| {
                 // Persisted titles are raw previews. Both incoming and outgoing
                 // manifests may be sensitive, even after the source is removed.
                 let sensitive = it.sender_overridden_secret || it.summary.marked_sensitive;
-                let hidden = row.direction == TeamDispatchDirection::Outgoing
-                    && it.source_paste_id.is_none_or(|id| require_visible(engine, id).is_err());
+                let hidden = row.direction != TeamDispatchDirection::Outgoing
+                    || status == TeamDispatchStatus::Expired
+                    || it.source_paste_id.is_none_or(|id| require_visible(engine, id).is_err()
+                        || engine.storage().get_item(id).ok().flatten().is_none_or(|rec| rec.content_hash != it.content_hash));
+                show_note &= !hidden && !sensitive;
                 let title = if sensitive { "Sensitive item" } else if hidden { "Unavailable item" } else { it.title_preview.as_str() };
                 json!({
                     "item_index": it.item_index,
@@ -1321,6 +1357,9 @@ fn history_row_to_json(
             })
             .collect();
         if let Some(map) = obj.as_object_mut() {
+            if show_note {
+                map.insert("note".into(), json!(row.note));
+            }
             map.insert("items".to_string(), Value::Array(serialized_items));
         }
     }
@@ -1405,7 +1444,8 @@ async fn handle_retry(
     let requested_ttl_secs = parse_optional_u64(args, "ttl_secs")?;
 
     let eng_lookup = engine.clone();
-    let (row, items, live_status) = tokio::task::spawn_blocking(move || {
+    let (row, items, live_status, versions) = tokio::task::spawn_blocking(move || {
+        let mut versions = HashMap::new();
         let Some(row) = find_persisted_dispatch_row(&eng_lookup, dispatch_id)? else {
             return Err(format!("dispatch not found: {dispatch_uuid}"));
         };
@@ -1427,13 +1467,20 @@ async fn handle_retry(
                     .get_item(id)
                     .map_err(|e| e.to_string())?
                     .ok_or("Original clip unavailable")?;
+                let space = eng_lookup
+                    .get_item_space_info(id)
+                    .map_err(|_| "Original clip unavailable")?
+                    .space_id;
+                versions.insert(id, UniSyncEngine::team_clip_review_version(&source, space));
                 if source.content_hash != item.content_hash {
                     return Err("A clip changed. Review the items and send again.".into());
                 }
             }
         }
-        let live_status = find_live_device_receipt(&eng_lookup, dispatch_id).map(|r| r.status);
-        Ok((row, items, live_status))
+        let live_status = find_live_device_receipt(&eng_lookup, dispatch_id)
+            .filter(|r| r.updated_at_ms > row.updated_at_ms)
+            .map(|r| r.status);
+        Ok((row, items, live_status, versions))
     })
     .await
     .map_err(|e| format!("dispatch retry lookup failed: {e}"))??;
@@ -1481,12 +1528,15 @@ async fn handle_retry(
     let base_ttl = requested_ttl_secs.unwrap_or(default_ttl);
 
     let mut response = execute_screened_dispatch(
-        engine,
+        engine.clone(),
         row.team_circle_id,
         base_ttl,
         ShieldPolicy::AllowOverride,
-        SpaceId::Work,
-        &HashSet::new(),
+        scope(&engine).unwrap_or(SpaceId::Work),
+        DispatchReview {
+            overrides: HashSet::new(),
+            versions,
+        },
         vec![TeamDispatchRoute {
             recipient_user_id: row.recipient_user_id,
             recipient_device_ids: vec![row.recipient_device_id],

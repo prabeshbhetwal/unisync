@@ -2184,6 +2184,38 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         plan: TeamDispatchPlan,
     ) -> Result<TeamDispatchBatchReceipt, EngineError> {
+        self.dispatch_team_batch_inner(plan, None).await
+    }
+
+    /// Changes to the payload, classification, or Space invalidate prior review.
+    pub fn team_clip_review_version(record: &PasteRecord, space: SpaceId) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(record.id.as_bytes());
+        hash.update(&record.content_hash);
+        hash.update(&record.updated_hlc.physical_ms.to_le_bytes());
+        hash.update(&record.updated_hlc.logical.to_le_bytes());
+        hash.update(&record.updated_hlc.node_id.0);
+        hash.update(&[space.as_u8()]);
+        if let Some(text) = &record.ocr_text {
+            hash.update(text.as_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
+    /// Require the same versions used by the native preview and Shield approval.
+    pub async fn dispatch_reviewed_team_batch(
+        self: &Arc<Self>,
+        plan: TeamDispatchPlan,
+        versions: HashMap<Uuid, String>,
+    ) -> Result<TeamDispatchBatchReceipt, EngineError> {
+        self.dispatch_team_batch_inner(plan, Some(versions)).await
+    }
+
+    async fn dispatch_team_batch_inner(
+        self: &Arc<Self>,
+        plan: TeamDispatchPlan,
+        versions: Option<HashMap<Uuid, String>>,
+    ) -> Result<TeamDispatchBatchReceipt, EngineError> {
         let now = now_unix_ms();
         if plan.routes.is_empty() {
             return Err(EngineError::State(
@@ -2232,6 +2264,22 @@ impl UniSyncEngine {
                 total_target_devices.saturating_add(route.recipient_device_ids.len() as u32);
         }
 
+        // Freeze the whole batch before creating any receipts. A concurrent edit
+        // must never substitute new bytes for a previously approved item ID.
+        let mut sources = HashMap::with_capacity(unique_items.len());
+        for &id in &unique_items {
+            let (record, space) = self.storage.get_visible_item_with_space(id, now)?
+                .ok_or_else(|| EngineError::State("Clip unavailable. Review the selection.".into()))?;
+            if let Some(versions) = &versions {
+                if versions.get(&id) != Some(&Self::team_clip_review_version(&record, space))
+                    || !self.item_in_active_space(id)?
+                {
+                    return Err(EngineError::State("A clip changed. Review the selection again.".into()));
+                }
+            }
+            sources.insert(id, record);
+        }
+
         self.storage.create_dispatch_batch(&TeamDispatchBatchRow {
             batch_id,
             team_circle_id: plan.team_circle_id,
@@ -2263,13 +2311,7 @@ impl UniSyncEngine {
                 })?;
 
             // Load source PasteRecords for this route.
-            let mut records = Vec::with_capacity(route.item_ids.len());
-            for &item_id in &route.item_ids {
-                let rec = self.storage.get_item(item_id)?.ok_or_else(|| {
-                    EngineError::State(format!("Clip {item_id} not found for dispatch"))
-                })?;
-                records.push(rec);
-            }
+            let records: Vec<_> = route.item_ids.iter().map(|id| sources[id].clone()).collect();
             let overridden_set: HashSet<Uuid> =
                 route.overridden_secret_item_ids.iter().copied().collect();
             let has_overridden = records.iter().any(|r| overridden_set.contains(&r.id));
@@ -2461,6 +2503,17 @@ impl UniSyncEngine {
             return;
         };
 
+        // A queued or recovered dispatch cannot inherit consent for edited content.
+        for item in &items {
+            let current = item.source_paste_id.and_then(|id| {
+                self.storage.get_visible_item_with_space(id, now_unix_ms()).ok().flatten()
+            });
+            if current.is_none_or(|(record, _)| record.content_hash != item.content_hash) {
+                self.fail_outgoing_dispatch(dispatch_id, "Source changed. Review and send again.");
+                return;
+            }
+        }
+
         // Ensure /unisync/team/1 connection strictly keyed by (recipient_device_id, team_circle_id).
         let conn = match self
             .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
@@ -2504,7 +2557,12 @@ impl UniSyncEngine {
                         overridden_indices.insert(it.item_index);
                     }
                     if let Some(src_id) = it.source_paste_id {
-                        if let Ok(Some(rec)) = self.storage.get_item(src_id) {
+                        if let Ok(Some((rec, _))) = self.storage.get_visible_item_with_space(src_id, now_unix_ms()) {
+                            if rec.content_hash != it.content_hash {
+                                drop(out);
+                                self.fail_outgoing_dispatch(dispatch_id, "Source changed. Review and send again.");
+                                return;
+                            }
                             let (ph, bl) = extract_planned_blobs(&rec);
                             if let Some(h) = ph {
                                 item_primary_blob_hashes.insert(it.item_index, h);

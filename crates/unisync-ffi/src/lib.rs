@@ -1118,6 +1118,14 @@ pub mod core_bridge {
         capture_text_representations(text, html, None, source_app, is_sensitive, Vec::new())
     }
 
+    fn capture_result(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> serde_json::Value {
+        let mut result = record_to_json(engine, rec);
+        if engine.local_profile().platform == PlatformKind::Ios {
+            result["capture_ticket"] = serde_json::json!(workspace::share::issue(engine, rec));
+        }
+        result
+    }
+
     pub(super) fn capture_text_representations(
         text: String,
         html: Option<String>,
@@ -1135,7 +1143,7 @@ pub mod core_bridge {
                 ..Default::default()
             };
             match engine.capture_local_text(text, html, rtf, &probe).await {
-                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(Some(rec)) => ok_str(capture_result(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
             }
@@ -1194,7 +1202,7 @@ pub mod core_bridge {
                 .capture_local_image(bytes, mime_type, None, None, thumbnail, &probe)
                 .await
             {
-                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(Some(rec)) => ok_str(capture_result(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
             }
@@ -1241,7 +1249,7 @@ pub mod core_bridge {
             }
             match engine.capture_local_files(paths, &probe).await {
                 Ok(Some(rec)) => {
-                    let mut result = record_to_json(&engine, &rec);
+                    let mut result = capture_result(&engine, &rec);
                     if report_retained {
                         result["retained_paths"] = serde_json::json!(retained);
                     }
@@ -4656,6 +4664,13 @@ mod clipboard_tests {
             (runtime.engine.clone(), runtime.rt.handle().clone())
         };
         engine.set_spaces_enabled(true).unwrap();
+        let share = serde_json::json!({"item_id": id, "ticket": captured["capture_ticket"], "tags": ["synthetic"]}).to_string();
+        engine.set_active_space_scope(unisync_core::SpaceScope::Work).unwrap();
+        assert_eq!(request("workspace.visible", &args)["ok"], false);
+        assert_eq!(request("share.delivery", &args)["ok"], false);
+        assert_eq!(request("share.delivery", &share)["ok"], true);
+        assert_eq!(request("share.tag", &share)["ok"], true);
+        assert_eq!(request("share.tag", &share)["ok"], false);
         handle
             .block_on(engine.bridge_clip_once(
                 Uuid::parse_str(id).unwrap(),
@@ -4668,6 +4683,7 @@ mod clipboard_tests {
             .unwrap();
         assert_eq!(request("workspace.visible", &args)["ok"], true);
         engine.set_work_safe(true).unwrap();
+        assert_eq!(request("share.delivery", &share)["ok"], false);
         assert_eq!(request("workspace.visible", &args)["ok"], false);
         assert_eq!(request("workspace.sync", &args)["ok"], false);
         for rejected in [

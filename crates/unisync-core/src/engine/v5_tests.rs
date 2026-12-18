@@ -53,7 +53,9 @@ async fn personal_mail_codes_never_follow_the_foreground_work_filter() {
         received_at_ms: now_unix_ms(),
     };
     engine.set_work_safe(true).unwrap();
-    assert!(engine.capture_otp(input.clone()).await.unwrap().is_none());
+    for channel in [OtpChannel::Imap, OtpChannel::Sms, OtpChannel::Notification, OtpChannel::Shortcut, OtpChannel::Email] {
+        assert!(engine.capture_otp(OtpCaptureInput { channel, ..input.clone() }).await.unwrap().is_none());
+    }
     engine.set_work_safe(false).unwrap();
     let item = engine.capture_otp(input).await.unwrap().expect("mail code");
     assert_eq!(engine.get_item_space_info(item.id).unwrap().space_id, SpaceId::Personal);
