@@ -7,6 +7,7 @@ import {
   screenItemLocally,
 } from "./api";
 import { defaults, useAppearance } from "./appearance";
+import { Brand } from "./brand";
 import {
   CodePreview,
   colorContrast,
@@ -33,7 +34,6 @@ import {
   AlertTriangleIcon,
   ArrowRightIcon,
   BoltIcon,
-  BrandPrismMark,
   CheckDoubleIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -458,7 +458,7 @@ function OnboardingFlow({
         <header className="top-bar">
           <div className="top-left">
             <div className="brand">
-              <BrandPrismMark size={20} />
+              <Brand size={20} />
               <span>UniSync</span>
             </div>
           </div>
@@ -472,7 +472,7 @@ function OnboardingFlow({
         {step === "welcome" ? (
           <main className="welcome-stage">
             <div className="prism-monolith" aria-hidden="true">
-              <BrandPrismMark size={52} />
+              <Brand size={52} />
             </div>
             <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
               UniSync Aether v5.1 · Local-First Encrypted Bridge
@@ -1526,7 +1526,7 @@ export default function App() {
       <div className="aether-app">
         <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
           <main className="welcome-stage">
-            <div className="prism-monolith"><BrandPrismMark size={48} /></div>
+            <div className="prism-monolith" aria-hidden="true"><Brand size={48} /></div>
             <h1 className="prism-title" style={{ fontSize: 22 }}>UniSync</h1>
             <p style={{ fontSize: 12, color: "var(--ink-2)" }} role="status">
               {failure ? "Couldn't connect to local UniSync engine" : "Opening encrypted vault…"}
@@ -1613,8 +1613,8 @@ export default function App() {
         <header className="top-bar">
           <div className="top-left">
             <div className="brand">
-              <BrandPrismMark size={20} />
-              <span className="hide-sm">UniSync</span>
+              <Brand size={20} />
+              <span className="brand-wordmark">UniSync</span>
             </div>
 
             {showScopeBar && (

@@ -139,6 +139,7 @@
   --scrim: rgba(4, 6, 9, 0.60);
   --caustic-a: rgba(47, 227, 154, 0.075);
   --caustic-b: rgba(103, 227, 249, 0.045);
+  --brand-mark-filter: drop-shadow(0 0 0.75px rgba(255, 255, 255, 0.22)) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
 }
 
 /* =============================================================================
@@ -215,6 +216,7 @@
     --scrim: rgba(20, 24, 34, 0.32);
     --caustic-a: rgba(255, 255, 255, 0.72);
     --caustic-b: rgba(14, 138, 88, 0.065);
+    --brand-mark-filter: drop-shadow(0 0 0.6px rgba(15, 20, 30, 0.22)) drop-shadow(0 1px 2px rgba(15, 20, 30, 0.16));
   }
 }
 
@@ -288,6 +290,7 @@
   --scrim: rgba(20, 24, 34, 0.32);
   --caustic-a: rgba(255, 255, 255, 0.72);
   --caustic-b: rgba(14, 138, 88, 0.065);
+  --brand-mark-filter: drop-shadow(0 0 0.6px rgba(15, 20, 30, 0.22)) drop-shadow(0 1px 2px rgba(15, 20, 30, 0.16));
 }
 
 /* =============================================================================
@@ -442,6 +445,7 @@ input, textarea, select {
    AETHER v5.1 CORE CONTROLS (BUTTONS, SEGMENTS, DOTS, BADGES, KEYCAPS)
    ============================================================================= */
 .brand {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -451,6 +455,45 @@ input, textarea, select {
   text-transform: uppercase;
   flex-shrink: 0;
   color: var(--ink-1);
+}
+
+.brand-mark {
+  display: block;
+  flex-shrink: 0;
+  max-width: none;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  background: transparent;
+  border: 0;
+  filter: var(--brand-mark-filter);
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-theme="dark"] {
+    --brand-mark-filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.65)) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+  }
+  :root[data-theme="light"] {
+    --brand-mark-filter: drop-shadow(0 0 1px rgba(15, 20, 30, 0.58)) drop-shadow(0 1px 2px rgba(15, 20, 30, 0.28));
+  }
+  .brand-mark {
+    filter: var(--brand-mark-filter);
+  }
+}
+
+@media (prefers-contrast: more) and (prefers-color-scheme: light) {
+  :root[data-theme="system"] {
+    --brand-mark-filter: drop-shadow(0 0 1px rgba(15, 20, 30, 0.58)) drop-shadow(0 1px 2px rgba(15, 20, 30, 0.28));
+  }
+}
+
+@media (forced-colors: active) {
+  .brand-mark {
+    forced-color-adjust: none;
+    filter: drop-shadow(0 0 1px CanvasText);
+  }
 }
 
 .orb-mark {
@@ -1541,6 +1584,21 @@ kbd {
   transition: transform 200ms var(--ease-out);
 }
 .prism-monolith:hover { transform: scale(1.04); }
+:root[data-theme="light"] .prism-monolith {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.96) 0%, rgba(235, 245, 247, 0.90) 52%, rgba(242, 240, 235, 0.92) 100%);
+  border: 1px solid var(--rim);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.96), 0 16px 36px -12px rgba(20, 24, 34, 0.18), 0 1px 3px rgba(20, 24, 34, 0.08);
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] .prism-monolith {
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.96) 0%, rgba(235, 245, 247, 0.90) 52%, rgba(242, 240, 235, 0.92) 100%);
+    border: 1px solid var(--rim);
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.96), 0 16px 36px -12px rgba(20, 24, 34, 0.18), 0 1px 3px rgba(20, 24, 34, 0.08);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .prism-monolith:hover { transform: none; }
+}
 .prism-title {
   font-size: 28px;
   font-weight: 640;
@@ -3012,6 +3070,18 @@ kbd {
 
 @media (max-width: 727px) {
   .hide-sm { display: none !important; }
+  .brand-wordmark {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
   .split-layout { flex-direction: column; }
   .master-pane {
     width: 100%;
