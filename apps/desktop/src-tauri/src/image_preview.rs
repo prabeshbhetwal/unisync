@@ -149,7 +149,7 @@ fn validate_tiff(bytes: &[u8], max_edge: u32) -> Result<(), &'static str> {
     if offset < 8 || count == 0 || rest.len() < count * 12 + 4 {
         return Err(INVALID);
     }
-    for entry in rest[..count * 12].chunks_exact(12) {
+    for entry in rest[..count * 12].as_chunks::<12>().0 {
         let tag = short([entry[0], entry[1]]);
         let ty = short([entry[2], entry[3]]);
         let elements = long(entry[4..8].try_into().unwrap()) as usize;
@@ -381,7 +381,9 @@ mod tests {
         assert_eq!(&bytes[..2], b"II");
         let offset = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         bytes[offset + 2..]
-            .chunks_exact_mut(12)
+            .as_chunks_mut::<12>()
+            .0
+            .iter_mut()
             .find(|entry| entry[..2] == tag.to_le_bytes())
             .unwrap()
     }

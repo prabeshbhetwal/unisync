@@ -377,7 +377,8 @@ function QuickLookMagnifierBody({
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const copyTimer = useRef(0);
-  const hasLoadedImageRef = useRef(false);
+  const [imageRetry, setImageRetry] = useState(0);
+  const previouslyCached = useRef(item.blob_cached_locally);
 
   const fallbackThumbnail =
     validThumbnail !== null && validThumbnail !== brokenThumbnail ? validThumbnail : null;
@@ -386,29 +387,34 @@ function QuickLookMagnifierBody({
 
   useEffect(() => {
     if (item.primary_type !== "Image") return;
-    if (hasLoadedImageRef.current) return;
     let active = true;
-    setFetchedImage((prev) => (prev ? prev : undefined));
+    setFetchedImage(undefined);
     void api
       .getImage(item.id, false)
       .then((src) => {
         if (!active) return;
-        const valid = imageSource(src);
-        hasLoadedImageRef.current = valid !== null;
-        setFetchedImage(valid);
+        setFetchedImage(imageSource(src));
       })
       .catch(() => {
         if (!active) return;
-        setFetchedImage((prev) => (prev ? prev : null));
+        setFetchedImage(null);
       });
     return () => {
       active = false;
     };
-  }, [item.id, item.primary_type, item.blob_cached_locally]);
+  }, [item.id, item.primary_type, imageRetry]);
+
+  useEffect(() => {
+    // A manual pull itself emits a cache update. Keep its successful result
+    // even if metadata reaches the window before the image does.
+    if (!previouslyCached.current && item.blob_cached_locally && fetchedImage === null) {
+      setImageRetry((value) => value + 1);
+    }
+    previouslyCached.current = item.blob_cached_locally;
+  }, [item.blob_cached_locally, fetchedImage]);
 
   const handleImageError = () => {
     if (fetchedImage) {
-      hasLoadedImageRef.current = false;
       setFetchedImage(null);
     } else if (fallbackThumbnail) {
       setBrokenThumbnail(fallbackThumbnail);

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import React from "react";
+import React, { act } from "react";
+import { Window } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { api } from "../src/api";
 import { kindOf } from "../src/clips";
@@ -24,14 +25,15 @@ const PNG_C =
 const PNG_STALE =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const PNG_UPDATED =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR42mNk+M/AwMDAxAAiGAwAHDgCBJ2c0gIAAAAASUVORK5CYII=";
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4XyH5H4QZYAwAXOwKPUk2DlAAAAAASUVORK5CYII=";
 const THUMB_A =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const THUMB_B =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 const WIN_SCREENSHOT_PNG =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mNg+M/AxMDAwMAAABi0AgP7T1oPAAAAAElFTkSuQmCC";
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgSHn2H4xhDABLWAklINu0CwAAAABJRU5ErkJggg==";
 
+// Non-PNG samples exercise the data URL allowlist only, without decoding.
 const JPEG_DATA_URL = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==";
 const WEBP_DATA_URL = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
 const GIF_DATA_URL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
@@ -1159,6 +1161,87 @@ describe("PRO-62: received Windows screenshot on Mac", () => {
 });
 
 // =============================================================================
+// Exercise the production hook and React reconciliation, including cleanup
+// and remount on selection. No Tauri or user clipboard is involved.
+async function withPreviewRoot(check: (render: (view: React.ReactNode) => Promise<void>) => Promise<void>) {
+  const win = new Window({ url: "https://unisync.test/" });
+  const original = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: win, document: win.document, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    original.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+  }
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    try {
+      await check(async (view) => { await act(async () => root.render(view)); });
+    } finally {
+      await act(async () => root.unmount());
+    }
+  } finally {
+    await win.happyDOM.close();
+    for (const [key, previous] of original) {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+}
+
+test("mounted inline card loads A → B → A without Full Size and ignores stale responses", async () => {
+  const first = createDeferred();
+  const second = createDeferred();
+  const revisit = createDeferred();
+  const read = spyGetImage().mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise).mockReturnValueOnce(revisit.promise);
+  await withPreviewRoot(async (render) => {
+    const show = (id: string) => render(<InlineImagePreview item={makeMacImageClip(id)} onKeepOffline={() => {}} />);
+    const displayed = () => document.querySelector(".detail-image-frame img")?.getAttribute("src");
+    await show("A");
+    await show("B");
+    await act(async () => second.resolve(PNG_B));
+    expect(displayed()).toBe(PNG_B);
+    await show("A");
+    expect(displayed()).toBeUndefined();
+    await act(async () => first.resolve(PNG_STALE));
+    expect(displayed()).toBeUndefined();
+    await act(async () => revisit.resolve(PNG_UPDATED));
+    expect(displayed()).toBe(PNG_UPDATED);
+    expect(read.mock.calls).toEqual([["A", true], ["B", true], ["A", true]]);
+  });
+});
+
+test("mounted remote card waits for the cache, retries failure and displays the received screenshot", async () => {
+  const read = spyGetImage().mockRejectedValueOnce(new Error("not ready")).mockResolvedValueOnce(WIN_SCREENSHOT_PNG);
+  await withPreviewRoot(async (render) => {
+    const show = (cached: boolean) => render(<InlineImagePreview
+      item={makeWindowsScreenshotOnMac({ blob_cached_locally: cached })} onKeepOffline={() => {}} />);
+    await show(false);
+    expect(read).not.toHaveBeenCalled();
+    await show(true);
+    const retry = document.querySelector<HTMLButtonElement>(".detail-image-frame button");
+    expect(retry?.textContent).toBe("Retry preview");
+    await act(async () => retry!.click());
+    expect(document.querySelector(".detail-image-frame img")?.getAttribute("src")).toBe(WIN_SCREENSHOT_PNG);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
+test("mounted Quick Look keeps the original request when the download changes local availability", async () => {
+  const pending = createDeferred();
+  const read = spyGetImage().mockReturnValueOnce(pending.promise).mockRejectedValue(new Error("redundant read"));
+  await withPreviewRoot(async (render) => {
+    const show = (cached: boolean) => render(<QuickLookMagnifier item={makeWindowsScreenshotOnMac({ blob_cached_locally: cached })}
+      onPaste={() => {}} onInspectInMain={() => {}} onClose={() => {}} />);
+    await show(false);
+    await show(true);
+    await act(async () => pending.resolve(WIN_SCREENSHOT_PNG));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("img")?.getAttribute("src")).toBe(WIN_SCREENSHOT_PNG);
+  });
+});
+
 // 7. QuickLookMagnifier (ShelfPopover.tsx) Regression Coverage
 // =============================================================================
 
