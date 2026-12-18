@@ -16,6 +16,76 @@ fn test_config(dir: &std::path::Path, name: &str, platform: PlatformKind) -> Eng
 }
 
 #[tokio::test]
+async fn two_recipients_can_accept_the_same_sources_at_different_times() {
+    let root = tempdir().unwrap();
+    let phone = UniSyncEngine::start(test_config(
+        &root.path().join("sender"),
+        "Phone",
+        PlatformKind::Android,
+    ))
+    .await
+    .unwrap();
+    let mut recipients = Vec::new();
+    for (name, platform, auto_accept) in [
+        ("Laptop", PlatformKind::MacOs, true),
+        ("PC", PlatformKind::Windows, false),
+    ] {
+        let mut cfg = test_config(&root.path().join(name), name, platform);
+        cfg.download_dir = root.path().join(name).join("downloads");
+        cfg.auto_accept_file_transfers = auto_accept;
+        let peer = UniSyncEngine::start(cfg).await.unwrap();
+        let pin = phone
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+        peer.pair_with_pin(phone.local_quic_addr(), &pin)
+            .await
+            .unwrap();
+        recipients.push(peer);
+    }
+    let file = root.path().join("shared.bin");
+    let payload = vec![0xAB; 457 * 1024];
+    std::fs::write(&file, &payload).unwrap();
+    let (first, second) = tokio::join!(
+        phone.send_files_to_peer(recipients[0].device_id(), vec![file.clone()], None),
+        phone.send_files_to_peer(recipients[1].device_id(), vec![file], None),
+    );
+    let first = first.unwrap().transfer_id;
+    let second = second.unwrap().transfer_id;
+    assert_ne!(first, second);
+
+    timeout(Duration::from_secs(20), async {
+        for (index, id) in [first, second].into_iter().enumerate() {
+            let peer = &recipients[index];
+            if id == second {
+                assert!(!phone.transfer_needs_sources(first));
+                assert!(phone.transfer_needs_sources(second));
+                while peer.get_transfer(id).is_none() {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                peer.accept_transfer(id, None).await.unwrap();
+            }
+            while !phone.get_transfer(id).unwrap().is_terminal()
+                || !peer.get_transfer(id).is_some_and(|t| t.is_terminal())
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let received = peer.get_transfer(id).unwrap();
+            assert_eq!(received.status, TransferStatus::Completed);
+            assert_eq!(std::fs::read(&received.saved_paths[0]).unwrap(), payload);
+        }
+    })
+    .await
+    .expect("both transfers should complete independently");
+    assert!(!phone.transfer_needs_sources(second));
+    for peer in recipients {
+        peer.shutdown();
+    }
+    phone.shutdown();
+}
+
+#[tokio::test]
 async fn e2e_unlimited_streaming_file_and_folder_transfer_auto_accept_manual_decline_and_undo() {
     let mac_dir = tempdir().unwrap();
     let win_dir = tempdir().unwrap();

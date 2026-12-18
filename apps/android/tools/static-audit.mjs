@@ -516,6 +516,21 @@ for (const info of files.values()) {
 const launcherSvg = readFileSync(join(repoRoot, "assets/icon.svg"), "utf8");
 const gradient = launcherSvg.match(/<linearGradient id="us-bg"[^>]*>([\s\S]*?)<\/linearGradient>/)?.[1] ?? "";
 const stops = [...gradient.matchAll(/stop-color="#([0-9a-f]{6})"/gi)].map(m => m[1].toUpperCase());
+// Adaptive icons reserve 18 dp on each side of a 108 dp layer for masking and motion.
+// The full 512-unit brand artwork belongs in the middle 72 dp, including on round launchers.
+const foreground = join(resDir, "drawable/ic_launcher_foreground.xml");
+const layer = readFileSync(foreground, "utf8");
+const numberAttr = (name, fallback = NaN) => {
+  const value = layer.match(new RegExp('android:' + name + '="([^"]+)"'))?.[1];
+  return value == null ? fallback : Number(value);
+};
+for (const [axis, size] of [["X", "Width"], ["Y", "Height"]]) {
+  const viewport = numberAttr("viewport" + size);
+  const artwork = 512 * numberAttr("scale" + axis, 1);
+  if (artwork !== viewport * 2 / 3 || numberAttr("translate" + axis, 0) !== viewport / 6) {
+    err(foreground, "center the complete brand artwork within the adaptive icon mask");
+  }
+}
 // XML brand colors
 for (const f of xmlFiles) {
   const s = readFileSync(f, "utf8");
