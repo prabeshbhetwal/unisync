@@ -18,6 +18,8 @@ struct CirclePairingView: View {
         NavigationStack {
             List {
                 Section {
+                    Text("Personal pairing shares clipboard history. For someone else, use Teams.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if let prompt = store.nearbyPairing, !prompt.incoming {
                         Text("Waiting for \(prompt.device_name). Match the code \(prompt.verification_code) on both devices.")
                             .font(.subheadline.monospacedDigit())

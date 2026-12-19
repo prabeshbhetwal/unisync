@@ -25,6 +25,7 @@ const status = {
   clipboard_download_policy: { effective: { mode: "text_only", limit_bytes: 0 } },
 };
 const replies: Record<string, unknown> = {
+  team_activity: { requests: [], waiting: [], offers: [] },
   search_items_page: { items: [clip], next_cursor: null, has_more: false, total_count: 1 },
   get_status: status, get_appearance: appearance, search_items: [clip], list_items: [clip],
   get_paste_stack_state: stack, get_shelf_tab_state: null, get_otp_config: DEFAULT_OTP_CONFIG,
@@ -36,6 +37,7 @@ let root: Root;
 let initialHidden: boolean | Promise<boolean>;
 let rejectReveal: boolean;
 const calls: string[] = [];
+const responses: unknown[] = [];
 const original = new Map<string, PropertyDescriptor | undefined>();
 
 beforeEach(async () => {
@@ -51,9 +53,11 @@ beforeEach(async () => {
   initialHidden = false;
   rejectReveal = false;
   calls.length = 0;
+  responses.length = 0;
   mockWindows("main");
   mockIPC(async (cmd, args) => {
     calls.push(cmd);
+    if (["respond_team_nearby_join", "respond_team_offer", "respond_to_nearby_pairing"].includes(cmd)) responses.push(args);
     if (cmd === "get_content_hidden") return initialHidden;
     if (cmd === "set_content_hidden") {
       if (rejectReveal && !args?.hidden) throw new Error("Reveal failed");
@@ -206,4 +210,235 @@ test("a delayed initial read cannot reveal a hidden HUD, OTP or Quick Look windo
   expect(document.body.textContent).toBe("");
   expect(calls).not.toContain("paste_item");
   expect(calls).not.toContain("focus_main_item");
+});
+
+async function clickButton(label: string) {
+  const button = [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  expect(button).toBeDefined();
+  await act(async () => button!.click());
+}
+
+const teamA = {
+  team_circle_id: "1".repeat(32), name: "Alpha", local_role: "host", join_policy: "code_and_nearby",
+  members: [{ display_name: "Ana", user_id: "ana", role: "member",
+    devices: [{ device_id: "ana-phone", device_name: "Ana’s phone", platform: "Android", online: true }] }],
+};
+const teamB = { ...teamA, team_circle_id: "2".repeat(32), name: "Beta", members: [] };
+
+for (const role of ["host", "co_host", "member"]) {
+  test(`People only offers device removal to a permitted ${role}`, async () => {
+    const member = teamA.members[0]!;
+    const devices = [...member.devices, { ...member.devices[0], device_id: "ana-mac" }];
+    replies.list_team_circles = [{ ...teamA, local_role: role, members: [
+      { ...member, role, is_self: true, devices: [{ ...devices[0], is_self: true }, devices[1]] },
+      { ...member, user_id: "sam", role: "co_host", display_name: "Sam",
+        devices: devices.map(d => ({ ...d, device_id: "sam-" + d.device_id })) },
+      { ...member, user_id: "pat", display_name: "Pat",
+        devices: devices.map(d => ({ ...d, device_id: "pat-" + d.device_id })) },
+    ] }];
+    try {
+      await mount(<App />);
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+      await clickButton("People (3)");
+      const counts = [...document.querySelectorAll(".inbox-bundle")].map(s =>
+        [...s.querySelectorAll("button")].filter(b => b.textContent === "Remove device").length);
+      expect(counts).toEqual(role === "host" ? [1, 2, 2] : role === "co_host" ? [0, 0, 2] : [0, 0, 0]);
+    } finally {
+      delete replies.list_team_circles;
+    }
+  });
+}
+
+test("Quick Shelf won't copy or save a hidden Team item by click, Enter or the action menu", async () => {
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received",
+    sender_display_name: "Ana", received_at_ms: Date.now(), items: [{
+      team_item_id: "hidden", primary_type: "Text", preview_text: "private text", marked_sensitive: true,
+      received_at_ms: Date.now(), total_size_bytes: 12,
+    }],
+  }];
+  try {
+    await mount(<QuickOverlayHost />);
+    await act(() => emit("unisync://overlay-open", { mode: "shelf", privacy_veil: false }));
+    await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    const card = document.querySelector<HTMLElement>('[data-clip-id="hidden"]')!;
+    await act(async () => { card.focus(); card.click(); });
+    await act(async () => {
+      win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+    });
+    expect(card.querySelector<HTMLButtonElement>("button")?.disabled).toBe(true);
+    await act(async () => {
+      card.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event);
+    });
+    expect(document.body.textContent).toContain("Reveal sensitive preview");
+    expect(document.body.textContent).not.toContain("Copy preview");
+    expect(document.body.textContent).not.toContain("private text");
+    expect(calls).not.toContain("copy_value");
+    expect(calls).not.toContain("promote_team_item");
+  } finally {
+    delete replies.list_team_inbox;
+  }
+});
+
+test("onboarding asks for a Team without calling personal pairing or syncing history", async () => {
+  replies.get_status = { ...status, setup_completed: false };
+  replies.get_discovered_peers = [{ device_id: "mac", device_name: "Nearby Mac", platform: "macOS" }];
+  try {
+    await mount(<App />);
+    expect(document.body.textContent).toContain("Sync my devices");
+    await clickButton("Join or create a team");
+    await clickButton("Ask to join");
+    expect(calls).toContain("ask_to_join_team");
+    expect(calls).not.toContain("request_nearby_pairing");
+    expect(calls).not.toContain("pair_with_pin");
+    expect(calls).not.toContain("complete_setup");
+  } finally {
+    replies.get_status = status;
+    delete replies.get_discovered_peers;
+  }
+});
+
+test("incoming Team approval requires choosing an eligible circle before adding anyone", async () => {
+  const previous = replies.team_activity;
+  replies.list_team_circles = [teamA, { ...teamB, join_policy: "locked" }];
+  replies.team_activity = { waiting: [], offers: [], requests: [{
+    request_id: "ask", device_name: "Nearby Mac", display_name: "Alex",
+    verification_code: "123456", team_circle_id: "0".repeat(32),
+  }] };
+  try {
+    await mount(<App />);
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!;
+    expect(select.textContent).toContain("Alpha");
+    expect(select.textContent).not.toContain("Beta");
+    expect(select.textContent).toContain("Create a new circle");
+    await clickButton("Add to circle");
+    expect(responses).toEqual([]);
+    await act(async () => {
+      select.value = teamA.team_circle_id;
+      select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    });
+    await clickButton("Add to circle");
+    expect(responses).toEqual([{ requestId: "ask", approve: true, verificationCode: "123456", teamCircleId: teamA.team_circle_id }]);
+    expect(calls).not.toContain("respond_to_nearby_pairing");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.list_team_circles;
+  }
+});
+
+test("Teams includes empty circles, their people and devices, and only their own incoming shares", async () => {
+  const previous = replies.team_activity;
+  replies.list_team_circles = [teamA, teamB];
+  replies.team_activity = { waiting: [], requests: [], offers: [{
+    dispatch_id: "offer-B", team_circle_id: teamB.team_circle_id, team_circle_name: "Beta",
+    sender_display_name: "Bill", sender_device_name: "Bill’s phone", items: [{}],
+  }] };
+  try {
+    await mount(<App />);
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+    await clickButton("People (1)");
+    expect(document.body.textContent).toContain("Ana’s phone");
+    expect(document.body.textContent).not.toContain("Bill’s phone");
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Active circle"]')!;
+    await act(async () => {
+      select.value = teamB.team_circle_id;
+      select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    });
+    expect(document.body.textContent).not.toContain("Ana’s phone");
+    expect(document.body.textContent).toContain("Bill’s phone");
+    expect(calls).not.toContain("respond_team_offer");
+    await clickButton("Accept into inbox");
+    expect(responses).toEqual([{ dispatchId: "offer-B", action: "accept_all", acceptedItemIds: null, autoAcceptSender: false }]);
+    expect(calls).not.toContain("promote_team_item");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.list_team_circles;
+  }
+});
+
+test("choosing Teams on a personal pairing prompt declines history access first", async () => {
+  replies.get_status = { ...status, nearby_pairing: {
+    incoming: true, request_id: "personal", device_name: "Other Mac", platform: "macOS", verification_code: "123456",
+  } };
+  try {
+    await mount(<App />);
+    expect(document.body.textContent).toContain("including past items");
+    await clickButton("Invite to Teams instead");
+    expect(responses).toEqual([{ requestId: "personal", approve: false }]);
+    expect(document.querySelector('[aria-label="Team circle setup"]')).toBeTruthy();
+    expect(calls).not.toContain("create_team_circle");
+    expect(calls).not.toContain("respond_team_nearby_join");
+  } finally {
+    replies.get_status = status;
+  }
+});
+
+test("the host can create a new circle while approving a Team-only request", async () => {
+  const previous = replies.team_activity;
+  replies.respond_team_nearby_join = teamA.team_circle_id;
+  replies.team_activity = { waiting: [], offers: [], requests: [{
+    request_id: "new", device_name: "Nearby Mac", display_name: "Alex",
+    verification_code: "104 278", team_circle_id: "0".repeat(32),
+  }] };
+  try {
+    await mount(<App />);
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!;
+    await act(async () => {
+      select.value = "new";
+      select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    });
+    await clickButton("Create and add");
+    expect(calls).not.toContain("create_team_circle");
+    const input = document.querySelector<HTMLInputElement>('[aria-label="New circle name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "Alpha");
+      input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    await clickButton("Create and add");
+    expect(calls).not.toContain("create_team_circle");
+    expect(responses).toEqual([{
+      requestId: "new", approve: true, verificationCode: "104 278", teamCircleId: null, newCircleName: "Alpha",
+    }]);
+    expect(calls).not.toContain("respond_to_nearby_pairing");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.respond_team_nearby_join;
+  }
+});
+
+test("private incoming items require confirmation, and remain hidden until revealed", async () => {
+  const previous = replies.team_activity;
+  replies.list_team_circles = [teamA];
+  replies.team_activity = { waiting: [], requests: [], offers: [{
+    dispatch_id: "private", team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha",
+    sender_display_name: "Ana", sender_device_name: "Phone", has_sensitive_items: true, items: [{}],
+  }] };
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received",
+    note: "hidden note", received_at_ms: Date.now(), items: [{
+      team_item_id: "received-item", primary_type: "Text", preview_text: "hidden text",
+      marked_sensitive: true, received_at_ms: Date.now(), total_size_bytes: 11,
+    }],
+  }];
+  try {
+    await mount(<App />);
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+    await clickButton("Accept into inbox");
+    expect(responses).toEqual([]);
+    await clickButton("Confirm receipt");
+    expect(responses).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("hidden note");
+    expect(document.body.textContent).not.toContain("hidden text");
+    expect(document.body.textContent).not.toContain("Copy Preview");
+    await clickButton("Save All");
+    expect(calls).not.toContain("promote_team_item");
+    await clickButton("Reveal item");
+    expect(document.body.textContent).toContain("hidden text");
+    expect(document.body.textContent).toContain("hidden note");
+    expect(document.body.textContent).not.toContain("Verified");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.list_team_circles;
+    delete replies.list_team_inbox;
+  }
 });

@@ -225,6 +225,10 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         roomId = ""
                         scroll.scrollToItem(0)
                     }
+                    "cancelRequest" -> {
+                        pending = null
+                        requests = requests.filter { it.getBoolean("incoming") }
+                    }
                     "invite" -> if (lifecycle == Lifecycle.State.RESUMED) invite = result
                     "leave" -> selected = ""
                 }
@@ -305,7 +309,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             items(requests, key = { "request-" + it.teamKey }) { request ->
                 val id = request.getString("teamId")
                 val name = (teams + rooms).find { it.teamKey == id }?.titleText ?: "Nearby team"
-                TeamVerification(request, name, enabled, submit)
+                TeamVerification(request, name, teams, enabled, submit)
             }
         }
         when (form) {
@@ -324,11 +328,11 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         TeamChoice("Current team", teams.associate { it.teamKey to "${it.getString("monogram")}  ·  ${it.titleText}" }, team.teamKey, !busy) {
                             selected = it
                         }
-                        TeamNote("${team.getString("role")} · ${team.getInt("online")} online · Room ${team.teamKey.take(8)}")
+                        TeamNote("${team.getString("role")} · ${team.getInt("online")} online")
                         TeamNote(expiryText(team.optLong("expiresAt")))
                         TeamNote(listOfNotNull(
                             teamAccess[team.getString("joinPolicy")],
-                            if (team.getBoolean("mesh")) "LAN + mesh VPN" else "LAN only",
+                            if (team.getBoolean("mesh")) "Nearby and private networks" else "Nearby only",
                             if (team.getBoolean("stealth")) "Names hidden" else null
                         ).joinToString(" · "))
                         if (team.getBoolean("canInvite")) {
@@ -337,7 +341,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                                 Text("Show invite", Modifier.padding(start = 8.dp))
                             }
                             TextButton(onClick = {
-                                submit(TeamCommand("rotate", team.target(), "Invite rotated. Show invite for the new code.",
+                                submit(TeamCommand("rotate", team.target(), "Invite updated. Open the invite to see the new code.",
                                     "Rotate invite", "The current code and QR on this device will stop working for ${team.titleText}.", true))
                             }, enabled = enabled) { Text("Rotate invite") }
                         }
@@ -490,7 +494,7 @@ private fun TeamCreation(enabled: Boolean, submit: (TeamCommand) -> Unit) {
                 TeamNote("Anyone with the current code or QR can join without approval.")
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Allow mesh VPN alongside LAN", Modifier.weight(1f))
+                Text("Also allow connections over a private network", Modifier.weight(1f))
                 Switch(mesh, { mesh = it }, enabled = enabled)
             }
             Button(onClick = {
@@ -564,7 +568,7 @@ private fun TeamJoinForm(
 }
 
 @Composable
-private fun TeamVerification(p: JSONObject, team: String, enabled: Boolean, submit: (TeamCommand) -> Unit) {
+private fun TeamVerification(p: JSONObject, team: String, teams: List<JSONObject>, enabled: Boolean, submit: (TeamCommand) -> Unit) {
     val incoming = p.getBoolean("incoming")
     val device = "${p.getString("device")} · ${p.getString("platform")}"
     val code = p.getString("code")
@@ -590,16 +594,31 @@ private fun TeamVerification(p: JSONObject, team: String, enabled: Boolean, subm
             }
             Text(code, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Monospace)
         }
-        TeamNote("Compare the six digits and four tiles in person. Decline if they differ. The host has one minute to respond.")
+        TeamNote("Compare the six digits on both screens. Decline if they differ.")
+        if (!incoming) {
+            TextButton(onClick = {
+                submit(TeamCommand("cancelRequest", JSONObject().put("requestId", p.teamKey), "Request cancelled"))
+            }, enabled = enabled) { Text("Cancel request") }
+        }
         if (incoming) {
-            fun response(yes: Boolean) = JSONObject().put("id", p.getString("teamId"))
+            val choose = p.getString("teamId") == "0".repeat(32)
+            fun response(yes: Boolean) = JSONObject().put("id", p.getString("teamId")).put("chooseCircle", choose)
                 .put("requestId", p.teamKey).put("approve", yes).put("code", code)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton({ submit(TeamCommand("respond", response(false), "Request declined")) }, enabled = enabled) { Text("Decline") }
-                Button(onClick = {
+                if (!choose) Button(onClick = {
                     submit(TeamCommand("respond", response(true), "Approval sent", "Codes match",
                         "Only admit ${p.titleText} to $team if their device shows $code."))
                 }, enabled = enabled) { Text("Review request") }
+            }
+            if (choose) {
+                TeamNote("Choose a circle or create a new one. Your clipboard history stays private.")
+                teams.filter { it.getBoolean("canInvite") && it.getString("joinPolicy") == "code_and_nearby" }.forEach { circle ->
+                    Button(onClick = {
+                        submit(TeamCommand("respond", response(true).put("id", circle.teamKey), "Approval sent",
+                            "Compare codes", "Only add this device to ${circle.titleText} if it shows $code."))
+                    }, enabled = enabled) { Text("Add to ${circle.titleText}") }
+                }
             }
         }
     }
@@ -629,12 +648,12 @@ private fun TeamPerson(team: JSONObject, member: JSONObject, enabled: Boolean, s
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Text(device.titleText, style = MaterialTheme.typography.bodyMedium)
                 val status = if (device.getBoolean("isSelf")) "This device" else if (device.getBoolean("online")) "Online" else "Offline"
-                TeamNote("${device.getString("platform")} · $status · ${device.teamKey.take(8)}")
+                TeamNote("${device.getString("platform")} · $status")
                 if (device.getBoolean("canRevoke")) {
                     TextButton(onClick = {
                         val args = target().put("scope", "device").put("deviceId", device.teamKey)
                         submit(TeamCommand("revoke", args, "Device revoked", "Revoke device",
-                            "Remove ${device.titleText} (${device.teamKey.take(8)}) belonging to $name from ${team.titleText}? The team key will rotate.", true))
+                            "Remove ${device.titleText} (${device.teamKey.take(8)}) belonging to $name from ${team.titleText}? They will lose access to this circle.", true))
                     }, enabled = enabled) { Text("Revoke device", color = MaterialTheme.colorScheme.error) }
                 }
             }
@@ -652,7 +671,7 @@ private fun TeamPerson(team: JSONObject, member: JSONObject, enabled: Boolean, s
             if (member.getBoolean("canRevoke")) {
                 TextButton(onClick = {
                     submit(TeamCommand("revoke", target().put("scope", "person"), "Member revoked", "Revoke member",
-                        "Remove $name (${member.getString("fingerprint")}) and all their devices from ${team.titleText}? The team key will rotate.", true))
+                        "Remove $name (${member.getString("fingerprint")}) and all their devices from ${team.titleText}? They will lose access to this circle.", true))
                 }, enabled = enabled) { Text("Revoke member", color = MaterialTheme.colorScheme.error) }
             }
         }

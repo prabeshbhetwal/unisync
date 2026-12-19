@@ -1,7 +1,8 @@
 import SwiftUI
 
 struct OnboardingView: View {
-    let complete: (Bool) -> Void
+    enum Destination { case local, personal, teams }
+    let complete: (Destination) -> Void
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
 
@@ -18,7 +19,7 @@ struct OnboardingView: View {
                         Text("Your clipboard, everywhere. Encrypted.")
                             .font(.largeTitle.bold())
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Keep what you copy close, and share it only with devices you connect to your Circle.")
+                        Text("Sync clipboard history with devices you own. In Teams, other people only receive items you choose to send.")
                             .font(.body)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -52,9 +53,11 @@ struct OnboardingView: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 10) {
-                    Button("Start Local") { complete(false) }
+                    Button("Start Local") { complete(.local) }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                    Button("Pair Device") { complete(true) }
+                    Button("Join or create a team") { complete(.teams) }
+                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
+                    Button("Sync my own devices") { complete(.personal) }
                         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
                 }
                 .frame(maxWidth: 560)

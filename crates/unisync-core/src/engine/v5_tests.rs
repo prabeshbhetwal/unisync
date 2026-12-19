@@ -111,6 +111,139 @@ where
 }
 
 #[tokio::test]
+async fn old_solo_installation_can_join_as_a_separate_person() {
+    check_legacy_solo(false).await;
+}
+
+#[tokio::test]
+async fn old_solo_installation_creating_first_keeps_its_new_identity() {
+    check_legacy_solo(true).await;
+}
+
+async fn check_legacy_solo(create_first: bool) {
+    let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Host")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Guest")).await.unwrap();
+    pair_personal_engines(&host, &guest).await;
+    host.set_user_display_name("Owner".into()).await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        host.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    // Simulate an old self-revocation with a profile timestamp newer than the solo
+    // epoch, as after an edit on the previous version or remote clock skew.
+    let solo = crate::circle::CircleManager::create(&guest.identity, guest.local_profile()).unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    guest.set_user_display_name("Renamed".into()).await.unwrap();
+    {
+        let mut guard = guest.circle.write().unwrap();
+        guest.storage.save_circle_snapshot(solo.snapshot()).unwrap();
+        *guard = Some(solo);
+    }
+    if create_first {
+        let mine = guest.create_team_circle(CreateTeamCircleParams {
+            name: "Mine".into(), ..Default::default()
+        }).unwrap();
+        let distinct = guest.user_identity().user_id;
+        assert_ne!(distinct, host.user_identity().user_id);
+        guest.leave_team_circle(mine.team_circle_id, true).await.unwrap();
+        guest.set_user_display_name("Guest name".into()).await.unwrap();
+        assert_eq!(guest.user_identity().user_id, distinct);
+    }
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        name: "Shared".into(), ..Default::default()
+    }).unwrap();
+    let joined = guest.join_team_circle_room_code(team.team_circle_id, host.local_quic_addr(), &team.room_code.unwrap())
+        .await.unwrap();
+    assert_eq!(joined.members.len(), 2);
+    assert_eq!(joined.local_role, unisync_protocol::TeamRole::Member);
+    assert_ne!(guest.user_identity().user_id, host.user_identity().user_id);
+    if create_first {
+        assert_eq!(guest.user_identity().display_name, "Guest name");
+    }
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn personal_revocation_then_team_join_keeps_history_private_and_delivers() {
+    let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Host")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Guest")).await.unwrap();
+    // Make the two personal devices converge on the owner's existing identity.
+    pair_personal_engines(&host, &guest).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    host.set_user_display_name("Owner".into()).await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        host.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    let draft_path = a.path().join("draft.txt");
+    std::fs::write(&draft_path, b"local draft").unwrap();
+    let draft = host.stage_team_file(draft_path.clone()).await.unwrap().unwrap();
+    let again = host.stage_team_file(draft_path).await.unwrap().unwrap();
+    assert_ne!(draft.id, again.id);
+    assert!(host.storage.item_replication_scope(draft.id).unwrap().is_none());
+    let probe = test_probe(None, None);
+    let earlier = host.capture_manual_text("before revocation".into(), None, None, &probe).await.unwrap().unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        guest.storage.get_item(earlier.id).unwrap().is_some()
+    }).await;
+    assert!(guest.storage.get_item(draft.id).unwrap().is_none());
+    assert!(guest.storage.get_item(again.id).unwrap().is_none());
+    host.revoke_device(guest.device_id(), "Separate users").await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        guest.active_members().len() == 1
+    }).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        name: "Shared".into(), ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    let joined = guest.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap())
+        .await.unwrap();
+    assert_eq!(joined.members.len(), 2, "a former personal device must not inherit the host role");
+    assert_eq!(joined.local_role, unisync_protocol::TeamRole::Member);
+    let private = host.capture_manual_text("stays private".into(), None, None, &probe).await.unwrap().unwrap();
+    let clip = host.capture_manual_text("selected text".into(), None, None, &probe).await.unwrap().unwrap();
+    let path = a.path().join("report.txt");
+    std::fs::write(&path, b"synthetic attachment").unwrap();
+    let file = host.stage_team_file(path).await.unwrap().unwrap();
+    let receipt = host.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid, ttl_secs: 600,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: guest.user_identity().user_id,
+            recipient_device_ids: vec![guest.device_id()],
+            item_ids: vec![clip.id, file.id], note: None, overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = receipt.device_receipts[0].dispatch_id;
+    wait_for_condition(Duration::from_secs(5), || async {
+        guest.list_pending_team_offers().iter().any(|o| o.dispatch_id == id)
+    }).await;
+    assert_eq!(guest.unread_team_deliveries().unwrap(), 0);
+    guest.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    wait_for_condition(Duration::from_secs(8), || async {
+        guest.unread_team_deliveries().unwrap() > 0
+            && host.storage.get_team_dispatch(id).unwrap().is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+    }).await;
+    let inbox = guest.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].items.len(), 2);
+    assert!(inbox[0].items.iter().any(|item| item.row.title_preview == "selected text"));
+    let received = inbox[0].items.iter().find(|item| item.row.primary_type == PasteType::File).unwrap();
+    let directory = received.row.saved_file_dir.as_ref().unwrap();
+    assert_eq!(std::fs::read(Path::new(directory).join("report.txt")).unwrap(), b"synthetic attachment");
+    let hash = *blake3::hash(b"synthetic attachment").as_bytes();
+    assert_eq!(guest.get_team_inbox_blob(&hash).unwrap().unwrap(), b"synthetic attachment");
+    assert!(!guest.blob_store().has_blob(&hash));
+    for item in [private, clip, file] {
+        assert!(guest.storage.get_item(item.id).unwrap().is_none());
+    }
+    assert_eq!(host.active_members().len(), 1);
+    assert_eq!(guest.active_members().len(), 1);
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
 async fn personal_team_firewall_blocks_cross_domain_and_isolates_inbox() {
     let d_alice = tempdir().unwrap();
     let d_alice_lap = tempdir().unwrap();

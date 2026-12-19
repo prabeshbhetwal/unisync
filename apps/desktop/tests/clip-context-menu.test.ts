@@ -970,7 +970,6 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
       s => s.entries,
     );
     expect(hiddenEntries.map(e => e.id)).toEqual([
-      "team-copy",
       "team-save",
       "team-toggle-reveal",
       "team-dismiss",
@@ -978,12 +977,17 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     expect(hiddenEntries.find(e => e.id === "team-toggle-reveal")?.label).toBe(
       "Reveal sensitive preview",
     );
-    expect(hiddenEntries.find(e => e.id === "team-save")?.disabled).toBe(false);
+    expect(hiddenEntries.find(e => e.id === "team-save")?.disabled).toBe(true);
+    const hiddenFile = makeTeamItem({ marked_sensitive: true, primary_type: "File", file_name: "private.txt" });
+    const fileEntries = buildTeamInboxContextMenuSections(hiddenFile, { revealed: false }).flatMap(s => s.entries);
+    expect(fileEntries.some(e => e.id === "team-copy" || e.meta?.copyValue)).toBe(false);
     expect(hiddenEntries.find(e => e.id === "team-dismiss")?.danger).toBe(true);
 
     const revealedEntries = buildTeamInboxContextMenuSections(sensitiveItem, { revealed: true }).flatMap(
       s => s.entries,
     );
+    expect(revealedEntries.find(e => e.id === "team-save")?.disabled).toBe(false);
+    expect(revealedEntries.find(e => e.id === "team-copy")?.meta?.copyValue).toBe(sensitiveItem.preview_text);
     expect(revealedEntries.find(e => e.id === "team-toggle-reveal")?.label).toBe(
       "Hide sensitive preview",
     );

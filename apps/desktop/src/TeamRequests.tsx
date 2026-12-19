@@ -1,0 +1,117 @@
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { api } from "./api";
+import type { TeamArrivalOfferDto, TeamCircleDto, TeamNearbyJoinRequestDto } from "./types";
+
+export type TeamActivity = {
+  requests: TeamNearbyJoinRequestDto[];
+  waiting: TeamNearbyJoinRequestDto[];
+  offers: TeamArrivalOfferDto[];
+};
+
+export const emptyActivity: TeamActivity = { requests: [], waiting: [], offers: [] };
+
+export const getTeamActivity = () => invoke<TeamActivity>("team_activity");
+export const askToJoinTeam = (deviceId: string) =>
+  invoke<TeamNearbyJoinRequestDto>("ask_to_join_team", { deviceId });
+
+// A request to a device has no target circle until its owner chooses one.
+// A request made from a specific circle's listing cannot be redirected.
+export function eligibleCircles(request: TeamNearbyJoinRequestDto, circles: TeamCircleDto[]) {
+  return circles.filter(c =>
+    (c.local_role === "host" || c.local_role === "co_host") &&
+    c.join_policy === "code_and_nearby" &&
+    (request.team_circle_id === "0".repeat(32) || request.team_circle_id === c.team_circle_id));
+}
+
+export function TeamRequestDialog({ request, circles, onDecision }: {
+  request: TeamNearbyJoinRequestDto;
+  circles: TeamCircleDto[];
+  onDecision: (id?: string) => void;
+}) {
+  const choices = eligibleCircles(request, circles);
+  const chooses = request.team_circle_id === "0".repeat(32);
+  const [selected, setSelected] = useState(chooses ? "" : request.team_circle_id);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const circle = choices.find(c => c.team_circle_id === selected);
+  const creating = chooses && selected === "new";
+  async function respond(approve: boolean) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const teamCircleId = circle?.team_circle_id;
+      if (approve && !teamCircleId && !(creating && name.trim())) return;
+      const created = await invoke<string | null>("respond_team_nearby_join", {
+        requestId: request.request_id, approve, verificationCode: request.verification_code,
+        teamCircleId: approve && teamCircleId ? teamCircleId : null,
+        ...(approve && creating ? { newCircleName: name.trim() } : {}),
+      });
+      onDecision(approve ? created ?? teamCircleId : undefined);
+    } catch {
+      setError("Couldn't complete this request. Check the circle and ask them to try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Team request">
+      <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-cyan-bdr)" }}>
+        <strong>{request.display_name} wants to join from {request.device_name}</strong>
+        <p>Compare this code on both screens. Only items you choose to send will be shared. Your clipboard history stays private.</p>
+        <strong className="mono" style={{ fontSize: 24, letterSpacing: 3 }}>{request.verification_code}</strong>
+        {chooses ? (
+          <select aria-label="Choose a circle" value={selected} onChange={e => setSelected(e.target.value)} disabled={busy}>
+            <option value="">Choose a circle…</option>
+            {choices.map(c => <option key={c.team_circle_id} value={c.team_circle_id}>{c.name}</option>)}
+            <option value="new">Create a new circle…</option>
+          </select>
+        ) : <strong>{circle?.name ?? "This circle is unavailable"}</strong>}
+        {creating && <input aria-label="New circle name" placeholder="Circle name" value={name} maxLength={64}
+          onChange={e => setName(e.target.value)} disabled={busy} />}
+        {error && <p role="alert">{error}</p>}
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <button className="btn sm" disabled={busy} onClick={() => void respond(false)}>Decline</button>
+          <button className="btn sm cyan-pri" disabled={busy || (!circle && !(creating && name.trim()))}
+            onClick={() => void respond(true)}>{creating ? "Create and add" : "Add to circle"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function IncomingShare({ offer, refresh }: { offer: TeamArrivalOfferDto; refresh: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const [review, setReview] = useState(false);
+  async function respond(accept: boolean) {
+    if (accept && offer.has_sensitive_items && !review) {
+      setReview(true);
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.respondTeamOffer({ dispatchId: offer.dispatch_id, action: accept ? "accept_all" : "decline" });
+      await refresh();
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="setting-row" style={{ gap: 8 }}>
+      <div className="setting-label" style={{ minWidth: 0 }}>
+        <strong className="trunc">{offer.sender_display_name} · {offer.sender_device_name}</strong>
+        <small>{offer.items.length} {offer.items.length === 1 ? "item" : "items"} for {offer.team_circle_name}
+          {offer.has_sensitive_items ? " · May contain private information" : ""}</small>
+        {error && <small role="alert">Couldn’t respond. Check that both devices are connected.</small>}
+      </div>
+      <button className="btn xs" disabled={busy} onClick={() => void respond(false)}>Decline</button>
+      <button className="btn xs cyan-pri" disabled={busy} onClick={() => void respond(true)}>
+        {review ? "Confirm receipt" : "Accept into inbox"}
+      </button>
+    </div>
+  );
+}

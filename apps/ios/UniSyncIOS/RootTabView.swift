@@ -120,9 +120,13 @@ struct RootTabView: View {
             .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.statusToast?.id)
         }
         .fullScreenCover(isPresented: Binding(get: { !onboardingComplete }, set: { if !$0 { onboardingComplete = true } })) {
-            OnboardingView { pair in
+            OnboardingView { destination in
                 onboardingComplete = true
-                if pair { tab = 2 }
+                switch destination {
+                case .personal: tab = 2
+                case .teams: tab = 4
+                case .local: tab = 0
+                }
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
         }
@@ -158,14 +162,19 @@ struct RootTabView: View {
         } message: {
             Text(alertMessage ?? "")
         }
-        .alert("Pair with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
+        .alert("Share your clipboard history with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
             get: { incomingPairing != nil && upgradeGuide == nil },
             set: { if !$0 { incomingPairing = nil } }
         ), presenting: incomingPairing) { prompt in
-            Button("Approve") { store.respondToNearbyPairing(prompt, approve: true) }
+            Button("Sync my own devices") { store.respondToNearbyPairing(prompt, approve: true) }
+            Button("Use Teams instead") {
+                store.respondToNearbyPairing(prompt, approve: false)
+                workspacePath = []
+                tab = 4
+            }
             Button("Deny", role: .cancel) { store.respondToNearbyPairing(prompt, approve: false) }
         } message: { prompt in
-            Text("\(prompt.platform) · Confirm the requesting device shows code \(prompt.verification_code).")
+            Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
         }
         .sensoryFeedback(.success, trigger: store.hapticSuccessCount)
         .sensoryFeedback(.selection, trigger: store.hapticSelectionCount)

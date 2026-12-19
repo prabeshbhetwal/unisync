@@ -2402,6 +2402,92 @@ struct TeamDispatchView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: TeamDispatchViewModel
+    @AppStorage("teams.undoSeconds") private var undoSeconds = 10
+    @State private var pendingSend: (@MainActor () async -> Void)?
+    @State private var deferredPoolRefresh = false
+    @State private var countdown: Task<Void, Never>?
+    @State private var remaining = 0
+    @State private var confirming = false
+    @State private var reviewTitle = ""
+
+    private func cancelPending() {
+        countdown?.cancel()
+        countdown = nil
+        pendingSend = nil
+        remaining = 0
+        confirming = false
+    }
+
+    private func reviewSend(retry: Bool = false, _ send: @escaping @MainActor () async -> Void) {
+        guard pendingSend == nil, scenePhase == .active, !viewModel.loadingWorkspace,
+              !viewModel.sending, viewModel.retryingDispatchIDs.isEmpty else { return }
+        let tab = viewModel.activeTab
+        let scope = viewModel.sendRoutingScope
+        let onlineOnly = viewModel.sendOnlineOnly
+        let expiry = viewModel.ttlOption
+        let policy = viewModel.shieldPolicy
+        let space = viewModel.targetSpace
+        let screened = viewModel.screenedItemIDs
+        let findings = viewModel.verdictsByItemID
+        let team = viewModel.activeTeam
+        let user = viewModel.localUserID
+        let device = viewModel.localDeviceID
+        let clips = viewModel.clips
+        let selected = viewModel.activeCandidateIDs
+        let overrides = viewModel.overriddenSecretIDs
+        let routes = viewModel.splitRoutes
+        let targets = viewModel.sendSelectedDevicesByUser
+        let splitTargets = viewModel.splitSelectedDevicesByUser
+        let pins = viewModel.splitDeviceOnlyRoutes
+        let note = viewModel.sendNote
+        let notes = viewModel.splitNotesByUser
+        pendingSend = {
+            guard !viewModel.loadingWorkspace, viewModel.activeTab == tab,
+                  viewModel.sendRoutingScope == scope, viewModel.sendOnlineOnly == onlineOnly,
+                  viewModel.ttlOption == expiry, viewModel.shieldPolicy == policy, viewModel.targetSpace == space,
+                  retry || (!viewModel.screeningShield && viewModel.screenedItemIDs == screened && viewModel.verdictsByItemID == findings),
+                  viewModel.activeTeam == team, viewModel.localUserID == user, viewModel.localDeviceID == device,
+                  viewModel.clips == clips, viewModel.activeCandidateIDs == selected, viewModel.overriddenSecretIDs == overrides,
+                  viewModel.splitRoutes == routes, viewModel.splitDeviceOnlyRoutes == pins,
+                  viewModel.sendSelectedDevicesByUser == targets, viewModel.splitSelectedDevicesByUser == splitTargets,
+                  viewModel.sendNote == note, viewModel.splitNotesByUser == notes else {
+                viewModel.errorMessage = "Selection changed. Review your items and recipients again."
+                return
+            }
+            await send()
+        }
+        // A short preview can omit a key. Confirm all sends, including retries.
+        let name = team?.name ?? "this circle"
+        if retry {
+            reviewTitle = "Retry for the original recipient?"
+        } else if tab == .teamSend && scope == .wholeTeam {
+            reviewTitle = onlineOnly ? "Send to everyone online in \(name)?" : "Send to everyone in \(name)?"
+        } else {
+            reviewTitle = "Send to the selected recipients in \(name)?"
+        }
+        confirming = true
+    }
+
+    private func startCountdown() {
+        guard pendingSend != nil, countdown == nil else { return }
+        confirming = false
+        remaining = [5, 10, 15].contains(undoSeconds) ? undoSeconds : 10
+        countdown = Task { @MainActor in
+            while remaining > 0 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled else { return }
+                remaining -= 1
+            }
+            guard !Task.isCancelled else { return }
+            guard scenePhase == .active, let send = pendingSend else {
+                cancelPending()
+                return
+            }
+            pendingSend = nil
+            countdown = nil
+            await send()
+        }
+    }
 
     // Watch clip metadata without keeping another copy of clipboard contents.
     private struct PoolRevision: Equatable {
@@ -2447,6 +2533,12 @@ struct TeamDispatchView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 headerAndModeCard
+                Picker("Undo send", selection: $undoSeconds) {
+                    ForEach([5, 10, 15], id: \.self) { seconds in
+                        Text("Undo · \(seconds)s").tag(seconds)
+                    }
+                }
+                .pickerStyle(.segmented)
 
                 if let error = viewModel.errorMessage {
                     bannerCard(
@@ -2520,14 +2612,51 @@ struct TeamDispatchView: View {
             .padding(.vertical, 12)
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+        .disabled(pendingSend != nil)
+        .safeAreaInset(edge: .bottom) {
+            if confirming {
+                VStack(spacing: 8) {
+                    Text(reviewTitle).font(.headline)
+                    Text("Check for codes, keys or private details before sending.").font(.footnote)
+                    HStack {
+                        Button("Cancel", role: .cancel) { cancelPending() }
+                        Spacer()
+                        Button("Confirm send") { startCountdown() }.buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding()
+                .background(.regularMaterial)
+            } else if remaining > 0 {
+                HStack {
+                    Text("Sending in \(remaining) seconds")
+                    Spacer()
+                    Button("Undo", role: .cancel) { cancelPending() }
+                }
+                .padding()
+                .background(.regularMaterial)
+            }
+        }
         .refreshable {
-            await viewModel.refreshAll()
+            if pendingSend == nil { await viewModel.refreshAll() }
         }
         .task(id: poolRevision) {
-            await viewModel.refreshAll()
+            // Keep the reviewed draft in place. Native dispatch checks current
+            // versions, safety findings and the roster when the timer ends.
+            deferredPoolRefresh = pendingSend != nil
+            if !deferredPoolRefresh { await viewModel.refreshAll() }
+        }
+        .onChange(of: pendingSend == nil) { _, finished in
+            if finished && deferredPoolRefresh && scenePhase == .active {
+                deferredPoolRefresh = false
+                Task { await viewModel.refreshAll() }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await viewModel.refreshAll() } }
+            if phase == .active {
+                deferredPoolRefresh = false
+                Task { await viewModel.refreshAll() }
+            }
+            else { cancelPending() }
         }
         .task(id: "\(viewModel.activeTab.rawValue)-\(viewModel.hasActiveReceipts)") {
             guard viewModel.activeTab == .receipts && viewModel.hasActiveReceipts else { return }
@@ -2576,6 +2705,7 @@ struct TeamDispatchView: View {
             }
         }
         .onDisappear {
+            cancelPending()
             viewModel.cancelPendingConfirmations()
         }
         .sheet(isPresented: $viewModel.showingPoolPicker) {
@@ -3206,7 +3336,7 @@ struct TeamDispatchView: View {
                 }
 
                 Button {
-                    Task { await viewModel.executeTeamSend() }
+                    reviewSend { await viewModel.executeTeamSend() }
                 } label: {
                     if viewModel.sending {
                         HStack(spacing: 8) {
@@ -3665,7 +3795,7 @@ struct TeamDispatchView: View {
                     .disabled(!viewModel.hasSplitAssignments || viewModel.sending)
 
                     Button {
-                        Task { await viewModel.executeSplitRoute() }
+                        reviewSend { await viewModel.executeSplitRoute() }
                     } label: {
                         if viewModel.sending {
                             HStack(spacing: 8) {
@@ -3704,7 +3834,7 @@ struct TeamDispatchView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Live BLAKE3 Receipt Matrix")
+                        Text("Delivery status")
                             .font(.headline)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                         Text("Independent push-only offers · zero cross-recipient leakage")
@@ -3751,7 +3881,7 @@ struct TeamDispatchView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             UniSyncPill(
-                                text: "TTL \(TeamDispatchTTLOption.label(forSeconds: batch.ttlSecs))",
+                                text: "Keep for \(TeamDispatchTTLOption.label(forSeconds: batch.ttlSecs))",
                                 variant: .neutral
                             )
                             Spacer()
@@ -3887,7 +4017,7 @@ struct TeamDispatchView: View {
 
                 if dv.retryable {
                     Button {
-                        Task { await viewModel.retryDispatch(dv.dispatchID, ttlSecs: batchTTLSecs) }
+                        reviewSend(retry: true) { await viewModel.retryDispatch(dv.dispatchID, ttlSecs: batchTTLSecs) }
                     } label: {
                         if isRetrying {
                             ProgressView().controlSize(.mini)
@@ -4057,7 +4187,7 @@ struct TeamDispatchView: View {
 
                 if entry.retryable && entry.isOutgoing {
                     Button {
-                        Task { await viewModel.retryDispatch(entry.dispatchID) }
+                        reviewSend(retry: true) { await viewModel.retryDispatch(entry.dispatchID) }
                     } label: {
                         if isRetrying {
                             ProgressView().controlSize(.mini)
@@ -4221,7 +4351,7 @@ struct TeamDispatchView: View {
 
     private var activeOverridesStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("ACTIVE SECRET OVERRIDES (15m EPHEMERAL TTL)")
+            Text("PRIVATE ITEMS · EXPIRE IN 15 MINUTES")
                 .font(.system(.caption2, design: .monospaced).weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
 
@@ -4469,7 +4599,7 @@ struct TeamDispatchView: View {
                 .foregroundStyle(UniSyncTokens.color("signal.team", effectiveScheme))
             }
         case .acceptedVerified:
-            let blakeSuffix = blake3Receipt.map { " · BLAKE3 \(String($0.prefix(12)))…" } ?? ""
+            let blakeSuffix = blake3Receipt == nil ? "" : " · Verified"
             Label("Accepted \(acceptedItemCount)/\(itemCount)\(blakeSuffix)", systemImage: state.symbol)
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))

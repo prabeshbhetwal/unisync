@@ -272,7 +272,7 @@ struct TeamsView: View {
             if access != "locked" {
                 Toggle("Hide team and host names on the network", isOn: $stealth)
             }
-            Toggle("Allow mesh VPN alongside LAN", isOn: $mesh)
+            Toggle("Also allow connections over a private network", isOn: $mesh)
             Button("Create team") {
                 perform("create", [
                     "name": trimmed, "monogram": monogram, "ttl": duration,
@@ -406,15 +406,30 @@ struct TeamsView: View {
                 Text(request.code).font(.largeTitle.monospacedDigit())
             }
             .privacySensitive()
-            Text("Compare the six digits and four tiles in person. Decline if they differ. The host has one minute to respond.")
+            Text("Compare the six digits on both screens. Decline if they differ.")
                 .font(.footnote).foregroundStyle(.secondary)
             if request.incoming {
+                if request.teamId == String(repeating: "0", count: 32) {
+                    Text("Choose a circle below or create a new one. Your clipboard history stays private.")
+                    ForEach((snapshot?.teams ?? []).filter { $0.canInvite && $0.joinPolicy == "code_and_nearby" }) { circle in
+                        Button("Add to " + circle.name) {
+                            confirm("Compare codes", "Only add this device if it shows the same six digits.") {
+                                respond(request, approve: true, circle: circle.id)
+                            }
+                        }
+                    }
+                } else {
                 Button("Review request") {
                     confirm("Codes match", "Only admit \(request.name) to \(title) if their device shows \(request.code).") {
                         respond(request, approve: true)
                     }
                 }
+                }
                 Button("Decline", role: .destructive) { respond(request, approve: false) }
+            } else {
+                Button("Cancel request") {
+                    perform("cancelRequest", ["requestId": request.id], "Request cancelled")
+                }
             }
         } header: {
             Text(request.incoming ? "Join request · \(title)" : "Waiting for \(title)")
@@ -422,9 +437,9 @@ struct TeamsView: View {
         .listRowBackground(raised)
     }
 
-    private func respond(_ request: TeamsSnapshot.Request, approve: Bool) {
+    private func respond(_ request: TeamsSnapshot.Request, approve: Bool, circle: String? = nil) {
         perform("respond", [
-            "id": request.teamId, "requestId": request.id, "approve": approve, "code": request.code
+            "id": circle ?? request.teamId, "chooseCircle": request.teamId == String(repeating: "0", count: 32), "requestId": request.id, "approve": approve, "code": request.code
         ], approve ? "Approval sent" : "Request declined")
     }
 
@@ -437,9 +452,9 @@ struct TeamsView: View {
                 }
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text("\(team.role) · \(team.online) online · Room \(String(team.id.prefix(8)))")
+                Text("\(team.role) · \(team.online) online")
                 Text(teamExpiry(team.expiresAt))
-                Text("\(team.access) · \(team.mesh ? "LAN + mesh VPN" : "LAN only")")
+                Text("\(team.access) · \(team.mesh ? "Nearby and private networks" : "Nearby only")")
                 if team.stealth { Label("Names hidden on the network", systemImage: "eye.slash") }
             }
             .font(.subheadline).foregroundStyle(.secondary)
@@ -449,7 +464,7 @@ struct TeamsView: View {
                 }
                 Button("Rotate invite") {
                     confirm("Rotate invite", "The current code and QR on this device will stop working for \(team.name).", destructive: true) {
-                        perform("rotate", team.target, "Invite rotated. Show invite for the new code.")
+                        perform("rotate", team.target, "Invite updated. Open the invite to see the new code.")
                     }
                 }
             }
@@ -520,7 +535,7 @@ struct TeamsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(device.name)
                     let status = device.isSelf ? "This device" : (device.online ? "Online" : "Offline")
-                    Text("\(device.platform) · \(status) · \(String(device.id.prefix(8)))")
+                    Text("\(device.platform) · \(status)")
                         .font(.caption).foregroundStyle(.secondary)
                     if device.canRevoke {
                         Button("Revoke device", role: .destructive) {
@@ -570,7 +585,7 @@ struct TeamsView: View {
         let whom = device.map { "\($0.name) (\($0.id.prefix(8))) belonging to \(person.name)" }
             ?? "\(person.name) (\(person.fingerprint)) and all their devices"
         let label = device == nil ? "Revoke member" : "Revoke device"
-        confirm(label, "Remove \(whom) from \(team.name)? The team key will rotate.", destructive: true) {
+        confirm(label, "Remove \(whom) from \(team.name)? They will lose access to this circle.", destructive: true) {
             var args = team.target
             args["userId"] = person.id
             args["scope"] = device == nil ? "person" : "device"
@@ -614,6 +629,9 @@ struct TeamsView: View {
                     form = nil
                     roomID = ""
                     credential = ""
+                case "cancelRequest":
+                    pendingTeamID = nil
+                    snapshot?.requests.removeAll { !$0.incoming }
                 case "invite":
                     if ready {
                         invite = try JSONDecoder().decode(TeamsSnapshot.Invite.self, from: JSONSerialization.data(withJSONObject: reply))

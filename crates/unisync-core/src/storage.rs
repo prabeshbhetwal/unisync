@@ -1143,7 +1143,7 @@ impl Storage {
     /// Persists the verified Signed Device Circle snapshot atomically and backfills
     /// `device_directory_cache` from its `epoch_chain` so revoked device names are preserved.
     pub fn save_circle_snapshot(&self, snapshot: &CircleSnapshot) -> Result<(), StorageError> {
-        self.save_circle_and_config(snapshot, None)
+        self.save_circle_and_config(snapshot, &[])
     }
 
     pub(crate) fn membership_revision(&self) -> u64 {
@@ -1153,7 +1153,7 @@ impl Storage {
     pub(crate) fn save_circle_and_config(
         &self,
         snapshot: &CircleSnapshot,
-        config: Option<(&str, &str)>,
+        config: &[(&str, &str)],
     ) -> Result<(), StorageError> {
         let mut bytes = Vec::new();
         ciborium::into_writer(snapshot, &mut bytes)
@@ -1199,7 +1199,7 @@ impl Storage {
             [&circle_id],
         )?;
         backfill_device_directory_tx(&tx, snapshot)?;
-        if let Some((key, value)) = config {
+        for &(key, value) in config {
             tx.execute(
                 "INSERT OR REPLACE INTO kv_config (key,value) VALUES (?1,?2)",
                 params![key, value],

@@ -53,11 +53,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const LOCAL_USER_SECRET_KV_KEY: &str = "team_user_identity_secret_v1";
+const SOLO_TEAM_IDENTITY: &str = "team_solo_identity_v1";
 const LOCAL_USER_WRAP_INFO: &[u8] = b"unisync-local-user-key-wrap-v1";
 const DEFAULT_TEAM_CREDENTIAL_TTL_SECS: u64 = 4 * 3600;
 const EPHEMERAL_SESSION_TTL_MS: u64 = 4 * 3_600_000;
 const TODAY_SESSION_TTL_MS: u64 = 12 * 3_600_000;
 const TEAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+// Reserved only for a request on the Team channel before the host selects
+// a circle. Never use this value for membership, signing or dispatch.
+const HOST_CHOOSES: TeamCircleId = TeamCircleId([0; 16]);
 const TEAM_NEARBY_APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 const TEAM_CONSENT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 const TEAM_COMPLETE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -312,8 +316,14 @@ impl ActiveTeamPeerLink {
 }
 
 struct PendingTeamNearbyJoin {
+    peer_id: DeviceId,
     prompt: TeamNearbyJoinPrompt,
-    response: Option<oneshot::Sender<bool>>,
+    response: Option<oneshot::Sender<Option<NearbyApproval>>>,
+}
+
+enum NearbyApproval {
+    Existing(TeamCircleId),
+    Create(Box<TeamCircleManager>, oneshot::Sender<TeamCircleId>),
 }
 
 struct PendingIncomingTeamOffer {
@@ -525,13 +535,20 @@ fn persist_wrapped_user_keys(
     wrap_key: &[u8; 32],
     keys: &UserIdentityKeys,
 ) -> Result<(), EngineError> {
+    storage.write_config(LOCAL_USER_SECRET_KV_KEY, &wrap_user_keys(wrap_key, keys)?)?;
+    Ok(())
+}
+
+fn wrap_user_keys(
+    wrap_key: &[u8; 32],
+    keys: &UserIdentityKeys,
+) -> Result<String, EngineError> {
     let secret = Zeroizing::new(keys.secret_bytes());
     let (nonce, ct) = xchacha_seal(wrap_key, LOCAL_USER_WRAP_INFO, &*secret)?;
     let mut combined = Vec::with_capacity(24 + ct.len());
     combined.extend_from_slice(&nonce);
     combined.extend_from_slice(&ct);
-    storage.write_config(LOCAL_USER_SECRET_KV_KEY, &BASE64_STD.encode(combined))?;
-    Ok(())
+    Ok(BASE64_STD.encode(combined))
 }
 
 fn default_user_display_name(device_name: &str) -> String {
@@ -768,12 +785,79 @@ impl UniSyncEngine {
             .clone()
     }
 
+    /// Personal devices may share a Teams person. When a device goes solo,
+    /// it must not join as its former owner or inherit that owner's Team role.
+    /// Never replace the signer of an existing Team membership.
+    pub(super) fn save_revoked_personal_circle(
+        &self,
+        snapshot: &unisync_protocol::CircleSnapshot,
+    ) -> Result<(), EngineError> {
+        let teams = self.team_circles.read().expect("team_circles lock");
+        if !teams.is_empty() {
+            self.storage.save_circle_snapshot(snapshot)?;
+            return Ok(());
+        }
+        let mut keys = self.team_runtime.user_keys.write().expect("user keys lock");
+        let mut profile = self.team_runtime.user_profile.write().expect("user profile lock");
+        let mut updated = self.team_runtime.user_updated_at_ms.write().expect("user ts lock");
+        // Prepare the replacement before committing. Once the solo circle is durable,
+        // no later error may leave the old personal circle installed in memory.
+        let fresh = UserIdentityKeys::generate();
+        let wrap_key = Zeroizing::new(hkdf_sha256_32(
+            b"", self.identity.db_master_key(), LOCAL_USER_WRAP_INFO,
+        )?);
+        let wrapped = wrap_user_keys(&wrap_key, &fresh)?;
+        let avatar_seed = u32::from_be_bytes(fresh.user_id().0[..4].try_into().unwrap());
+        let name = default_user_display_name(&self.local_profile().device_name);
+        let person = fresh.make_profile(name, avatar_seed)?;
+        let marker = format!("{}:{}", snapshot.latest_epoch.body.circle_id, fresh.user_id().to_hex());
+        self.storage.save_circle_and_config(snapshot, &[
+            (LOCAL_USER_SECRET_KV_KEY, &wrapped),
+            (SOLO_TEAM_IDENTITY, &marker),
+        ])?;
+        *keys = fresh;
+        *profile = person;
+        *updated = now_unix_ms();
+        // The profile is derived from the committed key and rebuilt on startup on mismatch.
+        if self.storage.save_user_identity(&StoredUserIdentity {
+            user_id: profile.user_id,
+            display_name: profile.display_name.clone(),
+            avatar_seed: profile.avatar_seed,
+            user_ed25519_pub: profile.user_ed25519_pub,
+            updated_at_ms: *updated,
+        }).is_err() {
+            warn!("Could not cache the new Teams profile");
+        }
+        Ok(())
+    }
+
+    // Older builds reset the personal circle on revocation but retained the shared
+    // Teams signer. Profile edits and clock skew are not evidence of a new signer.
+    // A fresh installation also starts at epoch zero, but has no other known devices.
+    fn separate_legacy_team_profile(&self) -> Result<(), EngineError> {
+        let guard = self.circle.write().expect("circle lock");
+        let Some(circle) = guard.as_ref() else { return Ok(()) };
+        if circle.current_epoch() != 0 || circle.active_members().len() != 1
+            || !self.team_circles.read().expect("team_circles lock").is_empty()
+        {
+            return Ok(());
+        }
+        let marker = format!("{}:{}", circle.circle_id(), self.user_identity().user_id.to_hex());
+        if self.storage.read_config(SOLO_TEAM_IDENTITY)?.as_deref() != Some(marker.as_str())
+            && self.storage.list_device_directory()?.iter().any(|d| d.device_id != self.device_id())
+        {
+            self.save_revoked_personal_circle(circle.snapshot())?;
+        }
+        Ok(())
+    }
+
     /// Updates the local human display name for Team Circles, persists it, and syncs it across Personal Circle devices.
     pub async fn set_user_display_name(
         self: &Arc<Self>,
         display_name: String,
     ) -> Result<TeamUserProfile, EngineError> {
         let validated = validate_team_name(&display_name)?;
+        self.separate_legacy_team_profile()?;
         let now = now_unix_ms();
         let profile = {
             let mut prof = self
@@ -888,8 +972,12 @@ impl UniSyncEngine {
         let has_active_teams = !self.team_circles.read().expect("team_circles lock").is_empty();
 
         // Adopt newer update, or deterministically converge when neither side has active teams yet.
-        let should_adopt = incoming_ts > cur_ts
-            || (!has_active_teams && incoming_prof.user_id < cur_uid);
+        // A different signer would invalidate every existing Team device binding.
+        let should_adopt = if incoming_prof.user_id == cur_uid {
+            incoming_ts > cur_ts
+        } else {
+            !has_active_teams && (incoming_ts > cur_ts || (incoming_ts == cur_ts && incoming_prof.user_id < cur_uid))
+        };
         if !should_adopt {
             return;
         }
@@ -898,6 +986,13 @@ impl UniSyncEngine {
             return;
         };
         let wrap_key = Zeroizing::new(wrap_key);
+        // A revocation may have completed while the message was being opened.
+        let circle = self.circle.read().expect("circle lock");
+        if !circle.as_ref().is_some_and(|c| c.key_status() == KeyStatus::Current
+            && c.epoch_secret_key() == &*epoch_key)
+        {
+            return;
+        }
         if persist_wrapped_user_keys(&self.storage, &wrap_key, &incoming_keys).is_err() {
             return;
         }
@@ -1142,6 +1237,29 @@ impl UniSyncEngine {
         &self,
         params: CreateTeamCircleParams,
     ) -> Result<TeamCircleView, EngineError> {
+        let mgr = self.prepare_team_circle(params)?;
+        let tid = mgr.team_circle_id();
+        self.storage
+            .save_team_circle_snapshot(mgr.snapshot(), TeamRole::Host)?;
+
+        // Arm initial 6-digit Room Code + QR invite URI when circle is not Locked.
+        let cred = self.mint_team_join_credential(&mgr, DEFAULT_TEAM_CREDENTIAL_TTL_SECS)?;
+        self.team_circles.write().expect("team_circles lock").insert(mgr);
+        if let Some(c) = cred {
+            self.team_runtime.active_room_codes.lock().expect("room codes lock").insert(tid, c);
+        }
+        self.refresh_team_mdns_advertisement();
+        let _ = self.events.send(EngineEvent::TeamCirclesChanged);
+
+        self.build_team_circle_view(tid)
+            .transpose()
+            .ok_or_else(|| EngineError::State("created team circle missing".into()))?
+    }
+
+    fn prepare_team_circle(
+        &self,
+        params: CreateTeamCircleParams,
+    ) -> Result<TeamCircleManager, EngineError> {
         let now = now_unix_ms();
         let name = validate_team_name(&params.name)?;
         let monogram = match params.monogram.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1165,6 +1283,7 @@ impl UniSyncEngine {
             stealth_mdns: params.stealth_mdns,
         };
 
+        self.separate_legacy_team_profile()?;
         let user_keys = self
             .team_runtime
             .user_keys
@@ -1187,32 +1306,7 @@ impl UniSyncEngine {
             policy,
             now,
         )?;
-        let tid = mgr.team_circle_id();
-        self.storage
-            .save_team_circle_snapshot(mgr.snapshot(), TeamRole::Host)?;
-
-        // Arm initial 6-digit Room Code + QR invite URI when circle is not Locked.
-        let cred = self.mint_team_join_credential(&mgr, DEFAULT_TEAM_CREDENTIAL_TTL_SECS)?;
-        {
-            self.team_circles
-                .write()
-                .expect("team_circles lock")
-                .insert(mgr);
-        }
-        if let Some(c) = cred {
-            self.team_runtime
-                .active_room_codes
-                .lock()
-                .expect("room codes lock")
-                .insert(tid, c);
-        }
-
-        self.refresh_team_mdns_advertisement();
-        let _ = self.events.send(EngineEvent::TeamCirclesChanged);
-
-        self.build_team_circle_view(tid)
-            .transpose()
-            .ok_or_else(|| EngineError::State("created team circle missing".into()))?
+        Ok(mgr)
     }
 
     fn mint_team_join_credential(
@@ -1290,13 +1384,13 @@ impl UniSyncEngine {
             .lock()
             .expect("pending nearby joins lock")
             .values()
-            .filter(|p| !p.prompt.incoming || p.response.is_some())
+            .filter(|p| p.response.is_some())
             .map(|pending| pending.prompt.clone())
             .collect();
         let circles = self.team_circles.read().expect("team_circles lock");
         prompts.retain(|p| {
             now.saturating_sub(p.requested_at_ms) < TEAM_NEARBY_APPROVAL_WINDOW.as_millis() as u64
-                && (!p.incoming || circles.get(&p.team_circle_id)
+                && (!p.incoming || p.team_circle_id == HOST_CHOOSES || circles.get(&p.team_circle_id)
                     .is_some_and(|circle| self.can_approve_team_join(circle, now)))
         });
         prompts
@@ -1668,6 +1762,7 @@ impl UniSyncEngine {
         if !self.team_join_address(&host_addr) {
             return Err(EngineError::State("Invalid Team host address".into()));
         }
+        self.separate_legacy_team_profile()?;
         let now = now_unix_ms();
         let user_keys = self
             .team_runtime
@@ -1775,6 +1870,40 @@ impl UniSyncEngine {
             .ok_or_else(|| EngineError::State("joined team circle missing".into()))
     }
 
+    /// Ask a specific nearby device to choose a Team. Discovery does not
+    /// authorize anything. Pin the selected device before sending our profile.
+    pub async fn ask_to_join_team(
+        self: &Arc<Self>,
+        host: DeviceId,
+    ) -> Result<TeamNearbyJoinPrompt, EngineError> {
+        let peer = self.discovered_peers().into_iter().find(|p| p.device_id == host)
+            .ok_or_else(|| EngineError::State("Device is no longer nearby".into()))?;
+        let mut attempts = tokio::task::JoinSet::new();
+        for ep in peer.endpoints.iter().take(12) {
+            let Ok(ip) = ep.ip.parse() else { continue };
+            let addr = SocketAddr::new(ip, ep.port);
+            if !self.team_join_address(&addr)
+                || !is_team_peer_addr_allowed(addr.ip(), None, self.local_quic_addr(), true, false)
+            {
+                continue;
+            }
+            let engine = self.clone();
+            attempts.spawn(async move {
+                let conn = timeout(TEAM_HANDSHAKE_TIMEOUT, engine.quic.connect_team_nearby(addr))
+                    .await.ok()?.ok()?;
+                let (_, id) = QuicTransport::peer_identity_from_connection(&conn)?;
+                (id == host).then_some((addr, conn))
+            });
+        }
+        while let Some(result) = attempts.join_next().await {
+            if let Ok(Some((addr, conn))) = result {
+                attempts.abort_all();
+                return self.begin_team_nearby_join(HOST_CHOOSES, addr, conn).await;
+            }
+        }
+        Err(EngineError::State("Could not reach this device. Try a Team invite instead.".into()))
+    }
+
     /// Initiates a LAN-only Nearby Host Approval join request over `/unisync/team/nearby/1`.
     /// Returns immediately once the Host replies `TeamNearbyWaiting` with the matching 6-digit SAS
     /// and 4-tile colorblind-safe [`VisualVerificationMotif`]; a background task completes admission
@@ -1813,19 +1942,23 @@ impl UniSyncEngine {
         )
         .await
         .map_err(|_| NetworkError::Quic("nearby team join connect timed out".into()))??;
+        self.begin_team_nearby_join(team_circle_id, target_addr, conn).await
+    }
 
+    async fn begin_team_nearby_join(
+        self: &Arc<Self>,
+        team_circle_id: TeamCircleId,
+        target_addr: SocketAddr,
+        conn: quinn::Connection,
+    ) -> Result<TeamNearbyJoinPrompt, EngineError> {
         let (mut send, mut recv) = timeout(TEAM_HANDSHAKE_TIMEOUT, conn.open_bi())
             .await
             .map_err(|_| NetworkError::Quic("nearby team join open_bi timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
 
+        self.separate_legacy_team_profile()?;
         let now = now_unix_ms();
-        let user_profile = self
-            .team_runtime
-            .user_profile
-            .read()
-            .expect("user profile lock")
-            .clone();
+        let user_profile = self.user_identity();
         let device = self.build_local_team_device_entry(now);
         write_team_wire_message(
             &mut send,
@@ -1855,6 +1988,11 @@ impl UniSyncEngine {
             }
         };
 
+        if QuicTransport::peer_identity_from_connection(&conn)
+            != Some((host_device.ed25519_pub, host_device.device_id))
+        {
+            return Err(TeamJoinError::UnexpectedMessage.into());
+        }
         let ekm = QuicTransport::export_team_nearby_ekm(&conn, team_circle_id)?;
         let motif = derive_visual_verification_motif(&ekm);
         let request_id = Uuid::now_v7();
@@ -1872,6 +2010,7 @@ impl UniSyncEngine {
             incoming: false,
         };
 
+        let (cancel_tx, cancel_rx) = oneshot::channel();
         self.team_runtime
             .pending_nearby_joins
             .lock()
@@ -1879,8 +2018,9 @@ impl UniSyncEngine {
             .insert(
                 request_id,
                 PendingTeamNearbyJoin {
+                    peer_id: host_device.device_id,
                     prompt: prompt.clone(),
-                    response: None,
+                    response: Some(cancel_tx),
                 },
             );
         let _ = self.events.send(EngineEvent::TeamNearbyJoinChanged);
@@ -1889,21 +2029,40 @@ impl UniSyncEngine {
         let eng = self.clone();
         let host_dev_id = host_device.device_id;
         tokio::spawn(async move {
-            let outcome = timeout(TEAM_NEARBY_APPROVAL_WINDOW, read_team_wire_message(&mut recv))
-                .await;
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel_rx => {
+                    conn.close(0u32.into(), b"request cancelled");
+                    None
+                }
+                result = timeout(TEAM_NEARBY_APPROVAL_WINDOW, read_team_wire_message(&mut recv)) =>
+                    result.ok().and_then(Result::ok).flatten(),
+            };
             match outcome {
-                Ok(Ok(Some(TeamWireMessage::TeamNearbyApproved(snapshot)))) => {
-                    let _ = write_team_wire_message(&mut send, &TeamWireMessage::TeamNearbyJoined)
-                        .await;
-                    let _ = send.finish();
-                    if let Err(err) = eng
-                        .install_joined_team_snapshot(*snapshot, Some(host_dev_id), Some(target_addr))
-                        .await
-                    {
-                        warn!("failed installing nearby-approved Team Circle snapshot: {err}");
+                Some(TeamWireMessage::TeamNearbyApproved(snapshot)) => {
+                    let installed = async {
+                        let mgr = TeamCircleManager::from_snapshot(*snapshot)?;
+                        let tid = mgr.team_circle_id();
+                        if tid == HOST_CHOOSES || mgr.is_dissolved()
+                            || mgr.policy().expires_at_ms.is_some_and(|end| end <= now_unix_ms())
+                            || (team_circle_id != HOST_CHOOSES && tid != team_circle_id)
+                            || !matches!(mgr.role_of_device(&host_dev_id), Some(TeamRole::Host | TeamRole::CoHost))
+                            || !mgr.find_device(&eng.device_id()).is_some_and(|(user, _)|
+                                user.profile.user_id == eng.user_identity().user_id)
+                            || eng.team_circles.read().expect("team_circles lock").get(&tid).is_some()
+                        {
+                            return Err(EngineError::TeamJoin(TeamJoinError::UnexpectedMessage));
+                        }
+                        eng.install_joined_team_snapshot(mgr.snapshot().clone(), Some(host_dev_id), Some(target_addr)).await
+                    }.await;
+                    if installed.is_ok() {
+                        let _ = write_team_wire_message(&mut send, &TeamWireMessage::TeamNearbyJoined).await;
+                        let _ = send.finish();
+                    } else {
+                        warn!("failed installing nearby-approved Team Circle");
                     }
                 }
-                Ok(Ok(Some(TeamWireMessage::TeamNearbyRejected(reason)))) => {
+                Some(TeamWireMessage::TeamNearbyRejected(reason)) => {
                     debug!("nearby Team Circle join rejected: {reason}");
                 }
                 _ => {
@@ -1928,9 +2087,61 @@ impl UniSyncEngine {
         request_id: Uuid,
         approve: bool,
     ) -> Result<(), EngineError> {
-        if approve && !self.pending_team_nearby_joins().iter().any(|p| p.request_id == request_id && p.incoming) {
-            return Err(EngineError::State("Team approval is no longer available".into()));
+        let selected = if approve {
+            Some(self.pending_team_nearby_joins().into_iter()
+                .find(|p| p.request_id == request_id && p.incoming)
+                .ok_or_else(|| EngineError::State("Team request expired".into()))?.team_circle_id)
+        } else { None };
+        self.respond_team_join_in(request_id, selected)
+    }
+
+    pub fn respond_team_join_in(
+        &self,
+        request_id: Uuid,
+        selected: Option<TeamCircleId>,
+    ) -> Result<(), EngineError> {
+        if let Some(tid) = selected {
+            let pending = self.pending_team_nearby_joins().into_iter()
+                .any(|p| p.incoming && p.request_id == request_id
+                    && (p.team_circle_id == HOST_CHOOSES || p.team_circle_id == tid));
+            let circles = self.team_circles.read().expect("team_circles lock");
+            if !pending || tid == HOST_CHOOSES || !circles.get(&tid).is_some_and(|c|
+                c.policy().join_policy == TeamJoinPolicy::CodeAndNearby
+                    && self.can_approve_team_join(c, now_unix_ms()))
+            {
+                return Err(EngineError::State("Choose an available circle".into()));
+            }
         }
+        self.answer_nearby_request(request_id, selected.map(NearbyApproval::Existing))
+    }
+
+    /// Build in memory only. The live connection commits the first guest and
+    /// the circle in the same snapshot after checking the device again.
+    pub async fn create_circle_for_team_join(
+        &self,
+        request_id: Uuid,
+        name: String,
+    ) -> Result<TeamCircleId, EngineError> {
+        if !self.pending_team_nearby_joins().iter().any(|p| p.incoming
+            && p.request_id == request_id && p.team_circle_id == HOST_CHOOSES)
+        {
+            return Err(EngineError::State("This request cannot create a circle".into()));
+        }
+        let draft = self.prepare_team_circle(CreateTeamCircleParams {
+            name,
+            ttl_mode: TeamTtlMode::Persistent,
+            ..Default::default()
+        })?;
+        let (tx, rx) = oneshot::channel();
+        self.answer_nearby_request(request_id, Some(NearbyApproval::Create(Box::new(draft), tx)))?;
+        rx.await.map_err(|_| EngineError::State("The join request has ended".into()))
+    }
+
+    fn answer_nearby_request(
+        &self,
+        request_id: Uuid,
+        selected: Option<NearbyApproval>,
+    ) -> Result<(), EngineError> {
         let sender = {
             let mut pending = self
                 .team_runtime
@@ -1939,14 +2150,14 @@ impl UniSyncEngine {
                 .expect("pending nearby joins lock");
             pending
                 .get_mut(&request_id)
-                .filter(|p| p.prompt.incoming)
+                .filter(|p| p.prompt.incoming || selected.is_none())
                 .and_then(|p| p.response.take())
                 .ok_or_else(|| {
                     EngineError::State("This nearby Team join request is no longer pending".into())
                 })?
         };
         sender
-            .send(approve)
+            .send(selected)
             .map_err(|_| EngineError::State("This nearby Team join request has expired".into()))?;
         let _ = self.events.send(EngineEvent::TeamNearbyJoinChanged);
         Ok(())
@@ -4905,8 +5116,8 @@ impl UniSyncEngine {
     pub(super) async fn handle_incoming_team_join_quic(
         self: &Arc<Self>,
         conn: quinn::Connection,
-        _peer_ed25519: [u8; 32],
-        _peer_id: DeviceId,
+        peer_ed25519: [u8; 32],
+        peer_id: DeviceId,
     ) {
         let Ok(Ok((mut send, mut recv))) = timeout(TEAM_HANDSHAKE_TIMEOUT, conn.accept_bi()).await
         else {
@@ -4920,6 +5131,7 @@ impl UniSyncEngine {
             team_circle_id,
             mode,
             session_id,
+            joiner_device_id,
             ..
         } = &intent
         else {
@@ -4932,6 +5144,9 @@ impl UniSyncEngine {
         let now = now_unix_ms();
 
         let step1: Result<(TeamJoinHostSession, TeamWireMessage), String> = (|| {
+            if *joiner_device_id != peer_id {
+                return Err("Could not verify this device".into());
+            }
             let circle = {
                 let reg = self.team_circles.read().expect("team_circles lock");
                 reg.get(&team_circle_id)
@@ -5011,6 +5226,7 @@ impl UniSyncEngine {
             return;
         };
 
+        let personal_peer = self.active_members().iter().any(|dev| dev.device_id == peer_id);
         let step2: Result<(TeamWireMessage, TeamEpoch, Vec<DeviceId>), String> = (|| {
             let mut reg = self.team_circles.write().expect("team_circles lock");
             let mgr = reg
@@ -5021,6 +5237,11 @@ impl UniSyncEngine {
             let (commit, new_epoch) = host_sess
                 .handle_proof(&proof, &mut next, &mut scratch_limiter, &peer_key, now_unix_ms())
                 .map_err(|e| e.to_string())?;
+            if next.find_device(&peer_id).is_none_or(|(_, entry)| entry.profile.ed25519_pub != peer_ed25519)
+                || (!personal_peer && matches!(next.role_of_device(&peer_id), Some(TeamRole::Host | TeamRole::CoHost)))
+            {
+                return Err("A separate Teams identity is required".into());
+            }
             self.team_runtime
                 .join_rate_limiter
                 .lock()
@@ -5098,10 +5319,6 @@ impl UniSyncEngine {
         let team_circle_id = *team_circle_id;
 
         let validated: Result<(TeamUserProfile, TeamDeviceEntry, String, String), String> = (|| {
-            let reg = self.team_circles.read().expect("team_circles lock");
-            let mgr = reg
-                .get(&team_circle_id)
-                .ok_or_else(|| "Team Circle not found".to_string())?;
             if !is_team_peer_addr_allowed(
                 conn.remote_address().ip(),
                 conn.local_ip(),
@@ -5111,6 +5328,21 @@ impl UniSyncEngine {
             ) {
                 return Err("Nearby Team join is strictly LAN-only".into());
             }
+            if team_circle_id == HOST_CHOOSES {
+                let TeamWireMessage::TeamNearbyJoinRequest { user_profile, device, .. } = &req else {
+                    return Err("Invalid request".into());
+                };
+                if device.profile.device_id != peer_id || device.profile.ed25519_pub != peer_ed25519
+                    || !unisync_protocol::is_valid_wire_device_name(&device.profile.device_name)
+                    || validate_team_name(&user_profile.display_name).is_err()
+                    || crate::team_circle::verify_user_device_binding(user_profile, &device.profile, &device.binding).is_err()
+                {
+                    return Err("Could not verify this device".into());
+                }
+                return Ok((user_profile.clone(), device.clone(), String::new(), String::new()));
+            }
+            let reg = self.team_circles.read().expect("team_circles lock");
+            let mgr = reg.get(&team_circle_id).ok_or_else(|| "Team Circle not found".to_string())?;
             let Some((host_user, _)) = mgr.find_device(&self.device_id()) else {
                 return Err("Not a member of this Team Circle".into());
             };
@@ -5145,6 +5377,16 @@ impl UniSyncEngine {
             }
         };
 
+        if joiner_user.user_id == self.user_identity().user_id
+            && !self.active_members().iter().any(|dev| dev.device_id == peer_id)
+        {
+            let _ = write_team_wire_message(&mut send, &TeamWireMessage::TeamNearbyRejected(
+                "Separate this device from your other Teams before joining.".into(),
+            )).await;
+            let _ = send.finish();
+            return;
+        }
+
         let Ok(ekm) = QuicTransport::export_team_nearby_ekm(&conn, team_circle_id) else {
             let _ = write_team_wire_message(
                 &mut send,
@@ -5154,21 +5396,6 @@ impl UniSyncEngine {
             let _ = send.finish();
             return;
         };
-
-        if write_team_wire_message(
-            &mut send,
-            &TeamWireMessage::TeamNearbyWaiting {
-                team_circle_id,
-                team_name,
-                host_user_name,
-                host_device: self.local_profile(),
-            },
-        )
-        .await
-        .is_err()
-        {
-            return;
-        }
 
         let motif = derive_visual_verification_motif(&ekm);
         let request_id = Uuid::now_v7();
@@ -5187,25 +5414,47 @@ impl UniSyncEngine {
             incoming: true,
         };
 
-        self.team_runtime
-            .pending_nearby_joins
-            .lock()
-            .expect("pending nearby joins lock")
-            .insert(
-                request_id,
-                PendingTeamNearbyJoin {
-                    prompt,
-                    response: Some(approve_tx),
-                },
-            );
+        let keys = [format!("nearby:{peer_id}"), format!("nearby-ip:{}", conn.remote_address().ip())];
+        let reserved = {
+            let mut pending = self.team_runtime.pending_nearby_joins.lock().expect("pending nearby joins lock");
+            let mut limiter = self.team_runtime.join_rate_limiter.lock().expect("team join rate limiter lock");
+            let now = now_unix_ms();
+            if pending.values().filter(|p| p.prompt.incoming).count() >= 32
+                || pending.values().any(|p| p.prompt.incoming && p.peer_id == peer_id)
+                || keys.iter().any(|key| limiter.check_allowed(key, now).is_err())
+            {
+                false
+            } else {
+                for key in &keys { limiter.record_failure(key, now); }
+                pending.insert(request_id, PendingTeamNearbyJoin { peer_id, prompt, response: Some(approve_tx) });
+                true
+            }
+        };
+        if !reserved {
+            let _ = write_team_wire_message(&mut send, &TeamWireMessage::TeamNearbyRejected(
+                "A request is already pending or too many attempts were made. Try again later.".into(),
+            )).await;
+            let _ = send.finish();
+            let _ = timeout(Duration::from_secs(2), send.stopped()).await;
+            return;
+        }
+        if write_team_wire_message(&mut send, &TeamWireMessage::TeamNearbyWaiting {
+            team_circle_id, team_name, host_user_name, host_device: self.local_profile(),
+        }).await.is_err() {
+            self.team_runtime.pending_nearby_joins.lock().expect("pending nearby joins lock")
+                .remove(&request_id);
+            let _ = self.events.send(EngineEvent::TeamNearbyJoinChanged);
+            return;
+        }
         let _ = self.events.send(EngineEvent::TeamNearbyJoinChanged);
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
 
         let approved = tokio::select! {
+            biased;
+            _ = conn.closed() => None,
             res = timeout(TEAM_NEARBY_APPROVAL_WINDOW, approve_rx) => {
-                matches!(res, Ok(Ok(true)))
+                res.ok().and_then(Result::ok).flatten()
             }
-            _ = conn.closed() => false,
         };
 
         self.team_runtime
@@ -5215,7 +5464,7 @@ impl UniSyncEngine {
             .remove(&request_id);
         let _ = self.events.send(EngineEvent::TeamNearbyJoinChanged);
 
-        if !approved {
+        let Some(approval) = approved else {
             let _ = write_team_wire_message(
                 &mut send,
                 &TeamWireMessage::TeamNearbyRejected("Join request was declined by host".into()),
@@ -5224,16 +5473,36 @@ impl UniSyncEngine {
             let _ = send.finish();
             let _ = self.events.send(EngineEvent::TeamCirclesChanged);
             return;
-        }
+        };
 
+        let (team_circle_id, draft, created) = match approval {
+            NearbyApproval::Existing(id) => (id, None, None),
+            NearbyApproval::Create(circle, tx) => (circle.team_circle_id(), Some(circle), Some(tx)),
+        };
+        let personal_peer = self.active_members().iter().any(|dev| dev.device_id == peer_id);
+        let joining_user_id = joiner_user.user_id;
         let admitted: Result<(TeamCircleSnapshot, TeamEpoch, Vec<DeviceId>), String> = (|| {
             let mut reg = self.team_circles.write().expect("team_circles lock");
-            let mgr = reg
-                .get_mut(&team_circle_id)
+            let mgr = draft.as_deref().or_else(|| reg.get(&team_circle_id))
                 .ok_or_else(|| "Team Circle no longer active".to_string())?;
-            if !self.can_approve_team_join(mgr, now_unix_ms()) {
+            if conn.close_reason().is_some() || mgr.find_device(&peer_id).is_some()
+                || (draft.is_some() && (reg.get(&team_circle_id).is_some()
+                    || mgr.role_of_user(&self.user_identity().user_id) != Some(TeamRole::Host)))
+                || !self.can_approve_team_join(mgr, now_unix_ms()) {
                 return Err("Team approval is no longer available".into());
             }
+            // A co-host may only revoke Member devices if admission is interrupted.
+            if mgr.role_of_user(&joiner_user.user_id).is_some_and(|role| role != TeamRole::Member)
+                && (!personal_peer || mgr.role_of_device(&self.device_id()) != Some(TeamRole::Host))
+            {
+                return Err("Ask the circle owner to add this device".into());
+            }
+            let verified = TeamWireMessage::TeamNearbyJoinRequest {
+                team_circle_id,
+                user_profile: joiner_user.clone(),
+                device: joiner_dev.clone(),
+            };
+            validate_nearby_join_request(mgr, &verified).map_err(|e| e.to_string())?;
             let mut next = mgr.clone();
             let assigned_role = next
                 .role_of_user(&joiner_user.user_id)
@@ -5260,19 +5529,40 @@ impl UniSyncEngine {
                 .map(|d| d.profile.device_id)
                 .filter(|&d| d != self.device_id() && d != peer_id)
                 .collect();
-            *mgr = next;
+            reg.insert(next);
             Ok((snap, new_epoch, others))
         })();
 
         match admitted {
             Ok((snap, new_epoch, others)) => {
-                let _ = write_team_wire_message(
+                if let Some(created) = created {
+                    let _ = created.send(team_circle_id);
+                }
+                let acknowledged = write_team_wire_message(
                     &mut send,
                     &TeamWireMessage::TeamNearbyApproved(Box::new(snap)),
-                )
-                .await;
-                let _ = timeout(TEAM_HANDSHAKE_TIMEOUT, read_team_wire_message(&mut recv)).await;
+                ).await.is_ok() && matches!(
+                    timeout(TEAM_HANDSHAKE_TIMEOUT, read_team_wire_message(&mut recv)).await,
+                    Ok(Ok(Some(TeamWireMessage::TeamNearbyJoined)))
+                );
                 let _ = send.finish();
+                // Once a snapshot may have left this device, rolling it back is
+                // unsafe. Revoke an unconfirmed admission and rotate access instead.
+                if !acknowledged {
+                    let linked = self.team_runtime.team_links.read().await
+                        .get(&(peer_id, team_circle_id)).is_some_and(|link| !link.is_closed());
+                    if !linked {
+                        if self.revoke_team_member(team_circle_id, joining_user_id, Some(peer_id),
+                            Some("Join did not finish".into())).await.is_err() {
+                            warn!("Could not revoke an unconfirmed Team admission");
+                        }
+                        return;
+                    }
+                }
+                {
+                    let mut limiter = self.team_runtime.join_rate_limiter.lock().expect("team join rate limiter lock");
+                    for key in &keys { limiter.record_success(key); }
+                }
                 let ep_msg = TeamWireMessage::TeamEpochUpdate(new_epoch);
                 for pid in others {
                     self.send_team_message_to_peer(pid, team_circle_id, &ep_msg)
