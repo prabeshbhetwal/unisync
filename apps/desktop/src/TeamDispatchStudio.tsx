@@ -2,12 +2,40 @@ import { needsAttachment } from "./clipboard-policy";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type DragEvent,
+  type ReactNode,
 } from "react";
+import {
+  activeTeam,
+  deliverySummary,
+  hasVerification,
+  isItemId,
+  isTerminalState,
+  itemRevision,
+  membershipKey,
+  needsReconfirmation,
+  readUndoSeconds,
+  recheckSend,
+  recordDelivery,
+  retryable,
+  retryReview,
+  saveUndoSeconds,
+  screenTeamItems,
+  selectedRoutes,
+  teammates,
+  undoChoices,
+  updateDelivery,
+  type Delivery,
+  type Findings,
+  type ReviewedSend,
+} from "./team-sender";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   api,
   computeInitials,
@@ -52,10 +80,7 @@ import type {
   TeamCircleDto,
   TeamDispatchBatchReceiptDto,
   TeamDispatchDeviceReceiptDto,
-  TeamDispatchPlanDto,
-  TeamDispatchState,
   TeamDispatchStudioProps,
-  TeamMemberUserDto,
 } from "./types";
 
 export type { TeamDispatchStudioProps } from "./types";
@@ -64,10 +89,10 @@ type PoolFilter = "unassigned" | "all" | "image" | "file" | "code" | "link";
 
 
 const TTL_OPTIONS: readonly { secs: number; label: string }[] = [
-  { secs: 900, label: "15m Ephemeral" },
-  { secs: 14_400, label: "Session 4h" },
-  { secs: 57_600, label: "Today" },
-  { secs: 0, label: "Persistent" },
+  { secs: 900, label: "15 minutes" },
+  { secs: 14_400, label: "4 hours" },
+  { secs: 57_600, label: "16 hours" },
+  { secs: 0, label: "Never" },
 ];
 
 function formatBytes(bytes: number): string {
@@ -172,21 +197,12 @@ function renderItemBadge(item: PasteItemDto) {
 
 function itemTitle(item: PasteItemDto): string {
   if (item.otp_info) {
-    return `${item.otp_info.service_name || "2FA Code"} · ${item.otp_info.code}`;
+    return "One-time code";
   }
   if (item.file_name) return item.file_name;
   if (item.url_title) return item.url_title;
   if (item.color_info) return item.color_info.hex.toUpperCase();
   return item.preview_text.replace(/\s+/g, " ").trim().slice(0, 80) || item.primary_type;
-}
-
-function isTerminalState(state: TeamDispatchState): boolean {
-  return (
-    state === "AcceptedVerified" ||
-    state === "Declined" ||
-    state === "Failed" ||
-    state === "Cancelled"
-  );
 }
 
 function computeReceiptProgress(receipt: TeamDispatchBatchReceiptDto): {
@@ -195,54 +211,80 @@ function computeReceiptProgress(receipt: TeamDispatchBatchReceiptDto): {
   percent: number;
 } {
   const totalDevices = receipt.device_receipts.length;
-  if (totalDevices === 0) return { activeDevices: 0, totalDevices: 0, percent: 100 };
   let activeDevices = 0;
-  let totalBytes = 0;
-  let doneBytes = 0;
-  let stateSum = 0;
+  let progress = 0;
   for (const r of receipt.device_receipts) {
     if (!isTerminalState(r.state)) activeDevices += 1;
-    totalBytes += Math.max(1, r.total_bytes);
-    if (r.state === "AcceptedVerified") {
-      doneBytes += Math.max(1, r.total_bytes);
-      stateSum += 100;
-    } else if (r.state === "Streaming") {
-      doneBytes += Math.min(r.total_bytes, r.transferred_bytes);
-      stateSum += r.total_bytes > 0 ? Math.round((r.transferred_bytes / r.total_bytes) * 100) : 50;
-    } else if (r.state === "AwaitingConsent" || r.state === "Offering") {
-      stateSum += 20;
-    } else if (isTerminalState(r.state)) {
-      stateSum += 100;
+    if (hasVerification(r)) {
+      progress += r.accepted_item_count / r.item_count;
+    } else if (r.state === "Streaming" && r.total_bytes > 0) {
+      // Reserve completion for the native verification receipt.
+      progress += Math.min(0.99, r.transferred_bytes / r.total_bytes);
     }
   }
-  const bytePct = totalBytes > 0 ? Math.round((doneBytes / totalBytes) * 100) : 0;
-  const avgPct = Math.round(stateSum / totalDevices);
   return {
     activeDevices,
     totalDevices,
-    percent: Math.min(100, Math.max(bytePct, avgPct)),
+    percent: totalDevices ? Math.floor(progress * 100 / totalDevices) : 0,
   };
 }
 
-export function TeamDispatchStudio({
+type PendingSend = {
+  review: ReviewedSend;
+  retryId?: string;
+  step: "confirm" | "undo" | "checking" | "sending";
+};
+
+export function TeamDispatchStudio(props: TeamDispatchStudioProps) {
+  // Keep a minimized delivery alive. A normal close discards all private draft
+  // state. Polling may produce fresh arrays with exactly the same selection.
+  const key = JSON.stringify([props.activeCircleId, [...new Set(props.stagedItemIds)].sort()]);
+  const [minimizedKey, setMinimizedKey] = useState<string | null>(null);
+  const clearBar = useEffectEvent(() => props.onMinimizeToBar?.(null));
+  useLayoutEffect(() => {
+    if (minimizedKey && (props.open || minimizedKey !== key)) {
+      setMinimizedKey(null);
+      clearBar();
+    }
+  }, [props.open, key]);
+  if (!props.open && minimizedKey !== key) return null;
+  return (
+    <CircleSession key={key} {...props} onMinimizeToBar={props.onMinimizeToBar && (summary => {
+      setMinimizedKey(summary ? key : null);
+      props.onMinimizeToBar?.(summary);
+    })} />
+  );
+}
+
+function CircleSession(props: TeamDispatchStudioProps) {
+  const circles = props.circles.filter(activeTeam);
+  const [chosen, setChosen] = useState<string | null>(props.activeCircleId ?? circles[0]?.team_circle_id ?? null);
+  const selected = chosen ?? circles[0]?.team_circle_id;
+  const activeCircle = circles.find(c => c.team_circle_id === selected) ?? null;
+  useEffect(() => {
+    if (!chosen && selected) setChosen(selected);
+  }, [chosen, selected]);
+  return <Sender key={selected} {...props} circles={circles} activeCircle={activeCircle} switchCircle={setChosen} />;
+}
+
+function Sender({
   open,
   onClose,
   stagedItemIds,
   items,
   circles,
-  activeCircleId,
+  activeCircle,
+  switchCircle,
   workSafe,
   onMinimizeToBar,
   onBatchCreated,
-}: TeamDispatchStudioProps) {
-  const [selectedCircleId, setSelectedCircleId] = useState<string | null>(
-    activeCircleId ?? circles[0]?.team_circle_id ?? null,
-  );
+}: TeamDispatchStudioProps & { activeCircle: TeamCircleDto | null; switchCircle: (id: string) => void }) {
   const [circleMenuOpen, setCircleMenuOpen] = useState(false);
-  const [circleSwitchNotice, setCircleSwitchNotice] = useState<string | null>(null);
+  const membership = membershipKey(activeCircle);
+  const recipients = useMemo(() => activeCircle ? teammates(activeCircle) : [], [activeCircle]);
 
   // Staged item list (initialized from stagedItemIds; user can remove offline items or add files)
-  const [localStagedIds, setLocalStagedIds] = useState<string[]>(stagedItemIds);
+  const [localStagedIds, setLocalStagedIds] = useState(() => [...new Set(stagedItemIds)]);
   const [extraItems, setExtraItems] = useState<PasteItemDto[]>([]);
 
   // Peers & Spaces state for RemoteOnline/RemoteOffline & Layer 6 Personal Space Guard
@@ -250,14 +292,15 @@ export function TeamDispatchStudio({
   const [spacesEnabled, setSpacesEnabled] = useState(false);
 
   // 6-Layer Shield findings + 4s 2-step click override state
-  const [backendFindings, setBackendFindings] = useState<Record<string, ShieldFindingDto[]>>({});
+  const [scan, setScan] = useState<{ key: string; findings: Findings | null } | null>(null);
+  const [rescan, setRescan] = useState(0);
   const [shieldExpanded, setShieldExpanded] = useState(false);
   const [confirmOverrideId, setConfirmOverrideId] = useState<string | null>(null);
   const [overriddenIds, setOverriddenIds] = useState<string[]>([]);
   const [offlineDrawerExpanded, setOfflineDrawerExpanded] = useState(true);
 
   // Zero-Mode-Confusion Split-Route state (CD-11)
-  const [poolFilter, setPoolFilter] = useState<PoolFilter>("unassigned");
+  const [poolFilter, setPoolFilter] = useState<PoolFilter>("all");
   const [poolSearch, setPoolSearch] = useState("");
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [lastCheckedAnchor, setLastCheckedAnchor] = useState<string | null>(null);
@@ -272,8 +315,18 @@ export function TeamDispatchStudio({
   // Dispatch TTL & Phase (staging -> matrix)
   const [ttlSecs, setTtlSecs] = useState<number>(14_400);
   const [phase, setPhase] = useState<"staging" | "matrix">("staging");
-  const [receipt, setReceipt] = useState<TeamDispatchBatchReceiptDto | null>(null);
-  const [beaming, setBeaming] = useState(false);
+  const [delivery, setDelivery] = useState<Delivery | null>(null);
+  const receipt = delivery?.receipt;
+  const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [undoSeconds, setUndoSeconds] = useState(readUndoSeconds);
+  const [pending, setPending] = useState<PendingSend | null>(null);
+  const [remaining, setRemaining] = useState<number>(undoSeconds);
+  const [listening, setListening] = useState(false);
+  const [listenFailed, setListenFailed] = useState(false);
+  const [cancelling, setCancelling] = useState<string[]>([]);
+  const earlyReceipts = useRef<TeamDispatchBatchReceiptDto[] | null>(null);
+  const mounted = useRef(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const confirmTimer = useRef(0);
@@ -294,90 +347,57 @@ export function TeamDispatchStudio({
     [],
   );
 
-  // Reset staging state cleanly when opened with new stagedItemIds
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   useEffect(() => {
-    if (!open) return;
-    setLocalStagedIds(stagedItemIds);
-    setExtraItems([]);
-    setCheckedIds([]);
-    setRoutes({});
-    setDeviceOnlyRoutes({});
-    setPeekUserId(null);
-    setOpenOverlapItemId(null);
-    setOverriddenIds([]);
-    setConfirmOverrideId(null);
-    setShieldExpanded(false);
-    setPhase("staging");
-    setReceipt(null);
-    setTtlSecs(14_400);
-    setCircleSwitchNotice(null);
-    if (activeCircleId && circles.some((c) => c.team_circle_id === activeCircleId)) {
-      setSelectedCircleId(activeCircleId);
-    } else if (circles[0]) {
-      setSelectedCircleId(circles[0].team_circle_id);
+    void api.getStatus().then(s => setPeers(s.peers), () => {});
+    void api.getSpacesState().then(sp => setSpacesEnabled(sp.enabled), () => {});
+  }, []);
+
+  const lastMembership = useRef(membership);
+  useLayoutEffect(() => {
+    if (lastMembership.current !== membership) {
+      lastMembership.current = membership;
+      setRoutes({});
+      setDeviceOnlyRoutes({});
+      setNotesByUser({});
+      setSelectedDevicesByUser({});
+      setCheckedIds([]);
+      setPeekUserId(null);
+      setOpenOverlapItemId(null);
+      setConfirmOverrideId(null);
+      setOverriddenIds([]);
+      draggedIdsRef.current = [];
+      setError("Team membership changed. Choose your recipients again.");
     }
-  }, [open, stagedItemIds, activeCircleId, circles]);
+  }, [membership]);
 
-  // Fetch peers + spaces state when opened
+  // Subscribe before enabling Send. Native events can beat the command reply.
   useEffect(() => {
-    if (!open) return;
-    void api
-      .getStatus()
-      .then((s) => setPeers(s.peers))
-      .catch(() => {});
-    void api
-      .getSpacesState()
-      .then((sp) => setSpacesEnabled(sp.enabled || workSafe))
-      .catch(() => setSpacesEnabled(workSafe));
-  }, [open, workSafe]);
-
-  const activeCircle: TeamCircleDto | null = useMemo(
-    () =>
-      circles.find((c) => c.team_circle_id === selectedCircleId) ??
-      circles[0] ??
-      null,
-    [circles, selectedCircleId],
-  );
-
-  const recipients: TeamMemberUserDto[] = useMemo(() => {
-    if (!activeCircle) return [];
-    const nonSelf = activeCircle.members.filter((m) => !m.is_self);
-    return nonSelf.length > 0 ? nonSelf : activeCircle.members;
-  }, [activeCircle]);
-
-  // Initialize default checked devices per teammate (online devices checked by default)
-  useEffect(() => {
-    if (!activeCircle) return;
-    setSelectedDevicesByUser((prev) => {
-      const next: Record<string, string[]> = {};
-      for (const m of recipients) {
-        if (prev[m.user_id]) {
-          next[m.user_id] = prev[m.user_id].filter((id) =>
-            m.devices.some((d) => d.device_id === id),
-          );
-        } else {
-          const online = m.devices.filter((d) => d.online).map((d) => d.device_id);
-          next[m.user_id] = online.length > 0 ? online : m.devices.slice(0, 1).map((d) => d.device_id);
-        }
-      }
-      return next;
+    let disposed = false;
+    const stop = api.onTeamReceiptUpdated(update => {
+      if (disposed) return;
+      earlyReceipts.current?.push(update);
+      setDelivery(prev => prev ? updateDelivery(prev, update) : null);
     });
-  }, [activeCircle, recipients]);
-
-  // Listen for live BLAKE3 receipt updates during Matrix phase
-  useEffect(() => {
-    if (!open) return;
-    const stop = api.onTeamReceiptUpdated((updated) => {
-      setReceipt((prev) => {
-        if (!prev || prev.batch_id !== updated.batch_id) return prev;
-        return updated;
-      });
+    void stop.then(() => { if (!disposed) setListening(true); }, () => {
+      if (!disposed) setListenFailed(true);
     });
-    void stop.catch(() => {});
     return () => {
-      void stop.then((u) => u(), () => {});
+      disposed = true;
+      void stop.then(unlisten => unlisten(), () => {});
     };
-  }, [open]);
+  }, []);
+
+  const updateBar = useEffectEvent((batch: TeamDispatchBatchReceiptDto) => {
+    onMinimizeToBar?.({ batchId: batch.batch_id, ...computeReceiptProgress(batch) });
+  });
+  useEffect(() => {
+    if (!open && receipt) updateBar(receipt);
+  }, [open, receipt]);
 
   // All available items by ID
   const allItemMap = useMemo(() => {
@@ -395,26 +415,39 @@ export function TeamDispatchStudio({
     [localStagedIds, allItemMap],
   );
 
-  // Trigger backend 6-Layer Shield scan for parity
+  const revisions = useMemo(() => new Map(stagedItems.map(it => [it.id, itemRevision(it)])), [stagedItems]);
+  const missingIds = localStagedIds.filter(id => !revisions.has(id));
+  const scanKey = useMemo(() => JSON.stringify([rescan, workSafe, spacesEnabled, [...revisions]]),
+    [rescan, workSafe, spacesEnabled, revisions]);
+  const backendFindings = scan?.key === scanKey ? scan.findings : undefined;
+  const screenReady = !!backendFindings && !missingIds.length;
+  const lastRevisions = useRef(revisions);
+  useLayoutEffect(() => {
+    const previous = lastRevisions.current;
+    lastRevisions.current = revisions;
+    const stale = [...previous.keys()].filter(id => previous.get(id) !== revisions.get(id));
+    if (!stale.length) return;
+    const keep = (id: string) => !stale.includes(id);
+    setOverriddenIds(prev => prev.filter(keep));
+    setCheckedIds(prev => prev.filter(keep));
+    setRoutes(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => keep(id))));
+    setDeviceOnlyRoutes(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => keep(id))));
+    setConfirmOverrideId(null);
+    draggedIdsRef.current = [];
+    setError("Your items changed. Review the selection again.");
+  }, [revisions]);
+
+  const runScan = useEffectEvent(() => screenTeamItems([...revisions.keys()]));
   useEffect(() => {
-    if (!open || stagedItems.length === 0) {
-      setBackendFindings({});
-      return;
-    }
+    if (!stagedItems.length) return;
     let cancelled = false;
-    void api
-      .screenItemsShield(
-        stagedItems.map((i) => i.id),
-        stagedItems,
-      )
-      .then((res) => {
-        if (!cancelled) setBackendFindings(res);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [open, stagedItems]);
+    void runScan().then(findings => {
+      if (!cancelled) setScan({ key: scanKey, findings });
+    }, () => {
+      if (!cancelled) setScan({ key: scanKey, findings: null });
+    });
+    return () => { cancelled = true; };
+  }, [scanKey, stagedItems.length]);
 
   // Combine local deterministic 6-Layer Shield + backend findings + remote attachment availability
   const peerOnlineMap = useMemo(() => {
@@ -437,9 +470,7 @@ export function TeamDispatchStudio({
 
     for (const it of stagedItems) {
       const merged: ShieldFindingDto[] = [...(localMap[it.id] ?? [])];
-      for (const bf of backendFindings[it.id] ?? []) {
-        if (!merged.some((m) => m.rule_id === bf.rule_id)) merged.push(bf);
-      }
+      for (const bf of backendFindings?.[it.id] ?? []) merged.push(bf);
       findingsById[it.id] = merged;
 
       const hasPendingOcr =
@@ -458,7 +489,7 @@ export function TeamDispatchStudio({
       availabilityById[it.id] = availability;
 
       const hasBlock = merged.some((f) => f.severity === "block");
-      const isOverridden = overriddenIds.includes(it.id);
+      const isOverridden = overriddenIds.includes(it.id) && merged.every(f => f.overridable);
 
       if (availability === "RemoteOffline") {
         quarantinedOffline.push(it);
@@ -502,52 +533,18 @@ export function TeamDispatchStudio({
     });
   }, [analyzed.routable, poolFilter, routes, poolSearch]);
 
-  // Compute active target devices & teammates
-  const dispatchTotals = useMemo(() => {
-    let activeMembers = 0;
-    let totalDevices = 0;
-    for (const m of recipients) {
-      const assigned = analyzed.routable.filter((it) => (routes[it.id] || []).includes(m.user_id));
-      if (assigned.length === 0) continue;
-      const devSet = new Set<string>();
-      for (const it of assigned) {
-        const pinnedDev = deviceOnlyRoutes[it.id]?.[m.user_id];
-        if (pinnedDev) {
-          devSet.add(pinnedDev);
-        } else {
-          for (const did of selectedDevicesByUser[m.user_id] ?? []) devSet.add(did);
-        }
-      }
-      if (devSet.size > 0) {
-        activeMembers += 1;
-        totalDevices += devSet.size;
-      }
-    }
-    return { activeMembers, totalDevices };
-  }, [recipients, analyzed.routable, routes, deviceOnlyRoutes, selectedDevicesByUser]);
+  const planRoutes = selectedRoutes({
+    recipients, routable: analyzed.routable, routes, pins: deviceOnlyRoutes,
+    devices: selectedDevicesByUser, notes: notesByUser, overrides: overriddenIds,
+  });
+  const totalDevices = planRoutes?.length ?? 0;
+  const activeMembers = new Set(planRoutes?.map(r => r.recipient_user_id)).size;
+  const canSend = !!activeCircle && !!totalDevices && screenReady && listening && !adding && !pending && !checkedIds.length;
 
-  // Single-Circle Lock Switch (CD-15: warns and clears unsent routes!)
-  const handleSwitchCircle = useCallback(
-    (nextCircleId: string) => {
-      setCircleMenuOpen(false);
-      if (nextCircleId === activeCircle?.team_circle_id) return;
-      const hadRoutes = Object.values(routes).some((r) => r.length > 0);
-      setSelectedCircleId(nextCircleId);
-      setRoutes({});
-      setDeviceOnlyRoutes({});
-      setCheckedIds([]);
-      setPeekUserId(null);
-      setPhase("staging");
-      if (hadRoutes) {
-        setCircleSwitchNotice(
-          "Single-Circle Lock: unsent routes cleared when switching Team Circles.",
-        );
-      } else {
-        setCircleSwitchNotice(null);
-      }
-    },
-    [activeCircle?.team_circle_id, routes],
-  );
+  const handleSwitchCircle = (id: string) => {
+    setCircleMenuOpen(false);
+    if (id !== activeCircle?.team_circle_id) switchCircle(id);
+  };
 
   // 4-second 2-step click override for Shield-quarantined items
   const handleOverrideClick = useCallback(
@@ -565,15 +562,27 @@ export function TeamDispatchStudio({
       setOverriddenIds((prev) => (prev.includes(itemId) ? prev : [...prev, itemId]));
       // Force/narrow TTL to 15m Ephemeral on secret override (§6.4)
       setTtlSecs(900);
-      showToast("Item included with 15m Ephemeral TTL & SECRET warning stripe");
+      showToast("Included for 15 minutes. Check the recipients before sending.");
     },
     [confirmOverrideId, showToast],
   );
+
+  const selectDefaults = useCallback((userId: string) => {
+    const member = recipients.find(m => m.user_id === userId);
+    if (!member) return;
+    setSelectedDevicesByUser(prev => {
+      if (prev[userId]?.length) return prev;
+      const online = member.devices.filter(d => d.online);
+      const defaults = online.length ? online : member.devices.slice(0, 1);
+      return { ...prev, [userId]: defaults.map(d => d.device_id) };
+    });
+  }, [recipients]);
 
   // Gesture 1: Select -> Assign (additive, never steals!)
   const assignCheckedToUser = useCallback(
     (userId: string) => {
       if (checkedIds.length === 0) return;
+      selectDefaults(userId);
       setRoutes((prev) => {
         const next = { ...prev };
         for (const cid of checkedIds) {
@@ -590,13 +599,14 @@ export function TeamDispatchStudio({
       );
       setCheckedIds([]);
     },
-    [checkedIds, recipients, showToast],
+    [checkedIds, recipients, showToast, selectDefaults],
   );
 
   // Explicit + Rest (N) (⇧1–9): ONLY when checked == 0 && unassigned > 0
   const assignRestToUser = useCallback(
     (userId: string) => {
       if (checkedIds.length > 0 || unassignedItems.length === 0) return;
+      selectDefaults(userId);
       setRoutes((prev) => {
         const next = { ...prev };
         for (const it of unassignedItems) {
@@ -611,10 +621,11 @@ export function TeamDispatchStudio({
         } → ${member?.display_name ?? "Teammate"}`,
       );
     },
-    [checkedIds.length, unassignedItems, recipients, showToast],
+    [checkedIds.length, unassignedItems, recipients, showToast, selectDefaults],
   );
 
   const toggleItemRouteForUser = useCallback((itemId: string, userId: string) => {
+    if (!routes[itemId]?.includes(userId)) selectDefaults(userId);
     setRoutes((prev) => {
       const cur = prev[itemId] ?? [];
       const nextList = cur.includes(userId) ? cur.filter((id) => id !== userId) : [...cur, userId];
@@ -626,7 +637,7 @@ export function TeamDispatchStudio({
       delete copy[userId];
       return { ...prev, [itemId]: copy };
     });
-  }, []);
+  }, [routes, selectDefaults]);
 
   const unrouteOne = useCallback((itemId: string, userId: string) => {
     setRoutes((prev) => ({
@@ -641,243 +652,249 @@ export function TeamDispatchStudio({
     });
   }, []);
 
-  // Build & execute TeamDispatchPlanDto -> switch to Live BLAKE3 Receipt Matrix
-  const launchBeamAll = useCallback(async () => {
-    if (!activeCircle || dispatchTotals.totalDevices === 0 || beaming) return;
-    setBeaming(true);
+  function togglePerson(userId: string, assigned: PasteItemDto[]) {
+    if (checkedIds.length) return assignCheckedToUser(userId);
+    if (assigned.length) {
+      for (const item of assigned) unrouteOne(item.id, userId);
+      setSelectedDevicesByUser(prev => ({ ...prev, [userId]: [] }));
+      return;
+    }
+    selectDefaults(userId);
+    setRoutes(prev => {
+      const next = { ...prev };
+      for (const item of visiblePool) next[item.id] = [...(prev[item.id] ?? []), userId];
+      return next;
+    });
+  }
+
+  function toggleDevice(userId: string, deviceId: string, assigned: PasteItemDto[]) {
+    if (checkedIds.length) {
+      pinToDevice(userId, deviceId, checkedIds);
+      assignCheckedToUser(userId);
+      return;
+    }
+    if (!assigned.length) {
+      togglePerson(userId, assigned);
+      setSelectedDevicesByUser(prev => ({ ...prev, [userId]: [deviceId] }));
+      return;
+    }
+
+    const pinned = assigned.filter(it => deviceOnlyRoutes[it.id]?.[userId] === deviceId);
+    const current = selectedDevicesByUser[userId] ?? [];
+    const removing = current.includes(deviceId) || pinned.length > 0;
+    for (const item of pinned) unrouteOne(item.id, userId);
+    setSelectedDevicesByUser(prev => ({
+      ...prev, [userId]: removing ? current.filter(id => id !== deviceId) : [...current, deviceId],
+    }));
+  }
+
+  function pinToDevice(userId: string, deviceId: string, ids: string[]) {
+    setDeviceOnlyRoutes(prev => {
+      const next = { ...prev };
+      for (const id of ids) next[id] = { ...next[id], [userId]: deviceId };
+      return next;
+    });
+  }
+
+  function beginSend(retryId?: string) {
+    if (!activeCircle || !activeTeam(activeCircle) || !backendFindings || !screenReady || !listening || pending || adding) return;
+    const review: ReviewedSend | null = retryId
+      ? delivery && retryReview(delivery, retryId)
+      : canSend && planRoutes ? {
+          plan: { team_circle_id: activeCircle.team_circle_id, ttl_secs: overriddenIds.length ? 900 : ttlSecs, routes: planRoutes },
+          membership, revisions, shield: backendFindings,
+        } : null;
+    if (!review) return;
+    const ids = new Set(review.plan.routes.flatMap(route => route.item_ids));
+    const selected = analyzed.routable.filter(it => ids.has(it.id));
+    if (review.membership !== membership || selected.length !== ids.size ||
+      selected.some(item => revisions.get(item.id) !== review.revisions.get(item.id))) {
+      setError("Items or recipients changed. Start a new send.");
+      return;
+    }
+    const confirm = review.plan.routes.some(r => !!r.note || !!r.overridden_secret_item_ids?.length) ||
+      selected.some(item => needsReconfirmation(item, analyzed.findingsById[item.id]));
+    setError(null);
+    setRemaining(undoSeconds);
+    setPending({ review, retryId, step: confirm ? "confirm" : "undo" });
+  }
+
+  // The only path to dispatch, shared by clicks, keyboard shortcuts and retry.
+  // The cleanup invalidates even a native recheck already in progress.
+  const checking = useRef<AbortController | null>(null);
+  function undo() {
+    if (earlyReceipts.current) return;
+    checking.current?.abort();
+    setPending(null);
+  }
+
+  const commitSend = useEffectEvent(async (send: PendingSend, signal: AbortSignal) => {
+    let failure = "Couldn't check the items or team. Nothing sent. Try again.";
     try {
-      const planRoutes: TeamDispatchPlanDto["routes"] = [];
-      for (const m of recipients) {
-        const assigned = analyzed.routable.filter((it) =>
-          (routes[it.id] || []).includes(m.user_id),
-        );
-        if (assigned.length === 0) continue;
-
-        // Partition items by single-device override vs user's checked devices
-        const byDeviceSet = new Map<string, { deviceIds: string[]; itemIds: string[] }>();
-        const userDevs = selectedDevicesByUser[m.user_id] ?? [];
-
-        for (const it of assigned) {
-          const singleDev = deviceOnlyRoutes[it.id]?.[m.user_id];
-          const targetDevs = singleDev ? [singleDev] : userDevs;
-          if (targetDevs.length === 0) continue;
-          const key = [...targetDevs].sort().join("|");
-          const bucket = byDeviceSet.get(key) ?? { deviceIds: targetDevs, itemIds: [] };
-          bucket.itemIds.push(it.id);
-          byDeviceSet.set(key, bucket);
-        }
-
-        for (const bucket of byDeviceSet.values()) {
-          planRoutes.push({
-            recipient_user_id: m.user_id,
-            recipient_device_ids: bucket.deviceIds,
-            item_ids: bucket.itemIds,
-            note: notesByUser[m.user_id]?.trim() || null,
-            overridden_secret_item_ids: bucket.itemIds.filter((id) => overriddenIds.includes(id)),
-          });
-        }
-      }
-
-      if (planRoutes.length === 0) {
-        showToast("Select at least one recipient device before beaming");
+      if (!await recheckSend(send.review, signal)) {
+        failure = "The items, safety checks or team changed. Nothing sent. Review the selection again.";
         return;
       }
-
-      const effectiveTtl = overriddenIds.length > 0 ? Math.min(ttlSecs || 900, 900) : ttlSecs;
-      const plan: TeamDispatchPlanDto = {
-        team_circle_id: activeCircle.team_circle_id,
-        ttl_secs: effectiveTtl,
-        routes: planRoutes,
-      };
-      const created = await api.dispatchTeamBatch(plan);
-      setReceipt(created);
-      setPhase("matrix");
-      onBatchCreated?.(created);
-    } catch (err) {
-      showToast(`Dispatch failed: ${String(err)}`);
-    } finally {
-      setBeaming(false);
-    }
-  }, [
-    activeCircle,
-    dispatchTotals.totalDevices,
-    beaming,
-    recipients,
-    analyzed.routable,
-    routes,
-    selectedDevicesByUser,
-    deviceOnlyRoutes,
-    notesByUser,
-    overriddenIds,
-    ttlSecs,
-    onBatchCreated,
-    showToast,
-  ]);
-
-  // Retry a single failed/cancelled/declined device receipt
-  const handleRetryDevice = useCallback(
-    async (devReceipt: TeamDispatchDeviceReceiptDto) => {
-      if (!activeCircle || !receipt) return;
-      const assignedIds = analyzed.routable
-        .filter((it) => (routes[it.id] || []).includes(devReceipt.recipient_user_id))
-        .map((it) => it.id);
-      if (assignedIds.length === 0) return;
-      try {
-        const retried = await api.dispatchTeamBatch({
-          team_circle_id: activeCircle.team_circle_id,
-          ttl_secs: receipt.ttl_secs,
-          routes: [
-            {
-              recipient_user_id: devReceipt.recipient_user_id,
-              recipient_device_ids: [devReceipt.recipient_device_id],
-              item_ids: assignedIds,
-              note: notesByUser[devReceipt.recipient_user_id]?.trim() || null,
-              overridden_secret_item_ids: assignedIds.filter((id) => overriddenIds.includes(id)),
-            },
-          ],
-        });
-        const replacement = retried.device_receipts[0];
-        if (replacement) {
-          setReceipt((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  device_receipts: prev.device_receipts.map((r) =>
-                    r.dispatch_id === devReceipt.dispatch_id ? replacement : r,
-                  ),
-                }
-              : prev,
-          );
-          showToast(`Retrying delivery → ${devReceipt.recipient_device_name}`);
-        }
-      } catch (err) {
-        showToast(`Retry failed: ${String(err)}`);
+      if (signal.aborted) return;
+      // Closing the main desktop window can hide it without unmounting React.
+      if (!await getCurrentWindow().isVisible() || document.hidden || signal.aborted) {
+        failure = "The sender was hidden. Nothing sent.";
+        return;
       }
-    },
-    [activeCircle, receipt, analyzed.routable, routes, notesByUser, overriddenIds, showToast],
-  );
+      checking.current = null;
+      setPending({ ...send, step: "sending" });
+      failure = "Send failed. No delivery was confirmed. Check the team and try again.";
+      const early: TeamDispatchBatchReceiptDto[] = [];
+      earlyReceipts.current = early;
+      const receipt = await api.dispatchTeamBatch(send.review.plan);
+      if (!mounted.current) return;
+      failure = "Incomplete delivery receipt. Check with your recipients before sending again.";
+      const retryId = send.retryId;
+      const created = recordDelivery(send.review, receipt);
+      const batch = early.reduce(updateDelivery, created).receipt;
+      if (retryId) {
+        setDelivery(prev => prev ? recordDelivery(send.review, batch, { delivery: prev, dispatchId: retryId }) : prev);
+      } else {
+        setDelivery({ ...created, receipt: batch });
+        setPhase("matrix");
+        if (batch.device_receipts.every(d => !retryable(d) &&
+          (d.state !== "AcceptedVerified" || (hasVerification(d) && d.accepted_item_count === d.item_count)))) {
+          onBatchCreated?.(batch);
+        }
+      }
+      failure = "";
+    } catch {
+      // Native errors can contain private paths and clip details.
+    } finally {
+      if (!signal.aborted && mounted.current) {
+        earlyReceipts.current = null;
+        setPending(null);
+        if (failure) setError(failure);
+      }
+    }
+  });
 
-  const handleAddFiles = useCallback(async () => {
+  useLayoutEffect(() => {
+    if (pending?.step !== "checking") return;
+    const controller = new AbortController();
+    checking.current = controller;
+    void commitSend(pending, controller.signal);
+    return () => { if (checking.current === controller) controller.abort(); };
+  }, [pending]);
+
+  useLayoutEffect(() => {
+    if (pending && pending.step !== "sending" && !earlyReceipts.current) {
+      undo();
+      setError("Your selection changed. Nothing sent.");
+    }
+  }, [scanKey, membership, open]);
+
+  useEffect(() => {
+    if (pending?.step !== "undo") return;
+    const end = Date.now() + undoSeconds * 1000;
+    const tick = window.setInterval(() => setRemaining(Math.max(1, Math.ceil((end - Date.now()) / 1000))), 250);
+    const timer = window.setTimeout(() => {
+      setPending(current => current === pending ? { ...current, step: "checking" } : current);
+    }, undoSeconds * 1000);
+    return () => {
+      window.clearInterval(tick);
+      window.clearTimeout(timer);
+    };
+  }, [pending, undoSeconds]);
+
+  useEffect(() => {
+    if (!pending || pending.step === "sending") return;
+    const stopHiddenSend = () => {
+      if (document.hidden) undo();
+    };
+    document.addEventListener("visibilitychange", stopHiddenSend);
+    window.addEventListener("pagehide", undo);
+    return () => {
+      document.removeEventListener("visibilitychange", stopHiddenSend);
+      window.removeEventListener("pagehide", undo);
+    };
+  }, [pending]);
+
+  async function cancelDispatch(dispatchId: string) {
+    setCancelling(prev => [...prev, dispatchId]);
+    try {
+      await api.cancelTeamDispatch(dispatchId);
+      // Only a native receipt can tell us which terminal state won the race.
+    } catch {
+      setError("Couldn't cancel this delivery. Check its latest status.");
+    } finally {
+      setCancelling(prev => prev.filter(id => id !== dispatchId));
+    }
+  }
+
+  async function handleAddFiles() {
+    setAdding(true);
+    setError(null);
     try {
       const picked = await openFileDialog({ multiple: true, directory: false });
-      if (!picked) return;
+      if (!picked || !mounted.current) return;
       const paths = Array.isArray(picked) ? picked : [picked];
-      if (paths.length === 0) return;
-      await api.captureDroppedFiles(paths).catch(() => 0);
-      const synthetic: PasteItemDto[] = paths.map((p, idx) => {
-        const name = p.split(/[\\/]/).pop() || p;
-        return {
-          id: `staged-file-${Date.now()}-${idx}`,
-          origin_device_id: "self",
-          origin_device_name: "This Device",
-          created_ms: Date.now(),
-          updated_ms: Date.now(),
-          primary_type: "File",
-          preview_text: p,
-          html_content: null,
-          rich_source: null,
-          source_app_id: null,
-          source_app_name: "File Picker",
-          is_code_snippet: false,
-          code_language: null,
-          color_info: null,
-          is_pinned: false,
-          tags: [],
-          ocr_text: null,
-          url_title: null,
-          total_size_bytes: 0,
-          file_name: name,
-          file_entries: [{ relative_path: name, size_bytes: 0, is_dir: false }],
-          thumbnail_data_url: null,
-          image_width: null,
-          image_height: null,
-          mime_type: null,
-          blob_cached_locally: true,
-          kept_offline: true,
-          space_id: "work",
-        };
-      });
-      setExtraItems((prev) => [...prev, ...synthetic]);
-      setLocalStagedIds((prev) => [...prev, ...synthetic.map((s) => s.id)]);
-      showToast(`Added ${synthetic.length} file${synthetic.length === 1 ? "" : "s"} to staging pool`);
+      if (!paths.length) return;
+      const staged = await api.stageTeamFiles(paths);
+      if (!staged.length || staged.some(item => !isItemId(item.id))) throw new Error("Invalid staged files");
+      setExtraItems(prev => [...prev, ...staged]);
+      setLocalStagedIds(prev => [...new Set([...prev, ...staged.map(item => item.id)])]);
+      setPoolFilter("all");
+      setPoolSearch("");
     } catch {
-      // File dialog cancelled or unavailable in browser preview
+      setError("Couldn't add the files. Choose available local files and try again.");
+    } finally {
+      setAdding(false);
     }
-  }, [showToast]);
+  }
 
-  // Keyboard shortcuts inside Dispatch Studio (CD-11: 1-9 ONLY when N>0; ⇧1-9 for +Rest when N==0; ⌘↵ Beam All; Esc)
+  function close() {
+    if (pending?.step === "sending" || earlyReceipts.current) return;
+    undo();
+    onClose();
+  }
+
+  const onKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    if (!open || e.defaultPrevented || e.isComposing || e.repeat) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (pending) {
+        if (pending.step !== "sending") undo();
+      } else if (circleMenuOpen || openOverlapItemId) {
+        setCircleMenuOpen(false);
+        setOpenOverlapItemId(null);
+      } else if (peekUserId) setPeekUserId(null);
+      else if (checkedIds.length) setCheckedIds([]);
+      else close();
+      return;
+    }
+    if (mod && e.key === "Enter") {
+      e.preventDefault();
+      if (phase === "staging" && canSend) beginSend();
+      return;
+    }
+    if (pending || adding || phase !== "staging" || mod || e.altKey ||
+      document.activeElement?.matches("input, textarea, select, [contenteditable]")) return;
+    if (!e.shiftKey && /^[1-9]$/.test(e.key) && checkedIds.length) {
+      const target = recipients[Number(e.key) - 1];
+      if (target) {
+        e.preventDefault();
+        assignCheckedToUser(target.user_id);
+      }
+    } else if (e.shiftKey && /^Digit[1-9]$/.test(e.code) && !checkedIds.length && unassignedItems.length) {
+      const target = recipients[Number(e.code.slice(-1)) - 1];
+      if (target) {
+        e.preventDefault();
+        assignRestToUser(target.user_id);
+      }
+    }
+  });
   useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const inInput =
-        document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement ||
-        document.activeElement instanceof HTMLSelectElement;
-
-      if (e.key === "Escape") {
-        e.preventDefault();
-        if (circleMenuOpen || openOverlapItemId) {
-          setCircleMenuOpen(false);
-          setOpenOverlapItemId(null);
-          return;
-        }
-        if (peekUserId) {
-          setPeekUserId(null);
-          return;
-        }
-        if (checkedIds.length > 0) {
-          setCheckedIds([]);
-          return;
-        }
-        onClose();
-        return;
-      }
-
-      if (phase === "staging" && mod && e.key === "Enter") {
-        e.preventDefault();
-        void launchBeamAll();
-        return;
-      }
-
-      if (inInput || phase !== "staging") return;
-
-      // Keys 1-9: ONLY active when checkedIds.length > 0 (CD-11!)
-      if (!mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key) && checkedIds.length > 0) {
-        const target = recipients[Number(e.key) - 1];
-        if (target) {
-          e.preventDefault();
-          assignCheckedToUser(target.user_id);
-        }
-        return;
-      }
-
-      // Shift+1-9: Explicit + Rest (N) ONLY when checkedIds.length === 0 && unassigned > 0 (CD-11!)
-      if (!mod && !e.altKey && e.shiftKey && /^Digit[1-9]$/.test(e.code) && checkedIds.length === 0 && unassignedItems.length > 0) {
-        const idx = Number(e.code.replace("Digit", "")) - 1;
-        const target = recipients[idx];
-        if (target) {
-          e.preventDefault();
-          assignRestToUser(target.user_id);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    open,
-    phase,
-    circleMenuOpen,
-    openOverlapItemId,
-    peekUserId,
-    checkedIds.length,
-    recipients,
-    unassignedItems.length,
-    onClose,
-    launchBeamAll,
-    assignCheckedToUser,
-    assignRestToUser,
-  ]);
+    const handler = (e: KeyboardEvent) => onKeyDown(e);
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
 
   const shieldSummaryBreakdown = useMemo(() => {
     let secrets = 0;
@@ -947,7 +964,11 @@ export function TeamDispatchStudio({
     e.stopPropagation();
     setDragOverTarget(null);
     const ids = draggedIdsRef.current;
-    if (ids.length === 0) return;
+    if (ids.length === 0 || ids.some(id => !analyzed.routable.some(it => it.id === id))) return;
+    if (!deviceId) selectDefaults(userId);
+    else if (!analyzed.routable.some(it => routes[it.id]?.includes(userId))) {
+      setSelectedDevicesByUser(prev => ({ ...prev, [userId]: [deviceId] }));
+    }
 
     setRoutes((prev) => {
       const next = { ...prev };
@@ -958,15 +979,15 @@ export function TeamDispatchStudio({
       return next;
     });
 
-    if (deviceId) {
-      setDeviceOnlyRoutes((prev) => {
-        const next = { ...prev };
-        for (const cid of ids) {
-          next[cid] = { ...(next[cid] ?? {}), [userId]: deviceId };
-        }
-        return next;
-      });
-    }
+    if (deviceId) pinToDevice(userId, deviceId, ids);
+    else setDeviceOnlyRoutes(prev => {
+      const next = { ...prev };
+      for (const id of ids) {
+        next[id] = { ...next[id] };
+        delete next[id][userId];
+      }
+      return next;
+    });
 
     const member = recipients.find((m) => m.user_id === userId);
     const dev = deviceId
@@ -1008,19 +1029,19 @@ export function TeamDispatchStudio({
         return (
           <span className="receipt-state-badge mono" style={{ color: "var(--sig-amber)", display: "inline-flex", alignItems: "center", gap: 5 }}>
             <ClockIcon size={12} color="var(--sig-amber)" />
-            <span>Queued · Offline (Auto-offers on LAN join)</span>
+            <span>Queued · Device offline</span>
           </span>
         );
       case "Offering":
         return (
           <span className="receipt-state-badge mono" style={{ color: "var(--sig-cyan)" }}>
-            Offering manifest ({dv.item_count} item{dv.item_count === 1 ? "" : "s"})…
+            Offering {dv.item_count} item{dv.item_count === 1 ? "" : "s"}…
           </span>
         );
       case "AwaitingConsent":
         return (
           <span className="receipt-state-badge mono" style={{ color: "var(--sig-amber)" }}>
-            ● Awaiting Consent · {dv.item_count} item{dv.item_count === 1 ? "" : "s"}
+            Waiting for a response · {dv.item_count} item{dv.item_count === 1 ? "" : "s"}
           </span>
         );
       case "Streaming":
@@ -1035,6 +1056,7 @@ export function TeamDispatchStudio({
           </div>
         );
       case "AcceptedVerified":
+        if (!hasVerification(dv)) return <span style={{ color: "var(--sig-amber)" }}>Verification unavailable</span>;
         return (
           <span
             className="receipt-state-badge mono"
@@ -1089,39 +1111,97 @@ export function TeamDispatchStudio({
     { id: "link", label: "Links" },
   ];
 
-  return (
+  const dialog = (content: ReactNode) => (
     <div
       className="dispatch-modal-scrim"
       role="dialog"
       aria-modal="true"
-      aria-label="LAN Team Circle Split-Route Dispatch Studio"
+      aria-label="Send to team"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) close();
       }}
     >
-      <div className="dispatch-shell">
+      <div className="dispatch-shell">{content}</div>
+    </div>
+  );
+
+  if (pending) {
+    return dialog(
+      <>
+        <header className="dispatch-head">
+          <strong>{pending.retryId ? "Retry delivery" : "Send to " + activeCircle?.name}</strong>
+          <button type="button" className="btn sm icon-only" aria-label="Close sender"
+            disabled={pending.step === "sending"} onClick={close}>
+            <CloseIcon size={13} />
+          </button>
+        </header>
+        <div className="matrix-scroll">
+          {pending.step === "confirm" && (
+            <div className="shield-drawer" role="alert">
+              <strong>Check for private keys or codes</strong>
+              <span>These items or notes may contain a password, access key or one-time code.
+                Only share them if you trust every recipient listed here.</span>
+            </div>
+          )}
+          <div role="status">
+            {pending.step === "confirm" ? "Review who will receive these items." :
+              pending.step === "undo" ? "Sending in " + remaining + " seconds…" :
+              pending.step === "checking" ? "Checking items and recipients…" : "Sending…"}
+          </div>
+          {pending.review.plan.routes.map(route => {
+            const member = recipients.find(m => m.user_id === route.recipient_user_id);
+            const device = member?.devices.find(d => d.device_id === route.recipient_device_ids[0]);
+            return (
+              <div key={route.recipient_device_ids[0]} className="matrix-dev-row">
+                <span>{member?.display_name} · {device?.device_name}{device && !device.online ? " (offline)" : ""}</span>
+                <span>{route.item_ids.length} item{route.item_ids.length === 1 ? "" : "s"}{route.note ? " + private note" : ""}</span>
+              </div>
+            );
+          })}
+        </div>
+        <footer className="dispatch-foot">
+          <span>{pending.step === "sending" ? "Waiting for a delivery receipt." : "Nothing has been sent yet."}</span>
+          {pending.step !== "sending" && (
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn sm cyan-pri" onClick={undo} autoFocus>
+                {pending.step === "confirm" ? "Go back" : "Undo"}
+              </button>
+              {pending.step === "confirm" && (
+                <button type="button" className="btn sm amb"
+                  onClick={() => setPending({ ...pending, step: "undo" })}>Confirm send</button>
+              )}
+            </div>
+          )}
+        </footer>
+      </>,
+    );
+  }
+
+  return dialog(
+    <>
         {/* HEADER — Single-Circle Lock Switcher + 6-Layer Shield Badge */}
         <header className="dispatch-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", position: "relative" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 12.5, fontWeight: 660 }}>
               <TeamDiamondMark size={11} />
               <UsersGroupIcon active size={14} color="var(--sig-cyan)" />
-              <span>Split &amp; Route Dispatch</span>
+              <span>Send to team</span>
             </div>
 
-            {activeCircle ? (
+            {activeCircle || circles.length ? (
               <div style={{ position: "relative" }}>
                 <button
                   type="button"
                   className="btn sm cyan"
                   onClick={() => setCircleMenuOpen((v) => !v)}
-                  title="Single-Circle Lock switcher (CD-15)"
+                  title="Change team and clear this draft"
+                  disabled={phase === "matrix" || adding}
                 >
                   <span className="mono" style={{ fontWeight: 700 }}>
-                    {activeCircle.monogram}
+                    {activeCircle?.monogram}
                   </span>
                   <span>
-                    {activeCircle.name} · {activeCircle.online_member_count} online
+                    {activeCircle ? activeCircle.name + " · " + activeCircle.online_member_count + " online" : "Choose another team"}
                   </span>
                   <ChevronDownIcon size={11} />
                 </button>
@@ -1131,7 +1211,7 @@ export function TeamDispatchStudio({
                       <button
                         key={tc.team_circle_id}
                         type="button"
-                        className={`dropdown-item${tc.team_circle_id === activeCircle.team_circle_id ? " on" : ""}`}
+                        className={`dropdown-item${tc.team_circle_id === activeCircle?.team_circle_id ? " on" : ""}`}
                         onClick={() => handleSwitchCircle(tc.team_circle_id)}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -1151,7 +1231,7 @@ export function TeamDispatchStudio({
               </div>
             ) : (
               <span className="mono" style={{ fontSize: 10.5, color: "var(--sig-amber)" }}>
-                No active LAN Team Circle
+                Team unavailable
               </span>
             )}
           </div>
@@ -1161,16 +1241,18 @@ export function TeamDispatchStudio({
               <span
                 className="ocr-advisory-chip btn xs amb"
                 style={{ cursor: "default" }}
-                title="CD-15: OCR still scanning screenshot(s) — verify image content before sending"
+                title="Check the image before sending"
               >
                 <ScannerIcon size={11} color="var(--sig-amber)" />
                 <span>
-                  OCR scanning ({analyzed.pendingOcrItems.length}) — verify before sending
+                  Checking {analyzed.pendingOcrItems.length} image(s)
                 </span>
               </span>
             )}
 
-            {analyzed.quarantinedShield.length > 0 ? (
+            {phase === "staging" && stagedItems.length > 0 && !backendFindings ? (
+              <span role="status">{backendFindings === null ? "Check failed" : "Checking items…"}</span>
+            ) : phase === "staging" && analyzed.quarantinedShield.length > 0 ? (
               <button
                 type="button"
                 className="btn sm amb"
@@ -1181,15 +1263,15 @@ export function TeamDispatchStudio({
               >
                 <ShieldWarningIcon active size={13} color="var(--sig-amber)" />
                 <span>
-                  {analyzed.routable.length} Clean · {shieldSummaryBreakdown || `${analyzed.quarantinedShield.length} Shielded`} Auto-Excluded
+                  {shieldSummaryBreakdown || `${analyzed.quarantinedShield.length} sensitive`} excluded · Review
                 </span>
                 <ChevronDownIcon size={11} />
               </button>
-            ) : (
+            ) : phase === "staging" && !!stagedItems.length && (
               <span className="btn sm em" style={{ cursor: "default" }}>
                 <ShieldCheckIcon active size={13} color="var(--sig-em)" />
                 <span>
-                  {analyzed.routable.length}/{stagedItems.length} Screened · Shield Clear
+                  {stagedItems.length} checked{overriddenIds.length > 0 && " · Sensitive items included"}
                 </span>
               </span>
             )}
@@ -1197,37 +1279,29 @@ export function TeamDispatchStudio({
             <button
               type="button"
               className="btn sm icon-only"
-              aria-label="Close Dispatch Studio"
-              onClick={onClose}
+              aria-label="Close sender"
+              onClick={close}
             >
               <CloseIcon size={13} />
             </button>
           </div>
         </header>
 
-        {/* Single-Circle Lock Switch Notice */}
-        {circleSwitchNotice && (
-          <div
-            style={{
-              padding: "6px 14px",
-              background: "var(--sig-cyan-sub)",
-              borderBottom: "1px solid var(--sig-cyan-bdr)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              fontSize: 10.5,
-              color: "var(--sig-cyan)",
-            }}
-          >
-            <span>{circleSwitchNotice}</span>
-            <button
-              type="button"
-              className="btn xs icon-only"
-              onClick={() => setCircleSwitchNotice(null)}
-            >
-              <CloseIcon size={10} />
-            </button>
+        {(error || listenFailed || backendFindings === null || missingIds.length > 0) && (
+          <div className="shield-drawer" role="alert">
+            {error && <span>{error}</span>}
+            {listenFailed && <span>Live delivery updates are unavailable. Reopen the sender to reconnect.</span>}
+            {backendFindings === null && (
+              <div>Safety check failed. Sending is paused.{" "}
+                <button type="button" className="btn xs amb" onClick={() => setRescan(n => n + 1)}>Check again</button>
+              </div>
+            )}
+            {missingIds.length > 0 && (
+              <div>{missingIds.length} selected item(s) are unavailable.{" "}
+                {phase === "staging" && <button type="button" className="btn xs amb"
+                  onClick={() => setLocalStagedIds(prev => prev.filter(id => !missingIds.includes(id)))}>Remove unavailable</button>}
+              </div>
+            )}
           </div>
         )}
 
@@ -1236,7 +1310,7 @@ export function TeamDispatchStudio({
           <div className="shield-drawer" role="region" aria-label="6-Layer Sensitive Item Shield quarantined items">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span className="caps" style={{ color: "var(--sig-amber)" }}>
-                6-Layer Shield · Secrets &amp; Personal Space Auto-Excluded (4s 2-Step Override)
+                Shield excluded these items. Click twice within 4 seconds to include one.
               </span>
               <button type="button" className="btn xs amb" onClick={() => setShieldExpanded(false)}>
                 Collapse
@@ -1258,7 +1332,7 @@ export function TeamDispatchStudio({
                       <ShieldWarningIcon active size={13} color="var(--sig-amber)" />
                     )}
                     <span className="mono trunc" style={{ fontSize: 11, fontWeight: 650 }}>
-                      {primary?.masked_preview || itemTitle(q)}
+                      {primary?.masked_preview || "Sensitive item"}
                     </span>
                     <span
                       className={`btn xs ${isPersonalGuard ? "em" : "amb"}`}
@@ -1273,13 +1347,14 @@ export function TeamDispatchStudio({
                   <button
                     type="button"
                     className={`btn xs ${confirming ? "rose" : "amb"}`}
+                    disabled={!screenReady || findings.some(f => !f.overridable)}
                     onClick={() => handleOverrideClick(q.id)}
                   >
                     {confirming
                       ? isPersonalGuard
-                        ? "Confirm: Share Personal?"
-                        : "Confirm: Send Secret?"
-                      : "Include Anyway"}
+                        ? "Include personal item?"
+                        : "Include sensitive item?"
+                      : "Include anyway"}
                   </button>
                 </div>
               );
@@ -1303,10 +1378,10 @@ export function TeamDispatchStudio({
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 640, display: "flex", alignItems: "center", gap: 6 }}>
                     <TeamDiamondMark size={11} />
-                    <span>Live Per-User / Per-Device BLAKE3 Receipt Matrix</span>
+                    <span>Delivery status</span>
                   </div>
                   <div className="mono" style={{ fontSize: 10, color: "var(--ink-3)", marginTop: 2 }}>
-                    Independent QUIC /unisync/team/1 offers · Zero cross-recipient metadata leakage
+                    {deliverySummary(receipt)}
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1324,16 +1399,20 @@ export function TeamDispatchStudio({
                       }}
                     >
                       <MinimizeIcon size={12} />
-                      <span>Minimize to Bar</span>
+                      <span>Minimize</span>
                     </button>
                   )}
                   <button
                     type="button"
                     className="btn sm"
-                    onClick={() => setPhase("staging")}
+                    onClick={() => {
+                      setDelivery(null);
+                      setPhase("staging");
+                      setError(null);
+                    }}
                   >
                     <ArrowLeftIcon size={12} />
-                    <span>Back to Staging</span>
+                    <span>Back to items</span>
                   </button>
                 </div>
               </div>
@@ -1363,7 +1442,7 @@ export function TeamDispatchStudio({
                           </div>
                           {group.note && (
                             <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                              Note: &ldquo;{group.note}&rdquo;
+                              Private note included
                             </div>
                           )}
                         </div>
@@ -1373,10 +1452,7 @@ export function TeamDispatchStudio({
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {group.devices.map((dv) => {
                         const canCancel = !isTerminalState(dv.state);
-                        const canRetry =
-                          dv.state === "Failed" ||
-                          dv.state === "Cancelled" ||
-                          dv.state === "Declined";
+                        const canRetry = retryable(dv);
                         return (
                           <div key={dv.dispatch_id} className="matrix-dev-row">
                             <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
@@ -1399,21 +1475,8 @@ export function TeamDispatchStudio({
                                 <button
                                   type="button"
                                   className="btn xs rose"
-                                  onClick={() => {
-                                    void api.cancelTeamDispatch(dv.dispatch_id);
-                                    setReceipt((prev) =>
-                                      prev
-                                        ? {
-                                            ...prev,
-                                            device_receipts: prev.device_receipts.map((r) =>
-                                              r.dispatch_id === dv.dispatch_id
-                                                ? { ...r, state: "Cancelled" }
-                                                : r,
-                                            ),
-                                          }
-                                        : prev,
-                                    );
-                                  }}
+                                  disabled={cancelling.includes(dv.dispatch_id)}
+                                  onClick={() => void cancelDispatch(dv.dispatch_id)}
                                 >
                                   Cancel
                                 </button>
@@ -1422,7 +1485,8 @@ export function TeamDispatchStudio({
                                 <button
                                   type="button"
                                   className="btn xs cyan"
-                                  onClick={() => void handleRetryDevice(dv)}
+                                  disabled={!screenReady || delivery?.review.membership !== membership || !listening}
+                                  onClick={() => beginSend(dv.dispatch_id)}
                                 >
                                   <RefreshIcon size={10} />
                                   <span>Retry</span>
@@ -1440,8 +1504,7 @@ export function TeamDispatchStudio({
 
             <footer className="dispatch-foot">
               <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)" }}>
-                {toastMsg ||
-                  `Batch ${receipt.batch_id.slice(0, 12)} · Push-only QUIC /unisync/team/1 · Personal Circle isolated`}
+                {deliverySummary(receipt)}
               </span>
               <div style={{ display: "flex", gap: 6 }}>
                 <button type="button" className="btn sm pri" onClick={onClose}>
@@ -1473,7 +1536,7 @@ export function TeamDispatchStudio({
                           type="button"
                           className={`fchip${poolFilter === tab.id ? " on" : ""}`}
                           style={{ height: 23, padding: "0 7px", fontSize: 10 }}
-                          onClick={() => setPoolFilter(tab.id)}
+                          onClick={() => { setPoolFilter(tab.id); setCheckedIds([]); }}
                         >
                           {tab.label}
                         </button>
@@ -1483,10 +1546,11 @@ export function TeamDispatchStudio({
                       type="button"
                       className="btn xs"
                       onClick={() => void handleAddFiles()}
-                      title="Add local files directly into staging pool"
+                      disabled={adding}
+                      title="Choose local files to share"
                     >
                       <PlusIcon size={10} />
-                      <span>Add Files</span>
+                      <span>{adding ? "Adding…" : "Add files"}</span>
                     </button>
                   </div>
 
@@ -1496,7 +1560,7 @@ export function TeamDispatchStudio({
                       <input
                         type="text"
                         value={poolSearch}
-                        onChange={(e) => setPoolSearch(e.target.value)}
+                        onChange={(e) => { setPoolSearch(e.target.value); setCheckedIds([]); }}
                         placeholder="Filter staged items…"
                         aria-label="Filter staged items"
                       />
@@ -1531,9 +1595,9 @@ export function TeamDispatchStudio({
                       }}
                     >
                       <span>
-                        Read-only Peek: highlighting {peekMember.display_name}&rsquo;s{" "}
+                        Showing highlighting {peekMember.display_name}&rsquo;s{" "}
                         {analyzed.routable.filter((it) => (routes[it.id] || []).includes(peekMember.user_id)).length}{" "}
-                        assigned items (checkboxes unchanged)
+                        items
                       </span>
                       <button
                         type="button"
@@ -1553,13 +1617,15 @@ export function TeamDispatchStudio({
                       {poolFilter === "unassigned" && unassignedItems.length === 0 && analyzed.routable.length > 0 ? (
                         <>
                           <span style={{ color: "var(--sig-em)", fontWeight: 600 }}>
-                            All {analyzed.routable.length} clean items are routed.
+                            Every item has a recipient.
                           </span>{" "}
                           Switch to <strong>All ({analyzed.routable.length})</strong> to inspect or click{" "}
-                          <strong>Beam All</strong>.
+                          <strong>Send</strong>.
                         </>
                       ) : (
-                        "No items match this filter."
+                        !stagedItems.length ? "Choose Add files to share a file." :
+                          analyzed.quarantinedShield.length ? "Review excluded items above or add files." :
+                            "No items match this filter."
                       )}
                     </div>
                   ) : (
@@ -1581,13 +1647,14 @@ export function TeamDispatchStudio({
                           }`}
                           draggable
                           onDragStart={(e) => handleRowDragStart(e, it.id)}
+                          onDragEnd={() => { draggedIdsRef.current = []; setDragOverTarget(null); }}
                           onClick={(e) => handleRowClick(it.id, e.shiftKey)}
                         >
                           <span className={`row-chk${isChecked ? " on" : ""}`}>
                             {isChecked && <CheckIcon size={10} />}
                           </span>
 
-                          {renderItemBadge(it)}
+                          {isOverridden ? <ShieldWarningIcon size={13} /> : renderItemBadge(it)}
 
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div
@@ -1599,7 +1666,7 @@ export function TeamDispatchStudio({
                                 gap: 5,
                               }}
                             >
-                              <span className="trunc">{itemTitle(it)}</span>
+                              <span className="trunc">{isOverridden ? "Sensitive " + it.primary_type.toLowerCase() : itemTitle(it)}</span>
                               {isOverridden && (
                                 <span
                                   className="btn xs amb"
@@ -1685,7 +1752,7 @@ export function TeamDispatchStudio({
                             <button
                               type="button"
                               className={`overlap-trigger${openOverlapItemId === it.id ? " open" : ""}`}
-                              title="Inline overlap toggle"
+                              title="Choose recipients for this item"
                               aria-label="Toggle recipients for this item"
                               onClick={() =>
                                 setOpenOverlapItemId((cur) => (cur === it.id ? null : it.id))
@@ -1757,7 +1824,7 @@ export function TeamDispatchStudio({
                       >
                         <span className="mono" style={{ fontSize: 10, color: "var(--sig-amber)", fontWeight: 600 }}>
                           ○ {analyzed.quarantinedOffline.length} item
-                          {analyzed.quarantinedOffline.length === 1 ? "" : "s"} on offline device — auto-quarantined
+                          {analyzed.quarantinedOffline.length === 1 ? "" : "s"} unavailable while offline
                         </span>
                         <ChevronDownIcon size={11} />
                       </button>
@@ -1774,7 +1841,7 @@ export function TeamDispatchStudio({
                             }}
                           >
                             <span className="trunc" style={{ color: "var(--ink-2)" }}>
-                              {itemTitle(offItem)} ({offItem.origin_device_name} ·{" "}
+                              {analyzed.findingsById[offItem.id].length ? "Sensitive item" : itemTitle(offItem)} ({offItem.origin_device_name} ·{" "}
                               {formatBytes(offItem.total_size_bytes)})
                             </span>
                             <button
@@ -1797,10 +1864,10 @@ export function TeamDispatchStudio({
               <div className="dispatch-right">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <span className="caps">
-                    Verified Teammates ({recipients.length})
+                    Choose recipients ({recipients.length})
                   </span>
                   <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                    Click header to peek · Drop onto card/device
+                    Choose a person or device
                   </span>
                 </div>
 
@@ -1815,17 +1882,21 @@ export function TeamDispatchStudio({
                       fontSize: 11.5,
                     }}
                   >
-                    Create or join a LAN Team Circle in the Team popover to dispatch items to teammates.
+                    {activeCircle ? "Invite a teammate to share items." : "Choose or join a team to send items."}
                   </div>
                 ) : (
-                  recipients.map((member, mIdx) => {
+                  recipients.map(member => {
                     const assigned = analyzed.routable.filter((it) =>
                       (routes[it.id] || []).includes(member.user_id),
                     );
                     const totalBytes = assigned.reduce((sum, it) => sum + (it.total_size_bytes || 0), 0);
                     const pal = slotColorPair(member.color_slot);
                     const isPeeking = peekUserId === member.user_id;
-                    const checkedDevs = selectedDevicesByUser[member.user_id] ?? [];
+                    const checkedDevs = new Set(assigned.flatMap(it =>
+                      deviceOnlyRoutes[it.id]?.[member.user_id] ?? selectedDevicesByUser[member.user_id] ?? [],
+                    ));
+                    const pinnedOnly = assigned.length > 0 && assigned.every(it => !!deviceOnlyRoutes[it.id]?.[member.user_id]);
+                    const noSelection = !assigned.length && !checkedIds.length && !visiblePool.length;
                     const isCardDragOver =
                       dragOverTarget?.userId === member.user_id && !dragOverTarget.deviceId;
 
@@ -1849,7 +1920,7 @@ export function TeamDispatchStudio({
                         {/* Header = Read-Only Peek/Highlight ONLY (CD-11) */}
                         <div
                           className="person-head"
-                          title={`Read-only Peek: highlight ${member.display_name}'s assigned items (never mutates checkboxes)`}
+                          title="Highlight items for this person"
                           onClick={() =>
                             setPeekUserId((cur) => (cur === member.user_id ? null : member.user_id))
                           }
@@ -1884,36 +1955,20 @@ export function TeamDispatchStudio({
                             style={{ flexShrink: 0 }}
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {checkedIds.length > 0 ? (
-                              <button
-                                type="button"
-                                className="btn sm cyan-pri"
-                                onClick={() => assignCheckedToUser(member.user_id)}
-                              >
-                                <span>+ Add {checkedIds.length}</span>
-                                {mIdx < 9 && (
-                                  <span className="mono" style={{ opacity: 0.75 }}>
-                                    {mIdx + 1}
-                                  </span>
-                                )}
+                            <button
+                              type="button"
+                              className={`btn sm${assigned.length ? " cyan-pri" : ""}`}
+                              aria-pressed={assigned.length > 0}
+                              disabled={noSelection}
+                              onClick={() => togglePerson(member.user_id, assigned)}
+                            >
+                              {checkedIds.length ? "Add selected (" + checkedIds.length + ")" :
+                                assigned.length ? "Selected ✓" : "Select " + (member.display_name.split(" ")[0] || "person")}
+                            </button>
+                            {assigned.length > 0 && !checkedIds.length && unassignedItems.length > 0 && (
+                              <button type="button" className="btn xs" onClick={() => assignRestToUser(member.user_id)}>
+                                Add remaining ({unassignedItems.length})
                               </button>
-                            ) : unassignedItems.length > 0 ? (
-                              <button
-                                type="button"
-                                className="btn sm"
-                                onClick={() => assignRestToUser(member.user_id)}
-                              >
-                                <span>+ Rest ({unassignedItems.length})</span>
-                                {mIdx < 9 && (
-                                  <span className="mono" style={{ opacity: 0.65 }}>
-                                    ⇧{mIdx + 1}
-                                  </span>
-                                )}
-                              </button>
-                            ) : (
-                              <span className="mono" style={{ fontSize: 10, color: "var(--sig-em)" }}>
-                                Ready ✓
-                              </span>
                             )}
                           </div>
                         </div>
@@ -1921,7 +1976,7 @@ export function TeamDispatchStudio({
                         {/* Device Chips (toggle inclusion OR drop directly onto 1 device!) */}
                         <div className="dev-chips">
                           {member.devices.map((dev) => {
-                            const devChecked = checkedDevs.includes(dev.device_id);
+                            const devChecked = checkedDevs.has(dev.device_id);
                             const isChipDragOver =
                               dragOverTarget?.userId === member.user_id &&
                               dragOverTarget.deviceId === dev.device_id;
@@ -1932,16 +1987,10 @@ export function TeamDispatchStudio({
                                 className={`dev-chip${devChecked ? " on" : ""}${
                                   !dev.online ? " offline" : ""
                                 }${isChipDragOver ? " drag-over" : ""}`}
-                                title={`Toggle ${dev.device_name} or drop items to route exclusively to this device`}
-                                onClick={() => {
-                                  setSelectedDevicesByUser((prev) => {
-                                    const cur = prev[member.user_id] ?? [];
-                                    const next = cur.includes(dev.device_id)
-                                      ? cur.filter((id) => id !== dev.device_id)
-                                      : [...cur, dev.device_id];
-                                    return { ...prev, [member.user_id]: next };
-                                  });
-                                }}
+                                title={`Choose ${dev.device_name} or drop items here for this device only`}
+                                aria-pressed={devChecked}
+                                disabled={noSelection || (pinnedOnly && !checkedIds.length && !devChecked)}
+                                onClick={() => toggleDevice(member.user_id, dev.device_id, assigned)}
                                 onDragOver={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
@@ -1985,7 +2034,12 @@ export function TeamDispatchStudio({
                           })}
                         </div>
 
-                        {/* Optional Private Per-Recipient Note (zero cross-recipient leak!) */}
+                        {pinnedOnly && (
+                          <span style={{ color: "var(--ink-3)", fontSize: 11 }}>Items assigned to specific devices. Drop them on the person to share across devices.</span>
+                        )}
+                        {assigned.length > 0 && !checkedDevs.size && (
+                          <span style={{ color: "var(--sig-amber)", fontSize: 11 }}>Choose a device for this person.</span>
+                        )}
                         <input
                           type="text"
                           value={notesByUser[member.user_id] ?? ""}
@@ -2013,22 +2067,23 @@ export function TeamDispatchStudio({
               </div>
             </div>
 
-            {/* FOOTER: Routing Summary + TTL + Clear Routes + Beam All */}
+            {/* Recipients, expiry and Undo */}
             <footer className="dispatch-foot">
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                 <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)" }}>
-                  {toastMsg ||
-                    `${routedCount}/${analyzed.routable.length} routed${
+                  {checkedIds.length ? "Choose who gets the checked items." :
+                    !planRoutes ? "Choose a device for each recipient." : toastMsg ||
+                    `${routedCount}/${analyzed.routable.length} items selected${
                       overlapCount > 0 ? ` (${overlapCount} overlapping)` : ""
-                    } · ${dispatchTotals.activeMembers} teammate${
-                      dispatchTotals.activeMembers === 1 ? "" : "s"
-                    } · ${dispatchTotals.totalDevices} device${
-                      dispatchTotals.totalDevices === 1 ? "" : "s"
+                    } · ${activeMembers} teammate${
+                      activeMembers === 1 ? "" : "s"
+                    } · ${totalDevices} device${
+                      totalDevices === 1 ? "" : "s"
                     }`}
                 </span>
 
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 10.5, color: "var(--ink-3)" }}>
-                  <span>TTL:</span>
+                  <span>Expires</span>
                   <select
                     value={overriddenIds.length > 0 ? 900 : ttlSecs}
                     disabled={overriddenIds.length > 0}
@@ -2050,6 +2105,16 @@ export function TeamDispatchStudio({
                     ))}
                   </select>
                 </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11 }}>
+                  Undo
+                  <select value={undoSeconds} onChange={e => {
+                    const seconds = undoChoices.find(value => value === Number(e.target.value)) ?? 10;
+                    setUndoSeconds(seconds);
+                    if (!saveUndoSeconds(seconds)) showToast("Undo time changed for this send only.");
+                  }} style={{ background: "var(--surface-well)", color: "var(--ink-1)", borderRadius: 7 }}>
+                    {undoChoices.map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+                  </select>
+                </label>
               </div>
 
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -2060,36 +2125,27 @@ export function TeamDispatchStudio({
                   onClick={() => {
                     setRoutes({});
                     setDeviceOnlyRoutes({});
+                    setSelectedDevicesByUser({});
                     setCheckedIds([]);
                     setPeekUserId(null);
                   }}
                 >
-                  Clear Routes
+                  Clear recipients
                 </button>
                 <button
                   type="button"
                   className="btn sm cyan-pri"
-                  disabled={dispatchTotals.totalDevices === 0 || beaming || !activeCircle}
-                  onClick={() => void launchBeamAll()}
-                  title="Send independent push-only offers (⌘↵)"
+                  disabled={!canSend}
+                  onClick={() => beginSend()}
+                  title="Send to selected recipients (Ctrl or Command + Enter)"
                 >
                   <TeamDiamondMark size={10} />
-                  <span>
-                    {beaming
-                      ? "Beaming…"
-                      : `Beam All (${dispatchTotals.totalDevices} Device${
-                          dispatchTotals.totalDevices === 1 ? "" : "s"
-                        })`}
-                  </span>
-                  <span className="mono" style={{ opacity: 0.78 }}>
-                    ⌘↵
-                  </span>
+                  <span>{totalDevices ? "Send to " + totalDevices + (totalDevices === 1 ? " device" : " devices") : "Send"}</span>
                 </button>
               </div>
             </footer>
           </>
         )}
-      </div>
-    </div>
+    </>,
   );
 }
