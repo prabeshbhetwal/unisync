@@ -300,3 +300,90 @@ test("Teams includes empty circles, their people and devices, and only their own
     delete replies.list_team_circles;
   }
 });
+
+test("choosing Teams on a personal pairing prompt declines history access first", async () => {
+  replies.get_status = { ...status, nearby_pairing: {
+    incoming: true, request_id: "personal", device_name: "Other Mac", platform: "macOS", verification_code: "123456",
+  } };
+  try {
+    await mount(<App />);
+    expect(document.body.textContent).toContain("including past items");
+    await clickButton("Invite to Teams instead");
+    expect(responses).toEqual([{ requestId: "personal", approve: false }]);
+    expect(document.querySelector('[aria-label="Team circle setup"]')).toBeTruthy();
+    expect(calls).not.toContain("create_team_circle");
+    expect(calls).not.toContain("respond_team_nearby_join");
+  } finally {
+    replies.get_status = status;
+  }
+});
+
+test("the host can create a new circle while approving a Team-only request", async () => {
+  const previous = replies.team_activity;
+  replies.create_team_circle = teamA;
+  replies.team_activity = { waiting: [], offers: [], requests: [{
+    request_id: "new", device_name: "Nearby Mac", display_name: "Alex",
+    verification_code: "104 278", team_circle_id: "0".repeat(32),
+  }] };
+  try {
+    await mount(<App />);
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!;
+    await act(async () => {
+      select.value = "new";
+      select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    });
+    await clickButton("Create and add");
+    expect(calls).not.toContain("create_team_circle");
+    const input = document.querySelector<HTMLInputElement>('[aria-label="New circle name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "Alpha");
+      input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    await clickButton("Create and add");
+    expect(calls).toContain("create_team_circle");
+    expect(responses).toEqual([{
+      requestId: "new", approve: true, verificationCode: "104 278", teamCircleId: teamA.team_circle_id,
+    }]);
+    expect(calls).not.toContain("respond_to_nearby_pairing");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.create_team_circle;
+  }
+});
+
+test("private incoming items require confirmation, and remain hidden until revealed", async () => {
+  const previous = replies.team_activity;
+  replies.list_team_circles = [teamA];
+  replies.team_activity = { waiting: [], requests: [], offers: [{
+    dispatch_id: "private", team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha",
+    sender_display_name: "Ana", sender_device_name: "Phone", has_sensitive_items: true, items: [{}],
+  }] };
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received",
+    note: "hidden note", received_at_ms: Date.now(), items: [{
+      team_item_id: "received-item", primary_type: "Text", preview_text: "hidden text",
+      marked_sensitive: true, received_at_ms: Date.now(), total_size_bytes: 11,
+    }],
+  }];
+  try {
+    await mount(<App />);
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+    await clickButton("Accept into inbox");
+    expect(responses).toEqual([]);
+    await clickButton("Confirm receipt");
+    expect(responses).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("hidden note");
+    expect(document.body.textContent).not.toContain("hidden text");
+    expect(document.body.textContent).not.toContain("Copy Preview");
+    await clickButton("Save All");
+    expect(calls).not.toContain("promote_team_item");
+    await clickButton("Reveal item");
+    expect(document.body.textContent).toContain("hidden text");
+    expect(document.body.textContent).toContain("hidden note");
+    expect(document.body.textContent).not.toContain("Verified");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.list_team_circles;
+    delete replies.list_team_inbox;
+  }
+});
