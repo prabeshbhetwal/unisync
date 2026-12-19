@@ -537,7 +537,7 @@ impl UniSyncEngine {
                     .map_err(|e| EngineError::State(e.to_string()))?;
                 self.storage.save_circle_and_config(
                     circle.snapshot(),
-                    Some((SPACES_STATE_KV_KEY, &json)),
+                    &[(SPACES_STATE_KV_KEY, &json)],
                 )?;
                 *guard = Some(circle);
             } else {

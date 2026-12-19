@@ -629,6 +629,9 @@ struct TeamsView: View {
                     form = nil
                     roomID = ""
                     credential = ""
+                case "cancelRequest":
+                    pendingTeamID = nil
+                    snapshot?.requests.removeAll { !$0.incoming }
                 case "invite":
                     if ready {
                         invite = try JSONDecoder().decode(TeamsSnapshot.Invite.self, from: JSONSerialization.data(withJSONObject: reply))

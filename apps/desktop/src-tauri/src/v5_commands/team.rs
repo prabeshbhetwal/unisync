@@ -442,19 +442,28 @@ pub async fn request_team_nearby_join(
 }
 
 #[tauri::command]
-pub fn respond_team_nearby_join(
+pub async fn respond_team_nearby_join(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     request_id: String,
     approve: bool,
     team_circle_id: Option<String>,
     verification_code: Option<String>,
-) -> Result<(), String> {
+    new_circle_name: Option<String>,
+) -> Result<Option<String>, String> {
     let uuid = Uuid::parse_str(request_id.trim()).map_err(|e| e.to_string())?;
     if approve && !state.engine.pending_team_nearby_joins().iter().any(|p|
         p.incoming && p.request_id == uuid && verification_code.as_deref() == Some(&p.verification_code)
     ) {
         return Err("The request changed. Compare the codes again.".into());
+    }
+    if let Some(name) = new_circle_name {
+        if !approve || team_circle_id.is_some() {
+            return Err("Choose one circle for this request.".into());
+        }
+        let id = state.engine.create_circle_for_team_join(uuid, name).await.map_err(|e| e.to_string())?;
+        let _ = app.emit("unisync://changed", ());
+        return Ok(Some(id.to_hex()));
     }
     if let Some(id) = team_circle_id.filter(|_| approve) {
         let id = TeamCircleId::from_hex(id.trim()).map_err(|_| "Invalid circle")?;
@@ -463,7 +472,7 @@ pub fn respond_team_nearby_join(
         state.engine.respond_team_nearby_join(uuid, approve)
     }.map_err(|e| e.to_string())?;
     let _ = app.emit("unisync://changed", ());
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command]

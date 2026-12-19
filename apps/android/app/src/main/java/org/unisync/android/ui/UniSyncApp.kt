@@ -445,6 +445,8 @@ private fun MainScaffold(
                 }
                 TextButton(enabled = !responding, onClick = {
                     respond(false)
+                    page = null
+                    sourceId = null
                     onTabChange(AppTab.TEAMS)
                 }) {
                     Text("Use Teams instead", color = c.accent.fg)

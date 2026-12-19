@@ -225,6 +225,10 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         roomId = ""
                         scroll.scrollToItem(0)
                     }
+                    "cancelRequest" -> {
+                        pending = null
+                        requests = requests.filter { it.getBoolean("incoming") }
+                    }
                     "invite" -> if (lifecycle == Lifecycle.State.RESUMED) invite = result
                     "leave" -> selected = ""
                 }

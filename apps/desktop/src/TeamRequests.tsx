@@ -41,17 +41,14 @@ export function TeamRequestDialog({ request, circles, onDecision }: {
     if (busy) return;
     setBusy(true);
     try {
-      let teamCircleId = circle?.team_circle_id;
-      if (approve && creating) {
-        const created = await api.createTeamCircle({ name: name.trim(), ttlMode: "persistent" });
-        teamCircleId = created.team_circle_id;
-        setSelected(teamCircleId);
-      }
-      if (approve && !teamCircleId) return;
-      await invoke("respond_team_nearby_join", {
-        requestId: request.request_id, approve, verificationCode: request.verification_code, teamCircleId: approve ? teamCircleId : null,
+      const teamCircleId = circle?.team_circle_id;
+      if (approve && !teamCircleId && !(creating && name.trim())) return;
+      const created = await invoke<string | null>("respond_team_nearby_join", {
+        requestId: request.request_id, approve, verificationCode: request.verification_code,
+        teamCircleId: approve && teamCircleId ? teamCircleId : null,
+        ...(approve && creating ? { newCircleName: name.trim() } : {}),
       });
-      onDecision(approve ? teamCircleId : undefined);
+      onDecision(approve ? created ?? teamCircleId : undefined);
     } catch {
       setError("Couldn't complete this request. Check the circle and ask them to try again.");
     } finally {

@@ -112,6 +112,15 @@ where
 
 #[tokio::test]
 async fn old_solo_installation_can_join_as_a_separate_person() {
+    check_legacy_solo(false).await;
+}
+
+#[tokio::test]
+async fn old_solo_installation_creating_first_keeps_its_new_identity() {
+    check_legacy_solo(true).await;
+}
+
+async fn check_legacy_solo(create_first: bool) {
     let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
     let host = UniSyncEngine::start(loopback_config(a.path(), "Host")).await.unwrap();
     let guest = UniSyncEngine::start(loopback_config(b.path(), "Guest")).await.unwrap();
@@ -120,13 +129,25 @@ async fn old_solo_installation_can_join_as_a_separate_person() {
     wait_for_condition(Duration::from_secs(5), || async {
         host.user_identity().user_id == guest.user_identity().user_id
     }).await;
-    // Simulate the old self-revocation path that only persisted a fresh solo circle.
+    // Simulate an old self-revocation with a profile timestamp newer than the solo
+    // epoch, as after an edit on the previous version or remote clock skew.
+    let solo = crate::circle::CircleManager::create(&guest.identity, guest.local_profile()).unwrap();
     tokio::time::sleep(Duration::from_millis(25)).await;
+    guest.set_user_display_name("Renamed".into()).await.unwrap();
     {
         let mut guard = guest.circle.write().unwrap();
-        let solo = crate::circle::CircleManager::create(&guest.identity, guest.local_profile()).unwrap();
         guest.storage.save_circle_snapshot(solo.snapshot()).unwrap();
         *guard = Some(solo);
+    }
+    if create_first {
+        let mine = guest.create_team_circle(CreateTeamCircleParams {
+            name: "Mine".into(), ..Default::default()
+        }).unwrap();
+        let distinct = guest.user_identity().user_id;
+        assert_ne!(distinct, host.user_identity().user_id);
+        guest.leave_team_circle(mine.team_circle_id, true).await.unwrap();
+        guest.set_user_display_name("Guest name".into()).await.unwrap();
+        assert_eq!(guest.user_identity().user_id, distinct);
     }
     let team = host.create_team_circle(CreateTeamCircleParams {
         name: "Shared".into(), ..Default::default()
@@ -136,6 +157,9 @@ async fn old_solo_installation_can_join_as_a_separate_person() {
     assert_eq!(joined.members.len(), 2);
     assert_eq!(joined.local_role, unisync_protocol::TeamRole::Member);
     assert_ne!(guest.user_identity().user_id, host.user_identity().user_id);
+    if create_first {
+        assert_eq!(guest.user_identity().display_name, "Guest name");
+    }
     host.shutdown();
     guest.shutdown();
 }

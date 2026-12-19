@@ -733,9 +733,41 @@ mod tests {
         }).await.unwrap();
         assert!(guest.list_team_circles().unwrap().is_empty());
         assert!(host.respond_team_join_in(incoming.request_id, Some(target.team_circle_id)).is_err());
+        assert!(host.create_circle_for_team_join(incoming.request_id, "Too late".into()).await.is_err());
+        assert_eq!(host.list_team_circles().unwrap().len(), 1);
         assert_eq!(host.list_team_circles().unwrap()[0].members.len(), 1);
         assert_eq!(host.active_members().len(), 1);
         assert_eq!(guest.active_members().len(), 1);
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn new_circle_and_first_guest_are_committed_together() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let host = start(a.path(), "Host", PlatformKind::Windows).await;
+        let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
+        observe(&guest, &host);
+        guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let incoming = host.pending_team_nearby_joins().pop().unwrap();
+        assert!(host.create_circle_for_team_join(incoming.request_id, " ".into()).await.is_err());
+        assert!(host.list_team_circles().unwrap().is_empty());
+        let id = host.create_circle_for_team_join(incoming.request_id, "Our circle".into()).await.unwrap();
+        assert!(host.create_circle_for_team_join(incoming.request_id, "Duplicate".into()).await.is_err());
+        let circles = host.list_team_circles().unwrap();
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0].members.len(), 2);
+        assert_eq!(circles[0].team_circle_id, id);
+        assert_eq!(circles[0].ttl_mode, unisync_protocol::TeamTtlMode::Persistent);
+        timeout(Duration::from_secs(5), async {
+            while guest.list_team_circles().unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(guest.list_team_circles().unwrap()[0].team_circle_id, id);
+        assert_eq!(guest.active_members().len(), 1);
+        assert_eq!(host.active_members().len(), 1);
         guest.shutdown();
         host.shutdown();
     }

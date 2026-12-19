@@ -526,7 +526,8 @@ function VisibleQuickShelf({
       for (const item of bundle.items) {
         if (item.is_dismissed) continue;
         if (q) {
-          const hay = [item.preview_text, item.file_name, bundle.sender_display_name, bundle.team_circle_name]
+          const concealed = item.marked_sensitive && !revealedTeamIds[item.team_item_id];
+          const hay = [!concealed && item.preview_text, !concealed && item.file_name, bundle.sender_display_name, bundle.team_circle_name]
             .filter(Boolean)
             .join(" ")
             .toLowerCase();
@@ -536,7 +537,7 @@ function VisibleQuickShelf({
       }
     }
     return out;
-  }, [activeTab, teamBundles, query]);
+  }, [activeTab, teamBundles, query, revealedTeamIds]);
 
   // Cards for All / Device Tab / Pinned (CD-14: active unexpired 2FA auto-pins to Slot 1!)
   const visiblePersonalCards = useMemo(() => {
@@ -941,6 +942,10 @@ function VisibleQuickShelf({
 
   const copyTeamInboxItem = useCallback(
     (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+      if (item.marked_sensitive && !revealedTeamIds[item.team_item_id]) {
+        showToast("Reveal this item before copying it");
+        return;
+      }
       const payload = resolveTeamCopyPayload(item, explicitCopyValue);
       if (!payload) {
         showToast(
@@ -955,7 +960,7 @@ function VisibleQuickShelf({
         () => showToast("Couldn't copy team clip"),
       );
     },
-    [showToast],
+    [revealedTeamIds, showToast],
   );
 
   const openClipContextMenuForPointer = useCallback(
@@ -1409,7 +1414,7 @@ function VisibleQuickShelf({
           copyTeamInboxItem(item, entry.meta?.copyValue);
           break;
         case "team-save":
-          if (!item.promoted_paste_id) {
+          if (!item.promoted_paste_id && (!item.marked_sensitive || resolvedTeamMenu.revealed)) {
             const targetSpace: SpaceId | null = spacesEnabled
               ? effectiveSpace === "work"
                 ? "work"
@@ -2824,6 +2829,7 @@ function VisibleQuickShelf({
                         type="button"
                         className="btn xs cyan"
                         style={{ height: 18, fontSize: 9, padding: "0 5px" }}
+                        disabled={isShieldedPreview || Boolean(item.promoted_paste_id)}
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
                             e.stopPropagation();

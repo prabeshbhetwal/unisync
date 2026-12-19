@@ -108,7 +108,7 @@ export function TeamsArea({ circles, activeCircleId, offers, onSelectCircle, onO
               {member.devices.map(device => (
                 <div className="setting-row" key={device.device_id}>
                   <span>{device.device_name} · {device.platform} · {device.is_self ? "This device" : device.online ? "Online" : "Offline"}</span>
-                  {!device.is_self && member.devices.length > 1 && (member.is_self || (manage && member.role === "member")) && (
+                  {!device.is_self && member.devices.length > 1 && (host || (manage && member.role === "member")) && (
                     <button type="button" className="btn xs" disabled={busy}
                       onClick={() => confirm === device.device_id ? void remove(member.user_id, device.device_id) : setConfirm(device.device_id)}>
                       {confirm === device.device_id ? "Confirm removal" : "Remove device"}

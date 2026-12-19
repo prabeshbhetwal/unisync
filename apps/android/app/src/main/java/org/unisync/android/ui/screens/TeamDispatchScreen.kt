@@ -69,6 +69,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -2365,11 +2366,16 @@ fun TeamDispatchScreen(
     }
 
     val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    var loadedVersion by remember(controller) { mutableStateOf<Long?>(null) }
     // Keep the reviewed draft stable through Undo. Native dispatch re-reads the
     // exact clip versions, safety findings and device roster before it sends.
     LaunchedEffect(controller, lifecycle, stateVersion, pending != null, submitting) {
-        if (lifecycle == Lifecycle.State.RESUMED && pending == null && !submitting) {
+        if (lifecycle != Lifecycle.State.RESUMED) {
+            loadedVersion = null
+        } else if (pending == null && !submitting && loadedVersion != stateVersion) {
+            val revision = stateVersion
             controller.loadInitial(initialIds)
+            if (isActive) loadedVersion = revision
         }
     }
 

@@ -193,6 +193,7 @@ export function TeamInbox({
   );
 
   const handleCopyItem = useCallback(async (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+    if (item.marked_sensitive && !revealedIds[item.team_item_id]) return;
     const payload = resolveTeamCopyPayload(item, explicitCopyValue);
     if (!payload) {
       notify(
@@ -213,10 +214,10 @@ export function TeamInbox({
         notify("Couldn't copy item", String(err));
       }
     }
-  }, [notify]);
+  }, [notify, revealedIds]);
 
   const handlePromote = useCallback(async (item: TeamInboxItemDto) => {
-    if (item.promoted_paste_id || busyId) return;
+    if (item.promoted_paste_id || busyId || (item.marked_sensitive && !revealedIds[item.team_item_id])) return;
     setBusyId(item.team_item_id);
     try {
       await api.promoteTeamItem(item.team_item_id, spacesEnabled ? defaultPromoteSpace : null);
@@ -231,10 +232,10 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, spacesEnabled]);
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, spacesEnabled]);
 
   const handleSaveBundleAll = useCallback(async (bundle: TeamInboxBundleDto) => {
-    if (busyId) return;
+    if (busyId || bundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id])) return;
     setBusyId(bundle.dispatch_id);
     try {
       const unpromoted = bundle.items.filter(it => !it.promoted_paste_id);
@@ -249,7 +250,7 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, spacesEnabled]);
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, spacesEnabled]);
 
   const handleDismiss = useCallback(async (item: TeamInboxItemDto) => {
     if (busyId) return;

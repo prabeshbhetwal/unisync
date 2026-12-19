@@ -2404,6 +2404,7 @@ struct TeamDispatchView: View {
     @StateObject private var viewModel: TeamDispatchViewModel
     @AppStorage("teams.undoSeconds") private var undoSeconds = 10
     @State private var pendingSend: (@MainActor () async -> Void)?
+    @State private var deferredPoolRefresh = false
     @State private var countdown: Task<Void, Never>?
     @State private var remaining = 0
     @State private var confirming = false
@@ -2641,10 +2642,20 @@ struct TeamDispatchView: View {
         .task(id: poolRevision) {
             // Keep the reviewed draft in place. Native dispatch checks current
             // versions, safety findings and the roster when the timer ends.
-            if pendingSend == nil { await viewModel.refreshAll() }
+            deferredPoolRefresh = pendingSend != nil
+            if !deferredPoolRefresh { await viewModel.refreshAll() }
+        }
+        .onChange(of: pendingSend == nil) { _, finished in
+            if finished && deferredPoolRefresh && scenePhase == .active {
+                deferredPoolRefresh = false
+                Task { await viewModel.refreshAll() }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await viewModel.refreshAll() } }
+            if phase == .active {
+                deferredPoolRefresh = false
+                Task { await viewModel.refreshAll() }
+            }
             else { cancelPending() }
         }
         .task(id: "\(viewModel.activeTab.rawValue)-\(viewModel.hasActiveReceipts)") {
