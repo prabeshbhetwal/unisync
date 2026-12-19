@@ -353,6 +353,14 @@ pub(crate) async fn handle(
     op: &str,
     mut args: Value,
 ) -> Result<Value, String> {
+    if op == "cancelRequest" {
+        let rid = Uuid::parse_str(string(&args, "requestId")?).map_err(|_| INVALID)?;
+        if !engine.pending_team_nearby_joins().iter().any(|p| !p.incoming && p.request_id == rid) {
+            return Err("This join request has ended.".into());
+        }
+        engine.respond_team_nearby_join(rid, false).map_err(failure)?;
+        return Ok(json!({}));
+    }
     if op == "respond" && args.get("chooseCircle").and_then(Value::as_bool) == Some(true) {
         let rid = Uuid::parse_str(string(&args, "requestId")?).map_err(|_| INVALID)?;
         let request = engine.pending_team_nearby_joins().into_iter().find(|p|

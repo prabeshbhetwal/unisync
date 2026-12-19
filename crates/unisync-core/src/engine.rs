@@ -2407,7 +2407,20 @@ impl UniSyncEngine {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
         };
-        let decision = if team_only { CaptureDecision::CaptureLocalOnly } else { decision };
+        if team_only {
+            // This is an explicit attachment selection, not a clipboard capture.
+            // Give it its own ID without deduplication, clipboard events, or a
+            // replica revision that can later be replayed to personal peers.
+            let space = self.resolve_space_for_capture(&rec).space;
+            let inserted = self.storage.insert_paste_inner(
+                &rec, &bundle.local_refs, &extra, false, SharingScope::Local, &[], None,
+                self.otp_config().dedup_window_secs, Some((space, false)),
+            )?;
+            return Ok(match inserted {
+                InsertOutcome::Inserted(saved) => Some(saved),
+                _ => None,
+            });
+        }
         self.commit_and_broadcast_local_with_index(rec, &bundle.local_refs, &extra, decision)
             .await
     }

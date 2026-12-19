@@ -715,6 +715,16 @@ mod tests {
         let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
         observe(&guest, &host);
         let request = guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let target = host.create_team_circle(crate::CreateTeamCircleParams {
+            name: "Shared".into(), ..Default::default()
+        }).unwrap();
+        let incoming = host.pending_team_nearby_joins().pop().unwrap();
+        assert!(incoming.incoming);
+        assert_eq!(incoming.verification_code, request.verification_code);
+        assert!(guest.respond_team_nearby_join(request.request_id, true).is_err());
+        observe(&guest, &host);
+        assert!(guest.ask_to_join_team(host.device_id()).await.is_err());
+        assert_eq!(host.pending_team_nearby_joins().len(), 1);
         guest.respond_team_nearby_join(request.request_id, false).unwrap();
         timeout(Duration::from_secs(5), async {
             while !guest.pending_team_nearby_joins().is_empty() || !host.pending_team_nearby_joins().is_empty() {
@@ -722,6 +732,8 @@ mod tests {
             }
         }).await.unwrap();
         assert!(guest.list_team_circles().unwrap().is_empty());
+        assert!(host.respond_team_join_in(incoming.request_id, Some(target.team_circle_id)).is_err());
+        assert_eq!(host.list_team_circles().unwrap()[0].members.len(), 1);
         assert_eq!(host.active_members().len(), 1);
         assert_eq!(guest.active_members().len(), 1);
         guest.shutdown();

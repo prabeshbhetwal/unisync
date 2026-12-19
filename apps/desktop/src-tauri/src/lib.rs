@@ -3292,9 +3292,16 @@ async fn stage_team_files(
     if paths.is_empty() || paths.len() > unisync_protocol::MAX_TEAM_DISPATCH_ITEMS {
         return Err("Choose at least one file within the sharing limit.".into());
     }
+    let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+    let mut unique = std::collections::HashSet::new();
+    for path in &paths {
+        if !path.is_absolute() || !path.exists() || !unique.insert(path) {
+            return Err("Choose available files or folders only once.".into());
+        }
+    }
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
-        let record = state.engine.stage_team_file(PathBuf::from(path)).await
+        let record = state.engine.stage_team_file(path).await
             .map_err(|_| "Could not prepare this file. Check access and try again.")?
             .ok_or("File unavailable or already added. Select it from your clipboard.")?;
         items.push(state.record_to_dto(&record));

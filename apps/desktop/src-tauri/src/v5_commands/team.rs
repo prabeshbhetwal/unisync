@@ -448,10 +448,16 @@ pub fn respond_team_nearby_join(
     request_id: String,
     approve: bool,
     team_circle_id: Option<String>,
+    verification_code: Option<String>,
 ) -> Result<(), String> {
     let uuid = Uuid::parse_str(request_id.trim()).map_err(|e| e.to_string())?;
+    if approve && !state.engine.pending_team_nearby_joins().iter().any(|p|
+        p.incoming && p.request_id == uuid && verification_code.as_deref() == Some(&p.verification_code)
+    ) {
+        return Err("The request changed. Compare the codes again.".into());
+    }
     if let Some(id) = team_circle_id.filter(|_| approve) {
-        let id = TeamCircleId::from_hex(&id).map_err(|_| "Invalid circle")?;
+        let id = TeamCircleId::from_hex(id.trim()).map_err(|_| "Invalid circle")?;
         state.engine.respond_team_join_in(uuid, Some(id))
     } else {
         state.engine.respond_team_nearby_join(uuid, approve)
