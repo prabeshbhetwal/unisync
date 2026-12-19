@@ -2402,6 +2402,67 @@ struct TeamDispatchView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: TeamDispatchViewModel
+    @AppStorage("teams.undoSeconds") private var undoSeconds = 10
+    @State private var pendingSend: (@MainActor () async -> Void)?
+    @State private var countdown: Task<Void, Never>?
+    @State private var remaining = 0
+    @State private var confirming = false
+
+    private func cancelPending() {
+        countdown?.cancel()
+        countdown = nil
+        pendingSend = nil
+        remaining = 0
+        confirming = false
+    }
+
+    private func reviewSend(retry: Bool = false, _ send: @escaping @MainActor () async -> Void) {
+        guard pendingSend == nil, scenePhase == .active else { return }
+        let team = viewModel.activeTeam
+        let user = viewModel.localUserID
+        let device = viewModel.localDeviceID
+        let clips = viewModel.clips
+        let selected = viewModel.activeCandidateIDs
+        let overrides = viewModel.overriddenSecretIDs
+        let routes = viewModel.splitRoutes
+        let targets = viewModel.sendSelectedDevicesByUser
+        let splitTargets = viewModel.splitSelectedDevicesByUser
+        let pins = viewModel.splitDeviceOnlyRoutes
+        let note = viewModel.sendNote
+        let notes = viewModel.splitNotesByUser
+        pendingSend = {
+            guard viewModel.activeTeam == team, viewModel.localUserID == user, viewModel.localDeviceID == device,
+                  viewModel.clips == clips, viewModel.activeCandidateIDs == selected, viewModel.overriddenSecretIDs == overrides,
+                  viewModel.splitRoutes == routes, viewModel.splitDeviceOnlyRoutes == pins,
+                  viewModel.sendSelectedDevicesByUser == targets, viewModel.splitSelectedDevicesByUser == splitTargets,
+                  viewModel.sendNote == note, viewModel.splitNotesByUser == notes else {
+                viewModel.errorMessage = "Selection changed. Review your items and recipients again."
+                return
+            }
+            await send()
+        }
+        if retry || !overrides.isEmpty || !note.isEmpty || notes.values.contains(where: { !$0.isEmpty }) {
+            confirming = true
+        } else {
+            startCountdown()
+        }
+    }
+
+    private func startCountdown() {
+        guard pendingSend != nil, countdown == nil else { return }
+        remaining = [5, 10, 15].contains(undoSeconds) ? undoSeconds : 10
+        countdown = Task { @MainActor in
+            while remaining > 0 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled else { return }
+                remaining -= 1
+            }
+            guard !Task.isCancelled, scenePhase == .active, let send = pendingSend else { return }
+            pendingSend = nil
+            countdown = nil
+            await send()
+        }
+    }
 
     // Watch clip metadata without keeping another copy of clipboard contents.
     private struct PoolRevision: Equatable {
@@ -2447,6 +2508,12 @@ struct TeamDispatchView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 headerAndModeCard
+                Picker("Undo send", selection: $undoSeconds) {
+                    ForEach([5, 10, 15], id: \.self) { seconds in
+                        Text("Undo · \(seconds)s").tag(seconds)
+                    }
+                }
+                .pickerStyle(.segmented)
 
                 if let error = viewModel.errorMessage {
                     bannerCard(
@@ -2520,6 +2587,24 @@ struct TeamDispatchView: View {
             .padding(.vertical, 12)
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+        .disabled(pendingSend != nil)
+        .safeAreaInset(edge: .bottom) {
+            if remaining > 0 {
+                HStack {
+                    Text("Sending in \(remaining) seconds")
+                    Spacer()
+                    Button("Undo", role: .cancel) { cancelPending() }
+                }
+                .padding()
+                .background(.regularMaterial)
+            }
+        }
+        .alert("Check before sharing", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) { cancelPending() }
+            Button("Confirm send") { startCountdown() }
+        } message: {
+            Text("Check the recipients and any codes, keys or private details before sending.")
+        }
         .refreshable {
             await viewModel.refreshAll()
         }
@@ -2528,6 +2613,7 @@ struct TeamDispatchView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await viewModel.refreshAll() } }
+            else { cancelPending() }
         }
         .task(id: "\(viewModel.activeTab.rawValue)-\(viewModel.hasActiveReceipts)") {
             guard viewModel.activeTab == .receipts && viewModel.hasActiveReceipts else { return }
@@ -2576,6 +2662,7 @@ struct TeamDispatchView: View {
             }
         }
         .onDisappear {
+            cancelPending()
             viewModel.cancelPendingConfirmations()
         }
         .sheet(isPresented: $viewModel.showingPoolPicker) {
@@ -3206,7 +3293,7 @@ struct TeamDispatchView: View {
                 }
 
                 Button {
-                    Task { await viewModel.executeTeamSend() }
+                    reviewSend { await viewModel.executeTeamSend() }
                 } label: {
                     if viewModel.sending {
                         HStack(spacing: 8) {
@@ -3665,7 +3752,7 @@ struct TeamDispatchView: View {
                     .disabled(!viewModel.hasSplitAssignments || viewModel.sending)
 
                     Button {
-                        Task { await viewModel.executeSplitRoute() }
+                        reviewSend { await viewModel.executeSplitRoute() }
                     } label: {
                         if viewModel.sending {
                             HStack(spacing: 8) {
@@ -3887,7 +3974,7 @@ struct TeamDispatchView: View {
 
                 if dv.retryable {
                     Button {
-                        Task { await viewModel.retryDispatch(dv.dispatchID, ttlSecs: batchTTLSecs) }
+                        reviewSend(retry: true) { await viewModel.retryDispatch(dv.dispatchID, ttlSecs: batchTTLSecs) }
                     } label: {
                         if isRetrying {
                             ProgressView().controlSize(.mini)
@@ -4057,7 +4144,7 @@ struct TeamDispatchView: View {
 
                 if entry.retryable && entry.isOutgoing {
                     Button {
-                        Task { await viewModel.retryDispatch(entry.dispatchID) }
+                        reviewSend(retry: true) { await viewModel.retryDispatch(entry.dispatchID) }
                     } label: {
                         if isRetrying {
                             ProgressView().controlSize(.mini)

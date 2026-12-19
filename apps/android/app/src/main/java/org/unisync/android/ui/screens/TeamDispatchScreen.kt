@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -2278,6 +2280,69 @@ fun TeamDispatchScreen(
     val c = UniSyncTheme.colors
 
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val context = LocalContext.current
+    val preferences = remember(context) { context.getSharedPreferences("team_sharing", android.content.Context.MODE_PRIVATE) }
+    val choices = listOf(5, 10, 15)
+    var undoSeconds by remember { mutableStateOf(preferences.getInt("undo_seconds", 10).takeIf { it in choices } ?: 10) }
+    var pending by remember(controller) { mutableStateOf<(suspend () -> Unit)?>(null) }
+    var remaining by remember(controller) { mutableStateOf(0) }
+    var confirming by remember(controller) { mutableStateOf(false) }
+
+    fun cancelPending() {
+        pending = null
+        remaining = 0
+        confirming = false
+    }
+    fun reviewSend(retry: Boolean = false, action: suspend () -> Unit) {
+        if (pending != null || lifecycle != Lifecycle.State.RESUMED) return
+        val reviewed = controller.state
+        confirming = retry || reviewed.overriddenClipIds.isNotEmpty() || reviewed.sendNote.isNotBlank()
+            || reviewed.splitNotesByMember.values.any { it.isNotBlank() }
+        remaining = if (confirming) 0 else undoSeconds
+        pending = {
+            val live = controller.state
+            if (live.activeTeam != reviewed.activeTeam || live.localUserId != reviewed.localUserId ||
+                live.localDeviceId != reviewed.localDeviceId || live.selectedSendClipIds != reviewed.selectedSendClipIds ||
+                live.sendScope != reviewed.sendScope || live.sendOnlineOnly != reviewed.sendOnlineOnly ||
+                live.selectedDevicesByMember != reviewed.selectedDevicesByMember ||
+                live.sendSelectedMemberIds != reviewed.sendSelectedMemberIds ||
+                live.splitRoutesByClip != reviewed.splitRoutesByClip ||
+                live.splitDeviceOnlyRoutes != reviewed.splitDeviceOnlyRoutes ||
+                live.splitNotesByMember != reviewed.splitNotesByMember || live.sendNote != reviewed.sendNote ||
+                live.overriddenClipIds != reviewed.overriddenClipIds || live.targetSpace != reviewed.targetSpace ||
+                live.shieldPolicy != reviewed.shieldPolicy || live.ttlSecs != reviewed.ttlSecs) {
+                actions.message("Selection changed. Review your items and recipients again.")
+            } else action()
+        }
+    }
+    LaunchedEffect(lifecycle, pending, confirming) {
+        if (lifecycle != Lifecycle.State.RESUMED) {
+            cancelPending()
+            return@LaunchedEffect
+        }
+        val action = pending ?: return@LaunchedEffect
+        if (confirming) return@LaunchedEffect
+        while (remaining > 0) {
+            delay(1_000L)
+            remaining--
+        }
+        if (pending !== action) return@LaunchedEffect
+        cancelPending()
+        scope.launch { action() }
+    }
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { cancelPending() },
+            title = { Text(if (confirming) "Check before sharing" else "Sending in $remaining seconds") },
+            text = { Text(if (confirming) "Check the recipients and any codes, keys or private details before sending."
+                else "Nothing has been sent yet.") },
+            dismissButton = { TextButton(onClick = { cancelPending() }) { Text(if (confirming) "Cancel" else "Undo") } },
+            confirmButton = {
+                if (confirming) TextButton(onClick = { remaining = undoSeconds; confirming = false }) { Text("Confirm send") }
+            }
+        )
+    }
+
     val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     LaunchedEffect(controller, lifecycle, stateVersion) {
         if (lifecycle == Lifecycle.State.RESUMED) {
@@ -2395,6 +2460,17 @@ fun TeamDispatchScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
     ) {
+        item(key = "send-delay") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Undo send", modifier = Modifier.weight(1f))
+                choices.forEach { seconds ->
+                    TextButton(onClick = {
+                        undoSeconds = seconds
+                        preferences.edit().putInt("undo_seconds", seconds).apply()
+                    }) { Text(if (undoSeconds == seconds) "✓ ${seconds}s" else "${seconds}s") }
+                }
+            }
+        }
         // 1. Team Circle Selector Header Card (Single-Circle Lock)
         item(key = "team-header") {
             TeamCircleSelectorCard(
@@ -2711,7 +2787,7 @@ fun TeamDispatchScreen(
                                 },
                                 onNoteChange = { note -> controller.updateState { it.copy(sendNote = note) } },
                                 onSend = {
-                                    scope.launch {
+                                    reviewSend {
                                         val result = controller.submitTeamSend(sendValidation.reviewVersions)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -2820,7 +2896,7 @@ fun TeamDispatchScreen(
                                 routableCount = routableClips.size,
                                 onClearRoutes = { controller.clearRoutes() },
                                 onBeamAll = {
-                                    scope.launch {
+                                    reviewSend {
                                         val result = controller.submitSplitRoute(splitValidation.reviewVersions)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -2874,7 +2950,7 @@ fun TeamDispatchScreen(
                                     }
                                 },
                                 onRetry = { dv ->
-                                    scope.launch {
+                                    reviewSend(retry = true) {
                                         val result = controller.retryDispatch(dv.dispatchId, activeBatch.ttlSecs)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -2964,7 +3040,7 @@ fun TeamDispatchScreen(
                                     }
                                 },
                                 onRetry = {
-                                    scope.launch {
+                                    reviewSend(retry = true) {
                                         val result = controller.retryDispatch(entry.dispatchId)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
