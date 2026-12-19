@@ -2407,6 +2407,7 @@ struct TeamDispatchView: View {
     @State private var countdown: Task<Void, Never>?
     @State private var remaining = 0
     @State private var confirming = false
+    @State private var reviewTitle = ""
 
     private func cancelPending() {
         countdown?.cancel()
@@ -2417,7 +2418,16 @@ struct TeamDispatchView: View {
     }
 
     private func reviewSend(retry: Bool = false, _ send: @escaping @MainActor () async -> Void) {
-        guard pendingSend == nil, scenePhase == .active else { return }
+        guard pendingSend == nil, scenePhase == .active, !viewModel.loadingWorkspace,
+              !viewModel.sending, viewModel.retryingDispatchIDs.isEmpty else { return }
+        let tab = viewModel.activeTab
+        let scope = viewModel.sendRoutingScope
+        let onlineOnly = viewModel.sendOnlineOnly
+        let expiry = viewModel.ttlOption
+        let policy = viewModel.shieldPolicy
+        let space = viewModel.targetSpace
+        let screened = viewModel.screenedItemIDs
+        let findings = viewModel.verdictsByItemID
         let team = viewModel.activeTeam
         let user = viewModel.localUserID
         let device = viewModel.localDeviceID
@@ -2431,7 +2441,11 @@ struct TeamDispatchView: View {
         let note = viewModel.sendNote
         let notes = viewModel.splitNotesByUser
         pendingSend = {
-            guard viewModel.activeTeam == team, viewModel.localUserID == user, viewModel.localDeviceID == device,
+            guard !viewModel.loadingWorkspace, viewModel.activeTab == tab,
+                  viewModel.sendRoutingScope == scope, viewModel.sendOnlineOnly == onlineOnly,
+                  viewModel.ttlOption == expiry, viewModel.shieldPolicy == policy, viewModel.targetSpace == space,
+                  retry || (!viewModel.screeningShield && viewModel.screenedItemIDs == screened && viewModel.verdictsByItemID == findings),
+                  viewModel.activeTeam == team, viewModel.localUserID == user, viewModel.localDeviceID == device,
                   viewModel.clips == clips, viewModel.activeCandidateIDs == selected, viewModel.overriddenSecretIDs == overrides,
                   viewModel.splitRoutes == routes, viewModel.splitDeviceOnlyRoutes == pins,
                   viewModel.sendSelectedDevicesByUser == targets, viewModel.splitSelectedDevicesByUser == splitTargets,
@@ -2441,15 +2455,21 @@ struct TeamDispatchView: View {
             }
             await send()
         }
-        if retry || !overrides.isEmpty || !note.isEmpty || notes.values.contains(where: { !$0.isEmpty }) {
-            confirming = true
+        // A short preview can omit a key. Confirm all sends, including retries.
+        let name = team?.name ?? "this circle"
+        if retry {
+            reviewTitle = "Retry for the original recipient?"
+        } else if tab == .teamSend && scope == .wholeTeam {
+            reviewTitle = onlineOnly ? "Send to everyone online in \(name)?" : "Send to everyone in \(name)?"
         } else {
-            startCountdown()
+            reviewTitle = "Send to the selected recipients in \(name)?"
         }
+        confirming = true
     }
 
     private func startCountdown() {
         guard pendingSend != nil, countdown == nil else { return }
+        confirming = false
         remaining = [5, 10, 15].contains(undoSeconds) ? undoSeconds : 10
         countdown = Task { @MainActor in
             while remaining > 0 {
@@ -2457,7 +2477,11 @@ struct TeamDispatchView: View {
                 guard !Task.isCancelled else { return }
                 remaining -= 1
             }
-            guard !Task.isCancelled, scenePhase == .active, let send = pendingSend else { return }
+            guard !Task.isCancelled else { return }
+            guard scenePhase == .active, let send = pendingSend else {
+                cancelPending()
+                return
+            }
             pendingSend = nil
             countdown = nil
             await send()
@@ -2589,7 +2613,19 @@ struct TeamDispatchView: View {
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .disabled(pendingSend != nil)
         .safeAreaInset(edge: .bottom) {
-            if remaining > 0 {
+            if confirming {
+                VStack(spacing: 8) {
+                    Text(reviewTitle).font(.headline)
+                    Text("Check for codes, keys or private details before sending.").font(.footnote)
+                    HStack {
+                        Button("Cancel", role: .cancel) { cancelPending() }
+                        Spacer()
+                        Button("Confirm send") { startCountdown() }.buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding()
+                .background(.regularMaterial)
+            } else if remaining > 0 {
                 HStack {
                     Text("Sending in \(remaining) seconds")
                     Spacer()
@@ -2599,17 +2635,13 @@ struct TeamDispatchView: View {
                 .background(.regularMaterial)
             }
         }
-        .alert("Check before sharing", isPresented: $confirming) {
-            Button("Cancel", role: .cancel) { cancelPending() }
-            Button("Confirm send") { startCountdown() }
-        } message: {
-            Text("Check the recipients and any codes, keys or private details before sending.")
-        }
         .refreshable {
-            await viewModel.refreshAll()
+            if pendingSend == nil { await viewModel.refreshAll() }
         }
         .task(id: poolRevision) {
-            await viewModel.refreshAll()
+            // Keep the reviewed draft in place. Native dispatch checks current
+            // versions, safety findings and the roster when the timer ends.
+            if pendingSend == nil { await viewModel.refreshAll() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await viewModel.refreshAll() } }
@@ -3791,7 +3823,7 @@ struct TeamDispatchView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Live BLAKE3 Receipt Matrix")
+                        Text("Delivery status")
                             .font(.headline)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                         Text("Independent push-only offers · zero cross-recipient leakage")
@@ -3838,7 +3870,7 @@ struct TeamDispatchView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             UniSyncPill(
-                                text: "TTL \(TeamDispatchTTLOption.label(forSeconds: batch.ttlSecs))",
+                                text: "Keep for \(TeamDispatchTTLOption.label(forSeconds: batch.ttlSecs))",
                                 variant: .neutral
                             )
                             Spacer()
@@ -4308,7 +4340,7 @@ struct TeamDispatchView: View {
 
     private var activeOverridesStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("ACTIVE SECRET OVERRIDES (15m EPHEMERAL TTL)")
+            Text("PRIVATE ITEMS · EXPIRE IN 15 MINUTES")
                 .font(.system(.caption2, design: .monospaced).weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
 
@@ -4556,7 +4588,7 @@ struct TeamDispatchView: View {
                 .foregroundStyle(UniSyncTokens.color("signal.team", effectiveScheme))
             }
         case .acceptedVerified:
-            let blakeSuffix = blake3Receipt.map { " · BLAKE3 \(String($0.prefix(12)))…" } ?? ""
+            let blakeSuffix = blake3Receipt == nil ? "" : " · Verified"
             Label("Accepted \(acceptedItemCount)/\(itemCount)\(blakeSuffix)", systemImage: state.symbol)
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))

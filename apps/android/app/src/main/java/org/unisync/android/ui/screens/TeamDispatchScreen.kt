@@ -2240,7 +2240,7 @@ internal class TeamDispatchController(
     }
 
     suspend fun retryDispatch(dispatchId: String, ttlSecs: Long? = null): Result<RetryDispatchResult> {
-        if (dispatchId in state.retryingDispatchIds) {
+        if (state.loading || state.dispatching || dispatchId in state.retryingDispatchIds) {
             return Result.failure(IllegalStateException("Retry already in progress."))
         }
         state = state.copy(retryingDispatchIds = state.retryingDispatchIds + dispatchId)
@@ -2280,6 +2280,7 @@ fun TeamDispatchScreen(
     val c = UniSyncTheme.colors
 
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val owner = LocalLifecycleOwner.current
     val context = LocalContext.current
     val preferences = remember(context) { context.getSharedPreferences("team_sharing", android.content.Context.MODE_PRIVATE) }
     val choices = listOf(5, 10, 15)
@@ -2287,6 +2288,8 @@ fun TeamDispatchScreen(
     var pending by remember(controller) { mutableStateOf<(suspend () -> Unit)?>(null) }
     var remaining by remember(controller) { mutableStateOf(0) }
     var confirming by remember(controller) { mutableStateOf(false) }
+    var reviewTitle by remember(controller) { mutableStateOf("") }
+    var submitting by remember(controller) { mutableStateOf(false) }
 
     fun cancelPending() {
         pending = null
@@ -2294,14 +2297,25 @@ fun TeamDispatchScreen(
         confirming = false
     }
     fun reviewSend(retry: Boolean = false, action: suspend () -> Unit) {
-        if (pending != null || lifecycle != Lifecycle.State.RESUMED) return
         val reviewed = controller.state
-        confirming = retry || reviewed.overriddenClipIds.isNotEmpty() || reviewed.sendNote.isNotBlank()
-            || reviewed.splitNotesByMember.values.any { it.isNotBlank() }
-        remaining = if (confirming) 0 else undoSeconds
+        if (pending != null || submitting || reviewed.loading || reviewed.dispatching ||
+            owner.lifecycle.currentState != Lifecycle.State.RESUMED) return
+        // Mobile previews can be truncated. Confirm every send, including unclassified codes.
+        val name = reviewed.activeTeam?.name ?: "this circle"
+        reviewTitle = when {
+            retry -> "Retry for the original recipient?"
+            reviewed.mode == DispatchMode.TEAM_SEND && reviewed.sendScope == TeamSendScope.ENTIRE_TEAM ->
+                if (reviewed.sendOnlineOnly) "Send to everyone online in $name?" else "Send to everyone in $name?"
+            else -> "Send to the selected recipients in $name?"
+        }
+        confirming = true
+        remaining = 0
         pending = {
             val live = controller.state
-            if (live.activeTeam != reviewed.activeTeam || live.localUserId != reviewed.localUserId ||
+            if (live.loading || live.dispatching || live.mode != reviewed.mode ||
+                (!retry && (live.screening || live.screenResult != reviewed.screenResult ||
+                    live.clips != reviewed.clips)) ||
+                live.activeTeam != reviewed.activeTeam || live.localUserId != reviewed.localUserId ||
                 live.localDeviceId != reviewed.localDeviceId || live.selectedSendClipIds != reviewed.selectedSendClipIds ||
                 live.sendScope != reviewed.sendScope || live.sendOnlineOnly != reviewed.sendOnlineOnly ||
                 live.selectedDevicesByMember != reviewed.selectedDevicesByMember ||
@@ -2327,13 +2341,20 @@ fun TeamDispatchScreen(
             remaining--
         }
         if (pending !== action) return@LaunchedEffect
+        submitting = true
         cancelPending()
-        scope.launch { action() }
+        scope.launch {
+            try {
+                if (owner.lifecycle.currentState == Lifecycle.State.RESUMED) action()
+            } finally {
+                submitting = false
+            }
+        }
     }
     if (pending != null) {
         AlertDialog(
             onDismissRequest = { cancelPending() },
-            title = { Text(if (confirming) "Check before sharing" else "Sending in $remaining seconds") },
+            title = { Text(if (confirming) reviewTitle else "Sending in $remaining seconds") },
             text = { Text(if (confirming) "Check the recipients and any codes, keys or private details before sending."
                 else "Nothing has been sent yet.") },
             dismissButton = { TextButton(onClick = { cancelPending() }) { Text(if (confirming) "Cancel" else "Undo") } },
@@ -2344,9 +2365,11 @@ fun TeamDispatchScreen(
     }
 
     val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
-    LaunchedEffect(controller, lifecycle, stateVersion) {
-        if (lifecycle == Lifecycle.State.RESUMED) {
-            scope.launch { controller.loadInitial(initialIds) }
+    // Keep the reviewed draft stable through Undo. Native dispatch re-reads the
+    // exact clip versions, safety findings and device roster before it sends.
+    LaunchedEffect(controller, lifecycle, stateVersion, pending != null, submitting) {
+        if (lifecycle == Lifecycle.State.RESUMED && pending == null && !submitting) {
+            controller.loadInitial(initialIds)
         }
     }
 
@@ -3386,16 +3409,16 @@ private fun ShieldPolicyAndTtlCard(
                 }
             }
 
-            // Dispatch TTL Presets (Forced to 15m Ephemeral when any override is active!)
+            // Keep items for Presets (Forced to 15m Ephemeral when any override is active!)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Dispatch TTL", style = UniSyncCaption, color = c.text.tertiary)
+                    Text("Keep items for", style = UniSyncCaption, color = c.text.tertiary)
                     if (hasOverrides) {
-                        UniSyncPill("Locked ≤ 15m (Secret Override)", style = PillStyle.WARNING, uppercase = false)
+                        UniSyncPill("Private items expire in 15 minutes", style = PillStyle.WARNING, uppercase = false)
                     }
                 }
                 FlowRow(
@@ -4291,12 +4314,12 @@ private fun ReceiptsOverviewCard(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        "BLAKE3 Receipt Matrix",
+                        "Delivery status",
                         style = MaterialTheme.typography.titleMedium,
                         color = c.text.primary
                     )
                     Text(
-                        "Per-recipient QUIC offers · zero cross-recipient metadata leakage",
+                        "Track delivery to each device",
                         style = UniSyncCaption,
                         color = c.text.tertiary
                     )
@@ -4485,7 +4508,7 @@ private fun RecipientReceiptGroupCard(
                                 text = buildString {
                                     append("Accepted ${dv.acceptedItemCount}/${dv.itemCount}")
                                     if (!dv.blake3Receipt.isNullOrBlank()) {
-                                        append(" · BLAKE3 ${dv.blake3Receipt.take(14)}…")
+                                        append(" · Verified")
                                     }
                                 },
                                 style = UniSyncCode,

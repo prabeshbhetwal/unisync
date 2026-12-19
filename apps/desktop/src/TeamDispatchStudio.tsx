@@ -402,9 +402,18 @@ function Sender({
   // All available items by ID
   const allItemMap = useMemo(() => {
     const map = new Map<string, PasteItemDto>();
-    for (const it of items) map.set(it.id, it);
     for (const it of extraItems) map.set(it.id, it);
+    for (const it of items) map.set(it.id, it);
     return map;
+  }, [items, extraItems]);
+
+  // Once the live list takes ownership, a later deletion must not resurrect a stale file.
+  useEffect(() => {
+    if (!extraItems.length) return;
+    const live = new Set(items.map(item => item.id));
+    if (extraItems.some(item => live.has(item.id))) {
+      setExtraItems(prev => prev.filter(item => !live.has(item.id)));
+    }
   }, [items, extraItems]);
 
   const stagedItems: PasteItemDto[] = useMemo(
@@ -580,9 +589,12 @@ function Sender({
 
   // Gesture 1: Select -> Assign (additive, never steals!)
   const assignCheckedToUser = useCallback(
-    (userId: string) => {
+    (userId: string, deviceId?: string) => {
       if (checkedIds.length === 0) return;
-      selectDefaults(userId);
+      if (!deviceId) selectDefaults(userId);
+      else if (!analyzed.routable.some(it => routes[it.id]?.includes(userId))) {
+        setSelectedDevicesByUser(prev => ({ ...prev, [userId]: [deviceId] }));
+      }
       setRoutes((prev) => {
         const next = { ...prev };
         for (const cid of checkedIds) {
@@ -599,7 +611,7 @@ function Sender({
       );
       setCheckedIds([]);
     },
-    [checkedIds, recipients, showToast, selectDefaults],
+    [checkedIds, recipients, showToast, selectDefaults, analyzed.routable, routes],
   );
 
   // Explicit + Rest (N) (⇧1–9): ONLY when checked == 0 && unassigned > 0
@@ -670,7 +682,7 @@ function Sender({
   function toggleDevice(userId: string, deviceId: string, assigned: PasteItemDto[]) {
     if (checkedIds.length) {
       pinToDevice(userId, deviceId, checkedIds);
-      assignCheckedToUser(userId);
+      assignCheckedToUser(userId, deviceId);
       return;
     }
     if (!assigned.length) {
@@ -731,7 +743,8 @@ function Sender({
   const commitSend = useEffectEvent(async (send: PendingSend, signal: AbortSignal) => {
     let failure = "Couldn't check the items or team. Nothing sent. Try again.";
     try {
-      if (!await recheckSend(send.review, signal)) {
+      const versions = await recheckSend(send.review, signal);
+      if (!versions) {
         failure = "The items, safety checks or team changed. Nothing sent. Review the selection again.";
         return;
       }
@@ -746,7 +759,7 @@ function Sender({
       failure = "Send failed. No delivery was confirmed. Check the team and try again.";
       const early: TeamDispatchBatchReceiptDto[] = [];
       earlyReceipts.current = early;
-      const receipt = await api.dispatchTeamBatch(send.review.plan);
+      const receipt = await api.dispatchTeamBatch({ ...send.review.plan, review_versions: versions });
       if (!mounted.current) return;
       failure = "Incomplete delivery receipt. Check with your recipients before sending again.";
       const retryId = send.retryId;
@@ -1065,7 +1078,7 @@ function Sender({
             <CheckDoubleIcon active size={13} color="var(--sig-em)" />
             <span>
               Accepted {dv.accepted_item_count}/{dv.item_count}
-              {dv.blake3_receipt ? ` · BLAKE3 ${dv.blake3_receipt.slice(0, 14)}…` : ""}
+              {" · Verified"}
             </span>
           </span>
         );

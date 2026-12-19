@@ -60,7 +60,7 @@ export function membershipKey(circle: TeamCircleDto | null) {
 // change while the dialog is open without changing the content being sent.
 export function itemRevision(item: PasteItemDto) {
   return JSON.stringify([
-    item.id, item.updated_ms, item.primary_type, item.total_size_bytes, item.space_id,
+    item.id, item.review_version, item.updated_ms, item.primary_type, item.total_size_bytes, item.space_id,
     item.preview_text, item.html_content, item.rich_source, item.file_name, item.file_entries,
     item.url_title, item.ocr_text, item.ocr_status, item.otp_info, item.expires_at_ms,
     item.source_app_id, item.source_app_name, item.is_code_snippet, item.detected_entities,
@@ -146,6 +146,7 @@ export interface ReviewedSend {
 // the sparse Shield result, so also require a successful native read for each.
 export async function recheckSend(review: ReviewedSend, signal: AbortSignal) {
   const ids = [...new Set(review.plan.routes.flatMap(route => route.item_ids))];
+  const versions: Record<string, string> = {};
   let expiry = Infinity;
   for (let start = 0; start < ids.length; start += 8) {
     if (signal.aborted) return false;
@@ -153,13 +154,17 @@ export async function recheckSend(review: ReviewedSend, signal: AbortSignal) {
     const items = await Promise.all(group.map(id => api.getItem(id)));
     if (items.some((item, index) => item.id !== group[index] ||
       itemRevision(item) !== review.revisions.get(item.id))) return false;
-    for (const item of items) expiry = Math.min(expiry, item.expires_at_ms ?? Infinity);
+    for (const item of items) {
+      if (!item.review_version) return false;
+      versions[item.id] = item.review_version;
+      expiry = Math.min(expiry, item.expires_at_ms ?? Infinity);
+    }
   }
   if (signal.aborted) return false;
   const [shield, circles] = await Promise.all([screenTeamItems(ids), api.listTeamCircles()]);
   const circle = circles.find(c => c.team_circle_id === review.plan.team_circle_id);
   return expiry > Date.now() && !!circle && activeTeam(circle) && membershipKey(circle) === review.membership &&
-    ids.every(id => JSON.stringify(shield[id] ?? []) === JSON.stringify(review.shield[id] ?? []));
+    ids.every(id => JSON.stringify(shield[id] ?? []) === JSON.stringify(review.shield[id] ?? [])) ? versions : false;
 }
 
 export function isTerminalState(state: TeamDispatchState) {

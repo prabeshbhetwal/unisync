@@ -551,7 +551,7 @@ pub async fn dispatch_team_batch(
     };
     let receipt = state
         .engine
-        .dispatch_team_batch(core_plan)
+        .dispatch_reviewed_team_batch(core_plan, plan.review_versions, SpaceId::Work)
         .await
         .map_err(|e| e.to_string())?;
     let dto = team_batch_receipt_to_dto(receipt);

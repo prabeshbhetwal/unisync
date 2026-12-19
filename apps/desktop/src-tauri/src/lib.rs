@@ -340,6 +340,7 @@ use v5_commands::dtos::{DeviceSpaceRoleDto, FileEntryDto, SpaceIdDto};
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct PasteItemDto {
+    review_version: String,
     id: String,
     origin_device_id: String,
     origin_device_name: String,
@@ -2280,6 +2281,7 @@ fn record_to_dto_for_engine(
         expires_at_ms: rec.expires_at_ms,
         smart_lens: classify_smart_lens(rec).as_str().to_string(),
         detected_entities: detect_entities(rec),
+        review_version: UniSyncEngine::team_clip_review_version(rec, space_info.space_id),
         space_id: SpaceIdDto::from(space_info.space_id),
         is_bridged: space_info.is_bridged,
         bridged_expires_at_ms: space_info.bridged_expires_at_ms,

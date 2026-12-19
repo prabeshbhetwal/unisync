@@ -13,7 +13,7 @@ import type {
 
 const clip = {
   id: "00000000-0000-4000-8000-000000000001", origin_device_id: "local",
-  primary_type: "Text", preview_text: "Test message", updated_ms: 1, space_id: "work",
+  primary_type: "Text", review_version: "1".repeat(64), preview_text: "Test message", updated_ms: 1, space_id: "work",
   file_entries: [], total_size_bytes: 12, blob_cached_locally: true,
 } as PasteItemDto;
 const file = {
@@ -169,6 +169,7 @@ test("native rejection on an offline target preserves staged UUIDs and recipient
   await click("Send to 1 device");
   expect(plans).toHaveLength(0);
   await expire();
+  expect(plans[0].review_versions).toEqual({ [file.id]: file.review_version });
   expect(plans[0].routes).toEqual([{
     recipient_user_id: "alex", recipient_device_ids: ["pad"], item_ids: [file.id],
     note: null, overridden_secret_item_ids: [],
@@ -367,6 +368,7 @@ test("screen failures, changing Shield results and changed native items cannot b
   for (const edit of [
     { screen_items_shield: () => { throw new Error("screen rejected"); } },
     { screen_items_shield: () => ({ [clip.id]: [{ item_id: clip.id, severity: "block", overridable: true }] }) },
+    { get_item: () => ({ ...clip, review_version: "2".repeat(64) }) },
     { get_item: () => ({ ...clip, updated_ms: 2 }), screen_items_shield: () => ({}) },
     { get_item: () => clip, list_team_circles: () => [{ ...circle, epoch: 2 }] },
   ]) {
