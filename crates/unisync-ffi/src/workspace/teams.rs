@@ -366,14 +366,24 @@ pub(crate) async fn handle(
         let request = engine.pending_team_nearby_joins().into_iter().find(|p|
             p.incoming && p.request_id == rid && p.team_circle_id == TeamCircleId([0; 16])
         ).ok_or("This join request has ended.")?;
-        let selected = if flag(&args, "approve")? {
-            if string(&args, "code")? != request.verification_code {
-                return Err("The verification code changed. Do not approve this request.".into());
+        if !flag(&args, "approve")? {
+            engine.respond_team_join_in(rid, None).map_err(failure)?;
+            return Ok(json!({}));
+        }
+        if string(&args, "code")? != request.verification_code {
+            return Err("The verification code changed. Do not approve this request.".into());
+        }
+        let selected = team_id(&args)?;
+        let id = if args.get("newCircleName").is_some() {
+            if selected != request.team_circle_id {
+                return Err(INVALID.into());
             }
-            Some(team_id(&args)?)
-        } else { None };
-        engine.respond_team_join_in(rid, selected).map_err(failure)?;
-        return Ok(json!({}));
+            let name = string(&args, "newCircleName")?.to_owned();
+            engine.create_circle_for_team_join(rid, name).await.map_err(failure)?
+        } else {
+            engine.approve_team_join_in(rid, selected).await.map_err(failure)?
+        };
+        return Ok(json!({ "id": id.to_hex() }));
     }
     if op == "create" {
         let params = create_params(&args)?;
@@ -502,9 +512,12 @@ pub(crate) async fn handle(
         }
         "respond" => {
             let (rid, approve) = decision(t, &args)?;
-            engine
-                .respond_team_nearby_join(rid, approve)
-                .map_err(|_| "This join request has ended.")?;
+            if approve {
+                engine.approve_team_join_in(rid, id).await.map_err(failure)?;
+            } else {
+                engine.respond_team_nearby_join(rid, false)
+                    .map_err(|_| "This join request has ended.")?;
+            }
         }
         "policy" => {
             check_epoch(t, &args)?;
@@ -708,6 +721,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mobile_host_can_create_the_first_circle_while_confirming_the_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = fixture(tmp.path().join("host"), "Host fixture").await;
+        let peer = fixture(tmp.path().join("peer"), "Guest fixture").await;
+        let choose = TeamCircleId([0; 16]);
+        let pending = peer.request_team_nearby_join(choose, Some(host.local_quic_addr())).await.unwrap();
+        let incoming = host.pending_team_nearby_joins().pop().unwrap();
+        let mut args = json!({
+            "chooseCircle": true, "id": choose.to_hex(), "newCircleName": "Studio",
+            "requestId": incoming.request_id, "approve": true, "code": "wrong"
+        });
+        assert!(handle(host.clone(), "respond", args.clone()).await.is_err());
+        assert!(host.list_team_circles().unwrap().is_empty());
+        args["code"] = json!(pending.verification_code);
+        let result = handle(host.clone(), "respond", args.clone()).await.unwrap();
+        let team = peer.list_team_circles().unwrap().pop().unwrap();
+        assert_eq!(result["id"], team.team_circle_id.to_hex());
+        assert_eq!(team.name, "Studio");
+        assert_eq!(team.local_role, TeamRole::Member);
+        assert_eq!(host.active_members().len(), 1);
+        assert_eq!(peer.active_members().len(), 1);
+        assert!(handle(host.clone(), "respond", args).await.is_err());
+        assert_eq!(host.list_team_circles().unwrap().len(), 1);
+        host.shutdown();
+        peer.shutdown();
+    }
+
+    #[tokio::test]
     async fn nearby_approval_is_bound_to_the_live_prompt() {
         let tmp = tempfile::tempdir().unwrap();
         let host = fixture(tmp.path().join("host"), "Host fixture").await;
@@ -861,6 +902,7 @@ mod tests {
         let request_id = Uuid::now_v7();
         t.pending_join_requests.push(TeamNearbyJoinPrompt {
             request_id,
+            peer_device_id: peer.device_id(),
             team_circle_id: t.team_circle_id,
             user_id: UserId([1; 16]),
             display_name: "Fixture".into(),

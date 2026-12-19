@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -67,9 +68,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -1797,6 +1799,9 @@ internal class TeamDispatchController(
             }
             if (revision == loadRevision) refreshReceipts()
             if (revision == loadRevision) refreshHistory()
+        } catch (e: CancellationException) {
+            if (revision == loadRevision) state = state.copy(loading = false)
+            throw e
         } catch (e: Exception) {
             if (revision != loadRevision) return
             invalidateRequests()
@@ -1825,6 +1830,9 @@ internal class TeamDispatchController(
                 spacesEnabled = result.spacesEnabled || state.spacesEnabled,
                 screenResult = result
             )
+        } catch (e: CancellationException) {
+            if (revision == screenRevision) state = state.copy(screening = false)
+            throw e
         } catch (e: Exception) {
             if (revision != screenRevision) return
             state = state.copy(
@@ -2137,6 +2145,9 @@ internal class TeamDispatchController(
             )
             refreshAfterMutation(includeReceipts = false)
             Result.success(batch)
+        } catch (e: CancellationException) {
+            state = state.copy(dispatching = false)
+            throw e
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: failureMessage
             state = state.copy(dispatching = false, dispatchError = msg)
@@ -2174,6 +2185,9 @@ internal class TeamDispatchController(
                 batches = list,
                 focusedBatchId = focused
             )
+        } catch (e: CancellationException) {
+            if (revision == receiptsRevision) state = state.copy(receiptsLoading = false)
+            throw e
         } catch (e: Exception) {
             if (revision != receiptsRevision) return
             state = state.copy(
@@ -2204,6 +2218,9 @@ internal class TeamDispatchController(
                 historyError = null,
                 history = list
             )
+        } catch (e: CancellationException) {
+            if (revision == historyRevision) state = state.copy(historyLoading = false)
+            throw e
         } catch (e: Exception) {
             if (revision != historyRevision) return
             state = state.copy(
@@ -2235,6 +2252,7 @@ internal class TeamDispatchController(
             Result.success(result)
         } catch (e: Exception) {
             state = state.copy(cancellingDispatchIds = state.cancellingDispatchIds - dispatchId)
+            if (e is CancellationException) throw e
             if (refreshPending && !mutationInFlight()) loadInitial(initialClipIds)
             Result.failure(e)
         }
@@ -2258,6 +2276,7 @@ internal class TeamDispatchController(
             Result.success(result)
         } catch (e: Exception) {
             state = state.copy(retryingDispatchIds = state.retryingDispatchIds - dispatchId)
+            if (e is CancellationException) throw e
             if (refreshPending && !mutationInFlight()) loadInitial(initialClipIds)
             Result.failure(e)
         }
@@ -2366,17 +2385,12 @@ fun TeamDispatchScreen(
     }
 
     val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
-    var loadedVersion by remember(controller) { mutableStateOf<Long?>(null) }
-    // Keep the reviewed draft stable through Undo. Native dispatch re-reads the
-    // exact clip versions, safety findings and device roster before it sends.
-    LaunchedEffect(controller, lifecycle, stateVersion, pending != null, submitting) {
-        if (lifecycle != Lifecycle.State.RESUMED) {
-            loadedVersion = null
-        } else if (pending == null && !submitting && loadedVersion != stateVersion) {
-            val revision = stateVersion
-            controller.loadInitial(initialIds)
-            if (isActive) loadedVersion = revision
-        }
+    // A review must neither cancel an in-flight read nor launch one on Undo.
+    // Only actual workspace changes and resumes request a refresh.
+    LaunchedEffect(controller, lifecycle, stateVersion) {
+        if (lifecycle != Lifecycle.State.RESUMED) return@LaunchedEffect
+        snapshotFlow { pending == null && !submitting }.first { it }
+        controller.loadInitial(initialIds)
     }
 
     // 4-second auto-reset for 2-step Shield override confirmation (desktop CD-15/CD-19 parity).

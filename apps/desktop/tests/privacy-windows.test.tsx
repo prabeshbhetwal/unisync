@@ -36,6 +36,7 @@ let win: Window;
 let root: Root;
 let initialHidden: boolean | Promise<boolean>;
 let rejectReveal: boolean;
+let interruptApproval: boolean;
 const calls: string[] = [];
 const responses: unknown[] = [];
 const original = new Map<string, PropertyDescriptor | undefined>();
@@ -52,12 +53,18 @@ beforeEach(async () => {
   }
   initialHidden = false;
   rejectReveal = false;
+  interruptApproval = false;
   calls.length = 0;
   responses.length = 0;
   mockWindows("main");
   mockIPC(async (cmd, args) => {
     calls.push(cmd);
     if (["respond_team_nearby_join", "respond_team_offer", "respond_to_nearby_pairing"].includes(cmd)) responses.push(args);
+    if (cmd === "respond_team_nearby_join" && interruptApproval) {
+      replies.team_activity = { waiting: [], requests: [], offers: [] };
+      await emit("unisync://teams-changed");
+      throw new Error("Guest disconnected");
+    }
     if (cmd === "get_content_hidden") return initialHidden;
     if (cmd === "set_content_hidden") {
       if (rejectReveal && !args?.hidden) throw new Error("Reveal failed");
@@ -370,6 +377,64 @@ test("choosing Teams on a personal pairing prompt declines history access first"
     expect(calls).not.toContain("respond_team_nearby_join");
   } finally {
     replies.get_status = status;
+  }
+});
+
+test("an interrupted approval stays visible after the native request closes", async () => {
+  const previous = replies.team_activity;
+  replies.list_team_circles = [teamA];
+  replies.team_activity = { waiting: [], offers: [], requests: [{
+    request_id: "interrupted", device_name: "Nearby Mac", display_name: "Alex",
+    verification_code: "104 278", team_circle_id: teamA.team_circle_id,
+  }] };
+  interruptApproval = true;
+  try {
+    await mount(<App />);
+    await clickButton("Add to circle");
+    expect(document.querySelector('[aria-label="Team request"]')).toBeNull();
+    expect(document.body.textContent).toContain("Couldn’t complete this request");
+    expect(document.body.textContent).not.toContain("Guest disconnected");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.list_team_circles;
+  }
+});
+
+test("the completed request selects the host’s circle even if another appeared first", async () => {
+  const previous = replies.team_activity;
+  replies.list_team_circles = [];
+  replies.team_activity = { requests: [], offers: [], waiting: [{
+    request_id: "waiting", peer_device_id: "ana-phone", device_name: "Ana’s phone",
+    verification_code: "123456", team_circle_id: "0".repeat(32),
+  }] };
+  try {
+    await mount(<App />);
+    replies.list_team_circles = [teamB, teamA];
+    replies.team_activity = { waiting: [], requests: [], offers: [] };
+    await act(async () => { await emit("unisync://teams-changed"); });
+    expect(document.body.textContent).toContain("Joined Alpha.");
+    expect(document.body.textContent).not.toContain("Joined Beta.");
+  } finally {
+    replies.team_activity = previous;
+    delete replies.list_team_circles;
+  }
+});
+
+test("cancelling a Team request clears the wait without a failure message", async () => {
+  const previous = replies.team_activity;
+  replies.team_activity = { requests: [], offers: [], waiting: [{
+    request_id: "cancel", device_name: "Nearby Mac", verification_code: "123456",
+  }] };
+  try {
+    await mount(<App />);
+    expect(document.body.textContent).toContain("Waiting for Nearby Mac");
+    replies.team_activity = { waiting: [], requests: [], offers: [] };
+    await clickButton("Cancel");
+    expect(responses).toEqual([{ requestId: "cancel", approve: false }]);
+    expect(document.body.textContent).toContain("Request cancelled.");
+    expect(document.body.textContent).not.toContain("Request ended.");
+  } finally {
+    replies.team_activity = previous;
   }
 });
 

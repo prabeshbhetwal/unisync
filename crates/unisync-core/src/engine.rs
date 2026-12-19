@@ -753,6 +753,8 @@ impl UniSyncEngine {
             shutdown_tx,
         });
 
+        // Upgrade a revoked legacy profile before any service can offer it to a peer.
+        engine.separate_legacy_team_profile()?;
         engine.start_connectivity();
         engine.start_team_mdns();
         if config.enable_clipboard_download_worker {
@@ -786,6 +788,10 @@ impl UniSyncEngine {
         {
             let eng = engine.clone();
             let mut stop = eng.shutdown_tx.subscribe();
+            // The interval's first tick is immediate, but its worker can start after
+            // a settings change. Don't apply a stricter policy retroactively
+            // or disregard a more generous limit the user just selected.
+            let mut startup_policy = Some((config.media_ttl_ms, config.max_storage_bytes));
             tokio::spawn(async move {
                 let mut task_tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 let mut gc_tick = tokio::time::interval(std::time::Duration::from_secs(300));
@@ -797,7 +803,14 @@ impl UniSyncEngine {
                         }
                         _ = gc_tick.tick() => {
                             let gc_eng = eng.clone();
-                            let _ = tokio::task::spawn_blocking(move || gc_eng.run_gc()).await;
+                            let initial = startup_policy.take();
+                            let _ = tokio::task::spawn_blocking(move || match initial {
+                                Some((ttl, limit)) => {
+                                    let (live_ttl, live_limit) = gc_eng.gc_policy();
+                                    gc_eng.run_gc_with_policy(ttl.max(live_ttl), limit.max(live_limit))
+                                }
+                                None => gc_eng.run_gc(),
+                            }).await;
                         }
                     }
                 }
@@ -1619,6 +1632,9 @@ impl UniSyncEngine {
         let member_count = joined.active_members().len();
         {
             let mut guard = self.circle.write().expect("circle lock");
+            if let Some(current) = guard.as_ref() {
+                self.reconcile_team_identity(current)?;
+            }
             self.storage.save_circle_snapshot(joined.snapshot())?;
             *guard = Some(joined);
         }
@@ -4396,10 +4412,16 @@ impl UniSyncEngine {
     }
 
     pub fn run_gc(&self) -> Result<usize, EngineError> {
-        let (ttl, max_bytes) = {
-            let cfg = self.config.read().expect("cfg lock");
-            (cfg.media_ttl_ms, cfg.max_storage_bytes)
-        };
+        let (ttl, max_bytes) = self.gc_policy();
+        self.run_gc_with_policy(ttl, max_bytes)
+    }
+
+    fn gc_policy(&self) -> (u64, u64) {
+        let cfg = self.config.read().expect("cfg lock");
+        (cfg.media_ttl_ms, cfg.max_storage_bytes)
+    }
+
+    fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
         let orphaned = self.storage.run_gc(now_unix_ms(), ttl, max_bytes)?;
         let count = orphaned.len();
         for hash in orphaned {
@@ -4717,6 +4739,8 @@ impl UniSyncEngine {
                 self.connectivity
                     .validate_profile(&self.storage, current, self.device_id(), profile)
                     .map_err(PairingError::Spake2)?;
+                self.reconcile_team_identity(current)
+                    .map_err(|e| PairingError::Serialization(e.to_string()))?;
                 next.add_member(identity, profile.clone())?;
                 self.storage
                     .save_circle_snapshot(next.snapshot())

@@ -387,6 +387,7 @@ pub struct TeamMemberUserDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamNearbyJoinRequestDto {
     pub request_id: String,
+    pub peer_device_id: String,
     pub team_circle_id: String,
     pub user_id: String,
     pub display_name: String,

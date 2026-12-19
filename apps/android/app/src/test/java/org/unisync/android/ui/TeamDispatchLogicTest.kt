@@ -2,6 +2,7 @@ package org.unisync.android.ui
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -672,6 +673,42 @@ class TeamDispatchLogicTest {
             assertTrue(controller.state.clips.isEmpty())
             assertEquals(ids, controller.state.missingInitialIds)
             assertTrue(controller.submitTeamSend().isFailure)
+        }
+    }
+
+    @Test
+    fun interruptedRefreshIsNotAnErrorAndTheNextResumeCanReload() = runBlocking {
+        for (interrupted in listOf("teams.list", "dispatch.clips", "dispatch.screen", "dispatch.receipts", "dispatch.history")) {
+            var interrupt = true
+            val transport = WorkspaceTransport { op, _ ->
+                if (interrupt && op == interrupted) throw CancellationException("Backgrounded")
+                when (op) {
+                    "teams.list" -> syntheticTeamsJson()
+                    "dispatch.clips" -> JSONObject()
+                        .put("local_user_id", selfUserId)
+                        .put("local_device_id", selfDeviceId)
+                        .put("clips", JSONArray().put(clipJson(clipCleanId)))
+                    "dispatch.screen" -> syntheticScreenJson(includeSecret = false)
+                    "dispatch.receipts" -> JSONObject().put("batches", JSONArray())
+                    "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                    else -> error("Unexpected op $op")
+                }
+            }
+            val controller = TeamDispatchController(TeamDispatchRepository(transport))
+            val ids = listOf(clipCleanId)
+            val failure = runCatching { controller.loadInitial(ids) }.exceptionOrNull()
+            assertTrue(interrupted, failure is CancellationException)
+            with(controller.state) {
+                assertNull(loadError)
+                assertNull(screenError)
+                assertNull(receiptsError)
+                assertNull(historyError)
+                assertFalse(loading || screening || receiptsLoading || historyLoading)
+            }
+            interrupt = false
+            controller.loadInitial(ids)
+            assertEquals(ids.toSet(), controller.state.selectedSendClipIds)
+            assertNotNull(controller.state.screenResult)
         }
     }
 

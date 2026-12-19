@@ -84,6 +84,7 @@ fn member_user_to_dto(user: TeamMemberUserView) -> TeamMemberUserDto {
 fn nearby_join_prompt_to_dto(req: TeamNearbyJoinPrompt) -> TeamNearbyJoinRequestDto {
     TeamNearbyJoinRequestDto {
         request_id: req.request_id.to_string(),
+        peer_device_id: req.peer_device_id.to_hex(),
         team_circle_id: req.team_circle_id.to_hex(),
         user_id: req.user_id.to_hex(),
         display_name: req.display_name,
@@ -452,27 +453,31 @@ pub async fn respond_team_nearby_join(
     new_circle_name: Option<String>,
 ) -> Result<Option<String>, String> {
     let uuid = Uuid::parse_str(request_id.trim()).map_err(|e| e.to_string())?;
-    if approve && !state.engine.pending_team_nearby_joins().iter().any(|p|
-        p.incoming && p.request_id == uuid && verification_code.as_deref() == Some(&p.verification_code)
-    ) {
-        return Err("The request changed. Compare the codes again.".into());
-    }
-    if let Some(name) = new_circle_name {
-        if !approve || team_circle_id.is_some() {
+    if !approve {
+        if new_circle_name.is_some() {
             return Err("Choose one circle for this request.".into());
         }
-        let id = state.engine.create_circle_for_team_join(uuid, name).await.map_err(|e| e.to_string())?;
+        state.engine.respond_team_nearby_join(uuid, false).map_err(|e| e.to_string())?;
         let _ = app.emit("unisync://changed", ());
-        return Ok(Some(id.to_hex()));
+        return Ok(None);
     }
-    if let Some(id) = team_circle_id.filter(|_| approve) {
-        let id = TeamCircleId::from_hex(id.trim()).map_err(|_| "Invalid circle")?;
-        state.engine.respond_team_join_in(uuid, Some(id))
+    let request = state.engine.pending_team_nearby_joins().into_iter().find(|p|
+        p.incoming && p.request_id == uuid && verification_code.as_deref() == Some(&p.verification_code)
+    ).ok_or("The request changed. Compare the codes again.")?;
+    let id = if let Some(name) = new_circle_name {
+        if team_circle_id.is_some() {
+            return Err("Choose one circle for this request.".into());
+        }
+        state.engine.create_circle_for_team_join(uuid, name).await
     } else {
-        state.engine.respond_team_nearby_join(uuid, approve)
+        let selected = match team_circle_id {
+            Some(id) => TeamCircleId::from_hex(id.trim()).map_err(|_| "Invalid circle")?,
+            None => request.team_circle_id,
+        };
+        state.engine.approve_team_join_in(uuid, selected).await
     }.map_err(|e| e.to_string())?;
     let _ = app.emit("unisync://changed", ());
-    Ok(None)
+    Ok(Some(id.to_hex()))
 }
 
 #[tauri::command]

@@ -371,6 +371,7 @@ impl UniSyncEngine {
                 self.connectivity
                     .validate_profile(&self.storage, current, self.device_id(), &remote.profile)
                     .map_err(pairing_error)?;
+                self.reconcile_team_identity(current)?;
                 next.add_member(&self.identity, remote.profile.clone())?;
                 self.storage.save_circle_snapshot(next.snapshot())?;
                 *current = next;
@@ -451,6 +452,7 @@ impl UniSyncEngine {
                     "This device already belongs to another Device Circle",
                 ));
             }
+            self.reconcile_team_identity(current)?;
             self.storage.save_circle_snapshot(joined.snapshot())?;
             *current = joined;
         }

@@ -24,10 +24,11 @@ export function eligibleCircles(request: TeamNearbyJoinRequestDto, circles: Team
     (request.team_circle_id === "0".repeat(32) || request.team_circle_id === c.team_circle_id));
 }
 
-export function TeamRequestDialog({ request, circles, onDecision }: {
+export function TeamRequestDialog({ request, circles, onDecision, onFailure }: {
   request: TeamNearbyJoinRequestDto;
   circles: TeamCircleDto[];
   onDecision: (id?: string) => void;
+  onFailure: (message: string) => void;
 }) {
   const choices = eligibleCircles(request, circles);
   const chooses = request.team_circle_id === "0".repeat(32);
@@ -50,7 +51,9 @@ export function TeamRequestDialog({ request, circles, onDecision }: {
       });
       onDecision(approve ? created ?? teamCircleId : undefined);
     } catch {
-      setError("Couldn't complete this request. Check the circle and ask them to try again.");
+      const message = "Couldn’t complete this request. Check the circle and ask them to try again.";
+      setError(message);
+      onFailure(message);
     } finally {
       setBusy(false);
     }

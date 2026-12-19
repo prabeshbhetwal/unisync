@@ -208,6 +208,12 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             try {
                 val result = teamsCall(command.operation, command.args)
                 when (command.operation) {
+                    "respond" -> if (result.has("id")) {
+                        selected = result.teamKey
+                        form = ""
+                        credential = ""
+                        roomId = ""
+                    }
                     "create", "join" -> {
                         selected = result.teamKey
                         form = ""
@@ -607,17 +613,29 @@ private fun TeamVerification(p: JSONObject, team: String, teams: List<JSONObject
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton({ submit(TeamCommand("respond", response(false), "Request declined")) }, enabled = enabled) { Text("Decline") }
                 if (!choose) Button(onClick = {
-                    submit(TeamCommand("respond", response(true), "Approval sent", "Codes match",
+                    submit(TeamCommand("respond", response(true), "Device added", "Codes match",
                         "Only admit ${p.titleText} to $team if their device shows $code."))
                 }, enabled = enabled) { Text("Review request") }
             }
             if (choose) {
+                var newName by remember(p.teamKey) { mutableStateOf("") }
+                val trimmed = newName.trim()
                 TeamNote("Choose a circle or create a new one. Your clipboard history stays private.")
                 teams.filter { it.getBoolean("canInvite") && it.getString("joinPolicy") == "code_and_nearby" }.forEach { circle ->
                     Button(onClick = {
-                        submit(TeamCommand("respond", response(true).put("id", circle.teamKey), "Approval sent",
+                        submit(TeamCommand("respond", response(true).put("id", circle.teamKey), "Device added",
                             "Compare codes", "Only add this device to ${circle.titleText} if it shows $code."))
                     }, enabled = enabled) { Text("Add to ${circle.titleText}") }
+                }
+                OutlinedTextField(newName, { newName = it }, Modifier.fillMaxWidth(), enabled,
+                    singleLine = true, label = { Text("New circle name") },
+                    isError = trimmed.encodeToByteArray().size > 64)
+                Button(onClick = {
+                    submit(TeamCommand("respond", response(true).put("newCircleName", trimmed),
+                        "Circle created and device added", "Compare codes",
+                        "Only add ${p.titleText} to $trimmed if their device shows $code."))
+                }, enabled = enabled && trimmed.isNotEmpty() && trimmed.encodeToByteArray().size <= 64) {
+                    Text("Create and add")
                 }
             }
         }

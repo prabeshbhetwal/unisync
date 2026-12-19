@@ -1647,7 +1647,13 @@ fn compute_next_team_state(
             match author_user.role {
                 TeamRole::Host => {}
                 TeamRole::CoHost => {
-                    if target_owner.role != TeamRole::Member {
+                    // A co-host may undo their own just-signed companion admission
+                    // when the joining device never confirms installation.
+                    let undo_own_add = target_owner.profile.user_id == author_user_id
+                        && prev.body.author_device_id == author_device_id
+                        && matches!(&prev.body.action, TeamAction::AddDevice { device, .. }
+                            if device.profile.device_id == *target_device_id);
+                    if target_owner.role != TeamRole::Member && !undo_own_add {
                         return Err(TeamCircleError::InsufficientPermission(
                             "CoHost may only revoke Member devices".into(),
                         ));
@@ -2266,6 +2272,32 @@ mod tests {
         mgr.set_role(&host_dev, alice_user.user_id(), TeamRole::CoHost, 1005)
             .unwrap();
         assert_eq!(mgr.role_of_user(&alice_user.user_id()), Some(TeamRole::CoHost));
+
+        // Only the author of a just-added personal companion can undo that
+        // admission. An existing device or a host remains outside this grant.
+        let mut interrupted = mgr.clone();
+        let (tablet, tablet_profile) = make_dev("AliceTablet");
+        let binding = alice_user.sign_device_binding(
+            tablet_profile.device_id, &tablet_profile.ed25519_pub, 1006,
+        );
+        interrupted.add_device(
+            &alice_dev1, alice_user.make_profile("Alice", 2).unwrap(), TeamRole::CoHost,
+            TeamDeviceEntry { profile: tablet_profile, binding, added_at_ms: 1006 }, 1006,
+        ).unwrap();
+        for (author, target) in [
+            (&alice_dev2, tablet.device_id()),
+            (&alice_dev1, alice_dev2.device_id()),
+            (&alice_dev1, host_dev.device_id()),
+        ] {
+            assert!(matches!(
+                interrupted.revoke_device(author, target, "unauthorized", 1007),
+                Err(TeamCircleError::InsufficientPermission(_))
+            ));
+        }
+        interrupted.revoke_device(&alice_dev1, tablet.device_id(), "interrupted", 1007).unwrap();
+        let restored = TeamCircleManager::from_snapshot(interrupted.snapshot().clone()).unwrap();
+        assert!(!restored.is_active_device(&tablet.device_id()));
+        assert!(restored.is_active_device(&alice_dev2.device_id()));
 
         // CoHost can lock join_policy, but cannot alter lan_only or revoke Host
         let mut lock_policy = mgr.policy().clone();

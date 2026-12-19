@@ -857,7 +857,7 @@ export default function App() {
   const [teamNotice, setTeamNotice] = useState("");
   const pendingTeamSelection = useRef<string[] | null>(null);
   const teamRead = useRef(0);
-  const previousWait = useRef<{ id: string; circles: Set<string> } | null>(null);
+  const previousWait = useRef<{ id: string; peer: string; target: string; circles: Set<string> } | null>(null);
   const [teamCircleModal, setTeamCircleModal] = useState<{ open: boolean; tab: "create" | "invite" | "join" }>({ open: false, tab: "create" });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
@@ -1344,11 +1344,16 @@ export default function App() {
       const waiting = current.waiting[0];
       const before = previousWait.current;
       if (waiting && before?.id !== waiting.request_id) {
-        previousWait.current = { id: waiting.request_id, circles: new Set(list.map(c => c.team_circle_id)) };
+        previousWait.current = {
+          id: waiting.request_id, peer: waiting.peer_device_id, target: waiting.team_circle_id,
+          circles: new Set(list.map(c => c.team_circle_id)),
+        };
         setTeamNotice("");
       } else if (!waiting && before) {
         previousWait.current = null;
-        const joined = list.find(c => !before.circles.has(c.team_circle_id));
+        const joined = list.find(c => !before.circles.has(c.team_circle_id) &&
+          (before.target === "0".repeat(32) || before.target === c.team_circle_id) &&
+          c.members.some(m => m.devices.some(d => d.device_id === before.peer)));
         setTeamNotice(joined ? `Joined ${joined.name}. Open Teams to start sharing.` : "Request ended. Try again or use an invite code.");
         if (!joined) pendingTeamSelection.current = null;
         if (joined) {
@@ -2729,8 +2734,24 @@ export default function App() {
 
   const request = activity.requests[0];
   const waiting = activity.waiting[0];
+  async function cancelTeamRequest(id: string) {
+    try {
+      await api.respondTeamNearbyJoin(id, false);
+      if (previousWait.current?.id === id) previousWait.current = null;
+      pendingTeamSelection.current = null;
+      setTeamNotice("Request cancelled.");
+    } catch {
+      setTeamNotice("Couldn’t cancel the request. Check your circle list.");
+    }
+    await refreshTeams();
+  }
   const teamRequests = request && !status.nearby_pairing?.incoming ? (
-    <TeamRequestDialog key={request.request_id} request={request} circles={circles} onDecision={id => {
+    <TeamRequestDialog key={request.request_id} request={request} circles={circles} onFailure={message => {
+      // The native prompt disappears before the guest confirms installation.
+      setTeamNotice(message);
+      void refreshTeams();
+    }} onDecision={id => {
+      setTeamNotice("");
       if (id) { setActiveCircleId(id); setSplitScope("team-inbox"); }
       void refreshTeams();
     }} />
@@ -2740,7 +2761,7 @@ export default function App() {
       {teamsError ? "Teams couldn’t refresh." : waiting ?
         `Waiting for ${waiting.device_name} · Compare code ${waiting.verification_code}` : teamNotice}
       {teamsError ? <button className="btn xs" onClick={() => void refreshTeams()}>Retry</button> :
-        waiting ? <button className="btn xs" onClick={() => void run(() => api.respondTeamNearbyJoin(waiting.request_id, false))}>Cancel</button> :
+        waiting ? <button className="btn xs" onClick={() => void cancelTeamRequest(waiting.request_id)}>Cancel</button> :
         <button className="btn xs" onClick={() => setTeamNotice("")}>Dismiss</button>}
     </div>
   );

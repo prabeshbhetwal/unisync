@@ -67,6 +67,18 @@ private struct TeamConfirmation {
     let action: () -> Void
 }
 
+private struct NewCircleApproval: View {
+    let approve: (String) -> Void
+    @State private var name = ""
+
+    var body: some View {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        TextField("New circle name", text: $name)
+        Button("Create and add") { approve(trimmed) }
+            .disabled(trimmed.isEmpty || trimmed.utf8.count > 64)
+    }
+}
+
 struct TeamsView: View {
     private enum FormMode { case create, join }
     @EnvironmentObject private var store: UniSyncStore
@@ -418,6 +430,15 @@ struct TeamsView: View {
                             }
                         }
                     }
+                    NewCircleApproval { newName in
+                        confirm("Compare codes", "Only add \(request.name) to \(newName) if their device shows \(request.code).") {
+                            perform("respond", [
+                                "id": request.teamId, "requestId": request.id, "code": request.code,
+                                "chooseCircle": true, "approve": true, "newCircleName": newName
+                            ], "Circle created and device added")
+                        }
+                    }
+                    .id(request.id)
                 } else {
                 Button("Review request") {
                     confirm("Codes match", "Only admit \(request.name) to \(title) if their device shows \(request.code).") {
@@ -440,7 +461,7 @@ struct TeamsView: View {
     private func respond(_ request: TeamsSnapshot.Request, approve: Bool, circle: String? = nil) {
         perform("respond", [
             "id": circle ?? request.teamId, "chooseCircle": request.teamId == String(repeating: "0", count: 32), "requestId": request.id, "approve": approve, "code": request.code
-        ], approve ? "Approval sent" : "Request declined")
+        ], approve ? "Device added" : "Request declined")
     }
 
     @ViewBuilder
@@ -600,6 +621,9 @@ struct TeamsView: View {
 
     private func perform(_ operation: String, _ args: [String: Any], _ message: String = "") {
         guard ready, !busy, !loadFailed else { return }
+        // Backgrounding can invalidate the reply. Stop tracking the cancelled
+        // request now. The next state refresh restores it if it is still live.
+        if operation == "cancelRequest" { pendingTeamID = nil }
         busy = true
         revision += 1
         let current = revision
@@ -615,6 +639,13 @@ struct TeamsView: View {
                 let reply = try await MobileWorkspace.request("teams.\(operation)", args)
                 guard !Task.isCancelled, current == revision, ready else { return }
                 switch operation {
+                case "respond":
+                    if let id = reply["id"] as? String {
+                        teamID = id
+                        form = nil
+                        roomID = ""
+                        credential = ""
+                    }
                 case "create", "join", "nearby":
                     if operation == "nearby" {
                         pendingTeamID = args["id"] as? String
@@ -630,7 +661,6 @@ struct TeamsView: View {
                     roomID = ""
                     credential = ""
                 case "cancelRequest":
-                    pendingTeamID = nil
                     snapshot?.requests.removeAll { !$0.incoming }
                 case "invite":
                     if ready {

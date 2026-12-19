@@ -191,6 +191,7 @@ export interface TeamMemberUserDto {
 
 export interface TeamNearbyJoinRequestDto {
   request_id: string;
+  peer_device_id: string;
   team_circle_id: string;
   user_id: string;
   display_name: string;
