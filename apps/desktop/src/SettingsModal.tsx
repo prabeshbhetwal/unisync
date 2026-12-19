@@ -311,7 +311,7 @@ export function ConfirmModal({
   );
 }
 
-export function PairingRequestDialog({ prompt, run }: { prompt: NearbyPairingPrompt; run: Run }) {
+export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPairingPrompt; run: Run; onTeam: () => void }) {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const remainingSecs = prompt.expires_at_ms
@@ -336,11 +336,11 @@ export function PairingRequestDialog({ prompt, run }: { prompt: NearbyPairingPro
     <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Incoming pairing request">
       <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <VerificationMotif seed={`${prompt.request_id}:${prompt.verification_code}`} size={42} />
+          <VerificationMotif seed={prompt.verification_code} size={42} />
           <div>
-            <strong style={{ fontSize: 14 }}>Pair with {prompt.device_name}?</strong>
+            <strong style={{ fontSize: 14 }}>Is {prompt.device_name} your own device?</strong>
             <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 2 }}>
-              {prompt.platform} · Confirm this 4-tile motif &amp; 6-digit code match.
+              {prompt.platform} · Compare the six digits. Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
             </div>
           </div>
         </div>
@@ -359,10 +359,15 @@ export function PairingRequestDialog({ prompt, run }: { prompt: NearbyPairingPro
         )}
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
           <button type="button" className="btn sm" disabled={busy} onClick={() => void respond(false)}>
-            Deny
+            Decline
           </button>
+          <button type="button" className="btn sm cyan" disabled={busy || remainingSecs === 0} onClick={async () => {
+            setBusy(true);
+            if (await run(() => api.respondToNearbyPairing(prompt.request_id, false))) onTeam();
+            else setBusy(false);
+          }}>Invite to Teams instead</button>
           <button type="button" className="btn sm pri" disabled={busy || remainingSecs === 0} onClick={() => void respond(true)}>
-            <ShieldCheckIcon size={13} /> Approve &amp; Pair
+            <ShieldCheckIcon size={13} /> Sync my history
           </button>
         </div>
       </div>
@@ -496,12 +501,12 @@ export function PairDeviceModal({
   }
 
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Pair Personal Circle Device" onClick={onClose}>
+    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Sync my own devices" onClick={onClose}>
       <div className="modal-glass" style={{ maxWidth: 500, borderColor: "var(--sig-em-bdr)" }} onClick={e => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13.5, fontWeight: 650 }}>
             <RadarIcon size={16} active color="var(--sig-em)" />
-            <span>Pair Personal Circle Device</span>
+            <span>Sync my own devices</span>
           </div>
           <button type="button" className="btn xs icon-only" aria-label="Close pairing dialog" onClick={onClose}>
             <CloseIcon size={13} />
@@ -510,7 +515,7 @@ export function PairDeviceModal({
 
         <div className="seg" style={{ alignSelf: "flex-start" }} role="tablist">
           <button type="button" className={tab === "radar" ? "on-em" : ""} onClick={() => setTab("radar")}>
-            Nearby Radar ({unpairedNearby.length})
+            Nearby ({unpairedNearby.length})
           </button>
           <button type="button" className={tab === "offer" ? "on-em" : ""} onClick={() => setTab("offer")}>
             Show PIN / QR
@@ -523,7 +528,7 @@ export function PairDeviceModal({
         {tab === "radar" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span className="caps">Live mDNS Discovery · Zero-Knowledge SPAKE2</span>
+              <span className="caps">Personal pairing shares clipboard history, including past items.</span>
               <button
                 type="button"
                 className="btn xs"
@@ -558,7 +563,7 @@ export function PairDeviceModal({
                         <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{peer.platform}</span>
                       </div>
                       <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
-                        {peer.addr} · {peer.supports_nearby_pairing ? "Direct 1-Tap Radar" : "PIN Ready"}
+                        {peer.supports_nearby_pairing ? "Approval required" : "Use a PIN"}
                       </div>
                     </div>
                   </div>
@@ -578,7 +583,7 @@ export function PairDeviceModal({
                       }
                     }}
                   >
-                    {requestingId === peer.device_id ? "Waiting…" : peer.supports_nearby_pairing ? "Pair" : "Use PIN"}
+                    {requestingId === peer.device_id ? "Waiting…" : peer.supports_nearby_pairing ? "Sync history" : "Use PIN"}
                   </button>
                 </div>
               ))
@@ -731,7 +736,7 @@ export function PairDeviceModal({
               onOpenTeamJoin();
             }}
           >
-            <TeamDiamondMark size={9} /> Joining a coworker&apos;s LAN Team?
+            <TeamDiamondMark size={9} /> Sharing with someone else? Join or create a team
           </button>
           <button type="button" className="btn xs" onClick={onClose}>Done</button>
         </div>

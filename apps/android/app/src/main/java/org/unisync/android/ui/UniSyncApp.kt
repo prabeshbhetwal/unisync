@@ -194,6 +194,11 @@ fun UniSyncApp(
                     tabOrdinal = AppTab.CLIPBOARD.ordinal
                     prefs.updateOnboardingDone(true)
                 },
+                onTeams = {
+                    onEnsureProfile()
+                    tabOrdinal = AppTab.TEAMS.ordinal
+                    prefs.updateOnboardingDone(true)
+                },
                 onPairDevice = {
                     onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
@@ -432,11 +437,17 @@ private fun MainScaffold(
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Pair with ${prompt.deviceName}?") },
-            text = { Text("${prompt.platform} · Confirm the requesting device shows code ${prompt.code}.") },
+            title = { Text("Share your clipboard history with ${prompt.deviceName}?") },
+            text = { Text("${prompt.platform} · Only pair a device you own. Check both screens for code ${prompt.code}.") },
             confirmButton = {
                 TextButton(enabled = !responding, onClick = { respond(true) }) {
-                    Text("Approve", color = c.accent.fg)
+                    Text("Sync my own devices", color = c.accent.fg)
+                }
+                TextButton(enabled = !responding, onClick = {
+                    respond(false)
+                    onTabChange(AppTab.TEAMS)
+                }) {
+                    Text("Use Teams instead", color = c.accent.fg)
                 }
             },
             dismissButton = {

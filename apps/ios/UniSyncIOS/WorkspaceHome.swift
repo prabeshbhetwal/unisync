@@ -50,7 +50,7 @@ struct WorkspaceHome: View {
                         Label("Send to Team", systemImage: "paperplane")
                     }
                 } footer: {
-                    Text("Review incoming offers in Team Inbox. Use Split & Route to send different clips to different members.")
+                    Text("Join or create a circle in Teams & members. Accept shared clips and files in Team Inbox. Your own history stays private.")
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effective))
 
