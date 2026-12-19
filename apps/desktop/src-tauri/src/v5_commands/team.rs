@@ -391,6 +391,34 @@ pub async fn join_team_circle_code(
 }
 
 #[tauri::command]
+pub async fn ask_to_join_team(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<TeamNearbyJoinRequestDto, String> {
+    let host = DeviceId::from_hex(&device_id).map_err(|_| "Invalid device")?;
+    state.engine.ask_to_join_team(host).await.map(nearby_join_prompt_to_dto)
+        .map_err(|_| "Could not reach this device. Update both apps or use a Team invite.".into())
+}
+
+#[derive(serde::Serialize)]
+pub struct TeamActivity {
+    requests: Vec<TeamNearbyJoinRequestDto>,
+    waiting: Vec<TeamNearbyJoinRequestDto>,
+    offers: Vec<TeamArrivalOfferDto>,
+}
+
+#[tauri::command]
+pub fn team_activity(state: State<'_, Arc<AppState>>) -> TeamActivity {
+    let (requests, waiting): (Vec<_>, Vec<_>) = state.engine.pending_team_nearby_joins()
+        .into_iter().partition(|r| r.incoming);
+    TeamActivity {
+        requests: requests.into_iter().map(nearby_join_prompt_to_dto).collect(),
+        waiting: waiting.into_iter().map(nearby_join_prompt_to_dto).collect(),
+        offers: state.engine.list_pending_team_offers().into_iter().map(team_arrival_offer_to_dto).collect(),
+    }
+}
+
+#[tauri::command]
 pub async fn request_team_nearby_join(
     state: State<'_, Arc<AppState>>,
     team_circle_id: String,
@@ -419,12 +447,15 @@ pub fn respond_team_nearby_join(
     state: State<'_, Arc<AppState>>,
     request_id: String,
     approve: bool,
+    team_circle_id: Option<String>,
 ) -> Result<(), String> {
     let uuid = Uuid::parse_str(request_id.trim()).map_err(|e| e.to_string())?;
-    state
-        .engine
-        .respond_team_nearby_join(uuid, approve)
-        .map_err(|e| e.to_string())?;
+    if let Some(id) = team_circle_id.filter(|_| approve) {
+        let id = TeamCircleId::from_hex(&id).map_err(|_| "Invalid circle")?;
+        state.engine.respond_team_join_in(uuid, Some(id))
+    } else {
+        state.engine.respond_team_nearby_join(uuid, approve)
+    }.map_err(|e| e.to_string())?;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }

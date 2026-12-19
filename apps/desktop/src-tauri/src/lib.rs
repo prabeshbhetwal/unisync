@@ -3285,6 +3285,24 @@ async fn paste_sequential(
 }
 
 #[tauri::command]
+async fn stage_team_files(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<Vec<PasteItemDto>, String> {
+    if paths.is_empty() || paths.len() > unisync_protocol::MAX_TEAM_DISPATCH_ITEMS {
+        return Err("Choose at least one file within the sharing limit.".into());
+    }
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let record = state.engine.stage_team_file(PathBuf::from(path)).await
+            .map_err(|_| "Could not prepare this file. Check access and try again.")?
+            .ok_or("File unavailable or already added. Select it from your clipboard.")?;
+        items.push(state.record_to_dto(&record));
+    }
+    Ok(items)
+}
+
+#[tauri::command]
 async fn capture_dropped_files(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
@@ -5288,11 +5306,14 @@ pub fn run() {
                                 mark_changed = true;
                             }
                             Ok(EngineEvent::TeamInboxChanged) => {
+                                let _ = ev_handle.emit("unisync://teams-changed", ());
                                 sync_ambient_hud(&ev_handle, &st);
                                 mark_changed = true;
                             }
                             Ok(EngineEvent::TeamCirclesChanged)
                             | Ok(EngineEvent::TeamNearbyJoinChanged) => {
+                                let _ = ev_handle.emit("unisync://teams-changed", ());
+                                sync_ambient_hud(&ev_handle, &st);
                                 mark_changed = true;
                             }
                             Ok(EngineEvent::ClipboardDownloadPolicyChanged)
@@ -5656,6 +5677,7 @@ pub fn run() {
             copy_image_bytes,
             paste_sequential,
             capture_dropped_files,
+            stage_team_files,
             delete_item,
             restore_item,
             set_pinned,
@@ -5714,6 +5736,8 @@ pub fn run() {
             v5_commands::team::list_team_circles,
             v5_commands::team::create_team_circle,
             v5_commands::team::join_team_circle_code,
+            v5_commands::team::ask_to_join_team,
+            v5_commands::team::team_activity,
             v5_commands::team::request_team_nearby_join,
             v5_commands::team::respond_team_nearby_join,
             v5_commands::team::revoke_team_member,

@@ -353,6 +353,20 @@ pub(crate) async fn handle(
     op: &str,
     mut args: Value,
 ) -> Result<Value, String> {
+    if op == "respond" && args.get("chooseCircle").and_then(Value::as_bool) == Some(true) {
+        let rid = Uuid::parse_str(string(&args, "requestId")?).map_err(|_| INVALID)?;
+        let request = engine.pending_team_nearby_joins().into_iter().find(|p|
+            p.incoming && p.request_id == rid && p.team_circle_id == TeamCircleId([0; 16])
+        ).ok_or("This join request has ended.")?;
+        let selected = if flag(&args, "approve")? {
+            if string(&args, "code")? != request.verification_code {
+                return Err("The verification code changed. Do not approve this request.".into());
+            }
+            Some(team_id(&args)?)
+        } else { None };
+        engine.respond_team_join_in(rid, selected).map_err(failure)?;
+        return Ok(json!({}));
+    }
     if op == "create" {
         let params = create_params(&args)?;
         let created = tokio::task::spawn_blocking(move || engine.create_team_circle(params))
@@ -395,7 +409,7 @@ pub(crate) async fn handle(
             return Ok(json!({
                 "teams":teams.iter().map(|t| directory(t,true)).collect::<Vec<_>>(),
                 "rooms":rooms.iter().map(room_view).collect::<Vec<_>>(),
-                "requests":requests.iter().filter(|p| joined(p.team_circle_id) == p.incoming).map(prompt).collect::<Vec<_>>(),
+                "requests":requests.iter().filter(|p| p.team_circle_id == TeamCircleId([0; 16]) || joined(p.team_circle_id) == p.incoming).map(prompt).collect::<Vec<_>>(),
                 "profile":engine.user_identity().display_name
             }));
         }

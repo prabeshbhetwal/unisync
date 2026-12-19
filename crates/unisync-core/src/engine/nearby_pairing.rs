@@ -708,6 +708,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_team_request_closes_the_host_prompt_without_granting_access() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let host = start(a.path(), "Host", PlatformKind::Windows).await;
+        let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
+        observe(&guest, &host);
+        let request = guest.ask_to_join_team(host.device_id()).await.unwrap();
+        guest.respond_team_nearby_join(request.request_id, false).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !guest.pending_team_nearby_joins().is_empty() || !host.pending_team_nearby_joins().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(guest.list_team_circles().unwrap().is_empty());
+        assert_eq!(host.active_members().len(), 1);
+        assert_eq!(guest.active_members().len(), 1);
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn team_request_never_pairs_and_only_joins_the_chosen_circle() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let host = start(a.path(), "Host", PlatformKind::Windows).await;
+        let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
+        observe(&guest, &host);
+        let request = guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let incoming = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(req) = host.pending_team_nearby_joins().pop() { break req; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(incoming.verification_code, request.verification_code);
+        assert!(host.nearby_pairing_prompt().is_none());
+        assert!(host.respond_team_nearby_join(incoming.request_id, true).is_err());
+        host.respond_team_nearby_join(incoming.request_id, false).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !guest.pending_team_nearby_joins().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(guest.list_team_circles().unwrap().is_empty());
+        observe(&guest, &host);
+        guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let host_request = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(req) = host.pending_team_nearby_joins().pop() { break req; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let other = host.create_team_circle(crate::CreateTeamCircleParams {
+            name: "Other".into(), ..Default::default()
+        }).unwrap();
+        let team = host.create_team_circle(crate::CreateTeamCircleParams {
+            name: "Shared".into(), ..Default::default()
+        }).unwrap();
+        assert_eq!(host.active_members().len(), 1);
+        assert!(guest.list_team_circles().unwrap().is_empty());
+        host.respond_team_join_in(host_request.request_id, Some(team.team_circle_id)).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while guest.list_team_circles().unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let joined = guest.list_team_circles().unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].team_circle_id, team.team_circle_id);
+        assert_eq!(host.list_team_circles().unwrap().iter().find(|c| c.team_circle_id == other.team_circle_id)
+            .unwrap().members.len(), 1);
+        assert_eq!(host.active_members().len(), 1);
+        assert_eq!(guest.active_members().len(), 1);
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[tokio::test]
     async fn mixed_version_nearby_approval_does_not_create_ghost_members() {
         let dirs = tempfile::tempdir().unwrap();
         let host = start(&dirs.path().join("host"), "Host", PlatformKind::Linux).await;

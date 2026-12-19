@@ -2144,7 +2144,7 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, false).await
+        self.capture_files_inner(paths, probe, false, false).await
     }
 
     /// Explicitly captures user-selected local files even when automatic capture is paused,
@@ -2154,7 +2154,16 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, true).await
+        self.capture_files_inner(paths, probe, true, false).await
+    }
+
+    /// A Team file selection is local until the user sends it. Staging must
+    /// never enqueue a personal clipboard replica or a browser relay.
+    pub async fn stage_team_file(
+        self: &Arc<Self>,
+        path: PathBuf,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_files_inner(vec![path], &ClipboardProbe::default(), true, true).await
     }
 
     async fn capture_files_inner(
@@ -2162,6 +2171,7 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
         manual: bool,
+        team_only: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) || paths.is_empty() {
@@ -2397,6 +2407,7 @@ impl UniSyncEngine {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
         };
+        let decision = if team_only { CaptureDecision::CaptureLocalOnly } else { decision };
         self.commit_and_broadcast_local_with_index(rec, &bundle.local_refs, &extra, decision)
             .await
     }
@@ -5448,7 +5459,9 @@ impl UniSyncEngine {
             } else {
                 None
             };
-            if changed {
+            if self_revoked {
+                self.save_revoked_personal_circle(next.snapshot())?;
+            } else if changed {
                 // Atomic persistence: nothing is installed (or acknowledged) unless durable.
                 self.storage.save_circle_snapshot(next.snapshot())?;
             }
