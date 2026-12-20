@@ -773,7 +773,7 @@ export interface StatusDto extends Appearance {
   setup_completed: boolean;
   hotkey: string;
   local_only_delete: boolean;
-  autostart: boolean;
+  autostart: boolean | null;
   url_previews_enabled: boolean;
   incoming_sync_toasts: boolean;
   auto_accept_files: boolean;

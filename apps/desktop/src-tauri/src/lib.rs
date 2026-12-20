@@ -581,7 +581,7 @@ struct StatusDto {
     hotkey: String,
     hotkeys: hotkeys::HotkeyPrefs,
     local_only_delete: bool,
-    autostart: bool,
+    autostart: Option<bool>,
     url_previews_enabled: bool,
     incoming_sync_toasts: bool,
     auto_accept_files: bool,
@@ -995,7 +995,11 @@ impl AppState {
             hotkey: legacy_hotkey,
             hotkeys: effective_hotkeys,
             local_only_delete: prefs.local_only_delete,
-            autostart: prefs.autostart,
+            // Match phone snapshots even when the user changes login items outside UniSync.
+            autostart: tokio::task::spawn_blocking(detect_os_autostart_enabled)
+                .await
+                .ok()
+                .flatten(),
             url_previews_enabled: prefs.url_previews_enabled,
             incoming_sync_toasts: prefs.incoming_sync_toasts,
             auto_accept_files: prefs.auto_accept_files,
@@ -2014,11 +2018,20 @@ fn format_tray_status_label(
     }
 }
 
-// AppIndicator ignores hover tooltips. Keep the full status in the menu and
-// clear the short panel label as soon as automatic sync resumes.
+// AppIndicator ignores hover tooltips. Keep peer counts in the menu and
+// use panel space only when capture or automatic sync is disabled.
 #[cfg(any(target_os = "linux", test))]
-fn linux_tray_title(setup_completed: bool, automatic_sync: bool) -> Option<&'static str> {
-    (setup_completed && !automatic_sync).then_some("Manual")
+fn linux_tray_title(
+    setup_completed: bool,
+    capture_enabled: bool,
+    automatic_sync: bool,
+) -> Option<&'static str> {
+    match (setup_completed, capture_enabled, automatic_sync) {
+        (true, false, false) => Some("Paused · Manual"),
+        (true, false, true) => Some("Paused"),
+        (true, true, false) => Some("Manual"),
+        _ => None,
+    }
 }
 
 async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
@@ -2061,7 +2074,11 @@ async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
         if let Some(tray) = app_for_main.tray_by_id(TRAY_ID) {
             let _ = tray.set_tooltip(Some(&tooltip));
             #[cfg(target_os = "linux")]
-            let _ = tray.set_title(linux_tray_title(setup_completed, automatic_sync));
+            let _ = tray.set_title(linux_tray_title(
+                setup_completed,
+                capture_enabled,
+                automatic_sync,
+            ));
         }
     });
 }
@@ -5496,22 +5513,26 @@ async fn set_autostart(state: State<'_, Arc<AppState>>, enabled: bool) -> Result
         }
         let prev_prefs = read_unpoisoned(&st.prefs).clone();
         let prev_autostart = prev_prefs.autostart;
-        let prev_effective = lock_unpoisoned(&st.effective_os).launch_at_login;
+        let prev_effective = detect_os_autostart_enabled();
 
         apply_os_autostart(enabled)?;
 
         let mut candidate = prev_prefs;
         candidate.autostart = enabled;
-        if let Err(err) = write_desktop_prefs_to_dir(&st.data_dir, &candidate) {
+        let save = if detect_os_autostart_enabled() == Some(enabled) {
+            write_desktop_prefs_to_dir(&st.data_dir, &candidate)
+        } else {
+            Err("Couldn't verify the system login setting.".to_string())
+        };
+        if let Err(err) = save {
             let rollback_target = prev_effective.unwrap_or(prev_autostart);
             if rollback_target != enabled {
-                if apply_os_autostart(rollback_target).is_ok() {
-                    lock_unpoisoned(&st.effective_os).launch_at_login = Some(rollback_target);
-                } else {
-                    lock_unpoisoned(&st.effective_os).launch_at_login = None;
-                }
-            } else {
-                lock_unpoisoned(&st.effective_os).launch_at_login = Some(enabled);
+                let _ = apply_os_autostart(rollback_target);
+            }
+            let observed = detect_os_autostart_enabled();
+            lock_unpoisoned(&st.effective_os).launch_at_login = observed;
+            if observed != Some(rollback_target) {
+                return Err("Couldn't restore the system login setting. Check your login items.".into());
             }
             return Err(err);
         }
@@ -7038,10 +7059,12 @@ mod tests {
     }
 
     #[test]
-    fn linux_tray_title_clears_when_automatic_sync_resumes() {
-        assert_eq!(linux_tray_title(false, false), None);
-        assert_eq!(linux_tray_title(true, false), Some("Manual"));
-        assert_eq!(linux_tray_title(true, true), None);
+    fn linux_tray_title_tracks_capture_and_sync_without_showing_peer_details() {
+        assert_eq!(linux_tray_title(false, false, false), None);
+        assert_eq!(linux_tray_title(true, true, false), Some("Manual"));
+        assert_eq!(linux_tray_title(true, false, false), Some("Paused · Manual"));
+        assert_eq!(linux_tray_title(true, false, true), Some("Paused"));
+        assert_eq!(linux_tray_title(true, true, true), None);
     }
 
     #[test]

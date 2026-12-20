@@ -1011,7 +1011,10 @@ export function SettingsModal({
   const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState(() =>
     limitBytesToMibInput(activeBytes, status.platform),
   );
+  const policyLimitEdited = useRef(false);
   useEffect(() => {
+    if (!isOpen) policyLimitEdited.current = false;
+    if (policyLimitEdited.current) return;
     setDraftPolicyLimitMib(previous => {
       if (activeBytes > 0 && limited) return limitBytesToMibInput(activeBytes, status.platform);
       return buildClipboardPolicy("size_limit", previous).policy ? previous : String(defaultLimitMibForPlatform(status.platform));
@@ -1115,6 +1118,7 @@ export function SettingsModal({
     setPolicySaving(applyToCircle ? "circle" : "local");
     try {
       const saved = await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      policyLimitEdited.current = false;
       onClipboardPolicyChange(saved);
       notify(applyToCircle ? "Applied clipboard rule to Circle" : "Clipboard rule updated");
     } catch (err) {
@@ -1326,13 +1330,16 @@ export function SettingsModal({
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Launch at login</span>
-                      <small>Start UniSync quietly in the tray when you sign in.</small>
+                      <small>{status.autostart == null
+                        ? "Login status unavailable. Check your system login items."
+                        : "Start UniSync quietly in the tray when you sign in."}</small>
                     </span>
                     <input
                       className="switch"
                       type="checkbox"
                       role="switch"
-                      checked={status.autostart}
+                      checked={status.autostart ?? false}
+                      disabled={status.autostart == null}
                       onChange={e => void run(() => api.setAutostart(e.target.checked))}
                     />
                   </label>
@@ -1826,6 +1833,7 @@ export function SettingsModal({
                             style={{ width: 120 }}
                             value={draftPolicyLimitMib}
                             onChange={e => {
+                              policyLimitEdited.current = true;
                               setDraftPolicyLimitMib(e.target.value);
                               setPolicyError("");
                             }}

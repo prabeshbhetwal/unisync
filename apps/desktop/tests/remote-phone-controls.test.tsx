@@ -628,9 +628,8 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     );
   });
 
-  test("SettingsModal renders Trusted Phone Controls in Devices & Transfers tab and refreshes on remote-settings-changed", async () => {
-    const onHotkeyPrefsChange = mock(() => {});
-    const modalProps: SettingsModalProps = {
+  function settingsProps(): SettingsModalProps {
+    return {
       open: true,
       initialTab: "transfers",
       onClose: () => {},
@@ -648,7 +647,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       },
       onSpacesStateChange: () => {},
       hotkeyPrefs: DEFAULT_HOTKEYS,
-      onHotkeyPrefsChange,
+      onHotkeyPrefsChange: mock(() => {}),
       onClipboardPolicyChange: () => {},
       transfers: [],
       plugins: [],
@@ -667,6 +666,46 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       notify: () => {},
       removeUnpinned: () => {},
     };
+  }
+
+  test("a remote policy refresh preserves an unsaved size limit until the modal closes", async () => {
+    const props = settingsProps();
+    props.initialTab = "clipboard";
+    await mount(<SettingsModal {...props} />);
+    const input = () => document.querySelector<HTMLInputElement>('[aria-label="Custom limit in MB"]')!;
+    expect(input().value).toBe("100");
+    await act(async () => {
+      const field = input();
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!;
+      setter.call(field, "37.5");
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    expect(input().value).toBe("37.5");
+    const next = makeStatus([]);
+    next.clipboard_download_policy!.effective.limit_bytes = 50 * 1024 * 1024;
+    await mount(<SettingsModal {...props} status={next} />);
+    expect(input().value).toBe("37.5");
+    expect(document.body.textContent).toContain("Text + attachments up to 50 MB");
+    await mount(<SettingsModal {...props} status={next} open={false} />);
+    await mount(<SettingsModal {...props} status={next} />);
+    expect(input().value).toBe("50");
+  });
+
+  test("the login switch follows OS status and identifies an unavailable probe", async () => {
+    const props = settingsProps();
+    const toggle = () => [...document.querySelectorAll("label")]
+      .find(label => label.textContent?.includes("Launch at login"))!.querySelector("input")!;
+    for (const autostart of [true, false, null]) {
+      await mount(<SettingsModal {...props} initialTab="general" status={{ ...props.status, autostart }} />);
+      expect(toggle().checked).toBe(autostart === true);
+      expect(toggle().disabled).toBe(autostart === null);
+    }
+    expect(document.body.textContent).toContain("Login status unavailable");
+  });
+
+  test("SettingsModal renders Trusted Phone Controls in Devices & Transfers tab and refreshes on remote-settings-changed", async () => {
+    const modalProps = settingsProps();
+    const { onHotkeyPrefsChange } = modalProps;
 
     // Static markup check verifies tab placement right between Personal Circle Devices and File Transfers
     const ssrHtml = renderToStaticMarkup(<SettingsModal {...modalProps} />);
