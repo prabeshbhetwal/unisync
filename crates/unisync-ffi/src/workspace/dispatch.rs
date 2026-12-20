@@ -127,7 +127,7 @@ pub(crate) async fn handle(
         "clips" => handle_clips(engine, &map).await,
         "screen" => handle_screen(engine, &map).await,
         "send" => handle_send(engine, &map).await,
-        "sendMultiTeam" => multi_team::send(engine, &map).await,
+        "sendMultiTeam" => multi_team::send(engine, map).await,
         "undoMultiTeam" | "multiTeamResult" => multi_team::status(&engine, op, &map),
         "split_route" => handle_split_route(engine, &map).await,
         "receipts" => handle_receipts(engine, &map).await,
@@ -982,9 +982,9 @@ async fn execute_screened_dispatch(
 
     // Resolve the roster again after screening. A stale device must never broaden
     // the route to its owner or to the rest of the circle, including on retry.
+    let circle = load_active_circle(&engine, team_circle_id).await?;
     let eng = engine.clone();
     let final_routes = tokio::task::spawn_blocking(move || {
-        let circle = active_circle(&eng, team_circle_id)?;
         let mut checked = HashSet::new();
         check_target_space(&eng, target_space)?;
         for route in &final_routes {
@@ -1593,34 +1593,18 @@ async fn handle_retry(
 // Shared Lookup, Conversion & Formatting Helpers
 // =============================================================================
 
-fn active_circles(engine: &UniSyncEngine) -> Result<Vec<TeamCircleView>, String> {
-    // list_team_circles filters expired circles and returns only active users and devices.
-    Ok(engine
-        .list_team_circles()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|c| {
-            c.status == TeamCircleStatus::Active
-                && c.members
-                    .iter()
-                    .any(|m| m.is_self && m.devices.iter().any(|d| d.is_self))
-        })
-        .collect())
-}
-
-fn active_circle(engine: &UniSyncEngine, id: TeamCircleId) -> Result<TeamCircleView, String> {
-    active_circles(engine)?
-        .into_iter()
-        .find(|c| c.team_circle_id == id)
-        .ok_or_else(|| "Team Circle not found or inactive".into())
+fn active_circle(c: &TeamCircleView) -> bool {
+    c.status == TeamCircleStatus::Active
+        && c.members.iter().any(|m| m.is_self && m.devices.iter().any(|d| d.is_self))
 }
 
 fn active_circle_names(
     engine: &UniSyncEngine,
     requested: Option<TeamCircleId>,
 ) -> Result<HashMap<TeamCircleId, String>, String> {
-    let names: HashMap<_, _> = active_circles(engine)?
+    let names: HashMap<_, _> = engine.list_team_circles().map_err(|e| e.to_string())?
         .into_iter()
+        .filter(active_circle)
         .filter(|c| requested.is_none_or(|id| c.team_circle_id == id))
         .map(|c| (c.team_circle_id, c.name))
         .collect();
@@ -1634,10 +1618,10 @@ async fn load_active_circle(
     engine: &Arc<UniSyncEngine>,
     team_circle_id: TeamCircleId,
 ) -> Result<TeamCircleView, String> {
-    let eng = engine.clone();
-    tokio::task::spawn_blocking(move || active_circle(&eng, team_circle_id))
-        .await
-        .map_err(|e| format!("team circle lookup task failed: {e}"))?
+    engine.list_dispatch_teams().await.map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|c| c.team_circle_id == team_circle_id && active_circle(c))
+        .ok_or_else(|| "Team Circle not found or inactive".into())
 }
 
 fn prefer_live(live: &TeamDispatchDeviceReceipt, row: &TeamDispatchRow) -> bool {

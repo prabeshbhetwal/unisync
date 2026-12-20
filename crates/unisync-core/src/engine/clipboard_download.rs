@@ -30,7 +30,7 @@ struct DeviceRule {
 type ExchangeState = (CircleId, Option<HlcTimestamp>, Instant);
 
 pub(super) struct ClipboardDownloads {
-    pub(super) policy_lock: Mutex<()>,
+    policy_lock: Mutex<()>,
     exchanges: Mutex<HashMap<DeviceId, ExchangeState>>,
     policy_changed: watch::Sender<u64>,
     preempt: watch::Sender<u64>,
@@ -228,7 +228,7 @@ impl UniSyncEngine {
         Ok(())
     }
 
-    pub(super) fn clipboard_policy_state(
+    fn clipboard_policy_state(
         &self,
         circle: Option<CircleId>,
     ) -> Result<ClipboardDownloadPolicyState, StorageError> {
@@ -249,13 +249,9 @@ impl UniSyncEngine {
     }
 
     pub fn clipboard_download_policy(&self) -> ClipboardDownloadPolicyState {
-        let _lock = self
-            .clipboard_downloads
-            .policy_lock
-            .lock()
-            .expect("clipboard rule lock");
-        let circle = self.circle_id_and_epoch().ok().map(|(id, _)| id);
-        self.clipboard_policy_state(circle).unwrap_or_else(|error| {
+        let guard = self.circle.read().expect("circle lock");
+        let circle = guard.as_ref().map(CircleManager::circle_id);
+        self.read_clipboard_policy(circle).unwrap_or_else(|error| {
             warn!("could not load clipboard download setting: {error}");
             let off = ClipboardDownloadPolicy {
                 mode: ClipboardDownloadMode::Off,
@@ -270,22 +266,30 @@ impl UniSyncEngine {
         })
     }
 
-    pub fn set_clipboard_download_policy(
-        &self,
-        policy: ClipboardDownloadPolicy,
-        apply_to_circle: bool,
-    ) -> Result<ClipboardDownloadPolicyState, EngineError> {
+    // All policy paths acquire membership before the policy mutex. Callers
+    // already holding membership must never take another Circle read lock.
+    pub(super) fn read_clipboard_policy(
+        &self, circle: Option<CircleId>,
+    ) -> Result<ClipboardDownloadPolicyState, StorageError> {
         let _lock = self
             .clipboard_downloads
             .policy_lock
             .lock()
             .expect("clipboard rule lock");
-        let (circle, _) = self.circle_id_and_epoch()?;
-        self.set_clipboard_download_policy_locked(circle, policy, apply_to_circle)
+        self.clipboard_policy_state(circle)
     }
 
-    // Remote calls hold both the policy lock and the current membership read guard.
-    pub(super) fn set_clipboard_download_policy_locked(
+    pub fn set_clipboard_download_policy(
+        &self,
+        policy: ClipboardDownloadPolicy,
+        apply_to_circle: bool,
+    ) -> Result<ClipboardDownloadPolicyState, EngineError> {
+        let guard = self.circle.read().expect("circle lock");
+        let circle = guard.as_ref().ok_or_else(|| EngineError::State("no active circle".into()))?;
+        self.set_clipboard_policy_for_circle(circle.circle_id(), policy, apply_to_circle)
+    }
+
+    pub(super) fn set_clipboard_policy_for_circle(
         &self,
         circle: CircleId,
         policy: ClipboardDownloadPolicy,
@@ -296,6 +300,7 @@ impl UniSyncEngine {
                 "invalid clipboard download limit".into(),
             ));
         }
+        let _lock = self.clipboard_downloads.policy_lock.lock().expect("clipboard rule lock");
         let (current, overrides_invalid) = match self.saved_shared_rule(circle) {
             Err(StorageError::Cbor(_)) => (None, true),
             result => (result?, false),
@@ -345,12 +350,14 @@ impl UniSyncEngine {
         circle: CircleId,
         rule: SignedClipboardDownloadPolicy,
     ) -> Result<(), EngineError> {
+        let guard = self.circle.read().expect("circle lock");
+        let membership = guard.as_ref().ok_or_else(|| EngineError::State("no active circle".into()))?;
         let _lock = self
             .clipboard_downloads
             .policy_lock
             .lock()
             .expect("clipboard rule lock");
-        if self.circle_id_and_epoch()?.0 != circle || !rule.policy.is_valid() {
+        if membership.circle_id() != circle || !rule.policy.is_valid() {
             return Ok(());
         }
         if self
@@ -362,7 +369,8 @@ impl UniSyncEngine {
         let member = if rule.revision.node_id == self.device_id() {
             self.local_profile()
         } else {
-            self.member_profile(rule.revision.node_id)?
+            membership.find_member(&rule.revision.node_id)
+                .ok_or(NetworkError::UntrustedPeer(rule.revision.node_id))?.clone()
         };
         crate::crypto::verify_ed25519(
             &member.ed25519_pub,

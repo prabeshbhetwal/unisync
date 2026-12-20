@@ -49,9 +49,11 @@ type Response = {
 }
 ```
 
-Only the computer can grant access. Replace all scopes at once with a nonempty, unique list and a label of at most 128 UTF-8 bytes without control characters. Revoking a Circle device also clears its grant. A phone with any grant can fetch the subset it may inspect. Only `diagnostics_read` exposes display session and local-only indicators. Treat missing values as unavailable. The rejection-only action `{"action":"set_local_only","value":"os_permissions"}` plus the device ID returns `local_approval_required`. Never render a setter for any local-only field.
+Only the computer can grant access. Replace all scopes at once with a nonempty, unique list and a label of at most 128 UTF-8 bytes without control characters. Revoking a Circle device also clears its grant. Re-admission requires a new grant, including after a Circle history change. A phone with any grant can fetch the subset it may inspect. Only `diagnostics_read` exposes display session and local-only indicators. Treat missing values as unavailable.
 
-Host listing refreshes connected computers from the phone. Offline authorization and state are last known. Only `confirmed` with a fresh snapshot confirms a change. A two-second exchange timeout returns `host_offline` and an optional cached snapshot marked offline. Refresh before retrying an ambiguous change. No remote commands are queued. An online peer without negotiated support returns `unsupported_on_platform`.
+Never render a setter for any local-only field. If a phone sends the rejection-only action `{"action":"set_local_only","value":"os_permissions"}` plus the device ID, a connected host returns `local_approval_required` to a granted phone and `unauthorized` to an ungranted personal phone. Team membership alone always gives `team_peer_forbidden`.
+
+Host listing refreshes connected computers from the phone. Offline authorization and state are last known. Only `confirmed` with a fresh snapshot confirms a change. A ten-second exchange timeout returns `host_offline` and an optional cached snapshot marked offline. Refresh before retrying an ambiguous change. No remote commands are queued. An online peer without negotiated support returns `unsupported_on_platform`. Use exactly the listed argument keys. The host can advertise up to 64 distinct hotkey presets of 1–128 UTF-8 bytes each, without control characters.
 
 Choose a hotkey from the advertised list. Incoming rules apply only to the target computer. Use zero bytes with `off` or `text_only`, and 1 through 9007199254740991 inclusive with `size_limit`. The upper endpoint means unlimited.
 
@@ -95,12 +97,14 @@ type DeviceReceipt = {
 
 - Supply 1–32 targets, up to 256 unique clips and a 64-character hex version per item. Each team requires nonempty user IDs, nonempty device IDs, both, or explicit `all_members:true`. When both lists are present, every selected device must belong to a selected user and every selected user must have a selected device. Empty or null selectors fail closed.
 - Defaults are `online_only:false`, `target_space:"work"`, `shield_policy:"allow_override"`, `ttl_secs:14400` and `undo_delay_secs:0`. Only the Team message is shared, trimmed to a nonempty string of at most 4096 UTF-8 bytes or omitted. Overrides belong to a single target and cap TTL at 900 seconds. Pending OCR blocks multi-team submission.
-- With a delay of 1–30 whole seconds, keep the returned `undo_id`. Call `dispatch.undoMultiTeam` or `dispatch.multiTeamResult` with `{undo_id: string}`. All three operations return `Submission`. Only `cancelled` confirms Undo. Poll until cancelled or complete. Tokens are scoped to the running engine for five minutes. A restart discards pending work. If every target is invalid, the result is immediate.
+- With a delay of 1–30 whole seconds, keep the returned `undo_id`. Call `dispatch.undoMultiTeam` or `dispatch.multiTeamResult` with `{undo_id: string}`. All three operations return `Submission`. Only `cancelled` confirms Undo. Poll until cancelled or complete. Completed and cancelled results remain on the running engine for up to five minutes and can be reclaimed at the 128-window limit. A restart discards pending work. If every target is invalid, the result is immediate.
 - Results follow input order. A malformed ID gives `team_id:null`. A rejected team has no receipt. A submitted team has a distinct batch ID and one receipt per selected device. Follow `dispatch.receipts` with `{batch_id: string}` for delivery. Only `AcceptedVerified` confirms verification. Use existing `dispatch.cancel` once submitted.
 
 ## Clipboard and Circle
 
-Both iOS and Android capture responses include `capture_ticket` on a successful capture. Pass it as `ticket` within 120 seconds on the same engine. Work Safe and item visibility still apply.
+Successful iOS and Android text, image and file captures include `capture_ticket`. The separate `capture_otp` operation does not issue a ticket. Pass a capture ticket as `ticket` within 120 seconds on the same engine. Work Safe and item visibility still apply.
+
+Clipboard Undo restores the clip and its local description within the clip's retention window. Clearing a description has no separate Undo. Team Undo cancels a pending submission and leaves the source clip and its description intact.
 
 | Operation | Arguments | Data |
 | --- | --- | --- |

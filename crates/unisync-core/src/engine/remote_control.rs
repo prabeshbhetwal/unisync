@@ -1,5 +1,7 @@
 //! Direct personal-session RPC. No offline queue, replica, relay, or Team handler.
 use super::*;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+const REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 mod tests;
 use unisync_protocol::{
@@ -186,35 +188,17 @@ impl UniSyncEngine {
         request: &RemoteControlRequest,
     ) -> Result<RemoteHostSnapshot, Status> {
         // Keep authorization and execution atomic with respect to grant changes and
-        // Circle revocation. Use the same policy -> circle lock order as local changes.
+        // Circle revocation. Never reacquire circle or call the adapter under the policy mutex.
         let host = self
             .remote_control
             .host
             .lock()
             .map_err(|_| Status::Declined)?;
-        let _policy = self
-            .clipboard_downloads
-            .policy_lock
-            .lock()
-            .expect("clipboard rule lock");
         let guard = self.circle.read().expect("circle lock");
         let circle = guard.as_ref().ok_or(Status::Unauthorized)?;
         if !phone(self.remote_peer(circle, peer)?.platform) {
             return Err(Status::Unauthorized);
         }
-        if request.target_device_id != self.device_id() || request.request_id.is_nil() {
-            return Err(Status::InvalidRequest);
-        }
-        let required = match &request.action {
-            Action::SetLocalOnly(_) => return Err(Status::LocalApprovalRequired),
-            Action::SetStartup(_) => Some(Scope::Startup),
-            Action::SetHotkeyPreset(_) => Some(Scope::Hotkeys),
-            Action::SetWorkSafe(_) => Some(Scope::WorkSafe),
-            Action::SetAutoSync(_) | Action::SetIncomingPolicy { .. } => Some(Scope::SyncPolicy),
-            // Fetch only reveals settings in the caller's grant. Diagnostics
-            // are independently gated, including the display session.
-            Action::FetchSnapshot => None,
-        };
         let scopes = self
             .storage
             .remote_grants(self.device_id(), circle.circle_id())
@@ -223,16 +207,37 @@ impl UniSyncEngine {
             .find(|g| g.controller_device_id == peer && !g.granted_scopes.is_empty())
             .ok_or(Status::Unauthorized)?
             .granted_scopes;
+        if request.target_device_id != self.device_id() || request.request_id.is_nil() {
+            return Err(Status::InvalidRequest);
+        }
+        let required = match &request.action {
+            Action::SetStartup(_) => Some(Scope::Startup),
+            Action::SetHotkeyPreset(_) => Some(Scope::Hotkeys),
+            Action::SetWorkSafe(_) => Some(Scope::WorkSafe),
+            Action::SetAutoSync(_) | Action::SetIncomingPolicy { .. } => Some(Scope::SyncPolicy),
+            // Fetch only reveals settings in the caller's grant. Diagnostics
+            // are independently gated, including the display session.
+            Action::FetchSnapshot | Action::SetLocalOnly(_) => None,
+        };
         if required.is_some_and(|scope| !scopes.contains(&scope)) {
             return Err(Status::Unauthorized);
+        }
+        if !request.action.valid_parameters() {
+            return Err(Status::InvalidRequest);
         }
         let local = self.local_profile();
         let platform = RemoteHostPlatform::from_platform(local.platform)
             .ok_or(Status::UnsupportedOnPlatform)?;
+        let settings = || {
+            catch_unwind(AssertUnwindSafe(|| {
+                host.as_ref().map(|d| d.settings()).unwrap_or_default()
+            }))
+            .map_err(|_| Status::Declined)
+        };
         let apply = |change| {
-            host.as_ref()
-                .ok_or(Status::UnsupportedOnPlatform)?
-                .apply(change)
+            let delegate = host.as_ref().ok_or(Status::UnsupportedOnPlatform)?;
+            catch_unwind(AssertUnwindSafe(|| delegate.apply(change)))
+                .map_err(|_| Status::Declined)?
                 .map_err(|err| match err {
                     RemoteHostError::Declined => Status::Declined,
                     RemoteHostError::LocalApprovalRequired => Status::LocalApprovalRequired,
@@ -245,17 +250,11 @@ impl UniSyncEngine {
             Action::SetStartup(enabled) => apply(RemoteHostChange::Startup(*enabled))?,
             Action::SetAutoSync(enabled) => apply(RemoteHostChange::AutoSync(*enabled))?,
             Action::SetHotkeyPreset(name) => {
-                let settings = host
-                    .as_ref()
-                    .ok_or(Status::UnsupportedOnPlatform)?
-                    .settings();
+                let settings = settings()?;
                 if settings.available_hotkey_presets.is_empty() {
                     return Err(Status::UnsupportedOnPlatform);
                 }
-                if name.is_empty()
-                    || name.len() > 128
-                    || !settings.available_hotkey_presets.contains(name)
-                {
+                if !settings.available_hotkey_presets.contains(name) {
                     return Err(Status::InvalidRequest);
                 }
                 apply(RemoteHostChange::HotkeyPreset(name.clone()))?;
@@ -268,19 +267,16 @@ impl UniSyncEngine {
                     mode: *mode,
                     limit_bytes: *limit_bytes,
                 };
-                if !policy.is_valid() {
-                    return Err(Status::InvalidRequest);
-                }
-                self.set_clipboard_download_policy_locked(circle.circle_id(), policy, false)
+                self.set_clipboard_policy_for_circle(circle.circle_id(), policy, false)
                     .map_err(|_| Status::Declined)?;
             }
         }
 
-        let settings = host.as_ref().map(|d| d.settings()).unwrap_or_default();
+        let settings = settings()?;
         let read = |scope| scopes.contains(&scope);
         let incoming = if read(Scope::SyncPolicy) {
             Some(
-                self.clipboard_policy_state(Some(circle.circle_id()))
+                self.read_clipboard_policy(Some(circle.circle_id()))
                     .map_err(|_| Status::Declined)?
                     .effective,
             )
@@ -307,7 +303,13 @@ impl UniSyncEngine {
             } else {
                 vec![]
             },
-            work_safe: read(Scope::WorkSafe).then(|| self.get_spaces_state().work_safe),
+            work_safe: read(Scope::WorkSafe).then(|| {
+                self.spaces_runtime
+                    .state
+                    .read()
+                    .expect("spaces lock")
+                    .work_safe
+            }),
             auto_sync: settings.auto_sync.filter(|_| read(Scope::SyncPolicy)),
             incoming_mode: incoming.map(|p| p.mode),
             limit_bytes: incoming.map(|p| p.limit_bytes),
@@ -318,7 +320,7 @@ impl UniSyncEngine {
             },
             granted_scopes: scopes,
         };
-        if !confirmed(&request.action, &snapshot) {
+        if !snapshot.valid_settings() || !confirmed(&request.action, &snapshot) {
             return Err(Status::Declined);
         }
         Ok(snapshot)
@@ -370,8 +372,18 @@ impl UniSyncEngine {
             let mut snapshot =
                 self.storage
                     .cached_remote_host(self.device_id(), circle.circle_id(), id)?;
+            let authorized = if online {
+                status.get(&id) == Some(&Status::Confirmed)
+            } else {
+                snapshot.as_ref().is_some_and(|s| s.authorized)
+            };
+            if !authorized {
+                snapshot = None;
+            }
             if let Some(cached) = &mut snapshot {
                 cached.online = online;
+                cached.authorized = authorized;
+                cached.host_name.clone_from(&member.device_name);
             }
             let history = self.peer_diagnostics(id);
             let last_seen_ms = history
@@ -385,11 +397,7 @@ impl UniSyncEngine {
                 platform,
                 online,
                 last_seen_ms,
-                authorized: if online {
-                    status.get(&id) == Some(&Status::Confirmed)
-                } else {
-                    snapshot.as_ref().is_some_and(|s| s.authorized)
-                },
+                authorized,
                 snapshot,
             });
         }
@@ -403,7 +411,7 @@ impl UniSyncEngine {
     ) -> RemoteControlResponse {
         let request_id = Uuid::new_v4();
         let fail = |status| response(request_id, target, status);
-        let (circle_id, platform) = {
+        let circle_id = {
             let guard = self.circle.read().expect("circle lock");
             let Some(circle) = guard.as_ref() else {
                 return fail(Status::Unauthorized);
@@ -415,13 +423,13 @@ impl UniSyncEngine {
             if !phone(self.local_profile().platform) {
                 return fail(Status::Unauthorized);
             }
-            let Some(platform) = RemoteHostPlatform::from_platform(peer.platform) else {
+            if RemoteHostPlatform::from_platform(peer.platform).is_none() {
                 return fail(Status::UnsupportedOnPlatform);
-            };
-            (circle.circle_id(), platform)
+            }
+            circle.circle_id()
         };
-        if matches!(action, Action::SetLocalOnly(_)) {
-            return fail(Status::LocalApprovalRequired);
+        if !action.valid_parameters() {
+            return fail(Status::InvalidRequest);
         }
         let link = self
             .peer_links
@@ -443,19 +451,19 @@ impl UniSyncEngine {
             });
             // One request, one reply on the same mutually authenticated stream.
             // No retry after an ambiguous timeout, especially for mutations.
-            Self::replica_exchange(link, self, &msg).await
+            self.exchange_with_timeout(link, &msg, REMOTE_TIMEOUT).await
         } else {
             None
         };
 
         let guard = self.circle.read().expect("circle lock");
-        if !guard.as_ref().is_some_and(|c| {
-            c.circle_id() == circle_id
-                && c.is_active_member(&target)
-                && c.is_active_member(&self.device_id())
-        }) {
+        let Some(peer) = guard
+            .as_ref()
+            .filter(|c| c.circle_id() == circle_id && c.is_active_member(&self.device_id()))
+            .and_then(|c| c.find_member(&target))
+        else {
             return fail(Status::Unauthorized);
-        }
+        };
         let offline = || {
             let mut result = fail(Status::HostOffline);
             result.snapshot = self
@@ -465,6 +473,7 @@ impl UniSyncEngine {
                 .flatten();
             if let Some(cached) = &mut result.snapshot {
                 cached.online = false;
+                cached.host_name.clone_from(&peer.device_name);
             }
             result
         };
@@ -489,18 +498,31 @@ impl UniSyncEngine {
             }
             return fail(reply.status);
         }
-        let Some(mut snapshot) = reply.snapshot else {
+        let Some(snapshot) = reply.snapshot else {
             return fail(Status::InvalidRequest);
         };
+        self.confirm_remote_snapshot(circle_id, peer, request_id, &action, snapshot)
+    }
+
+    fn confirm_remote_snapshot(
+        &self,
+        circle_id: CircleId,
+        peer: &DeviceProfile,
+        request_id: Uuid,
+        action: &Action,
+        mut snapshot: RemoteHostSnapshot,
+    ) -> RemoteControlResponse {
+        let target = peer.device_id;
         if snapshot.host_device_id != target
-            || snapshot.platform != platform
+            || Some(snapshot.platform) != RemoteHostPlatform::from_platform(peer.platform)
             || !snapshot.online
             || !snapshot.authorized
-            || snapshot.granted_scopes.is_empty()
-            || !confirmed(&action, &snapshot)
+            || !snapshot.valid_settings()
+            || !confirmed(action, &snapshot)
         {
-            return fail(Status::InvalidRequest);
+            return response(request_id, target, Status::InvalidRequest);
         }
+        snapshot.host_name.clone_from(&peer.device_name);
         snapshot.last_seen_ms = now_unix_ms();
         // A cache failure cannot undo or invalidate the host's confirmation.
         if self

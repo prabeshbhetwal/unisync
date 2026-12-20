@@ -1184,15 +1184,20 @@ impl Storage {
         let circle_id = snapshot.latest_epoch.body.circle_id.to_hex();
         // A new admission with the same key must negotiate capabilities again.
         // Keep the last known routes, but discard observations from prior membership.
-        let previous: Option<i64> = tx.query_row(
-            "SELECT epoch FROM circle_state WHERE id = 1 AND circle_id = ?1",
+        // A winning fork can replace earlier admissions even at a lower height.
+        // Only the identical signed prefix is safe to skip. A missing or damaged
+        // previous snapshot forces a full scan, including the local admission.
+        let previous: Option<Vec<u8>> = tx.query_row(
+            "SELECT snapshot_cbor FROM circle_state WHERE id = 1 AND circle_id = ?1",
             [&circle_id],
             |row| row.get(0),
         ).optional()?;
+        let common = previous.as_deref()
+            .and_then(|raw| ciborium::from_reader::<CircleSnapshot, _>(raw).ok())
+            .map_or(0, |old| old.epoch_chain.iter().zip(&snapshot.epoch_chain)
+                .take_while(|(before, after)| before == after).count());
         remote_control::prune_peers(&tx, snapshot, &circle_id)?;
-        for epoch in snapshot.epoch_chain.iter().rev()
-            .take_while(|epoch| previous.is_none_or(|n| epoch.body.epoch > n as u64))
-        {
+        for epoch in &snapshot.epoch_chain[common..] {
             let id = match &epoch.body.action {
                 CircleAction::RevokeMember { revoked_device_id, .. } => *revoked_device_id,
                 CircleAction::AddMember { member } => member.device_id,

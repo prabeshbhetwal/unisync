@@ -89,6 +89,18 @@ async fn personal_rpc_checks_each_scope_and_revokes_durably() {
     let peer = controller.device_id();
     let call = |a| controller.request_remote_control(id, a);
     assert!(host.list_remote_grants().unwrap().is_empty());
+    assert_eq!(
+        call(Action::SetLocalOnly(LocalOnlyCapability::McpServerAuth))
+            .await
+            .status,
+        Status::Unauthorized
+    );
+    let mut malformed = request(&controller, Action::FetchSnapshot);
+    malformed.request_id = Uuid::nil();
+    assert_eq!(
+        host.handle_remote_control(peer, malformed).status,
+        Status::Unauthorized
+    );
     assert!(!controller.list_remote_hosts().await.unwrap()[0].authorized);
     assert_eq!(
         call(Action::FetchSnapshot).await.status,
@@ -241,6 +253,10 @@ async fn restart_retains_grant_and_offline_changes_only_return_cached_state() {
     })
     .await
     .unwrap();
+    let offline_host = controller.list_remote_hosts().await.unwrap().pop().unwrap();
+    assert!(offline_host.authorized && !offline_host.online);
+    let listed = offline_host.snapshot.unwrap();
+    assert!(listed.authorized && !listed.online);
     for action in [Action::SetWorkSafe(true), Action::FetchSnapshot] {
         let offline = controller.request_remote_control(id, action).await;
         assert_eq!(offline.status, Status::HostOffline);
@@ -286,6 +302,8 @@ async fn legacy_hello_has_no_capability_and_receives_no_command() {
     );
     host.set_remote_grant(phone.device_id(), vec![Scope::WorkSafe], "Phone".into())
         .unwrap();
+    let listed = phone.list_remote_hosts().await.unwrap().pop().unwrap();
+    assert!(listed.authorized && listed.snapshot.unwrap().authorized);
     phone
         .peer_links
         .write()
@@ -293,12 +311,251 @@ async fn legacy_hello_has_no_capability_and_receives_no_command() {
         .get_mut(&host.device_id())
         .unwrap()
         .remote_control = None;
+    let legacy = phone.list_remote_hosts().await.unwrap().pop().unwrap();
+    assert!(legacy.online && !legacy.authorized && legacy.snapshot.is_none());
     let reply = phone
         .request_remote_control(host.device_id(), Action::SetWorkSafe(true))
         .await;
     assert_eq!(reply.status, Status::UnsupportedOnPlatform);
     assert!(!host.get_spaces_state().work_safe);
     assert_eq!(phone.connected_peers().await.len(), 1);
+    host.shutdown();
+    phone.shutdown();
+}
+
+// Install a signed admission without starting a connection that would reconcile
+// the competing histories or take unrelated locks in the concurrency fixtures.
+async fn admitted(dir: &Path) -> (Arc<UniSyncEngine>, Arc<UniSyncEngine>) {
+    let host = engine(dir.join("host"), "Host", PlatformKind::Linux).await;
+    let phone = engine(dir.join("phone"), "Phone", PlatformKind::Ios).await;
+    {
+        let mut guard = host.circle.write().unwrap();
+        let circle = guard.as_mut().unwrap();
+        circle
+            .add_member(&host.identity, phone.local_profile())
+            .unwrap();
+        host.storage
+            .save_circle_snapshot(circle.snapshot())
+            .unwrap();
+        phone
+            .storage
+            .save_circle_snapshot(circle.snapshot())
+            .unwrap();
+        *phone.circle.write().unwrap() = Some(circle.clone());
+    }
+    host.set_remote_grant(phone.device_id(), vec![Scope::WorkSafe], "Phone".into())
+        .unwrap();
+    (host, phone)
+}
+
+#[tokio::test]
+async fn work_safe_snapshot_finishes_with_waiting_circle_writer() {
+    use std::sync::mpsc;
+    struct Pause(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>);
+    impl RemoteHostControlDelegate for Pause {
+        fn settings(&self) -> RemoteHostSettings {
+            self.0.send(()).unwrap();
+            self.1
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            RemoteHostSettings::default()
+        }
+        fn apply(&self, _: RemoteHostChange) -> Result<(), RemoteHostError> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (host, phone) = admitted(dir.path()).await;
+    let (ready_tx, ready) = mpsc::sync_channel(1);
+    let (resume, resume_rx) = mpsc::sync_channel(1);
+    host.set_remote_host_delegate(Some(Arc::new(Pause(ready_tx, Mutex::new(resume_rx)))));
+    let (done_tx, done) = mpsc::sync_channel(1);
+    let reader = host.clone();
+    let peer = phone.device_id();
+    let read = std::thread::spawn(move || {
+        let result =
+            reader.apply_remote_request(peer, &request(&reader, Action::SetWorkSafe(true)));
+        done_tx.send(result).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let circle = host.circle.clone();
+    let writer = std::thread::spawn(move || drop(circle.write().unwrap()));
+    // On writer-preferring platforms, wait until a new reader would block.
+    let start = Instant::now();
+    while host.circle.try_read().is_ok() && start.elapsed() < Duration::from_millis(500) {
+        std::thread::yield_now();
+    }
+    resume.send(()).unwrap();
+    let result = done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("nested Circle lock")
+        .unwrap();
+    assert_eq!(result.work_safe, Some(true));
+    read.join().unwrap();
+    writer.join().unwrap();
+    host.shutdown();
+    phone.shutdown();
+}
+
+#[tokio::test]
+async fn fork_revoke_and_readmit_below_local_head_purges_both_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, phone) = admitted(dir.path()).await;
+    let peer = phone.device_id();
+    let mut local = host.circle.read().unwrap().clone().unwrap();
+    let id = local.circle_id();
+    let mut fork = local.clone();
+    let snapshot = host
+        .apply_remote_request(peer, &request(&host, Action::FetchSnapshot))
+        .unwrap();
+    phone
+        .storage
+        .cache_remote_host(peer, id, &snapshot)
+        .unwrap();
+    for name in ["Host A", "Host B", "Host C"] {
+        let mut profile = host.local_profile();
+        profile.device_name = name.into();
+        local.update_profile(&host.identity, profile).unwrap();
+    }
+    for side in [&host, &phone] {
+        side.storage.save_circle_snapshot(local.snapshot()).unwrap();
+    }
+    assert_eq!(host.list_remote_grants().unwrap().len(), 1);
+    assert!(phone
+        .storage
+        .cached_remote_host(peer, id, host.device_id())
+        .unwrap()
+        .is_some());
+    fork.revoke_member(&host.identity, peer, "test").unwrap();
+    fork.add_member(&host.identity, phone.local_profile())
+        .unwrap();
+    assert!(local.current_epoch() > fork.current_epoch());
+    assert!(matches!(
+        local
+            .merge_remote_chain(&fork.snapshot().epoch_chain, true)
+            .unwrap(),
+        ChainMerge::SwitchedFork { .. }
+    ));
+    assert!(local.is_active_member(&peer));
+    for side in [&host, &phone] {
+        side.storage.save_circle_snapshot(local.snapshot()).unwrap();
+    }
+    assert!(host.list_remote_grants().unwrap().is_empty());
+    assert!(phone
+        .storage
+        .cached_remote_host(peer, id, host.device_id())
+        .unwrap()
+        .is_none());
+    host.shutdown();
+    phone.shutdown();
+}
+
+#[tokio::test]
+async fn invalid_snapshots_never_reach_the_cache_or_override_signed_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, phone) = admitted(dir.path()).await;
+    let peer = phone.device_id();
+    let id = host.circle_id_and_epoch().unwrap().0;
+    let profile = phone.member_profile(host.device_id()).unwrap();
+    let confirm = |snapshot| {
+        phone.confirm_remote_snapshot(
+            id,
+            &profile,
+            Uuid::new_v4(),
+            &Action::FetchSnapshot,
+            snapshot,
+        )
+    };
+    let mut valid = host
+        .apply_remote_request(peer, &request(&host, Action::FetchSnapshot))
+        .unwrap();
+    valid
+        .granted_scopes
+        .extend([Scope::Hotkeys, Scope::SyncPolicy, Scope::DiagnosticsRead]);
+    let indicator = LocalOnlyStatus {
+        capability: LocalOnlyCapability::OsAccessibility,
+        enabled: None,
+    };
+    let mut invalid = vec![valid.clone(); 8];
+    invalid[0].granted_scopes.push(Scope::WorkSafe);
+    invalid[1].available_hotkey_presets = (0..65).map(|i| i.to_string()).collect();
+    invalid[2].hotkey_preset = Some("a".repeat(129));
+    invalid[3].local_only_statuses = vec![indicator.clone(), indicator];
+    invalid[4].limit_bytes = Some(123);
+    invalid[5].incoming_mode = Some(ClipboardDownloadMode::SizeLimit);
+    invalid[5].limit_bytes = Some(0);
+    invalid[6].available_hotkey_presets = vec!["a".repeat(129)];
+    invalid[7].granted_scopes = vec![Scope::Startup; 6];
+    for bad in invalid {
+        assert_eq!(confirm(bad).status, Status::InvalidRequest);
+        assert!(phone
+            .storage
+            .cached_remote_host(peer, id, host.device_id())
+            .unwrap()
+            .is_none());
+    }
+    valid.host_name = "untrusted\nname".into();
+    assert_eq!(
+        confirm(valid).snapshot.unwrap().host_name,
+        profile.device_name
+    );
+    assert_eq!(
+        phone
+            .storage
+            .cached_remote_host(peer, id, host.device_id())
+            .unwrap()
+            .unwrap()
+            .host_name,
+        profile.device_name
+    );
+    host.shutdown();
+    phone.shutdown();
+}
+
+#[tokio::test]
+async fn adapter_panics_decline_without_poisoning_grants_or_policy() {
+    struct Broken;
+    impl RemoteHostControlDelegate for Broken {
+        fn settings(&self) -> RemoteHostSettings {
+            panic!("synthetic settings failure")
+        }
+        fn apply(&self, _: RemoteHostChange) -> Result<(), RemoteHostError> {
+            panic!("synthetic apply failure")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (host, phone) = admitted(dir.path()).await;
+    let peer = phone.device_id();
+    host.set_remote_grant(peer, vec![Scope::Startup, Scope::Hotkeys], "Phone".into())
+        .unwrap();
+    host.set_remote_host_delegate(Some(Arc::new(Broken)));
+    for action in [
+        Action::SetStartup(true),
+        Action::SetHotkeyPreset("default".into()),
+        Action::FetchSnapshot,
+    ] {
+        assert_eq!(
+            host.handle_remote_control(peer, request(&host, action))
+                .status,
+            Status::Declined
+        );
+        assert!(host.clipboard_download_policy().effective.is_valid());
+    }
+    host.set_remote_host_delegate(None);
+    assert!(host.revoke_remote_grant(peer).unwrap());
+    host.set_remote_grant(peer, vec![Scope::SyncPolicy], "Phone".into())
+        .unwrap();
+    let change = Action::SetIncomingPolicy {
+        mode: ClipboardDownloadMode::TextOnly,
+        limit_bytes: 0,
+    };
+    assert_eq!(
+        host.handle_remote_control(peer, request(&host, change))
+            .status,
+        Status::Confirmed
+    );
     host.shutdown();
     phone.shutdown();
 }

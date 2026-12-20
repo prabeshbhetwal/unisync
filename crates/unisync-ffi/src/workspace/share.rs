@@ -21,9 +21,19 @@ struct Capture {
 
 static CAPTURES: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
 
+fn capture_tickets() -> std::sync::MutexGuard<'static, Vec<Capture>> {
+    CAPTURES.lock().unwrap_or_else(|poisoned| {
+        // Invalidate possibly half-updated tickets before accepting new captures.
+        let mut tickets = poisoned.into_inner();
+        tickets.clear();
+        CAPTURES.clear_poison();
+        tickets
+    })
+}
+
 pub(crate) fn issue(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> Uuid {
     let ticket = Uuid::new_v4();
-    let mut captures = CAPTURES.lock().expect("capture tickets");
+    let mut captures = capture_tickets();
     captures.retain(|c| c.issued.elapsed() < TTL && c.owner.strong_count() > 0 && c.id != rec.id);
     if captures.len() >= 512 {
         captures.remove(0);
@@ -62,7 +72,7 @@ pub(super) async fn handle(
     }
     let ticket = parse("ticket")?;
     let hash = {
-        let mut captures = CAPTURES.lock().map_err(|_| UNAVAILABLE)?;
+        let mut captures = capture_tickets();
         let capture = captures
             .iter_mut()
             .find(|c| {

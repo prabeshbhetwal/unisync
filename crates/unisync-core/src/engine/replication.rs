@@ -291,8 +291,17 @@ impl UniSyncEngine {
         engine: &Self,
         msg: &WireMessage,
     ) -> Option<WireMessage> {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let (mut send, mut recv) = engine.open_bi_on_link(link).await.ok()?;
+        engine.exchange_with_timeout(link, msg, std::time::Duration::from_secs(2)).await
+    }
+
+    pub(super) async fn exchange_with_timeout(
+        &self,
+        link: &ActivePeerLink,
+        msg: &WireMessage,
+        timeout: std::time::Duration,
+    ) -> Option<WireMessage> {
+        tokio::time::timeout(timeout, async {
+            let (mut send, mut recv) = self.open_bi_on_link(link).await.ok()?;
             send.write_wire(msg).await.ok()?;
             let response = recv.read_wire().await.ok().flatten();
             send.finish().await;

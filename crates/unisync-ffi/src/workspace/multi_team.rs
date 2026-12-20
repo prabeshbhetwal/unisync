@@ -18,7 +18,7 @@ struct Submission {
 }
 
 impl Submission {
-    fn freeze(engine: &UniSyncEngine, args: &Map<String, Value>) -> Result<Self, String> {
+    fn freeze(circles: &[TeamCircleView], args: &Map<String, Value>) -> Result<Self, String> {
         if args.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -53,7 +53,6 @@ impl Submission {
         if message.as_ref().is_some_and(|s| s.len() > 4096) {
             return Err("Message exceeds 4096 bytes".into());
         }
-        let circles = active_circles(engine)?;
         let mut seen = HashSet::new();
         let mut teams = Vec::with_capacity(targets.len());
         for target in targets {
@@ -85,7 +84,7 @@ impl Submission {
                 }
                 let team = circles
                     .iter()
-                    .find(|c| c.team_circle_id == id)
+                    .find(|c| c.team_circle_id == id && active_circle(c))
                     .ok_or("Team Circle not found or inactive")?;
                 // Overrides are always scoped to the Team the sender reviewed.
                 let overrides = parse_optional_uuid_list(map, "overridden_secret_item_ids")?;
@@ -157,7 +156,7 @@ impl Submission {
 struct Delayed {
     owner: Weak<UniSyncEngine>,
     id: Uuid,
-    created: Instant,
+    state_since: Instant,
     state: State,
 }
 
@@ -169,6 +168,11 @@ enum State {
 }
 
 impl Delayed {
+    fn expired(&self) -> bool {
+        !matches!(self.state, State::Submitting)
+            && self.state_since.elapsed() >= Duration::from_secs(300)
+    }
+
     fn view(&self) -> Value {
         let name = match &self.state {
             State::Pending => "pending",
@@ -185,8 +189,23 @@ const UNAVAILABLE: &str = "Dispatch window unavailable";
 
 fn windows() -> Result<std::sync::MutexGuard<'static, Vec<Delayed>>, String> {
     let mut list = DELAYED.lock().map_err(|_| UNAVAILABLE)?;
-    list.retain(|w| w.owner.strong_count() > 0 && w.created.elapsed() < Duration::from_secs(300));
+    list.retain(|w| w.owner.strong_count() > 0 && !w.expired());
     Ok(list)
+}
+
+fn reserve_window(list: &mut Vec<Delayed>, window: Delayed) -> Result<(), String> {
+    if list.len() >= 128 {
+        let oldest = list
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| matches!(w.state, State::Cancelled | State::Complete(_)))
+            .min_by_key(|(_, w)| w.state_since)
+            .map(|(i, _)| i)
+            .ok_or(UNAVAILABLE)?;
+        list.swap_remove(oldest);
+    }
+    list.push(window);
+    Ok(())
 }
 
 pub(super) fn status(
@@ -202,19 +221,26 @@ pub(super) fn status(
         .ok_or(UNAVAILABLE)?;
     if op == "undoMultiTeam" && matches!(window.state, State::Pending) {
         window.state = State::Cancelled;
+        window.state_since = Instant::now();
     }
     Ok(window.view())
 }
 
 pub(super) async fn send(
     engine: Arc<UniSyncEngine>,
-    args: &Map<String, Value>,
+    args: Map<String, Value>,
 ) -> Result<Value, String> {
-    let delay = parse_optional_u64(args, "undo_delay_secs")?.unwrap_or_default();
+    let delay = parse_optional_u64(&args, "undo_delay_secs")?.unwrap_or_default();
     if delay > 30 {
         return Err("Undo delay cannot exceed 30 seconds".into());
     }
-    let submission = Submission::freeze(&engine, args)?;
+    let circles = engine
+        .list_dispatch_teams()
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let submission = tokio::task::spawn_blocking(move || Submission::freeze(&circles, &args))
+        .await
+        .map_err(|_| UNAVAILABLE)??;
     if delay == 0 || submission.teams.iter().all(|t| t.routes.is_err()) {
         return Ok(submission.submit(engine).await);
     }
@@ -223,16 +249,13 @@ pub(super) async fn send(
     let window = Delayed {
         owner: owner.clone(),
         id,
-        created: Instant::now(),
+        state_since: Instant::now(),
         state: State::Pending,
     };
     let pending = window.view();
     {
         let mut list = windows()?;
-        if list.len() >= 128 {
-            return Err(UNAVAILABLE.into());
-        }
-        list.push(window);
+        reserve_window(&mut list, window)?;
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -253,8 +276,31 @@ pub(super) async fn send(
         if let Ok(mut list) = windows() {
             if let Some(window) = list.iter_mut().find(|w| w.id == id) {
                 window.state = State::Complete(result);
+                window.state_since = Instant::now();
             }
         }
     });
     Ok(pending)
+}
+
+#[test]
+fn undo_capacity_reclaims_only_finished_windows() {
+    let make = |state| Delayed {
+        state,
+        id: Uuid::new_v4(),
+        owner: Weak::new(),
+        state_since: Instant::now(),
+    };
+    let mut list = (0..128).map(|_| make(State::Pending)).collect::<Vec<_>>();
+    list[0].state = State::Submitting;
+    list[0].state_since -= Duration::from_secs(301);
+    assert!(!list[0].expired());
+    assert!(reserve_window(&mut list, make(State::Pending)).is_err());
+    list[1].state = State::Cancelled;
+    list[2].state = State::Complete(Value::Null);
+    reserve_window(&mut list, make(State::Pending)).unwrap();
+    reserve_window(&mut list, make(State::Pending)).unwrap();
+    assert!(matches!(list[0].state, State::Submitting));
+    assert_eq!(list.len(), 128);
+    assert!(reserve_window(&mut list, make(State::Pending)).is_err());
 }

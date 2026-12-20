@@ -1,5 +1,5 @@
 //! Personal Circle only. Never include credentials, paths or clipboard content in a snapshot.
-use crate::{ClipboardDownloadMode, DeviceId, PlatformKind};
+use crate::{ClipboardDownloadMode, ClipboardDownloadPolicy, DeviceId, PlatformKind};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -131,6 +131,68 @@ pub enum RemoteControlAction {
     },
     /// Decode attempted changes only to return LocalApprovalRequired. No payload or setter.
     SetLocalOnly(LocalOnlyCapability),
+}
+
+fn valid_preset(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
+}
+
+impl RemoteControlAction {
+    /// Structural validation only. Authorization always belongs to the host.
+    pub fn valid_parameters(&self) -> bool {
+        match self {
+            Self::SetHotkeyPreset(name) => valid_preset(name),
+            Self::SetIncomingPolicy { mode, limit_bytes } => ClipboardDownloadPolicy {
+                mode: *mode,
+                limit_bytes: *limit_bytes,
+            }
+            .is_valid(),
+            _ => true,
+        }
+    }
+}
+
+impl RemoteHostSnapshot {
+    /// Only bounded, scoped fields may enter the phone's persistent cache.
+    /// Identity, platform and name are bound separately to the signed peer profile.
+    pub fn valid_settings(&self) -> bool {
+        use RemoteControlScope as Scope;
+        let scopes = &self.granted_scopes;
+        let statuses = &self.local_only_statuses;
+        let presets = &self.available_hotkey_presets;
+        (1..=5).contains(&scopes.len())
+            && scopes
+                .iter()
+                .enumerate()
+                .all(|(i, s)| !scopes[..i].contains(s))
+            && statuses.len() <= 6
+            && statuses
+                .iter()
+                .enumerate()
+                .all(|(i, s)| !statuses[..i].iter().any(|v| v.capability == s.capability))
+            && presets.len() <= 64
+            && presets
+                .iter()
+                .enumerate()
+                .all(|(i, name)| valid_preset(name) && !presets[..i].contains(name))
+            && self.hotkey_preset.as_deref().is_none_or(valid_preset)
+            && (scopes.contains(&Scope::Hotkeys)
+                || (self.hotkey_preset.is_none() && presets.is_empty()))
+            && (scopes.contains(&Scope::Startup) || self.startup_enabled.is_none())
+            && (scopes.contains(&Scope::WorkSafe) || self.work_safe.is_none())
+            && (scopes.contains(&Scope::DiagnosticsRead)
+                || (statuses.is_empty() && self.display_session == RemoteDisplaySession::Unknown))
+            && match (self.incoming_mode, self.limit_bytes) {
+                (Some(mode), Some(limit_bytes)) => {
+                    scopes.contains(&Scope::SyncPolicy)
+                        && ClipboardDownloadPolicy { mode, limit_bytes }.is_valid()
+                }
+                (None, None) => self.auto_sync.is_none() || scopes.contains(&Scope::SyncPolicy),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

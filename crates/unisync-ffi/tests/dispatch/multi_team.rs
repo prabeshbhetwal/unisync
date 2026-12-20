@@ -80,6 +80,7 @@ async fn multi_team_separate_audiences_partial_failure_and_private_metadata() {
         "item_ids":[clip.id], "review_versions":current_versions(&sender).await,
         "message":"For the team"
     });
+    let mut arrivals = one.subscribe();
     let res = call(&sender, "sendMultiTeam", args.clone()).await;
     assert_eq!(res["state"], "complete");
     let teams = &res["results"];
@@ -101,6 +102,40 @@ async fn multi_team_separate_audiences_partial_failure_and_private_metadata() {
         teams[2]["receipt"]["batch_id"]
     );
     assert!(!res.to_string().contains("Private clipboard description"));
+    // Inspect the receiver's offer and quarantined payload after actual QUIC delivery.
+    let offer = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let EngineEvent::TeamOfferArrived(snapshot) = arrivals.recv().await.unwrap() {
+                break snapshot;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(offer.note.as_deref(), Some("For the team"));
+    assert!(!json!(offer)
+        .to_string()
+        .contains("Private clipboard description"));
+    let item = offer.items[0].team_item_id;
+    one.respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(row) = one.storage().get_team_inbox_item(item).unwrap() {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(received.content_hash, clip.content_hash);
+    assert!(!json!(received)
+        .to_string()
+        .contains("Private clipboard description"));
+    assert_eq!(one.storage().clipboard_description(clip.id).unwrap(), None);
+    assert_eq!(one.storage().clipboard_description(item).unwrap(), None);
     args["message"] = Value::Null;
     args["team_targets"][0]["recipient_user_ids"] = json!([]);
     let res = call(&sender, "sendMultiTeam", args.clone()).await;
@@ -219,6 +254,10 @@ async fn multi_team_undo_and_recheck_membership_work_safe_shield_and_ocr() {
         call(&sender, "undoMultiTeam", pending.clone()).await["state"],
         "cancelled"
     );
+    assert_eq!(
+        call(&sender, "undoMultiTeam", pending.clone()).await["state"],
+        "cancelled"
+    );
 
     let hidden = call(&sender, "sendMultiTeam", args.clone()).await;
     sender.set_work_safe(true).unwrap();
@@ -247,6 +286,7 @@ async fn multi_team_undo_and_recheck_membership_work_safe_shield_and_ocr() {
         .await
         .unwrap();
     let res = completed(&sender, &frozen).await;
+    assert_eq!(call(&sender, "undoMultiTeam", frozen).await, res);
     let receipts = &res["results"][0]["receipt"]["device_receipts"];
     assert_eq!(receipts.as_array().unwrap().len(), 1);
     assert_eq!(receipts[0]["recipient_device_id"], one.device_id().to_hex());
@@ -255,4 +295,28 @@ async fn multi_team_undo_and_recheck_membership_work_safe_shield_and_ocr() {
     sender.shutdown();
     one.shutdown();
     two.shutdown();
+}
+
+#[tokio::test]
+async fn multi_team_shutdown_during_undo_never_sends() {
+    let dir = tempdir().unwrap();
+    let sender = fixture(dir.path(), "Sender").await;
+    let guest = fixture(dir.path(), "Guest").await;
+    let team = room(&sender, &guest, "Room").await;
+    let clip = sender
+        .capture_manual_text("Local draft".into(), None, None, &empty_probe())
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = call(&sender, "sendMultiTeam", json!({
+        "team_targets":[{"team_id":team.to_hex(),"all_members":true}],
+        "item_ids":[clip.id],"review_versions":current_versions(&sender).await,"undo_delay_secs":1
+    })).await;
+    assert_eq!(pending["state"], "pending");
+    sender.shutdown();
+    let result = completed(&sender, &pending).await;
+    assert_eq!(result["results"][0]["submitted"], false);
+    assert!(sender.list_recent_team_receipts(None).is_empty());
+    assert!(guest.list_pending_team_offers().is_empty());
+    guest.shutdown();
 }
