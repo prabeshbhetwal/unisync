@@ -148,7 +148,7 @@ struct KeyboardExtensionView: View {
             }
         }
         .padding(8)
-        .background(UniSyncTokens.color("surface.base", scheme))
+        .background(UniSyncTokens.color("surface.canvas", scheme))
     }
 
     @ViewBuilder

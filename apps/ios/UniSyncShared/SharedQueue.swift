@@ -120,6 +120,7 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
     /// Written before entering Rust. After interruption no offer with an unknown outcome is replayed.
     public fileprivate(set) var unconfirmedPeerIds: Set<String>
     public var note: String?
+    public var clipboardDescription: String?
     public var tags: [String]
     public var items: [SharedAttachmentItem]
     public var status: SharedQueueEntryStatus
@@ -137,6 +138,7 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
         case requiresSendConfirmation
         case unconfirmedPeerIds
         case note
+        case clipboardDescription
         case tags
         case items
         case status
@@ -154,6 +156,7 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
         targetRecipients: [SharedTransferRecipient] = [],
         requiresSendConfirmation: Bool = false,
         note: String? = nil,
+        clipboardDescription: String? = nil,
         tags: [String] = [],
         items: [SharedAttachmentItem],
         status: SharedQueueEntryStatus = .queued,
@@ -178,7 +181,8 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
         } else {
             self.targetPeerName = targetPeerName
         }
-        self.note = note
+        self.note = destination == .directTransfer ? note : nil
+        self.clipboardDescription = destination == .clipboard ? clipboardDescription : nil
         self.tags = tags
         self.items = items
         self.status = status
@@ -208,7 +212,9 @@ public struct SharedQueueEntry: Codable, Identifiable, Equatable, Sendable {
         } else {
             self.targetPeerName = decodedPeerName
         }
-        self.note = try container.decodeIfPresent(String.self, forKey: .note)
+        self.note = decodedDestination == .directTransfer ? try container.decodeIfPresent(String.self, forKey: .note) : nil
+        self.clipboardDescription = decodedDestination == .clipboard
+            ? try container.decodeIfPresent(String.self, forKey: .clipboardDescription) : nil
         self.tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
         self.items = try container.decode([SharedAttachmentItem].self, forKey: .items)
         let decodedStatus = try container.decode(SharedQueueEntryStatus.self, forKey: .status)
@@ -370,6 +376,23 @@ public enum SharedImportQueue {
             .appending(path: filesDirectoryName, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
         return filesDir
+    }
+
+    /// Only direct transfers need file-backed text. Never put a private description into the file.
+    static func stageTextTransfers(_ entry: SharedQueueEntry, overrideRoot: URL? = nil) throws -> [SharedAttachmentItem] {
+        guard entry.destination == .directTransfer else { return entry.items }
+        let directory = try createStagingDirectory(for: entry.id, overrideRoot: overrideRoot)
+        return try entry.items.map { item in
+            guard item.relativePath == nil else { return item }
+            guard let text = item.text, !text.isEmpty else {
+                throw SharedBridgeError(message: "This attachment has no transferable text.")
+            }
+            let name = "Clip-\(item.id.uuidString).txt"
+            let data = Data(text.utf8)
+            try data.write(to: directory.appending(path: name), options: .withoutOverwriting)
+            return SharedAttachmentItem(id: item.id, kind: .file, relativePath: "files/\(name)",
+                                        fileName: name, mimeType: "text/plain", byteSize: Int64(data.count))
+        }
     }
 
     public static func discardStagingDirectory(for entryID: UUID, overrideRoot: URL? = nil) {

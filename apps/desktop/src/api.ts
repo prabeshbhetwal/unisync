@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AmbientHudStateDto,
@@ -12,6 +12,7 @@ import type {
   DeviceTabDto,
   DeviceTabPrefUpdate,
   DiscoveredPeerDto,
+  EligibleRemoteControllerDto,
   FileTransferDto,
   HistoryPageDto,
   HistorySummary,
@@ -33,7 +34,13 @@ import type {
   PasteStackMode,
   PasteStackStateDto,
   PasteType,
+  PeerDto,
   PluginDto,
+  RemoteControlGrantDto,
+  RemoteControlGrantsStateDto,
+  RemoteControlScope,
+  RemoteSettingsChangedEventDto,
+  RevokeRemoteControlGrantDto,
   ShelfPopoverMode,
   ShelfTabStateDto,
   ShieldFindingDto,
@@ -518,6 +525,7 @@ const fallbackState: {
   clipSpaces: Record<string, { space_id: SpaceId; is_bridged?: boolean; bridged_expires_at_ms?: number | null }>;
   pasteStack: PasteStackStateDto;
   pendingTeamOffers: TeamArrivalOfferDto[];
+  remoteControlGrants: RemoteControlGrantDto[];
 } = {
   spaces: loadJson<SpacesStateDto>(STORAGE_SPACES_KEY, defaultSpacesState()),
   hotkeys: loadJson<HotkeyPrefsDto>(STORAGE_HOTKEYS_KEY, defaultHotkeyPrefs()),
@@ -538,6 +546,7 @@ const fallbackState: {
     auto_pop_experimental: false,
   },
   pendingTeamOffers: [],
+  remoteControlGrants: [],
 };
 
 function emitLocalEvent<T>(eventName: string, payload: T): void {
@@ -571,16 +580,31 @@ function listenWithFallback<T>(
     });
 }
 
+function isTauriRuntime(): boolean {
+  if (isTauri()) return true;
+  if (typeof window === "undefined") return false;
+  // A packaged app must fail closed even when its bridge is missing. A browser
+  // running vite preview serves the same production bundle on a different origin.
+  return "__TAURI_INTERNALS__" in window ||
+    window.location.protocol === "tauri:" ||
+    window.location.hostname === "tauri.localhost";
+}
+
+/**
+ * Invokes a native Tauri IPC command when running inside the Tauri runtime,
+ * propagating any native IPC errors rather than replacing genuine runtime state
+ * with simulated preview defaults. Preview fallbacks run strictly in non-Tauri
+ * browser-preview mode (`!isTauriRuntime()`).
+ */
 async function invokeWithFallback<T>(
   command: string,
   args: Record<string, unknown> | undefined,
   fallback: () => T | Promise<T>,
 ): Promise<T> {
-  try {
-    return await invoke<T>(command, args);
-  } catch {
+  if (!isTauriRuntime()) {
     return await fallback();
   }
+  return await invoke<T>(command, args);
 }
 
 // Browser previews may simulate circle management. Native Teams must surface
@@ -1631,19 +1655,21 @@ export const api = {
   setDeviceSpaceRole: (deviceId: string, role: DeviceSpaceRole) =>
     invoke<SpacesStateDto>("set_device_space_role", { deviceId, role }),
 
-  upsertSpaceRoutingRule: async (rule: SpaceRoutingRuleDto) => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      return invoke<SpacesStateDto>("upsert_space_routing_rule", { rule });
-    }
-    const rules = fallbackState.spaces.routing_rules;
-    const routing_rules = rules.some(r => r.rule_id === rule.rule_id)
-      ? rules.map(r => r.rule_id === rule.rule_id ? rule : r)
-      : [...rules, rule];
-    fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
-    saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
-    emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
-    return { ...fallbackState.spaces };
-  },
+  upsertSpaceRoutingRule: (rule: SpaceRoutingRuleDto) =>
+    invokeWithFallback<SpacesStateDto>(
+      "upsert_space_routing_rule",
+      { rule },
+      () => {
+        const rules = fallbackState.spaces.routing_rules;
+        const routing_rules = rules.some(r => r.rule_id === rule.rule_id)
+          ? rules.map(r => r.rule_id === rule.rule_id ? rule : r)
+          : [...rules, rule];
+        fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
+        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
+        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
+        return { ...fallbackState.spaces };
+      },
+    ),
 
   // --- Sequential Paste Stack (FIFO / LIFO · CD-04, CD-07) ---
   getPasteStackState: () =>
@@ -1892,6 +1918,96 @@ export const api = {
       }),
     ),
 
+  // --- Opt-In Remote Computer Controls (PRO-86) ---
+  listRemoteControlGrants: () =>
+    invokeWithFallback<RemoteControlGrantsStateDto>(
+      "list_remote_control_grants",
+      undefined,
+      async () => {
+        let peers: PeerDto[] = [];
+        try {
+          const status = await invoke<StatusDto>("get_status");
+          peers = status?.peers ?? [];
+        } catch {
+          peers = [];
+        }
+        const grantsById = new Map(
+          fallbackState.remoteControlGrants.map((g) => [g.controller_device_id, g]),
+        );
+        const eligible_peers: EligibleRemoteControllerDto[] = peers
+          .filter((p) => !p.is_self && /^(android|ios)$/i.test((p.platform || "").trim()))
+          .map((p) => {
+            const grant = grantsById.get(p.device_id) ?? null;
+            return {
+              device_id: p.device_id,
+              device_name: p.device_name,
+              platform: p.platform,
+              connected: p.connected,
+              last_seen_ms: p.last_seen_ms,
+              grant: grant ? { ...grant, granted_scopes: [...grant.granted_scopes] } : null,
+            };
+          });
+        return {
+          grants: fallbackState.remoteControlGrants.map((g) => ({
+            ...g,
+            granted_scopes: [...g.granted_scopes],
+          })),
+          eligible_peers,
+        };
+      },
+    ),
+
+  setRemoteControlGrant: (
+    controllerDeviceId: string,
+    grantedScopes: RemoteControlScope[],
+    label: string,
+  ) =>
+    invokeWithFallback<RemoteControlGrantDto>(
+      "set_remote_control_grant",
+      { controllerDeviceId, grantedScopes, label },
+      () => {
+        const uniqueScopes = Array.from(new Set(grantedScopes));
+        if (uniqueScopes.length === 0) {
+          throw new Error("Select at least one permission scope.");
+        }
+        const grant: RemoteControlGrantDto = {
+          controller_device_id: controllerDeviceId,
+          granted_scopes: uniqueScopes,
+          granted_at_ms: Date.now(),
+          label,
+        };
+        fallbackState.remoteControlGrants = [
+          ...fallbackState.remoteControlGrants.filter(
+            (g) => g.controller_device_id !== controllerDeviceId,
+          ),
+          grant,
+        ];
+        emitLocalEvent<RemoteSettingsChangedEventDto>("remote-settings-changed", {
+          change: "grant_updated",
+        });
+        return { ...grant, granted_scopes: [...grant.granted_scopes] };
+      },
+    ),
+
+  revokeRemoteControlGrant: (controllerDeviceId: string) =>
+    invokeWithFallback<RevokeRemoteControlGrantDto>(
+      "revoke_remote_control_grant",
+      { controllerDeviceId },
+      () => {
+        const before = fallbackState.remoteControlGrants.length;
+        fallbackState.remoteControlGrants = fallbackState.remoteControlGrants.filter(
+          (g) => g.controller_device_id !== controllerDeviceId,
+        );
+        const revoked = fallbackState.remoteControlGrants.length < before;
+        if (revoked) {
+          emitLocalEvent<RemoteSettingsChangedEventDto>("remote-settings-changed", {
+            change: "grant_revoked",
+          });
+        }
+        return { revoked };
+      },
+    ),
+
   // ===========================================================================
   // Events (Existing + Aether v5.1)
   // ===========================================================================
@@ -1956,4 +2072,9 @@ export const api = {
 
   onAppearanceChanged: (handler: (appearance: Appearance) => void): Promise<UnlistenFn> =>
     listenWithFallback<Appearance>("unisync://appearance-changed", handler),
+
+  onRemoteSettingsChanged: (
+    handler: (payload: RemoteSettingsChangedEventDto) => void,
+  ): Promise<UnlistenFn> =>
+    listenWithFallback<RemoteSettingsChangedEventDto>("remote-settings-changed", handler),
 };

@@ -2420,6 +2420,7 @@ struct TeamDispatchView: View {
     @State private var remaining = 0
     @State private var confirming = false
     @State private var reviewTitle = ""
+    @State private var multiTeamShare: WorkspaceSelection?
 
     private func cancelPending() {
         countdown?.cancel()
@@ -2548,6 +2549,19 @@ struct TeamDispatchView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 headerAndModeCard
+                if !viewModel.activeCandidateIDs.isEmpty {
+                    Button("Share with multiple teams", systemImage: "person.3") {
+                        let ids = viewModel.activeCandidateIDs.compactMap(UUID.init(uuidString:))
+                        guard ids.count == viewModel.activeCandidateIDs.count else { return }
+                        multiTeamShare = WorkspaceSelection(stack: false, items: ids)
+                    }
+                    .disabled(viewModel.sending || pendingSend != nil || countdown != nil)
+                    .sheet(item: $multiTeamShare) { selection in
+                        NavigationStack { selection.destination }
+                            .presentationDetents([.medium, .large])
+                            .presentationDragIndicator(.visible)
+                    }
+                }
                 Picker("Undo send", selection: $undoSeconds) {
                     ForEach([5, 10, 15], id: \.self) { seconds in
                         Text("Undo · \(seconds)s").tag(seconds)

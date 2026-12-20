@@ -71,6 +71,7 @@ import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.openUrl
+import org.unisync.android.ui.theme.EdgeTimelineSide
 import org.unisync.android.ui.theme.ThemeMode
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
@@ -85,12 +86,19 @@ private fun appVersion(context: Context): String = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "dev"
 }.getOrElse { "dev" }
 
-// Position of the Software Updates group in the settings list.
-internal const val SOFTWARE_UPDATES_INDEX = 7
+// Position of the Software Updates group in the settings list (search field is item 0).
+internal const val SOFTWARE_UPDATES_INDEX = 11
 
 private const val SOURCE_URL = "https://github.com/prabeshbhetwal/unisync"
 
-/** Tab 5 — Appearance, Sync, Storage, Privacy, Updates, About (DESIGN.md §9.8 IA, §10). */
+/**
+ * Settings — searchable, OS-honest Android settings (PRO-86 Wave 2).
+ *
+ * Only real settings live here: inline Paper/Graphite theme, inline accent swatches,
+ * inline device name, clipboard & sync rules, capture & background, verification codes
+ * & email, spaces & privacy, storage & encrypted backup, opt-in paired computers, and
+ * the signed-APK software update flow.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -256,6 +264,11 @@ fun SettingsScreen(
         )
     }
 
+    // PRO-86 Wave 2: searchable settings — every group filters on name and keywords.
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    fun searchMatches(vararg keys: String): Boolean =
+        searchQuery.isBlank() || keys.any { it.contains(searchQuery.trim(), ignoreCase = true) }
+
     LazyColumn(
         state = listState,
         modifier = modifier
@@ -270,8 +283,65 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
-            SettingsGroup("Clipboard sync", UniSyncIcons.Clipboard) {
-                SettingRow("Capture methods", subtitle = "Keyboard, Quick Settings and background capture", onClick = onCaptureSettings)
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Search settings") },
+                leadingIcon = { Icon(UniSyncIcons.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(8.dp),
+                colors = uniSyncFieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (searchMatches("Appearance", "Theme", "Paper", "Graphite", "Accent", "Color")) item {
+            SettingsGroup("Appearance", UniSyncIcons.Dark) {
+                Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Theme", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
+                    SegmentedControl(
+                        options = ThemeMode.entries.toList(),
+                        selected = prefs.themeMode,
+                        label = {
+                            // PRO-86 Wave 2: Paper & Graphite palette names.
+                            when (it) {
+                                ThemeMode.SYSTEM -> "System"
+                                ThemeMode.LIGHT -> "Paper"
+                                ThemeMode.DARK -> "Graphite"
+                            }
+                        },
+                        onSelect = prefs::updateThemeMode,
+                        icon = {
+                            when (it) {
+                                ThemeMode.SYSTEM -> UniSyncIcons.SystemTheme
+                                ThemeMode.DARK -> UniSyncIcons.Dark
+                                ThemeMode.LIGHT -> UniSyncIcons.Light
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Accent", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
+                    AccentPicker(selected = prefs.accent, onSelect = prefs::updateAccent)
+                }
+            }
+        }
+
+        if (searchMatches("This device", "Device name", "Rename")) item {
+            SettingsGroup("This device", UniSyncIcons.Phone) {
+                SettingRow(
+                    title = "Device name",
+                    subtitle = prefs.deviceName.ifBlank { status?.deviceName?.ifBlank { null } ?: "Starting…" },
+                    onClick = {
+                        deviceNameDraft = prefs.deviceName
+                        editingDeviceName = true
+                    },
+                    trailing = { UniSyncPill("Rename", style = PillStyle.ACCENT, uppercase = false) }
+                )
+            }
+        }
+
+        if (searchMatches("Clipboard", "Sync rules", "Automatic", "Local-only deletes", "Edge timeline")) item {
+            SettingsGroup("Clipboard & sync rules", UniSyncIcons.Clipboard) {
                 SettingRow(
                     title = "Automatic clipboard sync",
                     subtitle = if (prefs.automaticClipboardSync) {
@@ -293,16 +363,62 @@ fun SettingsScreen(
                         )
                     }
                 )
+                SettingRow(
+                    title = "Capture clipboard when UniSync opens",
+                    subtitle = if (prefs.automaticClipboardSync) {
+                        "Reads your clipboard when UniSync opens or is in focus."
+                    } else {
+                        "Paused while Automatic clipboard sync is off on this device."
+                    },
+                    trailing = {
+                        UniSyncSwitch(
+                            checked = prefs.autoCaptureOnOpen,
+                            onCheckedChange = prefs::updateAutoCaptureOnOpen,
+                            enabled = prefs.automaticClipboardSync
+                        )
+                    }
+                )
+                SettingRow(
+                    title = "Local-only deletes",
+                    subtitle = "Removing a clip here won't remove it from your other devices.",
+                    trailing = { UniSyncSwitch(prefs.localOnlyDeletes, prefs::updateLocalOnlyDeletes) }
+                )
+                SettingsDivider()
+                Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Edge timeline", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
+                    Text(
+                        "Scroll-only date rail on clipboard history. Fades when scrolling stops.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.text.secondary
+                    )
+                    SegmentedControl(
+                        options = EdgeTimelineSide.entries.toList(),
+                        selected = prefs.edgeTimelineSide,
+                        label = { it.label },
+                        onSelect = prefs::updateEdgeTimelineSide,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
 
-        item {
+        if (searchMatches("Clipboard downloads", "Download rules", "Attachments")) item {
             SettingsGroup("Clipboard downloads", UniSyncIcons.Lazy) {
                 ClipboardDownloadControls(automaticClipboardSync = prefs.automaticClipboardSync)
             }
         }
 
-        item {
+        if (searchMatches("Capture", "Background", "Keyboard", "Quick Settings", "Shizuku", "Foreground")) item {
+            SettingsGroup("Capture & background", UniSyncIcons.Capture) {
+                SettingRow(
+                    "Capture methods",
+                    subtitle = "Foreground Sync Service, Quick Settings Tile, UniSync Clipboard Keyboard and optional Shizuku capture",
+                    onClick = onCaptureSettings
+                )
+            }
+        }
+
+        if (searchMatches("Verification codes", "OTP", "SMS", "Notification", "Auto-copy", "Expiry")) item {
             OtpSettingsSection(
                 prefs = prefs,
                 otpConfig = otpConfig,
@@ -312,42 +428,51 @@ fun SettingsScreen(
             )
         }
 
-        item {
-            SettingsGroup("Appearance", UniSyncIcons.Dark) {
-                Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Theme", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
-                    SegmentedControl(
-                        options = ThemeMode.entries.toList(),
-                        selected = prefs.themeMode,
-                        label = { it.label },
-                        onSelect = prefs::updateThemeMode,
-                        icon = {
-                            when (it) {
-                                ThemeMode.SYSTEM -> UniSyncIcons.SystemTheme
-                                ThemeMode.DARK -> UniSyncIcons.Dark
-                                ThemeMode.LIGHT -> UniSyncIcons.Light
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text("Accent", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
-                    AccentPicker(selected = prefs.accent, onSelect = prefs::updateAccent)
-                }
+        if (searchMatches("Email codes", "IMAP", "Verification")) item {
+            SettingsGroup("Email codes", UniSyncIcons.Email) {
+                SettingRow("Email codes", subtitle = "Manage optional IMAP verification codes",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.MAIL) })
             }
         }
 
-        item {
-            SettingsGroup("Sync", UniSyncIcons.Circle) {
+        if (searchMatches("Spaces", "Privacy", "Work Safe", "Arrival banners", "Link previews")) item {
+            SettingsGroup("Spaces & privacy", UniSyncIcons.Privacy) {
+                SettingRow("Spaces", subtitle = "Personal, Work, Work Safe and routing rules",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
+                SettingsDivider()
                 SettingRow(
-                    title = "Local-only deletes",
-                    subtitle = "Removing a clip here won't remove it from your other devices.",
-                    trailing = { UniSyncSwitch(prefs.localOnlyDeletes, prefs::updateLocalOnlyDeletes) }
+                    title = "Arrival banners",
+                    subtitle = "Show a banner in UniSync when another device sends a clip.",
+                    trailing = { UniSyncSwitch(prefs.remoteArrivals, prefs::updateRemoteArrivals) }
+                )
+                SettingRow(
+                    title = "Fetch link titles",
+                    subtitle = "Visit eligible public URLs when you copy them. The site sees your network address and the title can sync with the clip.",
+                    trailing = {
+                        UniSyncSwitch(prefs.linkPreviews, { enabled ->
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
+                                    }
+                                }
+                                if (result.isSuccess) prefs.updateLinkPreviews(enabled)
+                                else actions.message("Couldn’t change link previews")
+                            }
+                        })
+                    }
+                )
+                SettingsDivider()
+                SettingRow(
+                    title = "Sensitive items skipped",
+                    subtitle = "Passwords and items marked sensitive are never stored or synced.",
+                    trailing = { UniSyncPill("Protected", style = PillStyle.SUCCESS, uppercase = false) }
                 )
             }
         }
 
-        item {
-            SettingsGroup("Storage", UniSyncIcons.Storage) {
+        if (searchMatches("Storage", "Encrypted backup", "Retention", "Cleanup", "Transfers")) item {
+            SettingsGroup("Storage & backup", UniSyncIcons.Storage) {
                 SettingRow("Storage & transfers", subtitle = "Retention, cleanup and completed transfers",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.STORAGE) })
                 SettingRow("Encrypted backup", subtitle = "Export or restore clipboard history",
@@ -377,59 +502,16 @@ fun SettingsScreen(
             }
         }
 
-        item {
-            SettingsGroup("Privacy", UniSyncIcons.Privacy) {
+        if (searchMatches("Paired computers", "Remote", "Mac", "PC", "Linux", "Startup", "Hotkeys")) item {
+            SettingsGroup("Paired computers", UniSyncIcons.Computer) {
                 SettingRow(
-                    title = "Arrival banners",
-                    subtitle = "Show a banner in UniSync when another device sends a clip.",
-                    trailing = { UniSyncSwitch(prefs.remoteArrivals, prefs::updateRemoteArrivals) }
-                )
-                SettingRow(
-                    title = "Fetch link titles",
-                    subtitle = "Visit eligible public URLs when you copy them. The site sees your network address and the title can sync with the clip.",
-                    trailing = {
-                        UniSyncSwitch(prefs.linkPreviews, { enabled ->
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
-                                    }
-                                }
-                                if (result.isSuccess) prefs.updateLinkPreviews(enabled)
-                                else actions.message("Couldn’t change link previews")
-                            }
-                        })
-                    }
-                )
-                SettingRow("Spaces", subtitle = "Personal, Work and routing rules",
-                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
-                SettingRow("Email codes", subtitle = "Manage optional IMAP verification codes",
-                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.MAIL) })
-                SettingRow(
-                    title = "Capture clipboard when UniSync opens",
-                    subtitle = if (prefs.automaticClipboardSync) {
-                        "Reads your clipboard when UniSync opens or is in focus."
-                    } else {
-                        "Paused while Automatic clipboard sync is off on this device."
-                    },
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = prefs.autoCaptureOnOpen,
-                            onCheckedChange = prefs::updateAutoCaptureOnOpen,
-                            enabled = prefs.automaticClipboardSync
-                        )
-                    }
-                )
-                SettingsDivider()
-                SettingRow(
-                    title = "Sensitive items skipped",
-                    subtitle = "Passwords and items marked sensitive are never stored or synced.",
-                    trailing = { UniSyncPill("Protected", style = PillStyle.SUCCESS, uppercase = false) }
-                )
+                    "Paired computers",
+                    subtitle = "Opt-in remote controls for your personal Mac, PC or Linux machines",
+                    onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.COMPUTERS) })
             }
         }
 
-        item {
+        if (searchMatches("Software Updates", "Update", "Version", "Install")) item {
             SettingsGroup("Software Updates", UniSyncIcons.Lazy) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
@@ -523,19 +605,9 @@ fun SettingsScreen(
             }
         }
 
-        item {
+        if (searchMatches("About", "Version", "Open Source", "License", "Source code")) item {
             SettingsGroup("About UniSync", UniSyncIcons.Info) {
                 SettingRow(title = "Version", trailing = { UniSyncPill(appVersion(context), uppercase = false) })
-                SettingsDivider()
-                SettingRow(
-                    title = "This device",
-                    subtitle = prefs.deviceName.ifBlank { status?.deviceName?.ifBlank { null } ?: "Starting…" },
-                    onClick = {
-                        deviceNameDraft = prefs.deviceName
-                        editingDeviceName = true
-                    },
-                    trailing = { UniSyncPill("Rename", style = PillStyle.ACCENT, uppercase = false) }
-                )
                 SettingsDivider()
                 SettingRow(
                     title = "Free & Open Source",
@@ -552,7 +624,7 @@ fun SettingsScreen(
             }
         }
 
-        item {
+        if (searchMatches("Advanced", "Relay", "Self-hosted")) item {
             SettingsGroup("Advanced", UniSyncIcons.Settings) {
                 SettingRow(
                     title = "Custom Relay Server",

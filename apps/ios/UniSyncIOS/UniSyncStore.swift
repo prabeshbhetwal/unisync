@@ -106,7 +106,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published var arrival: ArrivalToast?
     @Published var statusToast: StatusToast?
     @Published var message: String?
-    @Published var requestedTab: Int?
+    @Published var requestedTab: DockTab?
+    @Published var showCircle = false
     @Published private(set) var hapticSuccessCount = 0
     @Published private(set) var hapticSelectionCount = 0
     @Published private(set) var hapticWarningCount = 0
@@ -612,7 +613,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "unisync" else { return }
-        requestedTab = 2 // Switch to Circle tab
+        showCircle = true
         let raw = url.absoluteString
         if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
            components.host?.lowercased() == "pair",
@@ -824,6 +825,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     /// allowing the Share Extension to run safely when the host app was previously used and minimized.
     func handleDidEnterBackground() {
         appActive = false
+        captureTickets.removeAll()
         cancelPairing()
         copyTask?.cancel()
         eventRefresh?.cancel()
@@ -842,7 +844,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         // Reuse the OS handoff grant only for an action or a recently observed live
         // prompt. No discovery, state polling or automatic decisions in the background.
-        let teamDeadline = ContinuousClock.now.advanced(by: .seconds(12))
+        let teamDeadline = ContinuousClock.now.advanced(by: .seconds(20))
         #if canImport(UIKit)
         let allowTeamGrace = backgroundTaskID != .invalid && hasLiveTeamWork
         #else
@@ -853,8 +855,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             guard let self else { return }
             if activeBeforeSuspend || allowTeamGrace {
                 // Give short in-flight transfers or captures a brief window to finish inside the iOS background grant.
-                let deadline = Date().addingTimeInterval(20)
-                while Date() < deadline && !Task.isCancelled && !self.appActive {
+                while ContinuousClock.now < teamDeadline && !Task.isCancelled && !self.appActive {
                     if activeBeforeSuspend && self.nativeReady {
                         let refreshed = await Task.detached {
                             let bridge = UniSyncIOSBridge.shared
@@ -1472,9 +1473,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 switch entry.destination {
                 case .clipboard:
                     do {
-                        _ = try await Task.detached(priority: .userInitiated) {
+                        let batch = try await Task.detached(priority: .userInitiated) {
                             try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profileDir)
                         }.value
+                        self.rememberTickets(batch.tickets)
+                        do { try await batch.applyDescription(entry.clipboardDescription) }
+                        catch { self.message = "Clip saved. Couldn’t save the description. " + error.localizedDescription }
                         await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
                         self.refresh()
                     } catch is CancellationError {
@@ -1624,7 +1628,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 )
                 items.insert(item, at: 0)
                 activeOtps.insert(item, at: 0)
-                if switchToCodes { filter = .codes }
+                if switchToCodes { requestedTab = .codes }
                 hapticSuccessCount += 1
                 let msg = OtpCaptureOutcome.synced(item: item).dialogMessage
                 otpStatusMessage = msg
@@ -1645,7 +1649,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let record: NativeRecord? = try Self.decodeOptional(response)
                 if let item = record?.item {
                     self.items = PasteItem.promoteInList(self.items, promoted: item)
-                    if switchToCodes { self.filter = .codes }
+                    if switchToCodes { self.requestedTab = .codes }
                     self.hapticSuccessCount += 1
                     let msg = OtpCaptureOutcome.synced(item: item).dialogMessage
                     self.otpStatusMessage = msg
@@ -1946,6 +1950,18 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
+    private var captureTickets: [UUID: (ticket: UUID, expires: Date)] = [:]
+
+    func captureTicket(for id: UUID) -> UUID? {
+        guard let value = captureTickets[id], value.expires > Date() else { return nil }
+        return value.ticket
+    }
+
+    private func rememberTickets(_ tickets: [UUID: UUID]) {
+        captureTickets = captureTickets.filter { $0.value.expires > Date() }
+        for (id, ticket) in tickets { captureTickets[id] = (ticket, Date().addingTimeInterval(120)) }
+    }
+
     private func captureNative(_ payloads: [ClipboardPayload]) async throws {
         let responses = await Task.detached {
             let bridge = UniSyncIOSBridge.shared
@@ -1965,6 +1981,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             return responses
         }.value
         let results = responses.map { response in Result { try Self.decode(response) as NativeCapture } }
+        for result in results {
+            if let capture = try? result.get(), let id = capture.id, let ticket = capture.capture_ticket {
+                rememberTickets([id: ticket])
+            }
+        }
         if let error = results.compactMap({ result -> Error? in
             if case .failure(let error) = result { return error }
             return nil

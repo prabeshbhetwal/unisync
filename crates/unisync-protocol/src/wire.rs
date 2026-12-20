@@ -88,6 +88,9 @@ pub enum WireMessage {
         /// mistaken for an abrupt restart abandoning an incumbent session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot_id: Option<Uuid>,
+        /// Absent on legacy peers. Never send a remote request without negotiation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote_control: bool,
         circle_id: CircleId,
         circle_epoch: u64,
     },
@@ -267,6 +270,9 @@ pub enum WireMessage {
         encrypted_user_secret: Vec<u8>,
         updated_at_ms: u64,
     },
+    /// Only on a dedicated bidirectional stream over an authenticated personal link.
+    RemoteControlRequest(crate::RemoteControlRequest),
+    RemoteControlResponse(Box<crate::RemoteControlResponse>),
 }
 
 /// Serializes a `WireMessage` into a 4-byte big-endian length-prefixed CBOR frame.

@@ -773,7 +773,7 @@ export interface StatusDto extends Appearance {
   setup_completed: boolean;
   hotkey: string;
   local_only_delete: boolean;
-  autostart: boolean;
+  autostart: boolean | null;
   url_previews_enabled: boolean;
   incoming_sync_toasts: boolean;
   auto_accept_files: boolean;
@@ -799,4 +799,44 @@ export interface StatusDto extends Appearance {
   native_clipboard: boolean;
   remote_arrivals: boolean;
   clipboard_download_policy: ClipboardDownloadPolicyState;
+}
+
+// =============================================================================
+// PRO-86 — Opt-In Remote Computer Controls (Trusted Phone Controls)
+// =============================================================================
+
+export type RemoteControlScope =
+  | "startup"
+  | "hotkeys"
+  | "work_safe"
+  | "sync_policy"
+  | "diagnostics_read";
+
+export interface RemoteControlGrantDto {
+  controller_device_id: string;
+  granted_scopes: RemoteControlScope[];
+  granted_at_ms: number;
+  label: string;
+}
+
+export interface EligibleRemoteControllerDto {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  connected: boolean;
+  last_seen_ms: number | null;
+  grant: RemoteControlGrantDto | null;
+}
+
+export interface RemoteControlGrantsStateDto {
+  grants: RemoteControlGrantDto[];
+  eligible_peers: EligibleRemoteControllerDto[];
+}
+
+export interface RevokeRemoteControlGrantDto {
+  revoked: boolean;
+}
+
+export interface RemoteSettingsChangedEventDto {
+  change: string;
 }

@@ -9,8 +9,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
-import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +39,6 @@ class MainActivity : ComponentActivity() {
     private var emptyReadRetry: Job? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { captureWhileFocused() }
 
-    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestedTab = if (savedInstanceState == null) {
@@ -56,7 +53,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             val prefs = rememberUniSyncPrefsState()
             val dark = resolveDarkTheme(prefs.themeMode)
-            val windowSizeClass = calculateWindowSizeClass(this)
             var showMigration by rememberSaveable { mutableStateOf(false) }
 
             // Edge-to-edge with transparent bars; icon contrast follows the in-app theme.
@@ -83,7 +79,6 @@ class MainActivity : ComponentActivity() {
             } else {
                 UniSyncApp(
                     prefs = prefs,
-                    widthSizeClass = windowSizeClass.widthSizeClass,
                     profileReady = profileReady,
                     requestedTab = requestedTab,
                     onConsumeRequestedTab = {

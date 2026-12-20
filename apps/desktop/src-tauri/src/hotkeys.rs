@@ -18,10 +18,31 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tracing::warn;
+
+const HOTKEY_MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(5);
+const HOTKEY_SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(20);
+
+static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
+
+/// Records the calling thread as Tauri's main UI thread so shortcut helpers know when
+/// `app.global_shortcut()` can execute directly vs. when a background thread must dispatch
+/// onto the main thread first.
+pub fn mark_main_thread() {
+    let _ = MAIN_THREAD_ID.set(std::thread::current().id());
+}
+
+fn is_main_thread() -> bool {
+    MAIN_THREAD_ID
+        .get()
+        .is_some_and(|id| *id == std::thread::current().id())
+}
 
 /// Compile-time or test-injected target operating system for platform hotkey defaults & resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,6 +73,35 @@ pub enum HotkeyPresetId {
     Standard,
     PlainTextPurist,
     StackOnly,
+}
+
+impl HotkeyPresetId {
+    /// All supported curated hotkey presets in canonical advertisement order.
+    pub const ALL: &'static [Self] = &[Self::Standard, Self::PlainTextPurist, Self::StackOnly];
+
+    /// Canonical snake_case preset ID matching serde wire representation and remote-control snapshots.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::PlainTextPurist => "plain_text_purist",
+            Self::StackOnly => "stack_only",
+        }
+    }
+
+    /// Strictly parses a canonical snake_case preset ID (rejecting unknown names, whitespace, and control chars).
+    pub fn parse_id(raw: &str) -> Option<Self> {
+        match raw {
+            "standard" => Some(Self::Standard),
+            "plain_text_purist" => Some(Self::PlainTextPurist),
+            "stack_only" => Some(Self::StackOnly),
+            _ => None,
+        }
+    }
+
+    /// Returns the bounded, unique, UTF-8 preset IDs advertised to remote controllers.
+    pub fn available_ids() -> Vec<String> {
+        Self::ALL.iter().map(|id| id.as_str().to_string()).collect()
+    }
 }
 
 /// Distinct global shortcut actions managed by UniSync Aether v5.1.
@@ -516,6 +566,49 @@ pub fn migrate_from_legacy_hotkey_for_platform(
     migrated
 }
 
+fn normalized_optional_chord(
+    raw: &str,
+    platform: TargetPlatform,
+) -> Option<Option<NormalizedChord>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Some(None)
+    } else {
+        parse_and_normalize_chord(trimmed, platform).ok().map(Some)
+    }
+}
+
+/// Returns `true` when `prefs`'s preset-governed bindings (`copied_stack`, `quick_shelf`,
+/// `paste_next`) exactly match the canonical bindings of `preset` on `platform` (comparing
+/// normalized chords so equivalent modifier spellings match while any customized shortcut
+/// returns `false`).
+pub fn matches_canonical_preset_bindings(
+    prefs: &HotkeyPrefs,
+    preset: HotkeyPresetId,
+    platform: TargetPlatform,
+) -> bool {
+    let canonical = HotkeyPrefs::for_preset(preset, platform);
+    let Some(cur_stack) = normalized_optional_chord(&prefs.copied_stack, platform) else {
+        return false;
+    };
+    let Some(can_stack) = normalized_optional_chord(&canonical.copied_stack, platform) else {
+        return false;
+    };
+    let Some(cur_shelf) = normalized_optional_chord(&prefs.quick_shelf, platform) else {
+        return false;
+    };
+    let Some(can_shelf) = normalized_optional_chord(&canonical.quick_shelf, platform) else {
+        return false;
+    };
+    let Some(cur_next) = normalized_optional_chord(&prefs.paste_next, platform) else {
+        return false;
+    };
+    let Some(can_next) = normalized_optional_chord(&canonical.paste_next, platform) else {
+        return false;
+    };
+    cur_stack == can_stack && cur_shelf == can_shelf && cur_next == can_next
+}
+
 /// Summary returned by [`register_hotkey_prefs`] describing which global actions bound cleanly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyRegistrationReport {
@@ -536,11 +629,115 @@ impl HotkeyRegistrationReport {
     }
 }
 
+/// Executes a global-shortcut plugin operation strictly on Tauri's main thread so
+/// `tauri-plugin-global-shortcut`'s internal mutex is NEVER acquired from a background worker
+/// thread (preventing circular wait against Quit's synchronous main-thread `unregister_all`).
+///
+/// - Checks `shutting_down` BEFORE dispatching AND inside the main-thread closure before `op`.
+/// - Executes directly when `is_on_main_thread` is `true` so main-thread callers (setup/Quit)
+///   never self-deadlock on the main-thread event queue.
+/// - Waits in short bounded slices when dispatched from a background worker so shutdown returns
+///   promptly even if the main event loop stops pumping closures.
+pub(crate) fn dispatch_shortcut_op_on_main_thread<T, D, F>(
+    is_on_main_thread: bool,
+    shutting_down: Option<&Arc<AtomicBool>>,
+    timeout: Duration,
+    enqueue_on_main: D,
+    op: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    D: FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), String>,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let is_shutting_down = || shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_shutting_down() {
+        return Err("Desktop host is shutting down.".into());
+    }
+
+    if is_on_main_thread {
+        if is_shutting_down() {
+            return Err("Desktop host is shutting down.".into());
+        }
+        return op();
+    }
+
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
+    let shutdown_in_main = shutting_down.map(Arc::clone);
+    let deadline = Instant::now() + timeout;
+    // A stalled event loop can resume after both the request and its rollback
+    // timed out. Never start a queued OS change after the caller's deadline.
+    let dispatch_res = enqueue_on_main(Box::new(move || {
+        if shutdown_in_main
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            let _ = reply_tx.send(Err("Desktop host is shutting down.".into()));
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = reply_tx.send(Err(
+                "timed out waiting for main-thread global shortcut operation".into(),
+            ));
+            return;
+        }
+        let res = op();
+        let _ = reply_tx.send(res);
+    }));
+
+    if let Err(err) = dispatch_res {
+        return Err(if is_shutting_down() {
+            "Desktop host is shutting down.".into()
+        } else {
+            format!("failed dispatching global shortcut operation to main thread: {err}")
+        });
+    }
+
+    loop {
+        if is_shutting_down() {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for main-thread global shortcut operation".into());
+        }
+        let slice = remaining.min(HOTKEY_SHUTDOWN_POLL_SLICE);
+        match reply_rx.recv_timeout(slice) {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(if is_shutting_down() {
+                    "Desktop host is shutting down.".into()
+                } else {
+                    "main thread dropped global shortcut operation before completion".into()
+                });
+            }
+        }
+    }
+}
+
 /// Validates and registers all active shortcuts in `prefs` with `tauri-plugin-global-shortcut`,
 /// invoking `callback(app, action)` on [`ShortcutState::Pressed`].
 ///
 /// Validation runs **before** unregistering existing shortcuts so invalid updates (e.g. `Cmd+Q`
 /// or duplicate chords) never leave the application without working hotkeys.
+///
+/// Direct main-thread entry point intended for Tauri `.setup(...)` on the main UI thread.
+pub fn register_hotkey_prefs_on_main_thread<F>(
+    app: &AppHandle,
+    prefs: &HotkeyPrefs,
+    callback: F,
+) -> Result<HotkeyRegistrationReport, String>
+where
+    F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
+{
+    mark_main_thread();
+    register_hotkey_prefs_inner(app, prefs, None, true, callback)
+}
+
+/// Validates and registers all active shortcuts in `prefs` with `tauri-plugin-global-shortcut`,
+/// automatically routing background callers through `app.run_on_main_thread(...)`.
+#[allow(dead_code)]
 pub fn register_hotkey_prefs<F>(
     app: &AppHandle,
     prefs: &HotkeyPrefs,
@@ -549,24 +746,49 @@ pub fn register_hotkey_prefs<F>(
 where
     F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
 {
-    let platform = TargetPlatform::current();
-    validate_hotkey_prefs_for_platform(prefs, platform)?;
+    register_hotkey_prefs_inner(app, prefs, None, false, callback)
+}
 
-    let mut prepared: Vec<(HotkeyAction, String, Shortcut)> = Vec::with_capacity(4);
-    for (action, raw) in prefs.bindings() {
-        let chord = parse_and_normalize_chord(raw, platform)?;
-        let shortcut = Shortcut::from_str(&chord.to_tauri_shortcut_str())
-            .map_err(|e| format!("{}: failed parsing shortcut '{raw}': {e}", action.label()))?;
-        prepared.push((action, raw.to_string(), shortcut));
+/// Shutdown-aware variant of [`register_hotkey_prefs`] that dispatches onto Tauri's main thread
+/// BEFORE touching `app.global_shortcut()` and checks `shutting_down` both before dispatching
+/// and inside the main-thread closure so background workers never hold the global-shortcut plugin
+/// mutex across a main-thread dispatch.
+pub fn register_hotkey_prefs_with_shutdown<F>(
+    app: &AppHandle,
+    prefs: &HotkeyPrefs,
+    shutting_down: &Arc<AtomicBool>,
+    callback: F,
+) -> Result<HotkeyRegistrationReport, String>
+where
+    F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
+{
+    register_hotkey_prefs_inner(app, prefs, Some(shutting_down), false, callback)
+}
+
+fn register_prepared_on_main_thread<F>(
+    app: &AppHandle,
+    prepared: Vec<(HotkeyAction, String, Shortcut)>,
+    shutting_down: Option<&AtomicBool>,
+    callback: F,
+) -> Result<HotkeyRegistrationReport, String>
+where
+    F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
+{
+    let is_shutting_down = || shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_shutting_down() {
+        return Err("Desktop host is shutting down.".into());
     }
-
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
+    gs.unregister_all()
+        .map_err(|_| "Could not clear the previous global shortcuts.".to_string())?;
 
     let cb = Arc::new(callback);
     let mut report = HotkeyRegistrationReport::default();
 
     for (action, raw, shortcut) in prepared {
+        if is_shutting_down() {
+            return Err("Desktop host is shutting down.".into());
+        }
         let handler_cb = Arc::clone(&cb);
         match gs.on_shortcut(shortcut, move |app_handle, _sc, event| {
             if event.state == ShortcutState::Pressed {
@@ -585,9 +807,65 @@ where
     Ok(report)
 }
 
-/// Unregisters all global shortcuts currently held by UniSync.
+fn register_hotkey_prefs_inner<F>(
+    app: &AppHandle,
+    prefs: &HotkeyPrefs,
+    shutting_down: Option<&Arc<AtomicBool>>,
+    known_main_thread: bool,
+    callback: F,
+) -> Result<HotkeyRegistrationReport, String>
+where
+    F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
+{
+    let is_shutting_down = || shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_shutting_down() {
+        return Err("Desktop host is shutting down.".into());
+    }
+
+    let platform = TargetPlatform::current();
+    validate_hotkey_prefs_for_platform(prefs, platform)?;
+
+    let mut prepared: Vec<(HotkeyAction, String, Shortcut)> = Vec::with_capacity(4);
+    for (action, raw) in prefs.bindings() {
+        let chord = parse_and_normalize_chord(raw, platform)?;
+        let shortcut = Shortcut::from_str(&chord.to_tauri_shortcut_str())
+            .map_err(|e| format!("{}: failed parsing shortcut '{raw}': {e}", action.label()))?;
+        prepared.push((action, raw.to_string(), shortcut));
+    }
+
+    let app_for_main = app.clone();
+    let shutdown_for_main = shutting_down.map(Arc::clone);
+    dispatch_shortcut_op_on_main_thread(
+        known_main_thread || is_main_thread(),
+        shutting_down,
+        HOTKEY_MAIN_THREAD_TIMEOUT,
+        |task| app.run_on_main_thread(task).map_err(|e| e.to_string()),
+        move || {
+            register_prepared_on_main_thread(
+                &app_for_main,
+                prepared,
+                shutdown_for_main.as_deref(),
+                callback,
+            )
+        },
+    )
+}
+
+/// Unregisters all global shortcuts currently held by UniSync strictly on Tauri's main thread.
+///
+/// When already running on the main thread (normal Quit / `RunEvent::Exit`), runs synchronously
+/// without queuing. When invoked from a non-main thread (e.g. a fallback signal handler),
+/// dispatches onto the main thread instead of acquiring the global-shortcut plugin mutex from a
+/// background thread.
 pub fn unregister_all_hotkeys(app: &AppHandle) {
-    let _ = app.global_shortcut().unregister_all();
+    if is_main_thread() {
+        let _ = app.global_shortcut().unregister_all();
+    } else {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = app_handle.global_shortcut().unregister_all();
+        });
+    }
 }
 
 #[cfg(test)]
@@ -789,5 +1067,302 @@ mod tests {
 
         let decoded: HotkeyPrefs = serde_json::from_str(&json).expect("deserialize HotkeyPrefs");
         assert_eq!(decoded, prefs);
+    }
+
+    #[test]
+    fn hotkey_preset_id_advertisement_is_canonical_unique_and_strict() {
+        let ids = HotkeyPresetId::available_ids();
+        assert_eq!(ids, vec!["standard", "plain_text_purist", "stack_only"]);
+        assert!(ids.len() <= 64);
+
+        for (idx, id) in ids.iter().enumerate() {
+            assert!((1..=128).contains(&id.len()));
+            assert!(!id.trim().is_empty());
+            assert!(!id.chars().any(char::is_control));
+            assert!(!ids[..idx].contains(id));
+
+            let parsed = HotkeyPresetId::parse_id(id).expect("parse advertised id");
+            assert_eq!(parsed.as_str(), id);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("serialize preset"),
+                format!("\"{id}\"")
+            );
+        }
+
+        for invalid in [
+            "",
+            " ",
+            "Standard",
+            " standard",
+            "standard ",
+            "standard\n",
+            "standard\0",
+            "unknown_preset",
+        ] {
+            assert!(
+                HotkeyPresetId::parse_id(invalid).is_none(),
+                "must reject invalid preset id {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_shortcut_request_cannot_change_os_bindings_when_ui_resumes() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let result = dispatch_shortcut_op_on_main_thread(
+            false,
+            None,
+            Duration::ZERO,
+            |task| send.send(task).map_err(|_| "queue closed".to_string()),
+            move || {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().contains("timed out"));
+        receive.try_recv().unwrap()();
+        assert!(!called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn h1_main_thread_shortcut_dispatch_prevents_plugin_mutex_shutdown_deadlock() {
+        use std::sync::Mutex;
+
+        // Faithfully simulates `tauri-plugin-global-shortcut 2.4.1` (`src/lib.rs:260-266`):
+        // - The plugin owns an internal `Mutex<Vec<String>>` for registered shortcuts.
+        // - If a non-main thread invokes plugin methods directly, the plugin acquires its
+        //   internal mutex and synchronously blocks waiting on the main-thread queue (which
+        //   deadlocks if the main thread concurrently executes Quit's `unregister_all()`).
+        // - Routing ALL shortcut operations through `dispatch_shortcut_op_on_main_thread`
+        //   guarantees the plugin mutex is ONLY ever touched on the main thread, eliminating
+        //   circular wait across both drain-on-quit and drop-queue-on-exit shutdown orderings.
+        type MainThreadTask = Box<dyn FnOnce() + Send>;
+
+        struct SimulatedGlobalShortcutPlugin {
+            main_thread_id: Mutex<Option<ThreadId>>,
+            plugin_mutex: Mutex<Vec<String>>,
+            main_tx: Mutex<Option<std::sync::mpsc::Sender<MainThreadTask>>>,
+            off_main_mutex_acquisitions: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl SimulatedGlobalShortcutPlugin {
+            fn new(tx: std::sync::mpsc::Sender<MainThreadTask>) -> Self {
+                Self {
+                    main_thread_id: Mutex::new(None),
+                    plugin_mutex: Mutex::new(vec!["Alt+Shift+V".into()]),
+                    main_tx: Mutex::new(Some(tx)),
+                    off_main_mutex_acquisitions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }
+            }
+
+            fn is_on_main(&self) -> bool {
+                self.main_thread_id
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|id| id == std::thread::current().id())
+            }
+
+            fn enqueue_on_main(&self, task: MainThreadTask) -> Result<(), String> {
+                let guard = self.main_tx.lock().unwrap();
+                let Some(tx) = guard.as_ref() else {
+                    return Err("main event loop closed".into());
+                };
+                tx.send(task).map_err(|_| "main event loop closed".into())
+            }
+
+            fn plugin_unregister_all(&self) {
+                let on_main = self.is_on_main();
+                if !on_main {
+                    self.off_main_mutex_acquisitions
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                let mut registered = self.plugin_mutex.lock().unwrap();
+                if !on_main {
+                    // Simulates plugin holding its internal mutex across main-thread sync!
+                    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let _ = self.enqueue_on_main(Box::new(move || {
+                        let _ = ack_tx.send(());
+                    }));
+                    let _ = ack_rx.recv();
+                }
+                registered.clear();
+            }
+
+            fn plugin_register(&self, bindings: Vec<String>) {
+                let on_main = self.is_on_main();
+                if !on_main {
+                    self.off_main_mutex_acquisitions
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                let mut registered = self.plugin_mutex.lock().unwrap();
+                if !on_main {
+                    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let _ = self.enqueue_on_main(Box::new(move || {
+                        let _ = ack_tx.send(());
+                    }));
+                    let _ = ack_rx.recv();
+                }
+                registered.clear();
+                registered.extend(bindings);
+            }
+        }
+
+        // Case 1: In-flight remote worker dispatches hotkey registration onto the main queue;
+        // Quit runs synchronously on the main thread BEFORE pumping the queued closure, calls
+        // `unregister_all`, then pumps the queued closure (which aborts on `shutting_down`).
+        // Also verifies direct main-thread registration (`.setup`) does NOT self-deadlock.
+        for drain_queue_after_quit in [true, false] {
+            let (main_tx, main_rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let plugin = Arc::new(SimulatedGlobalShortcutPlugin::new(main_tx));
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let (main_ready_tx, main_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (worker_enqueued_tx, worker_enqueued_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+            let plugin_main = Arc::clone(&plugin);
+            let shutdown_main = Arc::clone(&shutting_down);
+            let main_handle = std::thread::spawn(move || {
+                *plugin_main.main_thread_id.lock().unwrap() = Some(std::thread::current().id());
+
+                // Main-thread direct registration (mirrors Tauri `.setup`) must NOT self-deadlock!
+                let setup_plugin = Arc::clone(&plugin_main);
+                let setup_res = dispatch_shortcut_op_on_main_thread(
+                    plugin_main.is_on_main(),
+                    Some(&shutdown_main),
+                    Duration::from_secs(2),
+                    |task| plugin_main.enqueue_on_main(task),
+                    move || {
+                        setup_plugin.plugin_register(vec!["Alt+Shift+V".into(), "Ctrl+Shift+V".into()]);
+                        Ok(2usize)
+                    },
+                );
+                assert_eq!(setup_res.expect("main-thread setup registration"), 2);
+                let _ = main_ready_tx.send(());
+
+                // Wait until background remote worker has enqueued its registration closure.
+                worker_enqueued_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("worker must enqueue registration");
+
+                // Quit on main thread: set shutting_down=true, then synchronously call
+                // `unregister_all` on the main thread — ZERO circular wait because worker NEVER
+                // acquired `plugin_mutex` off the main thread!
+                shutdown_main.store(true, Ordering::SeqCst);
+                plugin_main.plugin_unregister_all();
+
+                if drain_queue_after_quit {
+                    while let Ok(task) = main_rx.try_recv() {
+                        task();
+                    }
+                } else {
+                    // Simulate event loop stopping without draining queued closures.
+                    let _ = plugin_main.main_tx.lock().unwrap().take();
+                    drop(main_rx);
+                }
+            });
+
+            main_ready_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("main thread initialized");
+
+            let plugin_worker = Arc::clone(&plugin);
+            let shutdown_worker = Arc::clone(&shutting_down);
+            let worker_handle = std::thread::spawn(move || {
+                let p_for_op = Arc::clone(&plugin_worker);
+                dispatch_shortcut_op_on_main_thread(
+                    plugin_worker.is_on_main(),
+                    Some(&shutdown_worker),
+                    Duration::from_secs(2),
+                    |task| {
+                        let res = plugin_worker.enqueue_on_main(task);
+                        let _ = worker_enqueued_tx.send(());
+                        res
+                    },
+                    move || {
+                        p_for_op.plugin_register(vec!["Alt+Shift+S".into()]);
+                        Ok(())
+                    },
+                )
+            });
+
+            let worker_res = worker_handle.join().expect("worker thread panicked");
+            main_handle.join().expect("main thread panicked");
+
+            assert!(
+                worker_res.is_err(),
+                "remote registration racing Quit must abort cleanly with shutdown error"
+            );
+            assert!(
+                worker_res.unwrap_err().contains("shutting down"),
+                "error should reflect shutdown"
+            );
+            assert_eq!(
+                plugin.off_main_mutex_acquisitions.load(Ordering::Acquire),
+                0,
+                "global-shortcut plugin mutex must NEVER be acquired from a background thread"
+            );
+            assert!(
+                plugin.plugin_mutex.lock().unwrap().is_empty(),
+                "Quit must leave zero shortcuts registered (queued op must not re-register after Quit)"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_canonical_preset_bindings_rejects_customized_chords_and_accepts_equivalent_spellings()
+    {
+        for platform in [
+            TargetPlatform::Windows,
+            TargetPlatform::MacOs,
+            TargetPlatform::Linux,
+        ] {
+            for preset in HotkeyPresetId::ALL {
+                let canonical = HotkeyPrefs::for_preset(*preset, platform);
+                assert!(
+                    matches_canonical_preset_bindings(&canonical, *preset, platform),
+                    "canonical {preset:?} on {platform:?} must match itself"
+                );
+            }
+        }
+
+        // Equivalent modifier spelling still matches canonical Standard on Windows.
+        let mut alt_spelling =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
+        alt_spelling.quick_shelf = "Shift+Control+v".into();
+        alt_spelling.main_window = Some("Ctrl+Alt+Shift+U".into());
+        assert!(matches_canonical_preset_bindings(
+            &alt_spelling,
+            HotkeyPresetId::Standard,
+            TargetPlatform::Windows
+        ));
+
+        // Any customized preset binding MUST NOT match canonical Standard.
+        let mut custom_shelf =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
+        custom_shelf.quick_shelf = "Ctrl+Shift+K".into();
+        assert!(!matches_canonical_preset_bindings(
+            &custom_shelf,
+            HotkeyPresetId::Standard,
+            TargetPlatform::Windows
+        ));
+
+        let mut custom_stack =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
+        custom_stack.copied_stack = "Alt+Shift+C".into();
+        assert!(!matches_canonical_preset_bindings(
+            &custom_stack,
+            HotkeyPresetId::Standard,
+            TargetPlatform::Windows
+        ));
+
+        let mut custom_next =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
+        custom_next.paste_next = "Ctrl+Alt+Shift+N".into();
+        assert!(!matches_canonical_preset_bindings(
+            &custom_next,
+            HotkeyPresetId::Standard,
+            TargetPlatform::Windows
+        ));
     }
 }

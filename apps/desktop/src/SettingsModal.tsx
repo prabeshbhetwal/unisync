@@ -41,6 +41,7 @@ import {
 import { VerificationMotif } from "./motif";
 import { OtpSettingsSection } from "./OtpSettingsSection";
 import { privacyShortcutLabel } from "./PrivacyToggle";
+import { RemotePhoneControlsCard } from "./RemotePhoneControlsCard";
 import { UNLIMITED_ATTACHMENT_BYTES } from "./clipboard-policy";
 import type {
   Appearance,
@@ -760,6 +761,10 @@ export interface SettingsModalProps {
   onSpacesStateChange: (next: SpacesStateDto) => void;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
+  /** Optional host-sequenced hotkey save handler shared with host reads. */
+  onSaveHotkeyPrefs?: (next: HotkeyPrefsDto) => Promise<boolean>;
+  /** True when the host (App) already owns sequenced remote-settings-changed hotkey sync. */
+  hotkeySyncManagedByHost?: boolean;
   onClipboardPolicyChange: (next: ClipboardDownloadPolicyState) => void;
   transfers: FileTransferDto[];
   plugins: PluginDto[];
@@ -836,6 +841,8 @@ export function SettingsModal({
   onSpacesStateChange,
   hotkeyPrefs,
   onHotkeyPrefsChange,
+  onSaveHotkeyPrefs,
+  hotkeySyncManagedByHost = false,
   onClipboardPolicyChange,
   transfers,
   plugins,
@@ -861,8 +868,129 @@ export function SettingsModal({
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
   const [capturingNow, setCapturingNow] = useState(false);
 
-  // Hotkey Recorder
+  // Hotkey Recorder & Save State
   const [recordingField, setRecordingField] = useState<"copied_stack" | "quick_shelf" | "paste_next" | "main_window" | null>(null);
+  const [hotkeySaving, setHotkeySaving] = useState(false);
+  const [hotkeyError, setHotkeyError] = useState("");
+  const hotkeyMountedRef = useRef(true);
+  const hotkeySavingRef = useRef(false);
+  // Standalone fallback sequencing when SettingsModal is rendered directly without a host (App)
+  const standaloneHotkeySeqRef = useRef(0);
+  const standaloneHotkeyAppliedSeqRef = useRef(0);
+  const standalonePendingHotkeyReadSeqsRef = useRef(new Set<number>());
+  const standaloneNeedsHotkeyReconcileAfterReadFailRef = useRef(false);
+
+  useEffect(() => {
+    hotkeyMountedRef.current = true;
+    return () => {
+      hotkeyMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setHotkeyError("");
+  }, [isOpen, hotkeyPrefs]);
+
+  const refreshStandaloneHotkeyPrefs = useCallback(
+    (isAlive?: () => boolean): Promise<void> => {
+      const run = (): Promise<void> => {
+        const seq = ++standaloneHotkeySeqRef.current;
+        standalonePendingHotkeyReadSeqsRef.current.add(seq);
+        return api.getHotkeyPrefs().then(
+          prefs => {
+            standalonePendingHotkeyReadSeqsRef.current.delete(seq);
+            if (
+              (!isAlive || isAlive()) &&
+              hotkeyMountedRef.current &&
+              seq === standaloneHotkeySeqRef.current
+            ) {
+              standaloneHotkeyAppliedSeqRef.current = seq;
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+              onHotkeyPrefsChange?.(prefs);
+            }
+          },
+          () => {
+            standalonePendingHotkeyReadSeqsRef.current.delete(seq);
+            if (
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current &&
+              seq === standaloneHotkeySeqRef.current &&
+              (!isAlive || isAlive()) &&
+              hotkeyMountedRef.current &&
+              !hotkeySyncManagedByHost
+            ) {
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+              void run();
+            }
+          },
+        );
+      };
+      return run();
+    },
+    [hotkeySyncManagedByHost, onHotkeyPrefsChange],
+  );
+
+  const saveHotkeyPrefs = useCallback(
+    async (
+      next: HotkeyPrefsDto,
+      messages: {
+        successTitle?: string;
+        successDetail?: string;
+        errorTitle: string;
+      },
+    ) => {
+      if (hotkeySavingRef.current) return false;
+      hotkeySavingRef.current = true;
+      setHotkeySaving(true);
+      setHotkeyError("");
+      try {
+        let applied: boolean;
+        if (onSaveHotkeyPrefs) {
+          applied = await onSaveHotkeyPrefs(next);
+        } else {
+          standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+          const saveSeq = ++standaloneHotkeySeqRef.current;
+          const saved = await api.setHotkeyPrefs(next);
+          if (!hotkeyMountedRef.current) {
+            return false;
+          }
+          if (standaloneHotkeySeqRef.current === saveSeq) {
+            standaloneHotkeyAppliedSeqRef.current = saveSeq;
+            standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+            onHotkeyPrefsChange(saved);
+            applied = true;
+          } else {
+            applied = false;
+            const latestSeq = standaloneHotkeySeqRef.current;
+            const latestAlreadyApplied = standaloneHotkeyAppliedSeqRef.current >= latestSeq;
+            const latestReadPending = standalonePendingHotkeyReadSeqsRef.current.has(latestSeq);
+            if (!hotkeySyncManagedByHost && !latestAlreadyApplied && latestReadPending) {
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = true;
+            } else if (!hotkeySyncManagedByHost && !latestAlreadyApplied && !latestReadPending) {
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+              void refreshStandaloneHotkeyPrefs();
+            }
+          }
+        }
+        if (applied && messages.successTitle) {
+          notify(messages.successTitle, messages.successDetail);
+        }
+        return applied;
+      } catch (err) {
+        const detail = String(err);
+        if (hotkeyMountedRef.current) {
+          setHotkeyError(detail);
+        }
+        notify(messages.errorTitle, detail);
+        return false;
+      } finally {
+        hotkeySavingRef.current = false;
+        if (hotkeyMountedRef.current) {
+          setHotkeySaving(false);
+        }
+      }
+    },
+    [onSaveHotkeyPrefs, onHotkeyPrefsChange, hotkeySyncManagedByHost, refreshStandaloneHotkeyPrefs, notify],
+  );
 
   // Spaces rule creator
   const [ruleKind, setRuleKind] = useState<SpaceRoutingMatchKind>("app_id");
@@ -883,7 +1011,10 @@ export function SettingsModal({
   const [draftPolicyLimitMib, setDraftPolicyLimitMib] = useState(() =>
     limitBytesToMibInput(activeBytes, status.platform),
   );
+  const policyLimitEdited = useRef(false);
   useEffect(() => {
+    if (!isOpen) policyLimitEdited.current = false;
+    if (policyLimitEdited.current) return;
     setDraftPolicyLimitMib(previous => {
       if (activeBytes > 0 && limited) return limitBytesToMibInput(activeBytes, status.platform);
       return buildClipboardPolicy("size_limit", previous).policy ? previous : String(defaultLimitMibForPlatform(status.platform));
@@ -901,6 +1032,7 @@ export function SettingsModal({
   const [sendNote, setSendNote] = useState("");
   const [sendingFiles, setSendingFiles] = useState(false);
   const [revokePeer, setRevokePeer] = useState<PeerDto | null>(null);
+  const [remoteControlsRefreshKey, setRemoteControlsRefreshKey] = useState(0);
 
   // Encrypted Backup
   const [backupMode, setBackupMode] = useState<"export" | "import" | null>(null);
@@ -941,12 +1073,10 @@ export function SettingsModal({
         }
         if (recorded) {
           const nextPrefs: HotkeyPrefsDto = { ...hotkeyPrefs, [recordingField]: recorded };
-          void api.setHotkeyPrefs(nextPrefs).then(saved => {
-            onHotkeyPrefsChange(saved);
-            if (recordingField === "quick_shelf") {
-              void api.setHotkey(recorded).catch(() => {});
-            }
-            notify("Hotkey updated", recorded);
+          void saveHotkeyPrefs(nextPrefs, {
+            successTitle: "Hotkey updated",
+            successDetail: recorded,
+            errorTitle: "Couldn't update hotkey",
           });
           setRecordingField(null);
         }
@@ -959,7 +1089,22 @@ export function SettingsModal({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isOpen, onClose, recordingField, hotkeyPrefs, onHotkeyPrefsChange, notify]);
+  }, [isOpen, onClose, recordingField, hotkeyPrefs, saveHotkeyPrefs, notify]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let alive = true;
+    const unlistenPromise = api.onRemoteSettingsChanged(() => {
+      if (!alive) return;
+      setRemoteControlsRefreshKey(k => k + 1);
+      if (hotkeySyncManagedByHost) return;
+      void refreshStandaloneHotkeyPrefs(() => alive);
+    });
+    return () => {
+      alive = false;
+      void unlistenPromise.then(unlisten => unlisten(), () => {});
+    };
+  }, [isOpen, hotkeySyncManagedByHost, refreshStandaloneHotkeyPrefs]);
 
   if (!isOpen) return null;
 
@@ -973,6 +1118,7 @@ export function SettingsModal({
     setPolicySaving(applyToCircle ? "circle" : "local");
     try {
       const saved = await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
+      policyLimitEdited.current = false;
       onClipboardPolicyChange(saved);
       notify(applyToCircle ? "Applied clipboard rule to Circle" : "Clipboard rule updated");
     } catch (err) {
@@ -992,12 +1138,10 @@ export function SettingsModal({
       quick_shelf: p.quick_shelf,
       paste_next: p.paste_next,
     };
-    const saved = await api.setHotkeyPrefs(next);
-    onHotkeyPrefsChange(saved);
-    if (p.quick_shelf) {
-      void api.setHotkey(p.quick_shelf).catch(() => {});
-    }
-    notify(`Applied "${p.name}" preset`);
+    await saveHotkeyPrefs(next, {
+      successTitle: `Applied "${p.name}" preset`,
+      errorTitle: "Couldn't apply hotkey preset",
+    });
   }
 
   const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
@@ -1186,13 +1330,16 @@ export function SettingsModal({
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Launch at login</span>
-                      <small>Start UniSync quietly in the tray when you sign in.</small>
+                      <small>{status.autostart == null
+                        ? "Login status unavailable. Check your system login items."
+                        : "Start UniSync quietly in the tray when you sign in."}</small>
                     </span>
                     <input
                       className="switch"
                       type="checkbox"
                       role="switch"
-                      checked={status.autostart}
+                      checked={status.autostart ?? false}
+                      disabled={status.autostart == null}
                       onChange={e => void run(() => api.setAutostart(e.target.checked))}
                     />
                   </label>
@@ -1267,9 +1414,13 @@ export function SettingsModal({
                       role="switch"
                       checked={spacesState.enabled}
                       onChange={async e => {
-                        const next = await api.setSpacesEnabled(e.target.checked);
-                        onSpacesStateChange(next);
-                        notify(next.enabled ? "UniSync Spaces enabled" : "UniSync Spaces disabled");
+                        try {
+                          const next = await api.setSpacesEnabled(e.target.checked);
+                          onSpacesStateChange(next);
+                          notify(next.enabled ? "UniSync Spaces enabled" : "UniSync Spaces disabled");
+                        } catch (err) {
+                          notify("Couldn't update Spaces", String(err));
+                        }
                       }}
                     />
                   </label>
@@ -1285,9 +1436,13 @@ export function SettingsModal({
                       disabled={!spacesState.enabled}
                       checked={spacesState.work_safe}
                       onChange={async e => {
-                        const next = await api.setWorkSafe(e.target.checked);
-                        onSpacesStateChange(next);
-                        notify(next.work_safe ? "Work Safe engaged" : "Work Safe released");
+                        try {
+                          const next = await api.setWorkSafe(e.target.checked);
+                          onSpacesStateChange(next);
+                          notify(next.work_safe ? "Work Safe engaged" : "Work Safe released");
+                        } catch (err) {
+                          notify("Couldn't update Work Safe", String(err));
+                        }
                       }}
                     />
                   </label>
@@ -1353,8 +1508,12 @@ export function SettingsModal({
                           role="switch"
                           checked={rule.enabled}
                           onChange={async e => {
-                            const next = await api.upsertSpaceRoutingRule({ ...rule, enabled: e.target.checked });
-                            onSpacesStateChange(next);
+                            try {
+                              const next = await api.upsertSpaceRoutingRule({ ...rule, enabled: e.target.checked });
+                              onSpacesStateChange(next);
+                            } catch (err) {
+                              notify("Couldn't update routing rule", String(err));
+                            }
                           }}
                         />
                       </div>
@@ -1437,6 +1596,7 @@ export function SettingsModal({
                           key={pid}
                           type="button"
                           className={`dev-row${active ? " is-active" : ""}`}
+                          disabled={hotkeySaving}
                           style={{
                             flexDirection: "column",
                             alignItems: "flex-start",
@@ -1451,6 +1611,11 @@ export function SettingsModal({
                       );
                     })}
                   </div>
+                  {hotkeyError && (
+                    <small role="alert" data-testid="hotkey-error" style={{ color: "var(--sig-rose)" }}>
+                      {hotkeyError}
+                    </small>
+                  )}
                 </div>
 
                 <div className="settings-card">
@@ -1475,6 +1640,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           className={`btn sm mono ${isRec ? "amb" : ""}`}
+                          disabled={hotkeySaving}
                           onClick={() => setRecordingField(isRec ? null : field)}
                         >
                           <KeyboardIcon size={12} />
@@ -1504,10 +1670,13 @@ export function SettingsModal({
                       type="checkbox"
                       role="switch"
                       checked={hotkeyPrefs.bare_digits_fast_paste}
-                      onChange={async e => {
-                        const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, bare_digits_fast_paste: e.target.checked });
-                        onHotkeyPrefsChange(saved);
-                      }}
+                      disabled={hotkeySaving}
+                      onChange={e =>
+                        void saveHotkeyPrefs(
+                          { ...hotkeyPrefs, bare_digits_fast_paste: e.target.checked },
+                          { errorTitle: "Couldn't update hotkey settings" },
+                        )
+                      }
                     />
                   </label>
                   <label className="setting-row">
@@ -1523,10 +1692,13 @@ export function SettingsModal({
                       type="checkbox"
                       role="switch"
                       checked={hotkeyPrefs.experimental_auto_pop}
-                      onChange={async e => {
-                        const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, experimental_auto_pop: e.target.checked });
-                        onHotkeyPrefsChange(saved);
-                      }}
+                      disabled={hotkeySaving}
+                      onChange={e =>
+                        void saveHotkeyPrefs(
+                          { ...hotkeyPrefs, experimental_auto_pop: e.target.checked },
+                          { errorTitle: "Couldn't update hotkey settings" },
+                        )
+                      }
                     />
                   </label>
                   <div className="ws-settings-divider" />
@@ -1661,6 +1833,7 @@ export function SettingsModal({
                             style={{ width: 120 }}
                             value={draftPolicyLimitMib}
                             onChange={e => {
+                              policyLimitEdited.current = true;
                               setDraftPolicyLimitMib(e.target.value);
                               setPolicyError("");
                             }}
@@ -1816,6 +1989,12 @@ export function SettingsModal({
                     })}
                   </div>
                 </div>
+
+                <RemotePhoneControlsCard
+                  personalPeers={status.peers}
+                  refreshSignal={remoteControlsRefreshKey}
+                  notify={notify}
+                />
 
                 <div className="settings-card">
                   <div className="ws-section-head">
@@ -2265,7 +2444,9 @@ export function SettingsModal({
           confirm={() => {
             const target = revokePeer;
             setRevokePeer(null);
-            void run(() => api.revokeDevice(target.device_id, "Removed through UniSync desktop"), "Device revoked");
+            void run(() => api.revokeDevice(target.device_id, "Removed through UniSync desktop"), "Device revoked").then(ok => {
+              if (ok) setRemoteControlsRefreshKey(k => k + 1);
+            });
           }}
         />
       )}

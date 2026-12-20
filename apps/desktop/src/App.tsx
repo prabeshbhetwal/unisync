@@ -898,6 +898,97 @@ export default function App() {
     bare_digits_fast_paste: false,
     experimental_auto_pop: false,
   });
+  const spacesReadSeqRef = useRef(0);
+  const hotkeySeqRef = useRef(0);
+  const hotkeyAppliedSeqRef = useRef(0);
+  const pendingHotkeyReadSeqsRef = useRef(new Set<number>());
+  const pendingHotkeySaveSeqsRef = useRef(new Set<number>());
+  const needsHotkeyReconcileAfterReadFailRef = useRef(false);
+  const appMountedRef = useRef(true);
+
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
+
+  const refreshHotkeyPrefs = useCallback((isDisposed?: () => boolean): Promise<void> => {
+    const run = (): Promise<void> => {
+      const seq = ++hotkeySeqRef.current;
+      pendingHotkeyReadSeqsRef.current.add(seq);
+      return api.getHotkeyPrefs().then(
+        prefs => {
+          pendingHotkeyReadSeqsRef.current.delete(seq);
+          if (!isDisposed?.() && appMountedRef.current && seq === hotkeySeqRef.current) {
+            hotkeyAppliedSeqRef.current = seq;
+            needsHotkeyReconcileAfterReadFailRef.current = false;
+            setHotkeyPrefs(prefs);
+          }
+        },
+        () => {
+          pendingHotkeyReadSeqsRef.current.delete(seq);
+          if (
+            needsHotkeyReconcileAfterReadFailRef.current &&
+            seq === hotkeySeqRef.current &&
+            !isDisposed?.() &&
+            appMountedRef.current
+          ) {
+            needsHotkeyReconcileAfterReadFailRef.current = false;
+            void run();
+          }
+        },
+      );
+    };
+    return run();
+  }, []);
+
+  const saveHotkeyPrefs = useCallback(
+    async (next: HotkeyPrefsDto): Promise<boolean> => {
+      needsHotkeyReconcileAfterReadFailRef.current = false;
+      const saveSeq = ++hotkeySeqRef.current;
+      pendingHotkeySaveSeqsRef.current.add(saveSeq);
+      try {
+        const saved = await api.setHotkeyPrefs(next);
+        pendingHotkeySaveSeqsRef.current.delete(saveSeq);
+        if (!appMountedRef.current) return false;
+        if (hotkeySeqRef.current === saveSeq) {
+          hotkeyAppliedSeqRef.current = saveSeq;
+          needsHotkeyReconcileAfterReadFailRef.current = false;
+          setHotkeyPrefs(saved);
+          return true;
+        }
+        // A newer remote event, read, or save started after saveSeq:
+        // Never apply the stale local ack and never invalidate pending newer reads.
+        // If a newer authoritative read is still pending, arm a single bounded retry
+        // in case that read subsequently rejects. Otherwise, if the latest sequence
+        // was neither already applied nor currently pending, issue a fresh
+        // authoritative read so UI converges to backend state.
+        const latestSeq = hotkeySeqRef.current;
+        const latestAlreadyApplied = hotkeyAppliedSeqRef.current >= latestSeq;
+        const latestReadPending = pendingHotkeyReadSeqsRef.current.has(latestSeq);
+        const latestSavePending = pendingHotkeySaveSeqsRef.current.has(latestSeq);
+        if (!latestAlreadyApplied && latestReadPending) {
+          needsHotkeyReconcileAfterReadFailRef.current = true;
+        } else if (!latestAlreadyApplied && !latestSavePending) {
+          needsHotkeyReconcileAfterReadFailRef.current = false;
+          void refreshHotkeyPrefs();
+        }
+        return false;
+      } catch (err) {
+        pendingHotkeySaveSeqsRef.current.delete(saveSeq);
+        throw err;
+      }
+    },
+    [refreshHotkeyPrefs],
+  );
+
+  const handleHotkeyPrefsChange = useCallback((next: HotkeyPrefsDto) => {
+    const seq = ++hotkeySeqRef.current;
+    hotkeyAppliedSeqRef.current = seq;
+    needsHotkeyReconcileAfterReadFailRef.current = false;
+    setHotkeyPrefs(next);
+  }, []);
 
   // Detail Stage Interactive State
   const [ocrLensOpen, setOcrLensOpen] = useState(false);
@@ -1389,14 +1480,22 @@ export default function App() {
   }, [version, loadStatus, loadTransfers]);
 
   useEffect(() => {
+    let disposed = false;
+    const spacesSeq = ++spacesReadSeqRef.current;
     void api.getSpacesState().then(st => {
+      if (disposed || spacesSeq !== spacesReadSeqRef.current) return;
       setSpacesState(st);
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
-    void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
-    void api.getPasteStackState().then(setPasteStack, () => {});
+    void refreshHotkeyPrefs(() => disposed);
+    void api.getPasteStackState().then(stack => {
+      if (!disposed) setPasteStack(stack);
+    }, () => {});
     void refreshTeams();
-  }, [refreshTeams]);
+    return () => {
+      disposed = true;
+    };
+  }, [refreshTeams, refreshHotkeyPrefs]);
 
   useEffect(() => {
     if (!status?.setup_completed) return;
@@ -1540,6 +1639,7 @@ export default function App() {
 
   // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
+    let disposed = false;
     let refreshTimer = 0;
     const scheduleRefresh = () => {
       window.clearTimeout(refreshTimer);
@@ -1617,8 +1717,22 @@ export default function App() {
         focusMainItemRef.current(itemId);
       }),
       api.onSpacesChanged(st => {
+        if (disposed) return;
+        spacesReadSeqRef.current += 1;
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
+      }),
+      api.onRemoteSettingsChanged(() => {
+        if (disposed) return;
+        scheduleRefresh();
+        void refreshHotkeyPrefs(() => disposed);
+        const spacesSeq = ++spacesReadSeqRef.current;
+        void api.getSpacesState().then(st => {
+          if (!disposed && spacesSeq === spacesReadSeqRef.current) {
+            setSpacesState(st);
+            if (st.work_safe) setActiveSpace("work");
+          }
+        }, () => {});
       }),
       api.onPasteStackChanged(nextStack => {
         setPasteStack(nextStack);
@@ -1639,10 +1753,11 @@ export default function App() {
     ];
     for (const l of stop) void l.catch(() => {});
     return () => {
+      disposed = true;
       window.clearTimeout(refreshTimer);
       for (const l of stop) void l.then(un => un(), () => {});
     };
-  }, [refresh, checkUpdates, notify, refreshTeams]);
+  }, [refresh, checkUpdates, notify, refreshTeams, refreshHotkeyPrefs]);
 
   // Native OS file drag-and-drop into Main Split captures into clipboard history
   useEffect(() => {
@@ -1878,13 +1993,18 @@ export default function App() {
 
   const toggleWorkSafe = useCallback(async () => {
     if (!spacesState.enabled) return;
-    const next = await api.setWorkSafe(!spacesState.work_safe);
-    setSpacesState(next);
-    if (next.work_safe) {
-      setActiveSpace("work");
-      notify("Work Safe engaged", "Personal Space locked behind shield");
-    } else {
-      notify("Work Safe released", "Personal Space unlocked");
+    try {
+      const next = await api.setWorkSafe(!spacesState.work_safe);
+      spacesReadSeqRef.current += 1;
+      setSpacesState(next);
+      if (next.work_safe) {
+        setActiveSpace("work");
+        notify("Work Safe engaged", "Personal Space locked behind shield");
+      } else {
+        notify("Work Safe released", "Personal Space unlocked");
+      }
+    } catch (error) {
+      notify("Couldn't update Work Safe", String(error), { tone: "error" });
     }
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
@@ -4432,11 +4552,14 @@ export default function App() {
           changeAppearance={changeAppearance}
           spacesState={spacesState}
           onSpacesStateChange={next => {
+            spacesReadSeqRef.current += 1;
             setSpacesState(next);
             if (next.work_safe) setActiveSpace("work");
           }}
           hotkeyPrefs={hotkeyPrefs}
-          onHotkeyPrefsChange={setHotkeyPrefs}
+          onHotkeyPrefsChange={handleHotkeyPrefsChange}
+          onSaveHotkeyPrefs={saveHotkeyPrefs}
+          hotkeySyncManagedByHost
           onClipboardPolicyChange={saved => {
             // Invalidate any device poll started before the native save returned.
             statusRequest.current++;

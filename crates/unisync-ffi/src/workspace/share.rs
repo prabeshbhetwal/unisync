@@ -21,9 +21,19 @@ struct Capture {
 
 static CAPTURES: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
 
+fn capture_tickets() -> std::sync::MutexGuard<'static, Vec<Capture>> {
+    CAPTURES.lock().unwrap_or_else(|poisoned| {
+        // Invalidate possibly half-updated tickets before accepting new captures.
+        let mut tickets = poisoned.into_inner();
+        tickets.clear();
+        CAPTURES.clear_poison();
+        tickets
+    })
+}
+
 pub(crate) fn issue(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> Uuid {
     let ticket = Uuid::new_v4();
-    let mut captures = CAPTURES.lock().expect("capture tickets");
+    let mut captures = capture_tickets();
     captures.retain(|c| c.issued.elapsed() < TTL && c.owner.strong_count() > 0 && c.id != rec.id);
     if captures.len() >= 512 {
         captures.remove(0);
@@ -51,9 +61,18 @@ pub(super) async fn handle(
             .ok_or(UNAVAILABLE)
     };
     let id = parse("item_id")?;
+    // A ticket permits finishing a capture, never reading hidden clipboard content.
+    if op == "metadata" {
+        crate::workspace::require_visible(&engine, id)?;
+        let description = engine
+            .storage()
+            .clipboard_description(id)
+            .map_err(|_| UNAVAILABLE)?;
+        return Ok(json!({ "description": description }));
+    }
     let ticket = parse("ticket")?;
     let hash = {
-        let mut captures = CAPTURES.lock().map_err(|_| UNAVAILABLE)?;
+        let mut captures = capture_tickets();
         let capture = captures
             .iter_mut()
             .find(|c| {
@@ -85,6 +104,19 @@ pub(super) async fn handle(
         return Err(UNAVAILABLE.into());
     }
     match op {
+        "setMetadata" => {
+            let description = match args.get("description") {
+                Some(Value::String(text)) if text.len() <= 4096 => {
+                    Some(text.trim()).filter(|s| !s.is_empty())
+                }
+                Some(Value::Null) => None,
+                _ => return Err("Invalid clipboard description".into()),
+            };
+            let updated = storage
+                .set_clipboard_description(id, hash, description)
+                .map_err(|_| UNAVAILABLE)?;
+            Ok(json!({ "updated": updated }))
+        }
         "tag" => {
             let tags: Vec<String> =
                 serde_json::from_value(args["tags"].clone()).map_err(|_| UNAVAILABLE)?;

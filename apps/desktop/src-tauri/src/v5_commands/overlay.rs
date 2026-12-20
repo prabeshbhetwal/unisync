@@ -1,15 +1,19 @@
 //! Lean 4-Label Window Orchestration (`CD-12`), Multi-Action Global Hotkeys (`CD-01`–`CD-05`),
 //! and `15m` Drag-Out Staging (`CD-15`) Tauri IPC commands.
 
-use crate::hotkeys::{self, HotkeyPrefs};
+use crate::hotkeys::{self, HotkeyPrefs, HotkeyRegistrationReport, TargetPlatform};
 use crate::overlay_windows::{
     self, DragStageItem, OverlayMode, OverlayOpenPartialPayload, OverlayOpenPayload,
     ShelfPopoverAnchorRect, ShelfPopoverMode, StagedDragResult,
 };
 use crate::paste_stack::now_unix_ms;
-use crate::{persist_prefs_async, read_unpoisoned, write_unpoisoned, AppState};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use crate::{
+    lock_unpoisoned, read_unpoisoned, remote_host, write_desktop_prefs_to_dir, write_unpoisoned,
+    AppState, DesktopPrefs,
+};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter, State};
 use unisync_protocol::PasteType;
 use uuid::Uuid;
@@ -135,6 +139,120 @@ pub fn get_hotkey_prefs(state: State<'_, Arc<AppState>>) -> HotkeyPrefs {
     hotkeys::migrate_from_legacy_hotkey(&prefs.hotkey, prefs.hotkeys.clone())
 }
 
+/// Atomically validates, registers, persists, and commits local hotkey preferences under
+/// `prefs_writer`.
+///
+/// On ANY partial or total OS shortcut registration failure (or disk persistence failure),
+/// rolls back to `prev_hotkeys`, updates `hotkey_registered` and `effective_os.hotkey_preset`
+/// honestly from the rollback result, leaves persisted and in-memory preferences unchanged, and
+/// returns `Err(...)` describing the failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_local_hotkey_prefs_transactional<F>(
+    prefs_lock: &Arc<RwLock<DesktopPrefs>>,
+    prefs_writer: &Arc<Mutex<()>>,
+    data_dir: &Path,
+    hotkey_registered: &Arc<AtomicBool>,
+    effective_os: &Arc<Mutex<remote_host::EffectiveOsSettings>>,
+    shutting_down: &Arc<AtomicBool>,
+    next_hotkeys: HotkeyPrefs,
+    platform: TargetPlatform,
+    mut register_fn: F,
+) -> Result<HotkeyPrefs, String>
+where
+    F: FnMut(&HotkeyPrefs) -> Result<HotkeyRegistrationReport, String>,
+{
+    hotkeys::validate_hotkey_prefs_for_platform(&next_hotkeys, platform)?;
+    if shutting_down.load(Ordering::Acquire) {
+        return Err("Desktop host is shutting down.".into());
+    }
+    let _writer = lock_unpoisoned(prefs_writer);
+    if shutting_down.load(Ordering::Acquire) {
+        return Err("Desktop host is shutting down.".into());
+    }
+
+    let prev_prefs = read_unpoisoned(prefs_lock).clone();
+    let prev_hotkeys = prev_prefs.effective_hotkeys();
+
+    let reg_result = register_fn(&next_hotkeys);
+    if shutting_down.load(Ordering::Acquire) {
+        lock_unpoisoned(effective_os).hotkey_preset = None;
+        return Err("Desktop host is shutting down.".into());
+    }
+
+    let report = match reg_result {
+        Ok(report) => report,
+        Err(err) => {
+            let rb_result = register_fn(&prev_hotkeys);
+            let (rb_any, rb_preset) = remote_host::evaluate_hotkey_registration_for_platform(
+                &prev_hotkeys,
+                platform,
+                &rb_result,
+            );
+            hotkey_registered.store(rb_any, Ordering::Relaxed);
+            lock_unpoisoned(effective_os).hotkey_preset = rb_preset;
+            return Err(err);
+        }
+    };
+
+    let expected = next_hotkeys.bindings().len();
+    if !report.failed.is_empty() || report.registered.len() != expected {
+        let rb_result = register_fn(&prev_hotkeys);
+        let (rb_any, rb_preset) = remote_host::evaluate_hotkey_registration_for_platform(
+            &prev_hotkeys,
+            platform,
+            &rb_result,
+        );
+        hotkey_registered.store(rb_any, Ordering::Relaxed);
+        lock_unpoisoned(effective_os).hotkey_preset = rb_preset;
+        let msg = if report.failed.is_empty() {
+            format!(
+                "Only {} of {} shortcuts registered with the OS.",
+                report.registered.len(),
+                expected
+            )
+        } else {
+            report
+                .failed
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        return Err(msg);
+    }
+
+    let (any_registered, effective_preset) = remote_host::evaluate_hotkey_registration_for_platform(
+        &next_hotkeys,
+        platform,
+        &Ok(report),
+    );
+
+    let mut candidate = prev_prefs;
+    candidate.hotkey = next_hotkeys.legacy_hotkey();
+    candidate.hotkeys = Some(next_hotkeys.clone());
+
+    if let Err(err) = write_desktop_prefs_to_dir(data_dir, &candidate) {
+        if shutting_down.load(Ordering::Acquire) {
+            lock_unpoisoned(effective_os).hotkey_preset = None;
+            return Err("Desktop host is shutting down.".into());
+        }
+        let rb_result = register_fn(&prev_hotkeys);
+        let (rb_any, rb_preset) = remote_host::evaluate_hotkey_registration_for_platform(
+            &prev_hotkeys,
+            platform,
+            &rb_result,
+        );
+        hotkey_registered.store(rb_any, Ordering::Relaxed);
+        lock_unpoisoned(effective_os).hotkey_preset = rb_preset;
+        return Err(err);
+    }
+
+    *write_unpoisoned(prefs_lock) = candidate;
+    hotkey_registered.store(any_registered, Ordering::Relaxed);
+    lock_unpoisoned(effective_os).hotkey_preset = effective_preset;
+    Ok(next_hotkeys)
+}
+
 #[tauri::command]
 pub async fn set_hotkey_prefs(
     app: AppHandle,
@@ -143,14 +261,35 @@ pub async fn set_hotkey_prefs(
 ) -> Result<HotkeyPrefs, String> {
     hotkeys::validate_hotkey_prefs(&prefs)?;
 
-    let report = hotkeys::register_hotkey_prefs(&app, &prefs, |app_handle, action| {
-        crate::handle_hotkey_action(app_handle, action);
-    })?;
-    state
-        .hotkey_registered
-        .store(report.any_registered(), Ordering::Relaxed);
+    let st = state.inner().clone();
+    let app_for_reg = app.clone();
+    let next_hotkeys = prefs.clone();
+    let saved = tokio::task::spawn_blocking(move || -> Result<HotkeyPrefs, String> {
+        apply_local_hotkey_prefs_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            &st.hotkey_registered,
+            &st.effective_os,
+            &st.shutting_down,
+            next_hotkeys,
+            TargetPlatform::current(),
+            |hotkeys_to_bind| {
+                hotkeys::register_hotkey_prefs_with_shutdown(
+                    &app_for_reg,
+                    hotkeys_to_bind,
+                    &st.shutting_down,
+                    |app_handle, action| {
+                        crate::handle_hotkey_action(app_handle, action);
+                    },
+                )
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    if !prefs.experimental_auto_pop {
+    if !saved.experimental_auto_pop {
         let now = now_unix_ms();
         let stack_dto = state.overlays.with_paste_stack(|stack| {
             let _ = stack.set_auto_pop_experimental(false, now);
@@ -159,15 +298,8 @@ pub async fn set_hotkey_prefs(
         overlay_windows::emit_paste_stack_changed(&app, &stack_dto);
     }
 
-    let snapshot = {
-        let mut guard = write_unpoisoned(&state.prefs);
-        guard.hotkey = prefs.legacy_hotkey();
-        guard.hotkeys = Some(prefs.clone());
-        guard.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await?;
     let _ = app.emit("unisync://changed", ());
-    Ok(prefs)
+    Ok(saved)
 }
 
 fn extension_for_mime(mime: Option<&str>) -> &'static str {
@@ -291,4 +423,168 @@ pub async fn stage_items_for_drag(
 
     result.staged_paths.extend(direct_staged_dirs);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkeys::{HotkeyAction, HotkeyPresetId};
+
+    fn read_saved_prefs(dir: &Path) -> DesktopPrefs {
+        let raw = std::fs::read_to_string(dir.join("desktop_prefs.json"))
+            .expect("read desktop_prefs.json");
+        serde_json::from_str(&raw).expect("parse desktop_prefs.json")
+    }
+
+    #[test]
+    fn mf_partial_local_hotkey_registration_failure_rolls_back_and_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = TargetPlatform::Windows;
+
+        let initial_hotkeys = HotkeyPrefs::for_preset(HotkeyPresetId::Standard, platform);
+        let initial_prefs = DesktopPrefs {
+            hotkey: initial_hotkeys.legacy_hotkey(),
+            hotkeys: Some(initial_hotkeys.clone()),
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial_prefs).unwrap();
+
+        let prefs_lock = Arc::new(RwLock::new(initial_prefs));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let hotkey_registered = Arc::new(AtomicBool::new(true));
+        let effective_os = Arc::new(Mutex::new(remote_host::EffectiveOsSettings::new(
+            Some(false),
+            Some(HotkeyPresetId::Standard),
+        )));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+
+        // 1. Attempt to switch locally to PlainTextPurist; QuickShelf fails to register (partial failure).
+        let target = HotkeyPrefs::for_preset(HotkeyPresetId::PlainTextPurist, platform);
+        let mut reg_calls: Vec<HotkeyPrefs> = Vec::new();
+        let err = apply_local_hotkey_prefs_transactional(
+            &prefs_lock,
+            &prefs_writer,
+            dir.path(),
+            &hotkey_registered,
+            &effective_os,
+            &shutting_down,
+            target.clone(),
+            platform,
+            |hk| {
+                reg_calls.push(hk.clone());
+                if hk.preset == HotkeyPresetId::PlainTextPurist {
+                    Ok(HotkeyRegistrationReport {
+                        registered: vec![HotkeyAction::CopiedStack, HotkeyAction::PasteNext],
+                        failed: vec![(
+                            HotkeyAction::QuickShelf,
+                            "failed registering Quick Shelf ('Alt+Shift+S'): already in use".into(),
+                        )],
+                    })
+                } else {
+                    Ok(HotkeyRegistrationReport {
+                        registered: hk.bindings().into_iter().map(|(a, _)| a).collect(),
+                        failed: Vec::new(),
+                    })
+                }
+            },
+        )
+        .expect_err("partial registration failure must return Err instead of claiming success");
+
+        assert!(
+            err.contains("Quick Shelf") && err.contains("Alt+Shift+S"),
+            "error should describe failed shortcut: {err}"
+        );
+        // Must have attempted target, then rolled back to previous Standard hotkeys.
+        assert_eq!(reg_calls.len(), 2);
+        assert_eq!(reg_calls[0].preset, HotkeyPresetId::PlainTextPurist);
+        assert_eq!(reg_calls[1], initial_hotkeys);
+
+        // Neither in-memory prefs nor disk prefs may contain the failed preset.
+        assert_eq!(
+            read_unpoisoned(&prefs_lock).effective_hotkeys(),
+            initial_hotkeys
+        );
+        assert_eq!(
+            read_saved_prefs(dir.path()).effective_hotkeys(),
+            initial_hotkeys
+        );
+        assert!(hotkey_registered.load(Ordering::Relaxed));
+        assert_eq!(
+            lock_unpoisoned(&effective_os).hotkey_preset,
+            Some(HotkeyPresetId::Standard)
+        );
+
+        // 2. If BOTH partial registration AND rollback fail, effective_os.hotkey_preset MUST
+        //    honestly become None (and failed prefs still must not persist).
+        let target2 = HotkeyPrefs::for_preset(HotkeyPresetId::StackOnly, platform);
+        let err2 = apply_local_hotkey_prefs_transactional(
+            &prefs_lock,
+            &prefs_writer,
+            dir.path(),
+            &hotkey_registered,
+            &effective_os,
+            &shutting_down,
+            target2,
+            platform,
+            |hk| {
+                if hk.preset == HotkeyPresetId::StackOnly {
+                    Ok(HotkeyRegistrationReport {
+                        registered: vec![HotkeyAction::PasteNext],
+                        failed: vec![(
+                            HotkeyAction::CopiedStack,
+                            "failed registering Quick Copied Stack".into(),
+                        )],
+                    })
+                } else {
+                    // Rollback also partially fails!
+                    Ok(HotkeyRegistrationReport {
+                        registered: vec![HotkeyAction::CopiedStack],
+                        failed: vec![(HotkeyAction::QuickShelf, "rollback conflict".into())],
+                    })
+                }
+            },
+        )
+        .expect_err("partial failure must error even when rollback fails");
+        assert!(err2.contains("Quick Copied Stack"));
+        assert_eq!(
+            read_unpoisoned(&prefs_lock).effective_hotkeys(),
+            initial_hotkeys
+        );
+        assert_eq!(
+            read_saved_prefs(dir.path()).effective_hotkeys(),
+            initial_hotkeys
+        );
+        assert!(hotkey_registered.load(Ordering::Relaxed));
+        assert_eq!(
+            lock_unpoisoned(&effective_os).hotkey_preset,
+            None,
+            "failed rollback must surface effective_os.hotkey_preset = None"
+        );
+
+        // 3. Full registration of customized shortcuts succeeds, persists, and sets
+        //    effective_os.hotkey_preset = None (never advertises customized Standard as canonical).
+        let mut custom = HotkeyPrefs::for_preset(HotkeyPresetId::Standard, platform);
+        custom.quick_shelf = "Ctrl+Shift+K".into();
+        let saved = apply_local_hotkey_prefs_transactional(
+            &prefs_lock,
+            &prefs_writer,
+            dir.path(),
+            &hotkey_registered,
+            &effective_os,
+            &shutting_down,
+            custom.clone(),
+            platform,
+            |hk| {
+                Ok(HotkeyRegistrationReport {
+                    registered: hk.bindings().into_iter().map(|(a, _)| a).collect(),
+                    failed: Vec::new(),
+                })
+            },
+        )
+        .expect("full registration of customized shortcuts must succeed");
+        assert_eq!(saved, custom);
+        assert_eq!(read_saved_prefs(dir.path()).effective_hotkeys(), custom);
+        assert!(hotkey_registered.load(Ordering::Relaxed));
+        assert_eq!(lock_unpoisoned(&effective_os).hotkey_preset, None);
+    }
 }

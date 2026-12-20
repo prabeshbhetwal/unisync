@@ -317,6 +317,13 @@ impl ActiveTeamPeerLink {
     }
 }
 
+type TeamPresence = HashMap<(DeviceId, TeamCircleId), Option<f64>>;
+
+fn snapshot_team_presence(links: &HashMap<(DeviceId, TeamCircleId), ActiveTeamPeerLink>) -> TeamPresence {
+    links.iter().filter(|(_, link)| !link.is_closed())
+        .map(|(&key, link)| (key, link.latency_ms)).collect()
+}
+
 struct PendingTeamNearbyJoin {
     prompt: TeamNearbyJoinPrompt,
     response: Option<oneshot::Sender<Option<NearbyApproval>>>,
@@ -1264,7 +1271,7 @@ impl UniSyncEngine {
         self.refresh_team_mdns_advertisement();
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
 
-        self.build_team_circle_view(tid)
+        self.build_team_circle_view(tid, &self.try_team_presence())
             .transpose()
             .ok_or_else(|| EngineError::State("created team circle missing".into()))?
     }
@@ -1436,6 +1443,27 @@ impl UniSyncEngine {
     /// Lists all active, non-expired Team Circles with live member presence, roles, room codes,
     /// and pending Nearby Host Approval join requests.
     pub fn list_team_circles(&self) -> Result<Vec<TeamCircleView>, EngineError> {
+        self.list_teams_with_presence(&self.try_team_presence())
+    }
+
+    fn try_team_presence(&self) -> TeamPresence {
+        self.team_runtime.team_links.try_read()
+            .map(|links| snapshot_team_presence(&links)).unwrap_or_default()
+    }
+
+    /// Dispatch must not turn a contended link update into an offline verdict.
+    /// Release the async read lock before loading the roster from storage.
+    pub async fn list_dispatch_teams(self: &Arc<Self>) -> Result<Vec<TeamCircleView>, EngineError> {
+        let presence = {
+            let links = self.team_runtime.team_links.read().await;
+            snapshot_team_presence(&links)
+        };
+        let engine = self.clone();
+        tokio::task::spawn_blocking(move || engine.list_teams_with_presence(&presence))
+            .await.map_err(|_| EngineError::State("Team roster lookup interrupted".into()))?
+    }
+
+    fn list_teams_with_presence(&self, presence: &TeamPresence) -> Result<Vec<TeamCircleView>, EngineError> {
         let now = now_unix_ms();
         let rows = self.storage.list_team_circles(true)?;
         let mut views = Vec::new();
@@ -1443,7 +1471,7 @@ impl UniSyncEngine {
             if row.expires_at_ms.is_some_and(|exp| exp <= now) {
                 continue;
             }
-            if let Some(view) = self.build_team_circle_view(row.team_circle_id)? {
+            if let Some(view) = self.build_team_circle_view(row.team_circle_id, presence)? {
                 views.push(view);
             }
         }
@@ -1453,6 +1481,7 @@ impl UniSyncEngine {
     fn build_team_circle_view(
         &self,
         team_circle_id: TeamCircleId,
+        presence: &TeamPresence,
     ) -> Result<Option<TeamCircleView>, EngineError> {
         let mgr_opt = self
             .team_circles
@@ -1483,20 +1512,6 @@ impl UniSyncEngine {
             .expect("user profile lock")
             .user_id;
 
-        // Snapshot live team links without blocking async executor.
-        let live_links: HashMap<DeviceId, Option<f64>> = self
-            .team_runtime
-            .team_links
-            .try_read()
-            .map(|guard| {
-                guard
-                    .iter()
-                    .filter(|((_, tid), link)| *tid == team_circle_id && !link.is_closed())
-                    .map(|((did, _), link)| (*did, link.latency_ms))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let policy = mgr.policy();
         let local_role = mgr
             .role_of_device(&self_dev_id)
@@ -1516,7 +1531,7 @@ impl UniSyncEngine {
 
             for dev in &user_entry.devices {
                 let is_self_dev = dev.profile.device_id == self_dev_id;
-                let link_latency = live_links.get(&dev.profile.device_id).copied();
+                let link_latency = presence.get(&(dev.profile.device_id, team_circle_id)).copied();
                 let online = is_self_dev || link_latency.is_some();
                 if online {
                     user_any_online = true;
@@ -1894,7 +1909,7 @@ impl UniSyncEngine {
         self.refresh_team_mdns_advertisement();
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
 
-        self.build_team_circle_view(tid)?
+        self.build_team_circle_view(tid, &self.try_team_presence())?
             .ok_or_else(|| EngineError::State("joined team circle missing".into()))
     }
 
@@ -2565,6 +2580,10 @@ impl UniSyncEngine {
         plan: TeamDispatchPlan,
         review: Option<(HashMap<Uuid, String>, SpaceId)>,
     ) -> Result<TeamDispatchBatchReceipt, EngineError> {
+        // A delayed share must not submit work on an engine that has shut down.
+        if self.connectivity.stopped.load(Ordering::Acquire) {
+            return Err(EngineError::State("Team dispatch stopped".into()));
+        }
         let now = now_unix_ms();
         if plan.routes.is_empty() {
             return Err(EngineError::State(
@@ -5798,6 +5817,27 @@ async fn revocation_fixture(dir: &tempfile::TempDir) -> [Arc<UniSyncEngine>; 3] 
         UniSyncEngine::start(cfg)
     };
     [start("Host").await.unwrap(), start("Peer").await.unwrap(), start("Guest").await.unwrap()]
+}
+
+#[tokio::test]
+async fn dispatch_presence_waits_for_concurrent_link_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let id = team.team_circle_id;
+    peer.join_team_circle_room_code(id, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    host.ensure_team_connected(peer.device_id(), id).await.unwrap();
+    let writer = host.team_runtime.team_links.write().await;
+    let lookup = host.list_dispatch_teams();
+    tokio::pin!(lookup);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut lookup).await.is_err());
+    drop(writer);
+    let roster = lookup.await.unwrap();
+    assert!(roster[0].members.iter().flat_map(|m| &m.devices)
+        .any(|d| d.device_id == peer.device_id() && d.online));
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
 }
 
 #[tokio::test]

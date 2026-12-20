@@ -1,7 +1,8 @@
-//! UniSync Aether v5.1 Tauri IPC command suite (43 commands across 5 domains).
+//! UniSync Aether v5.1 + PRO-86 Tauri IPC command suite (across 6 domains).
 
 pub mod dtos;
 pub mod overlay;
+pub mod remote_control;
 pub mod shelf;
 pub mod spaces;
 pub mod stack;

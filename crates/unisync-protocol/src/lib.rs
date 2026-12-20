@@ -8,6 +8,7 @@
 pub mod circle;
 pub mod clipboard_download;
 pub mod pairing;
+pub mod remote_control;
 pub mod team;
 pub mod types;
 pub mod wire;
@@ -15,6 +16,7 @@ pub mod wire;
 pub use circle::*;
 pub use clipboard_download::*;
 pub use pairing::*;
+pub use remote_control::*;
 pub use team::*;
 pub use types::*;
 pub use wire::*;

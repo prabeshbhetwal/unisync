@@ -10,6 +10,7 @@ pub(crate) mod controls;
 mod dispatch;
 mod inbox;
 mod mail;
+mod remote_control;
 pub(crate) mod share;
 mod shelf;
 mod spaces;
@@ -69,6 +70,7 @@ pub(crate) async fn request(
     };
     match feature {
         "controls" => controls::handle(engine, op, args).await,
+        "remote" => remote_control::handle(engine, op, args).await,
         "share" => share::handle(engine, op, args).await,
         "shelf" => shelf::handle(engine, op, args).await,
         "teams" => teams::handle(engine, op, args).await,

@@ -128,6 +128,9 @@ public enum USMotion {
 enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
     case system, dark, light
     var id: String { rawValue }
+    var displayName: String {
+        switch self { case .system: return "System"; case .dark: return "Graphite"; case .light: return "Paper" }
+    }
 }
 
 enum AccentPalette: String, CaseIterable, Identifiable, Sendable {
@@ -149,6 +152,10 @@ enum AccentPalette: String, CaseIterable, Identifiable, Sendable {
         color(self == .emerald && scheme == .light ? "solidHover" : "solid", for: scheme)
     }
     func onSolid(for scheme: ColorScheme) -> Color { color("onSolid", for: scheme) }
+    func activeDockPill(for scheme: ColorScheme) -> (foreground: Color, background: Color) {
+        (onSolid(for: scheme), solid(for: scheme))
+    }
+
     func fg(for scheme: ColorScheme) -> Color { color("fg", for: scheme) }
 
     /// Contrast-safe fill color for Apple system controls that always render white labels over

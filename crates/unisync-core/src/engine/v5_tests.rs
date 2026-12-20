@@ -63,7 +63,7 @@ async fn personal_mail_codes_never_follow_the_foreground_work_filter() {
     engine.shutdown();
 }
 
-async fn pair_personal_engines(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
+pub(super) async fn pair_personal_engines(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
     let offer = host
         .start_pairing_acceptor(PairingMode::Pin6, 60)
         .expect("start personal pairing acceptor");

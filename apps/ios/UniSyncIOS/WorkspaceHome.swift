@@ -23,6 +23,7 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
 }
 
 struct WorkspaceHome: View {
+    @Environment(\.dismiss) private var dismiss
     @Binding var path: [WorkspaceTool]
     @EnvironmentObject private var store: UniSyncStore
     @EnvironmentObject private var appearance: UniSyncAppearance
@@ -34,44 +35,52 @@ struct WorkspaceHome: View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    NavigationLink(value: WorkspaceTool.members) {
-                        Label("Teams & members", systemImage: "person.3")
+                    NavigationLink {
+                        QuickShelfView(startPinned: true).navigationTitle("Pinned clips")
+                    } label: { Label("Pinned clips", systemImage: "pin") }
+                    NavigationLink(value: WorkspaceTool.stack) {
+                        Label("Copied Stack", systemImage: "square.stack")
                     }
-                    .badge(summary?.requests ?? 0)
                     NavigationLink(value: WorkspaceTool.inbox) {
                         Label("Team Inbox", systemImage: "tray")
                     }
                     .badge((summary?.unread ?? 0) + (summary?.offers ?? 0))
                     NavigationLink {
-                        TeamDispatchView().navigationTitle("Send to Team")
-                    } label: {
-                        Label("Send to Team", systemImage: "paperplane")
-                    }
-                } footer: {
-                    Text("Join or create a circle in Teams & members. Accept shared clips and files in Team Inbox. Your own history stays private.")
-                }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effective))
-
-                Section("Clipboard tools") {
-                    NavigationLink {
                         SpacesView().navigationTitle("Spaces")
                     } label: {
                         LabeledContent {
                             Text(summary?.spaceTitle ?? "")
-                        } label: {
-                            Label("Spaces", systemImage: "rectangle.split.2x1")
-                        }
+                        } label: { Label("Spaces", systemImage: "rectangle.split.2x1") }
                     }
                     NavigationLink(value: WorkspaceTool.shelf) {
-                        Label("Quick Shelf", systemImage: "tray.2")
+                        Label("Browse all clips", systemImage: "tray.2")
                     }
-                    NavigationLink(value: WorkspaceTool.stack) {
-                        Label("Copied Stack", systemImage: "square.stack")
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effective))
+
+                Section("Sharing") {
+                    Button("Personal Circle", systemImage: "laptopcomputer.and.iphone") {
+                        store.showCircle = true
+                    }
+                    NavigationLink(value: WorkspaceTool.members) {
+                        Label("Teams & members", systemImage: "person.3")
+                    }
+                    .badge(summary?.requests ?? 0)
+                    NavigationLink {
+                        TeamDispatchView().navigationTitle("Send to Team")
+                    } label: {
+                        Label("Send to Team", systemImage: "paperplane")
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effective))
             }
-            .navigationTitle("Teams")
+            .navigationTitle("Quick Shelf")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: WorkspaceTool.self) { tool in
                 switch tool {
                 case .members: TeamsView().navigationTitle("Teams & members")
@@ -97,7 +106,7 @@ struct WorkspaceSelection: Identifiable {
         if stack {
             CopiedStackView(initialIDs: ids).navigationTitle("Copied Stack")
         } else {
-            TeamDispatchView(initialIDs: ids).navigationTitle("Send to Team")
+            ShareSheetView(ids: items, destination: .teams)
         }
     }
 }

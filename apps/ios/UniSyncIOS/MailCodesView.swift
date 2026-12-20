@@ -257,12 +257,13 @@ struct MailCodesView: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dockTabIsActive) private var active
 
     private struct Access: Equatable {
         let active: Bool
         let workSafe: Bool
     }
-    private var canLoad: Bool { store.nativeReady && scenePhase == .active }
+    private var canLoad: Bool { active && store.nativeReady && scenePhase == .active }
     private var workSafe: Bool { store.workspaceSummary?.work_safe == true }
     private var pause: String? {
         workSafe ? "Paused while Work Safe is active." : status?.state.pause
@@ -372,6 +373,12 @@ struct MailCodesView: View {
         .task(id: Access(active: canLoad, workSafe: workSafe)) {
             reset()
             if canLoad { perform(.load) }
+        }
+        .onChange(of: active && scenePhase != .background) { _, visible in
+            if !visible {
+                editing = nil
+                password = ""
+            }
         }
         .onDisappear { reset() }
         .onChange(of: issue ?? notice) { _, message in
