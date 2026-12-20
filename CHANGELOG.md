@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-12-21
+## [0.12.1] - 2026-12-21
 
 ### Added
 - Control a paired computer from your phone. On the computer, open **Settings → Devices & Transfers → Trusted Phone Controls** to choose what each phone can change. Access starts off and you can revoke it at any time.
@@ -19,6 +19,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - Android shares keep all captured text and links in order and report partial deliveries. Pinned verification codes stay out of Quick Shelf previews.
 - On iOS, computers with no connection history stay visible. You can choose a shortcut preset even when the computer uses custom bindings.
+- On iOS, you can hide or reveal individual verification codes regardless of the default setting. Copied Stack hides cached codes when the original clip is unavailable.
+
+## [0.12.0] - 2026-12-21
+
+The release build stopped during macOS testing. Its changes ship in 0.12.1.
 
 ## [0.11.2] - 2026-12-20
 
