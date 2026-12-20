@@ -32,7 +32,8 @@ internal data class TeamShareSelection(
 internal data class TeamSubmitResult(
     val teamId: String?,
     val submitted: Boolean,
-    val error: String?
+    val error: String?,
+    val status: String = if (submitted) "Submitted" else "Failed"
 )
 
 /** Wire: `Submission` from `dispatch.sendMultiTeam` / `dispatch.undoMultiTeam` / `dispatch.multiTeamResult`. */
@@ -42,8 +43,24 @@ internal data class MultiTeamSubmission(
     val results: List<TeamSubmitResult>
 ) {
     val isPending: Boolean get() = state == "pending" || state == "submitting"
-    val isComplete: Boolean get() = state == "complete"
+    val isComplete: Boolean get() = state in setOf("complete", "completed", "partial_failure", "failed")
     val isCancelled: Boolean get() = state == "cancelled"
+}
+
+/** A review belongs to one exact set of clip versions and one known local identity. */
+internal data class TeamShareReview(
+    val rosters: List<TeamRoster>,
+    val selfUserId: String,
+    val reviewVersions: Map<String, String>,
+    val warnings: List<String>,
+    val overrideIds: Set<String>
+) {
+    fun validTargets(selections: Map<String, TeamShareSelection>): Boolean =
+        selections.filterValues { !it.isEmpty }.all { (teamId, selection) ->
+            val roster = rosters.firstOrNull { it.id == teamId }
+            val allowed = TeamDispatchLogic.nonSelfMembers(roster, selfUserId).map { it.id }
+            allowed.isNotEmpty() && allowed.containsAll(selection.userIds)
+        }
 }
 
 /** Pure share-sheet rules, unit-tested without Compose or the native engine. */
@@ -51,6 +68,46 @@ internal object ShareSheetLogic {
     const val MAX_TEAM_TARGETS = 32
     const val MAX_MESSAGE_BYTES = 4096
     val UNDO_DELAY_OPTIONS = listOf(0, 5, 10, 30)
+
+    fun messageBytes(text: String): Int = text.encodeToByteArray().size
+
+    fun messageFits(text: String): Boolean = messageBytes(text) <= MAX_MESSAGE_BYTES
+
+    fun review(
+        ids: List<String>,
+        clips: DispatchClipsResult,
+        screen: ShieldScreenResult,
+        rosters: List<TeamRoster>
+    ): TeamShareReview {
+        check(clips.localUserId.isNotBlank()) { "Could not verify your team identity." }
+        val versions = linkedMapOf<String, String>()
+        val warnings = linkedSetOf<String>()
+        val overrides = linkedSetOf<String>()
+        val byId = clips.clips.associateBy { it.id }
+        check(clips.missingIds.isEmpty()) { "Some clips are no longer available." }
+        for (id in ids) {
+            val clip = checkNotNull(byId[id]) { "Clip unavailable. Refresh and review again." }
+            val version = clip.reviewVersion
+            check(version != null && version.matches(Regex("[0-9a-fA-F]{64}"))) { "Missing clip review version." }
+            versions[id] = version
+            val verdict = checkNotNull(screen.verdicts[id]) { "Shield review incomplete." }
+            check(screen.pendingOcrCount == 0 && clip.ocrStatus != ClipOcrStatus.PENDING && !verdict.pendingOcrAdvisory) {
+                "OCR is still scanning. Review again after scanning finishes."
+            }
+            if (clip.spaceId == DispatchTargetSpace.PERSONAL) {
+                warnings += "This shares a Personal Space clip with a team."
+            }
+            verdict.findings.forEach { finding ->
+                warnings += "Layer ${finding.layer} · ${finding.label} — ${finding.reason}"
+            }
+            if (verdict.excludedByDefault) {
+                check(verdict.isOverridable) { "Shield blocked this clip. It cannot be shared." }
+                overrides += id
+                warnings += "Overriding Shield limits availability to 15 minutes."
+            }
+        }
+        return TeamShareReview(rosters, clips.localUserId, versions, warnings.toList(), overrides)
+    }
 
     /** Whole-team toggle: entering whole-team clears explicit picks; leaving it keeps them empty. */
     fun toggleWholeTeam(selection: TeamShareSelection): TeamShareSelection =
@@ -72,7 +129,7 @@ internal object ShareSheetLogic {
         for ((teamId, selection) in selections) {
             if (selection.isEmpty) continue
             val roster = rosters.firstOrNull { it.id == teamId } ?: continue
-            val members = roster.members.filter { it.id != selfUserId }
+            val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
             if (selection.allMembers) {
                 recipients += members.map { it.id }
             } else {
@@ -91,7 +148,10 @@ internal object ShareSheetLogic {
     }
 
     /** Builds the `team_targets` array for `dispatch.sendMultiTeam` (input order preserved). */
-    fun buildTeamTargets(selections: Map<String, TeamShareSelection>): JSONArray {
+    fun buildTeamTargets(
+        selections: Map<String, TeamShareSelection>,
+        overrideIds: Set<String> = emptySet()
+    ): JSONArray {
         val targets = JSONArray()
         for ((teamId, selection) in selections) {
             if (selection.isEmpty) continue
@@ -101,6 +161,7 @@ internal object ShareSheetLogic {
             } else {
                 target.put("recipient_user_ids", JSONArray(selection.userIds.sorted()))
             }
+            if (overrideIds.isNotEmpty()) target.put("overridden_secret_item_ids", JSONArray(overrideIds.toList()))
             targets.put(target)
         }
         return targets
@@ -115,10 +176,16 @@ internal object ShareSheetLogic {
         itemIds: List<String>,
         reviewVersions: Map<String, String>,
         teamMessage: String,
-        undoDelaySecs: Int
+        undoDelaySecs: Int,
+        overrideIds: Set<String> = emptySet()
     ): JSONObject {
+        require(messageFits(teamMessage)) { "Message exceeds $MAX_MESSAGE_BYTES UTF-8 bytes" }
+        require(itemIds.isNotEmpty() && itemIds.size <= 256 && reviewVersions.keys.containsAll(itemIds)) {
+            "Review every clip before sending."
+        }
+        require(itemIds.containsAll(overrideIds))
         val args = JSONObject()
-            .put("team_targets", buildTeamTargets(selections))
+            .put("team_targets", buildTeamTargets(selections, overrideIds))
             .put("item_ids", JSONArray(itemIds))
             .put(
                 "review_versions",
@@ -128,6 +195,7 @@ internal object ShareSheetLogic {
                     }
                 }
             )
+        if (overrideIds.isNotEmpty()) args.put("ttl_secs", DispatchTtlPreset.OVERRIDE_MAX_TTL_SECS)
         val message = teamMessage.trim()
         if (message.isNotEmpty()) args.put("message", message)
         if (undoDelaySecs > 0) args.put("undo_delay_secs", undoDelaySecs)
@@ -135,11 +203,13 @@ internal object ShareSheetLogic {
     }
 
     /** Builds `share.setMetadata` args; blank descriptions clear via explicit null. */
-    fun buildSetMetadataRequest(itemId: String, ticket: String, description: String): JSONObject =
-        JSONObject()
+    fun buildSetMetadataRequest(itemId: String, ticket: String, description: String): JSONObject {
+        require(messageFits(description)) { "Description exceeds $MAX_MESSAGE_BYTES UTF-8 bytes" }
+        return JSONObject()
             .put("item_id", itemId)
             .put("ticket", ticket)
             .put("description", description.trim().ifEmpty { JSONObject.NULL })
+    }
 
     /** Builds `share.tag` args with trimmed, de-duplicated tags. */
     fun buildTagRequest(itemId: String, ticket: String, tags: List<String>): JSONObject =
@@ -153,9 +223,12 @@ internal object ShareSheetLogic {
         val results = data.optJSONArray("results")?.let { arr ->
             (0 until arr.length()).map { i ->
                 val o = arr.optJSONObject(i) ?: JSONObject()
+                val submitted = o.optBoolean("submitted", false)
                 TeamSubmitResult(
                     teamId = o.optString("team_id").takeIf { it.isNotBlank() && it != "null" },
-                    submitted = o.optBoolean("submitted", false),
+                    submitted = submitted,
+                    status = (o.opt("status") as? String)?.takeIf { it.isNotBlank() }
+                        ?: if (submitted) "Submitted" else "Failed",
                     error = o.optString("error").takeIf { it.isNotBlank() && it != "null" }
                 )
             }
@@ -195,6 +268,65 @@ internal class ShareDraftState {
     var teamSelections by mutableStateOf(mapOf<String, TeamShareSelection>())
     var expandedTeamIds by mutableStateOf(setOf<String>())
     var undoDelaySecs by mutableIntStateOf(10)
+
+    var busy by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    var pendingUndoId by mutableStateOf<String?>(null)
+        private set
+    var undoing by mutableStateOf(false)
+    var undoClosed by mutableStateOf(false)
+        private set
+    var teamResults by mutableStateOf<List<TeamSubmitResult>>(emptyList())
+        private set
+
+    fun beginSend() {
+        busy = true
+        error = null
+        undoClosed = false
+        teamResults = emptyList()
+    }
+
+    fun stop(message: String?) {
+        pendingUndoId = null
+        busy = false
+        error = message
+        undoClosed = false
+    }
+
+    /** All three FFI operations use the same union. Return true only for full success. */
+    fun accept(submission: MultiTeamSubmission, fromUndo: Boolean = false): Boolean {
+        if (submission.isPending) {
+            val id = submission.undoId ?: pendingUndoId
+            if (id == null) {
+                stop("Missing send status. Check team history before retrying.")
+            } else {
+                pendingUndoId = id
+                busy = true
+                undoClosed = undoClosed || fromUndo || submission.state == "submitting"
+            }
+            return false
+        }
+        if (submission.isCancelled) {
+            stop("Team send cancelled")
+            return false
+        }
+        if (!submission.isComplete) {
+            stop("Unknown send status. Check team history before retrying.")
+            return false
+        }
+        // Rust returns state=complete for mixed results too. Order is stable even for null team IDs.
+        val active = teamSelections.filterValues { !it.isEmpty }
+        val ids = active.keys.toList()
+        teamResults = submission.results.mapIndexed { index, result ->
+            if (result.teamId == null) result.copy(teamId = ids.getOrNull(index)) else result
+        }
+        val submitted = teamResults.filter { it.submitted }.mapNotNull { it.teamId }.toSet()
+        teamSelections = active.filterKeys { it !in submitted }
+        val success = submission.state in setOf("complete", "completed") && active.isNotEmpty() &&
+            teamSelections.isEmpty() && teamResults.size == active.size && teamResults.all { it.submitted }
+        stop(if (success) null else "Some teams did not receive this submission. Review the results and retry.")
+        return success
+    }
 
     fun tags(): List<String> = tagsText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 

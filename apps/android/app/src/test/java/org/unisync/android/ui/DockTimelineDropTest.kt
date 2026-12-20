@@ -1,5 +1,8 @@
 package org.unisync.android.ui
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -66,23 +69,21 @@ class DockTimelineDropTest {
     }
 
     @Test
-    fun `timeline is fully visible while scrolling and fades about one second after the stop`() {
-        val stopMs = 1_000_000L
-        assertEquals(1f, EdgeTimelineLogic.alpha(isScrolling = true, lastScrollStopMs = 0L, nowMs = stopMs), 0f)
-        assertEquals(
-            1f,
-            EdgeTimelineLogic.alpha(false, stopMs, stopMs + EdgeTimelineLogic.FADE_DELAY_MS - 1),
-            0f
-        )
-        assertEquals(0f, EdgeTimelineLogic.alpha(false, stopMs, stopMs + EdgeTimelineLogic.FADE_DELAY_MS), 0f)
-        // Composed away once the fade animation has finished.
-        assertTrue(EdgeTimelineLogic.visible(false, stopMs, stopMs + EdgeTimelineLogic.FADE_DELAY_MS))
-        assertFalse(
-            EdgeTimelineLogic.visible(
-                false, stopMs,
-                stopMs + EdgeTimelineLogic.FADE_DELAY_MS + EdgeTimelineLogic.FADE_DURATION_MS
-            )
-        )
+    fun `idle first frame stays hidden and only the delayed signal starts fading`() {
+        assertEquals(1_000L, EdgeTimelineLogic.FADE_DELAY_MS)
+        assertEquals(0f, EdgeTimelineLogic.targetAlpha(false, false, false), 0f)
+        assertEquals(1f, EdgeTimelineLogic.targetAlpha(true, false, false), 0f)
+        assertEquals(1f, EdgeTimelineLogic.targetAlpha(false, true, false), 0f)
+        assertEquals(0f, EdgeTimelineLogic.targetAlpha(false, true, true), 0f)
+        assertEquals(1f, EdgeTimelineLogic.targetAlpha(true, true, true), 0f)
+    }
+
+    @Test
+    fun `thumb stays inside the padded track even at the very bottom`() {
+        val (height, top) = EdgeTimelineLogic.thumbBounds(100.dp, 0.25f, 1.5f)
+        assertEquals(25.dp, height)
+        assertEquals(100.dp, top + height)
+        assertEquals(0.dp to 0.dp, EdgeTimelineLogic.thumbBounds(0.dp, 0.1f, 1f))
     }
 
     @Test
@@ -147,11 +148,13 @@ class DockTimelineDropTest {
     @Test
     fun `confirmed send completes the session and clears the selection`() {
         val state = ClipDropState()
+        state.selectionArmed = true
         state.selectAll(listOf("clip-1", "clip-2"))
         state.requestSendToDevice(DropTarget(DropTargetKind.DEVICE, "Studio Mac", deviceId = "dev-1"))
         val sent = state.confirmSend()
         assertEquals("dev-1", sent?.deviceId)
         assertTrue(state.selectedIds.isEmpty())
+        assertFalse(state.selectionArmed)
         assertNull(state.pendingConfirm)
     }
 
@@ -165,5 +168,26 @@ class DockTimelineDropTest {
         state.clear()
         assertFalse(state.selectionActive)
         assertFalse(state.beginDrag()) // empty selection cannot start a drag
+    }
+
+    @Test
+    fun `drag hit testing follows scrolling targets and cancellation preserves selection`() {
+        val state = ClipDropState()
+        state.toggle("clip")
+        assertFalse(state.dragging)
+        val queue = DropTarget(DropTargetKind.PASTE_QUEUE, "Queue")
+        val bounds = Rect(10f, 20f, 50f, 70f)
+        assertTrue(state.beginDrag())
+        state.register(queue, bounds)
+        assertNull(state.hovered)
+        state.moveDrag(Offset(30f, 35f))
+        assertEquals(queue, state.hovered)
+        state.register(queue, Rect.Zero)
+        assertNull(state.hovered)
+        state.register(DropTarget(DropTargetKind.DEVICE, "PC", "d", false), bounds)
+        assertNull(state.hovered)
+        state.endDrag()
+        assertFalse(state.dragging)
+        assertEquals(setOf("clip"), state.selectedIds)
     }
 }

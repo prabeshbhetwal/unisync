@@ -1,10 +1,9 @@
 package org.unisync.android.ui.screens
 
-import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.draganddrop.dragAndDropSource
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,12 +41,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draganddrop.DragAndDropTransferData
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -75,6 +78,7 @@ import org.unisync.android.ui.WorkspacePage
 import org.unisync.android.ui.SyncClipMenu
 import org.unisync.android.ui.state.ClipDropState
 import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.DropTarget
 import org.unisync.android.ui.state.buildPeerDeliveryBreakdown
 import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.isToday
@@ -125,7 +129,8 @@ fun ClipboardScreen(
     onWorkspace: (WorkspacePage, String?) -> Unit = { _, _ -> },
     listState: LazyListState = rememberLazyListState(),
     dropState: ClipDropState = remember { ClipDropState() },
-    edgeTimelineSide: EdgeTimelineSide = EdgeTimelineSide.RIGHT
+    edgeTimelineSide: EdgeTimelineSide = EdgeTimelineSide.RIGHT,
+    onDrop: (DropTarget) -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val fabExpanded by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
@@ -156,8 +161,7 @@ fun ClipboardScreen(
     }
 
     // PRO-86 Wave 2: selection stays calm in the dock until a drag reveals Drop & Queue targets.
-    var selectionArmed by remember { mutableStateOf(false) }
-    val selectionActive = selectionArmed || dropState.selectionActive
+    val selectionActive = dropState.selectionArmed || dropState.selectionActive
     val selectableIds = remember(items) { items.filterNot { it.isOtp }.map { it.id } }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -184,10 +188,9 @@ fun ClipboardScreen(
                     }
                     TextButton(onClick = {
                         dropState.clear()
-                        selectionArmed = false
                     }) { Text("Done", color = c.accent.fg) }
                 } else {
-                    TextButton(onClick = { selectionArmed = true }) { Text("Select") }
+                    TextButton(onClick = { dropState.selectionArmed = true }) { Text("Select") }
                 }
             }
             UniSyncSearchField(
@@ -237,8 +240,8 @@ fun ClipboardScreen(
                         start = UniSyncSpacing.screen,
                         end = UniSyncSpacing.screen,
                         top = 8.dp,
-                        // Clears the floating dock so the last clip scrolls cleanly above it.
-                        bottom = 128.dp
+                        // The scaffold reserves the dock. Leave room for Capture now.
+                        bottom = 88.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
                 ) {
@@ -401,36 +404,10 @@ fun ClipboardScreen(
                                     }
                                 }
                                 if (selected) {
-                                    // Drag handle: long-press drag reveals the Drop & Queue targets in the dock.
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .size(36.dp)
-                                            .dragAndDropSource { _ ->
-                                                if (dropState.beginDrag()) {
-                                                    DragAndDropTransferData(
-                                                        clipData = ClipData.newPlainText(
-                                                            "unisync-clips",
-                                                            "clips"
-                                                        ),
-                                                        localState = dropState.selectedIds
-                                                    )
-                                                } else {
-                                                    null
-                                                }
-                                            }
-                                            .clip(CircleShape)
-                                            .background(c.accent.solid),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            UniSyncIcons.DragHandle,
-                                            contentDescription = "Drag selection",
-                                            tint = c.accent.onSolid,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
+                                    ClipDragHandle(
+                                        dropState, onDrop,
+                                        Modifier.align(Alignment.TopEnd).padding(6.dp)
+                                    )
                                 }
                             }
                             }
@@ -471,7 +448,7 @@ fun ClipboardScreen(
             elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(start = UniSyncSpacing.screen, end = UniSyncSpacing.screen, bottom = 92.dp)
+                .padding(start = UniSyncSpacing.screen, end = UniSyncSpacing.screen, bottom = 12.dp)
         )
     }
 
@@ -563,9 +540,10 @@ fun ClipboardScreen(
 
     shareSheetItem?.let { item ->
         ShareBottomSheet(
-            title = item.previewText.lineSequence().firstOrNull()?.take(80)?.ifBlank { "Clip" } ?: "Clip",
+            title = item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
+                ?: item.fileName?.takeIf { it.isNotBlank() } ?: "Clip",
             preview = item.previewText,
-            itemIds = listOf(item.id),
+            item = item,
             captureTicket = null,
             peers = peers,
             repository = remember { ShareSheetRepository() },
@@ -675,5 +653,50 @@ private fun EmptyFeed(searching: Boolean, filter: ClipFilter, onCapture: () -> U
                 Text("Capture now", color = c.accent.fg)
             }
         }
+    }
+}
+
+@Composable
+private fun ClipDragHandle(dropState: ClipDropState, onDrop: (DropTarget) -> Unit, modifier: Modifier) {
+    val c = UniSyncTheme.colors
+    val currentDrop by rememberUpdatedState(onDrop)
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .onGloballyPositioned { origin = it.positionInRoot() }
+            .pointerInput(dropState) {
+                // Several handles can be mounted. Only the source owns cancellation.
+                var active = false
+                fun finish(deliver: Boolean) {
+                    if (!active) return
+                    try {
+                        if (deliver) dropState.hovered?.let(currentDrop)
+                    } finally {
+                        active = false
+                        dropState.endDrag()
+                    }
+                }
+                try {
+                    detectDragGestures(
+                        onDragStart = { active = dropState.beginDrag(origin + it) },
+                        onDragEnd = { finish(true) },
+                        onDragCancel = { finish(false) }
+                    ) { change, _ ->
+                        if (active) {
+                            change.consume()
+                            dropState.moveDrag(origin + change.position)
+                        }
+                    }
+                } finally {
+                    finish(false)
+                }
+            }
+            .padding(6.dp)
+            .clip(CircleShape)
+            .background(c.accent.solid),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(UniSyncIcons.DragHandle, "Drag selection", Modifier.size(18.dp), tint = c.accent.onSolid)
     }
 }

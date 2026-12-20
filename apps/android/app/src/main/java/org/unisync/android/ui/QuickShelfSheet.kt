@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -37,7 +39,7 @@ import org.unisync.android.ui.theme.UniSyncTheme
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun QuickShelfSheet(
+internal fun QuickShelfSheet(
     pinnedItems: List<PasteItem>,
     summary: WorkspaceSummary,
     actions: ClipActions,
@@ -54,6 +56,7 @@ fun QuickShelfSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = UniSyncSpacing.screen)
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)

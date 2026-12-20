@@ -1,22 +1,36 @@
 package org.unisync.android.ui
 
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.ui.screens.MultiTeamSubmission
 import org.unisync.android.ui.screens.ShareDestination
 import org.unisync.android.ui.screens.ShareDraftState
 import org.unisync.android.ui.screens.ShareSheetLogic
+import org.unisync.android.ui.screens.ShareSheetRepository
+import org.unisync.android.ui.screens.TeamDispatchWireCodec
 import org.unisync.android.ui.screens.TeamRoster
 import org.unisync.android.ui.screens.TeamRosterDevice
 import org.unisync.android.ui.screens.TeamRosterMember
+import org.unisync.android.ui.screens.TeamShareReview
 import org.unisync.android.ui.screens.TeamShareSelection
+import org.unisync.android.ui.screens.TeamShareSession
+import org.unisync.android.ui.screens.TeamSubmitResult
+import org.unisync.android.ui.screens.WorkspaceTransport
+import org.unisync.android.ui.screens.pollDeadline
+import org.unisync.android.ui.screens.pollUntilDone
 
 /**
  * PRO-86 Wave 2 — compact bottom share sheet: multi-team selection state, inline member
@@ -90,8 +104,8 @@ class ShareSheetLogicTest {
     @Test
     fun `same member in two teams counts once`() {
         val shared = listOf(
-            TeamRoster(teamAId, "A", listOf(member(mayaUserId, "Maya"))),
-            TeamRoster(teamBId, "B", listOf(member(mayaUserId, "Maya")))
+            TeamRoster(teamAId, "A", listOf(member(selfUserId, "Me"), member(mayaUserId, "Maya"))),
+            TeamRoster(teamBId, "B", listOf(member(selfUserId, "Me"), member(mayaUserId, "Maya")))
         )
         val selections = mapOf(
             teamAId to TeamShareSelection(allMembers = true),
@@ -249,7 +263,7 @@ class ShareSheetLogicTest {
         val args = ShareSheetLogic.buildSendMultiTeamRequest(
             mapOf(teamAId to TeamShareSelection(allMembers = true)),
             listOf("clip-1"),
-            emptyMap(),
+            mapOf("clip-1" to "f".repeat(64)),
             state.teamMessage,
             undoDelaySecs = 0
         )
@@ -282,5 +296,188 @@ class ShareSheetLogicTest {
         assertEquals(setOf("dev-1", "dev-2", "dev-3"), state.circleDeviceIds)
         state.selectAllCircleDevices(listOf("dev-1", "dev-2", "dev-3")) // all selected → clears
         assertTrue(state.circleDeviceIds.isEmpty())
+    }
+
+    @Test
+    fun `UTF-8 limits count bytes and reject oversize drafts without truncating`() {
+        val exact = "🙂".repeat(1024)
+        assertTrue(ShareSheetLogic.messageFits(exact))
+        assertEquals(4096, ShareSheetLogic.messageBytes(exact))
+        assertFalse(ShareSheetLogic.messageFits(exact + "a"))
+        assertThrows(IllegalArgumentException::class.java) {
+            ShareSheetLogic.buildSendMultiTeamRequest(
+                mapOf(teamAId to TeamShareSelection(allMembers = true)),
+                listOf("clip"), mapOf("clip" to "a".repeat(64)), exact + "é", 0
+            )
+        }
+    }
+
+    @Test
+    fun `review requires every version, a verified identity and completed OCR`() {
+        val clip = JSONObject().put("id", "clip").put("space_id", "personal")
+        val data = JSONObject().put("clips", JSONArray().put(clip))
+        val verdict = JSONObject().put("item_id", "clip").put("excluded_by_default", true)
+            .put("findings", JSONArray().put(JSONObject().put("rule_id", "PersonalSpaceGuard")
+                .put("layer", 6).put("label", "Personal Space")))
+        val screen = JSONObject().put("verdicts", JSONArray().put(verdict))
+        fun review() = ShareSheetLogic.review(
+            listOf("clip"), TeamDispatchWireCodec.parseClipsResponse(data),
+            TeamDispatchWireCodec.parseScreenResponse(screen), rosters
+        )
+        assertThrows(IllegalStateException::class.java) { review() }
+        data.put("local_user_id", selfUserId)
+        assertThrows(IllegalStateException::class.java) { review() }
+        clip.put("review_version", "a".repeat(64))
+        verdict.put("pending_ocr_advisory", true)
+        assertThrows(IllegalStateException::class.java) { review() }
+        verdict.put("pending_ocr_advisory", false)
+        val ready = review()
+        assertFalse(ready.validTargets(mapOf(teamAId to TeamShareSelection(userIds = setOf(selfUserId)))))
+        assertTrue(ready.warnings.any { "Personal Space" in it })
+        assertEquals(setOf("clip"), ready.overrideIds)
+        val args = ShareSheetLogic.buildSendMultiTeamRequest(
+            mapOf(teamAId to TeamShareSelection(allMembers = true)), listOf("clip"),
+            ready.reviewVersions, "", 30, ready.overrideIds
+        )
+        assertEquals(900L, args.getLong("ttl_secs"))
+        assertFalse(args.has("overridden_secret_item_ids"))
+        assertEquals("clip", args.getJSONArray("team_targets").getJSONObject(0)
+            .getJSONArray("overridden_secret_item_ids").getString(0))
+    }
+
+    @Test
+    fun `Undo racing submission stays busy while cancelled releases the draft`() {
+        for (wireState in listOf("pending", "submitting")) {
+            val draft = ShareDraftState()
+            draft.teamMessage = "Keep me"
+            draft.toggleWholeTeam(teamAId)
+            draft.beginSend()
+            draft.accept(MultiTeamSubmission("pending", "u", emptyList()))
+            assertFalse(draft.accept(MultiTeamSubmission(wireState, "u", emptyList()), fromUndo = true))
+            assertTrue(draft.busy)
+            assertTrue(draft.undoClosed)
+            assertEquals("u", draft.pendingUndoId)
+            assertNull(draft.error)
+            assertFalse(draft.accept(MultiTeamSubmission("cancelled", "u", emptyList())))
+            assertNull(draft.pendingUndoId)
+            assertFalse(draft.busy)
+            assertEquals("Keep me", draft.teamMessage)
+            assertTrue(draft.teamSelections.getValue(teamAId).allMembers)
+        }
+    }
+
+    @Test
+    fun `terminal Undo keeps only failed team members selected for retry`() {
+        val draft = ShareDraftState()
+        draft.toggleWholeTeam(teamAId)
+        draft.toggleTeamMember(teamBId, priyaUserId)
+        draft.accept(MultiTeamSubmission("pending", "u", emptyList()))
+        val mixed = MultiTeamSubmission("complete", null, listOf(
+            TeamSubmitResult(teamAId, true, null), TeamSubmitResult(teamBId, false, "Offline")
+        ))
+        assertFalse(draft.accept(mixed, fromUndo = true))
+        assertFalse(draft.busy)
+        assertNull(draft.pendingUndoId)
+        assertEquals("Offline", draft.teamResults.last().error)
+        assertEquals(mapOf(teamBId to TeamShareSelection(userIds = setOf(priyaUserId))), draft.teamSelections)
+        draft.beginSend()
+        assertTrue(draft.accept(MultiTeamSubmission("complete", null, listOf(TeamSubmitResult(teamBId, true, null)))))
+        assertTrue(draft.teamSelections.isEmpty())
+    }
+
+    @Test
+    fun `30 second undo window survives transient polling errors and submitting`() = runBlocking {
+        var elapsed = 0L
+        var polls = 0
+        val states = mutableListOf<String>()
+        val deadline = pollDeadline(elapsed, 30)
+        assertEquals(60_000L, deadline)
+        pollUntilDone(
+            deadline,
+            query = {
+                polls++
+                if (polls % 7 == 0) error("Transient")
+                when {
+                    elapsed < 30_000L -> MultiTeamSubmission("pending", "u", emptyList())
+                    elapsed < 32_000L -> MultiTeamSubmission("submitting", "u", emptyList())
+                    else -> MultiTeamSubmission("complete", null, listOf(TeamSubmitResult(teamAId, true, null)))
+                }
+            },
+            now = { elapsed },
+            waitForPoll = { elapsed += 400L }
+        ) { states.add(it.state) }
+        assertTrue(polls > 40)
+        assertTrue("submitting" in states)
+        assertEquals("complete", states.last())
+    }
+
+    @Test
+    fun `polling surfaces a deadline or the fifth consecutive error`() = runBlocking {
+        var failures = 0
+        val exhausted = runCatching {
+            pollUntilDone(60_000L, query = { failures++; error("Offline") }, now = { 0L }, waitForPoll = {}) {}
+        }
+        assertEquals(5, failures)
+        assertTrue(exhausted.isFailure)
+        val expired = runCatching {
+            pollUntilDone(10L, query = { error("unexpected query") }, now = { 10L }, waitForPoll = {}) {}
+        }
+        assertTrue(expired.exceptionOrNull()?.message.orEmpty().contains("timed out"))
+    }
+
+    @Test
+    fun `capture details keep their own attachment and ignore null tickets`() {
+        fun details(id: String, ticket: Any) = ClipboardCapture.extractShareDetails(listOf(
+            JSONObject().put("ok", true).put("data", JSONObject()
+                .put("id", id).put("primary_type", "Image").put("capture_ticket", ticket))
+        ))
+        val first = checkNotNull(details("item-a", "ticket-a"))
+        val second = checkNotNull(details("item-b", "ticket-b"))
+        assertEquals("item-a", first.item.id)
+        assertTrue(first.item.isAttachment)
+        assertEquals("ticket-a", first.ticket)
+        assertEquals("ticket-b", second.ticket)
+        assertNull(details("item-c", JSONObject.NULL)?.ticket)
+        assertNull(details("item-d", "null")?.ticket)
+    }
+
+    @Test
+    fun `Shield approval cannot be reused for a different set of teams`() = runBlocking {
+        var calls = 0
+        val repository = ShareSheetRepository(WorkspaceTransport { operation, args ->
+            calls++
+            assertEquals("dispatch.sendMultiTeam", operation)
+            assertEquals(2, args.getJSONArray("team_targets").length())
+            JSONObject().put("state", "complete").put("results", JSONArray()
+                .put(JSONObject().put("team_id", teamAId).put("submitted", false).put("error", "Denied"))
+                .put(JSONObject().put("team_id", teamBId).put("submitted", false).put("error", "Offline")))
+        })
+        val review = TeamShareReview(
+            rosters, selfUserId, mapOf("clip" to "a".repeat(64)), listOf("Personal Space"), setOf("clip")
+        )
+        val draft = ShareDraftState()
+        draft.toggleWholeTeam(teamAId)
+        val approved = draft.teamSelections
+        draft.toggleWholeTeam(teamBId)
+        coroutineScope {
+            val session = TeamShareSession(this, repository, draft) { error("Failed sends must stay open") }
+            session.send(listOf("clip"), review, approved)
+            assertFalse(draft.busy)
+            assertNotNull(draft.error)
+            assertEquals(0, calls)
+            session.send(listOf("clip"), review, draft.teamSelections)
+        }
+        assertEquals(1, calls)
+        assertFalse(draft.busy)
+        assertEquals(setOf(teamAId, teamBId), draft.teamSelections.keys)
+        assertEquals(listOf("Denied", "Offline"), draft.teamResults.map { it.error })
+    }
+
+    @Test
+    fun `unavailable identity and self-only teams have no recipients`() {
+        val selected = mapOf(teamAId to TeamShareSelection(allMembers = true))
+        assertEquals(0, ShareSheetLogic.recipientCount(selected, rosters, null))
+        val me = TeamRoster(teamAId, "Me", listOf(member(selfUserId, "Me")))
+        assertEquals(0, ShareSheetLogic.recipientCount(selected, listOf(me), selfUserId))
     }
 }

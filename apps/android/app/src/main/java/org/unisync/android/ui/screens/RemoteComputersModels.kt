@@ -13,6 +13,9 @@ import org.json.JSONObject
  * setter. Offline state is last-known and strictly read-only.
  */
 
+private fun JSONObject.optNullableString(key: String): String? =
+    (opt(key) as? String)?.takeIf { it.isNotBlank() && it != "null" }
+
 internal enum class RemotePlatform(val wire: String, val chipLabel: String, val displayName: String) {
     MACOS("macos", "On Mac", "Mac"),
     WINDOWS("windows", "On PC", "PC"),
@@ -100,7 +103,9 @@ internal enum class RemoteChangeStatus(val wire: String) {
     LOCAL_APPROVAL_REQUIRED("local_approval_required"),
     UNSUPPORTED_ON_PLATFORM("unsupported_on_platform"),
     HOST_OFFLINE("host_offline"),
-    INVALID_REQUEST("invalid_request");
+    INVALID_REQUEST("invalid_request"),
+    TIMEOUT("timeout"),
+    ERROR("error");
 
     companion object {
         fun fromWire(value: String?): RemoteChangeStatus? = entries.firstOrNull { it.wire == value }
@@ -137,17 +142,35 @@ internal object RemoteComputersLogic {
 
     /** Only `confirmed` with a fresh snapshot confirms a change. */
     fun isConfirmed(response: RemoteChangeResponse): Boolean =
-        response.status == RemoteChangeStatus.CONFIRMED && response.snapshot != null
+        response.status == RemoteChangeStatus.CONFIRMED &&
+            response.snapshot?.let { it.authorized && it.online } == true
+
+    fun controls(response: RemoteChangeResponse?): RemoteSnapshot? =
+        response?.takeIf(::isConfirmed)?.snapshot
+
+    fun displaySessionLabel(session: String?): String? = when (session) {
+        "x11" -> "X11"
+        "wayland" -> "Wayland"
+        else -> null
+    }
 
     /** Truthful banner text for a non-confirmed response. */
-    fun statusMessage(response: RemoteChangeResponse): String = when (response.status) {
-        RemoteChangeStatus.CONFIRMED -> response.message.ifBlank { "Change confirmed" }
+    fun statusMessage(response: RemoteChangeResponse): String = when (
+        if (response.snapshot?.authorized == false) RemoteChangeStatus.UNAUTHORIZED else response.status
+    ) {
+        RemoteChangeStatus.CONFIRMED -> when {
+            isConfirmed(response) -> response.message.ifBlank { "Change confirmed" }
+            response.snapshot?.online == false -> "Computer is offline"
+            else -> "No current settings received. Refresh before trying again."
+        }
         RemoteChangeStatus.DECLINED -> response.message.ifBlank { "The computer declined the change" }
-        RemoteChangeStatus.UNAUTHORIZED -> "Not authorized — grant access on the computer first"
+        RemoteChangeStatus.UNAUTHORIZED -> "This phone has no grant from the computer. Grant access on the computer to enable controls."
         RemoteChangeStatus.TEAM_PEER_FORBIDDEN -> "Team devices cannot control this computer"
         RemoteChangeStatus.LOCAL_APPROVAL_REQUIRED -> "Approve this change on the computer"
         RemoteChangeStatus.UNSUPPORTED_ON_PLATFORM -> "Not supported on this computer"
-        RemoteChangeStatus.HOST_OFFLINE -> "Computer is offline — showing last known state"
+        RemoteChangeStatus.HOST_OFFLINE -> "Computer is offline. Reconnect and refresh to enable controls."
+        RemoteChangeStatus.TIMEOUT -> "Computer did not respond. Refresh before trying again."
+        RemoteChangeStatus.ERROR -> response.message.ifBlank { "Could not reach the computer" }
         RemoteChangeStatus.INVALID_REQUEST -> response.message.ifBlank { "Invalid request" }
         null -> response.message.ifBlank { "No response from computer" }
     }
@@ -159,7 +182,7 @@ internal object RemoteComputersLogic {
             RemoteHost(
                 deviceId = o.optString("device_id"),
                 hostName = o.optString("host_name"),
-                platform = RemotePlatform.fromWire(o.optString("platform", null)),
+                platform = RemotePlatform.fromWire(o.optNullableString("platform")),
                 online = o.optBoolean("online", false),
                 lastSeenMs = if (o.has("last_seen_ms") && !o.isNull("last_seen_ms")) o.optLong("last_seen_ms") else null,
                 authorized = o.optBoolean("authorized", false),
@@ -178,7 +201,7 @@ internal object RemoteComputersLogic {
         val statuses = o.optJSONArray("local_only_statuses")?.let { arr ->
             (0 until arr.length()).mapNotNull { i ->
                 val s = arr.optJSONObject(i) ?: return@mapNotNull null
-                val capability = LocalOnlyCapability.fromWire(s.optString("capability", null))
+                val capability = LocalOnlyCapability.fromWire(s.optNullableString("capability"))
                     ?: return@mapNotNull null
                 LocalOnlyStatus(
                     capability = capability,
@@ -189,29 +212,29 @@ internal object RemoteComputersLogic {
         return RemoteSnapshot(
             hostDeviceId = o.optString("host_device_id"),
             hostName = o.optString("host_name"),
-            platform = RemotePlatform.fromWire(o.optString("platform", null)),
-            displaySession = o.optString("display_session").takeIf { it.isNotBlank() && it != "null" },
+            platform = RemotePlatform.fromWire(o.optNullableString("platform")),
+            displaySession = o.optNullableString("display_session"),
             online = o.optBoolean("online", false),
             lastSeenMs = if (o.has("last_seen_ms") && !o.isNull("last_seen_ms")) o.optLong("last_seen_ms") else null,
             authorized = o.optBoolean("authorized", false),
             grantedScopes = scopes,
             startupEnabled = if (o.has("startup_enabled") && !o.isNull("startup_enabled")) o.optBoolean("startup_enabled") else null,
-            hotkeyPreset = o.optString("hotkey_preset").takeIf { it.isNotBlank() && it != "null" },
+            hotkeyPreset = o.optNullableString("hotkey_preset"),
             availableHotkeyPresets = presets,
             workSafe = if (o.has("work_safe") && !o.isNull("work_safe")) o.optBoolean("work_safe") else null,
             autoSync = if (o.has("auto_sync") && !o.isNull("auto_sync")) o.optBoolean("auto_sync") else null,
-            incomingMode = IncomingMode.fromWire(o.optString("incoming_mode", null)),
+            incomingMode = IncomingMode.fromWire(o.optNullableString("incoming_mode")),
             limitBytes = if (o.has("limit_bytes") && !o.isNull("limit_bytes")) o.optLong("limit_bytes") else null,
             localOnlyStatuses = statuses
         )
     }
 
     fun parseResponse(data: JSONObject): RemoteChangeResponse = RemoteChangeResponse(
-        requestId = data.optString("request_id").takeIf { it.isNotBlank() && it != "null" },
-        hostDeviceId = data.optString("host_device_id").takeIf { it.isNotBlank() && it != "null" },
+        requestId = data.optNullableString("request_id"),
+        hostDeviceId = data.optNullableString("host_device_id"),
         snapshot = data.optJSONObject("snapshot")?.let { parseSnapshot(it) },
-        message = data.optString("message"),
-        status = RemoteChangeStatus.fromWire(data.optString("status", null))
+        message = data.optNullableString("message").orEmpty(),
+        status = RemoteChangeStatus.fromWire(data.optNullableString("status"))
     )
 
     /** Builds a `Change` for `remote.requestChange` using exactly the listed argument keys. */
@@ -221,12 +244,17 @@ internal object RemoteComputersLogic {
     fun buildHotkeyChange(deviceId: String, preset: String): JSONObject =
         JSONObject().put("device_id", deviceId).put("action", "set_hotkey_preset").put("value", preset)
 
-    fun buildIncomingPolicyChange(deviceId: String, mode: IncomingMode, limitBytes: Long): JSONObject =
-        JSONObject()
+    fun buildIncomingPolicyChange(deviceId: String, mode: IncomingMode, limitBytes: Long?): JSONObject {
+        val bytes = when (mode) {
+            IncomingMode.SIZE_LIMIT -> limitBytes?.takeIf { it in 1L..9_007_199_254_740_991L } ?: 104_857_600L
+            IncomingMode.OFF, IncomingMode.TEXT_ONLY -> 0L
+        }
+        return JSONObject()
             .put("device_id", deviceId)
             .put("action", "set_incoming_policy")
             .put(
                 "value",
-                JSONObject().put("mode", mode.wire).put("limit_bytes", limitBytes)
+                JSONObject().put("mode", mode.wire).put("limit_bytes", bytes)
             )
+    }
 }

@@ -208,7 +208,7 @@ class RemoteComputersLogicTest {
     @Test
     fun `status messages stay truthful for offline and approval states`() {
         val offline = RemoteComputersLogic.parseResponse(JSONObject().put("status", "host_offline").put("message", ""))
-        assertEquals("Computer is offline — showing last known state", RemoteComputersLogic.statusMessage(offline))
+        assertEquals("Computer is offline. Reconnect and refresh to enable controls.", RemoteComputersLogic.statusMessage(offline))
         val approval = RemoteComputersLogic.parseResponse(JSONObject().put("status", "local_approval_required").put("message", ""))
         assertEquals("Approve this change on the computer", RemoteComputersLogic.statusMessage(approval))
         val teamForbidden = RemoteComputersLogic.parseResponse(JSONObject().put("status", "team_peer_forbidden").put("message", ""))
@@ -242,5 +242,47 @@ class RemoteComputersLogicTest {
         assertEquals(2048L, value.getLong("limit_bytes"))
         val off = RemoteComputersLogic.buildIncomingPolicyChange("dev-1", IncomingMode.OFF, 0L)
         assertEquals(0L, off.getJSONObject("value").getLong("limit_bytes"))
+    }
+
+    @Test
+    fun `optional strings reject absent, JSON null, blank and literal null fields`() {
+        val snap = RemoteComputersLogic.parseSnapshot(snapshotJson()
+            .put("platform", JSONObject.NULL).put("display_session", "null")
+            .put("hotkey_preset", "  ").put("incoming_mode", JSONObject.NULL))
+        assertNull(snap.platform)
+        assertNull(snap.displaySession)
+        assertNull(snap.hotkeyPreset)
+        assertNull(snap.incomingMode)
+        assertNull(RemoteComputersLogic.parseResponse(JSONObject()).status)
+        assertNull(RemoteComputersLogic.displaySessionLabel("mir"))
+        assertEquals("X11", RemoteComputersLogic.displaySessionLabel("x11"))
+    }
+
+    @Test
+    fun `switching from off to size limit never reuses zero`() {
+        fun limit(mode: IncomingMode, bytes: Long?) =
+            RemoteComputersLogic.buildIncomingPolicyChange("dev", mode, bytes)
+                .getJSONObject("value").getLong("limit_bytes")
+        assertEquals(104_857_600L, limit(IncomingMode.SIZE_LIMIT, 0L))
+        assertEquals(104_857_600L, limit(IncomingMode.SIZE_LIMIT, null))
+        assertEquals(0L, limit(IncomingMode.TEXT_ONLY, 2048L))
+    }
+
+    @Test
+    fun `a new response replaces authority including revocation with no snapshot`() {
+        val data = JSONObject().put("snapshot", snapshotJson())
+        fun controls(status: String) =
+            RemoteComputersLogic.controls(RemoteComputersLogic.parseResponse(data.put("status", status)))
+        assertTrue(RemoteComputersLogic.canEdit(controls("confirmed"), RemoteScope.STARTUP))
+        for (status in listOf("host_offline", "declined", "timeout", "error", "unknown")) {
+            assertNull(controls(status))
+        }
+        data.put("snapshot", JSONObject.NULL)
+        assertNull(controls("unauthorized"))
+        val revoked = RemoteComputersLogic.parseResponse(data)
+        assertTrue(RemoteComputersLogic.statusMessage(revoked).contains("no grant"))
+        assertNull(controls("confirmed"))
+        data.put("snapshot", snapshotJson(authorized = false))
+        assertNull(controls("confirmed"))
     }
 }

@@ -505,11 +505,26 @@ let paletteCount = 0;
   for (const [k, v] of tokenBag) if (bag.get(k) !== v) err(paletteFile, `token ${k} appears ${v}x in tokens.json but ${bag.get(k) ?? 0}x in UniSyncPalette.kt`);
   for (const [k, v] of bag) if (!tokenBag.has(k)) err(paletteFile, `hex ${k} in UniSyncPalette.kt is not in tokens.json`);
 }
+// Verify the Android-only Wave 2 neutrals independently of the locked generated palette.
+// Each value is allowed only for its named role in this exact file.
+const neutralFile = join(ktRoot, "org/unisync/android/ui/theme/PaperGraphite.kt");
+const neutralRoles = {
+  PaperCanvas: "FFF6F5F2", PaperCard: "FFFFFFFF", PaperWell: "FFEEEDE9", PaperInk: "FF14161A",
+  GraphiteCanvas: "FF111317", GraphiteCard: "FF191C22", GraphiteWell: "FF22262F", GraphiteInk: "FFF2F4F8",
+};
+const neutralSource = readFileSync(neutralFile, "utf8");
+const verifiedNeutrals = new Set();
+for (const [role, hex] of Object.entries(neutralRoles)) {
+  const declaration = new RegExp(`^\\s*val ${role} = Color\\(0x${hex}\\)\\s*$`, "m").exec(neutralSource);
+  if (!declaration) err(neutralFile, `expected ${role} to be 0x${hex}`);
+  else verifiedNeutrals.add(declaration.index + declaration[0].indexOf("0x"));
+}
 // Raw color literals outside the generated palette must be whitelisted (brand-white QR plate, tokens used verbatim).
 const ALLOWED_LITERALS = new Set(["FFFFFFFF", "FF0B0D12", "FF17191E"]);
 for (const info of files.values()) {
   if (info.file === paletteFile) continue;
   for (const m of info.raw.matchAll(/0x([0-9A-Fa-f]{8})\b/g)) {
+    if (info.file === neutralFile && verifiedNeutrals.has(m.index)) continue;
     if (!ALLOWED_LITERALS.has(m[1].toUpperCase())) warn(info.file, `raw color literal 0x${m[1]} (not a design token)`);
   }
 }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
@@ -133,6 +134,7 @@ object UniSyncIcons {
     val Computer: ImageVector get() = Icons.Rounded.Computer
     val More: ImageVector get() = Icons.Rounded.MoreVert
     val DragHandle: ImageVector get() = Icons.Rounded.DragHandle
+    val ExpandUp: ImageVector get() = Icons.Rounded.ExpandLess
     val Expand: ImageVector get() = Icons.Rounded.ExpandMore
     val Open: ImageVector get() = Icons.AutoMirrored.Rounded.OpenInNew
     val Add: ImageVector get() = Icons.Rounded.Add

@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -14,14 +15,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import org.unisync.android.ui.theme.EdgeTimelineSide
@@ -36,17 +37,13 @@ object EdgeTimelineLogic {
     const val FADE_DELAY_MS = 1_000L
     const val FADE_DURATION_MS = 300
 
-    /** Alpha for the timeline chrome given scroll activity and the clock. */
-    fun alpha(isScrolling: Boolean, lastScrollStopMs: Long, nowMs: Long): Float =
-        when {
-            isScrolling -> 1f
-            nowMs - lastScrollStopMs >= FADE_DELAY_MS -> 0f
-            else -> 1f
-        }
+    fun targetAlpha(scrolling: Boolean, hasScrolledOnce: Boolean, fadeDue: Boolean): Float =
+        if (scrolling || (hasScrolledOnce && !fadeDue)) 1f else 0f
 
-    /** Whether the timeline should be composed at all (avoids work once fully faded). */
-    fun visible(isScrolling: Boolean, lastScrollStopMs: Long, nowMs: Long): Boolean =
-        isScrolling || nowMs - lastScrollStopMs < FADE_DELAY_MS + FADE_DURATION_MS
+    fun thumbBounds(track: Dp, fraction: Float, offset: Float): Pair<Dp, Dp> {
+        val height = track * fraction.coerceIn(0f, 1f)
+        return height to (track - height) * offset.coerceIn(0f, 1f)
+    }
 
     /**
      * Thumb height as a fraction of the track, clamped so short lists still show a grabbable thumb
@@ -79,41 +76,34 @@ fun EdgeTimeline(
     modifier: Modifier = Modifier
 ) {
     val c = UniSyncTheme.colors
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var lastScrollStopMs by remember { mutableLongStateOf(0L) }
     val isScrolling = listState.isScrollInProgress
+    var hasScrolledOnce by remember(listState) { mutableStateOf(false) }
+    var fadeDue by remember(listState) { mutableStateOf(false) }
 
-    LaunchedEffect(isScrolling) {
+    LaunchedEffect(listState, isScrolling) {
         if (isScrolling) {
-            nowMs = System.currentTimeMillis()
-        } else {
-            lastScrollStopMs = System.currentTimeMillis()
-            // Tick once past the fade window so the rail composes away cleanly.
-            delay(EdgeTimelineLogic.FADE_DELAY_MS + EdgeTimelineLogic.FADE_DURATION_MS)
-            nowMs = System.currentTimeMillis()
+            hasScrolledOnce = true
+            fadeDue = false
+        } else if (hasScrolledOnce) {
+            delay(EdgeTimelineLogic.FADE_DELAY_MS)
+            fadeDue = true
         }
     }
 
-    val layoutInfo = listState.layoutInfo
-    val totalItems = layoutInfo.totalItemsCount
-    val visibleItems = layoutInfo.visibleItemsInfo.size
-    if (!EdgeTimelineLogic.needed(visibleItems, totalItems)) return
-    if (!EdgeTimelineLogic.visible(isScrolling, lastScrollStopMs, nowMs)) return
-
-    val targetAlpha = EdgeTimelineLogic.alpha(isScrolling, lastScrollStopMs, nowMs)
+    val targetAlpha = EdgeTimelineLogic.targetAlpha(isScrolling, hasScrolledOnce, fadeDue)
     val alpha by animateFloatAsState(
         targetValue = targetAlpha,
         animationSpec = tween(EdgeTimelineLogic.FADE_DURATION_MS),
         label = "edge-timeline-alpha"
     )
 
+    if (targetAlpha == 0f && alpha == 0f) return
+    val layoutInfo = listState.layoutInfo
+    val totalItems = layoutInfo.totalItemsCount
+    val visibleItems = layoutInfo.visibleItemsInfo.size
+    if (!EdgeTimelineLogic.needed(visibleItems, totalItems)) return
     val thumbFraction = EdgeTimelineLogic.thumbFraction(visibleItems, totalItems)
     val offsetFraction = EdgeTimelineLogic.offsetFraction(listState.firstVisibleItemIndex, visibleItems, totalItems)
-    val density = LocalDensity.current
-    val trackHeight = layoutInfo.viewportSize.height.let { with(density) { it.toDp() } }
-    val thumbHeight = trackHeight * thumbFraction
-    val thumbOffset = (trackHeight - thumbHeight) * offsetFraction
-
     val alignment = if (side == EdgeTimelineSide.LEFT) Alignment.CenterStart else Alignment.CenterEnd
     Box(
         modifier = modifier
@@ -121,13 +111,14 @@ fun EdgeTimeline(
             .alpha(alpha),
         contentAlignment = alignment
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxHeight()
                 .width(14.dp)
                 .padding(vertical = 96.dp),
             contentAlignment = Alignment.TopCenter
         ) {
+            val (thumbHeight, thumbOffset) = EdgeTimelineLogic.thumbBounds(maxHeight, thumbFraction, offsetFraction)
             Box(
                 modifier = Modifier
                     .fillMaxHeight()

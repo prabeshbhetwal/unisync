@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -26,21 +28,29 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.clipboard.SendStageManager
+import org.unisync.android.clipboard.offerToRecipients
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
@@ -63,7 +73,11 @@ internal class ShareSheetRepository(
     private suspend fun invoke(operation: String, args: JSONObject = JSONObject()): JSONObject =
         withContext(Dispatchers.IO) { transport.call(operation, args) }
 
-    suspend fun listTeams(): List<TeamRoster> = dispatch.listTeams()
+    suspend fun review(itemIds: List<String>): TeamShareReview {
+        val clips = loadSharedItems(itemIds)
+        val screen = dispatch.screenItems(itemIds, DispatchTargetSpace.WORK)
+        return ShareSheetLogic.review(itemIds, clips, screen, dispatch.listTeams())
+    }
 
     /** Loads the shared items (review versions + local user id for self-exclusion). */
     suspend fun loadSharedItems(itemIds: List<String>): DispatchClipsResult = dispatch.loadClips(ids = itemIds)
@@ -87,16 +101,64 @@ internal class ShareSheetRepository(
             JSONObject().put("item_id", itemId).put("device_id", deviceId)
         ).optBoolean("acknowledged", false)
 
+    suspend fun sendCircle(
+        context: Context,
+        item: PasteItem,
+        ticket: String?,
+        targets: List<PeerInfo>,
+        note: String
+    ): String = withContext(Dispatchers.IO) {
+        require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
+        if (item.isAttachment) {
+            // Capture may already have deleted the provider copy. Resolve both entry points
+            // from the scoped record, then keep transfer-owned copies until Rust finishes.
+            val files = ClipboardFiles.get(context, item)
+            val paired = checkNotNull(UniSyncBridge.getStatus()?.peers) { "Could not check paired devices" }
+            val stage = SendStageManager.stageUris(context, files.map { it.uri(context) })
+            if (stage.failedCount != 0 || stage.stagedPaths.isEmpty() || !UniSyncBridge.visibleInWorkspace(item.id)) {
+                SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
+                error("Could not prepare every attachment. Nothing was sent.")
+            }
+            val batch = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
+            SendStageManager.refreshTransfers(context)
+            check(batch.started > 0 || batch.unconfirmed > 0) { "Could not start the transfer" }
+            return@withContext buildList {
+                if (batch.started > 0) add("Started sending to ${batch.started} of ${targets.size} devices")
+                if (batch.unconfirmed > 0) add("Check recent transfers before retrying")
+            }.joinToString(". ")
+        }
+
+        // workspace.sync carries no note. Only a fresh capture can save an explicit local note.
+        if (ticket != null && note.isNotBlank()) {
+            check(setMetadata(item.id, ticket, note)) { "Could not save the local note" }
+        }
+        var sent = 0
+        for (peer in targets) {
+            try {
+                if (sendToDevice(item.id, peer.deviceId)) sent++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Continue to the next selected device and account for failures in the summary.
+            }
+        }
+        check(sent > 0) { "No device acknowledged the clip" }
+        if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
+    }
+
     suspend fun sendMultiTeam(
         selections: Map<String, TeamShareSelection>,
         itemIds: List<String>,
         reviewVersions: Map<String, String>,
         teamMessage: String,
-        undoDelaySecs: Int
+        undoDelaySecs: Int,
+        overrideIds: Set<String>
     ): MultiTeamSubmission = ShareSheetLogic.parseSubmission(
         invoke(
             "dispatch.sendMultiTeam",
-            ShareSheetLogic.buildSendMultiTeamRequest(selections, itemIds, reviewVersions, teamMessage, undoDelaySecs)
+            ShareSheetLogic.buildSendMultiTeamRequest(
+                selections, itemIds, reviewVersions, teamMessage, undoDelaySecs, overrideIds
+            )
         )
     )
 
@@ -114,49 +176,66 @@ internal class ShareSheetRepository(
  * description, Circle note and Teams message are isolated drafts; switching destinations
  * never leaks one into another.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ShareBottomSheet(
     title: String,
     preview: String,
-    itemIds: List<String>,
+    item: PasteItem,
     captureTicket: String?,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
     onDone: (String) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-    state: ShareDraftState = remember { ShareDraftState() }
+    modifier: Modifier = Modifier
+) {
+    val payloadKey = item.id to captureTicket
+    val state = remember(payloadKey) { ShareDraftState() }
+    key(payloadKey) {
+        SharePayload(title, preview, item, captureTicket, peers, repository, onDone, onDismiss, modifier, state)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SharePayload(
+    title: String,
+    preview: String,
+    item: PasteItem,
+    captureTicket: String?,
+    peers: List<PeerInfo>,
+    repository: ShareSheetRepository,
+    onDone: (String) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier,
+    state: ShareDraftState
 ) {
     val colors = LocalUniSyncColors.current
+    val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-
-    var rosters by remember { mutableStateOf<List<TeamRoster>>(emptyList()) }
-    var selfUserId by remember { mutableStateOf<String?>(null) }
-    var reviewVersions by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val done by rememberUpdatedState(onDone)
+    val session = remember(repository, state) { TeamShareSession(scope, repository, state) { done(it) } }
     var existingDescription by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var pendingUndoId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(itemIds) {
-        runCatching { repository.listTeams() }.onSuccess { rosters = it }
-        runCatching { repository.loadSharedItems(itemIds) }.onSuccess { result ->
-            selfUserId = result.localUserId.takeIf { it.isNotBlank() }
-            reviewVersions = result.clips.mapNotNull { clip ->
-                clip.reviewVersion?.let { clip.id to it }
-            }.toMap()
-        }
-        if (captureTicket == null && itemIds.size == 1) {
-            runCatching { repository.existingDescription(itemIds.first()) }
-                .onSuccess { existingDescription = it }
+    LaunchedEffect(item.id) {
+        if (captureTicket == null) {
+            existingDescription = runCatching { repository.existingDescription(item.id) }.getOrNull()
         }
     }
 
-    fun finish(message: String) {
-        busy = false
-        pendingUndoId = null
-        onDone(message)
+    fun send(action: suspend () -> String) {
+        if (state.busy) return
+        state.beginSend()
+        scope.launch {
+            try {
+                val message = action()
+                state.stop(null)
+                done(message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                state.stop(e.message ?: "Could not share this clip")
+            }
+        }
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, modifier = modifier) {
@@ -190,11 +269,15 @@ internal fun ShareBottomSheet(
             }
 
             // Three destinations, visible together on the first screen.
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ShareDestination.entries.forEach { destination ->
                     FilterChip(
                         selected = state.destination == destination,
-                        onClick = { state.destination = destination },
+                        enabled = !state.busy,
+                        onClick = {
+                            state.destination = destination
+                            state.error = null
+                        },
                         label = { Text(destination.label) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = colors.accent.subtle,
@@ -204,7 +287,7 @@ internal fun ShareBottomSheet(
                 }
             }
 
-            error?.let {
+            state.error?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = colors.status.danger.fg)
             }
 
@@ -213,131 +296,39 @@ internal fun ShareBottomSheet(
                     state = state,
                     captureTicket = captureTicket,
                     existingDescription = existingDescription,
-                    busy = busy,
+                    busy = state.busy,
                     onSave = {
-                        val itemId = itemIds.firstOrNull() ?: return@ClipboardDestination
                         val ticket = captureTicket ?: return@ClipboardDestination
-                        busy = true
-                        error = null
-                        scope.launch {
-                            runCatching {
-                                repository.setMetadata(itemId, ticket, state.clipboardDescription)
-                                val tags = state.tags()
-                                if (tags.isNotEmpty()) repository.tag(itemId, ticket, tags)
-                            }.onSuccess { finish("Saved to clipboard") }
-                                .onFailure {
-                                    busy = false
-                                    error = it.message ?: "Save failed"
-                                }
+                        send {
+                            check(repository.setMetadata(item.id, ticket, state.clipboardDescription)) {
+                                "Could not save the clipboard description"
+                            }
+                            val tags = state.tags()
+                            if (tags.isNotEmpty()) check(repository.tag(item.id, ticket, tags)) { "Could not save tags" }
+                            "Saved to clipboard"
                         }
                     }
                 )
 
                 ShareDestination.CIRCLE -> CircleDestination(
                     state = state,
-                    peers = peers.filter { !it.isSelf },
-                    busy = busy,
+                    peers = peers.filterNot { it.isSelf },
+                    busy = state.busy,
+                    attachment = item.isAttachment,
+                    canSaveLocalNote = captureTicket != null,
                     onSend = { targets ->
-                        busy = true
-                        error = null
-                        scope.launch {
-                            // NOTE: the workspace.sync wire carries {item_id, device_id} only — the
-                            // Circle note has no wire field yet, so it stays a local draft (deviation
-                            // from the PRO-86 spec, tracked against a future FFI note param).
-                            var sent = 0
-                            var failed = 0
-                            for (device in targets) {
-                                for (itemId in itemIds) {
-                                    runCatching { repository.sendToDevice(itemId, device.deviceId) }
-                                        .onSuccess { if (it) sent++ else failed++ }
-                                        .onFailure { failed++ }
-                                }
-                            }
-                            when {
-                                sent > 0 && failed == 0 ->
-                                    finish(if (sent == 1) "Sent to 1 device" else "Sent to $sent devices")
-                                sent > 0 -> finish("Sent to $sent, failed $failed")
-                                else -> {
-                                    busy = false
-                                    error = "Send failed — devices unreachable"
-                                }
-                            }
-                        }
+                        send { repository.sendCircle(context, item, captureTicket, targets, state.circleNote) }
                     }
                 )
 
                 ShareDestination.TEAMS -> TeamsDestination(
                     state = state,
-                    rosters = rosters,
-                    selfUserId = selfUserId,
-                    busy = busy,
-                    pendingUndoId = pendingUndoId,
-                    onSend = {
-                        val validation = ShareSheetLogic.validateTargets(state.teamSelections)
-                        if (validation != null) {
-                            error = validation
-                            return@TeamsDestination
-                        }
-                        busy = true
-                        error = null
-                        scope.launch {
-                            runCatching {
-                                repository.sendMultiTeam(
-                                    selections = state.teamSelections,
-                                    itemIds = itemIds,
-                                    reviewVersions = reviewVersions,
-                                    teamMessage = state.teamMessage,
-                                    undoDelaySecs = state.undoDelaySecs
-                                )
-                            }.onSuccess { submission ->
-                                when {
-                                    submission.isComplete -> finish(ShareSheetLogic.completionSummary(submission))
-                                    submission.isCancelled -> finish("Team send cancelled")
-                                    submission.undoId != null -> {
-                                        pendingUndoId = submission.undoId
-                                        scope.launch { pollUntilDone(repository, submission.undoId, ::finish) }
-                                    }
-                                    else -> {
-                                        busy = false
-                                        error = "Unexpected response from engine"
-                                    }
-                                }
-                            }.onFailure {
-                                busy = false
-                                error = it.message ?: "Team send failed"
-                            }
-                        }
-                    },
-                    onUndo = { undoId ->
-                        scope.launch {
-                            runCatching { repository.undoMultiTeam(undoId) }
-                                .onSuccess { finish(ShareSheetLogic.completionSummary(it)) }
-                                .onFailure {
-                                    busy = false
-                                    error = it.message ?: "Undo failed"
-                                }
-                        }
-                    }
+                    itemIds = listOf(item.id),
+                    repository = repository,
+                    session = session
                 )
             }
         }
-    }
-}
-
-private suspend fun pollUntilDone(
-    repository: ShareSheetRepository,
-    undoId: String,
-    finish: (String) -> Unit
-) {
-    var polls = 0
-    while (polls < 40) {
-        delay(400)
-        val submission = runCatching { repository.multiTeamResult(undoId) }.getOrNull() ?: return
-        if (!submission.isPending) {
-            finish(ShareSheetLogic.completionSummary(submission))
-            return
-        }
-        polls++
     }
 }
 
@@ -360,13 +351,11 @@ private fun ClipboardDestination(
             enabled = editable && !busy,
             modifier = Modifier.fillMaxWidth()
         )
-        OutlinedTextField(
-            value = if (editable) state.clipboardDescription else existingDescription ?: "",
-            onValueChange = { if (editable) state.clipboardDescription = it },
-            label = { Text("Description (optional)") },
-            minLines = 2,
-            enabled = editable && !busy,
-            modifier = Modifier.fillMaxWidth()
+        ShareTextField(
+            text = if (editable) state.clipboardDescription else existingDescription ?: "",
+            onChange = { if (editable) state.clipboardDescription = it },
+            label = "Description (optional)",
+            enabled = editable && !busy
         )
         if (!editable) {
             Text(
@@ -376,7 +365,11 @@ private fun ClipboardDestination(
             )
         }
         if (editable) {
-            Button(onClick = onSave, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = onSave,
+                enabled = !busy && ShareSheetLogic.messageFits(state.clipboardDescription),
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 if (busy) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                 } else {
@@ -392,6 +385,8 @@ private fun CircleDestination(
     state: ShareDraftState,
     peers: List<PeerInfo>,
     busy: Boolean,
+    attachment: Boolean,
+    canSaveLocalNote: Boolean,
     onSend: (List<PeerInfo>) -> Unit
 ) {
     val colors = LocalUniSyncColors.current
@@ -443,18 +438,26 @@ private fun CircleDestination(
                 }
             }
         }
-        OutlinedTextField(
-            value = state.circleNote,
-            onValueChange = { state.circleNote = it },
-            label = { Text("Note (optional)") },
-            minLines = 2,
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth()
-        )
+        if (attachment || canSaveLocalNote) {
+            ShareTextField(
+                text = state.circleNote,
+                onChange = { state.circleNote = it },
+                label = if (attachment) "Transfer note (optional)" else "Local description (optional)",
+                enabled = !busy
+            )
+        }
+        if (!attachment) {
+            Text(
+                if (canSaveLocalNote) "A description is saved on this phone only. Devices receive just the clip."
+                else "Devices receive the clip without a note.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.text.secondary
+            )
+        }
         val selectedPeers = peers.filter { it.deviceId in state.circleDeviceIds }
         Button(
             onClick = { onSend(selectedPeers) },
-            enabled = !busy && selectedPeers.isNotEmpty(),
+            enabled = !busy && selectedPeers.isNotEmpty() && ShareSheetLogic.messageFits(state.circleNote),
             modifier = Modifier.fillMaxWidth()
         ) {
             if (busy) {
@@ -473,32 +476,90 @@ private fun CircleDestination(
 }
 
 @Composable
+private fun ShareTextField(text: String, onChange: (String) -> Unit, label: String, enabled: Boolean) {
+    val bytes = ShareSheetLogic.messageBytes(text)
+    OutlinedTextField(
+        value = text,
+        onValueChange = onChange,
+        label = { Text(label) },
+        minLines = 2,
+        enabled = enabled,
+        isError = bytes > ShareSheetLogic.MAX_MESSAGE_BYTES,
+        supportingText = { Text("$bytes / ${ShareSheetLogic.MAX_MESSAGE_BYTES} UTF-8 bytes") },
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
 private fun TeamsDestination(
     state: ShareDraftState,
-    rosters: List<TeamRoster>,
-    selfUserId: String?,
-    busy: Boolean,
-    pendingUndoId: String?,
-    onSend: () -> Unit,
-    onUndo: (String) -> Unit
+    itemIds: List<String>,
+    repository: ShareSheetRepository,
+    session: TeamShareSession
 ) {
     val colors = LocalUniSyncColors.current
+    var attempt by remember { mutableIntStateOf(0) }
+    var review by remember(itemIds, attempt) { mutableStateOf<TeamShareReview?>(null) }
+    var loadError by remember(itemIds, attempt) { mutableStateOf<String?>(null) }
+    LaunchedEffect(itemIds, attempt) {
+        try {
+            review = repository.review(itemIds)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            loadError = e.message ?: "Could not review this share."
+        }
+    }
+    val ready = review
+    if (loadError != null) {
+        Text(loadError.orEmpty(), color = colors.status.warning.fg)
+        TextButton(onClick = { attempt++ }) { Text("Retry review") }
+        return
+    }
+    if (ready == null || !ready.reviewVersions.keys.containsAll(itemIds)) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text("Checking recipients and running 6-Layer Shield…")
+        return
+    }
+    val busy = state.busy
+    val rosters = ready.rosters
+    val selfUserId = ready.selfUserId
     val recipientCount = ShareSheetLogic.recipientCount(state.teamSelections, rosters, selfUserId)
+    var approvedTargets by remember(ready, state.teamSelections) {
+        mutableStateOf<Map<String, TeamShareSelection>?>(null)
+    }
+    val acknowledged = approvedTargets == state.teamSelections
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (pendingUndoId != null) {
+        if (state.pendingUndoId != null) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "Sending to $recipientCount recipients…",
+                    when {
+                        state.undoClosed -> "Undo window closed — finishing send…"
+                        state.undoing -> "Checking Undo…"
+                        else -> "Sending to $recipientCount recipients…"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = { onUndo(pendingUndoId) }) { Text("Undo") }
+                if (!state.undoClosed) {
+                    TextButton(enabled = !state.undoing, onClick = session::undo) { Text("Undo") }
+                }
             }
             return@Column
         }
 
+        state.teamResults.forEach { result ->
+            val name = rosters.firstOrNull { it.id == result.teamId }?.name ?: result.teamId ?: "Unknown team"
+            Text(
+                listOfNotNull(name, result.status, result.error).joinToString(" · "),
+                color = if (result.submitted) colors.status.success.fg else colors.status.danger.fg
+            )
+        }
+        if (state.teamResults.isNotEmpty() || state.error != null) {
+            TextButton(enabled = !busy, onClick = { attempt++ }) { Text("Refresh review") }
+        }
         if (rosters.isEmpty()) {
             Text(
                 "No teams yet. Create a team from the Quick Shelf to share here.",
@@ -512,7 +573,7 @@ private fun TeamsDestination(
                     selfUserId = selfUserId,
                     selection = state.teamSelections[roster.id] ?: TeamShareSelection(),
                     expanded = roster.id in state.expandedTeamIds,
-                    enabled = !busy,
+                    enabled = !busy && TeamDispatchLogic.nonSelfMembers(roster, selfUserId).isNotEmpty(),
                     onToggleExpanded = { state.toggleTeamExpanded(roster.id) },
                     onToggleWholeTeam = { state.toggleWholeTeam(roster.id) },
                     onToggleMember = { userId -> state.toggleTeamMember(roster.id, userId) }
@@ -532,16 +593,15 @@ private fun TeamsDestination(
             color = if (recipientCount > 0) colors.accent.fg else colors.text.secondary
         )
 
-        OutlinedTextField(
-            value = state.teamMessage,
-            onValueChange = { state.teamMessage = it },
-            label = { Text("Message (optional)") },
-            minLines = 2,
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth()
+        ShareTextField(
+            text = state.teamMessage,
+            onChange = { state.teamMessage = it },
+            label = "Message (optional)",
+            enabled = !busy
         )
 
         Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -556,9 +616,25 @@ private fun TeamsDestination(
             }
         }
 
+        if (ready.warnings.isNotEmpty()) {
+            Text("6-Layer Shield review", style = MaterialTheme.typography.titleSmall)
+            ready.warnings.forEach { Text(it, color = colors.status.warning.fg) }
+            FilterChip(
+                selected = acknowledged,
+                enabled = !busy && recipientCount > 0,
+                onClick = { approvedTargets = if (acknowledged) null else state.teamSelections },
+                label = { Text(if (acknowledged) "Reviewed for these recipients" else "I understand and approve sharing") }
+            )
+        }
+        val targetsValid = ready.validTargets(state.teamSelections)
+        if (!targetsValid) {
+            Text("Recipient list changed. Review your selection.", color = colors.status.warning.fg)
+            TextButton(enabled = !busy, onClick = { state.teamSelections = emptyMap() }) { Text("Clear selection") }
+        }
         Button(
-            onClick = onSend,
-            enabled = !busy && recipientCount > 0,
+            onClick = { session.send(itemIds, ready, approvedTargets) },
+            enabled = !busy && recipientCount > 0 && targetsValid &&
+                ShareSheetLogic.messageFits(state.teamMessage) && (ready.warnings.isEmpty() || acknowledged),
             modifier = Modifier.fillMaxWidth()
         ) {
             if (busy) {
@@ -589,7 +665,7 @@ private fun TeamShareRow(
     onToggleMember: (String) -> Unit
 ) {
     val colors = LocalUniSyncColors.current
-    val members = roster.members.filter { it.id != selfUserId }
+    val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

@@ -1,8 +1,11 @@
 package org.unisync.android.ui.state
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 
 /** PRO-86 Wave 2 — drag-triggered Drop & Queue targets. */
 enum class DropTargetKind { DEVICE, PASTE_QUEUE }
@@ -38,8 +41,26 @@ object ClipDropLogic {
 class ClipDropState {
     var selectedIds by mutableStateOf(setOf<String>())
         private set
-    var dragging by mutableStateOf(false)
+    var selectionArmed by mutableStateOf(false)
+    private val bounds = mutableStateMapOf<DropTarget, Rect>()
+    var pointer by mutableStateOf<Offset?>(null)
         private set
+    val dragging: Boolean get() = pointer != null
+    val hovered: DropTarget? get() {
+        val point = pointer ?: return null
+        return bounds.entries.firstOrNull { (target, rect) ->
+            ClipDropLogic.acceptsDrop(target) && rect.contains(point)
+        }?.key
+    }
+
+    fun register(target: DropTarget, rect: Rect) {
+        bounds[target] = rect
+    }
+
+    fun unregister(target: DropTarget) {
+        bounds.remove(target)
+    }
+
     /** Device target awaiting the user's send confirmation. */
     var pendingConfirm by mutableStateOf<DropTarget?>(null)
 
@@ -55,16 +76,23 @@ class ClipDropState {
 
     fun clear() {
         selectedIds = emptySet()
+        selectionArmed = false
+        endDrag()
     }
 
-    fun beginDrag(): Boolean {
-        val can = ClipDropLogic.canDrag(selectedIds)
-        dragging = can
-        return can
+    fun beginDrag(position: Offset = Offset.Zero): Boolean {
+        if (dragging || !ClipDropLogic.canDrag(selectedIds)) return false
+        pointer = position
+        return true
+    }
+
+    fun moveDrag(position: Offset) {
+        if (dragging) pointer = position
     }
 
     fun endDrag() {
-        dragging = false
+        pointer = null
+        bounds.clear()
     }
 
     fun requestSendToDevice(target: DropTarget) {

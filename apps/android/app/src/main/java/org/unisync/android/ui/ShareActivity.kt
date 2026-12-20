@@ -76,7 +76,8 @@ class ShareActivity : ComponentActivity() {
                 val status by UniSyncBridge.status.collectAsState()
                 val repository = remember { ShareSheetRepository() }
 
-                LaunchedEffect(Unit) {
+                LaunchedEffect(outcome) {
+                    if (outcome?.result != CaptureResult.CAPTURED) return@LaunchedEffect
                     withContext(Dispatchers.IO) { runCatching { UniSyncBridge.getStatus() } }
                 }
 
@@ -87,7 +88,7 @@ class ShareActivity : ComponentActivity() {
                         ShareBottomSheet(
                             title = current.title,
                             preview = current.preview,
-                            itemIds = listOf(current.details.itemId),
+                            item = current.details.item,
                             captureTicket = current.details.ticket,
                             peers = status?.peers.orEmpty(),
                             repository = repository,
@@ -156,7 +157,7 @@ internal class ShareCaptureModel : ViewModel() {
                 outcome.value = ShareCaptureOutcome(CaptureResult.FAILED, null, "", "")
                 return@launch
             }
-            val (title, preview) = describePayload(context, payload)
+            val (title, preview) = withContext(Dispatchers.IO) { describePayload(context, payload) }
             if (payload.sensitive) {
                 outcome.value = ShareCaptureOutcome(CaptureResult.SKIPPED, null, title, preview)
                 return@launch
@@ -179,10 +180,7 @@ internal class ShareCaptureModel : ViewModel() {
                 showShareProgressNotification(context, payload.attachments.size)
             }
             try {
-                val result = ClipboardCapture.capture(context, payload, "Android Share")
-                val details = if (result == CaptureResult.CAPTURED) {
-                    ClipboardCapture.consumeLastShareCapture()
-                } else null
+                val (result, details) = ClipboardCapture.captureForShare(context, payload)
                 outcome.value = ShareCaptureOutcome(result, details, title, preview)
             } finally {
                 cancelShareProgressNotification(context)

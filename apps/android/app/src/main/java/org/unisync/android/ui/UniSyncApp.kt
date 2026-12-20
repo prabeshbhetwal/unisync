@@ -39,7 +39,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,6 +76,7 @@ import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.ClipDragGhost
 import org.unisync.android.ui.components.DockTab
 import org.unisync.android.ui.components.DropTargetsDock
 import org.unisync.android.ui.components.E2eeStatusChip
@@ -155,7 +155,6 @@ internal fun dockTabFor(tab: AppTab, filter: ClipFilter): DockTab? = when (tab) 
 @Composable
 fun UniSyncApp(
     prefs: UniSyncPrefsState,
-    widthSizeClass: WindowWidthSizeClass = WindowWidthSizeClass.Compact,
     profileReady: Boolean = true,
     requestedTab: String? = null,
     onConsumeRequestedTab: () -> Unit = {},
@@ -232,7 +231,6 @@ fun UniSyncApp(
                     tabOrdinal = AppTab.CLIPBOARD.ordinal
                     workspaceRequest = WorkspacePage.MEMBERS
                 },
-                widthSizeClass = widthSizeClass,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
                 openCodesRequested = openCodesRequested,
@@ -249,7 +247,6 @@ private fun MainScaffold(
     workspaceRequest: WorkspacePage?,
     consumeWorkspaceRequest: () -> Unit,
     openTeamsMembers: () -> Unit,
-    widthSizeClass: WindowWidthSizeClass,
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
@@ -760,6 +757,25 @@ private fun MainScaffold(
                 }
             }
         },
+        // Scaffold measures this slot for every tab, detail page and snackbar.
+        bottomBar = {
+            Box(
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+                    .padding(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (dropState.dragging) {
+                    DropTargetsDock(targets = dropTargets, dropState = dropState)
+                } else {
+                    FloatingDock(
+                        selected = dockTab,
+                        onSelect = ::onDockSelected,
+                        onOpenShelf = { showShelf = true },
+                        shelfBadge = summary.inbox + summary.requests
+                    )
+                }
+            }
+        },
         snackbarHost = {
             SnackbarHost(snackbar) { data ->
                 Snackbar(
@@ -820,6 +836,7 @@ private fun MainScaffold(
                             activeSpace = summary.space,
                             listState = clipboardListState,
                             dropState = dropState,
+                            onDrop = ::onDropTarget,
                             edgeTimelineSide = prefs.edgeTimelineSide
                         )
                         AppTab.SEND -> SendFilesScreen(
@@ -860,32 +877,19 @@ private fun MainScaffold(
                 }
             }
 
-            // Floating frosted dock; while dragging a selection it morphs into Drop & Queue targets.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 12.dp)
-            ) {
-                if (dropState.dragging) {
-                    DropTargetsDock(
-                        targets = dropTargets,
-                        onDrop = ::onDropTarget,
-                        onDragSessionEnd = { dropState.endDrag() }
-                    )
-                } else {
-                    FloatingDock(
-                        selected = dockTab,
-                        onSelect = ::onDockSelected,
-                        onOpenShelf = { showShelf = true },
-                        shelfBadge = summary.inbox + summary.requests
-                    )
-                }
-            }
+            if (dropState.dragging) ClipDragGhost(dropState)
 
             if (showShelf) {
+                // Query all pins in the active space, independent of feed search, lens and peer.
+                val pins = remember(summary.space, status?.deviceId, stateVersion) {
+                    ClipboardHistory("", ClipFilter.PINNED, null)
+                }
+                LaunchedEffect(pins) {
+                    pins.load()
+                    while (pins.hasMore && !pins.failed) pins.load(append = true)
+                }
                 QuickShelfSheet(
-                    pinnedItems = visibleItems.filter { it.isPinned },
+                    pinnedItems = pins.visibleItems(nowMs).filter { it.isPinned && it.id !in pending },
                     summary = summary,
                     actions = actions,
                     onOpenPage = { target ->
@@ -895,6 +899,8 @@ private fun MainScaffold(
                     },
                     onOpenCircle = {
                         showShelf = false
+                        page = null
+                        sourceId = null
                         onTabChange(AppTab.CIRCLE)
                     },
                     onDismiss = { showShelf = false }

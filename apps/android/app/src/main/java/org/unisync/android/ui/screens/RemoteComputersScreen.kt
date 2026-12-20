@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -25,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,8 +65,8 @@ internal class RemoteRepository(
 /**
  * PRO-86 Wave 2 — opt-in paired computers. Lists paired personal Mac/Windows/Linux
  * computers; tapping one opens its OS-specific remote settings. Controls are editable
- * ONLY for granted scopes; local-only statuses are strictly read-only; offline computers
- * show truthful last-known state behind an offline banner.
+ * ONLY for granted scopes; local-only statuses are strictly read-only; offline responses
+ * disable all controls until a fresh grant is confirmed.
  */
 @Composable
 internal fun RemoteComputersScreen(
@@ -160,43 +160,41 @@ private fun RemoteComputerDetail(
 ) {
     val c = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
-    var snapshot by remember(host.deviceId) { mutableStateOf(host.snapshot) }
-    var busy by remember { mutableStateOf(false) }
-    var banner by remember(host.deviceId) { mutableStateOf<String?>(null) }
+    var response by remember(host.deviceId) { mutableStateOf<RemoteChangeResponse?>(null) }
+    var busy by remember(host.deviceId) { mutableStateOf(false) }
 
-    fun refresh() {
-        scope.launch {
-            runCatching { repository.fetchHost(host.deviceId) }
-                .onSuccess { response -> response.snapshot?.let { snapshot = it } }
-        }
-    }
-
-    fun send(change: JSONObject) {
-        if (busy) return
+    fun request(change: JSONObject? = null) {
+        if (busy || (change != null && RemoteComputersLogic.controls(response) == null)) return
         busy = true
-        banner = null
         scope.launch {
-            runCatching { repository.requestChange(change) }
-                .onSuccess { response ->
-                    // Only `confirmed` with a fresh snapshot confirms a change.
-                    if (RemoteComputersLogic.isConfirmed(response)) {
-                        snapshot = response.snapshot
-                        onMessage(RemoteComputersLogic.statusMessage(response))
-                    } else {
-                        banner = RemoteComputersLogic.statusMessage(response)
-                        response.snapshot?.let { snapshot = it }
-                        refresh() // refresh before retrying an ambiguous change
-                    }
+            try {
+                val result = if (change == null) {
+                    repository.fetchHost(host.deviceId)
+                } else {
+                    repository.requestChange(change)
                 }
-                .onFailure { banner = it.message ?: "Change failed" }
-            busy = false
+                response = result
+                if (change != null && RemoteComputersLogic.isConfirmed(result)) {
+                    onMessage(RemoteComputersLogic.statusMessage(result))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                response = RemoteChangeResponse(
+                    null, host.deviceId, null,
+                    e.message ?: "Could not reach the computer", RemoteChangeStatus.ERROR
+                )
+            } finally {
+                busy = false
+            }
         }
     }
 
-    LaunchedEffect(host.deviceId) { refresh() }
+    LaunchedEffect(host.deviceId) { request() }
 
-    val snap = snapshot
-    val online = snap?.online ?: host.online
+    // A cached offline snapshot or a previous grant is never authority for a new change.
+    val current = response
+    val snap = RemoteComputersLogic.controls(current)
     val platform = snap?.platform ?: host.platform
 
     Column(
@@ -221,27 +219,12 @@ private fun RemoteComputerDetail(
             color = c.text.primary
         )
 
-        if (!online) {
+        if (snap == null) {
             UniSyncCard(containerColor = c.surface.recess, borderColor = c.border.subtle) {
-                Text(
-                    "Offline — showing last known state. Controls are read-only until the computer reconnects.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.text.secondary
-                )
-            }
-        }
-        banner?.let {
-            UniSyncCard(containerColor = c.surface.recess, borderColor = c.border.subtle) {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = c.status.warning.fg)
-            }
-        }
-        if (snap != null && !snap.authorized) {
-            UniSyncCard(containerColor = c.surface.recess, borderColor = c.border.subtle) {
-                Text(
-                    "This phone has no grant from the computer. Grant access on the computer to enable controls.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.text.secondary
-                )
+                val message = if (busy || current == null) "Checking access…"
+                    else RemoteComputersLogic.statusMessage(current)
+                Text(message, style = MaterialTheme.typography.bodySmall, color = c.status.warning.fg)
+                TextButton(enabled = !busy, onClick = { request() }) { Text("Refresh") }
             }
         }
 
@@ -261,7 +244,7 @@ private fun RemoteComputerDetail(
                         checked = startup == true,
                         enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.STARTUP) && startup != null && !busy,
                         onCheckedChange = { value ->
-                            send(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_startup", value))
+                            request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_startup", value))
                         }
                     )
                 }
@@ -282,7 +265,7 @@ private fun RemoteComputerDetail(
                         checked = workSafe == true,
                         enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.WORK_SAFE) && workSafe != null && !busy,
                         onCheckedChange = { value ->
-                            send(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_work_safe", value))
+                            request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_work_safe", value))
                         }
                     )
                 }
@@ -303,7 +286,7 @@ private fun RemoteComputerDetail(
                         checked = autoSync == true,
                         enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.SYNC_POLICY) && autoSync != null && !busy,
                         onCheckedChange = { value ->
-                            send(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_auto_sync", value))
+                            request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_auto_sync", value))
                         }
                     )
                 }
@@ -318,7 +301,7 @@ private fun RemoteComputerDetail(
                     presets = snap.availableHotkeyPresets,
                     enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.HOTKEYS) && !busy,
                     onSelect = { preset ->
-                        send(RemoteComputersLogic.buildHotkeyChange(host.deviceId, preset))
+                        request(RemoteComputersLogic.buildHotkeyChange(host.deviceId, preset))
                     }
                 )
             }
@@ -331,9 +314,7 @@ private fun RemoteComputerDetail(
                     mode = snap.incomingMode,
                     enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.SYNC_POLICY) && !busy,
                     onSelect = { mode ->
-                        // Zero bytes with off/text_only; the upper endpoint means unlimited.
-                        val bytes = if (mode == IncomingMode.SIZE_LIMIT) snap.limitBytes ?: 9007199254740991L else 0L
-                        send(RemoteComputersLogic.buildIncomingPolicyChange(host.deviceId, mode, bytes))
+                        request(RemoteComputersLogic.buildIncomingPolicyChange(host.deviceId, mode, snap.limitBytes))
                     }
                 )
             }
@@ -343,19 +324,19 @@ private fun RemoteComputerDetail(
         if (RemoteComputersLogic.localOnlyVisible(snap) && snap != null) {
             SettingsGroup("On this computer", UniSyncIcons.Computer) {
                 if (RemoteComputersLogic.displaySessionVisible(snap)) {
-                    val session = snap.displaySession
-                    if (session != null && session != "native" && session != "unknown") {
+                    val session = RemoteComputersLogic.displaySessionLabel(snap.displaySession)
+                    if (session != null) {
                         SettingRow(
                             title = "Display session",
                             trailing = {
                                 UniSyncPill(
-                                    text = if (session == "wayland") "Wayland" else "X11",
+                                    text = session,
                                     style = PillStyle.INFO,
                                     uppercase = false
                                 )
                             }
                         )
-                        SettingsDivider()
+                        if (snap.localOnlyStatuses.isNotEmpty()) SettingsDivider()
                     }
                 }
                 val chip = platform?.chipLabel ?: "On computer"
