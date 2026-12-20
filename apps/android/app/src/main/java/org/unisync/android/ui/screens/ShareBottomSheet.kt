@@ -277,6 +277,7 @@ private fun SharePayload(
                         onClick = {
                             state.destination = destination
                             state.error = null
+                            state.notice = null
                         },
                         label = { Text(destination.label) },
                         colors = FilterChipDefaults.filterChipColors(
@@ -289,6 +290,8 @@ private fun SharePayload(
 
             state.error?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = colors.status.danger.fg)
+            } ?: state.notice?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
             }
 
             when (state.destination) {

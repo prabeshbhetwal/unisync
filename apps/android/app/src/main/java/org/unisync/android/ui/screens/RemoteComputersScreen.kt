@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,6 +17,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,15 +79,22 @@ internal fun RemoteComputersScreen(
     val c = UniSyncTheme.colors
     var hosts by remember { mutableStateOf<List<RemoteHost>?>(null) }
     var loadFailed by remember { mutableStateOf(false) }
+    var loadAttempt by remember { mutableIntStateOf(0) }
     var selectedId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        runCatching { repository.listHosts() }
-            .onSuccess { hosts = it }
-            .onFailure { loadFailed = true }
+    LaunchedEffect(repository, loadAttempt) {
+        loadFailed = false
+        try {
+            hosts = repository.listHosts()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            loadFailed = true
+        }
     }
 
     val selected = hosts.orEmpty().firstOrNull { it.deviceId == selectedId }
+    BackHandler(enabled = selected != null) { selectedId = null }
     if (selected != null) {
         RemoteComputerDetail(
             host = selected,
@@ -111,11 +120,14 @@ internal fun RemoteComputersScreen(
             color = c.text.secondary
         )
         when {
-            loadFailed -> Text(
-                "Could not load paired computers.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = c.status.danger.fg
-            )
+            loadFailed -> {
+                Text(
+                    "Could not load paired computers.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.status.danger.fg
+                )
+                TextButton(onClick = { loadAttempt++ }) { Text("Retry") }
+            }
             hosts == null -> Text(
                 "Loading…",
                 style = MaterialTheme.typography.bodyMedium,

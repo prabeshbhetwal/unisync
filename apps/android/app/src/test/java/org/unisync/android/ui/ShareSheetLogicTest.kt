@@ -315,7 +315,7 @@ class ShareSheetLogicTest {
     @Test
     fun `review requires every version, a verified identity and completed OCR`() {
         val clip = JSONObject().put("id", "clip").put("space_id", "personal")
-        val data = JSONObject().put("clips", JSONArray().put(clip))
+        val data = JSONObject().put("spaces_enabled", true).put("clips", JSONArray().put(clip))
         val verdict = JSONObject().put("item_id", "clip").put("excluded_by_default", true)
             .put("findings", JSONArray().put(JSONObject().put("rule_id", "PersonalSpaceGuard")
                 .put("layer", 6).put("label", "Personal Space")))
@@ -333,7 +333,7 @@ class ShareSheetLogicTest {
         verdict.put("pending_ocr_advisory", false)
         val ready = review()
         assertFalse(ready.validTargets(mapOf(teamAId to TeamShareSelection(userIds = setOf(selfUserId)))))
-        assertTrue(ready.warnings.any { "Personal Space" in it })
+        assertTrue("This shares a Personal Space clip with a team." in ready.warnings)
         assertEquals(setOf("clip"), ready.overrideIds)
         val args = ShareSheetLogic.buildSendMultiTeamRequest(
             mapOf(teamAId to TeamShareSelection(allMembers = true)), listOf("clip"),
@@ -343,6 +343,25 @@ class ShareSheetLogicTest {
         assertFalse(args.has("overridden_secret_item_ids"))
         assertEquals("clip", args.getJSONArray("team_targets").getJSONObject(0)
             .getJSONArray("overridden_secret_item_ids").getString(0))
+    }
+
+    @Test
+    fun `clean personal clip has no Shield warnings when Spaces is disabled`() {
+        val clip = JSONObject().put("id", "clip").put("space_id", "personal").put("review_version", "a".repeat(64))
+        val clips = TeamDispatchWireCodec.parseClipsResponse(
+            JSONObject().put("spaces_enabled", false).put("local_user_id", selfUserId)
+                .put("clips", JSONArray().put(clip))
+        )
+        val screen = TeamDispatchWireCodec.parseScreenResponse(
+            JSONObject().put("spaces_enabled", false)
+                .put("verdicts", JSONArray().put(JSONObject().put("item_id", "clip")))
+        )
+        val review = ShareSheetLogic.review(listOf("clip"), clips, screen, rosters)
+        assertTrue(review.warnings.isEmpty())
+        assertTrue(review.overrideIds.isEmpty())
+
+        val screenOnly = ShareSheetLogic.review(listOf("clip"), clips, screen.copy(spacesEnabled = true), rosters)
+        assertEquals(listOf("This shares a Personal Space clip with a team."), screenOnly.warnings)
     }
 
     @Test
@@ -359,10 +378,14 @@ class ShareSheetLogicTest {
             assertEquals("u", draft.pendingUndoId)
             assertNull(draft.error)
             assertFalse(draft.accept(MultiTeamSubmission("cancelled", "u", emptyList())))
+            assertNull(draft.error)
+            assertEquals("Team send cancelled", draft.notice)
             assertNull(draft.pendingUndoId)
             assertFalse(draft.busy)
             assertEquals("Keep me", draft.teamMessage)
             assertTrue(draft.teamSelections.getValue(teamAId).allMembers)
+            draft.beginSend()
+            assertNull(draft.notice)
         }
     }
 

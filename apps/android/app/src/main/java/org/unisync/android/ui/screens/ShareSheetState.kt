@@ -94,7 +94,7 @@ internal object ShareSheetLogic {
             check(screen.pendingOcrCount == 0 && clip.ocrStatus != ClipOcrStatus.PENDING && !verdict.pendingOcrAdvisory) {
                 "OCR is still scanning. Review again after scanning finishes."
             }
-            if (clip.spaceId == DispatchTargetSpace.PERSONAL) {
+            if ((clips.spacesEnabled || screen.spacesEnabled) && clip.spaceId == DispatchTargetSpace.PERSONAL) {
                 warnings += "This shares a Personal Space clip with a team."
             }
             verdict.findings.forEach { finding ->
@@ -271,6 +271,7 @@ internal class ShareDraftState {
 
     var busy by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
+    var notice by mutableStateOf<String?>(null)
     var pendingUndoId by mutableStateOf<String?>(null)
         private set
     var undoing by mutableStateOf(false)
@@ -282,6 +283,7 @@ internal class ShareDraftState {
     fun beginSend() {
         busy = true
         error = null
+        notice = null
         undoClosed = false
         teamResults = emptyList()
     }
@@ -290,6 +292,7 @@ internal class ShareDraftState {
         pendingUndoId = null
         busy = false
         error = message
+        notice = null
         undoClosed = false
     }
 
@@ -307,7 +310,8 @@ internal class ShareDraftState {
             return false
         }
         if (submission.isCancelled) {
-            stop("Team send cancelled")
+            stop(null)
+            notice = ShareSheetLogic.completionSummary(submission)
             return false
         }
         if (!submission.isComplete) {

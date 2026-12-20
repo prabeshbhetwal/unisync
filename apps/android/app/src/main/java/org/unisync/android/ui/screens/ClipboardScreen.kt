@@ -82,6 +82,7 @@ import org.unisync.android.ui.state.DropTarget
 import org.unisync.android.ui.state.buildPeerDeliveryBreakdown
 import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.isToday
+import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.theme.EdgeTimelineSide
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncSpacing
@@ -482,7 +483,10 @@ fun ClipboardScreen(
                 actions.copyAsPlainText(detailItem)
                 detailId = null
             },
-            onShare = { shareSheetItem = detailItem },
+            onShare = {
+                detailId = null
+                shareSheetItem = detailItem
+            },
             onOpen = { actions.open(detailItem) },
             onSave = { actions.save(detailItem) },
             onTogglePin = { actions.togglePin(detailItem) },
@@ -539,10 +543,11 @@ fun ClipboardScreen(
     }
 
     shareSheetItem?.let { item ->
+        val maskedCode = item.otpInfo?.takeIf { otpConfig.maskByDefault }?.let { maskOtpCode(it.code) }
         ShareBottomSheet(
-            title = item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
+            title = maskedCode ?: item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
                 ?: item.fileName?.takeIf { it.isNotBlank() } ?: "Clip",
-            preview = item.previewText,
+            preview = maskedCode ?: item.previewText,
             item = item,
             captureTicket = null,
             peers = peers,

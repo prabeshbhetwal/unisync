@@ -65,7 +65,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import org.unisync.android.clipboard.LocalAttachment
 import org.unisync.android.clipboard.saveAttachment
@@ -88,10 +87,12 @@ import org.unisync.android.ui.screens.CaptureScreen
 import org.unisync.android.ui.screens.CircleScreen
 import org.unisync.android.ui.screens.ClipboardHistory
 import org.unisync.android.ui.screens.ClipboardScreen
+import org.unisync.android.ui.screens.CopiedStackCodec
 import org.unisync.android.ui.screens.OnboardingScreen
 import org.unisync.android.ui.screens.SendFilesScreen
 import org.unisync.android.ui.screens.SettingsScreen
 import org.unisync.android.ui.screens.SOFTWARE_UPDATES_INDEX
+import org.unisync.android.ui.screens.StackOps
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipDropState
 import org.unisync.android.ui.state.ClipFilter
@@ -448,20 +449,19 @@ private fun MainScaffold(
                 val ids = dropState.selectedIds.toList()
                 if (ids.isEmpty()) return
                 scope.launch {
-                    val loaded = withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         runCatching {
-                            UniSyncBridge.workspace(
-                                "stack.load",
-                                JSONObject()
-                                    .put("clip_ids", JSONArray(ids))
-                                    .put("replace", false)
-                            ).optInt("loaded", 0)
-                        }.getOrDefault(0)
+                            val args = CopiedStackCodec.encodeLoadArgs(ids, replace = false)
+                            CopiedStackCodec.parseLoadResponse(UniSyncBridge.workspace(StackOps.LOAD, args))
+                        }.getOrNull()
                     }
+                    val loaded = result?.loaded ?: 0
                     if (loaded > 0) {
                         actions.confirmFeedback()
                         dropState.clear()
                         actions.message(if (loaded == 1) "Queued 1 clip in the Paste Queue" else "Queued $loaded clips in the Paste Queue")
+                    } else if (loaded == 0 && (result?.skippedDuplicates ?: 0) > 0) {
+                        actions.message("Already in Paste Queue")
                     } else {
                         actions.rejectFeedback()
                         actions.message("Couldn't queue these clips")
@@ -881,10 +881,10 @@ private fun MainScaffold(
 
             if (showShelf) {
                 // Query all pins in the active space, independent of feed search, lens and peer.
-                val pins = remember(summary.space, status?.deviceId, stateVersion) {
+                val pins = remember(summary.space, status?.deviceId) {
                     ClipboardHistory("", ClipFilter.PINNED, null)
                 }
-                LaunchedEffect(pins) {
+                LaunchedEffect(pins, stateVersion) {
                     pins.load()
                     while (pins.hasMore && !pins.failed) pins.load(append = true)
                 }

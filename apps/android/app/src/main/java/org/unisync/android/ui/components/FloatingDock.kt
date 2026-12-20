@@ -331,15 +331,16 @@ fun DropTargetsDock(
 internal fun ClipDragGhost(dropState: ClipDropState) {
     val c = UniSyncTheme.colors
     val count = dropState.selectedIds.size
-    var origin by remember { mutableStateOf(Offset.Zero) }
+    var origin by remember { mutableStateOf<Offset?>(null) }
     Box(Modifier.onGloballyPositioned { origin = it.positionInRoot() }) {
+        val measuredOrigin = origin ?: return@Box
         Text(
             text = if (count == 1) "1 clip" else "$count clips",
             style = MaterialTheme.typography.labelLarge,
             color = c.accent.onSolid,
             modifier = Modifier
                 .absoluteOffset {
-                    val point = (dropState.pointer ?: origin) - origin
+                    val point = (dropState.pointer ?: measuredOrigin) - measuredOrigin
                     IntOffset(point.x.roundToInt() - 32.dp.roundToPx(), point.y.roundToInt() - 64.dp.roundToPx())
                 }
                 .clip(CircleShape)
