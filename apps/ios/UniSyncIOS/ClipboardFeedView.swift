@@ -114,6 +114,7 @@ struct ClipboardFeedView: View {
                     do { try await Task.sleep(until: motion + .seconds(1), clock: .continuous) } catch { return }
                     guard timeline.lastMotion == motion else { return }
                     timelineVisible = timeline.visible(at: .now)
+                    if !scrubbing { scrubDate = nil }
                 }
                 .overlay(alignment: .bottom) {
                     if let drag { dropTargets(drag) }
@@ -156,6 +157,7 @@ struct ClipboardFeedView: View {
                         }
                     }
                 }
+                .tint(appearance.accent.fg(for: effectiveScheme))
                 .presentationDetents([.medium, .large])
             }
             .searchable(text: $store.query, prompt: "Search \(store.filter.title.lowercased())")
@@ -239,6 +241,7 @@ struct ClipboardFeedView: View {
             }
             .sheet(item: $shareItem) { item in
                 NavigationStack { ShareSheetView(ids: [item.id]) }
+                    .tint(appearance.accent.fg(for: effectiveScheme))
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -312,6 +315,7 @@ struct ClipboardFeedView: View {
                     } else {
                         InlineStreamRow(
                             item: item,
+                            maskCode: selecting && store.otpConfig.maskByDefault,
                             isExpanded: !selecting && expandedItemID == item.id,
                             selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
                             receiptState: store.deliveryReceiptState(for: item),
@@ -415,7 +419,7 @@ struct ClipboardFeedView: View {
                             MasonryClipTile(
                                 item: item,
                                 selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
-                                maskedOtp: store.isOtpMasked(item),
+                                maskedOtp: (selecting && store.otpConfig.maskByDefault) || store.isOtpMasked(item),
                                 receiptState: store.deliveryReceiptState(for: item),
                                 receiptEntries: store.peerReceiptBreakdown(for: item),
                                 isDownloading: store.downloadingItemIDs.contains(item.id),
@@ -694,13 +698,18 @@ struct ClipboardFeedView: View {
         timelineVisible = true
     }
 
+    private func isTimelineScrub(_ gesture: DragGesture.Value) -> Bool {
+        timelineEnabled && timelineVisible && railFrame.contains(gesture.startLocation)
+            && abs(gesture.translation.height) > abs(gesture.translation.width)
+    }
+
     private func timelineDrag(_ proxy: ScrollViewProxy) -> some Gesture {
         DragGesture(minimumDistance: 5, coordinateSpace: .global)
             .updating($scrubbing) { gesture, state, _ in
-                state = timelineEnabled && timelineVisible && railFrame.contains(gesture.startLocation)
+                state = isTimelineScrub(gesture)
             }
             .onChanged { gesture in
-                guard timelineEnabled, timelineVisible, railFrame.contains(gesture.startLocation) else { return }
+                guard isTimelineScrub(gesture) else { return }
                 let clips = store.filtered
                 let fraction = (gesture.location.y - railFrame.minY) / railFrame.height
                 guard let index = EdgeTimelineState.index(fraction: fraction, count: clips.count) else { return }
@@ -1026,6 +1035,7 @@ struct ClipboardFeedView: View {
 
 struct InlineStreamRow: View {
     let item: PasteItem
+    let maskCode: Bool
     let isExpanded: Bool
     var selection: Int? = nil
     let receiptState: DeliveryReceiptState
@@ -1062,6 +1072,7 @@ struct InlineStreamRow: View {
     }
 
     private var rowDisplayTitle: String {
+        if maskCode, let otp = item.otpInfo { return otp.maskedDisplayCode }
         if item.type == .file { return item.fileName ?? item.text }
         if item.type == .image {
             let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -54,6 +54,26 @@ final class MobileOverhaulTests: XCTestCase {
         XCTAssertEqual(draft.recipientCount, 2)
     }
 
+    func testRefreshPrunesUnavailableRecipientsWithoutAddingNewMembers() throws {
+        var draft = MultiTeamShareState(destination: .teams)
+        draft.expanded = ["removed", "changed"]
+        draft.toggleWhole(team("removed"))
+        draft.toggleWhole(team("changed", count: 1))
+        draft.toggleWhole(team("unchanged"))
+        draft.toggle("p0", in: team("partial"))
+        draft.toggle("p2", in: team("partial"))
+        draft.toggle("p2", in: team("empty"))
+        let current = [team("changed"), team("unchanged"), team("partial", count: 2), team("empty", count: 1)]
+        draft.prune(against: current)
+        XCTAssertEqual(draft.expanded, ["changed"])
+        XCTAssertEqual(draft.selected, ["changed": ["p0"], "unchanged": ["p0", "p1", "p2"], "partial": ["p0"]])
+        XCTAssertEqual(draft.wholeTeams, ["unchanged"])
+        XCTAssertNoThrow(try draft.dispatchArguments(teams: current, ids: ["i"], versions: ["i": "v"]))
+        draft.prune(against: [])
+        XCTAssertTrue(draft.selected.isEmpty)
+        XCTAssertTrue(draft.wholeTeams.isEmpty)
+    }
+
     func testRejectUnreviewedMissingOrChangedSelections() {
         let a = team("a")
         var draft = MultiTeamShareState(destination: .teams)
@@ -141,6 +161,7 @@ final class MobileOverhaulTests: XCTestCase {
                 ["id": "p0", "name": "Remote", "isSelf": false]
             ]]
         ]]
+        let (polls, signal) = AsyncStream.makeStream(of: Void.self)
         var calls: [String] = []
         let delivery = MultiTeamDelivery { operation, args in
             calls.append(operation)
@@ -154,6 +175,7 @@ final class MobileOverhaulTests: XCTestCase {
                 XCTAssertEqual(args["review_versions"] as? [String: String], ["i": "version1"])
                 return ["state": "pending", "undo_id": "ticket"]
             case "dispatch.multiTeamResult":
+                signal.yield(())
                 XCTAssertEqual(args as? [String: String], ["undo_id": "ticket"])
                 return ["state": "pending", "undo_id": "ticket"]
             case "dispatch.undoMultiTeam":
@@ -165,11 +187,13 @@ final class MobileOverhaulTests: XCTestCase {
         let versions = try await delivery.review(["i"])
         var draft = MultiTeamShareState(destination: .teams)
         draft.toggleWhole(team("a", count: 1))
-        let task = Task { try await delivery.send(draft, ids: ["i"], versions: versions) }
-        defer { task.cancel() }
-        for _ in 0..<100 where !calls.contains("dispatch.multiTeamResult") {
-            try await Task.sleep(for: .milliseconds(20))
+        let task = Task {
+            defer { signal.finish() }
+            return try await delivery.send(draft, ids: ["i"], versions: versions)
         }
+        defer { task.cancel() }
+        var iterator = polls.makeAsyncIterator()
+        guard await iterator.next() != nil else { return XCTFail("Send ended before polling") }
         XCTAssertTrue(delivery.undoAvailable)
         delivery.undo()
         delivery.undo()
@@ -264,6 +288,14 @@ final class MobileOverhaulTests: XCTestCase {
         }
         XCTAssertFalse(ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: maxBytes + 1).isValid)
         XCTAssertTrue(ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: maxBytes).isUnlimited)
+    }
+
+    func testOmittedDisplaySessionKeepsSnapshotReadable() throws {
+        var state = snapshot()
+        state.removeValue(forKey: "display_session")
+        let decoded = try XCTUnwrap(host(state).validSnapshot)
+        XCTAssertNil(decoded.display_session)
+        XCTAssertEqual(decoded.host_name, "Desk")
     }
 
     func testUnknownPlatformsAndSessionsKeepTheDirectoryReadable() throws {
@@ -414,7 +446,7 @@ final class MobileOverhaulTests: XCTestCase {
         }
     }
 
-    func testPaletteMeetsAAOnBothSurfacesAndAllAccents() {
+    private func ratio(_ lhs: Color, _ rhs: Color) -> Double {
         func luminance(_ color: Color) -> Double {
             let rgb = color.resolve(in: EnvironmentValues())
             func linear(_ component: Float) -> Double {
@@ -423,10 +455,21 @@ final class MobileOverhaulTests: XCTestCase {
             }
             return 0.2126 * linear(rgb.red) + 0.7152 * linear(rgb.green) + 0.0722 * linear(rgb.blue)
         }
-        func ratio(_ lhs: Color, _ rhs: Color) -> Double {
-            let a = luminance(lhs), b = luminance(rhs)
-            return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        let a = luminance(lhs), b = luminance(rhs)
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+
+    func testActiveDockPillMeetsAAForEveryAccentAndScheme() {
+        XCTAssertEqual(AccentPalette.allCases.count, 6)
+        for scheme in [ColorScheme.light, .dark] {
+            for accent in AccentPalette.allCases {
+                let pill = accent.activeDockPill(for: scheme)
+                XCTAssertGreaterThanOrEqual(ratio(pill.foreground, pill.background), 4.5, "\(scheme) \(accent)")
+            }
         }
+    }
+
+    func testPaletteMeetsAAOnBothSurfacesAndAllAccents() {
         for scheme in [ColorScheme.light, .dark] {
             for surface in ["surface.raised", "surface.recess"] {
                 XCTAssertGreaterThanOrEqual(ratio(UniSyncTokens.color("text.tertiary", scheme),
@@ -443,7 +486,7 @@ final class MobileOverhaulTests: XCTestCase {
     func testLinuxStatusAndLocalOnlyScopeNeverAuthorisesChanges() throws {
         let computer = try host(snapshot(scopes: ["diagnostics_read", "os_accessibility", "backup_passphrase"]))
         let state = try XCTUnwrap(computer.validSnapshot)
-        XCTAssertEqual(state.display_session.label, "Wayland")
+        XCTAssertEqual(state.display_session?.label, "Wayland")
         XCTAssertEqual(ComputerSnapshot.Session.x11.label, "X11")
         XCTAssertEqual(state.local_only_statuses.first?.enabled, true)
         XCTAssertNil(state.local_only_statuses.last?.enabled)

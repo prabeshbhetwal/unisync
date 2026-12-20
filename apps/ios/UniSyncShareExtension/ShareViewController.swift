@@ -9,6 +9,8 @@ final class ShareViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        NotificationCenter.default.addObserver(self, selector: #selector(hostDidEnterBackground),
+                                               name: .NSExtensionHostDidEnterBackground, object: nil)
         view.backgroundColor = .systemGroupedBackground
         preferredContentSize = CGSize(width: 0, height: 460)
         sheetPresentationController?.detents = [.medium(), .large()]
@@ -36,6 +38,11 @@ final class ShareViewController: UIViewController {
 
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         model.load(extensionItems: items)
+    }
+
+    @objc private func hostDidEnterBackground(_ notification: Notification) {
+        // Covers directory refresh, team sends and the clipboard engine, independent of SwiftUI scenes.
+        if model.isSaving { cancelExtension() }
     }
 
     private func cancelExtension() {
@@ -241,7 +248,10 @@ final class ShareExtensionModel: ObservableObject {
             }
             do {
                 teams = try await withTeamEngine { _, _ in try await ShareTeam.load() }
+                draft.prune(against: teams)
                 teamStatus = nil
+            } catch is CancellationError {
+                teamStatus = "Loading teams timed out. Try refreshing again."
             } catch {
                 teamStatus = "Couldn’t load teams. Wait for UniSync to finish using the shared profile and retry."
             }
@@ -272,6 +282,8 @@ final class ShareExtensionModel: ObservableObject {
                     return try await delivery.send(reviewed, ids: ids, versions: versions, engineDeadline: deadline)
                 }
                 phase = .finished(.teamResult(outcome))
+            } catch is CancellationError {
+                phase = .failed("Sharing timed out. Check Clipboard and team history in UniSync before retrying.")
             } catch {
                 phase = .failed(error.localizedDescription + " Check Clipboard and team history before retrying.")
             }
@@ -570,7 +582,6 @@ private struct ShareExtensionRootView: View {
     let onCancel: () -> Void
     let onFinish: () -> Void
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.scenePhase) private var scenePhase
 
     private var effectiveScheme: ColorScheme {
         appearance.effectiveScheme(for: scheme)
@@ -597,9 +608,6 @@ private struct ShareExtensionRootView: View {
                         }
                     }
                 }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background, model.isSaving, model.draft.destination == .teams { onCancel() }
         }
         .preferredColorScheme(appearance.colorScheme)
         .tint(appearance.accent.solid(for: effectiveScheme))
@@ -709,7 +717,8 @@ private struct ShareExtensionRootView: View {
                         ShareAttachmentRow(item: item, thumbnail: model.thumbnailImage(for: item))
                     }
                     ShareDestinationFields(draft: $model.draft, peers: model.availablePeers,
-                                           teams: model.teams, teamStatus: model.teamStatus, reloadTeams: model.loadTeams)
+                                           teams: model.teams, teamStatus: model.teamStatus,
+                                           reloadingTeams: model.loadingTeams, reloadTeams: model.loadTeams)
                     switch model.draft.destination {
                     case .clipboard:
                         Text("Saved clips follow your personal sync rules. The description stays private.")

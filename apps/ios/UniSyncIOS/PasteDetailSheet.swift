@@ -18,6 +18,7 @@ struct PasteDetailSheet: View {
     @State private var imageBytes: Data?
     @State private var original: UIImage?
     @State private var showingImage = false
+    @State private var sharingWithTeam = false
     @State private var recognition: String?
     @State private var attachments: [URL] = []
     @State private var previewURL: URL?
@@ -124,9 +125,7 @@ struct PasteDetailSheet: View {
                     ClipSpaceControls(itemID: item.id) { dismiss() }
                     Section("Workspace") {
                         SyncClipMenu(itemID: item.id)
-                        NavigationLink("Send to Team") {
-                            ShareSheetView(ids: [item.id], destination: .teams)
-                        }
+                        Button("Send to Team") { sharingWithTeam = true }
                         NavigationLink("Copied Stack") {
                             CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")
                         }
@@ -394,6 +393,10 @@ struct PasteDetailSheet: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("\(item.type.title) details")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $sharingWithTeam) {
+                NavigationStack { ShareSheetView(ids: [item.id], destination: .teams, source: item) }
+                    .tint(appearance.accent.fg(for: effectiveScheme))
+            }
             .toolbar {
                 if hasUnsavedChanges || !store.nativeMode {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

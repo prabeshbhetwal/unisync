@@ -7,6 +7,7 @@ struct VaultBackupView: View {
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dockTabIsActive) private var active
+    @Environment(\.scenePhase) private var scenePhase
     @State private var restoring = false
     @State private var passphrase = ""
     @State private var repeated = ""
@@ -121,7 +122,7 @@ struct VaultBackupView: View {
                 exporting = nil
             }
         }
-        .onChange(of: active) { _, visible in
+        .onChange(of: active && scenePhase != .background) { _, visible in
             if !visible {
                 clearSecret()
                 confirming = false

@@ -45,7 +45,7 @@ struct ComputerSnapshot: Decodable {
     }
     let host_device_id, host_name: String
     let platform: ComputerPlatform
-    let display_session: Session
+    let display_session: Session?
     let online, authorized: Bool
     let last_seen_ms: Int64
     let granted_scopes: Set<String>
@@ -55,6 +55,14 @@ struct ComputerSnapshot: Decodable {
     let incoming_mode: ClipboardDownloadMode?
     let limit_bytes: UInt64?
     let local_only_statuses: [LocalStatus]
+}
+
+// An explicit null still means an unknown session. Older hosts omit the field entirely.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: ComputerSnapshot.Session.Type, forKey key: Key) throws -> ComputerSnapshot.Session? {
+        guard contains(key) else { return nil }
+        return try decode(type, forKey: key)
+    }
 }
 
 // Local-only capabilities and diagnostics deliberately have no representation here.

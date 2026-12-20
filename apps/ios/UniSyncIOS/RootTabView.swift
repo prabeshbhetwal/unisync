@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension EnvironmentValues {
     @Entry var dockTabIsActive = true
@@ -18,6 +19,7 @@ struct RootTabView: View {
     @Environment(\.displayScale) private var displayScale
     @State private var keyboardVisible = false
     @State private var navigation = DockNavigation()
+    @State private var pendingPanel: DockNavigation.Panel?
     @State private var visited: Set<DockTab> = [.clips]
     @ObservedObject private var shortcuts = WorkspaceShortcuts.shared
     @State private var workspacePath: [WorkspaceTool] = []
@@ -26,7 +28,7 @@ struct RootTabView: View {
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
-        let canShowGuide = navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true
+        let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true
             && store.message == nil && alertMessage == nil
 
         ZStack {
@@ -40,7 +42,10 @@ struct RootTabView: View {
                 }
             }
         }
-        .onChange(of: navigation.tab) { _, tab in visited.insert(tab) }
+        .onChange(of: navigation.tab) { _, tab in
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            visited.insert(tab)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !keyboardVisible { dock.transition(.identity) }
         }
@@ -62,8 +67,10 @@ struct RootTabView: View {
                         .presentationDragIndicator(.visible)
                 }
             }
+            .tint(appearance.accent.fg(for: effectiveScheme))
+            .modifier(pairingAlert(inPanel: true))
             .alert("UniSync", isPresented: Binding(
-                get: { store.message != nil },
+                get: { store.message != nil && incomingPairing == nil },
                 set: { if !$0 { store.message = nil } }
             )) { Button("OK") { store.message = nil } }
             message: { Text(store.message ?? "") }
@@ -152,14 +159,21 @@ struct RootTabView: View {
             .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.visibleDeleteToast?.id)
             .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.statusToast?.id)
         }
-        .fullScreenCover(isPresented: Binding(get: { !onboardingComplete }, set: { if !$0 { onboardingComplete = true } })) {
+        .fullScreenCover(isPresented: Binding(
+            get: { !onboardingComplete }, set: { if !$0 { onboardingComplete = true } }
+        ), onDismiss: {
+            if let pendingPanel {
+                navigation.open(pendingPanel)
+                self.pendingPanel = nil
+            }
+        }) {
             OnboardingView { destination in
-                onboardingComplete = true
                 switch destination {
-                case .personal: navigation.open(.circle)
-                case .teams: navigation.open(.shelf)
+                case .personal: pendingPanel = .circle
+                case .teams: pendingPanel = .shelf
                 case .local: navigation.tab = .clips
                 }
+                onboardingComplete = true
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
         }
@@ -195,25 +209,25 @@ struct RootTabView: View {
         } message: {
             Text(alertMessage ?? "")
         }
-        .alert("Share your clipboard history with \(incomingPairing?.device_name ?? "nearby device")?", isPresented: Binding(
-            get: { incomingPairing != nil && upgradeGuide == nil },
-            set: { if !$0 { incomingPairing = nil } }
-        ), presenting: incomingPairing) { prompt in
-            Button("Sync my own devices") { store.respondToNearbyPairing(prompt, approve: true) }
-            Button("Use Teams instead") {
-                store.respondToNearbyPairing(prompt, approve: false)
+        .modifier(pairingAlert(inPanel: false))
+        .sensoryFeedback(.success, trigger: store.hapticSuccessCount)
+        .sensoryFeedback(.selection, trigger: store.hapticSelectionCount)
+        .sensoryFeedback(.warning, trigger: store.hapticWarningCount)
+    }
+
+    private func pairingAlert(inPanel: Bool) -> NearbyPairingAlert {
+        let ownsPrompt = inPanel ? navigation.panel != nil : navigation.panel == nil
+        return NearbyPairingAlert(prompt: ownsPrompt && upgradeGuide == nil ? incomingPairing : nil) { prompt, choice in
+            guard incomingPairing == prompt else { return }
+            incomingPairing = nil
+            store.respondToNearbyPairing(prompt, approve: choice == .approve)
+            if choice == .teams {
                 navigation.open(.shelf)
                 workspacePath = [.members]
                 store.showToast("Tap Join team, then choose a nearby device.",
                                 symbol: "person.3", kind: .info, duration: .seconds(7))
             }
-            Button("Deny", role: .cancel) { store.respondToNearbyPairing(prompt, approve: false) }
-        } message: { prompt in
-            Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
         }
-        .sensoryFeedback(.success, trigger: store.hapticSuccessCount)
-        .sensoryFeedback(.selection, trigger: store.hapticSelectionCount)
-        .sensoryFeedback(.warning, trigger: store.hapticWarningCount)
     }
 
     @ViewBuilder private func destination(_ tab: DockTab) -> some View {
@@ -227,6 +241,7 @@ struct RootTabView: View {
 
     private var dock: some View {
         let colors = appearance.effectiveScheme(for: scheme)
+        let pill = appearance.accent.activeDockPill(for: colors)
         let pending = store.workspaceSummary?.pending ?? 0
         return HStack(spacing: 2) {
             ForEach(DockTab.allCases) { tab in
@@ -240,7 +255,7 @@ struct RootTabView: View {
                         Image(systemName: tab.symbol)
                             .overlay(alignment: .topTrailing) {
                                 if badge > 0 {
-                                    Circle().fill(.tint).frame(width: 7, height: 7).offset(x: 4, y: -3)
+                                    Circle().fill(active ? pill.foreground : appearance.accent.fg(for: colors)).frame(width: 7, height: 7).offset(x: 4, y: -3)
                                 }
                             }
                         if active {
@@ -250,8 +265,8 @@ struct RootTabView: View {
                     }
                     .frame(minWidth: 44, minHeight: 46)
                     .padding(.horizontal, active ? 8 : 0)
-                    .background(active ? appearance.accent.color("subtle", for: appearance.effectiveScheme(for: scheme)) : .clear, in: Capsule())
-                    .foregroundStyle(active ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    .background(active ? pill.background : .clear, in: Capsule())
+                    .foregroundStyle(active ? AnyShapeStyle(pill.foreground) : AnyShapeStyle(.secondary))
                     .contentShape(Capsule())
                 }
                 .accessibilityIdentifier("dock.\(tab.rawValue)")
@@ -331,6 +346,24 @@ private struct VerificationCodesView: View {
             .onChange(of: store.activeOtps.map(\.id)) { _, ids in
                 if let detail, !ids.contains(detail.id) { self.detail = nil }
             }
+        }
+    }
+}
+
+private struct NearbyPairingAlert: ViewModifier {
+    enum Choice { case approve, teams, deny }
+    let prompt: NativeNearbyPairing?
+    let respond: (NativeNearbyPairing, Choice) -> Void
+
+    func body(content: Content) -> some View {
+        // Only an explicit decision consumes a prompt. Dismissing its presenter must not lose it.
+        content.alert("Share your clipboard history with \(prompt?.device_name ?? "nearby device")?",
+                      isPresented: .constant(prompt != nil), presenting: prompt) { prompt in
+            Button("Sync my own devices") { respond(prompt, .approve) }
+            Button("Use Teams instead") { respond(prompt, .teams) }
+            Button("Deny", role: .cancel) { respond(prompt, .deny) }
+        } message: { prompt in
+            Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
         }
     }
 }

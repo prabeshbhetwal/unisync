@@ -22,6 +22,7 @@ struct ShareSheetView: View {
     @State private var reviewAttempt = 0
     @State private var loadingTeams = false
     @State private var sending = false
+    @State private var submitTask: Task<Void, Never>?
     @State private var leftDuringReview = false
     @State private var confirm = false
     @State private var external = false
@@ -128,6 +129,10 @@ struct ShareSheetView: View {
                 delivery.undo()
             }
         }
+        .onDisappear {
+            delivery.undo()
+            submitTask?.cancel()
+        }
         .interactiveDismissDisabled(sending)
         .safeAreaInset(edge: .bottom) {
             if sending { ShareProgress(delivery: delivery, fallback: "Working…") }
@@ -181,9 +186,11 @@ struct ShareSheetView: View {
         defer { if !Task.isCancelled { loadingTeams = false } }
         do {
             let directory = try await ShareTeam.load()
-            let reviewed = try await delivery.review(itemIDs)
             try Task.checkCancellation()
             teams = directory
+            draft.prune(against: directory)
+            let reviewed = try await delivery.review(itemIDs)
+            try Task.checkCancellation()
             versions = reviewed
             teamStatus = nil
         } catch { if !Task.isCancelled { teamStatus = error.localizedDescription } }
@@ -194,10 +201,14 @@ struct ShareSheetView: View {
         sending = true
         leftDuringReview = false
         problem = nil
-        Task {
-            defer { sending = false; store.refresh() }
+        submitTask = Task {
+            defer { submitTask = nil; sending = false; store.refresh() }
             do {
-                for id in ids { try await store.requireVisible(id) }
+                for id in ids {
+                    try Task.checkCancellation()
+                    try await store.requireVisible(id)
+                }
+                try Task.checkCancellation()
                 switch draft.destination {
                 case .teams:
                     guard !leftDuringReview, phase == .active, !store.teamActionInProgress else {

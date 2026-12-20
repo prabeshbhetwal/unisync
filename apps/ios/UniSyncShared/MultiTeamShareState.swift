@@ -56,6 +56,17 @@ struct MultiTeamShareState {
     var recipientCount: Int { selected.values.reduce(0) { $0 + $1.count } }
     var selectedTeamIDs: Set<String> { Set(selected.keys) }
 
+    mutating func prune(against teams: [ShareTeam]) {
+        expanded.formIntersection(teams.map(\.id))
+        for (id, selection) in selected {
+            let members = Set(teams.first { $0.id == id }?.recipients.map(\.id) ?? [])
+            let retained = selection.intersection(members)
+            selected[id] = retained.isEmpty ? nil : retained
+            // Never opt newly joined members in without an explicit selection.
+            if retained.isEmpty || retained != members { wholeTeams.remove(id) }
+        }
+    }
+
     mutating func toggleWhole(_ team: ShareTeam) {
         let ids = Set(team.recipients.map(\.id))
         guard !ids.isEmpty else { return }
@@ -158,6 +169,7 @@ final class MultiTeamDelivery: ObservableObject {
     @Published private(set) var progress = ""
     private var cancelRequested = false
     private var sending = false
+    private var pollSleep: Task<Void, Error>?
     private let request: ShareRequest
 
     init(request: @escaping ShareRequest = MobileWorkspace.request) {
@@ -166,8 +178,10 @@ final class MultiTeamDelivery: ObservableObject {
 
     func undo() {
         guard sending else { return }
+        guard !cancelRequested else { return }
         cancelRequested = true
         guard undoAvailable else { return }
+        pollSleep?.cancel()
         undoAvailable = false
         progress = "Requesting cancellation…"
     }
@@ -231,7 +245,15 @@ final class MultiTeamDelivery: ObservableObject {
                 progress = undoAvailable && remaining > 0 ? "Sending in \(remaining)s…" : "Checking send status…"
                 do {
                     if !(pending && cancelRequested && !attemptedUndo) {
-                        try await Task.sleep(until: min(deadline, .now + interval), clock: .continuous)
+                        let wake = min(deadline, .now + interval)
+                        let sleep = Task { try await Task.sleep(until: wake, clock: .continuous) }
+                        pollSleep = sleep
+                        defer { pollSleep = nil }
+                        try await withTaskCancellationHandler {
+                            try await sleep.value
+                        } onCancel: {
+                            sleep.cancel()
+                        }
                     }
                     try Task.checkCancellation()
                     if ContinuousClock.now >= deadline || (pending && cancelRequested && !attemptedUndo) {

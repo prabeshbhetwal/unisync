@@ -153,6 +153,7 @@ struct QuickShelfView: View {
         }
         .sheet(item: $shareItem) { item in
             NavigationStack { ShareSheetView(ids: [item.id], source: item) }
+                .tint(appearance.accent.fg(for: effectiveScheme))
                 .presentationDetents([.medium, .large])
         }
         .alert(
