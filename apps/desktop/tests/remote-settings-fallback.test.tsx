@@ -429,10 +429,14 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector('[data-testid="hotkey-error"]')).toBeNull();
 
     // 2. Interactive keycap recorder for Quick Shelf also calls set_hotkey_prefs ONLY, NEVER set_hotkey.
-    const quickShelfRow = [...document.querySelectorAll(".setting-row")].find((el) =>
-      el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
-    );
-    const quickShelfBtn = quickShelfRow?.querySelector<HTMLButtonElement>("button");
+    const quickShelfButton = () => [...document.querySelectorAll(".setting-row")]
+      .find((el) => el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"))
+      ?.querySelector<HTMLButtonElement>("button");
+    // The physical Control key is distinct from Command on macOS.
+    const expectedShortcut = /Mac/i.test(navigator.platform || navigator.userAgent)
+      ? "Control+Shift+K"
+      : "Ctrl+Shift+K";
+    const quickShelfBtn = quickShelfButton();
     expect(quickShelfBtn).not.toBeNull();
     await act(async () => {
       quickShelfBtn!.click();
@@ -450,7 +454,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       await Promise.resolve();
     });
     expect(setHotkeyPrefsCalls).toHaveLength(2);
-    expect(setHotkeyPrefsCalls[1]!.quick_shelf).toBe("Ctrl+Shift+K");
+    expect(setHotkeyPrefsCalls[1]!.quick_shelf).toBe(expectedShortcut);
     expect(legacySetHotkeyCalls).toEqual([]);
 
     // 3. Rejection (e.g., partial local registration failure rolled back in Rust) surfaces the error
@@ -488,7 +492,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       "Plain-Text Purist",
     );
 
-    // Close and reopen SettingsModal to confirm App state also retained Standard + Ctrl+Shift+K
+    // Reopen Settings to confirm the Standard preset and recorded chord both survived rollback.
     const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
     await act(async () => {
       closeBtn!.click();
@@ -504,7 +508,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Standard (Recommended)",
     );
-    expect(document.body.textContent).toContain("Ctrl+Shift+K");
+    expect(quickShelfButton()?.textContent?.trim()).toBe(expectedShortcut);
   });
 
   test("M-C (Ordering A): stale local Standard save ack arriving AFTER newer remote Stack Only read MUST NOT overwrite Stack Only", async () => {
