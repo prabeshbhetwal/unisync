@@ -197,6 +197,8 @@ async fn device_selection_creates_a_first_circle_and_tracks_the_exact_join() {
     assert_eq!(guest.last_joined_team_request(), Some((request.request_id, tid)));
     assert_eq!(guest.active_members().len(), 1);
     assert_eq!(host.active_members().len(), 1);
+    // mDNS is disabled in this fixture. Model a fresh scan for the second join.
+    discover_team_host(&guest, &host);
     let another = guest.ask_to_join_team(candidate.device_id).await.unwrap();
     let incoming = host.pending_team_nearby_joins().pop().unwrap();
     assert!(host.approve_team_join_in(incoming.request_id, tid).await.is_err());
