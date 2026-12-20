@@ -350,6 +350,29 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         .unwrap()
         .unwrap();
 
+    // The startup sweep runs immediately and can claim the first expired
+    // record during either capture above. Verify its event, then insert a
+    // fresh fixture for the explicit purge. There is no await between insert
+    // and purge on this current-thread test runtime.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let EngineEvent::ItemExpired { item_id, is_otp } = events.recv().await.unwrap() {
+                assert_eq!((item_id, is_otp), (expired_id, true));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("background sweep must report the expired OTP");
+    assert!(engine.storage().get_item(expired_id).unwrap().is_none());
+
+    let expired_id = Uuid::now_v7();
+    let expired_rec = PasteRecord { id: expired_id, ..expired_rec };
+    engine
+        .storage()
+        .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
+        .unwrap();
+
     // Expired OTP must be hidden from list_recent, search, count_summary, and list_active_otps
     assert_eq!(engine.storage().list_recent(20).unwrap().len(), 2);
     assert_eq!(
