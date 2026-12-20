@@ -168,9 +168,9 @@ enum State {
 }
 
 impl Delayed {
-    fn expired(&self) -> bool {
+    fn expired_at(&self, now: Instant) -> bool {
         !matches!(self.state, State::Submitting)
-            && self.state_since.elapsed() >= Duration::from_secs(300)
+            && now.saturating_duration_since(self.state_since) >= Duration::from_secs(300)
     }
 
     fn view(&self) -> Value {
@@ -189,7 +189,8 @@ const UNAVAILABLE: &str = "Dispatch window unavailable";
 
 fn windows() -> Result<std::sync::MutexGuard<'static, Vec<Delayed>>, String> {
     let mut list = DELAYED.lock().map_err(|_| UNAVAILABLE)?;
-    list.retain(|w| w.owner.strong_count() > 0 && !w.expired());
+    let now = Instant::now();
+    list.retain(|w| w.owner.strong_count() > 0 && !w.expired_at(now));
     Ok(list)
 }
 
@@ -293,8 +294,9 @@ fn undo_capacity_reclaims_only_finished_windows() {
     };
     let mut list = (0..128).map(|_| make(State::Pending)).collect::<Vec<_>>();
     list[0].state = State::Submitting;
-    list[0].state_since -= Duration::from_secs(301);
-    assert!(!list[0].expired());
+    let later = Instant::now() + Duration::from_secs(301);
+    assert!(!list[0].expired_at(later));
+    assert!(list[1].expired_at(later));
     assert!(reserve_window(&mut list, make(State::Pending)).is_err());
     list[1].state = State::Cancelled;
     list[2].state = State::Complete(Value::Null);

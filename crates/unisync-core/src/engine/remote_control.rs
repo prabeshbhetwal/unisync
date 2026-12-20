@@ -244,6 +244,7 @@ impl UniSyncEngine {
                     RemoteHostError::UnsupportedOnPlatform => Status::UnsupportedOnPlatform,
                 })
         };
+        let mut changed_spaces = None;
         match &request.action {
             Action::FetchSnapshot => {}
             Action::SetLocalOnly(_) => return Err(Status::LocalApprovalRequired),
@@ -260,7 +261,10 @@ impl UniSyncEngine {
                 apply(RemoteHostChange::HotkeyPreset(name.clone()))?;
             }
             Action::SetWorkSafe(enabled) => {
-                self.set_work_safe(*enabled).map_err(|_| Status::Declined)?;
+                changed_spaces = Some(
+                    self.persist_work_safe(*enabled)
+                        .map_err(|_| Status::Declined)?,
+                );
             }
             Action::SetIncomingPolicy { mode, limit_bytes } => {
                 let policy = ClipboardDownloadPolicy {
@@ -272,17 +276,29 @@ impl UniSyncEngine {
             }
         }
 
-        let settings = settings()?;
+        // Read under the original grant, but finish a committed Work Safe change
+        // outside the Circle lock, even if a snapshot read failed.
+        let settings = settings();
         let read = |scope| scopes.contains(&scope);
-        let incoming = if read(Scope::SyncPolicy) {
-            Some(
+        let incoming = read(Scope::SyncPolicy)
+            .then(|| {
                 self.read_clipboard_policy(Some(circle.circle_id()))
-                    .map_err(|_| Status::Declined)?
-                    .effective,
-            )
-        } else {
-            None
-        };
+                    .map(|policy| policy.effective)
+            })
+            .transpose();
+        let work_safe = read(Scope::WorkSafe).then(|| {
+            self.spaces_runtime
+                .state
+                .read()
+                .expect("spaces lock")
+                .work_safe
+        });
+        drop(guard);
+        if let Some(next) = changed_spaces {
+            self.finish_work_safe(&next);
+        }
+        let settings = settings?;
+        let incoming = incoming.map_err(|_| Status::Declined)?;
         let diagnostics = read(Scope::DiagnosticsRead);
         let snapshot = RemoteHostSnapshot {
             host_device_id: local.device_id,
@@ -303,13 +319,7 @@ impl UniSyncEngine {
             } else {
                 vec![]
             },
-            work_safe: read(Scope::WorkSafe).then(|| {
-                self.spaces_runtime
-                    .state
-                    .read()
-                    .expect("spaces lock")
-                    .work_safe
-            }),
+            work_safe,
             auto_sync: settings.auto_sync.filter(|_| read(Scope::SyncPolicy)),
             incoming_mode: incoming.map(|p| p.mode),
             limit_bytes: incoming.map(|p| p.limit_bytes),

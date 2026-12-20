@@ -2968,7 +2968,10 @@ impl UniSyncEngine {
         config: ImapOtpConfig,
     ) -> Result<(), EngineError> {
         let mut watcher = self.imap_watcher.lock().expect("imap watcher lock");
-        if !self.otp_config().enabled || self.get_spaces_state().work_safe
+        // The full Spaces view also reads Circle membership. Never nest that
+        // lock under the watcher mutex.
+        let work_safe = self.spaces_runtime.state.read().expect("spaces lock").work_safe;
+        if !self.otp_config().enabled || work_safe
             || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0
         {
             return Err(EngineError::State("Mail codes are paused".into()));

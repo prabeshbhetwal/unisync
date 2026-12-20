@@ -456,23 +456,28 @@ impl UniSyncEngine {
 
     /// Toggles Work-Safe focus lock (`CD-17` Tier 1): forces Work Space capture & hides Personal clips.
     pub fn set_work_safe(&self, enabled: bool) -> Result<SpacesState, EngineError> {
-        let next = {
-            let mut st = self.spaces_runtime.state.write().expect("spaces lock");
-            if enabled {
-                st.enabled = true;
-                st.work_safe = true;
-                st.active_scope = SpaceScope::Work;
-            } else {
-                st.work_safe = false;
-            }
-            SpacesRuntime::persist_state(&self.storage, &st)?;
-            st.clone()
-        };
+        let next = self.persist_work_safe(enabled)?;
+        self.finish_work_safe(&next);
+        Ok(next)
+    }
+
+    pub(super) fn persist_work_safe(&self, enabled: bool) -> Result<SpacesState, EngineError> {
+        let mut st = self.spaces_runtime.state.write().expect("spaces lock");
+        st.work_safe = enabled;
+        if enabled {
+            st.enabled = true;
+            st.active_scope = SpaceScope::Work;
+        }
+        SpacesRuntime::persist_state(&self.storage, &st)?;
+        Ok(st.clone())
+    }
+
+    /// Call after releasing both the Spaces and Circle locks.
+    pub(super) fn finish_work_safe(&self, next: &SpacesState) {
         if next.work_safe {
             self.stop_imap_watcher();
         }
         let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
-        Ok(next)
     }
 
     /// Updates optional Spaces preferences (`auto_detect_app_space`, `require_biometric_personal_unlock`).

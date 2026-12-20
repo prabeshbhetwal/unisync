@@ -349,7 +349,7 @@ async fn admitted(dir: &Path) -> (Arc<UniSyncEngine>, Arc<UniSyncEngine>) {
 }
 
 #[tokio::test]
-async fn work_safe_snapshot_finishes_with_waiting_circle_writer() {
+async fn work_safe_releases_circle_to_waiting_writer_before_stopping_imap() {
     use std::sync::mpsc;
     struct Pause(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>);
     impl RemoteHostControlDelegate for Pause {
@@ -380,14 +380,24 @@ async fn work_safe_snapshot_finishes_with_waiting_circle_writer() {
         done_tx.send(result).unwrap();
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let watcher = host.imap_watcher.lock().unwrap();
     let circle = host.circle.clone();
-    let writer = std::thread::spawn(move || drop(circle.write().unwrap()));
+    let (written_tx, written) = mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        drop(circle.write().unwrap());
+        written_tx.send(()).unwrap();
+    });
     // On writer-preferring platforms, wait until a new reader would block.
     let start = Instant::now();
     while host.circle.try_read().is_ok() && start.elapsed() < Duration::from_millis(500) {
         std::thread::yield_now();
     }
     resume.send(()).unwrap();
+    written
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Circle writer blocked by IMAP shutdown");
+    assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    drop(watcher);
     let result = done
         .recv_timeout(Duration::from_secs(5))
         .expect("nested Circle lock")
