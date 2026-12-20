@@ -1254,14 +1254,7 @@ struct CopiedStackView: View {
         if let liveClip {
             return liveClipDisplayTitle(liveClip)
         }
-        if item.isOtp {
-            return store.otpConfig.maskByDefault || item.previewText.isEmpty ? "••• •••" : item.previewText
-        }
-        if let fileName = item.fileName, !fileName.isEmpty {
-            return fileName
-        }
-        let cleaned = item.previewText.replacingOccurrences(of: "\n", with: " ↵ ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? item.displayTypeTitle : cleaned
+        return item.fallbackTitle
     }
 
     private func liveClipDisplayTitle(_ clip: PasteItem) -> String {

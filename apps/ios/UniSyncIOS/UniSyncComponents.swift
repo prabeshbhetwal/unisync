@@ -241,7 +241,7 @@ struct OtpSmartCard: View {
                             .font(.system(.title2, design: .monospaced).weight(.bold))
                             .tracking(2)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                            .accessibilityIdentifier("otp.codeText")
+                            .accessibilityIdentifier("otp.codeText.\(item.id.uuidString)")
                             .accessibilityLabel(masked ? "Hidden verification code" : "Verification code \(otp.code)")
 
                         Spacer()
@@ -250,12 +250,11 @@ struct OtpSmartCard: View {
                             Image(systemName: masked ? "eye" : "eye.slash")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                                .accessibilityHidden(true)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityIdentifier("otp.toggleMask")
+                        .accessibilityIdentifier("otp.toggleMask.\(item.id.uuidString)")
                         .accessibilityLabel(masked ? "Reveal verification code" : "Mask verification code")
                     }
                     .padding(.horizontal, 12)
@@ -313,7 +312,7 @@ struct OtpSmartCard: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .accessibilityIdentifier("otp.burn")
+                        .accessibilityIdentifier("otp.burn.\(item.id.uuidString)")
 
                         Button(action: onDismissNotOtp) {
                             Image(systemName: "hand.raised.slash")

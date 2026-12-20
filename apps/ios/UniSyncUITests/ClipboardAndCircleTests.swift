@@ -1,5 +1,4 @@
 import UIKit
-import UniformTypeIdentifiers
 import XCTest
 
 final class ClipboardAndCircleTests: XCTestCase {
@@ -62,16 +61,15 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testClipboardPasteAndIndependentPinnedDestination() {
-        let fixture = "UniSync simulator clipboard " + UUID().uuidString
-        UIPasteboard.general.string = fixture
-        let app = launchApp()
+        let fixture = "UniSyncClipboard" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let app = launchApp(clipboardText: fixture)
 
         let paste = app.buttons["clipboard.paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
-        paste.tap()
+        tapPaste(paste)
 
-        let clip = app.staticTexts[fixture]
+        let clip = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", fixture)).firstMatch
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
 
         selectLibraryFilter("Pinned", in: app)
@@ -83,33 +81,76 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testSmartViewsAndOtpCaptureMaskAndBurnFlow() {
+        verifyMaskAndBurn(maskByDefault: false)
+    }
+
+    @MainActor
+    func testInitiallyMaskedCodeCanBeRevealedAndMaskedAgain() {
+        verifyMaskAndBurn(maskByDefault: true)
+    }
+
+    @MainActor
+    private func verifyMaskAndBurn(maskByDefault: Bool) {
         let app = launchApp()
+
+        let codesList = app.descendants(matching: .any)["codes.list"].firstMatch
+        let codes = codesList.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "otp.codeText."))
+        app.buttons["dock.Codes"].tap()
+        XCTAssertTrue(app.navigationBars["Codes"].waitForExistence(timeout: 10))
+        let previousCodes = codes.allElementsBoundByIndex.map(\.identifier)
 
         // The test action should open the dedicated Codes destination.
         let settingsTab = app.buttons["dock.Settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 10))
         settingsTab.tap()
 
+        let enabled = app.switches["settings.otp.enabled"].firstMatch
+        scrollToHittable(enabled, in: app, maxSwipes: 8)
+        if enabled.value as? String != "1" {
+            tapSwitchControl(enabled)
+            waitForSwitchValue(enabled, expected: "1", timeout: 5)
+        }
+        let maskSetting = app.switches["settings.otp.maskByDefault"].firstMatch
+        scrollToHittable(maskSetting, in: app)
+        let expected = maskByDefault ? "1" : "0"
+        if maskSetting.value as? String != expected {
+            tapSwitchControl(maskSetting)
+            waitForSwitchValue(maskSetting, expected: expected, timeout: 5)
+        }
         let testCapture = app.buttons["settings.otp.testCapture"].firstMatch
         scrollToHittable(testCapture, in: app, maxSwipes: 8)
         testCapture.tap()
         XCTAssertTrue(app.navigationBars["Codes"].waitForExistence(timeout: 10))
-        let otpCode = app.staticTexts["otp.codeText"].firstMatch
-        XCTAssertTrue(otpCode.waitForExistence(timeout: 10))
-        let initialCodeText = otpCode.label
+        let capturedCode = codes.matching(NSPredicate(format: "NOT (identifier IN %@)", previousCodes)).firstMatch
+        XCTAssertTrue(capturedCode.waitForExistence(timeout: 10))
+        let identifier = capturedCode.identifier
+        let recordID = String(identifier.dropFirst("otp.codeText.".count))
+        let otpCode = codesList.staticTexts[identifier].firstMatch
+        let hidden = NSPredicate(format: "label == %@", "Hidden verification code")
+        let revealed = NSPredicate(format: "label MATCHES %@", "Verification code [0-9]{6}")
+        let initial = maskByDefault ? hidden : revealed
+        XCTAssertTrue(initial.evaluate(with: otpCode))
+        let initialLabel = otpCode.label
 
-        // Toggle mask/reveal button on the OTP Smart Card.
-        let toggleMask = app.buttons["otp.toggleMask"].firstMatch
+        // Exercise both transitions on the captured card, including the async visibility check.
+        let toggleMask = codesList.buttons["otp.toggleMask.\(recordID)"].firstMatch
         XCTAssertTrue(toggleMask.waitForExistence(timeout: 5))
+        scrollToHittable(toggleMask, in: app)
         toggleMask.tap()
+        expectation(for: maskByDefault ? revealed : hidden, evaluatedWith: otpCode)
+        waitForExpectations(timeout: 10)
+        toggleMask.tap()
+        expectation(for: initial, evaluatedWith: otpCode)
+        waitForExpectations(timeout: 10)
+        XCTAssertEqual(otpCode.label, initialLabel)
 
         // Burn button removes the active OTP code cleanly.
-        let burnButton = app.buttons["otp.burn"].firstMatch
-        XCTAssertTrue(burnButton.waitForExistence(timeout: 5))
+        let burnButton = codesList.buttons["otp.burn.\(recordID)"].firstMatch
+        scrollToHittable(burnButton, in: app)
         burnButton.tap()
 
         let disappeared = NSPredicate(format: "exists == false")
-        expectation(for: disappeared, evaluatedWith: app.staticTexts[initialCodeText])
+        expectation(for: disappeared, evaluatedWith: otpCode)
         waitForExpectations(timeout: 10)
     }
 
@@ -134,17 +175,16 @@ final class ClipboardAndCircleTests: XCTestCase {
         let appearance = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Appearance"))
         XCTAssertTrue(appearance.firstMatch.waitForExistence(timeout: 5))
         let clipboardSync = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Clipboard & Sync"))
-        for _ in 0..<3 where !clipboardSync.firstMatch.exists { app.swipeUp() }
-        XCTAssertTrue(clipboardSync.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["settings.policy.effectiveSummary"].waitForExistence(timeout: 5))
+        scrollToHittable(clipboardSync.firstMatch, in: app)
+        scrollToHittable(app.staticTexts["settings.policy.effectiveSummary"], in: app)
         let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
-        for _ in 0..<3 where !applyCircle.isHittable { app.swipeUp() }
-        XCTAssertTrue(applyCircle.exists)
+        scrollToHittable(applyCircle, in: app)
         applyCircle.tap()
     }
 
     @MainActor
     func testAutomaticClipboardSyncCanBeDisabledWithoutDisablingManualPaste() {
+        let fixture = "ManualPaste" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let app = launchApp()
         let settingsTab = app.buttons["dock.Settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 10))
@@ -164,7 +204,10 @@ final class ClipboardAndCircleTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
 
         app.terminate()
+        useLoopback(in: app)
+        app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_TEXT"] = fixture
         app.launch()
+        waitForWorkspace(in: app)
         let relaunchedSettings = app.buttons["dock.Settings"]
         XCTAssertTrue(relaunchedSettings.waitForExistence(timeout: 10))
         relaunchedSettings.tap()
@@ -175,13 +218,12 @@ final class ClipboardAndCircleTests: XCTestCase {
         let clipboardTab = app.buttons["dock.Clips"]
         XCTAssertTrue(clipboardTab.waitForExistence(timeout: 10))
         clipboardTab.tap()
-        let fixture = "Manual paste while automatic sync is off " + UUID().uuidString
-        UIPasteboard.general.string = fixture
         let paste = app.buttons["clipboard.paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
-        paste.tap()
-        XCTAssertTrue(app.staticTexts[fixture].waitForExistence(timeout: 10))
+        tapPaste(paste)
+        let clip = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", fixture)).firstMatch
+        XCTAssertTrue(clip.waitForExistence(timeout: 10))
 
         relaunchedSettings.tap()
         scrollToHittable(relaunchedSetting, in: app)
@@ -191,32 +233,21 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testImagePasteOpensViewerAndExtractsText() {
-        let sampleText = "BLUE OCEAN"
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let canvasSize = CGSize(width: 1600, height: 500)
-        let bounds = CGRect(origin: .zero, size: canvasSize)
-        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
-        let bgColor = UIColor.systemBackground.resolvedColor(with: lightTraits)
-        let fgColor = UIColor.label.resolvedColor(with: lightTraits)
-        let png = UIGraphicsImageRenderer(size: bounds.size, format: format).pngData { context in
-            bgColor.setFill()
-            context.fill(bounds)
-            let renderFont = UIFont.preferredFont(forTextStyle: .largeTitle).withSize(96)
-            (sampleText as NSString).draw(at: CGPoint(x: 100, y: 100), withAttributes: [
-                .font: renderFont,
-                .foregroundColor: fgColor,
-            ])
-        }
-        UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
-        let app = launchApp()
-
+        // A previous run's image must never satisfy the OCR assertion.
+        let sampleText = "BLUE OCEAN \(Int.random(in: 10_000_000...99_999_999))"
+        let app = launchApp(clipboardImageText: sampleText)
         let paste = app.buttons["clipboard.paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
-        paste.tap()
+        let images = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "clipboard.row.image."))
         selectLibraryFilter("Media", in: app)
-        let clip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Media,")).firstMatch
+        let previousImages = images.allElementsBoundByIndex.map(\.identifier)
+        selectLibraryFilter("All", in: app)
+
+        waitForEnabled(paste, timeout: 10)
+        tapPaste(paste)
+        selectLibraryFilter("Media", in: app)
+        let clip = images.matching(NSPredicate(format: "NOT (identifier IN %@)", previousImages)).firstMatch
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
         clip.tap()
         let openDetails = app.buttons["inline.openDetails"].firstMatch
@@ -339,24 +370,19 @@ final class ClipboardAndCircleTests: XCTestCase {
     private func selectLibraryFilter(_ title: String, in app: XCUIApplication) {
         let chip = app.buttons["smartView.\(title)"].firstMatch
         XCTAssertTrue(chip.waitForExistence(timeout: 10))
-        let anchorChip = app.buttons["smartView.All"].firstMatch
-        let barY = (anchorChip.exists ? anchorChip.frame.midY : chip.frame.midY) / max(1, app.frame.height)
+        let strip = app.scrollViews["clipboard.smartViews"]
+        XCTAssertTrue(strip.waitForExistence(timeout: 5))
         for _ in 0..<8 {
+            let viewport = strip.frame
             let frame = chip.frame
-            if frame.width > 0 && frame.minX >= 4 && frame.maxX <= app.frame.width - 4 && chip.isHittable {
-                break
-            }
-            if frame.minX < 4 {
-                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: barY))
-                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: barY))
-                start.press(forDuration: 0.05, thenDragTo: end)
+            if frame.width > 0, viewport.contains(frame), chip.isHittable { break }
+            if frame.midX < viewport.midX {
+                strip.swipeRight()
             } else {
-                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: barY))
-                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: barY))
-                start.press(forDuration: 0.05, thenDragTo: end)
+                strip.swipeLeft()
             }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
+        XCTAssertTrue(strip.frame.contains(chip.frame))
         XCTAssertTrue(chip.isHittable)
         chip.tap()
     }
@@ -415,6 +441,15 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    private func tapPaste(_ paste: XCUIElement) {
+        paste.tap()
+        let permission = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow Paste"]
+        if permission.waitForExistence(timeout: 3) {
+            permission.tap()
+        }
+    }
+
+    @MainActor
     private func waitForEnabled(_ element: XCUIElement, timeout: TimeInterval) {
         let predicate = NSPredicate(format: "isEnabled == true")
         expectation(for: predicate, evaluatedWith: element)
@@ -422,20 +457,46 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
-    private func launchApp() -> XCUIApplication {
+    private func launchApp(clipboardText: String? = nil, clipboardImageText: String? = nil) -> XCUIApplication {
         let app = XCUIApplication()
         // Keep automated simulator UI tests off the real LAN mDNS bus, public iroh relays,
         // and host UDP port 14129 unless explicitly opted in for live LAN QA.
-        if ProcessInfo.processInfo.environment["UNISYNC_QA_ALLOW_LAN"] != "1" {
-            app.launchEnvironment["UNISYNC_LOOPBACK_ONLY"] = "1"
-            app.launchEnvironment["UNISYNC_DISABLE_MDNS"] = "1"
-            app.launchEnvironment["UNISYNC_DISABLE_IROH"] = "1"
+        if clipboardText != nil || clipboardImageText != nil || ProcessInfo.processInfo.environment["UNISYNC_QA_ALLOW_LAN"] != "1" {
+            useLoopback(in: app)
         }
+        app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_TEXT"] = clipboardText
+        app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_IMAGE_TEXT"] = clipboardImageText
         Self.launchedApps.append(app)
         app.launch()
         let startLocal = app.buttons["Start Local"]
         if startLocal.waitForExistence(timeout: 5) { startLocal.tap() }
-        XCTAssertTrue(app.buttons["dock.Clips"].waitForExistence(timeout: 10))
+        waitForWorkspace(in: app)
         return app
     }
+    @MainActor
+    private func useLoopback(in app: XCUIApplication) {
+        app.launchEnvironment["UNISYNC_LOOPBACK_ONLY"] = "1"
+        app.launchEnvironment["UNISYNC_DISABLE_MDNS"] = "1"
+        app.launchEnvironment["UNISYNC_DISABLE_IROH"] = "1"
+    }
+
+    @MainActor
+    private func waitForWorkspace(in app: XCUIApplication) {
+        let guide = app.navigationBars["What’s new in UniSync"]
+        let clips = app.buttons["dock.Clips"]
+        let deadline = Date().addingTimeInterval(15)
+        repeat {
+            let done = guide.buttons["Done"]
+            if guide.exists && done.exists && done.isHittable {
+                done.tap()
+                expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: guide)
+                waitForExpectations(timeout: 5)
+            }
+            if !guide.exists && clips.exists && clips.isHittable { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < deadline
+        XCTAssertFalse(guide.exists)
+        XCTAssertTrue(clips.isHittable)
+    }
+
 }

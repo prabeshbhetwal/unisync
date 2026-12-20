@@ -149,10 +149,16 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var deviceName: String
     @Published private(set) var relayURL: String
     @Published private(set) var hasRelayToken: Bool
-    @Published var otpConfig: OtpConfig = .default
+    @Published var otpConfig: OtpConfig = .default {
+        didSet {
+            if otpConfig.maskByDefault != oldValue.maskByDefault {
+                otpMaskOverrides.removeAll()
+            }
+        }
+    }
     @Published private(set) var smartLensCounts: SmartLensCounts = .empty
     @Published private(set) var activeOtps: [PasteItem] = []
-    @Published private(set) var revealedOtpIDs: Set<UUID> = []
+    @Published private var otpMaskOverrides: [UUID: Bool] = [:]
     @Published var otpStatusMessage: String?
 
     private nonisolated static let localOnlyDeletesKey = "unisync.localOnlyDeletes"
@@ -548,13 +554,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func isOtpMasked(_ item: PasteItem) -> Bool {
         guard item.isOtp else { return false }
-        if revealedOtpIDs.contains(item.id) { return false }
-        return otpConfig.maskByDefault
+        return otpMaskOverrides[item.id] ?? otpConfig.maskByDefault
     }
 
     func toggleRevealOtp(_ item: PasteItem) {
-        if revealedOtpIDs.remove(item.id) == nil {
-            whenVisible(item.id) { self.revealedOtpIDs.insert(item.id) }
+        guard item.isOtp else { return }
+        if isOtpMasked(item) {
+            let defaultMask = otpConfig.maskByDefault
+            whenVisible(item.id) {
+                guard self.otpConfig.maskByDefault == defaultMask, self.isOtpMasked(item) else { return }
+                self.otpMaskOverrides[item.id] = false
+            }
+        } else {
+            otpMaskOverrides[item.id] = true
         }
         hapticSelectionCount += 1
     }
@@ -1668,8 +1680,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func runTestOtpCapture() {
         let code = String(format: "%06d", Int.random(in: 100_000...999_999))
         captureOtp(
-            messageText: "Your GitHub verification code is \(code). It expires in 5 minutes.",
-            sender: "GitHub",
+            messageText: "Your UniSync test verification code is \(code). It expires in 5 minutes.\n@unisync.example #\(code)",
+            sender: "UniSync Test Capture",
             channel: .shortcut,
             switchToCodes: true
         )
@@ -1736,7 +1748,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 if burn {
                     items.removeAll { $0.id == item.id }
                     activeOtps.removeAll { $0.id == item.id }
-                    revealedOtpIDs.remove(item.id)
+                    otpMaskOverrides.removeValue(forKey: item.id)
                 }
                 showToast(burn ? "Copied & burned code" : "Copied verification code",
                           symbol: burn ? "flame.fill" : "key.fill", kind: .success)
@@ -1751,7 +1763,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func burnOtp(_ item: PasteItem) {
         items.removeAll { $0.id == item.id }
         activeOtps.removeAll { $0.id == item.id }
-        revealedOtpIDs.remove(item.id)
+        otpMaskOverrides.removeValue(forKey: item.id)
         hapticWarningCount += 1
         showToast("Verification code burned", symbol: "flame.fill", kind: .info)
         guard nativeReady else { return }
@@ -1768,7 +1780,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func dismissOtp(_ item: PasteItem, suppressSender: Bool = true) {
         items.removeAll { $0.id == item.id }
         activeOtps.removeAll { $0.id == item.id }
-        revealedOtpIDs.remove(item.id)
+        otpMaskOverrides.removeValue(forKey: item.id)
         hapticSelectionCount += 1
         showToast(
             suppressSender ? "Dismissed & suppressed sender" : "Marked as not an OTP",
