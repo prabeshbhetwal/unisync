@@ -34,6 +34,20 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    func testJoinOffersNearbyDevicesWithoutAnAdvertisedRoom() {
+        let app = launchApp()
+        app.tabBars.buttons["Teams"].tap()
+        let members = app.buttons["Teams & members"].firstMatch
+        XCTAssertTrue(members.waitForExistence(timeout: 5))
+        members.tap()
+        let join = app.buttons["Join team"].firstMatch
+        XCTAssertTrue(join.waitForExistence(timeout: 10))
+        join.tap()
+        XCTAssertTrue(app.staticTexts["teams.join.nearby"].waitForExistence(timeout: 5))
+        scrollToHittable(app.buttons["Scan team QR"].firstMatch, in: app)
+    }
+
+    @MainActor
     func testClipboardPasteAndIndependentPinnedDestination() {
         let fixture = "UniSync simulator clipboard " + UUID().uuidString
         UIPasteboard.general.string = fixture

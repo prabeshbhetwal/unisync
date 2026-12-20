@@ -753,6 +753,8 @@ impl UniSyncEngine {
             shutdown_tx,
         });
 
+        // Upgrade a revoked legacy profile before any service can offer it to a peer.
+        engine.separate_legacy_team_profile()?;
         engine.start_connectivity();
         engine.start_team_mdns();
         if config.enable_clipboard_download_worker {
@@ -786,6 +788,10 @@ impl UniSyncEngine {
         {
             let eng = engine.clone();
             let mut stop = eng.shutdown_tx.subscribe();
+            // The interval's first tick is immediate, but its worker can start after
+            // a settings change. Don't apply a stricter policy retroactively
+            // or disregard a more generous limit the user just selected.
+            let mut startup_policy = Some((config.media_ttl_ms, config.max_storage_bytes));
             tokio::spawn(async move {
                 let mut task_tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 let mut gc_tick = tokio::time::interval(std::time::Duration::from_secs(300));
@@ -797,7 +803,14 @@ impl UniSyncEngine {
                         }
                         _ = gc_tick.tick() => {
                             let gc_eng = eng.clone();
-                            let _ = tokio::task::spawn_blocking(move || gc_eng.run_gc()).await;
+                            let initial = startup_policy.take();
+                            let _ = tokio::task::spawn_blocking(move || match initial {
+                                Some((ttl, limit)) => {
+                                    let (live_ttl, live_limit) = gc_eng.gc_policy();
+                                    gc_eng.run_gc_with_policy(ttl.max(live_ttl), limit.max(live_limit))
+                                }
+                                None => gc_eng.run_gc(),
+                            }).await;
                         }
                     }
                 }
@@ -1619,6 +1632,9 @@ impl UniSyncEngine {
         let member_count = joined.active_members().len();
         {
             let mut guard = self.circle.write().expect("circle lock");
+            if let Some(current) = guard.as_ref() {
+                self.reconcile_team_identity(current)?;
+            }
             self.storage.save_circle_snapshot(joined.snapshot())?;
             *guard = Some(joined);
         }
@@ -2144,7 +2160,7 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, false).await
+        self.capture_files_inner(paths, probe, false, false).await
     }
 
     /// Explicitly captures user-selected local files even when automatic capture is paused,
@@ -2154,7 +2170,16 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, true).await
+        self.capture_files_inner(paths, probe, true, false).await
+    }
+
+    /// A Team file selection is local until the user sends it. Staging must
+    /// never enqueue a personal clipboard replica or a browser relay.
+    pub async fn stage_team_file(
+        self: &Arc<Self>,
+        path: PathBuf,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_files_inner(vec![path], &ClipboardProbe::default(), true, true).await
     }
 
     async fn capture_files_inner(
@@ -2162,6 +2187,7 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
         manual: bool,
+        team_only: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) || paths.is_empty() {
@@ -2397,6 +2423,20 @@ impl UniSyncEngine {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
         };
+        if team_only {
+            // This is an explicit attachment selection, not a clipboard capture.
+            // Give it its own ID without deduplication, clipboard events, or a
+            // replica revision that can later be replayed to personal peers.
+            let space = self.resolve_space_for_capture(&rec).space;
+            let inserted = self.storage.insert_paste_inner(
+                &rec, &bundle.local_refs, &extra, false, SharingScope::Local, &[], None,
+                self.otp_config().dedup_window_secs, Some((space, false)),
+            )?;
+            return Ok(match inserted {
+                InsertOutcome::Inserted(saved) => Some(saved),
+                _ => None,
+            });
+        }
         self.commit_and_broadcast_local_with_index(rec, &bundle.local_refs, &extra, decision)
             .await
     }
@@ -2906,10 +2946,14 @@ impl UniSyncEngine {
     /// Purges all items whose `expires_at_ms <= now` and emits `EngineEvent::ItemExpired` for each.
     pub fn purge_expired_items(&self) -> Result<Vec<(Uuid, bool)>, EngineError> {
         let purged = self.storage.purge_expired_items(now_unix_ms())?;
-        for &(item_id, is_otp) in &purged {
+        self.notify_expired_items(&purged);
+        Ok(purged)
+    }
+
+    fn notify_expired_items(&self, expired: &[(Uuid, bool)]) {
+        for &(item_id, is_otp) in expired {
             let _ = self.events.send(EngineEvent::ItemExpired { item_id, is_otp });
         }
-        Ok(purged)
     }
 
     /// Starts (or restarts) the opt-in local-only IMAP email OTP watcher.
@@ -4372,13 +4416,20 @@ impl UniSyncEngine {
     }
 
     pub fn run_gc(&self) -> Result<usize, EngineError> {
-        let (ttl, max_bytes) = {
-            let cfg = self.config.read().expect("cfg lock");
-            (cfg.media_ttl_ms, cfg.max_storage_bytes)
-        };
-        let orphaned = self.storage.run_gc(now_unix_ms(), ttl, max_bytes)?;
-        let count = orphaned.len();
-        for hash in orphaned {
+        let (ttl, max_bytes) = self.gc_policy();
+        self.run_gc_with_policy(ttl, max_bytes)
+    }
+
+    fn gc_policy(&self) -> (u64, u64) {
+        let cfg = self.config.read().expect("cfg lock");
+        (cfg.media_ttl_ms, cfg.max_storage_bytes)
+    }
+
+    fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
+        let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes)?;
+        self.notify_expired_items(&gc.expired);
+        let count = gc.orphaned.len();
+        for hash in gc.orphaned {
             let _ = self.blob_store.delete_blob(&hash);
         }
         self.clean_clipboard_cache()?;
@@ -4693,6 +4744,8 @@ impl UniSyncEngine {
                 self.connectivity
                     .validate_profile(&self.storage, current, self.device_id(), profile)
                     .map_err(PairingError::Spake2)?;
+                self.reconcile_team_identity(current)
+                    .map_err(|e| PairingError::Serialization(e.to_string()))?;
                 next.add_member(identity, profile.clone())?;
                 self.storage
                     .save_circle_snapshot(next.snapshot())
@@ -5448,7 +5501,9 @@ impl UniSyncEngine {
             } else {
                 None
             };
-            if changed {
+            if self_revoked {
+                self.save_revoked_personal_circle(next.snapshot())?;
+            } else if changed {
                 // Atomic persistence: nothing is installed (or acknowledged) unless durable.
                 self.storage.save_circle_snapshot(next.snapshot())?;
             }

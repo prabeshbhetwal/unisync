@@ -142,7 +142,9 @@ import {
 import { formatColorModes, stripTrackingParams } from "./smart-actions";
 import { TeamDispatchStudio } from "./TeamDispatchStudio";
 import { TeamInbox } from "./TeamInbox";
-import { TeamCircleModal, TeamPopover } from "./TeamPopover";
+import { listen } from "@tauri-apps/api/event";
+import { TeamCircleModal, TeamsArea } from "./TeamPopover";
+import { TeamRequestDialog, emptyActivity, getTeamActivity } from "./TeamRequests";
 import type {
   Appearance,
   Arrival,
@@ -558,6 +560,7 @@ function OnboardingFlow({
   onRefreshNearby,
   onComplete,
   onOpenTeamJoin,
+  teamReady,
   run,
   notify,
 }: {
@@ -566,10 +569,12 @@ function OnboardingFlow({
   onRefreshNearby: () => Promise<void>;
   onComplete: (name: string, enableCapture: boolean, autostart: boolean, enableSpaces: boolean) => Promise<void>;
   onOpenTeamJoin: () => void;
+  teamReady: boolean;
   run: Run;
   notify: Notify;
 }) {
   const [step, setStep] = useState<"welcome" | "pair">("welcome");
+  const [pairError, setPairError] = useState(false);
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [enableCapture, setEnableCapture] = useState(true);
   const [autostart, setAutostart] = useState(false);
@@ -601,7 +606,7 @@ function OnboardingFlow({
           </div>
           <div className="top-right">
             <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
-              Aether v5.1 · Zero-Cloud E2EE
+              Private by default
             </span>
           </div>
         </header>
@@ -612,7 +617,7 @@ function OnboardingFlow({
               <Brand size={52} />
             </div>
             <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
-              UniSync Aether v5.1 · Local-First Encrypted Bridge
+              UniSync
             </span>
             <h1 className="prism-title">
               Copy on one device.
@@ -620,7 +625,7 @@ function OnboardingFlow({
               Paste on any other.
             </h1>
             <p className="prism-subtitle" style={{ fontSize: 12.5, color: "var(--ink-2)", maxWidth: 440, lineHeight: 1.55 }}>
-              Personal auto-sync across your screens in Signal Emerald, optional Personal &amp; Work Spaces, and push-only LAN Team Circles in Aether Cyan.
+              Sync clipboard history across your own devices. With other people, use Teams to share only items you choose.
             </p>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 4 }}>
               <button
@@ -632,8 +637,11 @@ function OnboardingFlow({
                   void onRefreshNearby();
                 }}
               >
-                <span>Pair Nearby Devices</span>
+                <span>Sync my devices</span>
                 <ArrowRightIcon size={13} />
+              </button>
+              <button type="button" className="btn pill cyan" onClick={onOpenTeamJoin}>
+                <TeamDiamondMark size={10} /> Join or create a team
               </button>
               <button
                 type="button"
@@ -643,7 +651,7 @@ function OnboardingFlow({
                 onClick={() => void finishSetup()}
               >
                 <LockIcon size={12} />
-                <span>{busy ? "Opening…" : "Explore Solo"}</span>
+                <span>{busy ? "Opening…" : teamReady ? "Open Teams" : "Use this device only"}</span>
               </button>
             </div>
           </main>
@@ -651,10 +659,10 @@ function OnboardingFlow({
           <main className="welcome-stage">
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
               <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
-                Live mDNS Discovery · Zero-Knowledge SPAKE2
+                Only pair devices you own
               </span>
               <h1 className="prism-title" style={{ fontSize: 24 }}>
-                Which screens join your Personal Circle?
+                These devices will share clipboard history
               </h1>
             </div>
 
@@ -692,7 +700,7 @@ function OnboardingFlow({
                           <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{peer.platform}</span>
                         </div>
                         <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
-                          Direct LAN · {peer.addr}
+                          Personal sync · includes past clips
                         </div>
                       </div>
                     </div>
@@ -702,16 +710,21 @@ function OnboardingFlow({
                       disabled={Boolean(requestingId)}
                       onClick={async () => {
                         setRequestingId(peer.device_id);
-                        await run(() => api.requestNearbyPairing(peer.device_id), `Paired ${peer.device_name}`);
+                        const paired = await run(() => api.requestNearbyPairing(peer.device_id));
+                        setPairError(!paired);
+                        if (paired) await finishSetup();
                         setRequestingId(null);
                       }}
                     >
-                      {requestingId === peer.device_id ? "Waiting…" : "Confirm & Pair"}
+                      {requestingId === peer.device_id ? "Waiting…" : "Sync history"}
                     </button>
                   </div>
                 ))
               )}
 
+              {status.nearby_pairing && !status.nearby_pairing.incoming &&
+                <p role="status">Check this code on your other device · {status.nearby_pairing.verification_code}</p>}
+              {pairError && <p role="alert">Pairing didn’t finish. Check both screens and try again.</p>}
               {showManualPin && (
                 <form
                   style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
@@ -763,7 +776,7 @@ function OnboardingFlow({
                 <label className="setting-row">
                   <span className="setting-label">
                     <span>Enable Personal &amp; Work Spaces</span>
-                    <small>Optional — separates Personal Emerald and Work Cobalt automatically.</small>
+                    <small>Keep personal clips separate from work clips.</small>
                   </span>
                   <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={e => setEnableSpaces(e.target.checked)} />
                 </label>
@@ -781,12 +794,12 @@ function OnboardingFlow({
 
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4, gap: 8, flexWrap: "wrap" }}>
                 <button type="button" className="btn xs cyan" onClick={onOpenTeamJoin}>
-                  <TeamDiamondMark size={9} /> Joining a coworker&apos;s LAN Team?
+                  <TeamDiamondMark size={9} /> Sharing with someone else? Use Teams
                 </button>
                 <div style={{ display: "flex", gap: 6 }}>
                   <button type="button" className="btn sm" onClick={() => setStep("welcome")}>Back</button>
                   <button type="button" className="btn sm pri" disabled={busy} onClick={() => void finishSetup()}>
-                    {busy ? "Starting…" : "Open Main Split"} <ArrowRightIcon size={12} />
+                    {busy ? "Starting…" : teamReady ? "Open Teams" : "Open UniSync"} <ArrowRightIcon size={12} />
                   </button>
                 </div>
               </div>
@@ -839,7 +852,12 @@ export default function App() {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [deviceSearch, setDeviceSearch] = useState("");
   const [deviceStatusTab, setDeviceStatusTab] = useState<"all" | "online" | "offline">("all");
-  const [teamPopoverOpen, setTeamPopoverOpen] = useState(false);
+  const [activity, setActivity] = useState(emptyActivity);
+  const [teamsError, setTeamsError] = useState(false);
+  const [teamNotice, setTeamNotice] = useState("");
+  const pendingTeamSelection = useRef<string[] | null>(null);
+  const teamRead = useRef(0);
+  const previousWait = useRef<{ id: string; peer: string; target: string; circles: Set<string> } | null>(null);
   const [teamCircleModal, setTeamCircleModal] = useState<{ open: boolean; tab: "create" | "invite" | "join" }>({ open: false, tab: "create" });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
@@ -1014,7 +1032,6 @@ export default function App() {
       toastTimers.current.clear();
       setToasts([]);
       setDevicesOpen(false);
-      setTeamPopoverOpen(false);
       setMoreFiltersOpen(false);
       setHistoryDragActive(false);
       setSettingsOpen(false);
@@ -1025,6 +1042,7 @@ export default function App() {
       setOcrLensOpen(false);
       setOcrLiveText(null);
       setProofModalOpen(false);
+      pendingTeamSelection.current = null;
       setDispatchStudioOpen(false);
       setConfirm(null);
     } else if (restoreFocus.current) {
@@ -1313,21 +1331,57 @@ export default function App() {
     } catch { /* non-fatal */ }
   }, []);
 
-  const refreshCircles = useCallback(async () => {
+  const refreshTeams = useCallback(async () => {
+    const seq = ++teamRead.current;
     try {
-      const list = await api.listTeamCircles();
+      const current = await getTeamActivity();
+      const [list, inbox] = await Promise.all([api.listTeamCircles(), api.listTeamInbox()]);
+      if (seq !== teamRead.current) return;
+      setTeamsError(false);
+      setActivity(current);
       setCircles(list);
-      setActiveCircleId(prev =>
-        prev && list.some(c => c.team_circle_id === prev) ? prev : list[0]?.team_circle_id ?? null,
-      );
-    } catch { /* non-fatal */ }
+      setTeamInbox(inbox);
+      const waiting = current.waiting[0];
+      const before = previousWait.current;
+      if (waiting && before?.id !== waiting.request_id) {
+        previousWait.current = {
+          id: waiting.request_id, peer: waiting.peer_device_id, target: waiting.team_circle_id,
+          circles: new Set(list.map(c => c.team_circle_id)),
+        };
+        setTeamNotice("");
+      } else if (!waiting && before) {
+        previousWait.current = null;
+        const joined = list.find(c => !before.circles.has(c.team_circle_id) &&
+          (before.target === "0".repeat(32) || before.target === c.team_circle_id) &&
+          c.members.some(m => m.devices.some(d => d.device_id === before.peer)));
+        setTeamNotice(joined ? `Joined ${joined.name}. Open Teams to start sharing.` : "Request ended. Try again or use an invite code.");
+        if (!joined) pendingTeamSelection.current = null;
+        if (joined) {
+          setActiveCircleId(joined.team_circle_id);
+          setSplitScope("team-inbox");
+        }
+      }
+      setActiveCircleId(prev => prev && list.some(c => c.team_circle_id === prev) ? prev : list[0]?.team_circle_id ?? null);
+    } catch {
+      if (seq === teamRead.current && "__TAURI_INTERNALS__" in window) setTeamsError(true);
+    }
   }, []);
 
-  const refreshTeamInbox = useCallback(async () => {
-    try {
-      setTeamInbox(await api.listTeamInbox());
-    } catch { /* non-fatal */ }
-  }, []);
+  useEffect(() => {
+    const unlisten = listen("unisync://teams-changed", refreshTeams);
+    void unlisten.then(refreshTeams, () => {});
+    window.addEventListener("focus", refreshTeams);
+    return () => {
+      window.removeEventListener("focus", refreshTeams);
+      void unlisten.then(stop => stop(), () => {});
+    };
+  }, [refreshTeams]);
+
+  useEffect(() => {
+    if (splitScope !== "team-inbox" && !activity.waiting.length && !activity.requests.length) return;
+    const timer = window.setInterval(refreshTeams, 4000);
+    return () => window.clearInterval(timer);
+  }, [splitScope, activity.waiting.length, activity.requests.length, refreshTeams]);
 
   useEffect(() => {
     void loadStatus();
@@ -1341,9 +1395,8 @@ export default function App() {
     }, () => {});
     void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
     void api.getPasteStackState().then(setPasteStack, () => {});
-    void refreshCircles();
-    void refreshTeamInbox();
-  }, [refreshCircles, refreshTeamInbox]);
+    void refreshTeams();
+  }, [refreshTeams]);
 
   useEffect(() => {
     if (!status?.setup_completed) return;
@@ -1574,8 +1627,13 @@ export default function App() {
         if (privacyVeilRef.current) {
           setVeiledTeamOffers(prev => [offer, ...prev.filter(o => o.dispatch_id !== offer.dispatch_id)]);
         } else {
-          notify(`Team arrival from ${offer.sender_display_name}`, `${offer.items.length} items · ${offer.team_circle_name}`, { tone: "cyan" });
-          void refreshTeamInbox();
+          notify(`Share from ${offer.sender_display_name}`, offer.team_circle_name, {
+            tone: "cyan", actionLabel: "Review", onAction: () => {
+              setActiveCircleId(offer.team_circle_id);
+              setSplitScope("team-inbox");
+            },
+          });
+          void refreshTeams();
         }
       }),
     ];
@@ -1584,7 +1642,7 @@ export default function App() {
       window.clearTimeout(refreshTimer);
       for (const l of stop) void l.then(un => un(), () => {});
     };
-  }, [refresh, checkUpdates, notify, refreshTeamInbox]);
+  }, [refresh, checkUpdates, notify, refreshTeams]);
 
   // Native OS file drag-and-drop into Main Split captures into clipboard history
   useEffect(() => {
@@ -1682,12 +1740,7 @@ export default function App() {
     return Math.max(fromItems, history.summary?.active_otps ?? 0);
   }, [history.allItems, history.summary?.active_otps]);
 
-  const inboxItemCount = useMemo(
-    () => teamInbox.reduce((acc, b) => acc + b.items.length, 0),
-    [teamInbox],
-  );
-  const showTeamInboxTab = circles.length > 0 || inboxItemCount > 0;
-  const showScopeBar = spacesState.enabled || showTeamInboxTab;
+  const inboxItemCount = activity.offers.length;
 
   // Reset detail-stage local state when active item changes
   const selectedItem = history.activeItem ?? null;
@@ -1748,8 +1801,9 @@ export default function App() {
     (ids: string[]) => {
       if (privacyVeilRef.current) return;
       if (circles.length === 0) {
+        pendingTeamSelection.current = ids.length ? [...ids] : selectedItem ? [selectedItem.id] : [];
         setTeamCircleModal({ open: true, tab: "create" });
-        notify("Create or join a LAN Team Circle first", "Your selection is preserved once connected", { tone: "cyan" });
+        notify("Create or join a circle first", "Your selection is preserved once connected", { tone: "cyan" });
         return;
       }
       setDispatchStagedIds(ids.length > 0 ? ids : selectedItem ? [selectedItem.id] : []);
@@ -1757,6 +1811,15 @@ export default function App() {
     },
     [circles.length, notify, selectedItem],
   );
+
+  useEffect(() => {
+    if (teamCircleModal.open || privacyVeil || !status?.setup_completed || !circles.length) return;
+    const selection = pendingTeamSelection.current;
+    if (!selection) return;
+    pendingTeamSelection.current = null;
+    setDispatchStagedIds(selection);
+    setDispatchStudioOpen(true);
+  }, [teamCircleModal.open, circles, privacyVeil, status?.setup_completed]);
 
   // Move single or multiple clips across Spaces + learning toast (CD-17)
   const moveClipSpace = useCallback(
@@ -1844,9 +1907,9 @@ export default function App() {
   useEffect(() => {
     if (!privacyVeil && veiledTeamOffers.length > 0) {
       setVeiledTeamOffers([]);
-      void refreshTeamInbox();
+      void refreshTeams();
     }
-  }, [privacyVeil, veiledTeamOffers.length, refreshTeamInbox]);
+  }, [privacyVeil, veiledTeamOffers.length, refreshTeams]);
 
   // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
   // The keyed preview owns the download. Consume the menu request in this
@@ -1857,7 +1920,7 @@ export default function App() {
 
   const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
   const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
-  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming);
+  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming || activity.requests.length);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
@@ -1898,13 +1961,12 @@ export default function App() {
     // ⌘D / Ctrl+D toggles Blip-style Devices Popover
     if (mod && !event.shiftKey && key === "d") {
       event.preventDefault();
-      setTeamPopoverOpen(false);
       setDevicesOpen(v => !v);
       return;
     }
 
     // ⌘⇧I / Ctrl+Shift+I toggles Team Inbox
-    if (mod && event.shiftKey && key === "i" && showTeamInboxTab) {
+    if (mod && event.shiftKey && key === "i") {
       event.preventDefault();
       setSplitScope(prev => (prev === "team-inbox" ? "clips" : "team-inbox"));
       return;
@@ -1939,7 +2001,6 @@ export default function App() {
     if (key === "escape" && (!inInput || inSearch)) {
       event.preventDefault();
       if (devicesOpen) setDevicesOpen(false);
-      else if (teamPopoverOpen) setTeamPopoverOpen(false);
       else if (moreFiltersOpen) setMoreFiltersOpen(false);
       else if (editDraft) setEditDraft(null);
       else if (history.multi.length > 0) history.clearSelection();
@@ -1975,7 +2036,6 @@ export default function App() {
           ? anchorFromElementRect(masterScrollRef.current.getBoundingClientRect())
           : anchorFromPointer(160, 140);
       setDevicesOpen(false);
-      setTeamPopoverOpen(false);
       setMoreFiltersOpen(false);
       setClipCtxMenu({
         mode: ctxTarget.mode,
@@ -2672,11 +2732,67 @@ export default function App() {
     );
   }
 
+  const request = activity.requests[0];
+  const waiting = activity.waiting[0];
+  async function cancelTeamRequest(id: string) {
+    try {
+      await api.respondTeamNearbyJoin(id, false);
+      if (previousWait.current?.id === id) previousWait.current = null;
+      pendingTeamSelection.current = null;
+      setTeamNotice("Request cancelled.");
+    } catch {
+      setTeamNotice("Couldn’t cancel the request. Check your circle list.");
+    }
+    await refreshTeams();
+  }
+  const teamRequests = request && !status.nearby_pairing?.incoming ? (
+    <TeamRequestDialog key={request.request_id} request={request} circles={circles} onFailure={message => {
+      // The native prompt disappears before the guest confirms installation.
+      setTeamNotice(message);
+      void refreshTeams();
+    }} onDecision={id => {
+      setTeamNotice("");
+      if (id) { setActiveCircleId(id); setSplitScope("team-inbox"); }
+      void refreshTeams();
+    }} />
+  ) : null;
+  const teamStatus = (waiting || teamNotice || teamsError) && (
+    <div className="dash-toolbar" role="status" style={{ justifyContent: "center", flexWrap: "wrap" }}>
+      {teamsError ? "Teams couldn’t refresh." : waiting ?
+        `Waiting for ${waiting.device_name} · Compare code ${waiting.verification_code}` : teamNotice}
+      {teamsError ? <button className="btn xs" onClick={() => void refreshTeams()}>Retry</button> :
+        waiting ? <button className="btn xs" onClick={() => void cancelTeamRequest(waiting.request_id)}>Cancel</button> :
+        <button className="btn xs" onClick={() => setTeamNotice("")}>Dismiss</button>}
+    </div>
+  );
+
+  function acceptedCircle(c: TeamCircleDto) {
+    setCircles(prev => [c, ...prev.filter(other => other.team_circle_id !== c.team_circle_id)]);
+    setActiveCircleId(c.team_circle_id);
+    setSplitScope("team-inbox");
+    setTeamNotice(`${c.name} is ready. Open Teams to share selected items.`);
+    void refreshTeams();
+  }
+  function closeCircleModal(continuing = false) {
+    if (!continuing && !circles.length) pendingTeamSelection.current = null;
+    setTeamCircleModal(prev => ({ ...prev, open: false }));
+    void refreshTeams();
+  }
+  const teamCandidates = nearby.filter(device =>
+    device.device_id !== status.device_id && !status.peers.some(peer => peer.device_id === device.device_id));
+
   // Stage 0 & 1 Onboarding (Welcome Prism & Pair Radar)
   if (!status.setup_completed) {
     return (
       <>
+        {teamStatus}
+        {teamRequests}
+        {status.nearby_pairing?.incoming && (
+          <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
+            onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
+        )}
         <OnboardingFlow
+          teamReady={circles.length > 0}
           status={status}
           nearby={nearby}
           onRefreshNearby={refreshNearby}
@@ -2695,14 +2811,13 @@ export default function App() {
         />
         <TeamCircleModal
           open={teamCircleModal.open}
+          nearby={teamCandidates}
+          onRefreshNearby={refreshNearby}
           initialTab={teamCircleModal.tab}
           circles={circles}
           activeCircleId={activeCircleId}
-          onClose={() => setTeamCircleModal(prev => ({ ...prev, open: false }))}
-          onCircleCreatedOrJoined={c => {
-            void refreshCircles();
-            setActiveCircleId(c.team_circle_id);
-          }}
+          onClose={closeCircleModal}
+          onCircleCreatedOrJoined={acceptedCircle}
           notify={(t, d) => notify(t, d, { tone: "cyan" })}
         />
       </>
@@ -2758,20 +2873,11 @@ export default function App() {
       ["Text", "Code", "Rich", "Url"].includes(kindOf(selectedItem)),
   );
 
-  // Team button label per CD-15 & Day-1 Progressive Disclosure
-  const teamButtonLabel =
-    circles.length === 0
-      ? "+ Team"
-      : circles.length === 1
-        ? circles[0].name
-        : `${circles.length} Teams`;
-
   return (
     <div
       className="aether-app"
       onClick={() => {
         if (devicesOpen) setDevicesOpen(false);
-        if (teamPopoverOpen) setTeamPopoverOpen(false);
         if (moreFiltersOpen) setMoreFiltersOpen(false);
       }}
     >
@@ -2786,7 +2892,6 @@ export default function App() {
               <span className="brand-wordmark">UniSync</span>
             </div>
 
-            {showScopeBar && (
               <div className="seg" role="tablist" aria-label="Clipboard scope">
                 {spacesState.enabled ? (
                   <>
@@ -2862,21 +2967,18 @@ export default function App() {
                   </button>
                 )}
 
-                {showTeamInboxTab && (
                   <button
                     type="button"
                     role="tab"
                     className={splitScope === "team-inbox" ? "on-cyan" : ""}
-                    title="Isolated LAN Team Inbox (⌘⇧I)"
+                    title="Teams (⌘⇧I)" aria-label="Teams"
                     onClick={() => setSplitScope("team-inbox")}
                   >
                     <TeamDiamondMark size={9} color="var(--sig-cyan)" />
-                    <span className="hide-md">{spacesState.enabled ? "Team" : "Team Inbox"}</span>
+                    <span className="hide-md">Teams</span>
                     {inboxItemCount > 0 && <span className="badge-cnt">{inboxItemCount}</span>}
                   </button>
-                )}
               </div>
-            )}
           </div>
 
           <div className="top-right" onClick={e => e.stopPropagation()}>
@@ -2897,7 +2999,6 @@ export default function App() {
               className={`btn pill ${devicesOpen ? "pri" : ""}`}
               title={`Personal Circle Devices (${IS_MAC ? "⌘D" : "Ctrl+D"})`}
               onClick={() => {
-                setTeamPopoverOpen(false);
                 setDevicesOpen(v => !v);
               }}
             >
@@ -2911,26 +3012,11 @@ export default function App() {
 
             <button
               type="button"
-              className={`btn pill ${circles.length > 0 ? "cyan" : ""}`}
-              title="LAN Team Circles (Push-Only)"
-              onClick={() => {
-                setDevicesOpen(false);
-                setTeamPopoverOpen(v => !v);
-              }}
-            >
-              {circles.length > 0 && <TeamDiamondMark size={9} />}
-              <span className="trunc" style={{ maxWidth: 112 }}>{teamButtonLabel}</span>
-              {circles.length > 0 && <ChevronDownIcon size={11} />}
-            </button>
-
-            <button
-              type="button"
               className="btn pill icon-only"
               aria-label="Settings"
               title={`Settings (${IS_MAC ? "⌘," : "Ctrl+,"})`}
               onClick={() => {
                 setDevicesOpen(false);
-                setTeamPopoverOpen(false);
                 setSettingsTab("general");
                 setSettingsOpen(true);
               }}
@@ -2940,20 +3026,30 @@ export default function App() {
           </div>
         </header>
 
+        {teamStatus}
         {splitScope === "team-inbox" ? (
-          /* ===============================================================
-             ISOLATED TEAM INBOX VIEW (CD-14)
-             =============================================================== */
+          <TeamsArea
+            circles={circles}
+            activeCircleId={activeCircleId}
+            offers={activity.offers}
+            onSelectCircle={setActiveCircleId}
+            onOpenCircleModal={tab => setTeamCircleModal({ open: true, tab })}
+            onRefresh={refreshTeams}
+            onSend={() => openDispatchWithIds(history.multi)}
+            notify={(t, d) => notify(t, d, { tone: "cyan" })}
+          >
           <TeamInbox
-            bundles={teamInbox}
+            key={activeCircleId}
+            bundles={teamInbox.filter(bundle => bundle.team_circle_id === activeCircleId)}
             spacesEnabled={spacesState.enabled}
             defaultPromoteSpace={effectiveSpaceScope === "work" ? "work" : "personal"}
             privacyVeil={privacyVeil}
-            onRefreshInbox={refreshTeamInbox}
+            onRefreshInbox={refreshTeams}
             onRefreshHistory={refresh}
             onBackToMyClips={() => setSplitScope("clips")}
             notify={(t, d) => notify(t, d, { tone: "cyan" })}
           />
+          </TeamsArea>
         ) : (
           /* ===============================================================
              MAIN SPLIT STUDIO — ROW 2 TOOLBAR (46px) + MASTER–DETAIL SPLIT
@@ -3189,7 +3285,6 @@ export default function App() {
                                 });
                                 if (!target) return;
                                 setDevicesOpen(false);
-                                setTeamPopoverOpen(false);
                                 setMoreFiltersOpen(false);
                                 setClipCtxMenu({
                                   mode: target.mode,
@@ -3793,7 +3888,7 @@ export default function App() {
                           onClick={() => openDispatchWithIds([selectedItem.id])}
                         >
                           <TeamDiamondMark size={8} />
-                          <span>Split &amp; Route…</span>
+                          <span>Send to team…</span>
                         </button>
                       </div>
                     </div>
@@ -3984,7 +4079,7 @@ export default function App() {
                     className="btn sm cyan-pri"
                     onClick={() => openDispatchWithIds(history.multi)}
                   >
-                    <TeamDiamondMark size={9} /> Split &amp; Route…{" "}
+                    <TeamDiamondMark size={9} /> Send to team…{" "}
                     <span className="mono hide-sm" style={{ opacity: 0.78 }}>{TEAM_KBD}</span>
                   </button>
                 </div>
@@ -4113,21 +4208,6 @@ export default function App() {
             </div>
           </div>
         )}
-
-        {/* =================================================================
-            LAN TEAM CIRCLE POPOVER
-            ================================================================= */}
-        <TeamPopover
-          open={teamPopoverOpen}
-          onClose={() => setTeamPopoverOpen(false)}
-          circles={circles}
-          activeCircleId={activeCircleId}
-          onSelectCircle={cid => setActiveCircleId(cid)}
-          onOpenCircleModal={tab => setTeamCircleModal({ open: true, tab })}
-          onOpenDispatchStudio={() => openDispatchWithIds(history.multi)}
-          onRefreshCircles={refreshCircles}
-          notify={(t, d) => notify(t, d, { tone: "cyan" })}
-        />
 
         {/* =================================================================
             BOTTOM STATUS BAR (38px)
@@ -4312,7 +4392,7 @@ export default function App() {
           }}
           onBatchCreated={(receipt: TeamDispatchBatchReceiptDto) => {
             notify(
-              `Dispatched to ${receipt.team_circle_name}`,
+              `Sending to ${receipt.team_circle_name}`,
               `${receipt.device_receipts.length} target ${receipt.device_receipts.length === 1 ? "device" : "devices"}`,
               { tone: "cyan" },
             );
@@ -4322,14 +4402,13 @@ export default function App() {
 
         <TeamCircleModal
           open={teamCircleModal.open}
+          nearby={teamCandidates}
+          onRefreshNearby={refreshNearby}
           initialTab={teamCircleModal.tab}
           circles={circles}
           activeCircleId={activeCircleId}
-          onClose={() => setTeamCircleModal(prev => ({ ...prev, open: false }))}
-          onCircleCreatedOrJoined={c => {
-            void refreshCircles();
-            setActiveCircleId(c.team_circle_id);
-          }}
+          onClose={closeCircleModal}
+          onCircleCreatedOrJoined={acceptedCircle}
           notify={(t, d) => notify(t, d, { tone: "cyan" })}
         />
 
@@ -4382,8 +4461,10 @@ export default function App() {
         />
 
         {upgradeGuide}
+        {teamRequests}
         {status.nearby_pairing?.incoming && (
-          <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run} />
+          <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
+            onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}
 
         {confirm && (

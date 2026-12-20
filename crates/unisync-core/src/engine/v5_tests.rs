@@ -110,6 +110,373 @@ where
     .expect("timed out waiting for expected runtime condition");
 }
 
+// Reproduce builds that persisted a replacement solo circle without
+// separating the Teams signer shared by the two personal devices.
+async fn legacy_solo_reset(host: &Arc<UniSyncEngine>, guest: &Arc<UniSyncEngine>) {
+    pair_personal_engines(host, guest).await;
+    host.set_user_display_name("Former owner".into()).await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        host.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    let solo = crate::circle::CircleManager::create(&guest.identity, guest.local_profile()).unwrap();
+    {
+        let mut guard = guest.circle.write().unwrap();
+        guest.storage.save_circle_snapshot(solo.snapshot()).unwrap();
+        *guard = Some(solo);
+    }
+}
+
+#[tokio::test]
+async fn legacy_solo_repairs_before_sharing_with_a_new_personal_device() {
+    let (a, b, c) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let other = UniSyncEngine::start(loopback_config(c.path(), "New personal device")).await.unwrap();
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Former owner")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Legacy guest")).await.unwrap();
+    legacy_solo_reset(&host, &guest).await;
+    let original = host.user_identity().user_id;
+    host.shutdown();
+    pair_personal_engines(&guest, &other).await;
+    wait_for_condition(Duration::from_secs(5), || async {
+        other.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    assert_ne!(other.user_identity().user_id, original);
+    other.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn separated_profile_survives_device_rename_space_change_and_restart() {
+    let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Original host")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Guest")).await.unwrap();
+    pair_personal_engines(&host, &guest).await;
+    host.revoke_device(guest.device_id(), "Remove").await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async { guest.active_members().len() == 1 }).await;
+    guest.set_user_display_name("Custom profile".into()).await.unwrap();
+    let distinct = guest.user_identity().user_id;
+    guest.try_update_device_name("New Mac name".into()).unwrap();
+    guest.set_device_space_role(guest.device_id(), DeviceSpaceRole::Work).await.unwrap();
+    guest.shutdown();
+    drop(guest);
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Renamed again")).await.unwrap();
+    guest.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    assert_eq!(distinct, guest.user_identity().user_id);
+    assert_eq!(guest.user_identity().display_name, "Custom profile");
+    host.shutdown();
+    guest.shutdown();
+}
+
+fn discover_team_host(source: &UniSyncEngine, target: &UniSyncEngine) {
+    use crate::network::{DiscoveredPeer, DiscoveryUpdate};
+    use unisync_protocol::EndpointAddr;
+    let addr = target.local_quic_addr();
+    source.observe(DiscoveryUpdate::Resolved(DiscoveredPeer {
+        device_id: target.device_id(), device_name: target.local_profile().device_name,
+        platform: PlatformKind::MacOs, iroh_node_id: None,
+        endpoints: vec![EndpointAddr {
+            ip: addr.ip().to_string(), port: addr.port(), prefix_len: 8,
+            tier: TransportTier::Lan, interface_name: None, last_seen_ms: now_unix_ms(),
+        }],
+        protocol_version: PROTOCOL_VERSION, supports_nearby_pairing: true,
+    }));
+}
+
+#[tokio::test]
+async fn device_selection_creates_a_first_circle_and_tracks_the_exact_join() {
+    let dir = tempdir().unwrap();
+    let start = |name: &str| UniSyncEngine::start(loopback_config(&dir.path().join(name), name));
+    let host = start("Phone A").await.unwrap();
+    let guest = start("Phone B").await.unwrap();
+    discover_team_host(&guest, &host);
+    let candidate = guest.nearby_team_hosts().pop().unwrap();
+    let request = guest.ask_to_join_team(candidate.device_id).await.unwrap();
+    let incoming = host.pending_team_nearby_joins().pop().unwrap();
+    assert_eq!(request.verification_code, incoming.verification_code);
+    assert!(guest.last_joined_team_request().is_none());
+    let tid = host.create_circle_for_team_join(incoming.request_id, "Studio".into()).await.unwrap();
+    assert_eq!(guest.last_joined_team_request(), Some((request.request_id, tid)));
+    assert_eq!(guest.active_members().len(), 1);
+    assert_eq!(host.active_members().len(), 1);
+    // mDNS is disabled in this fixture. Model a fresh scan for the second join.
+    discover_team_host(&guest, &host);
+    let another = guest.ask_to_join_team(candidate.device_id).await.unwrap();
+    let incoming = host.pending_team_nearby_joins().pop().unwrap();
+    assert!(host.approve_team_join_in(incoming.request_id, tid).await.is_err());
+    let second = host.create_circle_for_team_join(incoming.request_id, "Second".into()).await.unwrap();
+    assert_ne!(second, tid);
+    assert_eq!(guest.last_joined_team_request(), Some((another.request_id, second)));
+    assert_eq!(guest.list_team_circles().unwrap().len(), 2);
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn legacy_solo_can_host_its_former_owner_without_personal_sync() {
+    let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Previous host")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Legacy guest")).await.unwrap();
+    legacy_solo_reset(&host, &guest).await;
+    discover_team_host(&host, &guest);
+    let request = host.ask_to_join_team(guest.device_id()).await.unwrap();
+    let incoming = guest.pending_team_nearby_joins().pop().unwrap();
+    assert_eq!(request.peer_device_id, guest.device_id());
+    assert_eq!(incoming.peer_device_id, host.device_id());
+    assert_eq!(request.verification_code, incoming.verification_code);
+    let tid = guest.create_circle_for_team_join(incoming.request_id, "Together".into()).await.unwrap();
+    let joined = host.list_team_circles().unwrap().pop().unwrap();
+    assert_eq!(tid, joined.team_circle_id);
+    assert_eq!(joined.local_role, unisync_protocol::TeamRole::Member);
+    assert_eq!(guest.active_members().len(), 1);
+    assert_ne!(host.user_identity().user_id, guest.user_identity().user_id);
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn a_confirmed_cancellation_cannot_become_an_existing_circle_admission() {
+    let dir = tempdir().unwrap();
+    let start = |name: &str| UniSyncEngine::start(loopback_config(&dir.path().join(name), name));
+    let host = start("Host").await.unwrap();
+    let guest = start("Guest").await.unwrap();
+    let tid = host.create_team_circle(CreateTeamCircleParams::default()).unwrap().team_circle_id;
+    let request = guest.request_team_nearby_join(tid, Some(host.local_quic_addr())).await.unwrap();
+    let incoming = host.pending_team_nearby_joins().pop().unwrap();
+    // Queue both responses on this runtime turn, before the network tasks run.
+    let (approval, cancel) = tokio::join!(
+        biased;
+        host.approve_team_join_in(incoming.request_id, tid),
+        async { guest.respond_team_nearby_join(request.request_id, false) },
+    );
+    assert!(cancel.is_ok());
+    assert!(approval.is_err());
+    assert!(guest.list_team_circles().unwrap().is_empty());
+    assert_eq!(host.list_team_circles().unwrap()[0].members.len(), 1);
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn changed_guest_signer_during_approval_leaves_no_provisional_circle() {
+    let dir = tempdir().unwrap();
+    let start = |name: &str| UniSyncEngine::start(loopback_config(&dir.path().join(name), name));
+    let host = start("Host").await.unwrap();
+    let guest = start("Guest").await.unwrap();
+    let owner = start("Owner").await.unwrap();
+    pair_personal_engines(&owner, &guest).await;
+    discover_team_host(&guest, &host);
+    guest.ask_to_join_team(host.device_id()).await.unwrap();
+    let incoming = host.pending_team_nearby_joins().pop().unwrap();
+    owner.revoke_device(guest.device_id(), "Remove").await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async { guest.active_members().len() == 1 }).await;
+    assert_ne!(guest.user_identity().user_id, incoming.user_id);
+    assert!(host.create_circle_for_team_join(incoming.request_id, "Interrupted".into()).await.is_err());
+    assert!(host.list_team_circles().unwrap().is_empty());
+    assert!(host.team_circles_registry().read().unwrap().is_empty());
+    assert!(guest.list_team_circles().unwrap().is_empty());
+    guest.shutdown();
+    host.shutdown();
+    owner.shutdown();
+}
+
+#[tokio::test]
+async fn cohost_can_approve_own_personal_companion() {
+    use unisync_protocol::TeamRole;
+    let dir = tempdir().unwrap();
+    let start = |name: &str| UniSyncEngine::start(loopback_config(&dir.path().join(name), name));
+    let owner = start("Owner").await.unwrap();
+    let cohost = start("CoHost").await.unwrap();
+    let phone = start("Phone").await.unwrap();
+    pair_personal_engines(&cohost, &phone).await;
+    wait_for_condition(Duration::from_secs(5), || async {
+        cohost.user_identity().user_id == phone.user_identity().user_id
+    }).await;
+    let team = owner.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let tid = team.team_circle_id;
+    cohost.join_team_circle_room_code(tid, owner.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    let promoted = {
+        let mut reg = owner.team_circles.write().unwrap();
+        let mgr = reg.get_mut(&tid).unwrap();
+        mgr.set_role(&owner.identity, cohost.user_identity().user_id, TeamRole::CoHost, now_unix_ms()).unwrap();
+        mgr.clone()
+    };
+    cohost.team_circles.write().unwrap().insert(promoted);
+    phone.request_team_nearby_join(tid, Some(cohost.local_quic_addr())).await.unwrap();
+    let prompt = cohost.pending_team_nearby_joins().pop().unwrap();
+    cohost.respond_team_nearby_join(prompt.request_id, true).unwrap();
+    wait_for_condition(Duration::from_secs(6), || async {
+        phone.list_team_circles().unwrap().iter().any(|c| c.team_circle_id == tid && c.local_role == TeamRole::CoHost)
+    }).await;
+    assert_eq!(phone.active_members().len(), 2);
+    owner.shutdown();
+    cohost.shutdown();
+    phone.shutdown();
+}
+
+#[tokio::test]
+async fn a_retained_membership_keeps_its_signer_private_until_the_last_circle_closes() {
+    let dir = tempdir().unwrap();
+    let start = |name: &str| UniSyncEngine::start(loopback_config(&dir.path().join(name), name));
+    let other = start("Another device").await.unwrap();
+    let host = start("Host").await.unwrap();
+    let guest = start("Guest").await.unwrap();
+    pair_personal_engines(&host, &guest).await;
+    wait_for_condition(Duration::from_secs(5), || async {
+        host.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    let shared = guest.user_identity().user_id;
+    let active = guest.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    host.revoke_device(guest.device_id(), "Separate").await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async { guest.active_members().len() == 1 }).await;
+    let other_user = other.user_identity().user_id;
+    pair_personal_engines(&guest, &other).await;
+    guest.set_user_display_name("Retained profile".into()).await.unwrap();
+    let marker = guest.capture_manual_text("Sync barrier".into(), None, None, &test_probe(None, None))
+        .await.unwrap().unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        other.storage.get_item(marker.id).unwrap().is_some()
+    }).await;
+    assert_eq!(guest.user_identity().user_id, shared);
+    assert_eq!(other.user_identity().user_id, other_user);
+    guest.leave_team_circle(active.team_circle_id, true).await.unwrap();
+    assert_ne!(guest.user_identity().user_id, shared);
+    guest.shutdown();
+    other.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn old_solo_installation_can_join_as_a_separate_person() {
+    check_legacy_solo(false).await;
+}
+
+#[tokio::test]
+async fn old_solo_installation_creating_first_keeps_its_new_identity() {
+    check_legacy_solo(true).await;
+}
+
+async fn check_legacy_solo(create_first: bool) {
+    let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Host")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Guest")).await.unwrap();
+    pair_personal_engines(&host, &guest).await;
+    host.set_user_display_name("Owner".into()).await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        host.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    // Simulate an old self-revocation with a profile timestamp newer than the solo
+    // epoch, as after an edit on the previous version or remote clock skew.
+    let solo = crate::circle::CircleManager::create(&guest.identity, guest.local_profile()).unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    guest.set_user_display_name("Renamed".into()).await.unwrap();
+    {
+        let mut guard = guest.circle.write().unwrap();
+        guest.storage.save_circle_snapshot(solo.snapshot()).unwrap();
+        *guard = Some(solo);
+    }
+    if create_first {
+        let mine = guest.create_team_circle(CreateTeamCircleParams {
+            name: "Mine".into(), ..Default::default()
+        }).unwrap();
+        let distinct = guest.user_identity().user_id;
+        assert_ne!(distinct, host.user_identity().user_id);
+        guest.leave_team_circle(mine.team_circle_id, true).await.unwrap();
+        guest.set_user_display_name("Guest name".into()).await.unwrap();
+        assert_eq!(guest.user_identity().user_id, distinct);
+    }
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        name: "Shared".into(), ..Default::default()
+    }).unwrap();
+    let joined = guest.join_team_circle_room_code(team.team_circle_id, host.local_quic_addr(), &team.room_code.unwrap())
+        .await.unwrap();
+    assert_eq!(joined.members.len(), 2);
+    assert_eq!(joined.local_role, unisync_protocol::TeamRole::Member);
+    assert_ne!(guest.user_identity().user_id, host.user_identity().user_id);
+    if create_first {
+        assert_eq!(guest.user_identity().display_name, "Guest name");
+    }
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn personal_revocation_then_team_join_keeps_history_private_and_delivers() {
+    let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+    let host = UniSyncEngine::start(loopback_config(a.path(), "Host")).await.unwrap();
+    let guest = UniSyncEngine::start(loopback_config(b.path(), "Guest")).await.unwrap();
+    // Make the two personal devices converge on the owner's existing identity.
+    pair_personal_engines(&host, &guest).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    host.set_user_display_name("Owner".into()).await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        host.user_identity().user_id == guest.user_identity().user_id
+    }).await;
+    let draft_path = a.path().join("draft.txt");
+    std::fs::write(&draft_path, b"local draft").unwrap();
+    let draft = host.stage_team_file(draft_path.clone()).await.unwrap().unwrap();
+    let again = host.stage_team_file(draft_path).await.unwrap().unwrap();
+    assert_ne!(draft.id, again.id);
+    assert!(host.storage.item_replication_scope(draft.id).unwrap().is_none());
+    let probe = test_probe(None, None);
+    let earlier = host.capture_manual_text("before revocation".into(), None, None, &probe).await.unwrap().unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        guest.storage.get_item(earlier.id).unwrap().is_some()
+    }).await;
+    assert!(guest.storage.get_item(draft.id).unwrap().is_none());
+    assert!(guest.storage.get_item(again.id).unwrap().is_none());
+    host.revoke_device(guest.device_id(), "Separate users").await.unwrap();
+    wait_for_condition(Duration::from_secs(5), || async {
+        guest.active_members().len() == 1
+    }).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        name: "Shared".into(), ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    let joined = guest.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap())
+        .await.unwrap();
+    assert_eq!(joined.members.len(), 2, "a former personal device must not inherit the host role");
+    assert_eq!(joined.local_role, unisync_protocol::TeamRole::Member);
+    let private = host.capture_manual_text("stays private".into(), None, None, &probe).await.unwrap().unwrap();
+    let clip = host.capture_manual_text("selected text".into(), None, None, &probe).await.unwrap().unwrap();
+    let path = a.path().join("report.txt");
+    std::fs::write(&path, b"synthetic attachment").unwrap();
+    let file = host.stage_team_file(path).await.unwrap().unwrap();
+    let receipt = host.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid, ttl_secs: 600,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: guest.user_identity().user_id,
+            recipient_device_ids: vec![guest.device_id()],
+            item_ids: vec![clip.id, file.id], note: None, overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = receipt.device_receipts[0].dispatch_id;
+    wait_for_condition(Duration::from_secs(5), || async {
+        guest.list_pending_team_offers().iter().any(|o| o.dispatch_id == id)
+    }).await;
+    assert_eq!(guest.unread_team_deliveries().unwrap(), 0);
+    guest.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    wait_for_condition(Duration::from_secs(8), || async {
+        guest.unread_team_deliveries().unwrap() > 0
+            && host.storage.get_team_dispatch(id).unwrap().is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+    }).await;
+    let inbox = guest.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].items.len(), 2);
+    assert!(inbox[0].items.iter().any(|item| item.row.title_preview == "selected text"));
+    let received = inbox[0].items.iter().find(|item| item.row.primary_type == PasteType::File).unwrap();
+    let directory = received.row.saved_file_dir.as_ref().unwrap();
+    assert_eq!(std::fs::read(Path::new(directory).join("report.txt")).unwrap(), b"synthetic attachment");
+    let hash = *blake3::hash(b"synthetic attachment").as_bytes();
+    assert_eq!(guest.get_team_inbox_blob(&hash).unwrap().unwrap(), b"synthetic attachment");
+    assert!(!guest.blob_store().has_blob(&hash));
+    for item in [private, clip, file] {
+        assert!(guest.storage.get_item(item.id).unwrap().is_none());
+    }
+    assert_eq!(host.active_members().len(), 1);
+    assert_eq!(guest.active_members().len(), 1);
+    host.shutdown();
+    guest.shutdown();
+}
+
 #[tokio::test]
 async fn personal_team_firewall_blocks_cross_domain_and_isolates_inbox() {
     let d_alice = tempdir().unwrap();
@@ -644,8 +1011,18 @@ async fn team_nearby_join_sas_motif_reject_and_approve() {
         .pending_join_requests
         .remove(0);
     assert_eq!(host_prompt_2.verification_code, joiner_prompt_2.verification_code);
-    host.respond_team_nearby_join(host_prompt_2.request_id, true)
-        .unwrap();
+    let mut events = joiner.subscribe();
+    let (approval, late_cancel) = tokio::join!(
+        host.approve_team_join_in(host_prompt_2.request_id, tid),
+        async {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while !matches!(events.recv().await.unwrap(), EngineEvent::TeamCirclesChanged) {}
+            }).await.unwrap();
+            joiner.respond_team_nearby_join(joiner_prompt_2.request_id, false)
+        },
+    );
+    assert_eq!(approval.unwrap(), tid);
+    assert!(late_cancel.is_err(), "an installed membership cannot report cancellation");
 
     wait_for_condition(Duration::from_secs(5), || {
         let j = joiner.clone();
@@ -657,6 +1034,10 @@ async fn team_nearby_join_sas_motif_reject_and_approve() {
         }
     })
     .await;
+
+    assert_eq!(joiner.last_joined_team_request(), Some((joiner_prompt_2.request_id, tid)));
+    joiner.storage.purge_expired_team_data(circle.expires_at_ms.unwrap()).unwrap();
+    assert!(joiner.storage.read_config("team/last_join").unwrap().is_none());
 
     host.shutdown();
     joiner.shutdown();

@@ -144,34 +144,13 @@ export function TeamInbox({
   onBackToMyClips,
   notify,
 }: TeamInboxProps) {
-  const [circleFilter, setCircleFilter] = useState<string>("all");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<TeamContextMenuState | null>(null);
   const listRef = useRef<HTMLElement | null>(null);
 
-  const circlesInInbox = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; monogram: string }>();
-    for (const b of bundles) {
-      if (!map.has(b.team_circle_id)) {
-        map.set(b.team_circle_id, {
-          id: b.team_circle_id,
-          name: b.team_circle_name,
-          monogram: b.team_circle_monogram,
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [bundles]);
-
-  const visibleBundles = useMemo(
-    () =>
-      circleFilter === "all"
-        ? bundles
-        : bundles.filter(b => b.team_circle_id === circleFilter),
-    [bundles, circleFilter],
-  );
+  const visibleBundles = bundles;
 
   const visibleItems = useMemo(
     () => visibleBundles.flatMap(b => b.items),
@@ -214,6 +193,7 @@ export function TeamInbox({
   );
 
   const handleCopyItem = useCallback(async (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+    if (item.marked_sensitive && !revealedIds[item.team_item_id]) return;
     const payload = resolveTeamCopyPayload(item, explicitCopyValue);
     if (!payload) {
       notify(
@@ -234,10 +214,10 @@ export function TeamInbox({
         notify("Couldn't copy item", String(err));
       }
     }
-  }, [notify]);
+  }, [notify, revealedIds]);
 
   const handlePromote = useCallback(async (item: TeamInboxItemDto) => {
-    if (item.promoted_paste_id || busyId) return;
+    if (item.promoted_paste_id || busyId || (item.marked_sensitive && !revealedIds[item.team_item_id])) return;
     setBusyId(item.team_item_id);
     try {
       await api.promoteTeamItem(item.team_item_id, spacesEnabled ? defaultPromoteSpace : null);
@@ -252,10 +232,10 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, spacesEnabled]);
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, spacesEnabled]);
 
   const handleSaveBundleAll = useCallback(async (bundle: TeamInboxBundleDto) => {
-    if (busyId) return;
+    if (busyId || bundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id])) return;
     setBusyId(bundle.dispatch_id);
     try {
       const unpromoted = bundle.items.filter(it => !it.promoted_paste_id);
@@ -270,7 +250,7 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, spacesEnabled]);
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, spacesEnabled]);
 
   const handleDismiss = useCallback(async (item: TeamInboxItemDto) => {
     if (busyId) return;
@@ -422,9 +402,9 @@ export function TeamInbox({
           >
             <InboxIcon size={22} active color="var(--sig-cyan)" />
           </div>
-          <div style={{ fontSize: 15, fontWeight: 630 }}>Team Inbox is quiet</div>
+          <div style={{ fontSize: 15, fontWeight: 630 }}>No items received yet</div>
           <p style={{ fontSize: 12, color: "var(--ink-2)", maxWidth: 360, lineHeight: 1.5 }}>
-            Items teammates dispatch to you arrive here strictly isolated from your Personal clipboard until you explicitly copy or save them.
+            Clips and files you accept from this circle appear here. Save an item to add it to your clipboard history.
           </p>
           <button type="button" className="btn sm" onClick={onBackToMyClips}>
             <ArrowLeftIcon size={12} /> Back to My Clips
@@ -450,34 +430,10 @@ export function TeamInbox({
           }
         }}
       >
-        {circlesInInbox.length >= 2 && (
-          <div className="master-subbar">
-            <div style={{ display: "flex", alignItems: "center", gap: 4, overflowX: "auto" }}>
-              <button
-                type="button"
-                className={`btn xs ${circleFilter === "all" ? "cyan" : ""}`}
-                onClick={() => setCircleFilter("all")}
-              >
-                All Teams
-              </button>
-              {circlesInInbox.map(c => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`btn xs ${circleFilter === c.id ? "cyan" : ""}`}
-                  onClick={() => setCircleFilter(c.id)}
-                >
-                  <TeamDiamondMark size={8} />
-                  <span>{c.name}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
         <div className="master-scroll">
           {visibleBundles.map(bundle => {
             const allSaved = bundle.items.every(i => Boolean(i.promoted_paste_id));
+            const concealed = bundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id]);
             return (
               <div className="inbox-bundle" key={bundle.dispatch_id}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -490,7 +446,7 @@ export function TeamInbox({
                   <button
                     type="button"
                     className={`btn xs ${allSaved ? "em" : "cyan"}`}
-                    disabled={allSaved || busyId === bundle.dispatch_id}
+                    disabled={concealed || allSaved || busyId === bundle.dispatch_id}
                     onClick={() => void handleSaveBundleAll(bundle)}
                   >
                     {allSaved ? "All Saved" : "Save All"}
@@ -498,7 +454,7 @@ export function TeamInbox({
                 </div>
                 <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-cyan)" }}>
                   {bundle.team_circle_name} · {bundle.items.length} {bundle.items.length === 1 ? "item" : "items"}
-                  {bundle.note ? ` · "${bundle.note}"` : ""}
+                  {bundle.note && !concealed ? ` · "${bundle.note}"` : ""}
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 2 }}>
                   {bundle.items.map(it => {
@@ -538,7 +494,7 @@ export function TeamInbox({
                           <div style={{ fontSize: 11.5, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
                             <span className="trunc">
                               {it.marked_sensitive && !revealedIds[it.team_item_id]
-                                ? "Shielded Sensitive Item"
+                                ? "Private item"
                                 : itemTitle(it)}
                             </span>
                             {it.marked_sensitive && (
@@ -546,7 +502,7 @@ export function TeamInbox({
                             )}
                           </div>
                           <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                            {formatSize(it.total_size_bytes)} · {it.promoted_paste_id ? "Saved to My Clips" : "Isolated Inbox"}
+                            {formatSize(it.total_size_bytes)} · {it.promoted_paste_id ? "Saved to My Clips" : "Only in Teams"}
                           </div>
                         </div>
                         {it.promoted_paste_id ? (
@@ -582,10 +538,10 @@ export function TeamInbox({
             <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 11, fontWeight: 620 }}>
               <TeamDiamondMark size={10} />
               <UsersGroupIcon size={13} active color="var(--sig-cyan)" />
-              <span>TEAM INBOX · {selBundle.team_circle_name} · Push-Only Isolation</span>
+              <span>TEAM INBOX · {selBundle.team_circle_name}</span>
             </div>
             <span className="mono" style={{ fontSize: 10, color: "var(--ink-2)" }}>
-              Never auto-writes OS clipboard
+              Stays here until you copy or save it
             </span>
           </div>
 
@@ -606,17 +562,17 @@ export function TeamInbox({
               >
                 <ShieldWarningIcon size={20} active color="var(--sig-amber)" />
                 <strong style={{ fontSize: 12.5, color: "var(--sig-amber)" }}>
-                  Sender Overrode Sensitive Item Shield
+                  This item may contain private information
                 </strong>
                 <span style={{ fontSize: 11, color: "var(--ink-2)", maxWidth: 360 }}>
-                  Preview and thumbnails stay blurred for safety until you explicitly inspect this item.
+                  Reveal it only when you’re ready to view it.
                 </span>
                 <button
                   type="button"
                   className="btn sm amb"
                   onClick={() => setRevealedIds(prev => ({ ...prev, [sel.team_item_id]: true }))}
                 >
-                  <EyeIcon size={12} /> Inspect Item
+                  <EyeIcon size={12} /> Reveal item
                 </button>
               </div>
             ) : sel.primary_type === "Image" && sel.thumbnail_data_url ? (
@@ -688,24 +644,24 @@ export function TeamInbox({
                 {selBundle.sender_display_name} · {selBundle.sender_device_name} · {timeAgo(sel.received_at_ms)}
               </span>
             </div>
-            {selBundle.note && (
+            {selBundle.note && !selBundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id]) && (
               <div className="meta-row">
                 <span className="meta-k">Bundle Note</span>
                 <span className="meta-v">&ldquo;{selBundle.note}&rdquo;</span>
               </div>
             )}
-            <div className="meta-row">
-              <span className="meta-k">Integrity</span>
+            {sel.blake3_receipt && <div className="meta-row">
+              <span className="meta-k">Delivery</span>
               <span className="meta-v mono" style={{ color: "var(--sig-em)", display: "inline-flex", alignItems: "center", gap: 4 }}>
                 <CheckDoubleIcon size={12} />
-                {sel.blake3_receipt || "b3:verified"} · BLAKE3 Verified
+                Verified
               </span>
-            </div>
+            </div>}
           </div>
 
           <div className="detail-actions">
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {resolveTeamCopyPayload(sel) && (
+              {!isBlurred && resolveTeamCopyPayload(sel) && (
                 <button type="button" className="btn pri" onClick={() => void handleCopyItem(sel)}>
                   <CopyIcon size={13} />{" "}
                   {sel.primary_type === "File"
@@ -718,7 +674,7 @@ export function TeamInbox({
               <button
                 type="button"
                 className={`btn ${sel.promoted_paste_id ? "em" : "cyan"}`}
-                disabled={Boolean(sel.promoted_paste_id) || busyId === sel.team_item_id}
+                disabled={isBlurred || Boolean(sel.promoted_paste_id) || busyId === sel.team_item_id}
                 onClick={() => void handlePromote(sel)}
               >
                 {sel.promoted_paste_id ? (

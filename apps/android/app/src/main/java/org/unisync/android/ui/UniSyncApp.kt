@@ -194,6 +194,11 @@ fun UniSyncApp(
                     tabOrdinal = AppTab.CLIPBOARD.ordinal
                     prefs.updateOnboardingDone(true)
                 },
+                onTeams = {
+                    onEnsureProfile()
+                    tabOrdinal = AppTab.TEAMS.ordinal
+                    prefs.updateOnboardingDone(true)
+                },
                 onPairDevice = {
                     onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
@@ -209,6 +214,10 @@ fun UniSyncApp(
                 hideContent = { contentHidden = true },
                 workspaceRequest = workspaceRequest,
                 consumeWorkspaceRequest = { workspaceRequest = null },
+                openTeamsMembers = {
+                    tabOrdinal = AppTab.TEAMS.ordinal
+                    workspaceRequest = WorkspacePage.MEMBERS
+                },
                 widthSizeClass = widthSizeClass,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
@@ -225,6 +234,7 @@ private fun MainScaffold(
     hideContent: () -> Unit,
     workspaceRequest: WorkspacePage?,
     consumeWorkspaceRequest: () -> Unit,
+    openTeamsMembers: () -> Unit,
     widthSizeClass: WindowWidthSizeClass,
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
@@ -411,7 +421,7 @@ private fun MainScaffold(
 
     status?.nearbyPairing?.takeIf { it.incoming }?.let { prompt ->
         var responding by remember(prompt.requestId) { mutableStateOf(false) }
-        fun respond(approve: Boolean) {
+        fun respond(approve: Boolean, useTeams: Boolean = false) {
             responding = true
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
@@ -422,7 +432,15 @@ private fun MainScaffold(
                 } else {
                     responding = false
                     actions.rejectFeedback()
-                    actions.message(result?.optString("error") ?: "Pairing request expired")
+                    if (!useTeams) actions.message(result?.optString("error") ?: "Pairing request expired")
+                }
+                if (useTeams) {
+                    openTeamsMembers()
+                    actions.message(if (result?.optBoolean("ok") == true) {
+                        "Personal sync declined. Choose Join team to find a nearby device or use an invite."
+                    } else {
+                        "Couldn’t decline the pairing request. Choose Join team to use Teams."
+                    })
                 }
             }
         }
@@ -432,11 +450,14 @@ private fun MainScaffold(
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Pair with ${prompt.deviceName}?") },
-            text = { Text("${prompt.platform} · Confirm the requesting device shows code ${prompt.code}.") },
+            title = { Text("Share your clipboard history with ${prompt.deviceName}?") },
+            text = { Text("${prompt.platform} · Only pair a device you own. Check both screens for code ${prompt.code}.") },
             confirmButton = {
                 TextButton(enabled = !responding, onClick = { respond(true) }) {
-                    Text("Approve", color = c.accent.fg)
+                    Text("Sync my own devices", color = c.accent.fg)
+                }
+                TextButton(enabled = !responding, onClick = { respond(false, useTeams = true) }) {
+                    Text("Use Teams instead", color = c.accent.fg)
                 }
             },
             dismissButton = {

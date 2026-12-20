@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-20
+
+### Changed
+- Choose **Teams** during setup to share selected clips and files with other people. **Sync my devices** shares clipboard history and is only for devices you own.
+- In desktop **Teams**, switch circles to see each inbox, review incoming shares, and check who belongs to the circle and which devices they use.
+- Compare the code on both screens when someone nearby asks to join. The owner can choose a circle, create one, or decline.
+- Review sensitive items before sending. Choose 5, 10 or 15 seconds for **Undo**. The default is 10 seconds, and nothing is sent until the timer finishes.
+
+### Fixed
+- A device removed from personal sync can join as a separate person when it has no other active Teams. Already shared clipboard history remains on the receiving device.
+- Desktop reports actual delivery results, including offline devices and partial failures. Retrying keeps the intended devices and items.
+
 ## [0.11.1] - 2026-12-19
 
 ### Added

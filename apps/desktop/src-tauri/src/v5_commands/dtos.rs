@@ -387,6 +387,7 @@ pub struct TeamMemberUserDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamNearbyJoinRequestDto {
     pub request_id: String,
+    pub peer_device_id: String,
     pub team_circle_id: String,
     pub user_id: String,
     pub display_name: String,
@@ -564,6 +565,7 @@ pub struct TeamDispatchRouteDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamDispatchPlanDto {
+    pub review_versions: std::collections::HashMap<uuid::Uuid, String>,
     pub team_circle_id: String,
     pub ttl_secs: u64,
     pub routes: Vec<TeamDispatchRouteDto>,

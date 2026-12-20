@@ -518,7 +518,6 @@ const fallbackState: {
   clipSpaces: Record<string, { space_id: SpaceId; is_bridged?: boolean; bridged_expires_at_ms?: number | null }>;
   pasteStack: PasteStackStateDto;
   pendingTeamOffers: TeamArrivalOfferDto[];
-  activeReceipts: Record<string, TeamDispatchBatchReceiptDto>;
 } = {
   spaces: loadJson<SpacesStateDto>(STORAGE_SPACES_KEY, defaultSpacesState()),
   hotkeys: loadJson<HotkeyPrefsDto>(STORAGE_HOTKEYS_KEY, defaultHotkeyPrefs()),
@@ -539,7 +538,6 @@ const fallbackState: {
     auto_pop_experimental: false,
   },
   pendingTeamOffers: [],
-  activeReceipts: {},
 };
 
 function emitLocalEvent<T>(eventName: string, payload: T): void {
@@ -583,6 +581,19 @@ async function invokeWithFallback<T>(
   } catch {
     return await fallback();
   }
+}
+
+// Browser previews may simulate circle management. Native Teams must surface
+// every rejection, including missing commands and permission failures.
+async function invokeTeam<T>(
+  command: string,
+  args: Record<string, unknown> | undefined,
+  preview: () => T,
+): Promise<T> {
+  if (import.meta.env.DEV && typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+    return preview();
+  }
+  return invoke<T>(command, args);
 }
 
 function makeLocalId(prefix: string): string {
@@ -1185,7 +1196,7 @@ export const api = {
 
   // --- Team Circles & Split-Route Dispatch ---
   openTeamDispatchWithItems: (itemIds: string[]) =>
-    invokeWithFallback<void>(
+    invokeTeam<void>(
       "open_team_dispatch_with_items",
       { itemIds },
       () => {
@@ -1194,7 +1205,7 @@ export const api = {
     ),
 
   listTeamCircles: () =>
-    invokeWithFallback<TeamCircleDto[]>(
+    invokeTeam<TeamCircleDto[]>(
       "list_team_circles",
       undefined,
       () => fallbackState.teamCircles.filter((c) => c.status === "active"),
@@ -1209,7 +1220,7 @@ export const api = {
     allowMeshVpn?: boolean;
     stealthMdns?: boolean;
   }) =>
-    invokeWithFallback<TeamCircleDto>(
+    invokeTeam<TeamCircleDto>(
       "create_team_circle",
       {
         name: params.name,
@@ -1284,7 +1295,7 @@ export const api = {
     ),
 
   joinTeamCircleCode: (codeOrQr: string) =>
-    invokeWithFallback<TeamCircleDto>(
+    invokeTeam<TeamCircleDto>(
       "join_team_circle_code",
       { codeOrQr },
       () => {
@@ -1321,7 +1332,7 @@ export const api = {
     ),
 
   requestTeamNearbyJoin: (teamCircleId: string, hostAddr?: string | null) =>
-    invokeWithFallback<{ request_id: string; verification_code: string; motif_seed: string }>(
+    invokeTeam<{ request_id: string; verification_code: string; motif_seed: string }>(
       "request_team_nearby_join",
       { teamCircleId, hostAddr: hostAddr ?? null },
       () => ({
@@ -1332,7 +1343,7 @@ export const api = {
     ),
 
   respondTeamNearbyJoin: (requestId: string, approve: boolean) =>
-    invokeWithFallback<void>(
+    invokeTeam<void>(
       "respond_team_nearby_join",
       { requestId, approve },
       () => {
@@ -1372,7 +1383,7 @@ export const api = {
     ),
 
   revokeTeamMember: (teamCircleId: string, userId: string, deviceId?: string | null) =>
-    invokeWithFallback<void>(
+    invokeTeam<void>(
       "revoke_team_member",
       { teamCircleId, userId, deviceId: deviceId ?? null },
       () => {
@@ -1401,7 +1412,7 @@ export const api = {
     ),
 
   leaveTeamCircle: (teamCircleId: string, dissolve = false) =>
-    invokeWithFallback<void>(
+    invokeTeam<void>(
       "leave_team_circle",
       { teamCircleId, dissolve },
       () => {
@@ -1412,73 +1423,17 @@ export const api = {
       },
     ),
 
+  stageTeamFiles: (paths: string[]): Promise<PasteItemDto[]> =>
+    invoke<PasteItemDto[]>("stage_team_files", { paths }),
+
   dispatchTeamBatch: (plan: TeamDispatchPlanDto) =>
-    invokeWithFallback<TeamDispatchBatchReceiptDto>(
-      "dispatch_team_batch",
-      { plan },
-      () => {
-        const now = Date.now();
-        const circle = fallbackState.teamCircles.find((c) => c.team_circle_id === plan.team_circle_id);
-        const batchId = makeLocalId("batch");
-        const deviceReceipts: TeamDispatchBatchReceiptDto["device_receipts"] = [];
-        for (const route of plan.routes) {
-          const member = circle?.members.find((m) => m.user_id === route.recipient_user_id);
-          for (const devId of route.recipient_device_ids) {
-            const dev = member?.devices.find((d) => d.device_id === devId);
-            const dispatchId = makeLocalId("disp");
-            const isOnline = dev?.online ?? true;
-            deviceReceipts.push({
-              dispatch_id: dispatchId,
-              recipient_user_id: route.recipient_user_id,
-              recipient_user_name: member?.display_name ?? "Teammate",
-              recipient_initials: member?.initials ?? "TM",
-              recipient_device_id: devId,
-              recipient_device_name: dev?.device_name ?? "Device",
-              recipient_platform: dev?.platform ?? "Desktop",
-              item_count: route.item_ids.length,
-              accepted_item_count: isOnline ? route.item_ids.length : 0,
-              total_bytes: route.item_ids.length * 48_000,
-              transferred_bytes: isOnline ? route.item_ids.length * 48_000 : 0,
-              state: isOnline ? "AcceptedVerified" : "QueuedOffline",
-              blake3_receipt: isOnline ? makeHexDigest(`${dispatchId}:${route.item_ids.join(",")}`) : null,
-              error: null,
-              updated_at_ms: now,
-            });
-          }
-        }
-        const receipt: TeamDispatchBatchReceiptDto = {
-          batch_id: batchId,
-          team_circle_id: plan.team_circle_id,
-          team_circle_name: circle?.name ?? "Team Circle",
-          created_at_ms: now,
-          ttl_secs: plan.ttl_secs,
-          device_receipts: deviceReceipts,
-        };
-        fallbackState.activeReceipts[batchId] = receipt;
-        emitLocalEvent("unisync://team-receipt", receipt);
-        return receipt;
-      },
-    ),
+    invoke<TeamDispatchBatchReceiptDto>("dispatch_team_batch", { plan }),
 
   cancelTeamDispatch: (dispatchId: string) =>
-    invokeWithFallback<void>(
-      "cancel_team_dispatch",
-      { dispatchId },
-      () => {
-        for (const receipt of Object.values(fallbackState.activeReceipts)) {
-          for (const dev of receipt.device_receipts) {
-            if (dev.dispatch_id === dispatchId) {
-              dev.state = "Cancelled";
-              dev.updated_at_ms = Date.now();
-              emitLocalEvent("unisync://team-receipt", receipt);
-            }
-          }
-        }
-      },
-    ),
+    invoke<void>("cancel_team_dispatch", { dispatchId }),
 
   listTeamInbox: (teamCircleId?: string | null) =>
-    invokeWithFallback<TeamInboxBundleDto[]>(
+    invokeTeam<TeamInboxBundleDto[]>(
       "list_team_inbox",
       { teamCircleId: teamCircleId ?? null },
       () => {
@@ -1496,7 +1451,7 @@ export const api = {
     acceptedItemIds?: string[];
     autoAcceptSender?: boolean;
   }) =>
-    invokeWithFallback<void>(
+    invokeTeam<void>(
       "respond_team_offer",
       {
         dispatchId: params.dispatchId,
@@ -1563,7 +1518,7 @@ export const api = {
     ),
 
   promoteTeamItem: (teamItemId: string, targetSpace?: SpaceId | null) =>
-    invokeWithFallback<string>(
+    invokeTeam<string>(
       "promote_team_item",
       { teamItemId, targetSpace: targetSpace ?? null },
       () => {
@@ -1582,7 +1537,7 @@ export const api = {
     ),
 
   dismissTeamInboxItem: (teamItemId: string) =>
-    invokeWithFallback<void>(
+    invokeTeam<void>(
       "dismiss_team_inbox_item",
       { teamItemId },
       () => {
@@ -1599,19 +1554,8 @@ export const api = {
       },
     ),
 
-  screenItemsShield: (itemIds: string[], itemsForFallback?: PasteItemDto[]) =>
-    invokeWithFallback<Record<string, ShieldFindingDto[]>>(
-      "screen_items_shield",
-      { itemIds },
-      () => {
-        if (!itemsForFallback) return {};
-        const set = new Set(itemIds);
-        return screenItemsLocally(
-          itemsForFallback.filter((i) => set.has(i.id)),
-          { spacesEnabled: fallbackState.spaces.enabled },
-        );
-      },
-    ),
+  screenItemsShield: (itemIds: string[]) =>
+    invoke<Record<string, ShieldFindingDto[]>>("screen_items_shield", { itemIds }),
 
   // --- v5.1 UniSync Spaces (CD-16 – CD-19) ---
   getSpacesState: () =>
@@ -1999,7 +1943,7 @@ export const api = {
     listenWithFallback<TeamArrivalOfferDto>("unisync://team-offer", handler),
 
   onTeamReceiptUpdated: (handler: (receipt: TeamDispatchBatchReceiptDto) => void): Promise<UnlistenFn> =>
-    listenWithFallback<TeamDispatchBatchReceiptDto>("unisync://team-receipt", handler),
+    listen<TeamDispatchBatchReceiptDto>("unisync://team-receipt", ({ payload }) => handler(payload)),
 
   onFocusMainItem: (handler: (payload: { itemId: string }) => void): Promise<UnlistenFn> =>
     listenWithFallback<{ itemId: string }>("unisync://focus-main-item", handler),

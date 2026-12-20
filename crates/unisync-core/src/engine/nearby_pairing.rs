@@ -371,6 +371,7 @@ impl UniSyncEngine {
                 self.connectivity
                     .validate_profile(&self.storage, current, self.device_id(), &remote.profile)
                     .map_err(pairing_error)?;
+                self.reconcile_team_identity(current)?;
                 next.add_member(&self.identity, remote.profile.clone())?;
                 self.storage.save_circle_snapshot(next.snapshot())?;
                 *current = next;
@@ -451,6 +452,7 @@ impl UniSyncEngine {
                     "This device already belongs to another Device Circle",
                 ));
             }
+            self.reconcile_team_identity(current)?;
             self.storage.save_circle_snapshot(joined.snapshot())?;
             *current = joined;
         }
@@ -705,6 +707,128 @@ mod tests {
         })
         .await
         .expect("both devices established a trusted LAN session");
+    }
+
+    #[tokio::test]
+    async fn cancelling_team_request_closes_the_host_prompt_without_granting_access() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let host = start(a.path(), "Host", PlatformKind::Windows).await;
+        let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
+        observe(&guest, &host);
+        let request = guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let target = host.create_team_circle(crate::CreateTeamCircleParams {
+            name: "Shared".into(), ..Default::default()
+        }).unwrap();
+        let incoming = host.pending_team_nearby_joins().pop().unwrap();
+        assert!(incoming.incoming);
+        assert_eq!(incoming.verification_code, request.verification_code);
+        assert!(guest.respond_team_nearby_join(request.request_id, true).is_err());
+        observe(&guest, &host);
+        assert!(guest.ask_to_join_team(host.device_id()).await.is_err());
+        assert_eq!(host.pending_team_nearby_joins().len(), 1);
+        guest.respond_team_nearby_join(request.request_id, false).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !guest.pending_team_nearby_joins().is_empty() || !host.pending_team_nearby_joins().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(guest.list_team_circles().unwrap().is_empty());
+        assert!(host.respond_team_join_in(incoming.request_id, Some(target.team_circle_id)).is_err());
+        assert!(host.create_circle_for_team_join(incoming.request_id, "Too late".into()).await.is_err());
+        assert_eq!(host.list_team_circles().unwrap().len(), 1);
+        assert_eq!(host.list_team_circles().unwrap()[0].members.len(), 1);
+        assert_eq!(host.active_members().len(), 1);
+        assert_eq!(guest.active_members().len(), 1);
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn new_circle_and_first_guest_are_committed_together() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let host = start(a.path(), "Host", PlatformKind::Windows).await;
+        let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
+        observe(&guest, &host);
+        guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let incoming = host.pending_team_nearby_joins().pop().unwrap();
+        assert!(host.create_circle_for_team_join(incoming.request_id, " ".into()).await.is_err());
+        assert!(host.list_team_circles().unwrap().is_empty());
+        let id = host.create_circle_for_team_join(incoming.request_id, "Our circle".into()).await.unwrap();
+        assert!(host.create_circle_for_team_join(incoming.request_id, "Duplicate".into()).await.is_err());
+        let circles = host.list_team_circles().unwrap();
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0].members.len(), 2);
+        assert_eq!(circles[0].team_circle_id, id);
+        assert_eq!(circles[0].ttl_mode, unisync_protocol::TeamTtlMode::Persistent);
+        timeout(Duration::from_secs(5), async {
+            while guest.list_team_circles().unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(guest.list_team_circles().unwrap()[0].team_circle_id, id);
+        assert_eq!(guest.active_members().len(), 1);
+        assert_eq!(host.active_members().len(), 1);
+        guest.shutdown();
+        host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn team_request_never_pairs_and_only_joins_the_chosen_circle() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let host = start(a.path(), "Host", PlatformKind::Windows).await;
+        let guest = start(b.path(), "Guest", PlatformKind::MacOs).await;
+        observe(&guest, &host);
+        let request = guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let incoming = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(req) = host.pending_team_nearby_joins().pop() { break req; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(incoming.verification_code, request.verification_code);
+        assert!(host.nearby_pairing_prompt().is_none());
+        assert!(host.respond_team_nearby_join(incoming.request_id, true).is_err());
+        host.respond_team_nearby_join(incoming.request_id, false).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !guest.pending_team_nearby_joins().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(guest.list_team_circles().unwrap().is_empty());
+        observe(&guest, &host);
+        guest.ask_to_join_team(host.device_id()).await.unwrap();
+        let host_request = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(req) = host.pending_team_nearby_joins().pop() { break req; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let other = host.create_team_circle(crate::CreateTeamCircleParams {
+            name: "Other".into(), ..Default::default()
+        }).unwrap();
+        let team = host.create_team_circle(crate::CreateTeamCircleParams {
+            name: "Shared".into(), ..Default::default()
+        }).unwrap();
+        assert_eq!(host.active_members().len(), 1);
+        assert!(guest.list_team_circles().unwrap().is_empty());
+        host.respond_team_join_in(host_request.request_id, Some(team.team_circle_id)).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while guest.list_team_circles().unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let joined = guest.list_team_circles().unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].team_circle_id, team.team_circle_id);
+        assert_eq!(host.list_team_circles().unwrap().iter().find(|c| c.team_circle_id == other.team_circle_id)
+            .unwrap().members.len(), 1);
+        assert_eq!(host.active_members().len(), 1);
+        assert_eq!(guest.active_members().len(), 1);
+        guest.shutdown();
+        host.shutdown();
     }
 
     #[tokio::test]

@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -49,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -65,8 +68,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -1794,6 +1799,9 @@ internal class TeamDispatchController(
             }
             if (revision == loadRevision) refreshReceipts()
             if (revision == loadRevision) refreshHistory()
+        } catch (e: CancellationException) {
+            if (revision == loadRevision) state = state.copy(loading = false)
+            throw e
         } catch (e: Exception) {
             if (revision != loadRevision) return
             invalidateRequests()
@@ -1822,6 +1830,9 @@ internal class TeamDispatchController(
                 spacesEnabled = result.spacesEnabled || state.spacesEnabled,
                 screenResult = result
             )
+        } catch (e: CancellationException) {
+            if (revision == screenRevision) state = state.copy(screening = false)
+            throw e
         } catch (e: Exception) {
             if (revision != screenRevision) return
             state = state.copy(
@@ -2134,6 +2145,9 @@ internal class TeamDispatchController(
             )
             refreshAfterMutation(includeReceipts = false)
             Result.success(batch)
+        } catch (e: CancellationException) {
+            state = state.copy(dispatching = false)
+            throw e
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: failureMessage
             state = state.copy(dispatching = false, dispatchError = msg)
@@ -2171,6 +2185,9 @@ internal class TeamDispatchController(
                 batches = list,
                 focusedBatchId = focused
             )
+        } catch (e: CancellationException) {
+            if (revision == receiptsRevision) state = state.copy(receiptsLoading = false)
+            throw e
         } catch (e: Exception) {
             if (revision != receiptsRevision) return
             state = state.copy(
@@ -2201,6 +2218,9 @@ internal class TeamDispatchController(
                 historyError = null,
                 history = list
             )
+        } catch (e: CancellationException) {
+            if (revision == historyRevision) state = state.copy(historyLoading = false)
+            throw e
         } catch (e: Exception) {
             if (revision != historyRevision) return
             state = state.copy(
@@ -2232,13 +2252,14 @@ internal class TeamDispatchController(
             Result.success(result)
         } catch (e: Exception) {
             state = state.copy(cancellingDispatchIds = state.cancellingDispatchIds - dispatchId)
+            if (e is CancellationException) throw e
             if (refreshPending && !mutationInFlight()) loadInitial(initialClipIds)
             Result.failure(e)
         }
     }
 
     suspend fun retryDispatch(dispatchId: String, ttlSecs: Long? = null): Result<RetryDispatchResult> {
-        if (dispatchId in state.retryingDispatchIds) {
+        if (state.loading || state.dispatching || dispatchId in state.retryingDispatchIds) {
             return Result.failure(IllegalStateException("Retry already in progress."))
         }
         state = state.copy(retryingDispatchIds = state.retryingDispatchIds + dispatchId)
@@ -2255,6 +2276,7 @@ internal class TeamDispatchController(
             Result.success(result)
         } catch (e: Exception) {
             state = state.copy(retryingDispatchIds = state.retryingDispatchIds - dispatchId)
+            if (e is CancellationException) throw e
             if (refreshPending && !mutationInFlight()) loadInitial(initialClipIds)
             Result.failure(e)
         }
@@ -2278,11 +2300,97 @@ fun TeamDispatchScreen(
     val c = UniSyncTheme.colors
 
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
-    LaunchedEffect(controller, lifecycle, stateVersion) {
-        if (lifecycle == Lifecycle.State.RESUMED) {
-            scope.launch { controller.loadInitial(initialIds) }
+    val owner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    val preferences = remember(context) { context.getSharedPreferences("team_sharing", android.content.Context.MODE_PRIVATE) }
+    val choices = listOf(5, 10, 15)
+    var undoSeconds by remember { mutableStateOf(preferences.getInt("undo_seconds", 10).takeIf { it in choices } ?: 10) }
+    var pending by remember(controller) { mutableStateOf<(suspend () -> Unit)?>(null) }
+    var remaining by remember(controller) { mutableStateOf(0) }
+    var confirming by remember(controller) { mutableStateOf(false) }
+    var reviewTitle by remember(controller) { mutableStateOf("") }
+    var submitting by remember(controller) { mutableStateOf(false) }
+
+    fun cancelPending() {
+        pending = null
+        remaining = 0
+        confirming = false
+    }
+    fun reviewSend(retry: Boolean = false, action: suspend () -> Unit) {
+        val reviewed = controller.state
+        if (pending != null || submitting || reviewed.loading || reviewed.dispatching ||
+            owner.lifecycle.currentState != Lifecycle.State.RESUMED) return
+        // Mobile previews can be truncated. Confirm every send, including unclassified codes.
+        val name = reviewed.activeTeam?.name ?: "this circle"
+        reviewTitle = when {
+            retry -> "Retry for the original recipient?"
+            reviewed.mode == DispatchMode.TEAM_SEND && reviewed.sendScope == TeamSendScope.ENTIRE_TEAM ->
+                if (reviewed.sendOnlineOnly) "Send to everyone online in $name?" else "Send to everyone in $name?"
+            else -> "Send to the selected recipients in $name?"
         }
+        confirming = true
+        remaining = 0
+        pending = {
+            val live = controller.state
+            if (live.loading || live.dispatching || live.mode != reviewed.mode ||
+                (!retry && (live.screening || live.screenResult != reviewed.screenResult ||
+                    live.clips != reviewed.clips)) ||
+                live.activeTeam != reviewed.activeTeam || live.localUserId != reviewed.localUserId ||
+                live.localDeviceId != reviewed.localDeviceId || live.selectedSendClipIds != reviewed.selectedSendClipIds ||
+                live.sendScope != reviewed.sendScope || live.sendOnlineOnly != reviewed.sendOnlineOnly ||
+                live.selectedDevicesByMember != reviewed.selectedDevicesByMember ||
+                live.sendSelectedMemberIds != reviewed.sendSelectedMemberIds ||
+                live.splitRoutesByClip != reviewed.splitRoutesByClip ||
+                live.splitDeviceOnlyRoutes != reviewed.splitDeviceOnlyRoutes ||
+                live.splitNotesByMember != reviewed.splitNotesByMember || live.sendNote != reviewed.sendNote ||
+                live.overriddenClipIds != reviewed.overriddenClipIds || live.targetSpace != reviewed.targetSpace ||
+                live.shieldPolicy != reviewed.shieldPolicy || live.ttlSecs != reviewed.ttlSecs) {
+                actions.message("Selection changed. Review your items and recipients again.")
+            } else action()
+        }
+    }
+    LaunchedEffect(lifecycle, pending, confirming) {
+        if (lifecycle != Lifecycle.State.RESUMED) {
+            cancelPending()
+            return@LaunchedEffect
+        }
+        val action = pending ?: return@LaunchedEffect
+        if (confirming) return@LaunchedEffect
+        while (remaining > 0) {
+            delay(1_000L)
+            remaining--
+        }
+        if (pending !== action) return@LaunchedEffect
+        submitting = true
+        cancelPending()
+        scope.launch {
+            try {
+                if (owner.lifecycle.currentState == Lifecycle.State.RESUMED) action()
+            } finally {
+                submitting = false
+            }
+        }
+    }
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { cancelPending() },
+            title = { Text(if (confirming) reviewTitle else "Sending in $remaining seconds") },
+            text = { Text(if (confirming) "Check the recipients and any codes, keys or private details before sending."
+                else "Nothing has been sent yet.") },
+            dismissButton = { TextButton(onClick = { cancelPending() }) { Text(if (confirming) "Cancel" else "Undo") } },
+            confirmButton = {
+                if (confirming) TextButton(onClick = { remaining = undoSeconds; confirming = false }) { Text("Confirm send") }
+            }
+        )
+    }
+
+    val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    // A review must neither cancel an in-flight read nor launch one on Undo.
+    // Only actual workspace changes and resumes request a refresh.
+    LaunchedEffect(controller, lifecycle, stateVersion) {
+        if (lifecycle != Lifecycle.State.RESUMED) return@LaunchedEffect
+        snapshotFlow { pending == null && !submitting }.first { it }
+        controller.loadInitial(initialIds)
     }
 
     // 4-second auto-reset for 2-step Shield override confirmation (desktop CD-15/CD-19 parity).
@@ -2395,6 +2503,17 @@ fun TeamDispatchScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
     ) {
+        item(key = "send-delay") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Undo send", modifier = Modifier.weight(1f))
+                choices.forEach { seconds ->
+                    TextButton(onClick = {
+                        undoSeconds = seconds
+                        preferences.edit().putInt("undo_seconds", seconds).apply()
+                    }) { Text(if (undoSeconds == seconds) "✓ ${seconds}s" else "${seconds}s") }
+                }
+            }
+        }
         // 1. Team Circle Selector Header Card (Single-Circle Lock)
         item(key = "team-header") {
             TeamCircleSelectorCard(
@@ -2711,7 +2830,7 @@ fun TeamDispatchScreen(
                                 },
                                 onNoteChange = { note -> controller.updateState { it.copy(sendNote = note) } },
                                 onSend = {
-                                    scope.launch {
+                                    reviewSend {
                                         val result = controller.submitTeamSend(sendValidation.reviewVersions)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -2820,7 +2939,7 @@ fun TeamDispatchScreen(
                                 routableCount = routableClips.size,
                                 onClearRoutes = { controller.clearRoutes() },
                                 onBeamAll = {
-                                    scope.launch {
+                                    reviewSend {
                                         val result = controller.submitSplitRoute(splitValidation.reviewVersions)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -2874,7 +2993,7 @@ fun TeamDispatchScreen(
                                     }
                                 },
                                 onRetry = { dv ->
-                                    scope.launch {
+                                    reviewSend(retry = true) {
                                         val result = controller.retryDispatch(dv.dispatchId, activeBatch.ttlSecs)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -2964,7 +3083,7 @@ fun TeamDispatchScreen(
                                     }
                                 },
                                 onRetry = {
-                                    scope.launch {
+                                    reviewSend(retry = true) {
                                         val result = controller.retryDispatch(entry.dispatchId)
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
@@ -3310,16 +3429,16 @@ private fun ShieldPolicyAndTtlCard(
                 }
             }
 
-            // Dispatch TTL Presets (Forced to 15m Ephemeral when any override is active!)
+            // Keep items for Presets (Forced to 15m Ephemeral when any override is active!)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Dispatch TTL", style = UniSyncCaption, color = c.text.tertiary)
+                    Text("Keep items for", style = UniSyncCaption, color = c.text.tertiary)
                     if (hasOverrides) {
-                        UniSyncPill("Locked ≤ 15m (Secret Override)", style = PillStyle.WARNING, uppercase = false)
+                        UniSyncPill("Private items expire in 15 minutes", style = PillStyle.WARNING, uppercase = false)
                     }
                 }
                 FlowRow(
@@ -4215,12 +4334,12 @@ private fun ReceiptsOverviewCard(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        "BLAKE3 Receipt Matrix",
+                        "Delivery status",
                         style = MaterialTheme.typography.titleMedium,
                         color = c.text.primary
                     )
                     Text(
-                        "Per-recipient QUIC offers · zero cross-recipient metadata leakage",
+                        "Track delivery to each device",
                         style = UniSyncCaption,
                         color = c.text.tertiary
                     )
@@ -4409,7 +4528,7 @@ private fun RecipientReceiptGroupCard(
                                 text = buildString {
                                     append("Accepted ${dv.acceptedItemCount}/${dv.itemCount}")
                                     if (!dv.blake3Receipt.isNullOrBlank()) {
-                                        append(" · BLAKE3 ${dv.blake3Receipt.take(14)}…")
+                                        append(" · Verified")
                                     }
                                 },
                                 style = UniSyncCode,

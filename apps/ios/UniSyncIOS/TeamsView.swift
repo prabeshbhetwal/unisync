@@ -10,7 +10,7 @@ private struct TeamsSnapshot: Decodable {
         let online, isSelf, canRevoke: Bool
     }
     struct Person: Decodable, Identifiable {
-        let id, name, role, fingerprint: String
+        let id, name, role: String
         let isSelf, canRevoke, trusted: Bool
         let devices: [Device]
     }
@@ -33,15 +33,14 @@ private struct TeamsSnapshot: Decodable {
     struct Room: Decodable, Identifiable {
         let id, name, host: String
         let nearby: Bool
-    }
-    struct Request: Decodable, Identifiable {
-        struct Tile: Decodable {
-            let background, glyph, description: String
-            let lightInk: Bool
+
+        var title: String {
+            name == "Private room · \(id.prefix(8))" ? "Private room" : name
         }
-        let id, teamId, name, device, platform, code: String
-        let incoming: Bool
-        let tiles: [Tile]
+        var label: String { host.isEmpty ? title : "\(title) · \(host)" }
+    }
+    struct NearbyDevice: Decodable, Identifiable {
+        let id, name, platform: String
     }
     struct Invite: Decodable, Identifiable {
         let id, name, code, qr: String
@@ -50,7 +49,9 @@ private struct TeamsSnapshot: Decodable {
 
     let teams: [Team]
     let rooms: [Room]
-    var requests: [Request]
+    let nearbyDevices: [NearbyDevice]
+    var requests: [TeamJoinState.Request]
+    let lastJoinedRequest: TeamJoinState.Completion?
     let profile: String
 }
 
@@ -64,7 +65,21 @@ private struct TeamConfirmation {
     let label: String
     let detail: String
     let destructive: Bool
+    let requestID: String?
+    let deviceID: String?
     let action: () -> Void
+}
+
+private struct NewCircleApproval: View {
+    let approve: (String) -> Void
+    @State private var name = ""
+
+    var body: some View {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        TextField("New circle name", text: $name)
+        Button("Create and add") { approve(trimmed) }
+            .disabled(trimmed.isEmpty || trimmed.utf8.count > 64)
+    }
 }
 
 struct TeamsView: View {
@@ -74,12 +89,10 @@ struct TeamsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var phase
     @State private var snapshot: TeamsSnapshot?
-    @State private var teamID = ""
     @State private var form: FormMode?
-    @State private var busy = false
+    @State private var localBusy = false
     @State private var loadFailed = false
     @State private var revision = 0
-    @State private var pendingTeamID: String?
     @State private var confirmation: TeamConfirmation?
     @State private var invite: TeamsSnapshot.Invite?
     @State private var name = ""
@@ -99,6 +112,8 @@ struct TeamsView: View {
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var raised: Color { UniSyncTokens.color("surface.raised", effectiveScheme) }
     private var ready: Bool { store.nativeReady && phase == .active && !captured }
+    private var busy: Bool { localBusy || store.teamActionInProgress }
+    private var waiting: Bool { store.teamJoin.requestID != nil }
     private var primary: UniSyncProminentButtonStyle {
         .init(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true)
     }
@@ -127,11 +142,11 @@ struct TeamsView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             captured = UIScreen.main.isCaptured
         }
-        .task(id: "\(ready)-\(revision)") {
+        .task(id: "\(ready)-\(revision)-\(busy)") {
             guard ready, !busy else { return }
             while !Task.isCancelled {
                 await refresh()
-                let fast = form == .join || pendingTeamID != nil
+                let fast = form == .join || waiting
                 try? await Task.sleep(for: .seconds(fast ? 1.5 : 3))
             }
         }
@@ -147,7 +162,7 @@ struct TeamsView: View {
         .onDisappear {
             actionTask?.cancel()
             actionTask = nil
-            busy = false
+            localBusy = false
             revision += 1
             cancelCamera()
             clearPrivateContent()
@@ -183,9 +198,9 @@ struct TeamsView: View {
         Section {
             HStack {
                 Button(form == .create ? "Cancel" : "Create team") { toggle(.create) }
-                    .disabled(busy || (form != .create && (pendingTeamID != nil || loadFailed)))
+                    .disabled(busy || (form != .create && (waiting || loadFailed)))
                 Button(form == .join ? "Cancel" : "Join team") { toggle(.join) }
-                    .disabled(busy || (form != .join && (pendingTeamID != nil || loadFailed)))
+                    .disabled(busy || (form != .join && (waiting || loadFailed)))
             }
             .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
         } footer: {
@@ -194,25 +209,30 @@ struct TeamsView: View {
         .listRowBackground(raised)
 
         if ready && !loadFailed {
+            if waiting && !busy && (store.teamJoin.cancelling || !data.requests.contains(where: { !$0.incoming })) {
+                ProgressView(store.teamJoin.cancelling
+                    ? "Couldn’t cancel. Checking whether you joined…"
+                    : "Checking the host’s response…")
+            }
             ForEach(data.requests) { request in
                 let title = data.teams.first { $0.id == request.teamId }?.name
-                    ?? data.rooms.first { $0.id == request.teamId }?.name ?? "Nearby team"
+                    ?? data.rooms.first { $0.id == request.teamId }?.title ?? "Nearby team"
                 verification(request, title: title)
                     .disabled(busy)
             }
         }
         if form == .create {
             createForm
-                .disabled(busy || loadFailed || pendingTeamID != nil)
+                .disabled(busy || loadFailed || waiting)
         } else if form == .join {
             joinForm(data)
-                .disabled(busy || loadFailed || pendingTeamID != nil)
-        } else if let team = data.teams.first(where: { $0.id == teamID }) ?? data.teams.first {
+                .disabled(busy || loadFailed || waiting)
+        } else if let team = data.teams.first(where: { $0.id == store.selectedTeamID }) ?? data.teams.first {
             details(team, teams: data.teams)
                 .disabled(busy || loadFailed)
-        } else if pendingTeamID == nil {
+        } else if !waiting && data.requests.isEmpty {
             ContentUnavailableView("No teams yet", systemImage: "person.3",
-                description: Text("Create a team to invite people, or join one with a code, a QR link or nearby approval."))
+                description: Text("Tap Join team to choose a nearby device or use an invite. The other person can create a circle when they approve."))
                 .listRowBackground(Color.clear)
         }
     }
@@ -222,7 +242,7 @@ struct TeamsView: View {
         scanning = false
         credential = ""
         confirmation = nil
-        snapshot?.requests = []
+        snapshot = nil
     }
 
     private func cancelCamera() {
@@ -272,7 +292,7 @@ struct TeamsView: View {
             if access != "locked" {
                 Toggle("Hide team and host names on the network", isOn: $stealth)
             }
-            Toggle("Allow mesh VPN alongside LAN", isOn: $mesh)
+            Toggle("Also allow connections over a private network", isOn: $mesh)
             Button("Create team") {
                 perform("create", [
                     "name": trimmed, "monogram": monogram, "ttl": duration,
@@ -298,6 +318,35 @@ struct TeamsView: View {
             ? (data.rooms.count == 1 ? data.rooms.first : nil)
             : data.rooms.first { $0.id == roomID }
         Section {
+            Text("Choose someone on the same network. They can select a circle or create one when they approve. Your personal clipboard history stays private.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .accessibilityIdentifier("teams.join.nearby")
+            if data.nearbyDevices.isEmpty {
+                Text("No devices found yet. Keep UniSync open on both devices and allow local network access.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(data.nearbyDevices) { device in
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(device.name).font(.headline)
+                        Text(device.platform).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Ask to join") {
+                        confirm("Send request", "Share your name (\(data.profile)) and device with \(device.name)? Compare the six digits on both screens before they approve. Your clipboard history stays private.", deviceID: device.id) {
+                            perform("nearby", ["deviceId": device.id])
+                        }
+                    }
+                    .buttonStyle(.borderless).frame(minHeight: 44)
+                    .accessibilityLabel("Ask to join on \(device.name), \(device.platform)")
+                }
+            }
+        } header: {
+            Text("Nearby devices")
+        }
+        .listRowBackground(raised)
+
+        Section {
             Text("You’ll share your name (\(data.profile)) and device with the team. Use invites only from hosts you trust.")
                 .font(.footnote).foregroundStyle(.secondary)
             SecureField("6-digit code or team QR link", text: Binding(
@@ -320,9 +369,9 @@ struct TeamsView: View {
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
             if !link && (!data.rooms.isEmpty || !roomID.isEmpty) {
                 Picker("Room for this code", selection: $roomID) {
-                    Text(data.rooms.count == 1 ? (data.rooms.first?.name ?? "Choose a room") : "Choose a room").tag("")
+                    Text(data.rooms.count == 1 ? (data.rooms.first?.label ?? "Choose a room") : "Choose a room").tag("")
                     ForEach(data.rooms) { room in
-                        Text("\(room.name) · \(String(room.id.prefix(8)))").tag(room.id)
+                        Text(room.label).tag(room.id)
                     }
                     if !roomID.isEmpty && !data.rooms.contains(where: { $0.id == roomID }) {
                         Text("Room unavailable").tag(roomID)
@@ -338,7 +387,7 @@ struct TeamsView: View {
                 perform("join", args, "Joined team")
             }
             .buttonStyle(primary)
-            .disabled(input.isEmpty || pendingTeamID != nil || (!link && selectedRoom == nil))
+            .disabled(input.isEmpty || waiting || (!link && selectedRoom == nil))
         } header: {
             Text("Join a team")
         }
@@ -351,17 +400,16 @@ struct TeamsView: View {
             }
             ForEach(data.rooms) { room in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(room.name).font(.headline)
-                    Text([room.host, String(room.id.prefix(8))].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(room.title).font(.headline)
+                    if !room.host.isEmpty { Text(room.host).font(.caption).foregroundStyle(.secondary) }
                     if room.nearby {
                         Button("Ask host to join") {
-                            confirm("Request access", "Send your name and device to \(room.name)? Compare the verification code with the host in person.") {
+                            confirm("Request access", "Send your name and device to \(room.label)? Compare the six digits with the host in person. Your clipboard history stays private.") {
                                 perform("nearby", ["id": room.id])
                             }
                         }
                         .buttonStyle(.borderless).frame(minHeight: 44)
-                        .disabled(pendingTeamID != nil)
+                        .disabled(waiting)
                     } else {
                         Text("Invite code or QR required").font(.footnote)
                     }
@@ -377,7 +425,7 @@ struct TeamsView: View {
             let allowed = await AVCaptureDevice.requestAccess(for: .video)
             guard !Task.isCancelled else { return }
             cameraTask = nil
-            guard ready, form == .join, !busy, !loadFailed, pendingTeamID == nil else { return }
+            guard ready, form == .join, !busy, !loadFailed, !waiting else { return }
             if allowed {
                 scanning = true
             } else {
@@ -386,7 +434,7 @@ struct TeamsView: View {
         }
     }
 
-    private func verification(_ request: TeamsSnapshot.Request, title: String) -> some View {
+    private func verification(_ request: TeamJoinState.Request, title: String) -> some View {
         Section {
             if request.incoming { Text(request.name).font(.headline) }
             Text("\(request.device) · \(request.platform)").font(.subheadline)
@@ -406,40 +454,71 @@ struct TeamsView: View {
                 Text(request.code).font(.largeTitle.monospacedDigit())
             }
             .privacySensitive()
-            Text("Compare the six digits and four tiles in person. Decline if they differ. The host has one minute to respond.")
+            Text(request.incoming ? "Compare the six digits on both screens. Decline if they differ."
+                 : "Keep UniSync open. Compare these six digits with the host and cancel if they differ. Your personal history stays private.")
                 .font(.footnote).foregroundStyle(.secondary)
             if request.incoming {
-                Button("Review request") {
-                    confirm("Codes match", "Only admit \(request.name) to \(title) if their device shows \(request.code).") {
-                        respond(request, approve: true)
+                if request.hostChooses {
+                    Text("Choose a circle below or create a new one. Your clipboard history stays private.")
+                    ForEach((snapshot?.teams ?? []).filter { $0.canInvite && $0.joinPolicy == "code_and_nearby" }) { circle in
+                        Button("Add to " + circle.name) {
+                            confirm("Codes match", "Only add \(request.name) to \(circle.name) if their device shows \(request.code).", requestID: request.id) {
+                                respond(request, approve: true, circle: circle.id)
+                            }
+                        }
+                    }
+                    NewCircleApproval { newName in
+                        confirm("Codes match", "Only add \(request.name) to \(newName) if their device shows \(request.code).", requestID: request.id) {
+                            perform("respond", [
+                                "id": request.teamId, "requestId": request.id, "code": request.code,
+                                "chooseCircle": true, "approve": true, "newCircleName": newName
+                            ], "Circle created and device added")
+                        }
+                    }
+                    .id(request.id)
+                } else {
+                    Button("Review request") {
+                        confirm("Codes match", "Only admit \(request.name) to \(title) if their device shows \(request.code).", requestID: request.id) {
+                            respond(request, approve: true)
+                        }
                     }
                 }
                 Button("Decline", role: .destructive) { respond(request, approve: false) }
+            } else {
+                Button("Cancel request") {
+                    perform("cancelRequest", ["requestId": request.id], "Request cancelled")
+                }
+                .disabled(store.teamJoin.cancelling)
             }
         } header: {
-            Text(request.incoming ? "Join request · \(title)" : "Waiting for \(title)")
+            if request.hostChooses {
+                Text(request.incoming ? "Request to join a circle" : "Waiting for \(request.device) to choose a circle")
+            } else {
+                Text(request.incoming ? "Join request · \(title)" : "Waiting for \(title)")
+            }
         }
         .listRowBackground(raised)
     }
 
-    private func respond(_ request: TeamsSnapshot.Request, approve: Bool) {
+    private func respond(_ request: TeamJoinState.Request, approve: Bool, circle: String? = nil) {
         perform("respond", [
-            "id": request.teamId, "requestId": request.id, "approve": approve, "code": request.code
-        ], approve ? "Approval sent" : "Request declined")
+            "id": circle ?? request.teamId, "chooseCircle": request.hostChooses,
+            "requestId": request.id, "approve": approve, "code": request.code
+        ], approve ? "Device added" : "Request declined")
     }
 
     @ViewBuilder
     private func details(_ team: TeamsSnapshot.Team, teams: [TeamsSnapshot.Team]) -> some View {
         Section {
-            Picker("Current team", selection: Binding(get: { team.id }, set: { teamID = $0 })) {
+            Picker("Current team", selection: Binding(get: { team.id }, set: { store.selectedTeamID = $0 })) {
                 ForEach(teams) { item in
                     Text("\(item.monogram) · \(item.name)").tag(item.id)
                 }
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text("\(team.role) · \(team.online) online · Room \(String(team.id.prefix(8)))")
+                Text("\(team.role) · \(team.online) online")
                 Text(teamExpiry(team.expiresAt))
-                Text("\(team.access) · \(team.mesh ? "LAN + mesh VPN" : "LAN only")")
+                Text("\(team.access) · \(team.mesh ? "Nearby and private networks" : "Nearby only")")
                 if team.stealth { Label("Names hidden on the network", systemImage: "eye.slash") }
             }
             .font(.subheadline).foregroundStyle(.secondary)
@@ -449,7 +528,7 @@ struct TeamsView: View {
                 }
                 Button("Rotate invite") {
                     confirm("Rotate invite", "The current code and QR on this device will stop working for \(team.name).", destructive: true) {
-                        perform("rotate", team.target, "Invite rotated. Show invite for the new code.")
+                        perform("rotate", team.target, "Invite updated. Open the invite to see the new code.")
                     }
                 }
             }
@@ -520,7 +599,7 @@ struct TeamsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(device.name)
                     let status = device.isSelf ? "This device" : (device.online ? "Online" : "Offline")
-                    Text("\(device.platform) · \(status) · \(String(device.id.prefix(8)))")
+                    Text("\(device.platform) · \(status)")
                         .font(.caption).foregroundStyle(.secondary)
                     if device.canRevoke {
                         Button("Revoke device", role: .destructive) {
@@ -557,8 +636,7 @@ struct TeamsView: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(person.isSelf ? "\(person.name) (you)" : person.name).font(.headline)
-                Text("\(person.role) · \(person.fingerprint)")
-                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text(person.role).font(.caption).foregroundStyle(.secondary)
                 let online = person.devices.filter(\.online).count
                 Text("\(online)/\(person.devices.count) online\(person.trusted ? " · Trusted sender" : "")")
                     .font(.caption).foregroundStyle(.secondary)
@@ -567,10 +645,10 @@ struct TeamsView: View {
     }
 
     private func revoke(_ person: TeamsSnapshot.Person, device: TeamsSnapshot.Device?, from team: TeamsSnapshot.Team) {
-        let whom = device.map { "\($0.name) (\($0.id.prefix(8))) belonging to \(person.name)" }
-            ?? "\(person.name) (\(person.fingerprint)) and all their devices"
+        let whom = device.map { "\($0.name) (\($0.platform)) belonging to \(person.name)" }
+            ?? "\(person.name) and all their devices"
         let label = device == nil ? "Revoke member" : "Revoke device"
-        confirm(label, "Remove \(whom) from \(team.name)? The team key will rotate.", destructive: true) {
+        confirm(label, "Remove \(whom) from \(team.name)? They will lose access to this circle.", destructive: true) {
             var args = team.target
             args["userId"] = person.id
             args["scope"] = device == nil ? "person" : "device"
@@ -579,47 +657,43 @@ struct TeamsView: View {
         }
     }
 
-    private func confirm(_ label: String, _ detail: String, destructive: Bool = false, action: @escaping () -> Void) {
-        confirmation = TeamConfirmation(label: label, detail: detail, destructive: destructive, action: action)
+    private func confirm(
+        _ label: String, _ detail: String, destructive: Bool = false,
+        requestID: String? = nil, deviceID: String? = nil, action: @escaping () -> Void
+    ) {
+        confirmation = TeamConfirmation(label: label, detail: detail, destructive: destructive,
+                                        requestID: requestID, deviceID: deviceID, action: action)
     }
 
     private func perform(_ operation: String, _ args: [String: Any], _ message: String = "") {
         guard ready, !busy, !loadFailed else { return }
-        busy = true
         revision += 1
+        if ["nearby", "cancelRequest", "respond", "create", "join"].contains(operation) {
+            if let id = args["requestId"] as? String {
+                guard snapshot?.requests.contains(where: { $0.id == id }) == true else { return }
+            }
+            // Re-enable controls only after refreshing the post-action state.
+            snapshot = nil
+            store.performTeamAction(operation, args, message)
+            return
+        }
+        localBusy = true
         let current = revision
         actionTask = Task { @MainActor in
             defer {
                 if !Task.isCancelled {
                     actionTask = nil
-                    busy = false
+                    localBusy = false
                     revision += 1
                 }
             }
             do {
                 let reply = try await MobileWorkspace.request("teams.\(operation)", args)
                 guard !Task.isCancelled, current == revision, ready else { return }
-                switch operation {
-                case "create", "join", "nearby":
-                    if operation == "nearby" {
-                        pendingTeamID = args["id"] as? String
-                        if let raw = reply["request"] as? [String: Any],
-                           let request = try? JSONDecoder().decode(TeamsSnapshot.Request.self, from: JSONSerialization.data(withJSONObject: raw)),
-                           !request.incoming, request.teamId == pendingTeamID {
-                            snapshot?.requests.removeAll { !$0.incoming }
-                            snapshot?.requests.insert(request, at: 0)
-                        }
-                    }
-                    if let id = reply["id"] as? String { teamID = id }
-                    form = nil
-                    roomID = ""
-                    credential = ""
-                case "invite":
-                    if ready {
-                        invite = try JSONDecoder().decode(TeamsSnapshot.Invite.self, from: JSONSerialization.data(withJSONObject: reply))
-                    }
-                case "leave": teamID = ""
-                default: break
+                if operation == "invite" {
+                    invite = try JSONDecoder().decode(TeamsSnapshot.Invite.self, from: JSONSerialization.data(withJSONObject: reply))
+                } else if operation == "leave" {
+                    store.selectedTeamID = ""
                 }
                 if !message.isEmpty { store.showToast(message, kind: .success) }
             } catch {
@@ -627,6 +701,15 @@ struct TeamsView: View {
                 store.showToast(error.localizedDescription, kind: .warning)
             }
         }
+    }
+
+    private func closeForm() {
+        cancelCamera()
+        form = nil
+        invite = nil
+        credential = ""
+        roomID = ""
+        confirmation = nil
     }
 
     private func refresh() async {
@@ -637,23 +720,48 @@ struct TeamsView: View {
         do {
             let reply = try await MobileWorkspace.request("teams.state")
             guard !Task.isCancelled, current == revision, sequence == refreshSequence, ready, !busy else { return }
-            let next = try JSONDecoder().decode(TeamsSnapshot.self, from: JSONSerialization.data(withJSONObject: reply))
-            let waiting = next.requests.first { !$0.incoming }?.teamId
-            if let previous = pendingTeamID, waiting == nil {
-                if next.teams.contains(where: { $0.id == previous }) {
-                    teamID = previous
-                    form = nil
-                    credential = ""
-                    roomID = ""
-                    store.showToast("Joined team", kind: .success)
-                } else {
-                    store.showToast("Request ended without joining. Check with the host.", kind: .warning)
-                }
+            var next = try JSONDecoder().decode(TeamsSnapshot.self, from: JSONSerialization.data(withJSONObject: reply))
+            let cancelWasLate = store.teamJoin.cancelling
+            let outcome = store.teamJoin.reconcile(
+                requests: &next.requests, completion: next.lastJoinedRequest, activeTeams: next.teams.map(\.id)
+            )
+            store.teamPromptDeadline = next.requests.isEmpty ? nil : ContinuousClock.now.advanced(by: .seconds(15))
+            if let id = confirmation?.requestID, !next.requests.contains(where: { $0.id == id }) {
+                confirmation = nil
+            }
+            if let id = confirmation?.deviceID, !next.nearbyDevices.contains(where: { $0.id == id }) {
+                confirmation = nil
             }
             if let invite, !next.teams.contains(where: { $0.id == invite.id && $0.canInvite }) {
                 self.invite = nil
             }
-            pendingTeamID = waiting
+            if waiting && form != nil { closeForm() }
+            if let notice = store.teamNotice {
+                store.teamNotice = nil
+                if let id = notice.teamID {
+                    closeForm()
+                    if next.teams.contains(where: { $0.id == id }) {
+                        store.selectedTeamID = id
+                        store.showToast(notice.text, kind: .success)
+                    } else {
+                        store.showToast("That circle is no longer available. Check with the host.", kind: .warning)
+                    }
+                } else {
+                    store.showToast(notice.text, kind: notice.success ? .success : .warning)
+                }
+            }
+            switch outcome {
+            case .joined(let id):
+                closeForm()
+                store.selectedTeamID = id
+                store.showToast(cancelWasLate ? "You joined the team before cancellation." : "Joined team", kind: .success)
+            case .unconfirmed:
+                store.showToast("Couldn’t confirm the join. Check with the host before trying again.", kind: .warning)
+            case nil: break
+            }
+            if !next.teams.contains(where: { $0.id == store.selectedTeamID }) {
+                store.selectedTeamID = next.teams.first?.id ?? ""
+            }
             snapshot = next
             loadFailed = false
         } catch {
@@ -662,6 +770,51 @@ struct TeamsView: View {
             snapshot?.requests = []
             invite = nil
             loadFailed = true
+        }
+    }
+}
+
+// Native decisions can finish while the view is hidden or gone. Keep only their
+// outcome and deliver it after a successful foreground state read.
+private extension UniSyncStore {
+    func performTeamAction(_ operation: String, _ args: [String: Any], _ message: String) {
+        teamActionInProgress = true
+        if operation == "respond" { teamPromptDeadline = nil }
+        Task { @MainActor in
+            defer { teamActionInProgress = false }
+            do {
+                let reply = try await MobileWorkspace.request("teams.\(operation)", args)
+                switch operation {
+                case "nearby":
+                    guard let raw = reply["request"] as? [String: Any],
+                          let prompt = try? JSONDecoder().decode(TeamJoinState.Request.self, from: JSONSerialization.data(withJSONObject: raw)),
+                          prompt.matches(deviceID: args["deviceId"] as? String, roomID: args["id"] as? String) else {
+                        teamNotice = ("Couldn’t verify the nearby request. Check with the host.", false, nil)
+                        return
+                    }
+                    teamJoin.track(prompt.id)
+                    teamPromptDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+                case "cancelRequest":
+                    guard let id = args["requestId"] as? String else { return }
+                    teamJoin.cancel(id, accepted: true)
+                    teamPromptDeadline = nil
+                    teamNotice = (message, true, nil)
+                case "respond" where args["approve"] as? Bool == false:
+                    teamNotice = (message, true, nil)
+                default:
+                    guard let id = reply["id"] as? String, !id.isEmpty, id != TeamJoinState.hostChooses else {
+                        teamNotice = ("Couldn’t confirm the circle. Check Teams & members.", false, nil)
+                        return
+                    }
+                    teamNotice = (message, true, id)
+                }
+            } catch {
+                if operation == "cancelRequest", let id = args["requestId"] as? String {
+                    teamJoin.cancel(id, accepted: false)
+                } else {
+                    teamNotice = (error.localizedDescription, false, nil)
+                }
+            }
         }
     }
 }
@@ -691,7 +844,7 @@ private struct TeamInviteSheet: View {
                         } else {
                             Text("Use the six-digit code if the QR is unavailable.").font(.footnote)
                         }
-                        Text("Room \(String(invite.id.prefix(8))) · \(teamExpiry(invite.expiresAt))").font(.subheadline)
+                        Text(teamExpiry(invite.expiresAt)).font(.subheadline)
                         Text("Only show this to people you trust. Either invite lets someone join without approval.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }

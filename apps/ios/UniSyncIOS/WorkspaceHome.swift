@@ -34,9 +34,7 @@ struct WorkspaceHome: View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    NavigationLink {
-                        TeamsView().navigationTitle("Teams & members")
-                    } label: {
+                    NavigationLink(value: WorkspaceTool.members) {
                         Label("Teams & members", systemImage: "person.3")
                     }
                     .badge(summary?.requests ?? 0)
@@ -50,7 +48,7 @@ struct WorkspaceHome: View {
                         Label("Send to Team", systemImage: "paperplane")
                     }
                 } footer: {
-                    Text("Review incoming offers in Team Inbox. Use Split & Route to send different clips to different members.")
+                    Text("Join or create a circle in Teams & members. Accept shared clips and files in Team Inbox. Your own history stays private.")
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effective))
 
@@ -76,6 +74,7 @@ struct WorkspaceHome: View {
             .navigationTitle("Teams")
             .navigationDestination(for: WorkspaceTool.self) { tool in
                 switch tool {
+                case .members: TeamsView().navigationTitle("Teams & members")
                 case .shelf: QuickShelfView().navigationTitle("Quick Shelf")
                 case .stack: CopiedStackView().navigationTitle("Copied Stack")
                 case .inbox: TeamInboxView().navigationTitle("Team Inbox")

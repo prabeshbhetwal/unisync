@@ -140,6 +140,7 @@ fun OnboardingScreen(
     prefs: UniSyncPrefsState,
     onStartLocal: () -> Unit,
     onPairDevice: () -> Unit,
+    onTeams: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenMigration: (() -> Unit)? = null
 ) {
@@ -314,7 +315,17 @@ fun OnboardingScreen(
                                 contentColor = c.accent.onSolid
                             )
                         ) {
-                            Text("Pair a device", style = MaterialTheme.typography.labelLarge)
+                            Text("Sync my own devices", style = MaterialTheme.typography.labelLarge)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (deviceNameDraft.isNotBlank()) prefs.updateDeviceName(deviceNameDraft)
+                                onTeams()
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            shape = CircleShape
+                        ) {
+                            Text("Join or create a team", style = MaterialTheme.typography.labelLarge)
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -511,7 +522,7 @@ private fun ConnectAndNotifyStep(
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Ready to connect", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
             Text(
-                "Pair a Mac, Windows, Linux or mobile device now, or start locally only and pair later from the Circle tab.",
+                "Sync clipboard history with devices you own. Choose Teams to share only selected items with other people.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.text.secondary
             )

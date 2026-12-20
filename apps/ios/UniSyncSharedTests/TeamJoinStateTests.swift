@@ -1,0 +1,83 @@
+import XCTest
+
+final class TeamJoinStateTests: XCTestCase {
+    private let request = UUID().uuidString
+    private let circle = String(repeating: "a", count: 32)
+    private let peer = String(repeating: "b", count: 32)
+
+    private func prompt(room: String? = nil, incoming: Bool = false) -> TeamJoinState.Request {
+        .init(id: request, teamId: room ?? TeamJoinState.hostChooses, peerDeviceId: peer,
+              name: "Guest", device: "Laptop", platform: "macOS", code: "123456",
+              incoming: incoming, tiles: [])
+    }
+
+    func testDeviceAndRoomPromptsAreBoundToTheSelectedTarget() {
+        XCTAssertTrue(prompt().matches(deviceID: peer, roomID: nil))
+        XCTAssertFalse(prompt().matches(deviceID: "other", roomID: nil))
+        XCTAssertFalse(prompt().matches(deviceID: peer, roomID: circle))
+        XCTAssertFalse(prompt(incoming: true).matches(deviceID: peer, roomID: nil))
+        XCTAssertTrue(prompt(room: circle).matches(deviceID: nil, roomID: circle))
+        XCTAssertFalse(prompt(room: circle).matches(deviceID: peer, roomID: nil))
+    }
+
+    func testRestoredRequestRequiresExactReceiptAndActiveMembership() {
+        var state = TeamJoinState(requestID: request)
+        var requests: [TeamJoinState.Request] = []
+        let receipt = TeamJoinState.Completion(requestId: request, teamId: circle)
+        XCTAssertNil(state.reconcile(requests: &requests,
+            completion: .init(requestId: "previous", teamId: circle), activeTeams: [circle]))
+        XCTAssertNil(state.reconcile(requests: &requests,
+            completion: .init(requestId: request, teamId: TeamJoinState.hostChooses),
+            activeTeams: [TeamJoinState.hostChooses]))
+        XCTAssertNil(state.reconcile(requests: &requests, completion: receipt, activeTeams: []))
+        XCTAssertEqual(state.reconcile(requests: &requests, completion: receipt,
+                                       activeTeams: [circle]), .joined(circle))
+        XCTAssertNil(state.requestID)
+        XCTAssertNil(state.reconcile(requests: &requests, completion: receipt, activeTeams: [circle]))
+    }
+
+    func testAcceptedCancellationSuppressesStalePromptWithoutHidingIncomingRequests() {
+        let other = TeamJoinState.Request(id: UUID().uuidString, teamId: circle, peerDeviceId: peer,
+            name: "Guest", device: "Phone", platform: "iOS", code: "123456", incoming: true, tiles: [])
+        for pending in [prompt(), prompt(room: circle)] {
+            var state = TeamJoinState(requestID: request)
+            var requests = [pending, other]
+            state.cancel(request, accepted: true)
+            XCTAssertNil(state.reconcile(requests: &requests, completion: nil, activeTeams: [circle]))
+            XCTAssertNil(state.requestID)
+            XCTAssertEqual(requests.map(\.id), [other.id])
+        }
+    }
+
+    func testLateCancellationWaitsForInstallationForBothDeviceAndRoom() {
+        for pending in [prompt(), prompt(room: circle)] {
+            var state = TeamJoinState()
+            var requests = [pending]
+            XCTAssertNil(state.reconcile(requests: &requests, completion: nil, activeTeams: []))
+            state.cancel(request, accepted: false)
+            requests = []
+            XCTAssertNil(state.reconcile(requests: &requests, completion: nil, activeTeams: [circle]))
+            XCTAssertTrue(state.cancelling)
+            XCTAssertEqual(state.requestID, request)
+            requests = [pending]
+            XCTAssertEqual(state.reconcile(requests: &requests,
+                completion: .init(requestId: request, teamId: circle), activeTeams: [circle]), .joined(circle))
+            XCTAssertTrue(requests.isEmpty)
+            XCTAssertNil(state.requestID)
+            XCTAssertFalse(state.cancelling)
+        }
+    }
+
+    func testInterruptedRequestUnblocksJoinAndCanStillReceiveLateConfirmation() {
+        let now = Date()
+        var state = TeamJoinState(requestID: request)
+        var requests: [TeamJoinState.Request] = []
+        XCTAssertNil(state.reconcile(requests: &requests, completion: nil, activeTeams: [], now: now))
+        XCTAssertEqual(state.reconcile(requests: &requests, completion: nil,
+            activeTeams: [circle], now: now.addingTimeInterval(6)), .unconfirmed)
+        XCTAssertNil(state.requestID)
+        XCTAssertNil(state.reconcile(requests: &requests, completion: nil, activeTeams: [circle]))
+        XCTAssertEqual(state.reconcile(requests: &requests,
+            completion: .init(requestId: request, teamId: circle), activeTeams: [circle]), .joined(circle))
+    }
+}

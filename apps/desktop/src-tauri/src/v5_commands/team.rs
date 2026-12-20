@@ -84,6 +84,7 @@ fn member_user_to_dto(user: TeamMemberUserView) -> TeamMemberUserDto {
 fn nearby_join_prompt_to_dto(req: TeamNearbyJoinPrompt) -> TeamNearbyJoinRequestDto {
     TeamNearbyJoinRequestDto {
         request_id: req.request_id.to_string(),
+        peer_device_id: req.peer_device_id.to_hex(),
         team_circle_id: req.team_circle_id.to_hex(),
         user_id: req.user_id.to_hex(),
         display_name: req.display_name,
@@ -391,6 +392,34 @@ pub async fn join_team_circle_code(
 }
 
 #[tauri::command]
+pub async fn ask_to_join_team(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<TeamNearbyJoinRequestDto, String> {
+    let host = DeviceId::from_hex(&device_id).map_err(|_| "Invalid device")?;
+    state.engine.ask_to_join_team(host).await.map(nearby_join_prompt_to_dto)
+        .map_err(|_| "Could not reach this device. Update both apps or use a Team invite.".into())
+}
+
+#[derive(serde::Serialize)]
+pub struct TeamActivity {
+    requests: Vec<TeamNearbyJoinRequestDto>,
+    waiting: Vec<TeamNearbyJoinRequestDto>,
+    offers: Vec<TeamArrivalOfferDto>,
+}
+
+#[tauri::command]
+pub fn team_activity(state: State<'_, Arc<AppState>>) -> TeamActivity {
+    let (requests, waiting): (Vec<_>, Vec<_>) = state.engine.pending_team_nearby_joins()
+        .into_iter().partition(|r| r.incoming);
+    TeamActivity {
+        requests: requests.into_iter().map(nearby_join_prompt_to_dto).collect(),
+        waiting: waiting.into_iter().map(nearby_join_prompt_to_dto).collect(),
+        offers: state.engine.list_pending_team_offers().into_iter().map(team_arrival_offer_to_dto).collect(),
+    }
+}
+
+#[tauri::command]
 pub async fn request_team_nearby_join(
     state: State<'_, Arc<AppState>>,
     team_circle_id: String,
@@ -414,19 +443,41 @@ pub async fn request_team_nearby_join(
 }
 
 #[tauri::command]
-pub fn respond_team_nearby_join(
+pub async fn respond_team_nearby_join(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     request_id: String,
     approve: bool,
-) -> Result<(), String> {
+    team_circle_id: Option<String>,
+    verification_code: Option<String>,
+    new_circle_name: Option<String>,
+) -> Result<Option<String>, String> {
     let uuid = Uuid::parse_str(request_id.trim()).map_err(|e| e.to_string())?;
-    state
-        .engine
-        .respond_team_nearby_join(uuid, approve)
-        .map_err(|e| e.to_string())?;
+    if !approve {
+        if new_circle_name.is_some() {
+            return Err("Choose one circle for this request.".into());
+        }
+        state.engine.respond_team_nearby_join(uuid, false).map_err(|e| e.to_string())?;
+        let _ = app.emit("unisync://changed", ());
+        return Ok(None);
+    }
+    let request = state.engine.pending_team_nearby_joins().into_iter().find(|p|
+        p.incoming && p.request_id == uuid && verification_code.as_deref() == Some(&p.verification_code)
+    ).ok_or("The request changed. Compare the codes again.")?;
+    let id = if let Some(name) = new_circle_name {
+        if team_circle_id.is_some() {
+            return Err("Choose one circle for this request.".into());
+        }
+        state.engine.create_circle_for_team_join(uuid, name).await
+    } else {
+        let selected = match team_circle_id {
+            Some(id) => TeamCircleId::from_hex(id.trim()).map_err(|_| "Invalid circle")?,
+            None => request.team_circle_id,
+        };
+        state.engine.approve_team_join_in(uuid, selected).await
+    }.map_err(|e| e.to_string())?;
     let _ = app.emit("unisync://changed", ());
-    Ok(())
+    Ok(Some(id.to_hex()))
 }
 
 #[tauri::command]
@@ -514,7 +565,7 @@ pub async fn dispatch_team_batch(
     };
     let receipt = state
         .engine
-        .dispatch_team_batch(core_plan)
+        .dispatch_reviewed_team_batch(core_plan, plan.review_versions, SpaceId::Work)
         .await
         .map_err(|e| e.to_string())?;
     let dto = team_batch_receipt_to_dto(receipt);

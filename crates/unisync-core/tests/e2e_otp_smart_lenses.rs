@@ -324,6 +324,28 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
         .unwrap();
 
+    // Exercise retention GC before yielding to the background sweep. Running
+    // both paths on the same row must produce exactly one notification.
+    engine.run_gc().unwrap();
+    assert!(engine.storage().get_item(expired_id).unwrap().is_none());
+    assert!(engine.purge_expired_items().unwrap().is_empty());
+    let mut notifications = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let EngineEvent::ItemExpired { item_id, is_otp } = event {
+            notifications.push((item_id, is_otp));
+        }
+    }
+    assert_eq!(notifications, vec![(expired_id, true)]);
+
+    // Retention GC skips pinned items. Only the expiry sweep can claim this
+    // fixture, even when both startup workers run at the same time.
+    let expired_id = Uuid::now_v7();
+    let expired_rec = PasteRecord { id: expired_id, is_pinned: true, ..expired_rec };
+    engine
+        .storage()
+        .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
+        .unwrap();
+
     // Insert a live OTP and a regular note
     let live_otp = engine
         .capture_otp(OtpCaptureInput {
@@ -348,6 +370,29 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         )
         .await
         .unwrap()
+        .unwrap();
+
+    // The startup sweep runs immediately and can claim the pinned expired
+    // record during either capture above. Verify its event, then insert a
+    // fresh fixture for the explicit purge. There is no await between insert
+    // and purge on this current-thread test runtime.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let EngineEvent::ItemExpired { item_id, is_otp } = events.recv().await.unwrap() {
+                assert_eq!((item_id, is_otp), (expired_id, true));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("background sweep must report the expired OTP");
+    assert!(engine.storage().get_item(expired_id).unwrap().is_none());
+
+    let expired_id = Uuid::now_v7();
+    let expired_rec = PasteRecord { id: expired_id, ..expired_rec };
+    engine
+        .storage()
+        .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
         .unwrap();
 
     // Expired OTP must be hidden from list_recent, search, count_summary, and list_active_otps

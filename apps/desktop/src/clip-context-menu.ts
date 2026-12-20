@@ -1493,8 +1493,9 @@ export function buildTeamInboxContextMenuSections(
   options: { revealed: boolean },
 ): ContextMenuSection<TeamContextActionId>[] {
   const primaryEntries: ContextMenuEntry<TeamContextActionId>[] = [];
+  const concealed = item.marked_sensitive && !options.revealed;
 
-  if (item.primary_type === "File") {
+  if (!concealed && item.primary_type === "File") {
     const trimmedFileName = item.file_name?.trim() ?? "";
     if (trimmedFileName.length > 0) {
       primaryEntries.push({
@@ -1504,7 +1505,7 @@ export function buildTeamInboxContextMenuSections(
         meta: { copyValue: trimmedFileName },
       });
     }
-  } else if (item.primary_type !== "Image") {
+  } else if (!concealed && item.primary_type !== "Image") {
     if (item.preview_text.trim().length > 0) {
       primaryEntries.push({
         id: "team-copy",
@@ -1519,7 +1520,7 @@ export function buildTeamInboxContextMenuSections(
     id: "team-save",
     label: item.promoted_paste_id ? "Saved to My Clips" : "Save to My Clips",
     icon: item.promoted_paste_id ? "check" : "inbox",
-    disabled: Boolean(item.promoted_paste_id),
+    disabled: concealed || Boolean(item.promoted_paste_id),
   });
 
   if (item.marked_sensitive) {

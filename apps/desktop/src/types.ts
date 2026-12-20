@@ -191,6 +191,7 @@ export interface TeamMemberUserDto {
 
 export interface TeamNearbyJoinRequestDto {
   request_id: string;
+  peer_device_id: string;
   team_circle_id: string;
   user_id: string;
   display_name: string;
@@ -267,6 +268,7 @@ export interface TeamDispatchRouteDto {
 }
 
 export interface TeamDispatchPlanDto {
+  review_versions?: Record<string, string>;
   team_circle_id: string;
   ttl_secs: number;
   routes: TeamDispatchRouteDto[];
@@ -608,6 +610,7 @@ export interface FileEntryDto {
 }
 
 export interface PasteItemDto {
+  review_version?: string;
   id: string;
   origin_device_id: string;
   origin_device_name: string;
