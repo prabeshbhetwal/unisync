@@ -20,8 +20,8 @@ struct QuickShelfView: View {
     @State private var renameDraft = ""
     @FocusState private var searchFocused: Bool
 
-    init(controller: QuickShelfController? = nil) {
-        let resolved = controller ?? QuickShelfController { operation, args in
+    init(controller: QuickShelfController? = nil, startPinned: Bool = false) {
+        let resolved = controller ?? QuickShelfController(startPinned: startPinned) { operation, args in
             try await MobileWorkspace.request(operation, args)
         }
         _controller = StateObject(wrappedValue: resolved)
@@ -152,7 +152,9 @@ struct QuickShelfView: View {
                 .presentationCornerRadius(28)
         }
         .sheet(item: $shareItem) { item in
-            ClipboardShareView(item: item)
+            NavigationStack { ShareSheetView(ids: [item.id], source: item) }
+                .tint(appearance.accent.fg(for: effectiveScheme))
+                .presentationDetents([.medium, .large])
         }
         .alert(
             "Rename Device Tab",

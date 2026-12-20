@@ -11,6 +11,13 @@ struct SettingsView: View {
     @State private var relayTokenDraft = ""
     @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
     @AppStorage("workspace.linkPreviews") private var linkPreviews = false
+    @Environment(\.dockTabIsActive) private var active
+    @State private var hosts: [RemoteComputer] = []
+    @State private var hostProblem: String?
+    @State private var loadingHosts = false
+    @State private var refreshNumber = 0
+    @State private var search = ""
+    @AppStorage(TimelineSide.key) private var timelineSide = TimelineSide.right
     @State private var savingPreviewPreference = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -26,28 +33,117 @@ struct SettingsView: View {
         ClipboardDownloadPolicy.parseLimitMiB(draftLimitMiB) ?? ClipboardDownloadPolicy.defaultIOSLimitBytes
     }
 
+    private struct HostRefresh: Equatable {
+        struct Peer: Equatable {
+            let id, name: String
+            let online: Bool
+        }
+        let active, ready: Bool
+        let peers: [Peer]
+        let number: Int
+    }
+
+    private var hostRefresh: HostRefresh {
+        HostRefresh(active: active, ready: store.nativeReady,
+                    peers: store.circle.peers.map { .init(id: $0.id, name: $0.name, online: $0.online) },
+                    number: refreshNumber)
+    }
+
+    // Load outside the filtered list so a search for a hostname can reveal this section.
+    private func refreshHosts() async {
+        guard active else { return }
+        guard store.nativeReady else {
+            hosts = []
+            loadingHosts = false
+            hostProblem = "Waiting for UniSync to connect."
+            return
+        }
+        loadingHosts = true
+        defer { if !Task.isCancelled { loadingHosts = false } }
+        do {
+            let data = try await MobileWorkspace.request("remote.listHosts")
+            let list = try JSONDecoder().decode(RemoteComputer.ListResponse.self, from: JSONSerialization.data(withJSONObject: data))
+            try Task.checkCancellation()
+            hosts = list.hosts
+            hostProblem = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            hosts = []
+            hostProblem = "Couldn’t load paired computers."
+        }
+    }
+
     var body: some View {
+        let settings = IOSSetting.allCases.filter { $0.matches(search, hostnames: hosts.map(\.host_name)) }
         NavigationStack {
             List {
+                ForEach(settings, id: \.self) { setting in
+                    section(setting)
+                        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+            }
+            .overlay {
+                if settings.isEmpty { ContentUnavailableView.search(text: search) }
+            }
+            .searchable(text: $search, prompt: "Search settings")
+            .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+            .navigationTitle("Settings")
+            .task(id: hostRefresh) { await refreshHosts() }
+            .onChange(of: active, initial: true) { _, visible in
+                guard visible else { relayTokenDraft = ""; return }
+                syncDraftFromStore()
+                if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
+                if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
+                store.refreshClipboardPolicy()
+                store.refreshOtpConfig()
+            }
+            .onChange(of: store.deviceName) { _, name in deviceNameDraft = name }
+            .onChange(of: store.relayURL) { _, url in relayURLDraft = url }
+            .onChange(of: store.clipboardPolicyState) { _, _ in syncDraftFromStore() }
+        }
+    }
+
+    @ViewBuilder private func section(_ setting: IOSSetting) -> some View {
+        switch setting {
+            case .appearance:
                 Section("Appearance") {
                     Picker("Theme", selection: $appearance.mode) {
-                        ForEach(ThemeMode.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                        ForEach(ThemeMode.allCases) { Text($0.displayName).tag($0) }
                     }
                     .tint(appearance.accent.fg(for: effectiveScheme))
+                    .pickerStyle(.segmented)
                     .id("themePicker-\(appearance.accent.rawValue)-\(effectiveScheme)")
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Accent color").font(.subheadline)
                         AccentPicker()
                     }
+                    Picker("Edge timeline", selection: $timelineSide) {
+                        ForEach(TimelineSide.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                clipboardAndSyncSection
-                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-
-                otpAndShortcutsSection
-                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-
+            case .clipboard: clipboardAndSyncSection
+            case .computers:
+                PairedComputersSection(hosts: hosts, problem: hostProblem, loading: loadingHosts) {
+                    refreshNumber += 1
+                }
+            case .codes: otpAndShortcutsSection
+            case .shortcuts:
+                Section {
+                    NavigationLink("Shortcuts & Keyboard") { shortcuts }
+                }
+            case .device:
                 Section("Device") {
                     HStack(spacing: 12) {
                         TextField("Device name", text: $deviceNameDraft)
@@ -66,9 +162,22 @@ struct SettingsView: View {
                         )
                     }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                Section("Privacy & Security") {
+            case .privacy:
+                Section("Spaces & Privacy") {
+                    NavigationLink("Visible spaces & Work Safe") { SpacesView().navigationTitle("Spaces") }
+                    Text("Ignored Apps is unavailable because iOS hides the foreground app’s identity.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle(isOn: $store.localOnlyDeletes) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Local-only deletes")
+                            Text("Remove clips from this device and keep them on your other devices.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(appearance.accent.solid(for: effectiveScheme))
+                    .accessibilityIdentifier("settings.localOnlyDeletes")
                     Toggle("Arrival banners", isOn: $remoteArrivals)
                     Toggle("Fetch link titles", isOn: Binding(get: { linkPreviews }, set: { enabled in
                         savingPreviewPreference = true
@@ -96,17 +205,15 @@ struct SettingsView: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                Section("Workspace") {
-                    NavigationLink("Spaces") { SpacesView().navigationTitle("Spaces") }
-                    NavigationLink("Email codes") { MailCodesView().navigationTitle("Email codes") }
+            case .storage:
+                Section("Storage & backup") {
                     NavigationLink("Storage & transfers") { StorageControlsView().navigationTitle("Storage & transfers") }
                     NavigationLink("Encrypted backup") { VaultBackupView().navigationTitle("Encrypted backup") }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                Section("Advanced") {
+            case .relay:
+                Section("Relay") {
                     DisclosureGroup("Custom Relay Server") {
                         Text("Connect a self-hosted relay for offline syncing. The relay only sees encrypted data.")
                             .font(.footnote)
@@ -138,8 +245,8 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+            case .updates:
                 Section("Software Updates") {
                     Button {
                         store.checkForUpdates()
@@ -169,8 +276,8 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
+            case .about:
                 Section("About UniSync") {
                     LabeledContent("License", value: "GPL-3.0")
                     LabeledContent("Privacy", value: "Encrypted · No tracking")
@@ -180,33 +287,34 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-            }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .contentMargins(.horizontal, 16, for: .scrollContent)
-            .navigationTitle("Settings")
-            .toolbar {
-                e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
-            }
-            .onAppear {
-                syncDraftFromStore()
-                if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
-                if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
-                store.refreshClipboardPolicy()
-                store.refreshOtpConfig()
-            }
-            .onChange(of: store.deviceName) { _, newName in
-                deviceNameDraft = newName
-            }
-            .onChange(of: store.relayURL) { _, newURL in
-                relayURLDraft = newURL
-            }
-            .onChange(of: store.clipboardPolicyState) { _, _ in
-                syncDraftFromStore()
-            }
         }
+    }
+
+    private var shortcuts: some View {
+        List {
+            Section("Share Extension") {
+                LabeledContent("Shared storage", value: UniSyncSharedContainer.isAvailable ? "Available" : "Unavailable")
+                Text("Choose UniSync in Share → More. Only iOS can show whether it’s in your favourites.")
+            }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+            Section("Shortcuts automations") {
+                Text("In Shortcuts, create a Message or Email automation. Pass the message to Capture OTP in UniSync.")
+                if let url = URL(string: "shortcuts://") { Link("Open Shortcuts", destination: url) }
+            }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+            Section("UniSync Keyboard") {
+                Text("This build doesn’t include a keyboard extension. If your build includes one, add it under Settings → General → Keyboard → Keyboards.")
+            }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+            Section("Background transfers") {
+                LabeledContent("Background grace", value: "Automatic on background")
+                Text("iOS may allow up to 20 seconds for active transfers to finish when you leave. Keep UniSync open for longer transfers.")
+            }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+        }
+        .scrollContentBackground(.hidden)
+        .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+        .navigationTitle("Shortcuts & Keyboard")
     }
 
     @ViewBuilder
@@ -223,17 +331,6 @@ struct SettingsView: View {
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
             .accessibilityIdentifier("settings.automaticClipboardSync")
-
-            Toggle(isOn: $store.localOnlyDeletes) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Local-only deletes")
-                    Text("Remove clips from this device and keep them on your other devices.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .tint(appearance.accent.solid(for: effectiveScheme))
-            .accessibilityIdentifier("settings.localOnlyDeletes")
 
             if store.activeClipboardPolicy == nil {
                 if let error = store.policyError {
@@ -443,39 +540,12 @@ struct SettingsView: View {
 
             OtpRuleSettings()
 
+            NavigationLink("Email accounts (IMAP)") { MailCodesView().navigationTitle("Email codes") }
+            Text("Use a Shortcuts automation for Messages and Mail, or share selected text to UniSync.")
+                .font(.footnote).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.horizontal.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Apple Shortcuts Personal Automation")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Forward SMS & Mail 2FA codes automatically with zero raw message storage.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("1. Open Shortcuts → Automation → + → Message or Email containing \"code\".", systemImage: "1.circle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                    Label("2. Choose \"Capture OTP in UniSync\" and set it to \"Run Immediately\".", systemImage: "2.circle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    UniSyncTokens.color("surface.overlay", effectiveScheme),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-
                 Button {
                     store.runTestOtpCapture()
-                    store.requestedTab = 0
                 } label: {
                     Label("Test OTP Capture", systemImage: "key.fill")
                         .frame(maxWidth: .infinity)
@@ -491,9 +561,9 @@ struct SettingsView: View {
             }
             .padding(.vertical, 6)
         } header: {
-            Text("OTP & Shortcuts Automation")
+            Text("Verification codes & Email")
         } footer: {
-            Text("Only the extracted verification code and short service label are synced. Full SMS and email bodies never leave this device.")
+            Text("Shortcuts extracts the code locally. Sharing to Clipboard saves the text you select.")
         }
     }
 

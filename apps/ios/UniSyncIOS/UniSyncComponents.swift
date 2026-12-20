@@ -978,7 +978,7 @@ struct AccentPicker: View {
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 4)], spacing: 4) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 40), spacing: 3)], spacing: 4) {
             ForEach(AccentPalette.allCases) { accent in
                 let selected = appearance.accent == accent
                 Button {
@@ -1003,10 +1003,6 @@ struct AccentPicker: View {
                                         .padding(-3)
                                 }
                             }
-                        Text(accent.displayName)
-                            .font(.caption2)
-                            .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                            .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .contentShape(Rectangle())

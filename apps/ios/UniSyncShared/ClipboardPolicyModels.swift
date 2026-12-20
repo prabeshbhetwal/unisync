@@ -95,7 +95,7 @@ public struct ClipboardDownloadPolicy: Codable, Equatable, Sendable {
     }
 
     public var isValid: Bool {
-        mode == .sizeLimit ? (1...UInt64(Int64.max)).contains(limitBytes) : limitBytes == 0
+        mode == .sizeLimit ? (1...Self.unlimitedBytes).contains(limitBytes) : limitBytes == 0
     }
 
     public var allowsAutoTextPaste: Bool {

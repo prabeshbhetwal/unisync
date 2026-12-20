@@ -9,7 +9,12 @@ final class ShareViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        NotificationCenter.default.addObserver(self, selector: #selector(hostDidEnterBackground),
+                                               name: .NSExtensionHostDidEnterBackground, object: nil)
         view.backgroundColor = .systemGroupedBackground
+        preferredContentSize = CGSize(width: 0, height: 460)
+        sheetPresentationController?.detents = [.medium(), .large()]
+        sheetPresentationController?.prefersGrabberVisible = true
 
         let rootView = ShareExtensionRootView(
             model: model,
@@ -32,7 +37,12 @@ final class ShareViewController: UIViewController {
         hosting.didMove(toParent: self)
 
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
-        Task { await model.load(extensionItems: items) }
+        model.load(extensionItems: items)
+    }
+
+    @objc private func hostDidEnterBackground(_ notification: Notification) {
+        // Covers directory refresh, team sends and the clipboard engine, independent of SwiftUI scenes.
+        if model.isSaving { cancelExtension() }
     }
 
     private func cancelExtension() {
@@ -41,7 +51,7 @@ final class ShareViewController: UIViewController {
         let delivery = model.cancelAndCleanup()
         Task {
             // The host can suspend us immediately after cancelRequest. Release the profile first.
-            await delivery?.value
+            await delivery.value
             extensionContext?.cancelRequest(withError: NSError(
                 domain: NSCocoaErrorDomain,
                 code: NSUserCancelledError,
@@ -58,7 +68,7 @@ final class ShareViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if !finishing && (isBeingDismissed || isMovingFromParent) { model.cancelAndCleanup() }
+        if !finishing && (isBeingDismissed || isMovingFromParent) { cancelExtension() }
     }
 }
 
@@ -102,6 +112,7 @@ private final class StagingCleanupGuard: @unchecked Sendable {
 enum ShareOutcomeKind: Equatable, Sendable {
     case delivered(title: String, detail: String)
     case queued(title: String, detail: String)
+    case teamResult(String)
 }
 
 @MainActor
@@ -117,16 +128,16 @@ final class ShareExtensionModel: ObservableObject {
     @Published private(set) var phase: Phase = .loading
     @Published private(set) var items: [SharedAttachmentItem] = []
     @Published private(set) var snapshot: SharedRuntimeSnapshot?
-    @Published var destination: SharedDestination = .clipboard
-    @Published var selectedPeerIDs: [String] = []
-    @Published private(set) var hasExplicitPeerSelection = false
-    @Published var note = ""
-    @Published var tags: [String] = []
-    @Published var tagDraft = ""
+    @Published var draft = MultiTeamShareState(undoSeconds: MultiTeamShareState.extensionUndoSeconds)
+    @Published private(set) var teams: [ShareTeam] = []
+    @Published private(set) var teamStatus: String? = "Loading teams…"
+    @Published private(set) var loadingTeams = false
+    let delivery = MultiTeamDelivery()
 
     let entryID = UUID()
     private let cleanupGuard: StagingCleanupGuard
     private var activeDeliveryTask: Task<Void, Never>?
+    private var closing = false
 
     init() {
         cleanupGuard = StagingCleanupGuard(entryID: entryID)
@@ -137,52 +148,34 @@ final class ShareExtensionModel: ObservableObject {
     }
 
     var isSaving: Bool {
-        if case .sending = phase { return destination == .directTransfer }
-        return false
+        if case .sending = phase { return true }
+        return loadingTeams
     }
 
-    var canSendToPeer: Bool {
-        guard !availablePeers.isEmpty else { return false }
-        return !items.isEmpty && items.allSatisfy { $0.relativePath != nil }
+    var canSubmit: Bool {
+        guard !closing, phase == .ready, !items.isEmpty, activeDeliveryTask == nil else { return false }
+        switch draft.destination {
+        case .clipboard: return true
+        case .circle:
+            return !draft.devices.isEmpty && draft.devices.isSubset(of: Set(availablePeers.map(\.id)))
+        case .teams: return teamStatus == nil && draft.recipientCount > 0
+        }
     }
 
-    var selectedPeers: [SharedPeerSummary] {
-        let peersByID = Dictionary(availablePeers.map { ($0.deviceId, $0) }, uniquingKeysWith: { first, _ in first })
-        return selectedPeerIDs.compactMap { peersByID[$0] }
+    private var deviceName: String {
+        let saved = UniSyncSharedContainer.sharedDefaults().string(forKey: "unisync.deviceName")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return saved.flatMap { $0.isEmpty ? nil : $0 } ?? UIDevice.current.name
     }
 
-    var allPeersSelected: Bool {
-        !availablePeers.isEmpty && selectedPeers.count == availablePeers.count
+    func load(extensionItems: [NSExtensionItem]) {
+        activeDeliveryTask = Task {
+            defer { activeDeliveryTask = nil }
+            await extract(extensionItems: extensionItems)
+        }
     }
 
-    func isPeerSelected(_ peerID: String) -> Bool {
-        selectedPeerIDs.contains(peerID)
-    }
-
-    func togglePeerSelection(_ peerID: String) {
-        hasExplicitPeerSelection = true
-        selectedPeerIDs = SendRecipientSelection.toggle(selectedPeerIDs, peerId: peerID)
-    }
-
-    func selectAllPeers() {
-        hasExplicitPeerSelection = true
-        selectedPeerIDs = availablePeers.map(\.deviceId)
-    }
-
-    func clearPeerSelection() {
-        hasExplicitPeerSelection = true
-        selectedPeerIDs = []
-    }
-
-    var totalBytes: Int64 {
-        items.reduce(0) { $0 + max(0, $1.byteSize) }
-    }
-
-    var hasSharedProfile: Bool {
-        UniSyncSharedContainer.extensionProfileDirectoryIfInitialized() != nil
-    }
-
-    func load(extensionItems: [NSExtensionItem]) async {
+    private func extract(extensionItems: [NSExtensionItem]) async {
         guard UniSyncSharedContainer.isAvailable else {
             phase = .failed(
                 "Sharing from other apps is unavailable right now. Open UniSync directly to share or paste."
@@ -193,19 +186,8 @@ final class ShareExtensionModel: ObservableObject {
         let loadedSnapshot = await Task.detached(priority: .userInitiated) {
             SharedImportQueue.loadRuntimeSnapshot()
         }.value
+        guard !Task.isCancelled else { return }
         snapshot = loadedSnapshot
-        let loadedPeers = loadedSnapshot?.peers ?? []
-        if !hasExplicitPeerSelection && selectedPeerIDs.isEmpty {
-            if let initialPeerID = loadedPeers.first(where: \.online)?.deviceId ?? loadedPeers.first?.deviceId {
-                selectedPeerIDs = [initialPeerID]
-            }
-        } else {
-            selectedPeerIDs = SendRecipientSelection.reconcile(
-                selectedPeerIDs,
-                validPeerIds: loadedPeers.map(\.deviceId)
-            )
-        }
-
         do {
             let stagingDir = try SharedImportQueue.createStagingDirectory(for: entryID)
             cleanupGuard.markCreated()
@@ -213,8 +195,8 @@ final class ShareExtensionModel: ObservableObject {
                 from: extensionItems,
                 stagingFilesDirectory: stagingDir
             )
+            try Task.checkCancellation()
             items = extracted
-            if !canSendToPeer { destination = .clipboard }
             phase = .ready
         } catch {
             cleanupGuard.discardNow()
@@ -222,42 +204,115 @@ final class ShareExtensionModel: ObservableObject {
         }
     }
 
-    func addTag() {
-        let cleaned = tagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleaned.isEmpty && !tags.contains(cleaned) {
-            tags.append(cleaned)
+    // Count startup, capture and review against the host's 4.75s retry window.
+    // Reserve two seconds for native shutdown. Never poll while editing the draft.
+    private func withTeamEngine<T>(_ action: (URL, ContinuousClock.Instant) async throws -> T) async throws -> T {
+        guard let profile = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized(),
+              UniSyncIOSBridge.shared.available else {
+            throw SharedBridgeError(message: "Open UniSync to finish setup first.")
         }
-        tagDraft = ""
+        let name = deviceName
+        let lock = try await DataDirOwnerLock.acquireForShareExtension(in: profile)
+        let deadline = ContinuousClock.now + .milliseconds(2500)
+        let result: Result<T, Error>
+        do {
+            try Task.checkCancellation()
+            try await Task.detached(priority: .userInitiated) {
+                let bridge = UniSyncIOSBridge.shared
+                _ = bridge.registerSharedKeychainVault()
+                if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profile), !receipt.referencesRebased {
+                    throw SharedBridgeError(message: "Open UniSync to finish updating your shared profile.")
+                }
+                let _: NativeStart = try SharedNativeCapture.decode(
+                    bridge.start(dataDir: profile.path, deviceName: name, lowMemory: true))
+            }.value
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw CancellationError() }
+            result = .success(try await action(profile, deadline))
+        } catch { result = .failure(error) }
+        await Task.detached {
+            _ = UniSyncIOSBridge.shared.stop()
+            lock.release()
+        }.value
+        return try result.get()
     }
 
-    func removeTag(_ value: String) {
-        tags.removeAll { $0 == value }
+    func loadTeams() {
+        guard !closing, activeDeliveryTask == nil, phase == .ready else { return }
+        loadingTeams = true
+        teamStatus = "Loading teams…"
+        activeDeliveryTask = Task {
+            defer {
+                activeDeliveryTask = nil
+                loadingTeams = false
+            }
+            do {
+                teams = try await withTeamEngine { _, _ in try await ShareTeam.load() }
+                draft.prune(against: teams)
+                teamStatus = nil
+            } catch is CancellationError {
+                teamStatus = "Loading teams timed out. Try refreshing again."
+            } catch {
+                teamStatus = "Couldn’t load teams. Wait for UniSync to finish using the shared profile and retry."
+            }
+        }
     }
 
-    @discardableResult
-    func cancelAndCleanup() -> Task<Void, Never>? {
-        activeDeliveryTask?.cancel()
-        cleanupGuard.discardNow()
-        return activeDeliveryTask
+    private func sendTeams() {
+        let entry = SharedQueueEntry(id: entryID, items: items)
+        let reviewed = draft
+        phase = .sending("Preparing clips…")
+        activeDeliveryTask = Task { [self] in
+            defer {
+                cleanupGuard.discardNow()
+                activeDeliveryTask = nil
+            }
+            do {
+                let outcome = try await withTeamEngine { profile, deadline in
+                    let batch = try await Task.detached(priority: .userInitiated) {
+                        try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profile)
+                    }.value
+                    let ids = batch.capturedItemIDs.map { $0.uuidString.lowercased() }
+                    guard batch.allCaptured else {
+                        throw SharedBridgeError(message: "Some items were protected or already captured. Review them in UniSync.")
+                    }
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else { throw CancellationError() }
+                    let versions = try await delivery.review(ids)
+                    return try await delivery.send(reviewed, ids: ids, versions: versions, engineDeadline: deadline)
+                }
+                phase = .finished(.teamResult(outcome))
+            } catch is CancellationError {
+                phase = .failed("Sharing timed out. Check Clipboard and team history in UniSync before retrying.")
+            } catch {
+                phase = .failed(error.localizedDescription + " Check Clipboard and team history before retrying.")
+            }
+        }
+    }
+
+    func cancelAndCleanup() -> Task<Void, Never> {
+        closing = true
+        delivery.undo()
+        let active = activeDeliveryTask
+        active?.cancel()
+        return Task { [cleanupGuard] in
+            await active?.value
+            cleanupGuard.discardNow()
+        }
     }
 
     func commitAndAttemptDelivery() {
-        guard case .ready = phase, !items.isEmpty else { return }
-
-        let chosenRecipients = selectedPeers.map { SharedTransferRecipient(deviceId: $0.deviceId, name: $0.name) }
-        let chosenDestination = destination
-        if chosenDestination == .directTransfer {
-            guard canSendToPeer, !chosenRecipients.isEmpty, chosenRecipients.count == selectedPeerIDs.count else {
-                phase = .failed("Select the files and recipient devices again.")
-                return
-            }
+        guard canSubmit else { return }
+        if draft.destination == .teams {
+            sendTeams()
+            return
         }
-        let entryRecipients = chosenDestination == .directTransfer ? chosenRecipients : []
-        let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedName = UniSyncSharedContainer.sharedDefaults()
-            .string(forKey: "unisync.deviceName")?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let deviceName = (savedName?.isEmpty == false ? savedName : nil) ?? UIDevice.current.name
+        let chosenDestination: SharedDestination = draft.destination == .circle ? .directTransfer : .clipboard
+        let entryRecipients = chosenDestination == .directTransfer
+            ? availablePeers.filter { draft.devices.contains($0.id) }.map { SharedTransferRecipient(deviceId: $0.id, name: $0.name) }
+            : []
+        let cleanNote = draft.circleNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = self.deviceName
 
         let entry = SharedQueueEntry(
             id: entryID,
@@ -265,8 +320,9 @@ final class ShareExtensionModel: ObservableObject {
             destination: chosenDestination,
             targetRecipients: entryRecipients,
             requiresSendConfirmation: chosenDestination == .directTransfer,
-            note: cleanNote.isEmpty ? nil : cleanNote,
-            tags: chosenDestination == .clipboard ? tags : [],
+            note: chosenDestination == .directTransfer && !cleanNote.isEmpty ? cleanNote : nil,
+            clipboardDescription: chosenDestination == .clipboard ? draft.clipboardDescription : nil,
+            tags: chosenDestination == .clipboard ? draft.tags : [],
             items: items,
             status: .queued
         )
@@ -278,7 +334,11 @@ final class ShareExtensionModel: ObservableObject {
             defer { activeDeliveryTask = nil }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try SharedImportQueue.enqueue(entry)
+                    var staged = entry
+                    if entry.destination == .directTransfer {
+                        staged.items = try SharedImportQueue.stageTextTransfers(entry)
+                    }
+                    try SharedImportQueue.enqueue(staged)
                 }.value
             } catch {
                 SharedImportQueue.discardStagingDirectory(for: entry.id)
@@ -308,7 +368,7 @@ final class ShareExtensionModel: ObservableObject {
             switch outcome {
             case .delivered:
                 feedback.notificationOccurred(.success)
-            case .queued:
+            case .queued, .teamResult:
                 feedback.notificationOccurred(.warning)
             }
             self.phase = .finished(outcome)
@@ -341,23 +401,7 @@ final class ShareExtensionModel: ObservableObject {
         phase = .sending("Connecting to your Circle…")
 
         let delivery = Task.detached(priority: .userInitiated) {
-            // Retry briefly in case the host app was just minimized and is finishing releasing ownership.
-            var acquiredLock: DataDirOwnerLock?
-            for attempt in 0..<6 {
-                if Task.isCancelled { break }
-                do {
-                    acquiredLock = try DataDirOwnerLock.tryAcquire(in: profileDir, role: "ios-share-extension")
-                    break
-                } catch SharedContainerError.lockBusy {
-                    if attempt < 5 {
-                        try? await Task.sleep(for: .milliseconds(250))
-                    }
-                } catch {
-                    break
-                }
-            }
-
-            guard let ownerLock = acquiredLock else {
+            guard let ownerLock = try? await DataDirOwnerLock.acquireForShareExtension(in: profileDir) else {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return ShareOutcomeKind.queued(
                     title: "Sent to UniSync",
@@ -437,6 +481,11 @@ final class ShareExtensionModel: ObservableObject {
                 profileDirectory: profileDir,
                 bridge: bridge
             )
+            do { try await captureResult.applyDescription(claimed.clipboardDescription) }
+            catch {
+                SharedImportQueue.markCompleted(id: claimed.id)
+                return .queued(title: "Saved without description", detail: error.localizedDescription)
+            }
             // The item is now durably stored in unisync.db; remove the redundant queue copy.
             SharedImportQueue.markCompleted(id: claimed.id)
         } catch {
@@ -550,7 +599,7 @@ private struct ShareExtensionRootView: View {
                             EmptyView()
                         } else {
                             Button("Cancel", action: onCancel)
-                                .disabled(model.isSaving)
+                                .disabled(model.isSaving && !model.loadingTeams)
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
@@ -615,6 +664,10 @@ private struct ShareExtensionRootView: View {
             isDelivered = true
             title = t
             detail = d
+        case .teamResult(let message):
+            isDelivered = false
+            title = "Team send"
+            detail = message
         case .queued(let t, let d):
             isDelivered = false
             title = t
@@ -622,7 +675,7 @@ private struct ShareExtensionRootView: View {
         }
 
         return VStack(spacing: 16) {
-            Image(systemName: isDelivered ? "checkmark.circle.fill" : "clock.badge.checkmark")
+            Image(systemName: isDelivered ? "checkmark.circle.fill" : "info.circle")
                 .font(.largeTitle)
                 .imageScale(.large)
                 .foregroundStyle(
@@ -632,7 +685,12 @@ private struct ShareExtensionRootView: View {
             Text(title)
                 .font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
-            Text(detail)
+            ScrollView {
+                Text(detail)
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+            }
+                .frame(maxHeight: 220)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -649,224 +707,63 @@ private struct ShareExtensionRootView: View {
         }
     }
 
-    private var readyForm: some View {
-        let isSending: Bool
-        let sendingLabel: String
-        if case .sending(let label) = model.phase {
-            isSending = true
-            sendingLabel = label
-        } else {
-            isSending = false
-            sendingLabel = ""
-        }
+    @State private var confirmingTeams = false
 
-        return VStack(spacing: 0) {
-            Form {
-                Section("Shared Content") {
+    private var readyForm: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
                     ForEach(model.items) { item in
                         ShareAttachmentRow(item: item, thumbnail: model.thumbnailImage(for: item))
                     }
-                    if model.items.count > 1 {
-                        LabeledContent(
-                            "Total",
-                            value: "\(model.items.count) items · \(ByteCountFormatter.string(fromByteCount: model.totalBytes, countStyle: .file))"
-                        )
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    ShareDestinationFields(draft: $model.draft, peers: model.availablePeers,
+                                           teams: model.teams, teamStatus: model.teamStatus,
+                                           reloadingTeams: model.loadingTeams, reloadTeams: model.loadTeams)
+                    switch model.draft.destination {
+                    case .clipboard:
+                        Text("Saved clips follow your personal sync rules. The description stays private.")
+                    case .circle:
+                        Text("Review in Transfers before sending. Shared text becomes a .txt file.")
+                    case .teams:
+                        Text("UniSync saves these items to Clipboard first. Your personal sync rules apply. Undo only cancels the team send.")
                     }
                 }
-
-                if model.canSendToPeer {
-                    Section("Destination") {
-                        Picker("Destination", selection: $model.destination) {
-                            Label("Clipboard & Circle", systemImage: "doc.on.clipboard")
-                                .tag(SharedDestination.clipboard)
-                            Label("Send to Device", systemImage: "paperplane")
-                                .tag(SharedDestination.directTransfer)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-
-                        if model.destination == .directTransfer {
-                            let peers = model.availablePeers
-                            HStack {
-                                Text("Recipients · \(model.selectedPeers.count) selected")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if peers.count > 1 {
-                                    Button(model.allPeersSelected ? "Clear all" : "Select all") {
-                                        if model.allPeersSelected {
-                                            model.clearPeerSelection()
-                                        } else {
-                                            model.selectAllPeers()
-                                        }
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .buttonStyle(.borderless)
-                                    .frame(minHeight: 44)
-                                }
-                            }
-
-                            ForEach(peers) { peer in
-                                let selected = model.isPeerSelected(peer.deviceId)
-                                Button {
-                                    model.togglePeerSelection(peer.deviceId)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3)
-                                            .foregroundStyle(
-                                                selected
-                                                    ? appearance.accent.solid(for: effectiveScheme)
-                                                    : UniSyncTokens.color("text.tertiary", effectiveScheme)
-                                            )
-                                            .accessibilityHidden(true)
-
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(peer.name)
-                                                .font(.body.weight(selected ? .semibold : .regular))
-                                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                                            HStack(spacing: 6) {
-                                                Circle()
-                                                    .fill(
-                                                        peer.online
-                                                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
-                                                            : UniSyncTokens.color("text.disabled", effectiveScheme)
-                                                    )
-                                                    .frame(width: 6, height: 6)
-                                                Text(peer.transportTitle)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                        Spacer()
-                                    }
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(peer.name), \(peer.transportTitle)")
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                            }
-
-                            TextField("Optional note", text: $model.note, axis: .vertical)
-                        }
-                    }
-                }
-
-                if model.destination == .clipboard {
-                    Section("Tags (Optional)") {
-                        if !model.tags.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(model.tags, id: \.self) { tag in
-                                        Button {
-                                            model.removeTag(tag)
-                                        } label: {
-                                            Label(tag, systemImage: "xmark.circle.fill")
-                                                .font(.caption.weight(.medium))
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(.tint.opacity(0.14), in: Capsule())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .frame(minHeight: 44)
-                                        .accessibilityLabel("Remove tag \(tag)")
-                                    }
-                                }
-                            }
-                        }
-                        HStack {
-                            TextField("Add tag", text: $model.tagDraft)
-                                .textInputAutocapitalization(.never)
-                                .submitLabel(.done)
-                                .onSubmit { model.addTag() }
-                            Button("Add") { model.addTag() }
-                                .disabled(model.tagDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                .frame(minHeight: 44)
-                        }
-                    }
-                }
-
-                Section {
-                    Label {
-                        Text(deliveryNotice)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } icon: {
-                        Image(systemName: model.hasSharedProfile ? "antenna.radiowaves.left.and.right" : "clock.badge.checkmark")
-                            .foregroundStyle(.tint)
-                            .accessibilityHidden(true)
-                    }
-                }
+                .font(.subheadline)
+                .padding()
+                .disabled(model.isSaving)
             }
-            .scrollContentBackground(.hidden)
-            .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .disabled(isSending)
-
-            VStack(spacing: 8) {
+            if case .sending(let label) = model.phase {
+                ShareProgress(delivery: model.delivery, fallback: label)
+            } else {
                 Button {
-                    model.commitAndAttemptDelivery()
+                    if model.draft.destination == .teams { confirmingTeams = true }
+                    else { model.commitAndAttemptDelivery() }
                 } label: {
-                    if isSending {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .tint(UniSyncTokens.color("text.secondary", effectiveScheme))
-                            Text(sendingLabel)
-                        }
-                        .frame(maxWidth: .infinity)
-                    } else {
-                        Label(
-                            primaryActionTitle,
-                            systemImage: model.destination == .directTransfer ? "paperplane.fill" : "square.and.arrow.up.on.square.fill"
-                        )
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                    }
+                    Text(actionTitle).frame(maxWidth: .infinity, minHeight: 36)
                 }
-                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                .disabled(isSending || model.items.isEmpty || (model.destination == .directTransfer && model.selectedPeers.isEmpty))
-                .accessibilityIdentifier("shareExtension.submit")
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
+                .disabled(!model.canSubmit)
+                .padding()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(UniSyncTokens.color("surface.base", effectiveScheme))
+        }
+        .interactiveDismissDisabled(model.isSaving)
+        .onChange(of: model.draft.destination, initial: true) { _, destination in
+            if destination == .teams && model.teams.isEmpty { model.loadTeams() }
+        }
+        .confirmationDialog("Save to Clipboard and send to \(model.draft.recipientCount) team recipients?",
+                            isPresented: $confirmingTeams, titleVisibility: .visible) {
+            Button("Save and send") { model.commitAndAttemptDelivery() }
+        } message: {
+            Text("Your personal sync rules apply. You have one second to undo the team send.")
         }
     }
 
-    private var primaryActionTitle: String {
-        if model.destination == .directTransfer {
-            let count = model.selectedPeers.count
-            if count == 0 {
-                return "Choose recipients"
-            }
-            if count == 1, let peer = model.selectedPeers.first {
-                return "Queue for \(peer.name)"
-            }
-            return "Queue for \(count) devices"
+    private var actionTitle: String {
+        switch model.draft.destination {
+        case .clipboard: "Save to Clipboard"
+        case .circle: "Queue for \(model.draft.devices.count) devices"
+        case .teams: "Review team send"
         }
-        return "Share to UniSync"
-    }
-
-    private var deliveryNotice: String {
-        if !model.hasSharedProfile {
-            return "Open UniSync once to finish setup. Shared items will wait safely until you do."
-        }
-        if model.destination == .directTransfer {
-            let count = model.selectedPeers.count
-            if count == 0 {
-                return "Select one or more paired devices to send these files."
-            }
-            return "Your files stay on this device until you confirm the send in UniSync."
-        }
-        if model.items.contains(where: { $0.relativePath != nil }) && !model.canSendToPeer {
-            return "This saves to Clipboard and syncs with your Circle. To send directly, share files only and choose a paired device."
-        }
-        if model.snapshot?.hasCircle == true {
-            return "Syncs right away while UniSync is closed, or waits safely until a paired device is online."
-        }
-        return "Saves directly to UniSync Clipboard history. Pair a device in UniSync to sync across your Circle."
     }
 }
 

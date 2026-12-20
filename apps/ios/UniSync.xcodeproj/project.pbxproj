@@ -67,6 +67,11 @@
 		1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFileTypes = {
+				MobileNavigation.swift = sourcecode.swift;
+				MobileWorkspace.swift = sourcecode.swift;
+				MultiTeamShareState.swift = sourcecode.swift;
+				RemoteComputersModels.swift = sourcecode.swift;
+				ShareDestinationFields.swift = sourcecode.swift;
 			};
 			explicitFolders = (
 			);
@@ -85,6 +90,7 @@
 		3C4D5E6F708192A3B4C5D6E7 /* UniSyncSharedTests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFileTypes = {
+				MobileOverhaulTests.swift = sourcecode.swift;
 			};
 			explicitFolders = (
 			);
@@ -103,6 +109,7 @@
 		BB74284F2F6641D9E4B77E6C /* UniSyncIOS */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFileTypes = {
+				RemoteComputersView.swift = sourcecode.swift;
 			};
 			explicitFolders = (
 			);

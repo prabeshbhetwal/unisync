@@ -31,7 +31,6 @@ struct ClipboardFeedView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.openURL) private var openURL
 
     @AppStorage("clipboard.viewMode") private var viewModeRaw = ClipboardViewMode.inlineStream.rawValue
@@ -41,6 +40,25 @@ struct ClipboardFeedView: View {
     @State private var selecting = false
     @State private var workspaceSelection: WorkspaceSelection?
     @AppStorage("workspace.contentHidden") private var contentHidden = false
+    @AppStorage(TimelineSide.key) private var side = TimelineSide.right
+    @State private var timeline = EdgeTimelineState()
+    @State private var timelineVisible = false
+    @Environment(\.dockTabIsActive) private var active
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var scrubDate: Date?
+    @State private var scrubIndex = 0
+    @State private var railFrame = CGRect.zero
+    @GestureState private var drag: ClipDrag?
+    @GestureState private var scrubbing = false
+    @State private var targets: [ClipDrag.Target: CGRect] = [:]
+    @State private var confirmation: DeviceDrop?
+    @State private var sending = false
+
+    private struct DeviceDrop {
+        let peer: CirclePeer
+        let ids: [UUID]
+    }
+
     @State private var importing = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -67,14 +85,60 @@ struct ClipboardFeedView: View {
         ]
     }
 
+    private var timelineEnabled: Bool { active && !selecting && drag == nil && store.filtered.count > 1 }
+
     var body: some View {
         NavigationStack {
-            Group {
-                switch viewMode {
-                case .inlineStream:
-                    inlineStreamContent
-                case .masonry:
-                    masonryContent
+            ScrollViewReader { proxy in
+                Group {
+                    switch viewMode {
+                    case .inlineStream: inlineStreamContent
+                    case .masonry: masonryContent
+                    }
+                }
+                .modifier(ScrollActivity { moving in
+                    guard timelineEnabled else { return }
+                    timeline.scrolling = moving
+                    recordMotion()
+                })
+                .scrollDisabled(drag != nil || scrubbing)
+                .overlay(alignment: side == .right ? .trailing : .leading) {
+                    if timelineEnabled, timelineVisible || voiceOver {
+                        timelineRail(proxy)
+                    }
+                }
+                // Observe drags from the 44pt rail without putting a hit-test shield over row taps.
+                .simultaneousGesture(timelineDrag(proxy), including: timelineEnabled && timelineVisible ? .all : .subviews)
+                .task(id: timeline.lastMotion) {
+                    guard let motion = timeline.lastMotion else { return }
+                    do { try await Task.sleep(until: motion + .seconds(1), clock: .continuous) } catch { return }
+                    guard timeline.lastMotion == motion else { return }
+                    timelineVisible = timeline.visible(at: .now)
+                    if !scrubbing { scrubDate = nil }
+                }
+                .overlay(alignment: .bottom) {
+                    if let drag { dropTargets(drag) }
+                }
+                .overlay {
+                    if let drag { dragPreview(drag) }
+                }
+                .onChange(of: scrubbing) { _, moving in
+                    timeline.scrubbing = moving && timelineEnabled
+                    if !moving {
+                        scrubDate = nil
+                        if timelineEnabled { recordMotion() }
+                    }
+                }
+                .onChange(of: timelineEnabled) { _, enabled in
+                    if !enabled { resetTimeline() }
+                }
+                .onDisappear { resetTimeline() }
+                .onPreferenceChange(DropFrames.self) { targets = $0 }
+                .confirmationDialog("Send these clips?", isPresented: Binding(
+                    get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+                ), titleVisibility: .visible, presenting: confirmation) { drop in
+                    Button("Send \(drop.ids.count) to \(drop.peer.name)") { sync(drop) }
+                    Button("Cancel", role: .cancel) {}
                 }
             }
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
@@ -84,15 +148,17 @@ struct ClipboardFeedView: View {
                     smartViewsBar
                 }
             }
-            .navigationTitle(store.workspaceSummary?.spaceTitle ?? "Clipboard")
+            .navigationTitle(store.workspaceSummary?.spaceTitle ?? "Clips")
             .sheet(item: $workspaceSelection) { selection in
                 NavigationStack {
                     selection.destination.toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { workspaceSelection = nil }
+                            if selection.stack { Button("Done") { workspaceSelection = nil } }
                         }
                     }
                 }
+                .tint(appearance.accent.fg(for: effectiveScheme))
+                .presentationDetents([.medium, .large])
             }
             .searchable(text: $store.query, prompt: "Search \(store.filter.title.lowercased())")
             .onChange(of: store.filter) { _, _ in
@@ -107,6 +173,14 @@ struct ClipboardFeedView: View {
                     if selecting {
                         Menu {
                             workspaceActions(store.selected)
+                            Menu("Sync to device", systemImage: "laptopcomputer.and.iphone") {
+                                ForEach(store.circle.peers) { peer in
+                                    Button(peer.name) {
+                                        confirmation = DeviceDrop(peer: peer, ids: store.selected)
+                                    }
+                                }
+                            }
+                            .disabled(sending || store.circle.peers.isEmpty)
                         } label: {
                             Label("Workspace", systemImage: "ellipsis.circle")
                         }
@@ -121,7 +195,15 @@ struct ClipboardFeedView: View {
                             .disabled(store.selected.isEmpty)
                         Button("Done") { store.selected = []; selecting = false }
                     } else {
+                        PasteButton(supportedContentTypes: [.item]) { store.captureFromPasteboard($0) }
+                            .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
+                            .labelStyle(.iconOnly)
+                            .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
+                            .accessibilityIdentifier("clipboard.paste")
                         Menu {
+                            if let deletion = store.pendingDeletes.last, store.visibleDeleteToast == nil {
+                                Button("Undo delete", systemImage: "arrow.uturn.backward") { store.undo(deletion) }
+                            }
                             Button(
                                 viewMode == .inlineStream ? "Switch to Visual Masonry" : "Switch to Inline Stream",
                                 systemImage: viewMode == .inlineStream ? "square.grid.2x2" : "list.bullet.below.rectangle"
@@ -148,11 +230,6 @@ struct ClipboardFeedView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                if !selecting {
-                    floatingBottomCapsule
-                }
-            }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls): store.importFiles(urls)
@@ -162,7 +239,12 @@ struct ClipboardFeedView: View {
                     }
                 }
             }
-            .sheet(item: $shareItem) { ClipboardShareView(item: $0) }
+            .sheet(item: $shareItem) { item in
+                NavigationStack { ShareSheetView(ids: [item.id]) }
+                    .tint(appearance.accent.fg(for: effectiveScheme))
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
             .onChange(of: store.items.map(\.id)) { _, ids in
                 if let detail, !ids.contains(detail.id) { self.detail = nil }
                 if let shareItem, !ids.contains(shareItem.id) { self.shareItem = nil }
@@ -233,6 +315,7 @@ struct ClipboardFeedView: View {
                     } else {
                         InlineStreamRow(
                             item: item,
+                            maskCode: selecting && store.otpConfig.maskByDefault,
                             isExpanded: !selecting && expandedItemID == item.id,
                             selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
                             receiptState: store.deliveryReceiptState(for: item),
@@ -269,19 +352,26 @@ struct ClipboardFeedView: View {
                             onOpenDetails: { detail = item },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) }
                         )
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                        .listRowSeparator(.hidden)
+                        .padding(.trailing, showsHandle(item.id) ? 48 : 0)
+                        .overlay(alignment: .trailing) { dragHandle(for: item.id) }
+                        .id(item.id)
+                        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+                        .listRowSeparatorTint(UniSyncTokens.color("border.subtle", effectiveScheme))
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .leading) {
-                            pinButton(item)
-                                .tint(UniSyncTokens.color("status.warning.solid", .light))
+                            if !selecting {
+                                pinButton(item)
+                                    .tint(UniSyncTokens.color("status.warning.solid", .light))
+                            }
                         }
                         .swipeActions {
-                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
-                                .disabled(store.nativeMode && !store.nativeReady)
+                            if !selecting {
+                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                    .disabled(store.nativeMode && !store.nativeReady)
+                            }
                         }
                         .contextMenu {
-                            itemContextMenu(for: item)
+                            if !selecting { itemContextMenu(for: item) }
                         }
                     }
                 }
@@ -329,7 +419,7 @@ struct ClipboardFeedView: View {
                             MasonryClipTile(
                                 item: item,
                                 selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
-                                maskedOtp: store.isOtpMasked(item),
+                                maskedOtp: (selecting && store.otpConfig.maskByDefault) || store.isOtpMasked(item),
                                 receiptState: store.deliveryReceiptState(for: item),
                                 receiptEntries: store.peerReceiptBreakdown(for: item),
                                 isDownloading: store.downloadingItemIDs.contains(item.id),
@@ -346,8 +436,11 @@ struct ClipboardFeedView: View {
                                 onSmartAction: { performQuickSmartAction(for: item) },
                                 onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) }
                             )
+                            .padding(.bottom, showsHandle(item.id) ? 48 : 0)
+                            .overlay(alignment: .bottomTrailing) { dragHandle(for: item.id) }
+                            .id(item.id)
                             .contextMenu {
-                                itemContextMenu(for: item)
+                                if !selecting { itemContextMenu(for: item) }
                             }
                         }
                     }
@@ -397,7 +490,7 @@ struct ClipboardFeedView: View {
                     )
 
                     Button {
-                        store.requestedTab = 2
+                        store.showCircle = true
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "plus")
@@ -593,103 +686,171 @@ struct ClipboardFeedView: View {
         }
     }
 
-    // MARK: - Floating Liquid Glass Bottom Capsule
+    private func resetTimeline() {
+        timeline = EdgeTimelineState()
+        timelineVisible = false
+        scrubDate = nil
+        scrubIndex = 0
+    }
 
-    private var floatingBottomCapsule: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 2) {
-                ForEach(ClipboardViewMode.allCases) { mode in
-                    let active = viewMode == mode
-                    Button {
-                        withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
-                            viewModeRaw = mode.rawValue
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: mode.symbol)
-                                .font(.caption.weight(.semibold))
-                                .accessibilityHidden(true)
-                            Text(mode.title)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(
-                            active
-                                ? appearance.accent.fg(for: effectiveScheme)
-                                : UniSyncTokens.color("text.secondary", effectiveScheme)
-                        )
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 34)
-                        .background(
-                            active
-                                ? appearance.accent.color("subtle", for: effectiveScheme)
-                                : Color.clear,
-                            in: Capsule()
-                        )
-                        .overlay {
-                            if active {
-                                Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1)
+    private func recordMotion() {
+        timeline.moved()
+        timelineVisible = true
+    }
+
+    private func isTimelineScrub(_ gesture: DragGesture.Value) -> Bool {
+        timelineEnabled && timelineVisible && railFrame.contains(gesture.startLocation)
+            && abs(gesture.translation.height) > abs(gesture.translation.width)
+    }
+
+    private func timelineDrag(_ proxy: ScrollViewProxy) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .global)
+            .updating($scrubbing) { gesture, state, _ in
+                state = isTimelineScrub(gesture)
+            }
+            .onChanged { gesture in
+                guard isTimelineScrub(gesture) else { return }
+                let clips = store.filtered
+                let fraction = (gesture.location.y - railFrame.minY) / railFrame.height
+                guard let index = EdgeTimelineState.index(fraction: fraction, count: clips.count) else { return }
+                scrubIndex = index
+                scrubDate = clips[index].updatedAt
+                proxy.scrollTo(clips[index].id, anchor: .top)
+            }
+    }
+
+    private func timelineRail(_ proxy: ScrollViewProxy) -> some View {
+        GeometryReader { geometry in
+            Capsule().fill(.secondary.opacity(0.45)).frame(width: 5)
+                .padding(.vertical, 8)
+                .frame(width: 44, height: geometry.size.height)
+                .contentShape(Rectangle())
+                .overlay(alignment: side == .right ? .trailing : .leading) {
+                    if let scrubDate {
+                        Text(scrubDate, format: .dateTime.month().day().hour().minute())
+                            .font(.caption.monospacedDigit()).fixedSize().padding(8)
+                            .background(.regularMaterial, in: Capsule())
+                            .offset(x: side == .right ? -26 : 26)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Clipboard timeline")
+                .accessibilityValue(scrubDate?.formatted(date: .abbreviated, time: .shortened) ?? "")
+                .accessibilityAdjustableAction { direction in
+                    let clips = store.filtered
+                    guard clips.count > 1 else { return }
+                    let delta = direction == .increment ? 1 : -1
+                    scrubIndex = min(clips.count - 1, max(0, scrubIndex + delta))
+                    scrubDate = clips[scrubIndex].updatedAt
+                    proxy.scrollTo(clips[scrubIndex].id, anchor: .top)
+                    recordMotion()
+                }
+        }
+        .frame(width: 44, height: 180)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { railFrame = $0 }
+        .allowsHitTesting(voiceOver && timelineEnabled)
+        .onDisappear {
+            railFrame = .zero
+            scrubDate = nil
+            timeline.scrubbing = false
+        }
+    }
+
+    private func showsHandle(_ id: UUID) -> Bool {
+        selecting && store.selected.contains(id) && !sending
+    }
+
+    private func dragPreview(_ drag: ClipDrag) -> some View {
+        GeometryReader { geometry in
+            let frame = geometry.frame(in: .global)
+            Label("\(drag.ids.count)", systemImage: "doc.on.doc.fill")
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
+                .padding(10)
+                .background(appearance.accent.solid(for: effectiveScheme), in: Capsule())
+                .position(x: min(max(44, drag.location.x - frame.minX), frame.width - 44),
+                          y: max(24, drag.location.y - frame.minY - 50))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    // An in-process gesture keeps clip contents and identifiers out of external drag sessions.
+    @ViewBuilder private func dragHandle(for id: UUID) -> some View {
+        if showsHandle(id) {
+            Image(systemName: "line.3.horizontal")
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: Circle())
+                .contentShape(Rectangle())
+                .accessibilityLabel("Drag selected clips")
+                .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($drag) { gesture, state, _ in
+                        state = ClipDrag(source: id, selection: store.selected, location: gesture.location)
+                    }
+                    .onEnded { gesture in
+                        guard let payload = ClipDrag(source: id, selection: store.selected, location: gesture.location),
+                              let target = payload.target(in: targets) else { return }
+                        switch target {
+                        case .queue:
+                            workspaceSelection = WorkspaceSelection(stack: true, items: payload.ids)
+                        case .device(let peerID):
+                            if let peer = store.circle.peers.first(where: { $0.id == peerID }) {
+                                confirmation = DeviceDrop(peer: peer, ids: payload.ids)
                             }
                         }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("clipboard.viewMode.\(mode.rawValue)")
-                    .accessibilityLabel("\(mode.title) view")
-                    .accessibilityAddTraits(active ? .isSelected : [])
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            if let latestDeleted = store.pendingDeletes.last, store.visibleDeleteToast == nil {
-                Button {
-                    store.undo(latestDeleted)
-                } label: {
-                    Label("Undo", systemImage: "arrow.uturn.backward")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 34)
-                        .foregroundStyle(appearance.accent.color("fg", for: effectiveScheme))
-                        .background(appearance.accent.color("subtle", for: effectiveScheme), in: Capsule())
-                        .overlay(Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1))
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("clipboard.undoDelete")
-            }
-
-            PasteButton(supportedContentTypes: [.item]) { providers in
-                store.captureFromPasteboard(providers)
-            }
-            .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
-            .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
-            .accessibilityIdentifier("clipboard.paste")
-            .labelStyle(.titleAndIcon)
-            .frame(minHeight: 44)
-            .accessibilityHint("Capture the clipboard into UniSync")
+                    })
         }
+    }
+
+    private func dropTargets(_ payload: ClipDrag) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 92))]) {
+            dropCell(.queue, "Paste Queue", "square.stack", payload)
+            ForEach(store.circle.peers) { peer in
+                dropCell(.device(peer.id), peer.name, peer.platformSymbol, payload)
+            }
+        }
+        .padding(10)
+        .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 20))
         .padding(.horizontal, 10)
-        .padding(.vertical, 2)
-        .background {
-            if reduceTransparency {
-                Capsule().fill(UniSyncTokens.color("surface.floating", effectiveScheme))
-            } else {
-                Capsule().fill(.regularMaterial)
+        .allowsHitTesting(false)
+    }
+
+    private func dropCell(_ target: ClipDrag.Target, _ name: String, _ icon: String, _ payload: ClipDrag) -> some View {
+        VStack {
+            Image(systemName: icon)
+            Text(name).font(.caption.weight(.medium)).lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, minHeight: 64)
+        .background(payload.target(in: targets) == target ? appearance.accent.solid(for: effectiveScheme).opacity(0.2) : .clear,
+                    in: RoundedRectangle(cornerRadius: 14))
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: DropFrames.self, value: [target: proxy.frame(in: .global)])
+        })
+    }
+
+    private func sync(_ drop: DeviceDrop) {
+        guard !sending else { return }
+        sending = true
+        Task {
+            defer { sending = false; store.refresh() }
+            var confirmed = 0
+            do {
+                for id in drop.ids {
+                    try await store.requireVisible(id)
+                    guard store.circle.peers.contains(where: { $0.id == drop.peer.id }) else {
+                        throw SharedBridgeError(message: "Device is no longer paired.")
+                    }
+                    let result = try await MobileWorkspace.request("workspace.sync", [
+                        "item_id": id.uuidString, "device_id": drop.peer.id
+                    ])
+                    if result["acknowledged"] as? Bool == true { confirmed += 1 }
+                }
+                store.showToast("\(confirmed) of \(drop.ids.count) confirmed by \(drop.peer.name)",
+                                kind: confirmed == drop.ids.count ? .success : .info)
+            } catch {
+                store.message = "\(confirmed) confirmed. \(error.localizedDescription)"
             }
         }
-        .overlay(
-            Capsule()
-                .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 0.75)
-        )
-        .shadow(
-            color: UniSyncTokens.color("shadow.color", effectiveScheme).opacity(effectiveScheme == .dark ? 0.36 : 0.12),
-            radius: 12,
-            y: 4
-        )
-        .padding(.horizontal, 16)
-        .padding(.bottom, 6)
     }
 
     // MARK: - Helpers & Context Menus
@@ -874,6 +1035,7 @@ struct ClipboardFeedView: View {
 
 struct InlineStreamRow: View {
     let item: PasteItem
+    let maskCode: Bool
     let isExpanded: Bool
     var selection: Int? = nil
     let receiptState: DeliveryReceiptState
@@ -910,6 +1072,7 @@ struct InlineStreamRow: View {
     }
 
     private var rowDisplayTitle: String {
+        if maskCode, let otp = item.otpInfo { return otp.maskedDisplayCode }
         if item.type == .file { return item.fileName ?? item.text }
         if item.type == .image {
             let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1053,22 +1216,9 @@ struct InlineStreamRow: View {
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(
-            isSelected
-                ? appearance.accent.color("subtle", for: effectiveScheme)
-                : UniSyncTokens.color(isExpanded ? "surface.recess" : "surface.raised", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(
-                    isSelected
-                        ? appearance.accent.color("border", for: effectiveScheme)
-                        : UniSyncTokens.color(isExpanded ? "border.default" : "border.subtle", effectiveScheme),
-                    lineWidth: 1
-                )
-        )
+        .background(isSelected ? appearance.accent.color("subtle", for: effectiveScheme) :
+                    (isExpanded ? UniSyncTokens.color("surface.recess", effectiveScheme) : .clear),
+                    in: RoundedRectangle(cornerRadius: 12))
     }
 
     @ViewBuilder
@@ -1099,7 +1249,7 @@ struct InlineStreamRow: View {
         } else {
             Image(systemName: item.type.symbol)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(UniSyncTokens.color("contentType.\(item.type.token)", effectiveScheme))
+                .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                 .frame(width: 28, height: 28)
                 .background(
                     UniSyncTokens.color("surface.overlay", effectiveScheme),
@@ -1779,7 +1929,7 @@ struct MasonryClipTile: View {
                     HStack(spacing: 4) {
                         Image(systemName: item.type.symbol)
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(UniSyncTokens.color("contentType.\(item.type.token)", effectiveScheme))
+                            .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             .accessibilityHidden(true)
                         Text(item.type == .code ? (item.codeLanguage?.capitalized ?? "Code") : (item.sourceApp ?? item.resolvedSmartLens.title))
                             .font(.caption2.weight(.medium))
@@ -1970,4 +2120,38 @@ enum PasteCardAttachmentStatus: Equatable {
     case waiting(sourceDevice: String, peerOnline: Bool)
     case onDemand
     case error(String)
+}
+
+private struct DropFrames: PreferenceKey {
+    static let defaultValue: [ClipDrag.Target: CGRect] = [:]
+    static func reduce(value: inout [ClipDrag.Target: CGRect], nextValue: () -> [ClipDrag.Target: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
+private struct ScrollActivity: ViewModifier {
+    let onMotion: (Bool) -> Void
+    @GestureState private var dragging = false
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.onScrollPhaseChange { old, new in
+                // Ignore layout changes, finger tracking and programmatic jumps.
+                let moving = new == .interacting || new == .decelerating
+                if moving || old == .interacting || old == .decelerating { onMotion(moving) }
+            }
+        } else {
+            // Observe the List's pan in global coordinates and retain the vertical
+            // direction through drift. GestureState also resets on interruption.
+            content.simultaneousGesture(
+                DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                    .updating($dragging) { motion, active, _ in
+                        if abs(motion.translation.height) > abs(motion.translation.width) { active = true }
+                    },
+                including: .all
+            )
+            .onChange(of: dragging) { _, active in onMotion(active) }
+            .onDisappear { if dragging { onMotion(false) } }
+        }
+    }
 }

@@ -33,6 +33,17 @@ enum SharedNativeCapture {
         let capturedItemIDs: [UUID]
         let hasBinaryAttachments: Bool
         let tickets: [UUID: UUID]
+        var allCaptured = true
+
+        @MainActor func applyDescription(_ description: String?) async throws {
+            guard let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard !capturedItemIDs.isEmpty else { throw SharedBridgeError(message: "No new capture for this description.") }
+            let draft = MultiTeamShareState(clipboardDescription: description)
+            for id in capturedItemIDs {
+                guard let ticket = tickets[id] else { throw SharedBridgeError(message: "Capture ticket unavailable.") }
+                try await draft.saveDescription(id: id, ticket: ticket)
+            }
+        }
 
         func deliveryStatus(_ id: UUID, bridge: UniSyncIOSBridge) -> String {
             guard let ticket = tickets[id] else { return bridge.clipboardDeliveryStatus(id) }
@@ -62,8 +73,9 @@ enum SharedNativeCapture {
         var capturedItemIDs: [UUID] = []
         var tickets: [UUID: UUID] = [:]
 
+        var allCaptured = true
         func remember(_ captured: NativeCapture) {
-            guard let id = captured.id else { return }
+            guard let id = captured.id, captured.suppressed != true else { allCaptured = false; return }
             capturedItemIDs.append(id)
             tickets[id] = captured.capture_ticket
         }
@@ -90,7 +102,7 @@ enum SharedNativeCapture {
             case .text, .url:
                 let text = item.text ?? ""
                 let rtf = item.rtfBase64.flatMap { Data(base64Encoded: $0) }
-                guard !text.isEmpty || item.html != nil || rtf != nil else { continue }
+                guard !text.isEmpty || item.html != nil || rtf != nil else { allCaptured = false; continue }
                 let input = NativeTextInput(
                     text: text,
                     html: item.html,
@@ -152,7 +164,7 @@ enum SharedNativeCapture {
             remember(captured)
         }
 
-        let batch = CaptureBatchResult(capturedItemIDs: capturedItemIDs, hasBinaryAttachments: hasBinaryAttachments, tickets: tickets)
+        let batch = CaptureBatchResult(capturedItemIDs: capturedItemIDs, hasBinaryAttachments: hasBinaryAttachments, tickets: tickets, allCaptured: allCaptured)
         let cleanTags = entry.tags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }

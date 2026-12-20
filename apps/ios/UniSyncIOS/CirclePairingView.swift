@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 import VisionKit
 
 struct CirclePairingView: View {
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
@@ -127,6 +128,9 @@ struct CirclePairingView: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Circle")
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }.accessibilityIdentifier("circle.done")
+                }
                 e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
             }
             .refreshable {

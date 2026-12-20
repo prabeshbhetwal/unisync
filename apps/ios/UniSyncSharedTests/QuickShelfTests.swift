@@ -547,6 +547,26 @@ final class QuickShelfTests: XCTestCase {
         XCTAssertTrue(mergedPersonal.isEmpty)
     }
 
+    @MainActor
+    func testPinnedShortcutOnlyQueriesPinnedOnFirstLoad() async {
+        let box = MockWorkspaceRecorder()
+        let controller = QuickShelfController(startPinned: true) { op, args in
+            box.calls.append((op, args))
+            switch op {
+            case "shelf.state":
+                return Fixtures.stateDict(spacesEnabled: false, activeSpace: "both", workSafe: false)
+            case "teams.list": return ["teams": []]
+            case "shelf.query": return Fixtures.queryDict(tab: "pinned", tabKind: "pinned")
+            default: throw SharedBridgeError(message: "Unexpected operation")
+            }
+        }
+        XCTAssertEqual(controller.activeTab, "pinned")
+        await controller.loadInitialIfNeeded()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(box.calls.filter { $0.op == "shelf.query" }.compactMap { $0.args["tab"] as? String }, ["pinned"])
+        XCTAssertEqual(controller.activeTabKind, .pinned)
+    }
+
     // MARK: - 3. Search, Hit Counts, Pagination & Cross-Device Escape Rail
 
     @MainActor

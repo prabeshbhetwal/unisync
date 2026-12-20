@@ -470,6 +470,20 @@ public final class DataDirOwnerLock: @unchecked Sendable {
         self.pid = pid
     }
 
+    /// Allow a minimised host to finish releasing the shared profile. Only lock contention is retryable.
+    static func acquireForShareExtension(in profile: URL) async throws -> DataDirOwnerLock {
+        for _ in 0..<5 {
+            try Task.checkCancellation()
+            do {
+                return try DataDirOwnerLock.tryAcquire(in: profile, role: "ios-share-extension")
+            } catch SharedContainerError.lockBusy {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        try Task.checkCancellation()
+        return try DataDirOwnerLock.tryAcquire(in: profile, role: "ios-share-extension")
+    }
+
     public static func tryAcquire(in directory: URL, role: String) throws -> DataDirOwnerLock {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lockURL = directory.appending(path: lockFileName, directoryHint: .notDirectory)

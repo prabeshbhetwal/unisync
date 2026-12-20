@@ -40,7 +40,7 @@ struct OnboardingView: View {
                             Text("Make it yours")
                                 .font(.headline)
                             Picker("Appearance", selection: $appearance.mode) {
-                                ForEach(ThemeMode.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                                ForEach(ThemeMode.allCases) { Text($0.displayName).tag($0) }
                             }
                             .pickerStyle(.segmented)
                             AccentPicker()
