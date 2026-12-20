@@ -489,6 +489,11 @@ const CONTENT_DEDUP_WINDOW_MS: u64 = 86_400_000;
 /// so the 60 s Undo window can restore items losslessly even if GC runs mid-window.
 pub const UNDO_GRACE_MS: u64 = 120_000;
 
+pub(crate) struct GcOutcome {
+    pub orphaned: Vec<[u8; 32]>,
+    pub expired: Vec<(Uuid, bool)>,
+}
+
 /// Thread-safe, SQLCipher-encrypted SQLite storage engine with FTS5 search,
 /// CRDT mutation reconciliation, durable task queue, and automatic retention GC.
 pub struct Storage {
@@ -3482,6 +3487,15 @@ impl Storage {
         media_ttl_ms: u64,
         max_storage_bytes: u64,
     ) -> Result<Vec<[u8; 32]>, StorageError> {
+        Ok(self.run_gc_with_expirations(now_ms, media_ttl_ms, max_storage_bytes)?.orphaned)
+    }
+
+    pub(crate) fn run_gc_with_expirations(
+        &self,
+        now_ms: u64,
+        media_ttl_ms: u64,
+        max_storage_bytes: u64,
+    ) -> Result<GcOutcome, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
 
@@ -3598,8 +3612,12 @@ impl Storage {
             )",
             params![media_cutoff, now_ms as i64],
         )?;
-        tx.execute(
-            "DELETE FROM paste_items
+        // The periodic expiry sweep can race retention GC. Only the transaction
+        // that actually removes the row reports its expiry after commit.
+        let mut expired = Vec::new();
+        {
+            let mut delete = tx.prepare(
+                "DELETE FROM paste_items
              WHERE is_pinned = 0 AND is_deleted = 0 AND local_only_deleted = 0
                AND NOT EXISTS (
                    SELECT 1 FROM clipboard_downloads d WHERE d.item_id = paste_items.id AND d.kept_offline = 1
@@ -3608,9 +3626,18 @@ impl Storage {
                AND (
                    (primary_type IN (3, 4) AND updated_phys_ms < ?1)
                    OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?2)
-               )",
-            params![media_cutoff, now_ms as i64],
-        )?;
+               )
+             RETURNING CASE WHEN expires_at_ms <= ?2 THEN id END, is_otp",
+            )?;
+            let mut rows = delete.query(params![media_cutoff, now_ms as i64])?;
+            while let Some(row) = rows.next()? {
+                if let Some(id) = row.get::<_, Option<String>>(0)? {
+                    if let Ok(id) = Uuid::parse_str(&id) {
+                        expired.push((id, row.get(1)?));
+                    }
+                }
+            }
+        }
 
         // Download rows represent remote metadata. Charge bytes only after they
         // are cached. Reclaim replaceable payloads before considering any history.
@@ -3686,7 +3713,7 @@ impl Storage {
         }
 
         tx.commit()?;
-        Ok(orphaned)
+        Ok(GcOutcome { orphaned, expired })
     }
 
     pub fn all_visible_items(&self) -> Result<Vec<PasteRecord>, StorageError> {

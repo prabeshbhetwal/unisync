@@ -2946,10 +2946,14 @@ impl UniSyncEngine {
     /// Purges all items whose `expires_at_ms <= now` and emits `EngineEvent::ItemExpired` for each.
     pub fn purge_expired_items(&self) -> Result<Vec<(Uuid, bool)>, EngineError> {
         let purged = self.storage.purge_expired_items(now_unix_ms())?;
-        for &(item_id, is_otp) in &purged {
+        self.notify_expired_items(&purged);
+        Ok(purged)
+    }
+
+    fn notify_expired_items(&self, expired: &[(Uuid, bool)]) {
+        for &(item_id, is_otp) in expired {
             let _ = self.events.send(EngineEvent::ItemExpired { item_id, is_otp });
         }
-        Ok(purged)
     }
 
     /// Starts (or restarts) the opt-in local-only IMAP email OTP watcher.
@@ -4422,9 +4426,10 @@ impl UniSyncEngine {
     }
 
     fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
-        let orphaned = self.storage.run_gc(now_unix_ms(), ttl, max_bytes)?;
-        let count = orphaned.len();
-        for hash in orphaned {
+        let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes)?;
+        self.notify_expired_items(&gc.expired);
+        let count = gc.orphaned.len();
+        for hash in gc.orphaned {
             let _ = self.blob_store.delete_blob(&hash);
         }
         self.clean_clipboard_cache()?;
