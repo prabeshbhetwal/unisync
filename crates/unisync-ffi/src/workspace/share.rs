@@ -51,6 +51,15 @@ pub(super) async fn handle(
             .ok_or(UNAVAILABLE)
     };
     let id = parse("item_id")?;
+    // A ticket permits finishing a capture, never reading hidden clipboard content.
+    if op == "metadata" {
+        crate::workspace::require_visible(&engine, id)?;
+        let description = engine
+            .storage()
+            .clipboard_description(id)
+            .map_err(|_| UNAVAILABLE)?;
+        return Ok(json!({ "description": description }));
+    }
     let ticket = parse("ticket")?;
     let hash = {
         let mut captures = CAPTURES.lock().map_err(|_| UNAVAILABLE)?;
@@ -85,6 +94,19 @@ pub(super) async fn handle(
         return Err(UNAVAILABLE.into());
     }
     match op {
+        "setMetadata" => {
+            let description = match args.get("description") {
+                Some(Value::String(text)) if text.len() <= 4096 => {
+                    Some(text.trim()).filter(|s| !s.is_empty())
+                }
+                Some(Value::Null) => None,
+                _ => return Err("Invalid clipboard description".into()),
+            };
+            let updated = storage
+                .set_clipboard_description(id, hash, description)
+                .map_err(|_| UNAVAILABLE)?;
+            Ok(json!({ "updated": updated }))
+        }
         "tag" => {
             let tags: Vec<String> =
                 serde_json::from_value(args["tags"].clone()).map_err(|_| UNAVAILABLE)?;

@@ -921,6 +921,7 @@ impl UniSyncEngine {
             head_hash: Some(hash),
             iroh_contact,
             boot_id: Some(self.boot_id),
+            remote_control: true,
         })
     }
 
@@ -1035,6 +1036,7 @@ impl UniSyncEngine {
             iroh_contact,
             incumbent,
             boot_id,
+            remote_control,
         }) = first
         else {
             return Err(EngineError::State(
@@ -1122,6 +1124,7 @@ impl UniSyncEngine {
             ));
         }
         link.remote_boot_id = boot_id;
+        link.remote_control = remote_control.then(|| Arc::new(AsyncMutex::new(())));
         selection.remote = incumbent;
         selection.remote_boot_id = boot_id;
         if incumbent.is_some() {

@@ -37,6 +37,10 @@ mod workspace {
 
 #[path = "../src/workspace/dispatch.rs"]
 mod dispatch;
+#[path = "../src/workspace/share.rs"]
+mod share;
+#[path = "dispatch/multi_team.rs"]
+mod multi_team;
 
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

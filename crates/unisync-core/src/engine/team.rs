@@ -2565,6 +2565,10 @@ impl UniSyncEngine {
         plan: TeamDispatchPlan,
         review: Option<(HashMap<Uuid, String>, SpaceId)>,
     ) -> Result<TeamDispatchBatchReceipt, EngineError> {
+        // A delayed share must not submit work on an engine that has shut down.
+        if self.connectivity.stopped.load(Ordering::Acquire) {
+            return Err(EngineError::State("Team dispatch stopped".into()));
+        }
         let now = now_unix_ms();
         if plan.routes.is_empty() {
             return Err(EngineError::State(

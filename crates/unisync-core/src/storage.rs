@@ -1,4 +1,5 @@
 mod replication;
+mod remote_control;
 pub(crate) use replication::ReplicaAudience;
 pub(crate) mod transfers;
 
@@ -633,6 +634,12 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_paste_expires
                 ON paste_items (expires_at_ms) WHERE expires_at_ms IS NOT NULL;
 
+            -- Descriptions belong to the local clipboard, never the shareable PasteRecord.
+            CREATE TABLE IF NOT EXISTS clipboard_descriptions (
+                item_id TEXT PRIMARY KEY REFERENCES paste_items(id) ON DELETE CASCADE,
+                description TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS paste_representations (
                 item_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
                 rep_index INTEGER NOT NULL,
@@ -685,6 +692,15 @@ impl Storage {
                 circle_id TEXT NOT NULL,
                 epoch INTEGER NOT NULL,
                 snapshot_cbor BLOB NOT NULL
+            );
+
+            -- Device-local only. Never serialized into a Circle snapshot, backup or replica.
+            CREATE TABLE IF NOT EXISTS remote_peers (
+                local_id TEXT NOT NULL,
+                peer_id TEXT PRIMARY KEY,
+                circle_id TEXT NOT NULL,
+                grant_json TEXT,
+                snapshot_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS peer_cursors (
@@ -1173,6 +1189,7 @@ impl Storage {
             [&circle_id],
             |row| row.get(0),
         ).optional()?;
+        remote_control::prune_peers(&tx, snapshot, &circle_id)?;
         for epoch in snapshot.epoch_chain.iter().rev()
             .take_while(|epoch| previous.is_none_or(|n| epoch.body.epoch > n as u64))
         {
@@ -1182,6 +1199,8 @@ impl Storage {
                 _ => continue,
             };
             let key = format!("contact/{}/{id}", snapshot.latest_epoch.body.circle_id);
+            // A missed revoke + re-admission in the same chain must not resurrect consent.
+            tx.execute("DELETE FROM remote_peers WHERE peer_id = ?1 OR local_id = ?1", [id.to_hex()])?;
             tx.execute(
                 "UPDATE kv_config SET value = json_remove(value, '$.supports_spaces')
                  WHERE key = ?1 AND json_valid(value)",
@@ -3306,6 +3325,41 @@ impl Storage {
         ).optional()?.unwrap_or(false))
     }
 
+    /// Bind the capture ticket to the same visible bytes even if a concurrent edit arrives.
+    pub fn set_clipboard_description(
+        &self,
+        item: Uuid,
+        hash: [u8; 32],
+        description: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let id = item.to_string();
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1 AND content_hash = ?2
+             AND is_deleted = 0 AND local_only_deleted = 0 AND (expires_at_ms IS NULL OR expires_at_ms > ?3))",
+            params![&id, hash.as_slice(), now_unix_ms() as i64], |r| r.get::<_, bool>(0)
+        )? {
+            return Ok(false);
+        }
+        if let Some(text) = description {
+            tx.execute("INSERT OR REPLACE INTO clipboard_descriptions VALUES (?1, ?2)", params![id, text])?;
+        } else {
+            tx.execute("DELETE FROM clipboard_descriptions WHERE item_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn clipboard_description(&self, item: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT description FROM clipboard_descriptions d JOIN paste_items p ON p.id = d.item_id
+             WHERE p.id = ?1 AND is_deleted = 0 AND local_only_deleted = 0
+             AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
+            params![item.to_string(), now_unix_ms() as i64], |r| r.get(0)
+        ).optional()?)
+    }
+
     pub fn is_clipboard_item_visible(&self, item: Uuid) -> Result<bool, StorageError> {
         Ok(self.conn.lock().expect("db lock").query_row(
             "SELECT EXISTS(
@@ -3551,6 +3605,7 @@ impl Storage {
                        OR EXISTS (SELECT 1 FROM manifest_hashes m WHERE m.item_id = p.id)
                        OR EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
                        OR EXISTS (SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id)
+                       OR EXISTS (SELECT 1 FROM clipboard_descriptions d WHERE d.item_id = p.id)
                    )",
             )?;
             let rows = stmt.query_map(params![undo_cutoff], |r| {
@@ -3559,6 +3614,7 @@ impl Storage {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         for (id, raw) in expired_tombstones {
+            tx.execute("DELETE FROM clipboard_descriptions WHERE item_id = ?1", params![&id])?;
             tx.execute("DELETE FROM paste_representations WHERE item_id = ?1", params![&id])?;
             tx.execute("DELETE FROM manifest_hashes WHERE item_id = ?1", params![&id])?;
             tx.execute("DELETE FROM component_sources WHERE item_id = ?1", params![&id])?;

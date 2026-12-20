@@ -1,4 +1,6 @@
 mod replication;
+mod remote_control;
+pub use remote_control::*;
 mod nearby_pairing;
 mod clipboard_download;
 mod spaces;
@@ -321,6 +323,8 @@ struct ActivePeerLink {
     tier: TransportTier,
     remote_boot_id: Option<Uuid>,
     supports_spaces: bool,
+    // Only negotiated links have a queue. Serialize requests to the same host.
+    remote_control: Option<Arc<tokio::sync::Mutex<()>>>,
     established_at: Instant,
     quic: Option<quinn::Connection>,
     #[cfg(feature = "iroh-transport")]
@@ -512,6 +516,7 @@ pub struct UniSyncEngine {
     mailbox_wake: Arc<Notify>,
     legacy_replica_peers: Mutex<HashSet<DeviceId>>,
     clipboard_downloads: clipboard_download::ClipboardDownloads,
+    remote_control: remote_control::RemoteControl,
     transfers: Arc<FileTransferStore>,
     materialized_clipboard: Mutex<MaterializedClipboardGuard>,
     otp_config: RwLock<OtpConfig>,
@@ -745,6 +750,7 @@ impl UniSyncEngine {
             mailbox_wake: Arc::new(Notify::new()),
             legacy_replica_peers: Mutex::new(HashSet::new()),
             clipboard_downloads: clipboard_download::ClipboardDownloads::default(),
+            remote_control: remote_control::RemoteControl::default(),
             transfers,
             materialized_clipboard: Mutex::new(materialized_guard),
             otp_config: RwLock::new(otp_config),
@@ -4544,6 +4550,7 @@ impl UniSyncEngine {
             tier: connectivity::route_tier(addr.ip()),
             remote_boot_id: None,
             supports_spaces: false,
+            remote_control: None,
             established_at: Instant::now(),
             quic: Some(conn),
             #[cfg(feature = "iroh-transport")]
@@ -4586,6 +4593,7 @@ impl UniSyncEngine {
                 tier: connectivity::route_tier(conn.remote_address().ip()),
                 remote_boot_id: None,
                 supports_spaces: false,
+                remote_control: None,
                 established_at: Instant::now(),
                 quic: Some(conn),
                 #[cfg(feature = "iroh-transport")]
@@ -4827,6 +4835,7 @@ impl UniSyncEngine {
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
             supports_spaces: false,
+            remote_control: None,
             established_at: Instant::now(),
             quic: None,
             iroh: Some(conn),
@@ -4857,6 +4866,7 @@ impl UniSyncEngine {
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
             supports_spaces: false,
+            remote_control: None,
             established_at: Instant::now(),
             quic: None,
             iroh: Some(conn),
@@ -4880,6 +4890,13 @@ impl UniSyncEngine {
         from_peer: DeviceId,
         msg: WireMessage,
     ) -> Option<WireMessage> {
+        if let WireMessage::RemoteControlRequest(request) = msg {
+            let engine = self.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                engine.handle_remote_control(from_peer, request)
+            }).await.ok()?;
+            return Some(WireMessage::RemoteControlResponse(Box::new(reply)));
+        }
         if self.member_profile(from_peer).is_err() {
             return None;
         }

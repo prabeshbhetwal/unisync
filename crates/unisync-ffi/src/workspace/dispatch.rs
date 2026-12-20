@@ -29,6 +29,9 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
+#[path = "multi_team.rs"]
+mod multi_team;
+
 /// Default delivery TTL when omitted by the caller (4 hours, matching Desktop "Session 4h").
 const DEFAULT_TTL_SECS: u64 = 14_400;
 /// Maximum delivery TTL when any item in a batch has an explicit shield override (15m Ephemeral).
@@ -124,6 +127,8 @@ pub(crate) async fn handle(
         "clips" => handle_clips(engine, &map).await,
         "screen" => handle_screen(engine, &map).await,
         "send" => handle_send(engine, &map).await,
+        "sendMultiTeam" => multi_team::send(engine, &map).await,
+        "undoMultiTeam" | "multiTeamResult" => multi_team::status(&engine, op, &map),
         "split_route" => handle_split_route(engine, &map).await,
         "receipts" => handle_receipts(engine, &map).await,
         "history" => handle_history(engine, &map).await,
@@ -519,16 +524,6 @@ async fn handle_send(
         ));
     }
 
-    let recipient_user_ids = parse_optional_user_id_list(args, "recipient_user_ids")?;
-    let recipient_device_ids = parse_optional_device_id_list(args, "recipient_device_ids")?;
-    // Omitting both selectors means team-wide. An explicit but empty selection never does.
-    if (args.contains_key("recipient_user_ids")
-        && recipient_user_ids.as_ref().is_none_or(Vec::is_empty))
-        || (args.contains_key("recipient_device_ids")
-            && recipient_device_ids.as_ref().is_none_or(Vec::is_empty))
-    {
-        return Err("Select at least one recipient for each supplied selector".into());
-    }
     let online_only = parse_optional_bool(args, "online_only")?.unwrap_or(false);
     let requested_ttl_secs = parse_optional_u64(args, "ttl_secs")?.unwrap_or(DEFAULT_TTL_SECS);
     let note = parse_optional_trimmed_note(args, "note")?;
@@ -538,23 +533,7 @@ async fn handle_send(
     let overridden_ids = parse_optional_uuid_list(args, "overridden_secret_item_ids")?;
 
     let circle = load_active_circle(&engine, team_circle_id).await?;
-    let resolved_targets = resolve_send_targets(
-        &circle,
-        recipient_user_ids.as_deref().unwrap_or(&[]),
-        recipient_device_ids.as_deref().unwrap_or(&[]),
-        online_only,
-    )?;
-
-    let raw_routes: Vec<TeamDispatchRoute> = resolved_targets
-        .into_iter()
-        .map(|(user_id, device_ids)| TeamDispatchRoute {
-            recipient_user_id: user_id,
-            recipient_device_ids: device_ids,
-            item_ids: item_ids.clone(),
-            note: note.clone(),
-            overridden_secret_item_ids: overridden_ids.clone(),
-        })
-        .collect();
+    let raw_routes = freeze_routes(&circle, args, online_only, &item_ids, note, &overridden_ids)?;
 
     execute_screened_dispatch(
         engine,
@@ -566,6 +545,34 @@ async fn handle_send(
         raw_routes,
     )
     .await
+}
+
+fn freeze_routes(
+    circle: &TeamCircleView,
+    args: &Map<String, Value>,
+    online_only: bool,
+    items: &[Uuid],
+    message: Option<String>,
+    overrides: &[Uuid],
+) -> Result<Vec<TeamDispatchRoute>, String> {
+    let users = parse_optional_user_id_list(args, "recipient_user_ids")?.unwrap_or_default();
+    let devices = parse_optional_device_id_list(args, "recipient_device_ids")?.unwrap_or_default();
+    // Omitting both selectors means team-wide. An explicit but empty selection never does.
+    if (args.contains_key("recipient_user_ids") && users.is_empty())
+        || (args.contains_key("recipient_device_ids") && devices.is_empty())
+    {
+        return Err("Select at least one recipient for each supplied selector".into());
+    }
+    Ok(resolve_send_targets(circle, &users, &devices, online_only)?
+        .into_iter()
+        .map(|(user_id, device_ids)| TeamDispatchRoute {
+            recipient_user_id: user_id,
+            recipient_device_ids: device_ids,
+            item_ids: items.to_vec(),
+            note: message.clone(),
+            overridden_secret_item_ids: overrides.to_vec(),
+        })
+        .collect())
 }
 
 fn resolve_send_targets(
@@ -797,9 +804,12 @@ async fn handle_split_route(
 // Shared Real 6-Layer Shield Screening + Engine Dispatch Execution
 // =============================================================================
 
+#[derive(Clone)]
 struct DispatchReview {
     overrides: HashSet<Uuid>,
     versions: HashMap<Uuid, String>,
+    require_completed_ocr: bool,
+    online_only: bool,
 }
 
 impl DispatchReview {
@@ -820,6 +830,8 @@ impl DispatchReview {
         Ok(Self {
             overrides,
             versions,
+            require_completed_ocr: false,
+            online_only: parse_optional_bool(args, "online_only")?.unwrap_or(false),
         })
     }
 }
@@ -890,6 +902,9 @@ async fn execute_screened_dispatch(
             let Some(verdict) = verdicts_by_id.get(&item_id) else {
                 return Err(format!("Clip {item_id} not found for shield screening"));
             };
+            if review.require_completed_ocr && verdict.pending_ocr_advisory {
+                return Err("OCR still pending. Review the image after scanning.".into());
+            }
             let is_blocked = verdict.excluded_by_default;
             let is_overridden = route_override_set.contains(&item_id);
 
@@ -983,7 +998,7 @@ async fn execute_screened_dispatch(
                     !member
                         .devices
                         .iter()
-                        .any(|d| !d.is_self && d.device_id == *id)
+                        .any(|d| !d.is_self && d.device_id == *id && (!review.online_only || d.online))
                 })
             {
                 return Err("Recipient devices changed. Refresh and review the route.".to_string());
@@ -1552,6 +1567,8 @@ async fn handle_retry(
         DispatchReview {
             overrides: HashSet::new(),
             versions,
+            require_completed_ocr: false,
+            online_only: false,
         },
         vec![TeamDispatchRoute {
             recipient_user_id: row.recipient_user_id,

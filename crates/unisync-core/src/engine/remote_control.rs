@@ -1,0 +1,531 @@
+//! Direct personal-session RPC. No offline queue, replica, relay, or Team handler.
+use super::*;
+#[cfg(test)]
+mod tests;
+use unisync_protocol::{
+    LocalOnlyStatus, RemoteControlAction as Action, RemoteControlGrant, RemoteControlRequest,
+    RemoteControlResponse, RemoteControlResultStatus as Status, RemoteControlScope as Scope,
+    RemoteDisplaySession, RemoteHostPlatform, RemoteHostSnapshot,
+};
+
+/// Platform state, read back after any OS change. No file paths, tokens or commands.
+#[derive(Clone, Default)]
+pub struct RemoteHostSettings {
+    pub display_session: RemoteDisplaySession,
+    pub startup_enabled: Option<bool>,
+    pub hotkey_preset: Option<String>,
+    pub available_hotkey_presets: Vec<String>,
+    pub auto_sync: Option<bool>,
+    pub local_only_statuses: Vec<LocalOnlyStatus>,
+}
+
+/// The only changes the desktop adapter can ever be asked to make.
+pub enum RemoteHostChange {
+    Startup(bool),
+    HotkeyPreset(String),
+    AutoSync(bool),
+}
+
+#[derive(Debug)]
+pub enum RemoteHostError {
+    Declined,
+    LocalApprovalRequired,
+    UnsupportedOnPlatform,
+}
+
+/// Called on a blocking worker while consent is held. Implementations must be
+/// bounded, must persist changes before returning, and must not re-enter the engine.
+/// Automatic sync is the desktop watcher preference, distinct from capture/pause.
+pub trait RemoteHostControlDelegate: Send + Sync {
+    fn settings(&self) -> RemoteHostSettings;
+    fn apply(&self, change: RemoteHostChange) -> Result<(), RemoteHostError>;
+}
+
+#[derive(Default)]
+pub(super) struct RemoteControl {
+    host: Mutex<Option<Arc<dyn RemoteHostControlDelegate>>>,
+}
+
+#[derive(serde::Serialize)]
+pub struct RemoteHostInfo {
+    pub device_id: String,
+    pub host_name: String,
+    pub platform: RemoteHostPlatform,
+    pub online: bool,
+    pub last_seen_ms: Option<u64>,
+    /// Last confirmed authorization. Never used by the host for enforcement.
+    pub authorized: bool,
+    pub snapshot: Option<RemoteHostSnapshot>,
+}
+
+fn phone(platform: PlatformKind) -> bool {
+    matches!(platform, PlatformKind::Android | PlatformKind::Ios)
+}
+
+fn response(id: Uuid, host: DeviceId, status: Status) -> RemoteControlResponse {
+    let message = match status {
+        Status::Confirmed => "Confirmed by host.",
+        Status::Declined => "The host could not confirm the request.",
+        Status::Unauthorized => "Permission required from this computer.",
+        Status::TeamPeerForbidden => "Team membership cannot control this computer.",
+        Status::LocalApprovalRequired => "Requires local approval on the computer.",
+        Status::UnsupportedOnPlatform => "This setting is unavailable on the host.",
+        Status::HostOffline => "No confirmation from host. Any displayed settings are cached.",
+        Status::InvalidRequest => "Invalid remote control request.",
+    };
+    RemoteControlResponse {
+        request_id: id,
+        host_device_id: host,
+        status,
+        snapshot: None,
+        message: message.into(),
+    }
+}
+
+impl UniSyncEngine {
+    pub fn set_remote_host_delegate(&self, delegate: Option<Arc<dyn RemoteHostControlDelegate>>) {
+        *self.remote_control.host.lock().expect("host controls") = delegate;
+    }
+
+    fn remote_peer<'a>(
+        &self,
+        circle: &'a CircleManager,
+        peer: DeviceId,
+    ) -> Result<&'a DeviceProfile, Status> {
+        if peer == self.device_id()
+            || !circle.is_active_member(&self.device_id())
+            || circle.is_revoked(&peer)
+        {
+            return Err(Status::Unauthorized);
+        }
+        if let Some(member) = circle.active_members().iter().find(|m| m.device_id == peer) {
+            return Ok(member);
+        }
+        let teams = self.team_circles.read().expect("team_circles lock");
+        if teams.iter().any(|(_, t)| t.is_active_device(&peer)) {
+            return Err(Status::TeamPeerForbidden);
+        }
+        Err(Status::Unauthorized)
+    }
+
+    pub fn list_remote_grants(&self) -> Result<Vec<RemoteControlGrant>, EngineError> {
+        let guard = self.circle.read().expect("circle lock");
+        let Some(circle) = guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .storage
+            .remote_grants(self.device_id(), circle.circle_id())?)
+    }
+
+    /// Local API only. Pairing, Team invitations and remote RPC cannot call it.
+    pub fn set_remote_grant(
+        &self,
+        controller: DeviceId,
+        scopes: Vec<Scope>,
+        label: String,
+    ) -> Result<RemoteControlGrant, EngineError> {
+        let _host = self.remote_control.host.lock().expect("host controls");
+        let guard = self.circle.read().expect("circle lock");
+        let invalid = || EngineError::State("Invalid remote control grant".into());
+        let circle = guard.as_ref().ok_or_else(invalid)?;
+        let peer = self
+            .remote_peer(circle, controller)
+            .map_err(|_| invalid())?;
+        if !phone(peer.platform)
+            || RemoteHostPlatform::from_platform(self.local_profile().platform).is_none()
+            || scopes.is_empty()
+            || scopes.len() > 5
+            || label.len() > 128
+            || label.chars().any(char::is_control)
+            || scopes
+                .iter()
+                .enumerate()
+                .any(|(i, s)| scopes[..i].contains(s))
+        {
+            return Err(invalid());
+        }
+        let grant = RemoteControlGrant {
+            controller_device_id: controller,
+            granted_scopes: scopes,
+            granted_at_ms: now_unix_ms(),
+            label,
+        };
+        self.storage
+            .save_remote_grant(self.device_id(), circle.circle_id(), &grant)?;
+        Ok(grant)
+    }
+
+    pub fn revoke_remote_grant(&self, controller: DeviceId) -> Result<bool, EngineError> {
+        let _host = self.remote_control.host.lock().expect("host controls");
+        if RemoteHostPlatform::from_platform(self.local_profile().platform).is_none() {
+            return Err(EngineError::State("Not a computer".into()));
+        }
+        Ok(self.storage.remove_remote_peer(controller)?)
+    }
+
+    /// from_peer comes exclusively from the authenticated session, never the request.
+    pub(super) fn handle_remote_control(
+        &self,
+        from_peer: DeviceId,
+        request: RemoteControlRequest,
+    ) -> RemoteControlResponse {
+        let mut reply = response(request.request_id, self.device_id(), Status::Confirmed);
+        match self.apply_remote_request(from_peer, &request) {
+            Ok(snapshot) => {
+                reply.snapshot = Some(snapshot);
+                reply
+            }
+            Err(status) => response(request.request_id, self.device_id(), status),
+        }
+    }
+
+    fn apply_remote_request(
+        &self,
+        peer: DeviceId,
+        request: &RemoteControlRequest,
+    ) -> Result<RemoteHostSnapshot, Status> {
+        // Keep authorization and execution atomic with respect to grant changes and
+        // Circle revocation. Use the same policy -> circle lock order as local changes.
+        let host = self
+            .remote_control
+            .host
+            .lock()
+            .map_err(|_| Status::Declined)?;
+        let _policy = self
+            .clipboard_downloads
+            .policy_lock
+            .lock()
+            .expect("clipboard rule lock");
+        let guard = self.circle.read().expect("circle lock");
+        let circle = guard.as_ref().ok_or(Status::Unauthorized)?;
+        if !phone(self.remote_peer(circle, peer)?.platform) {
+            return Err(Status::Unauthorized);
+        }
+        if request.target_device_id != self.device_id() || request.request_id.is_nil() {
+            return Err(Status::InvalidRequest);
+        }
+        let required = match &request.action {
+            Action::SetLocalOnly(_) => return Err(Status::LocalApprovalRequired),
+            Action::SetStartup(_) => Some(Scope::Startup),
+            Action::SetHotkeyPreset(_) => Some(Scope::Hotkeys),
+            Action::SetWorkSafe(_) => Some(Scope::WorkSafe),
+            Action::SetAutoSync(_) | Action::SetIncomingPolicy { .. } => Some(Scope::SyncPolicy),
+            // Fetch only reveals settings in the caller's grant. Diagnostics
+            // are independently gated, including the display session.
+            Action::FetchSnapshot => None,
+        };
+        let scopes = self
+            .storage
+            .remote_grants(self.device_id(), circle.circle_id())
+            .map_err(|_| Status::Unauthorized)?
+            .into_iter()
+            .find(|g| g.controller_device_id == peer && !g.granted_scopes.is_empty())
+            .ok_or(Status::Unauthorized)?
+            .granted_scopes;
+        if required.is_some_and(|scope| !scopes.contains(&scope)) {
+            return Err(Status::Unauthorized);
+        }
+        let local = self.local_profile();
+        let platform = RemoteHostPlatform::from_platform(local.platform)
+            .ok_or(Status::UnsupportedOnPlatform)?;
+        let apply = |change| {
+            host.as_ref()
+                .ok_or(Status::UnsupportedOnPlatform)?
+                .apply(change)
+                .map_err(|err| match err {
+                    RemoteHostError::Declined => Status::Declined,
+                    RemoteHostError::LocalApprovalRequired => Status::LocalApprovalRequired,
+                    RemoteHostError::UnsupportedOnPlatform => Status::UnsupportedOnPlatform,
+                })
+        };
+        match &request.action {
+            Action::FetchSnapshot => {}
+            Action::SetLocalOnly(_) => return Err(Status::LocalApprovalRequired),
+            Action::SetStartup(enabled) => apply(RemoteHostChange::Startup(*enabled))?,
+            Action::SetAutoSync(enabled) => apply(RemoteHostChange::AutoSync(*enabled))?,
+            Action::SetHotkeyPreset(name) => {
+                let settings = host
+                    .as_ref()
+                    .ok_or(Status::UnsupportedOnPlatform)?
+                    .settings();
+                if settings.available_hotkey_presets.is_empty() {
+                    return Err(Status::UnsupportedOnPlatform);
+                }
+                if name.is_empty()
+                    || name.len() > 128
+                    || !settings.available_hotkey_presets.contains(name)
+                {
+                    return Err(Status::InvalidRequest);
+                }
+                apply(RemoteHostChange::HotkeyPreset(name.clone()))?;
+            }
+            Action::SetWorkSafe(enabled) => {
+                self.set_work_safe(*enabled).map_err(|_| Status::Declined)?;
+            }
+            Action::SetIncomingPolicy { mode, limit_bytes } => {
+                let policy = ClipboardDownloadPolicy {
+                    mode: *mode,
+                    limit_bytes: *limit_bytes,
+                };
+                if !policy.is_valid() {
+                    return Err(Status::InvalidRequest);
+                }
+                self.set_clipboard_download_policy_locked(circle.circle_id(), policy, false)
+                    .map_err(|_| Status::Declined)?;
+            }
+        }
+
+        let settings = host.as_ref().map(|d| d.settings()).unwrap_or_default();
+        let read = |scope| scopes.contains(&scope);
+        let incoming = if read(Scope::SyncPolicy) {
+            Some(
+                self.clipboard_policy_state(Some(circle.circle_id()))
+                    .map_err(|_| Status::Declined)?
+                    .effective,
+            )
+        } else {
+            None
+        };
+        let diagnostics = read(Scope::DiagnosticsRead);
+        let snapshot = RemoteHostSnapshot {
+            host_device_id: local.device_id,
+            host_name: local.device_name,
+            platform,
+            display_session: if diagnostics {
+                settings.display_session
+            } else {
+                RemoteDisplaySession::Unknown
+            },
+            online: true,
+            last_seen_ms: now_unix_ms(),
+            authorized: true,
+            startup_enabled: settings.startup_enabled.filter(|_| read(Scope::Startup)),
+            hotkey_preset: settings.hotkey_preset.filter(|_| read(Scope::Hotkeys)),
+            available_hotkey_presets: if read(Scope::Hotkeys) {
+                settings.available_hotkey_presets
+            } else {
+                vec![]
+            },
+            work_safe: read(Scope::WorkSafe).then(|| self.get_spaces_state().work_safe),
+            auto_sync: settings.auto_sync.filter(|_| read(Scope::SyncPolicy)),
+            incoming_mode: incoming.map(|p| p.mode),
+            limit_bytes: incoming.map(|p| p.limit_bytes),
+            local_only_statuses: if diagnostics {
+                settings.local_only_statuses
+            } else {
+                vec![]
+            },
+            granted_scopes: scopes,
+        };
+        if !confirmed(&request.action, &snapshot) {
+            return Err(Status::Declined);
+        }
+        Ok(snapshot)
+    }
+
+    pub async fn list_remote_hosts(self: &Arc<Self>) -> Result<Vec<RemoteHostInfo>, EngineError> {
+        // Grants can change while a link stays open. Refresh online hosts in parallel,
+        // so a new authorization is discoverable without a prior explicit fetch.
+        let mut refresh = tokio::task::JoinSet::new();
+        if phone(self.local_profile().platform) {
+            let links = self.peer_links.read().await;
+            for member in self.active_members() {
+                let id = member.device_id;
+                if RemoteHostPlatform::from_platform(member.platform).is_some()
+                    && links.get(&id).is_some_and(|l| !l.is_closed())
+                {
+                    let engine = self.clone();
+                    refresh.spawn(async move {
+                        let response = engine
+                            .request_remote_control(id, Action::FetchSnapshot)
+                            .await;
+                        (id, response.status)
+                    });
+                }
+            }
+        }
+        let mut status = HashMap::new();
+        while let Some(result) = refresh.join_next().await {
+            let (id, state) =
+                result.map_err(|_| EngineError::State("Host refresh interrupted".into()))?;
+            status.insert(id, state);
+        }
+        let online = self.connected_peers().await;
+        let guard = self.circle.read().expect("circle lock");
+        let Some(circle) = guard.as_ref() else {
+            return Ok(vec![]);
+        };
+        let mut hosts = Vec::new();
+        for member in circle.active_members() {
+            let id = member.device_id;
+            if id == self.device_id() {
+                continue;
+            }
+            let Some(platform) = RemoteHostPlatform::from_platform(member.platform) else {
+                continue;
+            };
+            let online = online.iter().any(|(peer, _)| *peer == id)
+                && status.get(&id) != Some(&Status::HostOffline);
+            let mut snapshot =
+                self.storage
+                    .cached_remote_host(self.device_id(), circle.circle_id(), id)?;
+            if let Some(cached) = &mut snapshot {
+                cached.online = online;
+            }
+            let history = self.peer_diagnostics(id);
+            let last_seen_ms = history
+                .last_seen_ms
+                .max(history.last_connected_ms)
+                .max(snapshot.as_ref().map(|s| s.last_seen_ms))
+                .or_else(|| member.endpoints.iter().map(|e| e.last_seen_ms).max());
+            hosts.push(RemoteHostInfo {
+                device_id: id.to_hex(),
+                host_name: member.device_name.clone(),
+                platform,
+                online,
+                last_seen_ms,
+                authorized: if online {
+                    status.get(&id) == Some(&Status::Confirmed)
+                } else {
+                    snapshot.as_ref().is_some_and(|s| s.authorized)
+                },
+                snapshot,
+            });
+        }
+        Ok(hosts)
+    }
+
+    pub async fn request_remote_control(
+        &self,
+        target: DeviceId,
+        action: Action,
+    ) -> RemoteControlResponse {
+        let request_id = Uuid::new_v4();
+        let fail = |status| response(request_id, target, status);
+        let (circle_id, platform) = {
+            let guard = self.circle.read().expect("circle lock");
+            let Some(circle) = guard.as_ref() else {
+                return fail(Status::Unauthorized);
+            };
+            let peer = match self.remote_peer(circle, target) {
+                Ok(p) => p,
+                Err(status) => return fail(status),
+            };
+            if !phone(self.local_profile().platform) {
+                return fail(Status::Unauthorized);
+            }
+            let Some(platform) = RemoteHostPlatform::from_platform(peer.platform) else {
+                return fail(Status::UnsupportedOnPlatform);
+            };
+            (circle.circle_id(), platform)
+        };
+        if matches!(action, Action::SetLocalOnly(_)) {
+            return fail(Status::LocalApprovalRequired);
+        }
+        let link = self
+            .peer_links
+            .read()
+            .await
+            .get(&target)
+            .cloned()
+            .filter(|l| !l.is_closed());
+        let _order;
+        let wire_reply = if let Some(link) = &link {
+            let Some(queue) = &link.remote_control else {
+                return fail(Status::UnsupportedOnPlatform);
+            };
+            _order = queue.lock().await;
+            let msg = WireMessage::RemoteControlRequest(RemoteControlRequest {
+                request_id,
+                target_device_id: target,
+                action: action.clone(),
+            });
+            // One request, one reply on the same mutually authenticated stream.
+            // No retry after an ambiguous timeout, especially for mutations.
+            Self::replica_exchange(link, self, &msg).await
+        } else {
+            None
+        };
+
+        let guard = self.circle.read().expect("circle lock");
+        if !guard.as_ref().is_some_and(|c| {
+            c.circle_id() == circle_id
+                && c.is_active_member(&target)
+                && c.is_active_member(&self.device_id())
+        }) {
+            return fail(Status::Unauthorized);
+        }
+        let offline = || {
+            let mut result = fail(Status::HostOffline);
+            result.snapshot = self
+                .storage
+                .cached_remote_host(self.device_id(), circle_id, target)
+                .ok()
+                .flatten();
+            if let Some(cached) = &mut result.snapshot {
+                cached.online = false;
+            }
+            result
+        };
+        let Some(reply) = wire_reply else {
+            return offline();
+        };
+        let WireMessage::RemoteControlResponse(reply) = reply else {
+            return fail(Status::InvalidRequest);
+        };
+        if reply.host_device_id != target || reply.request_id != request_id {
+            return fail(Status::InvalidRequest);
+        }
+        if reply.status != Status::Confirmed {
+            if matches!(
+                reply.status,
+                Status::Unauthorized | Status::TeamPeerForbidden
+            ) {
+                let _ = self.storage.remove_remote_peer(target);
+            }
+            if reply.status == Status::HostOffline {
+                return offline();
+            }
+            return fail(reply.status);
+        }
+        let Some(mut snapshot) = reply.snapshot else {
+            return fail(Status::InvalidRequest);
+        };
+        if snapshot.host_device_id != target
+            || snapshot.platform != platform
+            || !snapshot.online
+            || !snapshot.authorized
+            || snapshot.granted_scopes.is_empty()
+            || !confirmed(&action, &snapshot)
+        {
+            return fail(Status::InvalidRequest);
+        }
+        snapshot.last_seen_ms = now_unix_ms();
+        // A cache failure cannot undo or invalidate the host's confirmation.
+        if self
+            .storage
+            .cache_remote_host(self.device_id(), circle_id, &snapshot)
+            .is_err()
+        {
+            warn!("could not cache remote host status");
+        }
+        let mut result = response(request_id, target, Status::Confirmed);
+        result.snapshot = Some(snapshot);
+        result
+    }
+}
+
+fn confirmed(action: &Action, state: &RemoteHostSnapshot) -> bool {
+    match action {
+        Action::FetchSnapshot => true,
+        Action::SetStartup(v) => state.startup_enabled == Some(*v),
+        Action::SetAutoSync(v) => state.auto_sync == Some(*v),
+        Action::SetWorkSafe(v) => state.work_safe == Some(*v),
+        Action::SetHotkeyPreset(name) => state.hotkey_preset.as_ref() == Some(name),
+        Action::SetIncomingPolicy { mode, limit_bytes } => {
+            state.incoming_mode == Some(*mode) && state.limit_bytes == Some(*limit_bytes)
+        }
+        Action::SetLocalOnly(_) => false,
+    }
+}

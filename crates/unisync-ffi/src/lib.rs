@@ -1120,7 +1120,7 @@ pub mod core_bridge {
 
     fn capture_result(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> serde_json::Value {
         let mut result = record_to_json(engine, rec);
-        if engine.local_profile().platform == PlatformKind::Ios {
+        if matches!(engine.local_profile().platform, PlatformKind::Ios | PlatformKind::Android) {
             result["capture_ticket"] = serde_json::json!(workspace::share::issue(engine, rec));
         }
         result

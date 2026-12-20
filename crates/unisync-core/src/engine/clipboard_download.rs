@@ -30,7 +30,7 @@ struct DeviceRule {
 type ExchangeState = (CircleId, Option<HlcTimestamp>, Instant);
 
 pub(super) struct ClipboardDownloads {
-    policy_lock: Mutex<()>,
+    pub(super) policy_lock: Mutex<()>,
     exchanges: Mutex<HashMap<DeviceId, ExchangeState>>,
     policy_changed: watch::Sender<u64>,
     preempt: watch::Sender<u64>,
@@ -228,7 +228,7 @@ impl UniSyncEngine {
         Ok(())
     }
 
-    fn clipboard_policy_state(
+    pub(super) fn clipboard_policy_state(
         &self,
         circle: Option<CircleId>,
     ) -> Result<ClipboardDownloadPolicyState, StorageError> {
@@ -275,17 +275,27 @@ impl UniSyncEngine {
         policy: ClipboardDownloadPolicy,
         apply_to_circle: bool,
     ) -> Result<ClipboardDownloadPolicyState, EngineError> {
-        if !policy.is_valid() {
-            return Err(EngineError::State(
-                "invalid clipboard download limit".into(),
-            ));
-        }
         let _lock = self
             .clipboard_downloads
             .policy_lock
             .lock()
             .expect("clipboard rule lock");
         let (circle, _) = self.circle_id_and_epoch()?;
+        self.set_clipboard_download_policy_locked(circle, policy, apply_to_circle)
+    }
+
+    // Remote calls hold both the policy lock and the current membership read guard.
+    pub(super) fn set_clipboard_download_policy_locked(
+        &self,
+        circle: CircleId,
+        policy: ClipboardDownloadPolicy,
+        apply_to_circle: bool,
+    ) -> Result<ClipboardDownloadPolicyState, EngineError> {
+        if !policy.is_valid() {
+            return Err(EngineError::State(
+                "invalid clipboard download limit".into(),
+            ));
+        }
         let (current, overrides_invalid) = match self.saved_shared_rule(circle) {
             Err(StorageError::Cbor(_)) => (None, true),
             result => (result?, false),
