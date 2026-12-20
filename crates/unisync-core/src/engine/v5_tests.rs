@@ -197,6 +197,13 @@ async fn device_selection_creates_a_first_circle_and_tracks_the_exact_join() {
     assert_eq!(guest.last_joined_team_request(), Some((request.request_id, tid)));
     assert_eq!(guest.active_members().len(), 1);
     assert_eq!(host.active_members().len(), 1);
+    let another = guest.ask_to_join_team(candidate.device_id).await.unwrap();
+    let incoming = host.pending_team_nearby_joins().pop().unwrap();
+    assert!(host.approve_team_join_in(incoming.request_id, tid).await.is_err());
+    let second = host.create_circle_for_team_join(incoming.request_id, "Second".into()).await.unwrap();
+    assert_ne!(second, tid);
+    assert_eq!(guest.last_joined_team_request(), Some((another.request_id, second)));
+    assert_eq!(guest.list_team_circles().unwrap().len(), 2);
     guest.shutdown();
     host.shutdown();
 }
@@ -1025,6 +1032,10 @@ async fn team_nearby_join_sas_motif_reject_and_approve() {
         }
     })
     .await;
+
+    assert_eq!(joiner.last_joined_team_request(), Some((joiner_prompt_2.request_id, tid)));
+    joiner.storage.purge_expired_team_data(circle.expires_at_ms.unwrap()).unwrap();
+    assert!(joiner.storage.read_config("team/last_join").unwrap().is_none());
 
     host.shutdown();
     joiner.shutdown();

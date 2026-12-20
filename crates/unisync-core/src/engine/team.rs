@@ -1416,14 +1416,19 @@ impl UniSyncEngine {
             .lock()
             .expect("pending nearby joins lock")
             .values()
-            .filter(|p| p.response.is_some())
+            // A failed, too-late cancellation consumes the sender while
+            // installation is still running. Keep tracking the outgoing
+            // request until its task publishes the result and removes it.
+            .filter(|p| !p.prompt.incoming || p.response.is_some())
             .map(|pending| pending.prompt.clone())
             .collect();
         let circles = self.team_circles.read().expect("team_circles lock");
         prompts.retain(|p| {
-            now.saturating_sub(p.requested_at_ms) < TEAM_NEARBY_APPROVAL_WINDOW.as_millis() as u64
-                && (!p.incoming || p.team_circle_id == HOST_CHOOSES || circles.get(&p.team_circle_id)
-                    .is_some_and(|circle| self.can_approve_team_join(circle, now)))
+            // The outgoing task owns its timeout. An approval received at the
+            // deadline may still be committing when the wall clock advances.
+            !p.incoming || (now.saturating_sub(p.requested_at_ms) < TEAM_NEARBY_APPROVAL_WINDOW.as_millis() as u64
+                && (p.team_circle_id == HOST_CHOOSES || circles.get(&p.team_circle_id)
+                    .is_some_and(|circle| self.can_approve_team_join(circle, now))))
         });
         prompts
     }
@@ -2179,10 +2184,11 @@ impl UniSyncEngine {
         tid: TeamCircleId,
     ) -> Result<oneshot::Receiver<TeamCircleId>, EngineError> {
         let pending = self.pending_team_nearby_joins().into_iter()
-            .any(|p| p.incoming && p.request_id == request_id
+            .find(|p| p.incoming && p.request_id == request_id
                 && (p.team_circle_id == HOST_CHOOSES || p.team_circle_id == tid));
-        if !pending || tid == HOST_CHOOSES || !self.team_circles.read().expect("team_circles lock")
+        if tid == HOST_CHOOSES || !self.team_circles.read().expect("team_circles lock")
             .get(&tid).is_some_and(|c| c.policy().join_policy == TeamJoinPolicy::CodeAndNearby
+                && pending.is_some_and(|p| !c.is_active_device(&p.peer_device_id))
                 && self.can_approve_team_join(c, now_unix_ms()))
         {
             return Err(EngineError::State("Choose an available circle".into()));
@@ -2230,23 +2236,26 @@ impl UniSyncEngine {
         request_id: Uuid,
         selected: Option<NearbyApproval>,
     ) -> Result<(), EngineError> {
-        let sender = {
+        {
             let mut pending = self
                 .team_runtime
                 .pending_nearby_joins
                 .lock()
                 .expect("pending nearby joins lock");
-            pending
+            let request = pending
                 .get_mut(&request_id)
                 .filter(|p| p.prompt.incoming || selected.is_none())
-                .and_then(|p| p.response.take())
-                .ok_or_else(|| {
-                    EngineError::State("This nearby Team join request is no longer pending".into())
-                })?
-        };
-        sender
-            .send(selected)
-            .map_err(|_| EngineError::State("This nearby Team join request has expired".into()))?;
+                .ok_or_else(|| EngineError::State("This nearby Team join request has ended".into()))?;
+            let sender = request.response.take()
+                .ok_or_else(|| EngineError::State("This nearby Team join request has ended".into()))?;
+            // Sending a oneshot is synchronous. Remove an outgoing prompt
+            // atomically with a successful cancellation, never before it.
+            sender.send(selected)
+                .map_err(|_| EngineError::State("This nearby Team join request has expired".into()))?;
+            if !request.prompt.incoming {
+                pending.remove(&request_id);
+            }
+        }
         let _ = self.events.send(EngineEvent::TeamNearbyJoinChanged);
         Ok(())
     }
@@ -4443,17 +4452,21 @@ impl UniSyncEngine {
             TeamWireMessage::TeamEpochUpdate(epoch)
                 if epoch.body.team_circle_id == team_circle_id =>
             {
-                let announced = epoch.body.epoch;
+                let index = usize::try_from(epoch.body.epoch).ok();
+                let announced_hash = epoch.epoch_hash().ok();
                 self.apply_remote_team_epochs(team_circle_id, false, vec![epoch], None)
                     .await;
                 let _ = send.finish();
-                // A failed join never broadcasts its provisional AddDevice.
-                // Recover the missing prefix and rotated grant on this live
-                // link, including when the grant arrived before the revocation.
+                // A peer can have a different signed change at this height,
+                // even if its own chain is longer. Request the missing prefix
+                // or competing chain and let verified fork choice resolve it.
                 let needs_sync = self.team_circles.read().expect("team_circles lock")
-                    .get(&team_circle_id).is_some_and(|mgr|
+                    .get(&team_circle_id).is_some_and(|mgr| {
+                        let local_hash = index.and_then(|i| mgr.snapshot().epoch_chain.get(i))
+                            .and_then(|stored| stored.epoch_hash().ok());
                         mgr.is_active_device(&from_peer)
-                            && (mgr.current_epoch() < announced || !mgr.is_key_current()));
+                            && (local_hash != announced_hash || !mgr.is_key_current())
+                    });
                 if needs_sync {
                     self.request_team_epoch_sync(from_peer, team_circle_id).await;
                 }
@@ -5163,7 +5176,9 @@ impl UniSyncEngine {
             let self_id = self.device_id();
             let removed_status = if next.is_dissolved() {
                 Some(TeamCircleStatus::Dissolved)
-            } else if next.is_revoked_device(&self_id) && !next.is_active_device(&self_id) {
+            } else if !next.is_active_device(&self_id) {
+                // A competing revocation may also displace the entire branch
+                // that admitted us. No explicit revocation of our ID is needed.
                 Some(TeamCircleStatus::Revoked)
             } else {
                 None
@@ -5765,7 +5780,16 @@ async fn send_team_message_on_conn(
 
 #[tokio::test]
 async fn live_peer_recovers_missing_admission_and_rotated_key_after_failed_join() {
-    let dir = tempfile::tempdir().unwrap();
+    check_live_revocation(false).await;
+}
+
+#[tokio::test]
+async fn live_peer_honours_revocation_despite_a_concurrent_profile_update() {
+    check_live_revocation(true).await;
+}
+
+#[cfg(test)]
+async fn revocation_fixture(dir: &tempfile::TempDir) -> [Arc<UniSyncEngine>; 3] {
     let start = |name: &str| {
         let mut cfg = EngineConfig::default_for(dir.path().join(name), name.into(), PlatformKind::Linux);
         cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
@@ -5773,24 +5797,89 @@ async fn live_peer_recovers_missing_admission_and_rotated_key_after_failed_join(
         cfg.enable_iroh = false;
         UniSyncEngine::start(cfg)
     };
-    let host = start("Host").await.unwrap();
-    let peer = start("Peer").await.unwrap();
-    let guest = start("Guest").await.unwrap();
+    [start("Host").await.unwrap(), start("Peer").await.unwrap(), start("Guest").await.unwrap()]
+}
+
+#[tokio::test]
+async fn late_cancel_does_not_hide_a_join_while_installation_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let id = Uuid::now_v7();
+    let prompt = TeamNearbyJoinPrompt {
+        request_id: id, team_circle_id: HOST_CHOOSES, incoming: false,
+        peer_device_id: host.device_id(), user_id: guest.user_identity().user_id,
+        display_name: "Guest".into(), device_name: "Host".into(), platform: PlatformKind::Linux,
+        verification_code: String::new(), motif_seed: String::new(),
+        motif: derive_visual_verification_motif(&[0; 8]), requested_at_ms: now_unix_ms() - 60_001,
+    };
+    let (tx, mut rx) = oneshot::channel();
+    guest.team_runtime.pending_nearby_joins.lock().unwrap().insert(
+        id, PendingTeamNearbyJoin { prompt, response: Some(tx) },
+    );
+    // Reproduce the exact interval between winning approval and SQLite commit.
+    rx.close();
+    assert!(guest.respond_team_nearby_join(id, false).is_err());
+    assert_eq!(guest.pending_team_nearby_joins()[0].request_id, id);
+    guest.team_runtime.pending_nearby_joins.lock().unwrap().remove(&id);
+    assert!(guest.pending_team_nearby_joins().is_empty());
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn losing_admission_is_removed_even_without_a_named_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let now = now_unix_ms();
+    let mut winning = host.prepare_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let tid = winning.team_circle_id();
+    winning.add_device(&host.identity, peer.user_identity(), TeamRole::Member,
+        peer.build_local_team_device_entry(now), now).unwrap();
+    let mut other = winning.clone();
+    other.add_device(&host.identity, guest.user_identity(), TeamRole::Member,
+        guest.build_local_team_device_entry(now), now).unwrap();
+    guest.install_new_team(other, Some(Uuid::now_v7())).unwrap();
+    assert!(guest.last_joined_team_request().is_some());
+    winning.revoke_device(&host.identity, peer.device_id(), "removed", now).unwrap();
+    assert!(!winning.is_revoked_device(&guest.device_id()));
+    guest.apply_remote_team_epochs(tid, true, winning.snapshot().epoch_chain.clone(), None).await;
+    assert!(guest.team_circles.read().unwrap().get(&tid).is_none());
+    assert!(guest.storage.load_team_circle_snapshot(tid).unwrap().is_none());
+    assert!(guest.storage.read_config("team/last_join").unwrap().is_none());
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[cfg(test)]
+async fn check_live_revocation(concurrent_edit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
     let circle = host.create_team_circle(CreateTeamCircleParams::default()).unwrap();
     let tid = circle.team_circle_id;
     peer.join_team_circle_room_code(tid, host.local_quic_addr(), &circle.room_code.unwrap()).await.unwrap();
     let link = host.ensure_team_connected(peer.device_id(), tid).await.unwrap();
     let now = now_unix_ms();
-    let admission = {
+    let (admission, change) = {
         let mut reg = host.team_circles.write().unwrap();
         let mgr = reg.get_mut(&tid).unwrap();
         let admission = mgr.add_device(&host.identity, guest.user_identity(), TeamRole::Member,
             guest.build_local_team_device_entry(now), now).unwrap();
         let mut policy = mgr.policy().clone();
         policy.join_policy = TeamJoinPolicy::Locked;
-        mgr.update_policy(&host.identity, policy, now).unwrap();
-        admission
+        (admission, mgr.update_policy(&host.identity, policy, now).unwrap())
     };
+    if concurrent_edit {
+        // The peer has seen the new settings but authors a profile change
+        // at exactly the height of the host's revocation.
+        let mut reg = peer.team_circles.write().unwrap();
+        let mgr = reg.get_mut(&tid).unwrap();
+        mgr.apply_remote_epoch(admission.clone()).unwrap();
+        mgr.apply_remote_epoch(change).unwrap();
+        mgr.update_user_profile(&peer.identity, peer.user_identity(), now).unwrap();
+        assert!(mgr.is_active_device(&guest.device_id()));
+    }
     host.revoke_team_access(tid, guest.user_identity().user_id, Some(guest.device_id()),
         None, Some(&admission)).await.unwrap();
     let expected = host.team_circles.read().unwrap().get(&tid).unwrap().clone();
@@ -5800,6 +5889,7 @@ async fn live_peer_recovers_missing_admission_and_rotated_key_after_failed_join(
         loop {
             let actual = peer.team_circles.read().unwrap().get(&tid).unwrap().clone();
             if actual.head_hash().unwrap() == expected.head_hash().unwrap() && actual.is_key_current() {
+                assert!(!actual.is_active_device(&guest.device_id()));
                 assert_eq!(actual.team_secret_epoch_key(), expected.team_secret_epoch_key());
                 break;
             }

@@ -2111,6 +2111,8 @@ impl Storage {
             };
             let expired_circles = expired_circle_ids.len();
             for tid in &expired_circle_ids {
+                tx.execute("DELETE FROM kv_config WHERE key='team/last_join' AND value LIKE ?1",
+                    [format!("%:{tid}")])?;
                 tx.execute(
                     "UPDATE team_circles
                      SET status = 'expired', snapshot_cbor = x'', updated_at_ms = ?2
