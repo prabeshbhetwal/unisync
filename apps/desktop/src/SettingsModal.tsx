@@ -878,6 +878,7 @@ export function SettingsModal({
   const standaloneHotkeySeqRef = useRef(0);
   const standaloneHotkeyAppliedSeqRef = useRef(0);
   const standalonePendingHotkeyReadSeqsRef = useRef(new Set<number>());
+  const standaloneNeedsHotkeyReconcileAfterReadFailRef = useRef(false);
 
   useEffect(() => {
     hotkeyMountedRef.current = true;
@@ -891,26 +892,42 @@ export function SettingsModal({
   }, [isOpen, hotkeyPrefs]);
 
   const refreshStandaloneHotkeyPrefs = useCallback(
-    (isAlive?: () => boolean) => {
-      const seq = ++standaloneHotkeySeqRef.current;
-      standalonePendingHotkeyReadSeqsRef.current.add(seq);
-      return api.getHotkeyPrefs().then(
-        prefs => {
-          standalonePendingHotkeyReadSeqsRef.current.delete(seq);
-          if (
-            (isAlive ? isAlive() : hotkeyMountedRef.current) &&
-            seq === standaloneHotkeySeqRef.current
-          ) {
-            standaloneHotkeyAppliedSeqRef.current = seq;
-            onHotkeyPrefsChange?.(prefs);
-          }
-        },
-        () => {
-          standalonePendingHotkeyReadSeqsRef.current.delete(seq);
-        },
-      );
+    (isAlive?: () => boolean): Promise<void> => {
+      const run = (): Promise<void> => {
+        const seq = ++standaloneHotkeySeqRef.current;
+        standalonePendingHotkeyReadSeqsRef.current.add(seq);
+        return api.getHotkeyPrefs().then(
+          prefs => {
+            standalonePendingHotkeyReadSeqsRef.current.delete(seq);
+            if (
+              (!isAlive || isAlive()) &&
+              hotkeyMountedRef.current &&
+              seq === standaloneHotkeySeqRef.current
+            ) {
+              standaloneHotkeyAppliedSeqRef.current = seq;
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+              onHotkeyPrefsChange?.(prefs);
+            }
+          },
+          () => {
+            standalonePendingHotkeyReadSeqsRef.current.delete(seq);
+            if (
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current &&
+              standalonePendingHotkeyReadSeqsRef.current.size === 0 &&
+              seq === standaloneHotkeySeqRef.current &&
+              (!isAlive || isAlive()) &&
+              hotkeyMountedRef.current &&
+              !hotkeySyncManagedByHost
+            ) {
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
+              void run();
+            }
+          },
+        );
+      };
+      return run();
     },
-    [onHotkeyPrefsChange],
+    [hotkeySyncManagedByHost, onHotkeyPrefsChange],
   );
 
   const saveHotkeyPrefs = useCallback(
@@ -931,18 +948,26 @@ export function SettingsModal({
         if (onSaveHotkeyPrefs) {
           applied = await onSaveHotkeyPrefs(next);
         } else {
+          standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
           const saveSeq = ++standaloneHotkeySeqRef.current;
           const saved = await api.setHotkeyPrefs(next);
+          if (!hotkeyMountedRef.current) {
+            return false;
+          }
           if (standaloneHotkeySeqRef.current === saveSeq) {
             standaloneHotkeyAppliedSeqRef.current = saveSeq;
+            standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
             onHotkeyPrefsChange(saved);
             applied = true;
           } else {
             applied = false;
             const latestSeq = standaloneHotkeySeqRef.current;
             const latestAlreadyApplied = standaloneHotkeyAppliedSeqRef.current >= latestSeq;
-            const latestPending = standalonePendingHotkeyReadSeqsRef.current.has(latestSeq);
-            if (!hotkeySyncManagedByHost && !latestAlreadyApplied && !latestPending) {
+            const latestReadPending = standalonePendingHotkeyReadSeqsRef.current.has(latestSeq);
+            if (!hotkeySyncManagedByHost && !latestAlreadyApplied && latestReadPending) {
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = true;
+            } else if (!hotkeySyncManagedByHost && !latestAlreadyApplied && !latestReadPending) {
+              standaloneNeedsHotkeyReconcileAfterReadFailRef.current = false;
               void refreshStandaloneHotkeyPrefs();
             }
           }

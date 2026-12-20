@@ -903,6 +903,7 @@ export default function App() {
   const hotkeyAppliedSeqRef = useRef(0);
   const pendingHotkeyReadSeqsRef = useRef(new Set<number>());
   const pendingHotkeySaveSeqsRef = useRef(new Set<number>());
+  const needsHotkeyReconcileAfterReadFailRef = useRef(false);
   const appMountedRef = useRef(true);
 
   useEffect(() => {
@@ -912,25 +913,40 @@ export default function App() {
     };
   }, []);
 
-  const refreshHotkeyPrefs = useCallback((isDisposed?: () => boolean) => {
-    const seq = ++hotkeySeqRef.current;
-    pendingHotkeyReadSeqsRef.current.add(seq);
-    return api.getHotkeyPrefs().then(
-      prefs => {
-        pendingHotkeyReadSeqsRef.current.delete(seq);
-        if (!isDisposed?.() && appMountedRef.current && seq === hotkeySeqRef.current) {
-          hotkeyAppliedSeqRef.current = seq;
-          setHotkeyPrefs(prefs);
-        }
-      },
-      () => {
-        pendingHotkeyReadSeqsRef.current.delete(seq);
-      },
-    );
+  const refreshHotkeyPrefs = useCallback((isDisposed?: () => boolean): Promise<void> => {
+    const run = (): Promise<void> => {
+      const seq = ++hotkeySeqRef.current;
+      pendingHotkeyReadSeqsRef.current.add(seq);
+      return api.getHotkeyPrefs().then(
+        prefs => {
+          pendingHotkeyReadSeqsRef.current.delete(seq);
+          if (!isDisposed?.() && appMountedRef.current && seq === hotkeySeqRef.current) {
+            hotkeyAppliedSeqRef.current = seq;
+            needsHotkeyReconcileAfterReadFailRef.current = false;
+            setHotkeyPrefs(prefs);
+          }
+        },
+        () => {
+          pendingHotkeyReadSeqsRef.current.delete(seq);
+          if (
+            needsHotkeyReconcileAfterReadFailRef.current &&
+            pendingHotkeyReadSeqsRef.current.size === 0 &&
+            seq === hotkeySeqRef.current &&
+            !isDisposed?.() &&
+            appMountedRef.current
+          ) {
+            needsHotkeyReconcileAfterReadFailRef.current = false;
+            void run();
+          }
+        },
+      );
+    };
+    return run();
   }, []);
 
   const saveHotkeyPrefs = useCallback(
     async (next: HotkeyPrefsDto): Promise<boolean> => {
+      needsHotkeyReconcileAfterReadFailRef.current = false;
       const saveSeq = ++hotkeySeqRef.current;
       pendingHotkeySaveSeqsRef.current.add(saveSeq);
       try {
@@ -939,19 +955,24 @@ export default function App() {
         if (!appMountedRef.current) return false;
         if (hotkeySeqRef.current === saveSeq) {
           hotkeyAppliedSeqRef.current = saveSeq;
+          needsHotkeyReconcileAfterReadFailRef.current = false;
           setHotkeyPrefs(saved);
           return true;
         }
         // A newer remote event, read, or save started after saveSeq:
         // Never apply the stale local ack and never invalidate pending newer reads.
-        // If the latest sequence was neither already applied nor currently pending,
-        // issue a fresh authoritative read so UI converges to backend state.
+        // If a newer authoritative read is still pending, arm a single bounded retry
+        // in case that read subsequently rejects. Otherwise, if the latest sequence
+        // was neither already applied nor currently pending, issue a fresh
+        // authoritative read so UI converges to backend state.
         const latestSeq = hotkeySeqRef.current;
         const latestAlreadyApplied = hotkeyAppliedSeqRef.current >= latestSeq;
-        const latestPending =
-          pendingHotkeyReadSeqsRef.current.has(latestSeq) ||
-          pendingHotkeySaveSeqsRef.current.has(latestSeq);
-        if (!latestAlreadyApplied && !latestPending) {
+        const latestReadPending = pendingHotkeyReadSeqsRef.current.has(latestSeq);
+        const latestSavePending = pendingHotkeySaveSeqsRef.current.has(latestSeq);
+        if (!latestAlreadyApplied && latestReadPending) {
+          needsHotkeyReconcileAfterReadFailRef.current = true;
+        } else if (!latestAlreadyApplied && !latestSavePending) {
+          needsHotkeyReconcileAfterReadFailRef.current = false;
           void refreshHotkeyPrefs();
         }
         return false;
@@ -966,6 +987,7 @@ export default function App() {
   const handleHotkeyPrefsChange = useCallback((next: HotkeyPrefsDto) => {
     const seq = ++hotkeySeqRef.current;
     hotkeyAppliedSeqRef.current = seq;
+    needsHotkeyReconcileAfterReadFailRef.current = false;
     setHotkeyPrefs(next);
   }, []);
 

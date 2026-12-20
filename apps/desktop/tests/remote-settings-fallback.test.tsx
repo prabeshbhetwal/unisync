@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
-import { act, type ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import App from "../src/App";
+import { SettingsModal, type SettingsModalProps } from "../src/SettingsModal";
 import { api } from "../src/api";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
-import type { HotkeyPrefsDto, SpacesStateDto } from "../src/types";
+import type { HotkeyPrefsDto, SpacesStateDto, StatusDto } from "../src/types";
 
 const SAMPLE_CLIP = {
   id: "clip-work-1",
@@ -847,6 +848,399 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+  });
+
+  test("M-C (recovery after post-ack read failure): stale local Standard save ack dropped while remote read is pending triggers one bounded retry that converges to Stack Only", async () => {
+    const standardHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "standard",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "Ctrl+Shift+V",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+    const stackOnlyHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "stack_only",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+
+    await mount(<App />);
+
+    const openHotkeysTab = async () => {
+      const btn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Hotkeys & Stack"),
+      );
+      expect(btn).toBeDefined();
+      await act(async () => {
+        btn!.click();
+      });
+    };
+    const getQuickShelfKeycapText = () => {
+      const row = [...document.querySelectorAll(".setting-row")].find((el) =>
+        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+      );
+      return row?.querySelector("button")?.textContent?.trim();
+    };
+    const findPresetButton = (name: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(".dev-row")].find((b) =>
+        b.textContent?.includes(name),
+      );
+
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+    await openHotkeysTab();
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Plain-Text Purist",
+    );
+
+    const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
+    setHotkeyPrefsOverride = () => deferredLocalSave.promise;
+
+    const deferredReads: Array<PromiseWithResolvers<HotkeyPrefsDto>> = [];
+    getHotkeyOverride = () => {
+      const d = Promise.withResolvers<HotkeyPrefsDto>();
+      deferredReads.push(d);
+      return d.promise;
+    };
+    const hotkeysCallsBefore = hotkeysReadCalls;
+
+    // 1. Local Standard save starts
+    await act(async () => {
+      findPresetButton("Standard (Recommended)")!.click();
+      await Promise.resolve();
+    });
+    expect(setHotkeyPrefsCalls).toHaveLength(1);
+    expect(setHotkeyPrefsCalls[0]!.preset).toBe("standard");
+
+    // 2. Remote remote-settings-changed arrives and starts a newer getHotkeyPrefs read (pending)
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset", preset: "stack_only" });
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(1);
+
+    // 3. Stale local Standard save ack resolves while the newer read is still pending (dropped)
+    await act(async () => {
+      deferredLocalSave.resolve(structuredClone(standardHotkeys));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(1);
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Plain-Text Purist",
+    );
+    expect(
+      document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
+    ).not.toContain("Standard (Recommended)");
+
+    // 4. Newer pending read rejects AFTER the stale save ack returned -> triggers 1 bounded retry
+    await act(async () => {
+      deferredReads[0]!.reject(new Error("Transient IPC read failure after ack"));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(2);
+    expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
+
+    // 5. Bounded authoritative retry succeeds with Stack Only -> UI converges to Stack Only
+    await act(async () => {
+      deferredReads[1]!.resolve(structuredClone(stackOnlyHotkeys));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Stack Only",
+    );
+    expect(
+      document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
+    ).not.toContain("Standard (Recommended)");
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
+
+    // Close and reopen SettingsModal to confirm App retains Stack Only + Unbound
+    const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn!.click();
+    });
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+    await openHotkeysTab();
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Stack Only",
+    );
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+  });
+
+  test("M-C (bounded retry cap): if the bounded authoritative retry after post-ack read failure also rejects, stops cleanly without looping or reverting to Standard", async () => {
+    const standardHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "standard",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "Ctrl+Shift+V",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+
+    await mount(<App />);
+
+    const openHotkeysTab = async () => {
+      const btn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Hotkeys & Stack"),
+      );
+      expect(btn).toBeDefined();
+      await act(async () => {
+        btn!.click();
+      });
+    };
+    const findPresetButton = (name: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(".dev-row")].find((b) =>
+        b.textContent?.includes(name),
+      );
+
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+    await openHotkeysTab();
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Plain-Text Purist",
+    );
+
+    const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
+    setHotkeyPrefsOverride = () => deferredLocalSave.promise;
+
+    const deferredReads: Array<PromiseWithResolvers<HotkeyPrefsDto>> = [];
+    getHotkeyOverride = () => {
+      const d = Promise.withResolvers<HotkeyPrefsDto>();
+      deferredReads.push(d);
+      return d.promise;
+    };
+    const hotkeysCallsBefore = hotkeysReadCalls;
+
+    // 1. Local Standard save starts
+    await act(async () => {
+      findPresetButton("Standard (Recommended)")!.click();
+      await Promise.resolve();
+    });
+
+    // 2. Remote event starts pending getHotkeyPrefs read
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset", preset: "stack_only" });
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(1);
+
+    // 3. Stale Standard save ack resolves while remote read is pending (dropped, arms 1 retry)
+    await act(async () => {
+      deferredLocalSave.resolve(structuredClone(standardHotkeys));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(1);
+
+    // 4. First remote read rejects -> triggers exactly one bounded retry
+    await act(async () => {
+      deferredReads[0]!.reject(new Error("Backend unavailable (1)"));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(2);
+    expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
+
+    // 5. Bounded retry ALSO rejects -> must stop cleanly with NO further retries and NO revert to Standard
+    await act(async () => {
+      deferredReads[1]!.reject(new Error("Backend unavailable (2)"));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Bun.sleep(20);
+    });
+
+    expect(deferredReads).toHaveLength(2);
+    expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
+    const activePreset = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
+    expect(activePreset?.textContent).toContain("Plain-Text Purist");
+    expect(activePreset?.textContent).not.toContain("Standard (Recommended)");
+    expect(document.body.textContent).toContain("Alt+Shift+S");
+  });
+
+  test("M-C (standalone SettingsModal): post-ack remote read failure triggers one bounded authoritative retry to Stack Only and never loops when retry also rejects", async () => {
+    const standardHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "standard",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "Ctrl+Shift+V",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+    const stackOnlyHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "stack_only",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+
+    const standaloneStatus = {
+      ...structuredClone(STATUS),
+      media_ttl_days: 30,
+      max_storage_mb: 500,
+    } as unknown as StatusDto;
+
+    function StandaloneHost() {
+      const [prefs, setPrefs] = useState<HotkeyPrefsDto>(() => structuredClone(CONFIRMED_HOTKEYS));
+      const modalProps: SettingsModalProps = {
+        open: true,
+        initialTab: "hotkeys",
+        onClose: () => {},
+        status: standaloneStatus,
+        appearance: { theme: "dark", accent: "indigo", density: "comfortable" },
+        changeAppearance: () => {},
+        spacesState: structuredClone(CONFIRMED_SPACES),
+        onSpacesStateChange: () => {},
+        hotkeyPrefs: prefs,
+        onHotkeyPrefsChange: setPrefs,
+        onClipboardPolicyChange: () => {},
+        transfers: [],
+        plugins: [],
+        onRefreshPlugins: async () => {},
+        updateInfo: null,
+        updateProgress: null,
+        checkingUpdate: false,
+        installingUpdate: false,
+        onCheckUpdates: async () => {},
+        onInstallUpdate: async () => {},
+        onOpenPairDevice: () => {},
+        run: async (task) => {
+          await task();
+          return true;
+        },
+        notify: () => {},
+        removeUnpinned: () => {},
+      };
+      return <SettingsModal {...modalProps} />;
+    }
+
+    await mount(<StandaloneHost />);
+
+    const findPresetButton = (name: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(".dev-row")].find((b) =>
+        b.textContent?.includes(name),
+      );
+    const getQuickShelfKeycapText = () => {
+      const row = [...document.querySelectorAll(".setting-row")].find((el) =>
+        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+      );
+      return row?.querySelector("button")?.textContent?.trim();
+    };
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Plain-Text Purist",
+    );
+
+    // Phase 1: Post-ack read failure recovers on single bounded retry to Stack Only
+    let deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
+    setHotkeyPrefsOverride = () => deferredLocalSave.promise;
+
+    const deferredReads: Array<PromiseWithResolvers<HotkeyPrefsDto>> = [];
+    getHotkeyOverride = () => {
+      const d = Promise.withResolvers<HotkeyPrefsDto>();
+      deferredReads.push(d);
+      return d.promise;
+    };
+
+    await act(async () => {
+      findPresetButton("Standard (Recommended)")!.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset", preset: "stack_only" });
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(1);
+
+    await act(async () => {
+      deferredLocalSave.resolve(structuredClone(standardHotkeys));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(1);
+    expect(
+      document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
+    ).not.toContain("Standard (Recommended)");
+
+    await act(async () => {
+      deferredReads[0]!.reject(new Error("Standalone transient read failure"));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(2);
+    expect(hotkeysReadCalls).toBe(2);
+
+    await act(async () => {
+      deferredReads[1]!.resolve(structuredClone(stackOnlyHotkeys));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Stack Only",
+    );
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+
+    // Phase 2: Bounded retry also rejects -> stops cleanly without looping or reverting to Standard
+    deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
+    await act(async () => {
+      findPresetButton("Standard (Recommended)")!.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset", preset: "stack_only" });
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(3);
+
+    await act(async () => {
+      deferredLocalSave.resolve(structuredClone(standardHotkeys));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(3);
+
+    await act(async () => {
+      deferredReads[2]!.reject(new Error("Standalone persistent failure (1)"));
+      await Promise.resolve();
+    });
+    expect(deferredReads).toHaveLength(4);
+    expect(hotkeysReadCalls).toBe(4);
+
+    await act(async () => {
+      deferredReads[3]!.reject(new Error("Standalone persistent failure (2)"));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Bun.sleep(20);
+    });
+
+    expect(deferredReads).toHaveLength(4);
+    expect(hotkeysReadCalls).toBe(4);
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Stack Only",
+    );
+    expect(
+      document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
+    ).not.toContain("Standard (Recommended)");
     expect(getQuickShelfKeycapText()).toBe("Unbound");
   });
 });
