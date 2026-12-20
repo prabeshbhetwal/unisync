@@ -26,6 +26,17 @@ enum class ThemeMode(val label: String) {
     }
 }
 
+/** `edgeTimelineSide ∈ { right (default), left }` — PRO-86 Wave 2 scroll-only Edge Timeline. */
+enum class EdgeTimelineSide(val label: String) {
+    RIGHT("Right edge"),
+    LEFT("Left edge");
+
+    companion object {
+        fun fromName(name: String?): EdgeTimelineSide =
+            entries.firstOrNull { it.name == name } ?: RIGHT
+    }
+}
+
 /** `accent ∈ { indigo (default), teal, sky, violet, emerald, amber }` — DESIGN.md $3.6. */
 enum class AccentName(val label: String) {
     INDIGO("Cobalt"),
@@ -99,6 +110,7 @@ object UniSyncPrefs {
     const val KEY_OTP_MASK_BY_DEFAULT = "otpMaskByDefault"
     const val KEY_OTP_BURN_AFTER_PASTE = "otpBurnAfterPaste"
     const val KEY_OTP_AUTO_COPY_INCOMING = "otpAutoCopyIncoming"
+    const val KEY_EDGE_TIMELINE_SIDE = "edgeTimelineSide"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
@@ -270,6 +282,13 @@ object UniSyncPrefs {
         prefs(context).edit().putBoolean(KEY_OTP_AUTO_COPY_INCOMING, enabled).apply()
     }
 
+    fun edgeTimelineSide(context: Context): EdgeTimelineSide =
+        EdgeTimelineSide.fromName(prefs(context).getString(KEY_EDGE_TIMELINE_SIDE, null))
+
+    fun setEdgeTimelineSide(context: Context, side: EdgeTimelineSide) {
+        prefs(context).edit().putString(KEY_EDGE_TIMELINE_SIDE, side.name).apply()
+    }
+
     fun getBoolean(context: Context, key: String, default: Boolean): Boolean =
         prefs(context).getBoolean(key, default)
 
@@ -294,7 +313,7 @@ object UniSyncPrefs {
             ThemeMode.DARK -> true
             ThemeMode.LIGHT -> false
         }
-        return UniSyncPalettes.extended(dark = dark, accentName = accent(context))
+        return PaperGraphite.apply(UniSyncPalettes.extended(dark = dark, accentName = accent(context)))
     }
 }
 
@@ -336,6 +355,8 @@ class UniSyncPrefsState(private val appContext: Context) {
     )
         private set
     var otpSmsFallbackEnabled by mutableStateOf(UniSyncPrefs.otpSmsFallbackEnabled(appContext))
+        private set
+    var edgeTimelineSide by mutableStateOf(UniSyncPrefs.edgeTimelineSide(appContext))
         private set
 
     fun updateThemeMode(mode: ThemeMode) {
@@ -419,6 +440,11 @@ class UniSyncPrefsState(private val appContext: Context) {
     fun updateOtpSmsFallbackEnabled(value: Boolean) {
         otpSmsFallbackEnabled = value
         UniSyncPrefs.setOtpSmsFallbackEnabled(appContext, value)
+    }
+
+    fun updateEdgeTimelineSide(value: EdgeTimelineSide) {
+        edgeTimelineSide = value
+        UniSyncPrefs.setEdgeTimelineSide(appContext, value)
     }
 }
 

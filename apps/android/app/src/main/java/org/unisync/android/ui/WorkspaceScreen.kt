@@ -41,6 +41,7 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.screens.CopiedStackScreen
 import org.unisync.android.ui.screens.MailCodesScreen
 import org.unisync.android.ui.screens.QuickShelfScreen
+import org.unisync.android.ui.screens.RemoteComputersScreen
 import org.unisync.android.ui.screens.SpacesScreen
 import org.unisync.android.ui.screens.StorageControlsScreen
 import org.unisync.android.ui.screens.TeamDispatchScreen
@@ -54,7 +55,8 @@ import org.unisync.android.ui.theme.UniSyncTheme
 enum class WorkspacePage(val title: String) {
     MEMBERS("Teams & members"), INBOX("Team Inbox"), DISPATCH("Send to Team"),
     SPACES("Spaces"), SHELF("Quick Shelf"), STACK("Copied Stack"),
-    BACKUP("Encrypted backup"), MAIL("Email codes"), STORAGE("Storage & transfers")
+    BACKUP("Encrypted backup"), MAIL("Email codes"), STORAGE("Storage & transfers"),
+    COMPUTERS("Paired computers")
 }
 
 internal data class WorkspaceSummary(
@@ -148,6 +150,7 @@ internal fun WorkspaceDetail(page: WorkspacePage, initialIds: List<String>, acti
             WorkspacePage.BACKUP -> VaultBackupScreen(actions, content)
             WorkspacePage.MAIL -> MailCodesScreen(actions, content)
             WorkspacePage.STORAGE -> StorageControlsScreen(actions, content)
+            WorkspacePage.COMPUTERS -> RemoteComputersScreen(actions, content)
         }
     }
 }

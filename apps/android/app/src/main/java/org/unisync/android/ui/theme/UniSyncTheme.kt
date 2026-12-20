@@ -170,7 +170,8 @@ fun UniSyncTheme(
     content: @Composable () -> Unit
 ) {
     val dark = resolveDarkTheme(themeMode)
-    val extended = remember(dark, accent) { UniSyncPalettes.extended(dark = dark, accentName = accent) }
+    // PRO-86 Wave 2: Paper & Graphite neutral ramp over the generated Wave 1 tokens.
+    val extended = remember(dark, accent) { PaperGraphite.apply(UniSyncPalettes.extended(dark = dark, accentName = accent)) }
     val scheme = remember(extended) { buildUniSyncColorScheme(extended) }
     val selection = remember(extended) {
         TextSelectionColors(

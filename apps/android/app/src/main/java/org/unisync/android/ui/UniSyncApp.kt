@@ -14,10 +14,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
@@ -31,12 +31,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
@@ -45,7 +39,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,6 +66,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import org.unisync.android.clipboard.LocalAttachment
 import org.unisync.android.clipboard.saveAttachment
 import org.unisync.android.nativebridge.OtpConfig
@@ -82,7 +77,10 @@ import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.DockTab
+import org.unisync.android.ui.components.DropTargetsDock
 import org.unisync.android.ui.components.E2eeStatusChip
+import org.unisync.android.ui.components.FloatingDock
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncMark
@@ -95,7 +93,10 @@ import org.unisync.android.ui.screens.SendFilesScreen
 import org.unisync.android.ui.screens.SettingsScreen
 import org.unisync.android.ui.screens.SOFTWARE_UPDATES_INDEX
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.ClipDropState
 import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.DropTarget
+import org.unisync.android.ui.state.DropTargetKind
 import org.unisync.android.ui.state.FileAction
 import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.UniSyncHaptics
@@ -110,7 +111,7 @@ internal fun UpdateCheckInfo.shouldPrompt(dismissedVersion: String?): Boolean =
 
 /** Capture retains its deep link and is also available in Settings. */
 enum class AppTab(val label: String) {
-    CLIPBOARD("Clipboard"),
+    CLIPBOARD("Clips"),
     SEND("Transfers"),
     CIRCLE("Circle"),
     TEAMS("Teams"),
@@ -138,7 +139,19 @@ enum class AppTab(val label: String) {
         }
 }
 
-/** Root composable: theme + onboarding gate + adaptive 5-destination scaffold. */
+/**
+ * PRO-86 Wave 2 — maps the current screen onto the floating dock selection.
+ * Circle and the removed Teams junk drawer are reachable from the Quick Shelf,
+ * so they highlight no dock tab.
+ */
+internal fun dockTabFor(tab: AppTab, filter: ClipFilter): DockTab? = when (tab) {
+    AppTab.CLIPBOARD -> if (filter == ClipFilter.CODES) DockTab.CODES else DockTab.CLIPS
+    AppTab.SEND -> DockTab.TRANSFERS
+    AppTab.SETTINGS, AppTab.CAPTURE -> DockTab.SETTINGS
+    AppTab.CIRCLE, AppTab.TEAMS -> null
+}
+
+/** Root composable: theme + onboarding gate + floating-dock scaffold. */
 @Composable
 fun UniSyncApp(
     prefs: UniSyncPrefsState,
@@ -158,7 +171,7 @@ fun UniSyncApp(
         LaunchedEffect(requestedTab) {
             when (requestedTab) {
                 "shelf", "inbox", "stack" -> {
-                    tabOrdinal = AppTab.TEAMS.ordinal
+                    tabOrdinal = AppTab.CLIPBOARD.ordinal
                     workspaceRequest = when (requestedTab) {
                         "shelf" -> WorkspacePage.SHELF
                         "inbox" -> WorkspacePage.INBOX
@@ -196,7 +209,8 @@ fun UniSyncApp(
                 },
                 onTeams = {
                     onEnsureProfile()
-                    tabOrdinal = AppTab.TEAMS.ordinal
+                    tabOrdinal = AppTab.CLIPBOARD.ordinal
+                    workspaceRequest = WorkspacePage.MEMBERS
                     prefs.updateOnboardingDone(true)
                 },
                 onPairDevice = {
@@ -215,7 +229,7 @@ fun UniSyncApp(
                 workspaceRequest = workspaceRequest,
                 consumeWorkspaceRequest = { workspaceRequest = null },
                 openTeamsMembers = {
-                    tabOrdinal = AppTab.TEAMS.ordinal
+                    tabOrdinal = AppTab.CLIPBOARD.ordinal
                     workspaceRequest = WorkspacePage.MEMBERS
                 },
                 widthSizeClass = widthSizeClass,
@@ -250,6 +264,8 @@ private fun MainScaffold(
     var showEncryption by rememberSaveable { mutableStateOf(false) }
     var fileChoices by remember { mutableStateOf<List<LocalAttachment>>(emptyList()) }
     var choiceAction by remember { mutableStateOf(FileAction.OPEN) }
+    var showShelf by remember { mutableStateOf(false) }
+    val dropState = remember { ClipDropState() }
 
     val clipboardListState = rememberLazyListState()
     val sendListState = rememberLazyListState()
@@ -281,16 +297,6 @@ private fun MainScaffold(
     val isScrolled by remember(activeListState) {
         derivedStateOf {
             activeListState.firstVisibleItemIndex > 0 || activeListState.firstVisibleItemScrollOffset > 0
-        }
-    }
-
-    fun selectOrScrollTop(target: AppTab) {
-        page = null
-        sourceId = null
-        if (target == tab) {
-            scope.launch { listStateFor(target).animateScrollToItem(0) }
-        } else {
-            onTabChange(target)
         }
     }
 
@@ -401,6 +407,70 @@ private fun MainScaffold(
             sourceId = null
             filterOrdinal = ClipFilter.CODES.ordinal
             onConsumeOpenCodes()
+        }
+    }
+
+    // Floating dock navigation: reselecting the active destination scrolls it to the top.
+    fun onDockSelected(target: DockTab) {
+        page = null
+        sourceId = null
+        when (target) {
+            DockTab.CLIPS -> {
+                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.ALL) {
+                    scope.launch { clipboardListState.animateScrollToItem(0) }
+                } else {
+                    filterOrdinal = ClipFilter.ALL.ordinal
+                    query = ""
+                    onTabChange(AppTab.CLIPBOARD)
+                }
+            }
+            DockTab.CODES -> {
+                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.CODES) {
+                    scope.launch { clipboardListState.animateScrollToItem(0) }
+                } else {
+                    filterOrdinal = ClipFilter.CODES.ordinal
+                    onTabChange(AppTab.CLIPBOARD)
+                }
+            }
+            DockTab.TRANSFERS -> {
+                if (tab == AppTab.SEND) scope.launch { sendListState.animateScrollToItem(0) }
+                else onTabChange(AppTab.SEND)
+            }
+            DockTab.SETTINGS -> {
+                if (tab == AppTab.SETTINGS) scope.launch { settingsListState.animateScrollToItem(0) }
+                else onTabChange(AppTab.SETTINGS)
+            }
+        }
+    }
+
+    // Drag-to-drop: dropping the selection on a device asks first; the Paste Queue accepts directly.
+    fun onDropTarget(target: DropTarget) {
+        when (target.kind) {
+            DropTargetKind.DEVICE -> dropState.requestSendToDevice(target)
+            DropTargetKind.PASTE_QUEUE -> {
+                val ids = dropState.selectedIds.toList()
+                if (ids.isEmpty()) return
+                scope.launch {
+                    val loaded = withContext(Dispatchers.IO) {
+                        runCatching {
+                            UniSyncBridge.workspace(
+                                "stack.load",
+                                JSONObject()
+                                    .put("clip_ids", JSONArray(ids))
+                                    .put("replace", false)
+                            ).optInt("loaded", 0)
+                        }.getOrDefault(0)
+                    }
+                    if (loaded > 0) {
+                        actions.confirmFeedback()
+                        dropState.clear()
+                        actions.message(if (loaded == 1) "Queued 1 clip in the Paste Queue" else "Queued $loaded clips in the Paste Queue")
+                    } else {
+                        actions.rejectFeedback()
+                        actions.message("Couldn't queue these clips")
+                    }
+                }
+            }
         }
     }
 
@@ -606,7 +676,58 @@ private fun MainScaffold(
     val visibleItems = items.filter { it.id !in pending }
     val activeOtpCount = visibleItems.count { it.isOtp }
     val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
-    val useRail = widthSizeClass != WindowWidthSizeClass.Compact
+    val dockTab = dockTabFor(tab, filter)
+    val dropTargets = remember(status?.peers) {
+        status?.peers.orEmpty()
+            .filterNot { it.isSelf }
+            .map { DropTarget(DropTargetKind.DEVICE, it.deviceName, deviceId = it.deviceId, online = it.connected) }
+            .plus(DropTarget(DropTargetKind.PASTE_QUEUE, "Paste Queue"))
+    }
+
+    // Confirm before sending dragged clips to a paired device; cancel keeps the selection.
+    dropState.pendingConfirm?.let { target ->
+        val count = dropState.selectedIds.size
+        AlertDialog(
+            onDismissRequest = { dropState.cancelConfirm() },
+            containerColor = c.surface.floating,
+            titleContentColor = c.text.primary,
+            textContentColor = c.text.secondary,
+            shape = RoundedCornerShape(16.dp),
+            title = { Text("Send to ${target.label}?") },
+            text = { Text(if (count == 1) "Send 1 selected clip to ${target.label}." else "Send $count selected clips to ${target.label}.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ids = dropState.selectedIds.toList()
+                    val confirmed = dropState.confirmSend()
+                    if (confirmed?.deviceId != null && ids.isNotEmpty()) {
+                        scope.launch {
+                            val sent = withContext(Dispatchers.IO) {
+                                ids.count { id ->
+                                    runCatching {
+                                        UniSyncBridge.workspace(
+                                            "workspace.sync",
+                                            JSONObject().put("item_id", id).put("device_id", confirmed.deviceId)
+                                        ).optBoolean("acknowledged", false)
+                                    }.getOrDefault(false)
+                                }
+                            }
+                            if (sent > 0) actions.confirmFeedback() else actions.rejectFeedback()
+                            actions.message(
+                                if (sent == ids.size) {
+                                    if (sent == 1) "Sent to ${confirmed.label}" else "Sent $sent clips to ${confirmed.label}"
+                                } else {
+                                    "Sent $sent of ${ids.size} clips to ${confirmed.label}"
+                                }
+                            )
+                        }
+                    }
+                }) { Text("Send", color = c.accent.fg) }
+            },
+            dismissButton = {
+                TextButton(onClick = { dropState.cancelConfirm() }) { Text("Cancel") }
+            }
+        )
+    }
 
     Scaffold(
         containerColor = c.surface.canvas,
@@ -639,39 +760,6 @@ private fun MainScaffold(
                 }
             }
         },
-        bottomBar = {
-            if (!useRail) {
-                Column {
-                    HorizontalDivider(color = c.border.subtle)
-                    NavigationBar(containerColor = c.surface.base, tonalElevation = 0.dp) {
-                        AppTab.entries.filterNot { it == AppTab.CAPTURE }.forEach { item ->
-                            val selected = item == tab
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { selectOrScrollTop(item) },
-                                icon = { TabIcon(item, selected, summary.inbox + summary.requests) },
-                                label = {
-                                    Text(
-                                        item.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = c.accent.fg,
-                                    selectedTextColor = c.accent.fg,
-                                    indicatorColor = c.accent.subtle,
-                                    unselectedIconColor = c.text.secondary,
-                                    unselectedTextColor = c.text.secondary
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-        },
         snackbarHost = {
             SnackbarHost(snackbar) { data ->
                 Snackbar(
@@ -684,49 +772,16 @@ private fun MainScaffold(
             }
         }
     ) { padding ->
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (useRail) {
-                NavigationRail(
-                    containerColor = c.surface.base,
-                    modifier = Modifier.fillMaxHeight()
-                ) {
-                    AppTab.entries.filterNot { it == AppTab.CAPTURE }.forEach { item ->
-                        val selected = item == tab
-                        NavigationRailItem(
-                            selected = selected,
-                            onClick = { selectOrScrollTop(item) },
-                            icon = { TabIcon(item, selected, summary.inbox + summary.requests) },
-                            label = {
-                                Text(
-                                    item.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            colors = NavigationRailItemDefaults.colors(
-                                selectedIconColor = c.accent.fg,
-                                selectedTextColor = c.accent.fg,
-                                indicatorColor = c.accent.subtle,
-                                unselectedIconColor = c.text.secondary,
-                                unselectedTextColor = c.text.secondary
-                            )
-                        )
-                    }
-                }
-                VerticalDivider(color = c.border.subtle)
-            }
-
             Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-                contentAlignment = Alignment.TopCenter
+                    .align(Alignment.TopCenter)
+                    .widthIn(max = 840.dp)
+                    .fillMaxSize()
             ) {
                 val workspace = page
                 if (workspace != null) {
@@ -737,9 +792,7 @@ private fun MainScaffold(
                 } else Crossfade(
                     targetState = tab,
                     animationSpec = tween(if (ValueAnimator.areAnimatorsEnabled()) 180 else 0),
-                    modifier = Modifier
-                        .widthIn(max = 840.dp)
-                        .fillMaxSize(),
+                    modifier = Modifier.fillMaxSize(),
                     label = "tab"
                 ) { current ->
                     when (current) {
@@ -765,7 +818,9 @@ private fun MainScaffold(
                             activeOtpCount = activeOtpCount,
                             onWorkspace = { target, id -> sourceId = id; page = target },
                             activeSpace = summary.space,
-                            listState = clipboardListState
+                            listState = clipboardListState,
+                            dropState = dropState,
+                            edgeTimelineSide = prefs.edgeTimelineSide
                         )
                         AppTab.SEND -> SendFilesScreen(
                             prefs = prefs,
@@ -803,6 +858,47 @@ private fun MainScaffold(
                         )
                     }
                 }
+            }
+
+            // Floating frosted dock; while dragging a selection it morphs into Drop & Queue targets.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 12.dp)
+            ) {
+                if (dropState.dragging) {
+                    DropTargetsDock(
+                        targets = dropTargets,
+                        onDrop = ::onDropTarget,
+                        onDragSessionEnd = { dropState.endDrag() }
+                    )
+                } else {
+                    FloatingDock(
+                        selected = dockTab,
+                        onSelect = ::onDockSelected,
+                        onOpenShelf = { showShelf = true },
+                        shelfBadge = summary.inbox + summary.requests
+                    )
+                }
+            }
+
+            if (showShelf) {
+                QuickShelfSheet(
+                    pinnedItems = visibleItems.filter { it.isPinned },
+                    summary = summary,
+                    actions = actions,
+                    onOpenPage = { target ->
+                        showShelf = false
+                        sourceId = null
+                        page = target
+                    },
+                    onOpenCircle = {
+                        showShelf = false
+                        onTabChange(AppTab.CIRCLE)
+                    },
+                    onDismiss = { showShelf = false }
+                )
             }
         }
     }
@@ -863,17 +959,5 @@ private fun UniSyncTopBar(
         if (scrolled) {
             HorizontalDivider(color = c.border.subtle)
         }
-    }
-}
-
-@Composable
-private fun TabIcon(item: AppTab, selected: Boolean, count: Int) {
-    val icon = if (selected) item.selectedIcon else item.unselectedIcon
-    if (item == AppTab.TEAMS && count > 0) {
-        androidx.compose.material3.BadgedBox(badge = {
-            androidx.compose.material3.Badge { Text(count.toString()) }
-        }) { Icon(icon, contentDescription = null) }
-    } else {
-        Icon(icon, contentDescription = null)
     }
 }

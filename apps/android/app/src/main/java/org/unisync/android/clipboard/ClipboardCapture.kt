@@ -25,6 +25,7 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.UnsupportedOperationException
 
 internal data class ClipText(val text: String, val html: String? = null)
@@ -216,9 +217,16 @@ internal fun Intent.sharePayload(): CapturePayload {
     return payload.copy(fromShare = true, sensitive = payload.sensitive || shouldSkipCapture())
 }
 
+/** Item id + capture ticket of a successful share-intent capture (REMOTE_AND_SHARE.md ticket flow). */
+internal data class ShareCaptureDetails(val itemId: String, val ticket: String)
+
 internal object ClipboardCapture {
     private val captureLock = Mutex()
     private val capturedRevisions = LruCache<Long, Unit>(32)
+    private val lastShareCapture = AtomicReference<ShareCaptureDetails?>(null)
+
+    /** Details of the most recent successful share-intent capture; consumed by ShareActivity. */
+    fun consumeLastShareCapture(): ShareCaptureDetails? = lastShareCapture.getAndSet(null)
 
     internal fun resetCacheForTesting() {
         capturedRevisions.evictAll()
@@ -327,11 +335,14 @@ internal object ClipboardCapture {
                 var capturedImageHash = imageHash
                 val result = try {
                     when {
-                        preparedImage != null -> captureImage(preparedImage, source)
+                        preparedImage != null -> captureImage(preparedImage, source, payload.fromShare)
                         payload.attachments.isNotEmpty() -> captureAttachments(context, payload, source, canCapture) {
                             capturedImageHash = it
                         }
-                        else -> engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
+                        else -> engineResult(
+                            payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) },
+                            recordShare = payload.fromShare
+                        )
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -345,8 +356,11 @@ internal object ClipboardCapture {
             }
         }
 
-    private fun captureImage(image: LocalAttachment, source: String): CaptureResult =
-        engineResult(listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source)))
+    private fun captureImage(image: LocalAttachment, source: String, recordShare: Boolean = false): CaptureResult =
+        engineResult(
+            listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source)),
+            recordShare = recordShare
+        )
 
     private fun captureAttachments(
         context: Context,
@@ -385,7 +399,7 @@ internal object ClipboardCapture {
                 }
                 // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
                 // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
-                return captureImage(image, source)
+                return captureImage(image, source, recordShare = payload.fromShare)
             }
             // If JNI fails after committing, let maintenance check the persisted
             // source paths before it removes anything from this stage.
@@ -397,7 +411,7 @@ internal object ClipboardCapture {
             }
             canDiscardStaging = response.optBoolean("ok") &&
                 (paths != null || response.optJSONObject("data")?.optBoolean("suppressed") == true)
-            return engineResult(listOf(response))
+            return engineResult(listOf(response), recordShare = payload.fromShare)
         } finally {
             if (canDiscardStaging) {
                 stage.listFiles()?.filterNot { it.absolutePath in retained }?.forEach { it.delete() }
@@ -471,10 +485,30 @@ internal object ClipboardCapture {
         return LocalAttachment(file, mime)
     }
 
-    private fun engineResult(results: List<JSONObject>): CaptureResult = when {
-        results.any { !it.optBoolean("ok") } -> CaptureResult.FAILED
-        results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
-        else -> CaptureResult.CAPTURED
+    private fun engineResult(results: List<JSONObject>, recordShare: Boolean = false): CaptureResult {
+        val result = when {
+            results.any { !it.optBoolean("ok") } -> CaptureResult.FAILED
+            results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
+            else -> CaptureResult.CAPTURED
+        }
+        if (recordShare) {
+            lastShareCapture.set(
+                if (result == CaptureResult.CAPTURED) extractShareDetails(results) else null
+            )
+        }
+        return result
+    }
+
+    /** Pulls the captured item id + capture ticket out of the first successful capture response. */
+    private fun extractShareDetails(results: List<JSONObject>): ShareCaptureDetails? {
+        for (response in results) {
+            val data = response.optJSONObject("data") ?: continue
+            if (!response.optBoolean("ok") || data.optBoolean("suppressed")) continue
+            val itemId = data.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val ticket = data.optString("capture_ticket").takeIf { it.isNotBlank() } ?: continue
+            return ShareCaptureDetails(itemId, ticket)
+        }
+        return null
     }
 }
 
