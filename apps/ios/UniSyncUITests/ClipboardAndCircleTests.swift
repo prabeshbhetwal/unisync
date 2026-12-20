@@ -81,6 +81,16 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testSmartViewsAndOtpCaptureMaskAndBurnFlow() {
+        verifyMaskAndBurn(maskByDefault: false)
+    }
+
+    @MainActor
+    func testInitiallyMaskedCodeCanBeRevealedAndMaskedAgain() {
+        verifyMaskAndBurn(maskByDefault: true)
+    }
+
+    @MainActor
+    private func verifyMaskAndBurn(maskByDefault: Bool) {
         let app = launchApp()
 
         let codesList = app.descendants(matching: .any)["codes.list"].firstMatch
@@ -100,6 +110,13 @@ final class ClipboardAndCircleTests: XCTestCase {
             tapSwitchControl(enabled)
             waitForSwitchValue(enabled, expected: "1", timeout: 5)
         }
+        let maskSetting = app.switches["settings.otp.maskByDefault"].firstMatch
+        scrollToHittable(maskSetting, in: app)
+        let expected = maskByDefault ? "1" : "0"
+        if maskSetting.value as? String != expected {
+            tapSwitchControl(maskSetting)
+            waitForSwitchValue(maskSetting, expected: expected, timeout: 5)
+        }
         let testCapture = app.buttons["settings.otp.testCapture"].firstMatch
         scrollToHittable(testCapture, in: app, maxSwipes: 8)
         testCapture.tap()
@@ -109,19 +126,23 @@ final class ClipboardAndCircleTests: XCTestCase {
         let identifier = capturedCode.identifier
         let recordID = String(identifier.dropFirst("otp.codeText.".count))
         let otpCode = codesList.staticTexts[identifier].firstMatch
-        let initiallyMasked = otpCode.label == "Hidden verification code"
+        let hidden = NSPredicate(format: "label == %@", "Hidden verification code")
+        let revealed = NSPredicate(format: "label MATCHES %@", "Verification code [0-9]{6}")
+        let initial = maskByDefault ? hidden : revealed
+        XCTAssertTrue(initial.evaluate(with: otpCode))
+        let initialLabel = otpCode.label
 
-        // Toggle mask/reveal button on the OTP Smart Card.
+        // Exercise both transitions on the captured card, including the async visibility check.
         let toggleMask = codesList.buttons["otp.toggleMask.\(recordID)"].firstMatch
         XCTAssertTrue(toggleMask.waitForExistence(timeout: 5))
         scrollToHittable(toggleMask, in: app)
         toggleMask.tap()
-        let maskChanged = NSPredicate(
-            format: initiallyMasked ? "label != %@" : "label == %@",
-            "Hidden verification code"
-        )
-        expectation(for: maskChanged, evaluatedWith: otpCode)
+        expectation(for: maskByDefault ? revealed : hidden, evaluatedWith: otpCode)
         waitForExpectations(timeout: 10)
+        toggleMask.tap()
+        expectation(for: initial, evaluatedWith: otpCode)
+        waitForExpectations(timeout: 10)
+        XCTAssertEqual(otpCode.label, initialLabel)
 
         // Burn button removes the active OTP code cleanly.
         let burnButton = codesList.buttons["otp.burn.\(recordID)"].firstMatch
@@ -212,15 +233,17 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testImagePasteOpensViewerAndExtractsText() {
-        let sampleText = "BLUE OCEAN"
+        // A previous run's image must never satisfy the OCR assertion.
+        let sampleText = "BLUE OCEAN \(Int.random(in: 10_000_000...99_999_999))"
         let app = launchApp(clipboardImageText: sampleText)
+        let paste = app.buttons["clipboard.paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 10))
+        waitForEnabled(paste, timeout: 10)
         let images = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "clipboard.row.image."))
         selectLibraryFilter("Media", in: app)
         let previousImages = images.allElementsBoundByIndex.map(\.identifier)
         selectLibraryFilter("All", in: app)
 
-        let paste = app.buttons["clipboard.paste"]
-        XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
         tapPaste(paste)
         selectLibraryFilter("Media", in: app)
@@ -463,12 +486,16 @@ final class ClipboardAndCircleTests: XCTestCase {
         let clips = app.buttons["dock.Clips"]
         let deadline = Date().addingTimeInterval(15)
         repeat {
-            if guide.exists {
-                guide.buttons["Done"].tap()
+            let done = guide.buttons["Done"]
+            if guide.exists && done.exists && done.isHittable {
+                done.tap()
+                expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: guide)
+                waitForExpectations(timeout: 5)
             }
-            if clips.isHittable { return }
+            if !guide.exists && clips.exists && clips.isHittable { return }
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         } while Date() < deadline
+        XCTAssertFalse(guide.exists)
         XCTAssertTrue(clips.isHittable)
     }
 

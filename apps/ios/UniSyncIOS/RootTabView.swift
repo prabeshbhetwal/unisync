@@ -16,6 +16,7 @@ struct RootTabView: View {
     @AppStorage("onboarding.complete") private var onboardingComplete = false
     @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
     @State private var upgradeGuide: UpgradeGuide?
+    @State private var checkedUpgradeGuide = false
     @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -53,7 +54,12 @@ struct RootTabView: View {
             visited.insert(tab)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !keyboardVisible { dock.transition(.identity) }
+            if !keyboardVisible {
+                dock
+                    // Keep the dock out of the accessibility tree until we know which surface is active.
+                    .accessibilityHidden(!checkedUpgradeGuide || upgradeGuide != nil)
+                    .transition(.identity)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             keyboardVisible = true
@@ -195,6 +201,7 @@ struct RootTabView: View {
                 onboardingComplete: onboardingComplete,
                 deferUntilPresented: true
             )
+            checkedUpgradeGuide = true
         }
         .sheet(item: $upgradeGuide) { guide in
             UpgradeGuideView(guide: guide) { navigation.tab = .settings }
@@ -263,9 +270,6 @@ struct RootTabView: View {
                     .font: UIFont.systemFont(ofSize: 96),
                     .foregroundColor: UIColor.black,
                 ])
-                // Keep repeated OCR fixtures distinct for clipboard content deduplication.
-                UIColor(hue: .random(in: 0..<1), saturation: 0.8, brightness: 0.8, alpha: 1).setFill()
-                context.fill(CGRect(x: 1584, y: 484, width: 16, height: 16))
             }
             item = [UTType.png.identifier: png]
         } else {

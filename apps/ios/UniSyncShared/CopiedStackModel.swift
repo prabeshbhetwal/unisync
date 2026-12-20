@@ -199,6 +199,14 @@ public struct CopiedStackItem: Identifiable, Codable, Equatable, Hashable, Senda
 
     public var normalizedClipId: String { CopiedStackCodec.normalizeClipID(clipId) }
 
+    /// Only a live clip can tell us whether the user has revealed this particular code.
+    public var fallbackTitle: String {
+        if isOtp { return "••• •••" }
+        if let fileName, !fileName.isEmpty { return fileName }
+        let cleaned = previewText.replacingOccurrences(of: "\n", with: " ↵ ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? displayTypeTitle : cleaned
+    }
+
     public var isTextLike: Bool {
         switch primaryType {
         case "Text", "Url", "Html", "Rtf", "Color":

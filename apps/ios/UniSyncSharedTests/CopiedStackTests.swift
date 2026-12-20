@@ -531,6 +531,16 @@ final class CopiedStackTests: XCTestCase {
         XCTAssertEqual(backend.recordedOps.filter { $0 == "stack.load" }.count, 1)
     }
 
+    func testMissingLiveCodeNeverDisplaysCachedDigits() {
+        let entry = CopiedStackItem(
+            entryId: "stk_a:e2", clipId: UUID().uuidString, position: 1,
+            isNext: true, enqueuedAtMs: 1_760_000_000_000,
+            previewText: "123456", isOtp: true
+        )
+        XCTAssertNil(CopiedStackCodec.resolveLiveClip(for: entry, in: []))
+        XCTAssertEqual(entry.fallbackTitle, "••• •••")
+    }
+
     func testLiveClipResolutionMatchesLowercaseRustUUIDAgainstSwiftUUID() {
         let clipUUID = UUID()
         let syntheticItem = PasteItem(
@@ -570,6 +580,7 @@ final class CopiedStackTests: XCTestCase {
             activeOtps: [syntheticOtp]
         )
         XCTAssertEqual(resolvedClip?.id, clipUUID)
+        XCTAssertEqual(stackEntry.fallbackTitle, "Synthetic live payload")
 
         let resolvedOtp = CopiedStackCodec.resolveLiveClip(
             for: otpEntry,
