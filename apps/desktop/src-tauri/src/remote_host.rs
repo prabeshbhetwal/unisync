@@ -5,8 +5,11 @@
 //!   synchronously on a blocking worker while `UniSyncEngine` holds `remote_control.host` and
 //!   `circle.read()`.
 //! - By construction, [`DesktopRemoteHostAdapter`] and [`TauriRemoteHostBackend`] NEVER store
-//!   `Arc<UniSyncEngine>` or `Arc<AppState>` and NEVER call `refresh_tray`, making engine
-//!   re-entry structurally impossible.
+//!   `Arc<UniSyncEngine>` or `Arc<AppState>` and NEVER call `refresh_tray` directly, making
+//!   engine re-entry structurally impossible.
+//! - Tray refreshes are dispatched asynchronously via a non-blocking [`tokio::sync::Notify`],
+//!   and every blocking OS / Tauri call checks the shared `shutting_down` atomic flag first so
+//!   shutdown never deadlocks against an in-flight remote operation.
 //! - Zero secrets, tokens, passphrases, MCP addresses/tokens, filesystem paths, plugin scripts,
 //!   or raw clipboard contents ever appear in [`RemoteHostSettings`], [`LocalOnlyStatus`],
 //!   emitted events, or returned errors.
@@ -18,15 +21,16 @@ use crate::native_security;
 use crate::v5_commands::dtos::{RemoteSettingsChangedEventDto, EVENT_REMOTE_SETTINGS_CHANGED};
 use crate::{
     lock_unpoisoned, read_unpoisoned, write_desktop_prefs_to_dir, write_unpoisoned, DesktopPrefs,
-    TrayHandles,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tracing::warn;
 use unisync_core::{
@@ -38,6 +42,7 @@ use unisync_protocol::{
 
 const MAX_PLUGIN_APPROVALS_BYTES: u64 = 256 * 1024;
 const EVENT_CHANGED: &str = "unisync://changed";
+const AUTO_SYNC_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns the compile-time desktop host platform for remote-control diagnostics.
 pub(crate) fn current_host_platform() -> RemoteHostPlatform {
@@ -131,6 +136,381 @@ pub(crate) fn read_plugin_approval_indicator(approvals_path: &Path) -> Option<bo
     Some(!parsed.approved_versions.is_empty())
 }
 
+/// Tracks the actual OS-applied registration state for settings advertised in remote host
+/// snapshots so snapshots never overstate unapplied configuration when startup registration
+/// or rollback fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffectiveOsSettings {
+    /// Confirmed OS launch-at-login registration state, or `None` when probing or rollback failed.
+    pub(crate) launch_at_login: Option<bool>,
+    /// Active hotkey preset ONLY when every configured shortcut registered cleanly with the OS,
+    /// or `None` when startup registration partially/completely failed or rollback failed.
+    pub(crate) hotkey_preset: Option<HotkeyPresetId>,
+}
+
+impl EffectiveOsSettings {
+    pub(crate) fn new(
+        launch_at_login: Option<bool>,
+        hotkey_preset: Option<HotkeyPresetId>,
+    ) -> Self {
+        Self {
+            launch_at_login,
+            hotkey_preset,
+        }
+    }
+}
+
+/// Evaluates a hotkey registration attempt and returns `(any_registered, effective_hotkey_preset)`.
+///
+/// A preset is reported as effectively active (`Some(prefs.preset)`) ONLY when registration
+/// succeeded with zero failed bindings and every configured binding registered cleanly.
+pub(crate) fn evaluate_hotkey_registration(
+    prefs: &HotkeyPrefs,
+    result: &Result<HotkeyRegistrationReport, String>,
+) -> (bool, Option<HotkeyPresetId>) {
+    match result {
+        Ok(report) => {
+            let any_registered = report.any_registered();
+            let expected = prefs.bindings().len();
+            let all_ok =
+                report.failed.is_empty() && report.registered.len() == expected && expected > 0;
+            (any_registered, all_ok.then_some(prefs.preset))
+        }
+        Err(_) => (false, None),
+    }
+}
+
+/// Monotonic sequence ticket issued by [`AutoSyncCoordinator`] to prevent stale watcher updates
+/// from overwriting newer automatic-clipboard-sync transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoSyncTicket {
+    pub(crate) seq: u64,
+    pub(crate) desired: bool,
+}
+
+/// Explicit failure reasons returned by [`AutoSyncCoordinator`] and [`transition_auto_sync`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AutoSyncError {
+    ShuttingDown,
+    StaleSequence {
+        requested_seq: u64,
+        latest_seq: u64,
+        effective_enabled: Option<bool>,
+    },
+    ChannelClosed,
+    WorkerFailed(String),
+    ApplyFailed(String),
+    PersistFailed(String),
+}
+
+impl fmt::Display for AutoSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShuttingDown => write!(f, "Desktop host is shutting down."),
+            Self::StaleSequence {
+                requested_seq,
+                latest_seq,
+                ..
+            } => write!(
+                f,
+                "Stale automatic clipboard sync update (seq {requested_seq} superseded by {latest_seq})."
+            ),
+            Self::ChannelClosed => write!(f, "Clipboard auto-sync worker channel is closed."),
+            Self::WorkerFailed(reason) => write!(f, "Clipboard auto-sync worker failed: {reason}"),
+            Self::ApplyFailed(reason) => {
+                write!(f, "Failed updating clipboard watcher state: {reason}")
+            }
+            Self::PersistFailed(reason) => {
+                write!(f, "Failed persisting desktop preferences: {reason}")
+            }
+        }
+    }
+}
+
+/// Pluggable platform clipboard watcher executor used by [`AutoSyncCoordinator`].
+pub(crate) trait AutoSyncApplier: Send + Sync {
+    fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError>;
+    fn shutdown(&self) {}
+}
+
+/// Message processed in FIFO order by the desktop auto-sync worker thread.
+pub(crate) enum AutoSyncWorkerMsg {
+    Apply {
+        enabled: bool,
+        reply: std::sync::mpsc::SyncSender<Result<bool, AutoSyncError>>,
+    },
+    Shutdown,
+}
+
+/// Production [`AutoSyncApplier`] backed by a dedicated ordered worker channel.
+///
+/// Holds ONLY the channel sender and shutdown flag (zero `AppState` or `UniSyncEngine` refs)
+/// and propagates every send, worker-disconnect, timeout, and watcher apply failure explicitly.
+pub(crate) struct ChannelAutoSyncApplier {
+    tx: Mutex<Option<std::sync::mpsc::Sender<AutoSyncWorkerMsg>>>,
+    shutting_down: Arc<AtomicBool>,
+    timeout: Duration,
+}
+
+impl ChannelAutoSyncApplier {
+    pub(crate) fn new(
+        tx: std::sync::mpsc::Sender<AutoSyncWorkerMsg>,
+        shutting_down: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_timeout(tx, shutting_down, AUTO_SYNC_APPLY_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeout(
+        tx: std::sync::mpsc::Sender<AutoSyncWorkerMsg>,
+        shutting_down: Arc<AtomicBool>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            tx: Mutex::new(Some(tx)),
+            shutting_down,
+            timeout,
+        }
+    }
+}
+
+impl AutoSyncApplier for ChannelAutoSyncApplier {
+    fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(AutoSyncError::ShuttingDown);
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let guard = lock_unpoisoned(&self.tx);
+            let Some(tx) = guard.as_ref() else {
+                return Err(if self.shutting_down.load(Ordering::Acquire) {
+                    AutoSyncError::ShuttingDown
+                } else {
+                    AutoSyncError::ChannelClosed
+                });
+            };
+            tx.send(AutoSyncWorkerMsg::Apply {
+                enabled,
+                reply: reply_tx,
+            })
+            .map_err(|_| {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    AutoSyncError::ShuttingDown
+                } else {
+                    AutoSyncError::ChannelClosed
+                }
+            })?;
+        }
+        match reply_rx.recv_timeout(self.timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    Err(AutoSyncError::ShuttingDown)
+                } else {
+                    Err(AutoSyncError::WorkerFailed(
+                        "clipboard auto-sync worker exited unexpectedly".into(),
+                    ))
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    Err(AutoSyncError::ShuttingDown)
+                } else {
+                    Err(AutoSyncError::WorkerFailed(
+                        "clipboard auto-sync update timed out".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let tx = lock_unpoisoned(&self.tx).take();
+        if let Some(tx) = tx {
+            let _ = tx.send(AutoSyncWorkerMsg::Shutdown);
+        }
+    }
+}
+
+struct AutoSyncCoordinatorState {
+    latest_issued_seq: u64,
+    last_applied_seq: u64,
+    effective_enabled: Option<bool>,
+}
+
+/// Single ordered coordinator governing ALL local and remote automatic-clipboard-sync watcher
+/// state transitions.
+///
+/// Guarantees:
+/// - Every transition receives a strictly monotonic sequence number.
+/// - Stale or superseded tickets are rejected without mutating the clipboard watcher.
+/// - Channel-send, worker, timeout, and watcher errors are never ignored.
+/// - Callers only observe `Ok(desired)` after the effective watcher state matches `desired`.
+pub(crate) struct AutoSyncCoordinator {
+    shutting_down: Arc<AtomicBool>,
+    state: Mutex<AutoSyncCoordinatorState>,
+    apply_lock: Mutex<()>,
+    applier: Arc<dyn AutoSyncApplier>,
+}
+
+impl AutoSyncCoordinator {
+    pub(crate) fn new(
+        initial_effective: Option<bool>,
+        shutting_down: Arc<AtomicBool>,
+        applier: Arc<dyn AutoSyncApplier>,
+    ) -> Self {
+        Self {
+            shutting_down,
+            state: Mutex::new(AutoSyncCoordinatorState {
+                latest_issued_seq: 0,
+                last_applied_seq: 0,
+                effective_enabled: initial_effective,
+            }),
+            apply_lock: Mutex::new(()),
+            applier,
+        }
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn effective_enabled(&self) -> Option<bool> {
+        lock_unpoisoned(&self.state).effective_enabled
+    }
+
+    pub(crate) fn mark_effective_unknown(&self) {
+        lock_unpoisoned(&self.state).effective_enabled = None;
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.applier.shutdown();
+    }
+
+    pub(crate) fn issue_ticket(&self, desired: bool) -> Result<AutoSyncTicket, AutoSyncError> {
+        if self.is_shutting_down() {
+            return Err(AutoSyncError::ShuttingDown);
+        }
+        let mut st = lock_unpoisoned(&self.state);
+        st.latest_issued_seq = st.latest_issued_seq.saturating_add(1);
+        Ok(AutoSyncTicket {
+            seq: st.latest_issued_seq,
+            desired,
+        })
+    }
+
+    pub(crate) fn apply_ticket(&self, ticket: AutoSyncTicket) -> Result<bool, AutoSyncError> {
+        if self.is_shutting_down() {
+            return Err(AutoSyncError::ShuttingDown);
+        }
+        let _exec = lock_unpoisoned(&self.apply_lock);
+        if self.is_shutting_down() {
+            return Err(AutoSyncError::ShuttingDown);
+        }
+        {
+            let st = lock_unpoisoned(&self.state);
+            if ticket.seq <= st.last_applied_seq || ticket.seq < st.latest_issued_seq {
+                return Err(AutoSyncError::StaleSequence {
+                    requested_seq: ticket.seq,
+                    latest_seq: st.latest_issued_seq.max(st.last_applied_seq),
+                    effective_enabled: st.effective_enabled,
+                });
+            }
+        }
+
+        let applied = self.applier.apply_watcher(ticket.desired)?;
+        if applied != ticket.desired {
+            lock_unpoisoned(&self.state).effective_enabled = Some(applied);
+            return Err(AutoSyncError::ApplyFailed(format!(
+                "watcher reported {applied} after requesting {}",
+                ticket.desired
+            )));
+        }
+
+        let mut st = lock_unpoisoned(&self.state);
+        st.last_applied_seq = ticket.seq;
+        st.effective_enabled = Some(applied);
+        if st.latest_issued_seq > ticket.seq {
+            return Err(AutoSyncError::StaleSequence {
+                requested_seq: ticket.seq,
+                latest_seq: st.latest_issued_seq,
+                effective_enabled: st.effective_enabled,
+            });
+        }
+        Ok(applied)
+    }
+}
+
+/// Atomically updates automatic clipboard sync across BOTH local UI/tray and remote host paths.
+///
+/// Serializes under `prefs_writer`, applies the watcher state synchronously through
+/// [`AutoSyncCoordinator`] BEFORE committing preferences, rolls back the watcher if disk
+/// persistence fails (marking effective state unavailable if rollback fails), and never commits
+/// stale in-memory state on error.
+pub(crate) fn transition_auto_sync(
+    prefs: &Arc<RwLock<DesktopPrefs>>,
+    prefs_writer: &Arc<Mutex<()>>,
+    data_dir: &Path,
+    coordinator: &AutoSyncCoordinator,
+    desired: bool,
+) -> Result<bool, AutoSyncError> {
+    if coordinator.is_shutting_down() {
+        return Err(AutoSyncError::ShuttingDown);
+    }
+
+    let _writer = lock_unpoisoned(prefs_writer);
+    if coordinator.is_shutting_down() {
+        return Err(AutoSyncError::ShuttingDown);
+    }
+
+    let prev_prefs = read_unpoisoned(prefs).clone();
+    let prev_enabled = prev_prefs.automatic_clipboard_sync;
+    let prev_effective = coordinator.effective_enabled();
+
+    if prev_enabled == desired && prev_effective == Some(desired) {
+        return Ok(desired);
+    }
+
+    let ticket = coordinator.issue_ticket(desired)?;
+    let actual = coordinator.apply_ticket(ticket)?;
+    if actual != desired {
+        return Err(AutoSyncError::ApplyFailed(
+            "clipboard watcher did not converge to requested state".into(),
+        ));
+    }
+
+    if coordinator.is_shutting_down() {
+        coordinator.mark_effective_unknown();
+        return Err(AutoSyncError::ShuttingDown);
+    }
+
+    let mut next_prefs = prev_prefs;
+    next_prefs.automatic_clipboard_sync = desired;
+
+    if let Err(err) = write_desktop_prefs_to_dir(data_dir, &next_prefs) {
+        if prev_effective != Some(desired) {
+            if let Some(rollback_target) = prev_effective {
+                if !coordinator.is_shutting_down() {
+                    let rb_ok = coordinator
+                        .issue_ticket(rollback_target)
+                        .and_then(|rb_ticket| coordinator.apply_ticket(rb_ticket))
+                        .is_ok_and(|applied| applied == rollback_target);
+                    if !rb_ok {
+                        coordinator.mark_effective_unknown();
+                    }
+                } else {
+                    coordinator.mark_effective_unknown();
+                }
+            } else {
+                coordinator.mark_effective_unknown();
+            }
+        }
+        return Err(AutoSyncError::PersistFailed(err));
+    }
+
+    *write_unpoisoned(prefs) = next_prefs;
+    Ok(desired)
+}
+
 /// Injectable OS/UI backend for [`DesktopRemoteHostAdapter`].
 ///
 /// Implementations must remain strictly bounded and MUST NOT call back into `UniSyncEngine`.
@@ -139,7 +519,7 @@ pub(crate) trait RemoteHostBackend: Send + Sync {
     fn hotkey_target_platform(&self) -> TargetPlatform;
     fn apply_os_autostart(&self, enabled: bool) -> Result<(), String>;
     fn register_hotkeys(&self, prefs: &HotkeyPrefs) -> Result<HotkeyRegistrationReport, String>;
-    fn apply_auto_sync(&self, enabled: bool);
+    fn request_tray_refresh(&self);
     fn os_accessibility_status(&self) -> Option<bool>;
     fn os_permissions_status(&self) -> Option<bool>;
     fn mcp_running(&self) -> bool;
@@ -152,8 +532,8 @@ pub(crate) struct TauriRemoteHostBackend {
     app: AppHandle,
     approvals_path: PathBuf,
     mcp_running: Arc<AtomicBool>,
-    tray_handles: Arc<Mutex<Option<TrayHandles>>>,
-    auto_sync_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+    shutting_down: Arc<AtomicBool>,
+    tray_refresh_notify: Arc<tokio::sync::Notify>,
 }
 
 impl TauriRemoteHostBackend {
@@ -161,15 +541,15 @@ impl TauriRemoteHostBackend {
         app: AppHandle,
         data_dir: &Path,
         mcp_running: Arc<AtomicBool>,
-        tray_handles: Arc<Mutex<Option<TrayHandles>>>,
-        auto_sync_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+        shutting_down: Arc<AtomicBool>,
+        tray_refresh_notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
             app,
             approvals_path: data_dir.join("plugin_approvals.json"),
             mcp_running,
-            tray_handles,
-            auto_sync_tx,
+            shutting_down,
+            tray_refresh_notify,
         }
     }
 }
@@ -184,20 +564,31 @@ impl RemoteHostBackend for TauriRemoteHostBackend {
     }
 
     fn apply_os_autostart(&self, enabled: bool) -> Result<(), String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
         crate::apply_os_autostart(enabled)
     }
 
     fn register_hotkeys(&self, prefs: &HotkeyPrefs) -> Result<HotkeyRegistrationReport, String> {
-        hotkeys::register_hotkey_prefs(&self.app, prefs, crate::handle_hotkey_action)
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        hotkeys::register_hotkey_prefs_with_shutdown(
+            &self.app,
+            prefs,
+            &self.shutting_down,
+            crate::handle_hotkey_action,
+        )
     }
 
-    fn apply_auto_sync(&self, enabled: bool) {
-        // Update tray checkmark directly without calling `refresh_tray` or touching `UniSyncEngine`.
-        if let Some(handles) = lock_unpoisoned(&self.tray_handles).as_ref() {
-            let _ = handles.auto_sync_item.set_checked(enabled);
+    fn request_tray_refresh(&self) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
         }
-        // Dispatch platform clipboard service update asynchronously outside engine locks.
-        let _ = self.auto_sync_tx.send(enabled);
+        // Wake the async tray refresh task without blocking on Tauri's main thread or touching
+        // `UniSyncEngine` while `remote_control.host` is held.
+        self.tray_refresh_notify.notify_one();
     }
 
     fn os_accessibility_status(&self) -> Option<bool> {
@@ -231,6 +622,9 @@ impl RemoteHostBackend for TauriRemoteHostBackend {
     }
 
     fn emit_settings_changed(&self, change: &'static str) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let _ = self.app.emit(
             EVENT_REMOTE_SETTINGS_CHANGED,
             RemoteSettingsChangedEventDto {
@@ -249,15 +643,22 @@ pub(crate) struct DesktopRemoteHostAdapter<B: RemoteHostBackend> {
     prefs_writer: Arc<Mutex<()>>,
     data_dir: PathBuf,
     hotkey_registered: Arc<AtomicBool>,
+    effective_os: Arc<Mutex<EffectiveOsSettings>>,
+    auto_sync: Arc<AutoSyncCoordinator>,
+    shutting_down: Arc<AtomicBool>,
     backend: B,
 }
 
 impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         prefs: Arc<RwLock<DesktopPrefs>>,
         prefs_writer: Arc<Mutex<()>>,
         data_dir: PathBuf,
         hotkey_registered: Arc<AtomicBool>,
+        effective_os: Arc<Mutex<EffectiveOsSettings>>,
+        auto_sync: Arc<AutoSyncCoordinator>,
+        shutting_down: Arc<AtomicBool>,
         backend: B,
     ) -> Self {
         Self {
@@ -265,41 +666,82 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
             prefs_writer,
             data_dir,
             hotkey_registered,
+            effective_os,
+            auto_sync,
+            shutting_down,
             backend,
         }
     }
 
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     fn apply_startup(&self, enabled: bool) -> Result<(), RemoteHostError> {
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
         let _writer = lock_unpoisoned(&self.prefs_writer);
-        let prev_autostart = read_unpoisoned(&self.prefs).autostart;
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
+        let prev_prefs = read_unpoisoned(&self.prefs).clone();
+        let prev_autostart = prev_prefs.autostart;
+        let prev_effective = lock_unpoisoned(&self.effective_os).launch_at_login;
 
         if self.backend.apply_os_autostart(enabled).is_err() {
+            if self.is_shutting_down() {
+                return Err(RemoteHostError::UnsupportedOnPlatform);
+            }
             warn!("remote host declined startup change: OS autostart update failed");
             return Err(RemoteHostError::Declined);
         }
 
-        let mut next_prefs = read_unpoisoned(&self.prefs).clone();
+        if self.is_shutting_down() {
+            lock_unpoisoned(&self.effective_os).launch_at_login = None;
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
+        let mut next_prefs = prev_prefs;
         next_prefs.autostart = enabled;
 
         if write_desktop_prefs_to_dir(&self.data_dir, &next_prefs).is_err() {
             warn!("remote host declined startup change: persisting desktop preferences failed");
-            if prev_autostart != enabled {
-                let _ = self.backend.apply_os_autostart(prev_autostart);
+            let rollback_target = prev_effective.unwrap_or(prev_autostart);
+            if rollback_target != enabled {
+                if self.is_shutting_down() {
+                    lock_unpoisoned(&self.effective_os).launch_at_login = None;
+                    return Err(RemoteHostError::UnsupportedOnPlatform);
+                }
+                if self.backend.apply_os_autostart(rollback_target).is_ok() {
+                    lock_unpoisoned(&self.effective_os).launch_at_login = Some(rollback_target);
+                } else {
+                    warn!("remote host startup rollback failed; marking effective startup unavailable");
+                    lock_unpoisoned(&self.effective_os).launch_at_login = None;
+                }
+            } else {
+                lock_unpoisoned(&self.effective_os).launch_at_login = Some(enabled);
             }
             return Err(RemoteHostError::Declined);
         }
 
-        {
-            let mut guard = write_unpoisoned(&self.prefs);
-            guard.autostart = enabled;
-        }
+        *write_unpoisoned(&self.prefs) = next_prefs;
+        lock_unpoisoned(&self.effective_os).launch_at_login = Some(enabled);
         drop(_writer);
 
-        self.backend.emit_settings_changed("startup");
+        if !self.is_shutting_down() {
+            self.backend.emit_settings_changed("startup");
+        }
         Ok(())
     }
 
     fn apply_hotkey_preset(&self, preset_name: &str) -> Result<(), RemoteHostError> {
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
         let available = HotkeyPresetId::available_ids();
         if !available.iter().any(|id| id == preset_name) {
             return Err(RemoteHostError::Declined);
@@ -309,8 +751,13 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
         };
 
         let _writer = lock_unpoisoned(&self.prefs_writer);
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
         let platform = self.backend.hotkey_target_platform();
-        let prev_hotkeys = read_unpoisoned(&self.prefs).effective_hotkeys();
+        let prev_prefs = read_unpoisoned(&self.prefs).clone();
+        let prev_hotkeys = prev_prefs.effective_hotkeys();
 
         let mut next_hotkeys = HotkeyPrefs::for_preset(preset_id, platform);
         next_hotkeys.main_window = prev_hotkeys.main_window.clone();
@@ -325,81 +772,104 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
             return Err(RemoteHostError::Declined);
         }
 
-        let registration_ok = match self.backend.register_hotkeys(&next_hotkeys) {
-            Ok(report) if report.failed.is_empty() => Ok(report.any_registered()),
-            Ok(_) | Err(_) => Err(()),
-        };
-        let Ok(any_registered) = registration_ok else {
-            let restored = self
-                .backend
-                .register_hotkeys(&prev_hotkeys)
-                .map(|r| r.any_registered())
-                .unwrap_or(false);
-            self.hotkey_registered.store(restored, Ordering::Relaxed);
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
+        let reg_result = self.backend.register_hotkeys(&next_hotkeys);
+        if self.is_shutting_down() {
+            // Never dispatch a blocking rollback call during teardown.
+            lock_unpoisoned(&self.effective_os).hotkey_preset = None;
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
+
+        let (any_registered, effective_preset) =
+            evaluate_hotkey_registration(&next_hotkeys, &reg_result);
+        if effective_preset != Some(preset_id) {
+            let rb_result = self.backend.register_hotkeys(&prev_hotkeys);
+            let (rb_any, rb_preset) = evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            self.hotkey_registered.store(rb_any, Ordering::Relaxed);
+            lock_unpoisoned(&self.effective_os).hotkey_preset = rb_preset;
             warn!(
                 preset = preset_id.as_str(),
+                rollback_effective = ?rb_preset,
                 "remote host declined hotkey preset: global shortcut registration failed"
             );
-            return Err(RemoteHostError::Declined);
-        };
+            return Err(if self.is_shutting_down() {
+                RemoteHostError::UnsupportedOnPlatform
+            } else {
+                RemoteHostError::Declined
+            });
+        }
 
-        let mut next_prefs = read_unpoisoned(&self.prefs).clone();
+        let mut next_prefs = prev_prefs;
         next_prefs.hotkey = next_hotkeys.legacy_hotkey();
-        next_prefs.hotkeys = Some(next_hotkeys.clone());
+        next_prefs.hotkeys = Some(next_hotkeys);
 
         if write_desktop_prefs_to_dir(&self.data_dir, &next_prefs).is_err() {
-            let restored = self
-                .backend
-                .register_hotkeys(&prev_hotkeys)
-                .map(|r| r.any_registered())
-                .unwrap_or(false);
-            self.hotkey_registered.store(restored, Ordering::Relaxed);
+            if self.is_shutting_down() {
+                lock_unpoisoned(&self.effective_os).hotkey_preset = None;
+                return Err(RemoteHostError::UnsupportedOnPlatform);
+            }
+            let rb_result = self.backend.register_hotkeys(&prev_hotkeys);
+            let (rb_any, rb_preset) = evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            self.hotkey_registered.store(rb_any, Ordering::Relaxed);
+            lock_unpoisoned(&self.effective_os).hotkey_preset = rb_preset;
             warn!(
                 preset = preset_id.as_str(),
+                rollback_effective = ?rb_preset,
                 "remote host declined hotkey preset: persisting desktop preferences failed"
             );
             return Err(RemoteHostError::Declined);
         }
 
-        {
-            let mut guard = write_unpoisoned(&self.prefs);
-            guard.hotkey = next_hotkeys.legacy_hotkey();
-            guard.hotkeys = Some(next_hotkeys);
-        }
+        *write_unpoisoned(&self.prefs) = next_prefs;
         self.hotkey_registered
             .store(any_registered, Ordering::Relaxed);
+        lock_unpoisoned(&self.effective_os).hotkey_preset = Some(preset_id);
         drop(_writer);
 
-        self.backend.emit_settings_changed("hotkey_preset");
+        if !self.is_shutting_down() {
+            self.backend.emit_settings_changed("hotkey_preset");
+        }
         Ok(())
     }
 
     fn apply_auto_sync(&self, enabled: bool) -> Result<(), RemoteHostError> {
-        let _writer = lock_unpoisoned(&self.prefs_writer);
-        let mut next_prefs = read_unpoisoned(&self.prefs).clone();
-        next_prefs.automatic_clipboard_sync = enabled;
-
-        if write_desktop_prefs_to_dir(&self.data_dir, &next_prefs).is_err() {
-            warn!("remote host declined auto-sync change: persisting desktop preferences failed");
-            return Err(RemoteHostError::Declined);
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
         }
 
-        {
-            let mut guard = write_unpoisoned(&self.prefs);
-            guard.automatic_clipboard_sync = enabled;
+        match transition_auto_sync(
+            &self.prefs,
+            &self.prefs_writer,
+            &self.data_dir,
+            &self.auto_sync,
+            enabled,
+        ) {
+            Ok(_) => {
+                if !self.is_shutting_down() {
+                    self.backend.request_tray_refresh();
+                    self.backend.emit_settings_changed("auto_sync");
+                }
+                Ok(())
+            }
+            Err(AutoSyncError::ShuttingDown) => Err(RemoteHostError::UnsupportedOnPlatform),
+            Err(err) => {
+                warn!("remote host declined auto-sync change: {err}");
+                Err(RemoteHostError::Declined)
+            }
         }
-        drop(_writer);
-
-        self.backend.apply_auto_sync(enabled);
-        self.backend.emit_settings_changed("auto_sync");
-        Ok(())
     }
 }
 
 impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapter<B> {
     fn settings(&self) -> RemoteHostSettings {
+        if self.is_shutting_down() {
+            return RemoteHostSettings::default();
+        }
         let prefs = read_unpoisoned(&self.prefs).clone();
-        let effective_hotkeys = prefs.effective_hotkeys();
+        let effective = lock_unpoisoned(&self.effective_os).clone();
         let mcp_enabled_or_running = prefs.mcp_enabled || self.backend.mcp_running();
         let quick_save_configured = prefs
             .download_dir
@@ -409,10 +879,12 @@ impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapte
 
         RemoteHostSettings {
             display_session: self.backend.display_session(),
-            startup_enabled: Some(prefs.autostart),
-            hotkey_preset: Some(effective_hotkeys.preset.as_str().to_string()),
+            startup_enabled: effective.launch_at_login,
+            hotkey_preset: effective
+                .hotkey_preset
+                .map(|preset| preset.as_str().to_string()),
             available_hotkey_presets: HotkeyPresetId::available_ids(),
-            auto_sync: Some(prefs.automatic_clipboard_sync),
+            auto_sync: self.auto_sync.effective_enabled(),
             local_only_statuses: vec![
                 LocalOnlyStatus {
                     capability: LocalOnlyCapability::OsAccessibility,
@@ -444,6 +916,9 @@ impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapte
     }
 
     fn apply(&self, change: RemoteHostChange) -> Result<(), RemoteHostError> {
+        if self.is_shutting_down() {
+            return Err(RemoteHostError::UnsupportedOnPlatform);
+        }
         match change {
             RemoteHostChange::Startup(enabled) => self.apply_startup(enabled),
             RemoteHostChange::HotkeyPreset(preset_name) => self.apply_hotkey_preset(&preset_name),
@@ -458,6 +933,7 @@ mod tests {
     use crate::hotkeys::HotkeyAction;
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Barrier;
     use unisync_core::{CreateTeamCircleParams, EngineConfig, UniSyncEngine};
     use unisync_protocol::{
         PairingMode, PlatformKind, RemoteControlAction, RemoteControlResultStatus,
@@ -469,8 +945,13 @@ mod tests {
         display_session: RemoteDisplaySession,
         target_platform: TargetPlatform,
         fail_autostart: bool,
+        fail_autostart_values: Vec<bool>,
         fail_hotkey_preset: Option<HotkeyPresetId>,
+        fail_hotkey_presets: Vec<HotkeyPresetId>,
         fail_hotkey_partial: bool,
+        fail_auto_sync_watcher: bool,
+        fail_auto_sync_values: Vec<bool>,
+        current_watcher_auto_sync: bool,
         os_accessibility: Option<bool>,
         os_permissions: Option<bool>,
         mcp_running: bool,
@@ -478,6 +959,7 @@ mod tests {
         autostart_calls: Vec<bool>,
         registered_hotkeys: Vec<HotkeyPrefs>,
         auto_sync_calls: Vec<bool>,
+        tray_refresh_calls: usize,
         emitted_events: Vec<&'static str>,
     }
 
@@ -487,8 +969,13 @@ mod tests {
                 display_session: RemoteDisplaySession::Native,
                 target_platform: TargetPlatform::Windows,
                 fail_autostart: false,
+                fail_autostart_values: Vec::new(),
                 fail_hotkey_preset: None,
+                fail_hotkey_presets: Vec::new(),
                 fail_hotkey_partial: false,
+                fail_auto_sync_watcher: false,
+                fail_auto_sync_values: Vec::new(),
+                current_watcher_auto_sync: true,
                 os_accessibility: None,
                 os_permissions: None,
                 mcp_running: false,
@@ -496,6 +983,7 @@ mod tests {
                 autostart_calls: Vec::new(),
                 registered_hotkeys: Vec::new(),
                 auto_sync_calls: Vec::new(),
+                tray_refresh_calls: 0,
                 emitted_events: Vec::new(),
             }
         }
@@ -504,6 +992,20 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockBackend {
         state: Arc<Mutex<MockBackendState>>,
+    }
+
+    impl AutoSyncApplier for MockBackend {
+        fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError> {
+            let mut st = lock_unpoisoned(&self.state);
+            st.auto_sync_calls.push(enabled);
+            if st.fail_auto_sync_watcher || st.fail_auto_sync_values.contains(&enabled) {
+                return Err(AutoSyncError::ApplyFailed(
+                    "simulated clipboard watcher apply failure".into(),
+                ));
+            }
+            st.current_watcher_auto_sync = enabled;
+            Ok(enabled)
+        }
     }
 
     impl RemoteHostBackend for MockBackend {
@@ -518,7 +1020,7 @@ mod tests {
         fn apply_os_autostart(&self, enabled: bool) -> Result<(), String> {
             let mut st = lock_unpoisoned(&self.state);
             st.autostart_calls.push(enabled);
-            if st.fail_autostart {
+            if st.fail_autostart || st.fail_autostart_values.contains(&enabled) {
                 Err("simulated autostart failure".into())
             } else {
                 Ok(())
@@ -531,7 +1033,9 @@ mod tests {
         ) -> Result<HotkeyRegistrationReport, String> {
             let mut st = lock_unpoisoned(&self.state);
             st.registered_hotkeys.push(prefs.clone());
-            if st.fail_hotkey_preset == Some(prefs.preset) {
+            if st.fail_hotkey_preset == Some(prefs.preset)
+                || st.fail_hotkey_presets.contains(&prefs.preset)
+            {
                 if st.fail_hotkey_partial {
                     return Ok(HotkeyRegistrationReport {
                         registered: vec![HotkeyAction::CopiedStack],
@@ -549,8 +1053,8 @@ mod tests {
             })
         }
 
-        fn apply_auto_sync(&self, enabled: bool) {
-            lock_unpoisoned(&self.state).auto_sync_calls.push(enabled);
+        fn request_tray_refresh(&self) {
+            lock_unpoisoned(&self.state).tray_refresh_calls += 1;
         }
 
         fn os_accessibility_status(&self) -> Option<bool> {
@@ -574,6 +1078,55 @@ mod tests {
         }
     }
 
+    struct AdapterHarness {
+        adapter: DesktopRemoteHostAdapter<MockBackend>,
+        prefs: Arc<RwLock<DesktopPrefs>>,
+        prefs_writer: Arc<Mutex<()>>,
+        hotkey_registered: Arc<AtomicBool>,
+        effective_os: Arc<Mutex<EffectiveOsSettings>>,
+        auto_sync: Arc<AutoSyncCoordinator>,
+        shutting_down: Arc<AtomicBool>,
+    }
+
+    fn make_adapter_harness(
+        dir: &Path,
+        prefs: DesktopPrefs,
+        backend: MockBackend,
+        initial_effective: EffectiveOsSettings,
+    ) -> AdapterHarness {
+        lock_unpoisoned(&backend.state).current_watcher_auto_sync = prefs.automatic_clipboard_sync;
+        let initial_auto_sync = Some(prefs.automatic_clipboard_sync);
+        let prefs_arc = Arc::new(RwLock::new(prefs));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let hotkey_registered = Arc::new(AtomicBool::new(initial_effective.hotkey_preset.is_some()));
+        let effective_os = Arc::new(Mutex::new(initial_effective));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let auto_sync = Arc::new(AutoSyncCoordinator::new(
+            initial_auto_sync,
+            Arc::clone(&shutting_down),
+            Arc::new(backend.clone()),
+        ));
+        let adapter = DesktopRemoteHostAdapter::new(
+            Arc::clone(&prefs_arc),
+            Arc::clone(&prefs_writer),
+            dir.to_path_buf(),
+            Arc::clone(&hotkey_registered),
+            Arc::clone(&effective_os),
+            Arc::clone(&auto_sync),
+            Arc::clone(&shutting_down),
+            backend,
+        );
+        AdapterHarness {
+            adapter,
+            prefs: prefs_arc,
+            prefs_writer,
+            hotkey_registered,
+            effective_os,
+            auto_sync,
+            shutting_down,
+        }
+    }
+
     fn make_adapter(
         dir: &Path,
         prefs: DesktopPrefs,
@@ -583,16 +1136,10 @@ mod tests {
         Arc<RwLock<DesktopPrefs>>,
         Arc<AtomicBool>,
     ) {
-        let prefs_arc = Arc::new(RwLock::new(prefs));
-        let hotkey_registered = Arc::new(AtomicBool::new(true));
-        let adapter = DesktopRemoteHostAdapter::new(
-            Arc::clone(&prefs_arc),
-            Arc::new(Mutex::new(())),
-            dir.to_path_buf(),
-            Arc::clone(&hotkey_registered),
-            backend,
-        );
-        (adapter, prefs_arc, hotkey_registered)
+        let initial_effective =
+            EffectiveOsSettings::new(Some(prefs.autostart), Some(prefs.effective_hotkeys().preset));
+        let h = make_adapter_harness(dir, prefs, backend, initial_effective);
+        (h.adapter, h.prefs, h.hotkey_registered)
     }
 
     fn read_persisted_prefs(dir: &Path) -> DesktopPrefs {
@@ -846,7 +1393,7 @@ mod tests {
             vec!["auto_sync", "auto_sync"]
         );
 
-        // Disk persistence failure prevents mutation and avoids invoking auto-sync hook.
+        // Disk persistence failure rolls back clipboard watcher and prevents preference mutation.
         let bad_dir = dir.path().join("nonexistent-dir");
         let backend2 = MockBackend::default();
         let (failing_adapter, _, _) =
@@ -856,7 +1403,11 @@ mod tests {
             Err(RemoteHostError::Declined)
         ));
         assert_eq!(failing_adapter.settings().auto_sync, Some(true));
-        assert!(lock_unpoisoned(&backend2.state).auto_sync_calls.is_empty());
+        assert_eq!(
+            lock_unpoisoned(&backend2.state).auto_sync_calls,
+            vec![false, true]
+        );
+        assert_eq!(lock_unpoisoned(&backend2.state).tray_refresh_calls, 0);
         assert!(lock_unpoisoned(&backend2.state).emitted_events.is_empty());
     }
 
@@ -1146,5 +1697,749 @@ mod tests {
         phone.shutdown();
         desktop_peer.shutdown();
         team_phone.shutdown();
+    }
+
+    #[tokio::test]
+    async fn h1_shutdown_during_inflight_remote_operation_completes_without_deadlock() {
+        // Simulates Tauri's main-thread dispatcher (which global-shortcut 2.4.1 & menu calls
+        // block on via recv()) racing against Quit while UniSyncEngine holds remote_control.host.
+        struct BlockingMainThreadBackend {
+            shutting_down: Arc<AtomicBool>,
+            main_tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+            entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            register_calls: Arc<std::sync::atomic::AtomicUsize>,
+            main_dispatches: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl RemoteHostBackend for BlockingMainThreadBackend {
+            fn display_session(&self) -> RemoteDisplaySession {
+                RemoteDisplaySession::Native
+            }
+            fn hotkey_target_platform(&self) -> TargetPlatform {
+                TargetPlatform::Windows
+            }
+            fn apply_os_autostart(&self, _enabled: bool) -> Result<(), String> {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return Err("Desktop host is shutting down.".into());
+                }
+                Ok(())
+            }
+            fn register_hotkeys(
+                &self,
+                prefs: &HotkeyPrefs,
+            ) -> Result<HotkeyRegistrationReport, String> {
+                self.register_calls.fetch_add(1, Ordering::AcqRel);
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return Err("Desktop host is shutting down.".into());
+                }
+                if let Some(tx) = lock_unpoisoned(&self.entered_tx).take() {
+                    let _ = tx.send(());
+                }
+                self.main_dispatches.fetch_add(1, Ordering::AcqRel);
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                self.main_tx
+                    .send(Box::new(move || {
+                        let _ = reply_tx.send(());
+                    }))
+                    .map_err(|_| "main thread event loop closed".to_string())?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "timed out waiting on main thread".to_string())?;
+                Ok(HotkeyRegistrationReport {
+                    registered: prefs.bindings().into_iter().map(|(a, _)| a).collect(),
+                    failed: Vec::new(),
+                })
+            }
+            fn request_tray_refresh(&self) {}
+            fn os_accessibility_status(&self) -> Option<bool> {
+                None
+            }
+            fn os_permissions_status(&self) -> Option<bool> {
+                None
+            }
+            fn mcp_running(&self) -> bool {
+                false
+            }
+            fn script_plugin_approved(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn emit_settings_changed(&self, _change: &'static str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let host = start_test_engine(&host_dir, "Desktop Host", PlatformKind::Windows).await;
+        let phone =
+            start_test_engine(&dir.path().join("phone"), "Personal Phone", PlatformKind::Ios)
+                .await;
+        pair_engines(&host, &phone).await;
+        host.set_remote_grant(
+            phone.device_id(),
+            vec![
+                RemoteControlScope::Hotkeys,
+                RemoteControlScope::SyncPolicy,
+                RemoteControlScope::Startup,
+            ],
+            "Personal Phone".into(),
+        )
+        .expect("grant scopes");
+
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (main_tx, main_rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let register_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let main_dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let prefs = Arc::new(RwLock::new(DesktopPrefs::default()));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let hotkey_registered = Arc::new(AtomicBool::new(true));
+        let effective_os = Arc::new(Mutex::new(EffectiveOsSettings::new(
+            Some(false),
+            Some(HotkeyPresetId::Standard),
+        )));
+        let auto_sync = Arc::new(AutoSyncCoordinator::new(
+            Some(true),
+            Arc::clone(&shutting_down),
+            Arc::new(MockBackend::default()),
+        ));
+
+        let backend = BlockingMainThreadBackend {
+            shutting_down: Arc::clone(&shutting_down),
+            main_tx: main_tx.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            register_calls: Arc::clone(&register_calls),
+            main_dispatches: Arc::clone(&main_dispatches),
+        };
+        let adapter = Arc::new(DesktopRemoteHostAdapter::new(
+            Arc::clone(&prefs),
+            Arc::clone(&prefs_writer),
+            host_dir.clone(),
+            Arc::clone(&hotkey_registered),
+            Arc::clone(&effective_os),
+            Arc::clone(&auto_sync),
+            Arc::clone(&shutting_down),
+            backend,
+        ));
+        host.set_remote_host_delegate(Some(adapter.clone()));
+
+        // Spawn live remote hotkey preset RPC that will hold `host.remote_control.host` mutex
+        // while synchronously waiting on the simulated main thread.
+        let phone_clone = Arc::clone(&phone);
+        let host_id = host.device_id();
+        let rpc_task = tokio::spawn(async move {
+            phone_clone
+                .request_remote_control(
+                    host_id,
+                    RemoteControlAction::SetHotkeyPreset("plain_text_purist".into()),
+                )
+                .await
+        });
+
+        // Simulated main UI thread executes Quit sequence the instant the remote op is in-flight:
+        // sets shutting_down=true, detaches delegate OFF the main thread, then pumps main queue.
+        let host_for_main = Arc::clone(&host);
+        let shutdown_for_main = Arc::clone(&shutting_down);
+        let main_thread = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("remote op must enter in-flight main-thread dispatch");
+
+            // Step 1 & 2 of H1: flip atomic shutdown flag first, detach delegate OFF main thread.
+            shutdown_for_main.store(true, Ordering::SeqCst);
+            let detach_handle = crate::detach_remote_host_delegate_async(host_for_main);
+
+            // Main thread remains free to service the pending main-thread closure without deadlock.
+            let closure = main_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("main thread must receive in-flight dispatch");
+            closure();
+
+            // Background detach finishes once the in-flight RPC releases `remote_control.host`.
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            std::thread::spawn(move || {
+                detach_handle.join().expect("detach thread panicked");
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("delegate detach must complete without deadlock");
+        });
+
+        let rpc_reply = tokio::time::timeout(Duration::from_secs(5), rpc_task)
+            .await
+            .expect("in-flight remote RPC must not deadlock during shutdown")
+            .expect("rpc task panicked");
+        main_thread
+            .join()
+            .expect("simulated main thread must exit cleanly without deadlock");
+
+        assert_eq!(
+            rpc_reply.status,
+            RemoteControlResultStatus::UnsupportedOnPlatform
+        );
+        // Exactly 1 register call (the in-flight one) and ZERO rollback dispatch after shutdown.
+        assert_eq!(register_calls.load(Ordering::Acquire), 1);
+        assert_eq!(main_dispatches.load(Ordering::Acquire), 1);
+        assert_eq!(
+            read_unpoisoned(&prefs).effective_hotkeys().preset,
+            HotkeyPresetId::Standard
+        );
+
+        // Once shutting_down=true, subsequent delegate calls reject immediately without ever
+        // dispatching to the (now stopped) main thread.
+        assert!(matches!(
+            adapter.apply(RemoteHostChange::HotkeyPreset("stack_only".into())),
+            Err(RemoteHostError::UnsupportedOnPlatform)
+        ));
+        assert!(matches!(
+            adapter.apply(RemoteHostChange::AutoSync(false)),
+            Err(RemoteHostError::UnsupportedOnPlatform)
+        ));
+        assert!(matches!(
+            adapter.apply(RemoteHostChange::Startup(true)),
+            Err(RemoteHostError::UnsupportedOnPlatform)
+        ));
+        assert_eq!(main_dispatches.load(Ordering::Acquire), 1);
+
+        host.shutdown();
+        phone.shutdown();
+    }
+
+    #[test]
+    fn h2_interleaved_delayed_enable_and_newer_disable_converges_to_disabled() {
+        // Part A: Stale sequence ticket (delayed remote enable seq=1) must be rejected when a
+        // newer local disable (seq=2) has already been issued/applied, never touching the watcher.
+        let backend = MockBackend::default();
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let coordinator = Arc::new(AutoSyncCoordinator::new(
+            Some(true),
+            Arc::clone(&shutting_down),
+            Arc::new(backend.clone()),
+        ));
+
+        let stale_enable_ticket = coordinator.issue_ticket(true).expect("issue seq 1");
+        let newer_disable_ticket = coordinator.issue_ticket(false).expect("issue seq 2");
+        assert!(newer_disable_ticket.seq > stale_enable_ticket.seq);
+
+        let disable_done = Arc::new(Barrier::new(2));
+        let coord_t1 = Arc::clone(&coordinator);
+        let barrier_t1 = Arc::clone(&disable_done);
+        let delayed_enable_thread = std::thread::spawn(move || {
+            // Deterministically wait until newer disable (seq=2) finishes before attempting seq=1.
+            barrier_t1.wait();
+            coord_t1.apply_ticket(stale_enable_ticket)
+        });
+
+        let applied_disable = coordinator
+            .apply_ticket(newer_disable_ticket)
+            .expect("newer disable must succeed");
+        assert!(!applied_disable);
+        disable_done.wait();
+
+        let stale_result = delayed_enable_thread.join().expect("thread panicked");
+        assert!(matches!(
+            stale_result,
+            Err(AutoSyncError::StaleSequence {
+                requested_seq: 1,
+                latest_seq: 2,
+                effective_enabled: Some(false),
+            })
+        ));
+        assert_eq!(coordinator.effective_enabled(), Some(false));
+        assert!(!lock_unpoisoned(&backend.state).current_watcher_auto_sync);
+        assert_eq!(
+            lock_unpoisoned(&backend.state).auto_sync_calls,
+            vec![false],
+            "delayed stale enable must never overwrite the clipboard watcher"
+        );
+
+        // Part B: End-to-end concurrent remote enable (paused inside watcher apply on a barrier)
+        // vs newer local disable through the single coordinator + transactional prefs store.
+        struct BarrierWatcherApplier {
+            watcher_state: Arc<AtomicBool>,
+            call_log: Arc<Mutex<Vec<bool>>>,
+            entered_enable_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            release_enable_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl AutoSyncApplier for BarrierWatcherApplier {
+            fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError> {
+                if enabled {
+                    if let Some(tx) = lock_unpoisoned(&self.entered_enable_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = lock_unpoisoned(&self.release_enable_rx).take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| AutoSyncError::WorkerFailed("barrier timed out".into()))?;
+                    }
+                }
+                self.watcher_state.store(enabled, Ordering::SeqCst);
+                lock_unpoisoned(&self.call_log).push(enabled);
+                Ok(enabled)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let watcher_state = Arc::new(AtomicBool::new(false));
+        let call_log = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let applier = Arc::new(BarrierWatcherApplier {
+            watcher_state: Arc::clone(&watcher_state),
+            call_log: Arc::clone(&call_log),
+            entered_enable_tx: Mutex::new(Some(entered_tx)),
+            release_enable_rx: Mutex::new(Some(release_rx)),
+        });
+
+        let initial_prefs = DesktopPrefs {
+            automatic_clipboard_sync: false,
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial_prefs).unwrap();
+
+        let prefs = Arc::new(RwLock::new(initial_prefs));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let shutting_down2 = Arc::new(AtomicBool::new(false));
+        let coord2 = Arc::new(AutoSyncCoordinator::new(
+            Some(false),
+            Arc::clone(&shutting_down2),
+            applier,
+        ));
+        let backend2 = MockBackend::default();
+        let adapter = Arc::new(DesktopRemoteHostAdapter::new(
+            Arc::clone(&prefs),
+            Arc::clone(&prefs_writer),
+            dir.path().to_path_buf(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(EffectiveOsSettings::new(
+                Some(false),
+                Some(HotkeyPresetId::Standard),
+            ))),
+            Arc::clone(&coord2),
+            Arc::clone(&shutting_down2),
+            backend2,
+        ));
+
+        let adapter_for_remote = Arc::clone(&adapter);
+        let remote_enable =
+            std::thread::spawn(move || adapter_for_remote.apply(RemoteHostChange::AutoSync(true)));
+
+        // Wait deterministically until remote enable is executing inside watcher apply.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remote enable must reach watcher applier");
+
+        // Launch newer local disable while remote enable is still in-flight, then release enable.
+        let prefs_local = Arc::clone(&prefs);
+        let writer_local = Arc::clone(&prefs_writer);
+        let dir_local = dir.path().to_path_buf();
+        let coord_local = Arc::clone(&coord2);
+        let local_disable = std::thread::spawn(move || {
+            transition_auto_sync(&prefs_local, &writer_local, &dir_local, &coord_local, false)
+        });
+
+        release_tx.send(()).expect("release delayed enable");
+        remote_enable
+            .join()
+            .expect("remote thread panicked")
+            .expect("remote enable finishes in order before local disable");
+        let local_res = local_disable
+            .join()
+            .expect("local thread panicked")
+            .expect("newer local disable must confirm");
+        assert!(!local_res);
+
+        // Both effective watcher state, snapshot, in-memory prefs, and disk prefs converge to false.
+        assert!(!watcher_state.load(Ordering::SeqCst));
+        assert_eq!(coord2.effective_enabled(), Some(false));
+        assert_eq!(adapter.settings().auto_sync, Some(false));
+        assert!(!read_unpoisoned(&prefs).automatic_clipboard_sync);
+        assert!(!read_persisted_prefs(dir.path()).automatic_clipboard_sync);
+        assert_eq!(*lock_unpoisoned(&call_log), vec![true, false]);
+    }
+
+    #[test]
+    fn h2_channel_send_and_worker_failures_are_never_ignored_and_roll_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial_prefs = DesktopPrefs {
+            automatic_clipboard_sync: true,
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial_prefs).unwrap();
+
+        // 1. Closed worker channel must return ChannelClosed and NEVER confirm disable.
+        let (tx, rx) = std::sync::mpsc::channel::<AutoSyncWorkerMsg>();
+        drop(rx);
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let applier = Arc::new(ChannelAutoSyncApplier::with_timeout(
+            tx,
+            Arc::clone(&shutting_down),
+            Duration::from_millis(250),
+        ));
+        let coord = Arc::new(AutoSyncCoordinator::new(
+            Some(true),
+            Arc::clone(&shutting_down),
+            applier,
+        ));
+        let prefs = Arc::new(RwLock::new(initial_prefs.clone()));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let err = transition_auto_sync(&prefs, &prefs_writer, dir.path(), &coord, false)
+            .expect_err("closed worker channel must never confirm disable");
+        assert_eq!(err, AutoSyncError::ChannelClosed);
+        assert!(read_unpoisoned(&prefs).automatic_clipboard_sync);
+        assert!(read_persisted_prefs(dir.path()).automatic_clipboard_sync);
+        assert_eq!(coord.effective_enabled(), Some(true));
+
+        // 2. Worker dropping reply sender (simulated panic/crash) returns WorkerFailed.
+        let (tx2, rx2) = std::sync::mpsc::channel::<AutoSyncWorkerMsg>();
+        let crashing_worker = std::thread::spawn(move || {
+            if let Ok(AutoSyncWorkerMsg::Apply { reply, .. }) = rx2.recv() {
+                drop(reply);
+            }
+        });
+        let applier2 = Arc::new(ChannelAutoSyncApplier::with_timeout(
+            tx2,
+            Arc::clone(&shutting_down),
+            Duration::from_millis(250),
+        ));
+        let coord2 = Arc::new(AutoSyncCoordinator::new(
+            Some(true),
+            Arc::clone(&shutting_down),
+            applier2,
+        ));
+        let err2 = transition_auto_sync(&prefs, &prefs_writer, dir.path(), &coord2, false)
+            .expect_err("worker disconnect must never confirm disable");
+        assert!(matches!(err2, AutoSyncError::WorkerFailed(_)));
+        crashing_worker.join().unwrap();
+        assert!(read_unpoisoned(&prefs).automatic_clipboard_sync);
+        assert!(read_persisted_prefs(dir.path()).automatic_clipboard_sync);
+        assert_eq!(coord2.effective_enabled(), Some(true));
+    }
+
+    #[test]
+    fn h3_concurrent_local_appearance_and_remote_autosync_disable_preserve_both_in_memory_and_on_disk(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = DesktopPrefs {
+            automatic_clipboard_sync: true,
+            autostart: false,
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
+
+        let backend = MockBackend::default();
+        let harness = make_adapter_harness(
+            dir.path(),
+            initial,
+            backend.clone(),
+            EffectiveOsSettings::new(Some(false), Some(HotkeyPresetId::Standard)),
+        );
+        let adapter = Arc::new(harness.adapter);
+
+        // Run multiple deterministic barrier-synchronized rounds racing local appearance saves
+        // against remote auto-sync disable and startup toggle.
+        let start_barrier = Arc::new(Barrier::new(3));
+
+        let prefs_local = Arc::clone(&harness.prefs);
+        let writer_local = Arc::clone(&harness.prefs_writer);
+        let dir_local = dir.path().to_path_buf();
+        let b_local = Arc::clone(&start_barrier);
+        let local_appearance_thread = std::thread::spawn(move || {
+            b_local.wait();
+            for step in 0..16 {
+                let next_appearance = crate::Appearance {
+                    theme: if step % 2 == 0 {
+                        crate::Theme::Dark
+                    } else {
+                        crate::Theme::Light
+                    },
+                    accent: crate::Accent::Emerald,
+                    density: crate::Density::Compact,
+                };
+                crate::mutate_prefs_transactional(
+                    &prefs_local,
+                    &writer_local,
+                    &dir_local,
+                    |prefs| {
+                        prefs.appearance = next_appearance;
+                    },
+                )
+                .expect("local appearance save");
+            }
+            // Final deterministic local appearance target
+            let final_appearance = crate::Appearance {
+                theme: crate::Theme::Dark,
+                accent: crate::Accent::Teal,
+                density: crate::Density::Compact,
+            };
+            crate::mutate_prefs_transactional(&prefs_local, &writer_local, &dir_local, |prefs| {
+                prefs.appearance = final_appearance;
+            })
+            .expect("final local appearance save");
+            final_appearance
+        });
+
+        let adapter_autosync = Arc::clone(&adapter);
+        let b_remote = Arc::clone(&start_barrier);
+        let remote_autosync_thread = std::thread::spawn(move || {
+            b_remote.wait();
+            for _ in 0..8 {
+                adapter_autosync
+                    .apply(RemoteHostChange::AutoSync(true))
+                    .expect("remote enable");
+                adapter_autosync
+                    .apply(RemoteHostChange::AutoSync(false))
+                    .expect("remote disable");
+            }
+            adapter_autosync
+                .apply(RemoteHostChange::AutoSync(false))
+                .expect("final confirmed remote disable");
+        });
+
+        let adapter_startup = Arc::clone(&adapter);
+        let b_startup = Arc::clone(&start_barrier);
+        let remote_startup_thread = std::thread::spawn(move || {
+            b_startup.wait();
+            adapter_startup
+                .apply(RemoteHostChange::Startup(true))
+                .expect("remote startup enable");
+        });
+
+        let final_appearance = local_appearance_thread.join().expect("local thread");
+        remote_autosync_thread.join().expect("remote autosync thread");
+        remote_startup_thread.join().expect("remote startup thread");
+
+        // Assert ZERO clobbering: BOTH memory and persisted JSON reflect all three confirmed updates.
+        let in_memory = read_unpoisoned(&harness.prefs).clone();
+        let on_disk = read_persisted_prefs(dir.path());
+
+        assert!(!in_memory.automatic_clipboard_sync);
+        assert!(!on_disk.automatic_clipboard_sync);
+        assert_eq!(in_memory.appearance, final_appearance);
+        assert_eq!(on_disk.appearance, final_appearance);
+        assert!(in_memory.autostart);
+        assert!(on_disk.autostart);
+        assert_eq!(adapter.settings().auto_sync, Some(false));
+        assert_eq!(harness.auto_sync.effective_enabled(), Some(false));
+        assert_eq!(adapter.settings().startup_enabled, Some(true));
+        assert_eq!(lock_unpoisoned(&harness.effective_os).launch_at_login, Some(true));
+
+        // Verify failed disk write NEVER commits stale state to memory.
+        let missing_dir = dir.path().join("does-not-exist");
+        let err = crate::mutate_prefs_transactional(
+            &harness.prefs,
+            &harness.prefs_writer,
+            &missing_dir,
+            |prefs| {
+                prefs.appearance = crate::Appearance {
+                    theme: crate::Theme::Light,
+                    accent: crate::Accent::Amber,
+                    density: crate::Density::Comfortable,
+                };
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(read_unpoisoned(&harness.prefs).appearance, final_appearance);
+    }
+
+    #[test]
+    fn m4_snapshot_reports_none_on_failed_startup_registration_and_failed_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured_hotkeys =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
+
+        // 1. Startup hotkey registration partial failure -> any_registered=true, effective preset=None.
+        let partial_report = Ok(HotkeyRegistrationReport {
+            registered: vec![HotkeyAction::CopiedStack],
+            failed: vec![(
+                HotkeyAction::QuickShelf,
+                "shortcut already taken by OS".into(),
+            )],
+        });
+        let (any_reg, effective_partial) =
+            evaluate_hotkey_registration(&configured_hotkeys, &partial_report);
+        assert!(any_reg);
+        assert_eq!(effective_partial, None);
+
+        // Complete startup registration failure -> any_registered=false, effective preset=None.
+        let (any_reg_err, effective_err) =
+            evaluate_hotkey_registration(&configured_hotkeys, &Err("backend error".into()));
+        assert!(!any_reg_err);
+        assert_eq!(effective_err, None);
+
+        // Snapshot MUST NOT overstate configured startup or hotkey preset when startup registration failed.
+        let configured_prefs = DesktopPrefs {
+            autostart: true,
+            hotkey: configured_hotkeys.legacy_hotkey(),
+            hotkeys: Some(configured_hotkeys.clone()),
+            ..DesktopPrefs::default()
+        };
+        let backend = MockBackend::default();
+        let harness = make_adapter_harness(
+            dir.path(),
+            configured_prefs,
+            backend.clone(),
+            // Startup OS autostart probe unavailable (None) + startup hotkey registration failed (None)
+            EffectiveOsSettings::new(None, effective_partial),
+        );
+        let initial_settings = harness.adapter.settings();
+        assert_eq!(initial_settings.startup_enabled, None);
+        assert_eq!(initial_settings.hotkey_preset, None);
+
+        // Recovering via a clean preset switch updates effective preset accurately.
+        harness
+            .adapter
+            .apply(RemoteHostChange::HotkeyPreset("stack_only".into()))
+            .expect("stack_only registers cleanly");
+        assert_eq!(
+            harness.adapter.settings().hotkey_preset.as_deref(),
+            Some("stack_only")
+        );
+
+        // 2. Failed hotkey preset change AND failed rollback -> effective preset becomes None!
+        {
+            let mut st = lock_unpoisoned(&backend.state);
+            st.fail_hotkey_presets = vec![HotkeyPresetId::PlainTextPurist, HotkeyPresetId::StackOnly];
+            st.fail_hotkey_partial = true;
+        }
+        assert!(matches!(
+            harness
+                .adapter
+                .apply(RemoteHostChange::HotkeyPreset("plain_text_purist".into())),
+            Err(RemoteHostError::Declined)
+        ));
+        assert_eq!(
+            harness.adapter.settings().hotkey_preset,
+            None,
+            "failed hotkey rollback must surface None instead of advertising stale preset"
+        );
+        assert_eq!(
+            read_unpoisoned(&harness.prefs).effective_hotkeys().preset,
+            HotkeyPresetId::StackOnly
+        );
+
+        // 3. Failed startup persistence AND failed OS autostart rollback -> startup_enabled=None!
+        let bad_dir = dir.path().join("missing-dir");
+        let backend_startup = MockBackend::default();
+        {
+            // Apply(true) succeeds, then rollback apply(false) fails after disk persist fails.
+            lock_unpoisoned(&backend_startup.state)
+                .fail_autostart_values
+                .push(false);
+        }
+        let startup_harness = make_adapter_harness(
+            &bad_dir,
+            DesktopPrefs {
+                autostart: false,
+                ..DesktopPrefs::default()
+            },
+            backend_startup.clone(),
+            EffectiveOsSettings::new(Some(false), Some(HotkeyPresetId::Standard)),
+        );
+        assert!(matches!(
+            startup_harness.adapter.apply(RemoteHostChange::Startup(true)),
+            Err(RemoteHostError::Declined)
+        ));
+        assert_eq!(
+            startup_harness.adapter.settings().startup_enabled,
+            None,
+            "failed startup rollback must surface None instead of advertising stale autostart=false"
+        );
+        assert!(!read_unpoisoned(&startup_harness.prefs).autostart);
+
+        // 4. Failed auto-sync persistence AND failed watcher rollback -> auto_sync=None!
+        let backend_sync = MockBackend::default();
+        {
+            // Watcher disable(false) succeeds, disk fails, rollback enable(true) fails!
+            lock_unpoisoned(&backend_sync.state)
+                .fail_auto_sync_values
+                .push(true);
+        }
+        let sync_harness = make_adapter_harness(
+            &bad_dir,
+            DesktopPrefs {
+                automatic_clipboard_sync: true,
+                ..DesktopPrefs::default()
+            },
+            backend_sync.clone(),
+            EffectiveOsSettings::new(Some(false), Some(HotkeyPresetId::Standard)),
+        );
+        assert!(matches!(
+            sync_harness.adapter.apply(RemoteHostChange::AutoSync(false)),
+            Err(RemoteHostError::Declined)
+        ));
+        assert_eq!(
+            sync_harness.adapter.settings().auto_sync,
+            None,
+            "failed auto-sync rollback must surface None instead of advertising stale auto_sync=true"
+        );
+    }
+
+    #[test]
+    fn l1_remote_auto_sync_toggle_triggers_tray_refresh_and_updates_label_and_tooltip() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = MockBackend::default();
+        let harness = make_adapter_harness(
+            dir.path(),
+            DesktopPrefs {
+                setup_completed: true,
+                capture_enabled: true,
+                automatic_clipboard_sync: true,
+                ..DesktopPrefs::default()
+            },
+            backend.clone(),
+            EffectiveOsSettings::new(Some(false), Some(HotkeyPresetId::Standard)),
+        );
+
+        let (before_label, before_tooltip) =
+            crate::format_tray_status_label(true, true, true, 2);
+        assert!(before_label.contains("Connected · 2 peers online"));
+        assert!(before_tooltip.contains("2 peers online"));
+
+        // Remote disable triggers tray refresh so status text, tooltip, and checkmark update together.
+        harness
+            .adapter
+            .apply(RemoteHostChange::AutoSync(false))
+            .expect("remote disable");
+        assert_eq!(lock_unpoisoned(&backend.state).tray_refresh_calls, 1);
+
+        let p_after_disable = read_unpoisoned(&harness.prefs).clone();
+        let (disabled_label, disabled_tooltip) = crate::format_tray_status_label(
+            p_after_disable.setup_completed,
+            p_after_disable.capture_enabled,
+            p_after_disable.automatic_clipboard_sync,
+            2,
+        );
+        assert!(disabled_label.contains("Manual sync"));
+        assert!(disabled_tooltip.contains("Manual clipboard sync"));
+        assert_ne!(disabled_label, before_label);
+        assert_ne!(disabled_tooltip, before_tooltip);
+
+        // Remote re-enable triggers tray refresh again.
+        harness
+            .adapter
+            .apply(RemoteHostChange::AutoSync(true))
+            .expect("remote re-enable");
+        assert_eq!(lock_unpoisoned(&backend.state).tray_refresh_calls, 2);
+
+        // Failed remote toggle must NOT trigger tray refresh.
+        lock_unpoisoned(&backend.state).fail_auto_sync_watcher = true;
+        assert!(matches!(
+            harness.adapter.apply(RemoteHostChange::AutoSync(false)),
+            Err(RemoteHostError::Declined)
+        ));
+        assert_eq!(lock_unpoisoned(&backend.state).tray_refresh_calls, 2);
+
+        // Shutdown must prevent tray refresh notifications.
+        lock_unpoisoned(&backend.state).fail_auto_sync_watcher = false;
+        harness.shutting_down.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            harness.adapter.apply(RemoteHostChange::AutoSync(false)),
+            Err(RemoteHostError::UnsupportedOnPlatform)
+        ));
+        assert_eq!(lock_unpoisoned(&backend.state).tray_refresh_calls, 2);
     }
 }

@@ -943,13 +943,16 @@ export function SettingsModal({
         }
         if (recorded) {
           const nextPrefs: HotkeyPrefsDto = { ...hotkeyPrefs, [recordingField]: recorded };
-          void api.setHotkeyPrefs(nextPrefs).then(saved => {
-            onHotkeyPrefsChange(saved);
-            if (recordingField === "quick_shelf") {
-              void api.setHotkey(recorded).catch(() => {});
-            }
-            notify("Hotkey updated", recorded);
-          });
+          void api.setHotkeyPrefs(nextPrefs).then(
+            saved => {
+              onHotkeyPrefsChange(saved);
+              if (recordingField === "quick_shelf") {
+                void api.setHotkey(recorded).catch(() => {});
+              }
+              notify("Hotkey updated", recorded);
+            },
+            err => notify("Couldn't update hotkey", String(err)),
+          );
           setRecordingField(null);
         }
         return;
@@ -1013,12 +1016,16 @@ export function SettingsModal({
       quick_shelf: p.quick_shelf,
       paste_next: p.paste_next,
     };
-    const saved = await api.setHotkeyPrefs(next);
-    onHotkeyPrefsChange(saved);
-    if (p.quick_shelf) {
-      void api.setHotkey(p.quick_shelf).catch(() => {});
+    try {
+      const saved = await api.setHotkeyPrefs(next);
+      onHotkeyPrefsChange(saved);
+      if (p.quick_shelf) {
+        void api.setHotkey(p.quick_shelf).catch(() => {});
+      }
+      notify(`Applied "${p.name}" preset`);
+    } catch (err) {
+      notify("Couldn't apply hotkey preset", String(err));
     }
-    notify(`Applied "${p.name}" preset`);
   }
 
   const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
@@ -1288,9 +1295,13 @@ export function SettingsModal({
                       role="switch"
                       checked={spacesState.enabled}
                       onChange={async e => {
-                        const next = await api.setSpacesEnabled(e.target.checked);
-                        onSpacesStateChange(next);
-                        notify(next.enabled ? "UniSync Spaces enabled" : "UniSync Spaces disabled");
+                        try {
+                          const next = await api.setSpacesEnabled(e.target.checked);
+                          onSpacesStateChange(next);
+                          notify(next.enabled ? "UniSync Spaces enabled" : "UniSync Spaces disabled");
+                        } catch (err) {
+                          notify("Couldn't update Spaces", String(err));
+                        }
                       }}
                     />
                   </label>
@@ -1306,9 +1317,13 @@ export function SettingsModal({
                       disabled={!spacesState.enabled}
                       checked={spacesState.work_safe}
                       onChange={async e => {
-                        const next = await api.setWorkSafe(e.target.checked);
-                        onSpacesStateChange(next);
-                        notify(next.work_safe ? "Work Safe engaged" : "Work Safe released");
+                        try {
+                          const next = await api.setWorkSafe(e.target.checked);
+                          onSpacesStateChange(next);
+                          notify(next.work_safe ? "Work Safe engaged" : "Work Safe released");
+                        } catch (err) {
+                          notify("Couldn't update Work Safe", String(err));
+                        }
                       }}
                     />
                   </label>
@@ -1374,8 +1389,12 @@ export function SettingsModal({
                           role="switch"
                           checked={rule.enabled}
                           onChange={async e => {
-                            const next = await api.upsertSpaceRoutingRule({ ...rule, enabled: e.target.checked });
-                            onSpacesStateChange(next);
+                            try {
+                              const next = await api.upsertSpaceRoutingRule({ ...rule, enabled: e.target.checked });
+                              onSpacesStateChange(next);
+                            } catch (err) {
+                              notify("Couldn't update routing rule", String(err));
+                            }
                           }}
                         />
                       </div>
@@ -1526,8 +1545,12 @@ export function SettingsModal({
                       role="switch"
                       checked={hotkeyPrefs.bare_digits_fast_paste}
                       onChange={async e => {
-                        const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, bare_digits_fast_paste: e.target.checked });
-                        onHotkeyPrefsChange(saved);
+                        try {
+                          const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, bare_digits_fast_paste: e.target.checked });
+                          onHotkeyPrefsChange(saved);
+                        } catch (err) {
+                          notify("Couldn't update hotkey settings", String(err));
+                        }
                       }}
                     />
                   </label>
@@ -1545,8 +1568,12 @@ export function SettingsModal({
                       role="switch"
                       checked={hotkeyPrefs.experimental_auto_pop}
                       onChange={async e => {
-                        const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, experimental_auto_pop: e.target.checked });
-                        onHotkeyPrefsChange(saved);
+                        try {
+                          const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, experimental_auto_pop: e.target.checked });
+                          onHotkeyPrefsChange(saved);
+                        } catch (err) {
+                          notify("Couldn't update hotkey settings", String(err));
+                        }
                       }}
                     />
                   </label>

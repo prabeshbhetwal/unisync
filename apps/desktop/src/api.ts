@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AmbientHudStateDto,
@@ -587,20 +587,25 @@ function hasNativeTauriInvoke(): boolean {
   return typeof internals?.invoke === "function";
 }
 
+function isTauriRuntime(): boolean {
+  return isTauri() || hasNativeTauriInvoke();
+}
+
+/**
+ * Invokes a native Tauri IPC command when running inside the Tauri runtime,
+ * propagating any native IPC errors rather than replacing genuine runtime state
+ * with simulated preview defaults. Preview fallbacks run strictly in non-Tauri
+ * browser-preview mode (`!isTauriRuntime()`).
+ */
 async function invokeWithFallback<T>(
   command: string,
   args: Record<string, unknown> | undefined,
   fallback: () => T | Promise<T>,
-  options?: { rethrowNativeErrors?: boolean },
 ): Promise<T> {
-  try {
-    return await invoke<T>(command, args);
-  } catch (error) {
-    if (options?.rethrowNativeErrors && hasNativeTauriInvoke()) {
-      throw error;
-    }
+  if (!isTauriRuntime()) {
     return await fallback();
   }
+  return await invoke<T>(command, args);
 }
 
 // Browser previews may simulate circle management. Native Teams must surface
@@ -1651,19 +1656,21 @@ export const api = {
   setDeviceSpaceRole: (deviceId: string, role: DeviceSpaceRole) =>
     invoke<SpacesStateDto>("set_device_space_role", { deviceId, role }),
 
-  upsertSpaceRoutingRule: async (rule: SpaceRoutingRuleDto) => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      return invoke<SpacesStateDto>("upsert_space_routing_rule", { rule });
-    }
-    const rules = fallbackState.spaces.routing_rules;
-    const routing_rules = rules.some(r => r.rule_id === rule.rule_id)
-      ? rules.map(r => r.rule_id === rule.rule_id ? rule : r)
-      : [...rules, rule];
-    fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
-    saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
-    emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
-    return { ...fallbackState.spaces };
-  },
+  upsertSpaceRoutingRule: (rule: SpaceRoutingRuleDto) =>
+    invokeWithFallback<SpacesStateDto>(
+      "upsert_space_routing_rule",
+      { rule },
+      () => {
+        const rules = fallbackState.spaces.routing_rules;
+        const routing_rules = rules.some(r => r.rule_id === rule.rule_id)
+          ? rules.map(r => r.rule_id === rule.rule_id ? rule : r)
+          : [...rules, rule];
+        fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
+        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
+        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
+        return { ...fallbackState.spaces };
+      },
+    ),
 
   // --- Sequential Paste Stack (FIFO / LIFO · CD-04, CD-07) ---
   getPasteStackState: () =>
@@ -1949,7 +1956,6 @@ export const api = {
           eligible_peers,
         };
       },
-      { rethrowNativeErrors: true },
     ),
 
   setRemoteControlGrant: (
@@ -1982,7 +1988,6 @@ export const api = {
         });
         return { ...grant, granted_scopes: [...grant.granted_scopes] };
       },
-      { rethrowNativeErrors: true },
     ),
 
   revokeRemoteControlGrant: (controllerDeviceId: string) =>
@@ -2002,7 +2007,6 @@ export const api = {
         }
         return { revoked };
       },
-      { rethrowNativeErrors: true },
     ),
 
   // ===========================================================================

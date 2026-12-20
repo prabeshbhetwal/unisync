@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -578,6 +579,37 @@ pub fn register_hotkey_prefs<F>(
 where
     F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
 {
+    register_hotkey_prefs_inner(app, prefs, None, callback)
+}
+
+/// Shutdown-aware variant of [`register_hotkey_prefs`] that checks `shutting_down` before
+/// dispatching any blocking main-thread global-shortcut call.
+pub fn register_hotkey_prefs_with_shutdown<F>(
+    app: &AppHandle,
+    prefs: &HotkeyPrefs,
+    shutting_down: &AtomicBool,
+    callback: F,
+) -> Result<HotkeyRegistrationReport, String>
+where
+    F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
+{
+    register_hotkey_prefs_inner(app, prefs, Some(shutting_down), callback)
+}
+
+fn register_hotkey_prefs_inner<F>(
+    app: &AppHandle,
+    prefs: &HotkeyPrefs,
+    shutting_down: Option<&AtomicBool>,
+    callback: F,
+) -> Result<HotkeyRegistrationReport, String>
+where
+    F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
+{
+    let is_shutting_down = || shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_shutting_down() {
+        return Err("Desktop host is shutting down.".into());
+    }
+
     let platform = TargetPlatform::current();
     validate_hotkey_prefs_for_platform(prefs, platform)?;
 
@@ -589,6 +621,9 @@ where
         prepared.push((action, raw.to_string(), shortcut));
     }
 
+    if is_shutting_down() {
+        return Err("Desktop host is shutting down.".into());
+    }
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
@@ -596,6 +631,9 @@ where
     let mut report = HotkeyRegistrationReport::default();
 
     for (action, raw, shortcut) in prepared {
+        if is_shutting_down() {
+            return Err("Desktop host is shutting down.".into());
+        }
         let handler_cb = Arc::clone(&cb);
         match gs.on_shortcut(shortcut, move |app_handle, _sc, event| {
             if event.state == ShortcutState::Pressed {

@@ -7,6 +7,7 @@ import {
   RefreshIcon,
   ShieldCheckIcon,
   ShieldKeyholeIcon,
+  ShieldWarningIcon,
   SmartphoneIcon,
 } from "./icons";
 import type {
@@ -198,12 +199,31 @@ export function RemotePhoneControlsCard({
   const [rawGrants, setRawGrants] = useState<RemoteControlGrantDto[]>([]);
   const [draftScopes, setDraftScopes] = useState<Record<string, RemoteControlScope[]>>({});
   const [loading, setLoading] = useState(false);
-  const [hasLoaded, setHasLoaded] = useState(false);
+  const [hasVerifiedLoad, setHasVerifiedLoad] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [busyByDevice, setBusyByDevice] = useState<Record<string, "save" | "revoke">>({});
-  const [error, setError] = useState("");
 
-  const loadSeqRef = useRef(0);
+  // Monotonic operation clock shared across list refreshes and per-device mutations.
+  // Allows per-device reconciliation so a mutation on phone A never drops an
+  // in-flight authoritative refresh carrying updates for phone B.
+  const opSeqRef = useRef(0);
+  const latestListSeqRef = useRef(0);
+  const settledListSeqRef = useRef(0);
+  const actionErrorSeqRef = useRef(0);
+  const deviceCommitsRef = useRef<
+    Record<string, { commitSeq: number; grant: RemoteControlGrantDto | null }>
+  >({});
+  const busyByDeviceRef = useRef<Record<string, "save" | "revoke">>({});
   const lastGrantSigRef = useRef<Record<string, string>>({});
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const personalPeersKey = useMemo(
     () =>
@@ -265,44 +285,104 @@ export function RemotePhoneControlsCard({
   }, [rawGrants, eligibleIds]);
 
   const loadGrants = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
+    const loadStartSeq = ++opSeqRef.current;
+    latestListSeqRef.current = loadStartSeq;
     setLoading(true);
-    setError("");
     try {
       const state = await api.listRemoteControlGrants();
-      if (seq !== loadSeqRef.current) return;
+      if (!mountedRef.current) return;
+      if (loadStartSeq < settledListSeqRef.current) return;
+      settledListSeqRef.current = loadStartSeq;
+
       const incomingPeers = Array.isArray(state?.eligible_peers) ? state.eligible_peers : [];
       const incomingGrants = Array.isArray(state?.grants) ? state.grants : [];
+
+      // Reconcile per device: preserve any local save/revoke that committed after this
+      // refresh started, while applying the refresh's authoritative state for all other devices.
+      const commits = deviceCommitsRef.current;
+      const newerCommits = new Map<string, RemoteControlGrantDto | null>();
+      for (const [deviceId, entry] of Object.entries(commits)) {
+        if (entry.commitSeq > loadStartSeq) {
+          newerCommits.set(deviceId, entry.grant);
+        } else {
+          delete commits[deviceId];
+        }
+      }
+
+      const reconciledPeers: EligibleRemoteControllerDto[] = incomingPeers.map((peer) => {
+        const effectiveGrant = newerCommits.has(peer.device_id)
+          ? (newerCommits.get(peer.device_id) ?? null)
+          : peer.grant;
+        return {
+          ...peer,
+          grant: effectiveGrant
+            ? {
+                ...effectiveGrant,
+                granted_scopes: normalizeRemoteControlScopes(effectiveGrant.granted_scopes),
+              }
+            : null,
+        };
+      });
+
+      const reconciledGrants: RemoteControlGrantDto[] = [];
+      const seenGrantIds = new Set<string>();
+      for (const grant of incomingGrants) {
+        const id = (grant.controller_device_id || "").trim();
+        if (!id || seenGrantIds.has(id) || newerCommits.has(id)) continue;
+        seenGrantIds.add(id);
+        reconciledGrants.push({
+          ...grant,
+          granted_scopes: normalizeRemoteControlScopes(grant.granted_scopes),
+        });
+      }
+      for (const [deviceId, committedGrant] of newerCommits.entries()) {
+        if (committedGrant && !seenGrantIds.has(deviceId)) {
+          seenGrantIds.add(deviceId);
+          reconciledGrants.push({
+            ...committedGrant,
+            granted_scopes: normalizeRemoteControlScopes(committedGrant.granted_scopes),
+          });
+        }
+      }
+
       const prevSigs = lastGrantSigRef.current;
       const nextSigs: Record<string, string> = {};
-      for (const peer of incomingPeers) {
+      for (const peer of reconciledPeers) {
         nextSigs[peer.device_id] = grantSignature(peer.grant);
       }
       lastGrantSigRef.current = nextSigs;
 
-      setRawPeers(incomingPeers);
-      setRawGrants(incomingGrants);
-      setHasLoaded(true);
+      setRawPeers(reconciledPeers);
+      setRawGrants(reconciledGrants);
+      setHasVerifiedLoad(true);
+      setLoadError("");
+      if (loadStartSeq > actionErrorSeqRef.current) {
+        setActionError("");
+      }
 
       setDraftScopes((prev) => {
         const next: Record<string, RemoteControlScope[]> = {};
-        for (const peer of incomingPeers) {
-          const sig = nextSigs[peer.device_id];
-          const prevSig = prevSigs[peer.device_id];
-          if (prevSig !== sig || !(peer.device_id in prev)) {
-            next[peer.device_id] = normalizeRemoteControlScopes(peer.grant?.granted_scopes);
+        for (const peer of reconciledPeers) {
+          const id = peer.device_id;
+          const sig = nextSigs[id];
+          const prevSig = prevSigs[id];
+          if (busyByDeviceRef.current[id] && id in prev) {
+            next[id] = prev[id];
+          } else if (prevSig !== sig || !(id in prev)) {
+            next[id] = normalizeRemoteControlScopes(peer.grant?.granted_scopes);
           } else {
-            next[peer.device_id] = prev[peer.device_id];
+            next[id] = prev[id];
           }
         }
         return next;
       });
     } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(String(err));
-      setHasLoaded(true);
+      if (!mountedRef.current) return;
+      if (loadStartSeq !== latestListSeqRef.current) return;
+      settledListSeqRef.current = Math.max(settledListSeqRef.current, loadStartSeq);
+      setLoadError(String(err));
     } finally {
-      if (seq === loadSeqRef.current) {
+      if (mountedRef.current && loadStartSeq === latestListSeqRef.current) {
         setLoading(false);
       }
     }
@@ -313,7 +393,7 @@ export function RemotePhoneControlsCard({
   }, [loadGrants, refreshSignal, personalPeersKey]);
 
   const toggleScope = useCallback((deviceId: string, scope: RemoteControlScope, checked: boolean) => {
-    setError("");
+    setActionError("");
     setDraftScopes((prev) => {
       const current = prev[deviceId] ?? [];
       const nextSet = new Set<RemoteControlScope>(current);
@@ -331,14 +411,13 @@ export function RemotePhoneControlsCard({
 
   const handleSaveGrant = useCallback(
     async (peer: EligibleRemoteControllerDto) => {
-      if (busyByDevice[peer.device_id]) return;
+      if (busyByDeviceRef.current[peer.device_id]) return;
       const selected = normalizeRemoteControlScopes(draftScopes[peer.device_id]);
       if (selected.length === 0) return;
 
       const sanitizedLabel = sanitizeRemoteControlLabel(peer.device_name);
-      loadSeqRef.current += 1;
-      setLoading(false);
-      setError("");
+      setActionError("");
+      busyByDeviceRef.current = { ...busyByDeviceRef.current, [peer.device_id]: "save" };
       setBusyByDevice((prev) => ({ ...prev, [peer.device_id]: "save" }));
       try {
         const saved = await api.setRemoteControlGrant(
@@ -346,12 +425,16 @@ export function RemotePhoneControlsCard({
           selected,
           sanitizedLabel,
         );
+        if (!mountedRef.current) return;
         const normalizedGrant: RemoteControlGrantDto = {
           ...saved,
           granted_scopes: normalizeRemoteControlScopes(saved.granted_scopes),
         };
-        loadSeqRef.current += 1;
-        setLoading(false);
+        const commitSeq = ++opSeqRef.current;
+        deviceCommitsRef.current[peer.device_id] = {
+          commitSeq,
+          grant: normalizedGrant,
+        };
         lastGrantSigRef.current = {
           ...lastGrantSigRef.current,
           [peer.device_id]: grantSignature(normalizedGrant),
@@ -376,30 +459,40 @@ export function RemotePhoneControlsCard({
         );
         onGrantsChanged?.();
       } catch (err) {
-        setError(String(err));
+        if (!mountedRef.current) return;
+        actionErrorSeqRef.current = ++opSeqRef.current;
+        setActionError(String(err));
         notify?.("Couldn't save phone permissions", String(err));
       } finally {
-        setBusyByDevice((prev) => {
-          const next = { ...prev };
-          delete next[peer.device_id];
-          return next;
-        });
+        const nextBusy = { ...busyByDeviceRef.current };
+        delete nextBusy[peer.device_id];
+        busyByDeviceRef.current = nextBusy;
+        if (mountedRef.current) {
+          setBusyByDevice((prev) => {
+            const next = { ...prev };
+            delete next[peer.device_id];
+            return next;
+          });
+        }
       }
     },
-    [busyByDevice, draftScopes, notify, onGrantsChanged],
+    [draftScopes, notify, onGrantsChanged],
   );
 
   const handleRevokeGrant = useCallback(
     async (deviceId: string, displayName: string) => {
-      if (busyByDevice[deviceId]) return;
-      loadSeqRef.current += 1;
-      setLoading(false);
-      setError("");
+      if (busyByDeviceRef.current[deviceId]) return;
+      setActionError("");
+      busyByDeviceRef.current = { ...busyByDeviceRef.current, [deviceId]: "revoke" };
       setBusyByDevice((prev) => ({ ...prev, [deviceId]: "revoke" }));
       try {
         await api.revokeRemoteControlGrant(deviceId);
-        loadSeqRef.current += 1;
-        setLoading(false);
+        if (!mountedRef.current) return;
+        const commitSeq = ++opSeqRef.current;
+        deviceCommitsRef.current[deviceId] = {
+          commitSeq,
+          grant: null,
+        };
         lastGrantSigRef.current = {
           ...lastGrantSigRef.current,
           [deviceId]: "none",
@@ -419,21 +512,42 @@ export function RemotePhoneControlsCard({
         notify?.("Remote phone access revoked", displayName);
         onGrantsChanged?.();
       } catch (err) {
-        setError(String(err));
+        if (!mountedRef.current) return;
+        actionErrorSeqRef.current = ++opSeqRef.current;
+        setActionError(String(err));
         notify?.("Couldn't revoke phone access", String(err));
       } finally {
-        setBusyByDevice((prev) => {
-          const next = { ...prev };
-          delete next[deviceId];
-          return next;
-        });
+        const nextBusy = { ...busyByDeviceRef.current };
+        delete nextBusy[deviceId];
+        busyByDeviceRef.current = nextBusy;
+        if (mountedRef.current) {
+          setBusyByDevice((prev) => {
+            const next = { ...prev };
+            delete next[deviceId];
+            return next;
+          });
+        }
       }
     },
-    [busyByDevice, notify, onGrantsChanged],
+    [notify, onGrantsChanged],
   );
 
   const authorizedCount =
     eligiblePhones.filter((p) => p.grant !== null).length + orphanedGrants.length;
+  const isUnavailable = !hasVerifiedLoad && Boolean(loadError);
+  const isStale = hasVerifiedLoad && Boolean(loadError);
+
+  const statusBadgeText = !hasVerifiedLoad
+    ? loadError
+      ? "Status unavailable"
+      : "Checking…"
+    : isStale
+      ? authorizedCount > 0
+        ? `${authorizedCount} authorized · Unverified`
+        : "Unverified · Stale"
+      : authorizedCount > 0
+        ? `${authorizedCount} authorized`
+        : "Default off";
 
   return (
     <section
@@ -447,8 +561,11 @@ export function RemotePhoneControlsCard({
           <strong>Trusted Phone Controls (Opt-In)</strong>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span className="kbd">
-            {authorizedCount > 0 ? `${authorizedCount} authorized` : "Default off"}
+          <span
+            className={`kbd${isUnavailable ? " remote-status-unavailable" : isStale ? " remote-status-stale" : ""}`}
+            data-testid="remote-phone-status-badge"
+          >
+            {statusBadgeText}
           </span>
           <button
             type="button"
@@ -468,31 +585,100 @@ export function RemotePhoneControlsCard({
         <p>{REMOTE_CONTROLS_SECURITY_NOTICE}</p>
       </div>
 
-      {error && (
+      {actionError && (
         <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 11 }}>
-          {error}
+          {actionError}
         </small>
       )}
 
-      {loading && !hasLoaded ? (
-        <div className="remote-phone-empty">
+      {isStale && (
+        <div
+          className="remote-phone-stale-banner"
+          role="alert"
+          data-testid="remote-phone-stale-banner"
+        >
+          <ShieldWarningIcon
+            size={14}
+            color="var(--sig-amber)"
+            style={{ marginTop: 1, flexShrink: 0 }}
+          />
+          <div className="remote-phone-alert-copy">
+            <div className="remote-phone-alert-title">
+              Showing last verified status (unverified / stale)
+            </div>
+            <div className="remote-phone-alert-detail">{loadError}</div>
+          </div>
+          <button
+            type="button"
+            className="btn xs"
+            disabled={loading}
+            onClick={() => void loadGrants()}
+          >
+            <RefreshIcon size={11} />
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
+
+      {isUnavailable ? (
+        <div
+          className="remote-phone-unavailable"
+          role="alert"
+          data-testid="remote-phone-unavailable"
+        >
+          <ShieldWarningIcon
+            size={16}
+            color="var(--sig-rose)"
+            style={{ marginTop: 1, flexShrink: 0 }}
+          />
+          <div className="remote-phone-alert-copy">
+            <div className="remote-phone-alert-title">
+              Authorization status unavailable
+            </div>
+            <div className="remote-phone-alert-detail">
+              Could not verify trusted phone permissions from the local desktop service. {loadError}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn xs"
+            disabled={loading}
+            onClick={() => void loadGrants()}
+          >
+            <RefreshIcon size={11} />
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      ) : !hasVerifiedLoad ? (
+        <div className="remote-phone-empty" data-testid="remote-phone-loading">
           <SmartphoneIcon size={16} color="var(--ink-3)" />
           <span>Checking paired personal phones…</span>
         </div>
       ) : eligiblePhones.length === 0 && orphanedGrants.length === 0 ? (
-        <div className="remote-phone-empty" data-testid="remote-phone-empty">
+        <div
+          className={`remote-phone-empty${isStale ? " is-stale" : ""}`}
+          data-testid="remote-phone-empty"
+          data-stale={isStale ? "true" : undefined}
+        >
           <SmartphoneIcon size={16} color="var(--ink-3)" />
           <div>
             <div style={{ fontSize: 11.5, fontWeight: 590, color: "var(--ink-1)" }}>
-              No paired personal phones yet
+              {isStale
+                ? "Last verified: no paired personal phones (unverified)"
+                : "No paired personal phones yet"}
             </div>
             <div style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
-              Pair your iOS or Android phone in Personal Circle Devices above to optionally grant scoped remote controls.
+              {isStale
+                ? "Refresh failed — retry to confirm whether any personal phones are paired or authorized."
+                : "Pair your iOS or Android phone in Personal Circle Devices above to optionally grant scoped remote controls."}
             </div>
           </div>
         </div>
       ) : (
-        <div className="remote-phone-list">
+        <div
+          className={`remote-phone-list${isStale ? " is-stale" : ""}`}
+          data-stale={isStale ? "true" : undefined}
+        >
           {eligiblePhones.map((peer) => {
             const selectedScopes = draftScopes[peer.device_id] ?? [];
             const selectedSet = new Set<RemoteControlScope>(selectedScopes);

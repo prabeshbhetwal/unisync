@@ -619,10 +619,11 @@ struct ItemArrived {
     preview: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct TrayHandles {
     status_item: MenuItem<tauri::Wry>,
     capture_item: CheckMenuItem<tauri::Wry>,
-    pub(crate) auto_sync_item: CheckMenuItem<tauri::Wry>,
+    auto_sync_item: CheckMenuItem<tauri::Wry>,
 }
 
 pub(crate) struct AppState {
@@ -642,13 +643,15 @@ pub(crate) struct AppState {
     /// Dynamic tray menu handles updated on peer/pause/auto-sync changes.
     tray_handles: Arc<Mutex<Option<TrayHandles>>>,
     pub(crate) prefs: Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: Arc<Mutex<()>>,
+    pub(crate) prefs_writer: Arc<Mutex<()>>,
     pub(crate) paste_lock: tokio::sync::Mutex<()>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
     mcp_running: Arc<AtomicBool>,
-    shutting_down: AtomicBool,
+    pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) hotkey_registered: Arc<AtomicBool>,
+    pub(crate) effective_os: Arc<Mutex<remote_host::EffectiveOsSettings>>,
+    pub(crate) auto_sync: Arc<remote_host::AutoSyncCoordinator>,
     pending_ui_refresh: AtomicBool,
     #[allow(dead_code)]
     pub(crate) last_external_hwnd: AtomicIsize,
@@ -698,31 +701,83 @@ pub(crate) fn write_desktop_prefs_to_dir(
     })
 }
 
+/// Executes a read-modify-persist-commit transaction on [`DesktopPrefs`] strictly serialized
+/// under `prefs_writer`.
+///
+/// Lock order: `prefs_writer` -> brief `prefs.read()` -> atomic disk write -> brief `prefs.write()`.
+/// On disk write failure, in-memory `prefs` is left completely untouched.
+pub(crate) fn mutate_prefs_transactional<F, R>(
+    prefs: &Arc<RwLock<DesktopPrefs>>,
+    prefs_writer: &Arc<Mutex<()>>,
+    data_dir: &Path,
+    mutate: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&mut DesktopPrefs) -> R,
+{
+    let _writer = lock_unpoisoned(prefs_writer);
+    let mut candidate = read_unpoisoned(prefs).clone();
+    let result = mutate(&mut candidate);
+    write_desktop_prefs_to_dir(data_dir, &candidate)?;
+    *write_unpoisoned(prefs) = candidate;
+    Ok(result)
+}
+
 impl AppState {
-    fn write_prefs_serialized(&self, prefs: &DesktopPrefs) -> Result<(), String> {
-        let _writer = lock_unpoisoned(&self.prefs_writer);
-        self.write_prefs(prefs)
+    fn mutate_prefs_sync<F, R>(&self, mutate: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut DesktopPrefs) -> R,
+    {
+        mutate_prefs_transactional(&self.prefs, &self.prefs_writer, &self.data_dir, mutate)
     }
 
-    fn write_prefs(&self, prefs: &DesktopPrefs) -> Result<(), String> {
-        write_desktop_prefs_to_dir(&self.data_dir, prefs)
+    async fn mutate_prefs_async<F, R>(self: &Arc<Self>, mutate: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut DesktopPrefs) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || st.mutate_prefs_sync(mutate))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
-    fn set_platform_automatic_clipboard_sync(&self, enabled: bool) {
+    fn set_platform_automatic_clipboard_sync(&self, enabled: bool) -> Result<bool, String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
         #[cfg(windows)]
-        if let Some(service) = lock_unpoisoned(&self.clipboard).as_ref() {
+        {
+            let guard = lock_unpoisoned(&self.clipboard);
+            let Some(service) = guard.as_ref() else {
+                return Err("Clipboard watcher is unavailable.".into());
+            };
             service.set_automatic_sync(enabled);
+            Ok(enabled)
         }
         #[cfg(target_os = "macos")]
-        if let Some(service) = lock_unpoisoned(&self.mac_clipboard).as_ref() {
+        {
+            let guard = lock_unpoisoned(&self.mac_clipboard);
+            let Some(service) = guard.as_ref() else {
+                return Err("Clipboard watcher is unavailable.".into());
+            };
             service.set_automatic_sync(enabled);
+            Ok(enabled)
         }
         #[cfg(target_os = "linux")]
-        if let Some(service) = lock_unpoisoned(&self.linux_clipboard).as_ref() {
+        {
+            let guard = lock_unpoisoned(&self.linux_clipboard);
+            let Some(service) = guard.as_ref() else {
+                return Err("Clipboard watcher is unavailable.".into());
+            };
             service.set_automatic_sync(enabled);
+            Ok(enabled)
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        let _ = enabled;
+        {
+            let _ = enabled;
+            Err("Clipboard watcher is unsupported on this platform.".into())
+        }
     }
 
     fn effective_download_dir(&self) -> PathBuf {
@@ -1895,31 +1950,46 @@ fn format_tray_status_label(
 }
 
 async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
-    let (setup_completed, capture_enabled, automatic_sync) = {
-        let prefs = read_unpoisoned(&state.prefs);
-        (
-            prefs.setup_completed,
-            prefs.capture_enabled,
-            prefs.automatic_clipboard_sync,
-        )
-    };
+    if state.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
     let connected_peers = state.engine.connected_peers().await.len();
-    let (status_label, tooltip) = format_tray_status_label(
-        setup_completed,
-        capture_enabled,
-        automatic_sync,
-        connected_peers,
-    );
-    if let Some(handles) = lock_unpoisoned(&state.tray_handles).as_ref() {
-        let _ = handles.status_item.set_text(&status_label);
-        let _ = handles
-            .capture_item
-            .set_checked(setup_completed && capture_enabled);
-        let _ = handles.auto_sync_item.set_checked(automatic_sync);
+    if state.shutting_down.load(Ordering::Acquire) {
+        return;
     }
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(&tooltip));
-    }
+    let handles = lock_unpoisoned(&state.tray_handles).clone();
+    let prefs = Arc::clone(&state.prefs);
+    let shutting_down = Arc::clone(&state.shutting_down);
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let (setup_completed, capture_enabled, automatic_sync) = {
+            let p = read_unpoisoned(&prefs);
+            (
+                p.setup_completed,
+                p.capture_enabled,
+                p.automatic_clipboard_sync,
+            )
+        };
+        let (status_label, tooltip) = format_tray_status_label(
+            setup_completed,
+            capture_enabled,
+            automatic_sync,
+            connected_peers,
+        );
+        if let Some(handles) = handles {
+            let _ = handles.status_item.set_text(&status_label);
+            let _ = handles
+                .capture_item
+                .set_checked(setup_completed && capture_enabled);
+            let _ = handles.auto_sync_item.set_checked(automatic_sync);
+        }
+        if let Some(tray) = app_for_main.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(&tooltip));
+        }
+    });
 }
 
 fn resolve_relay_token_update(
@@ -2070,24 +2140,12 @@ async fn set_appearance(
         accent,
         density,
     };
-    let (previous, snapshot) = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        let previous = prefs.appearance;
-        prefs.appearance = next;
-        (previous, prefs.clone())
-    };
-    let st = state.inner().clone();
-    let write_res = tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|res| res);
-    if let Err(err) = write_res {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        if prefs.appearance == next {
-            prefs.appearance = previous;
-        }
-        return Err(err);
-    }
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.appearance = next;
+        })
+        .await?;
     apply_theme(&app, theme);
     let _ = app.emit(overlay_windows::EVENT_APPEARANCE_CHANGED, next);
     Ok(())
@@ -2136,16 +2194,12 @@ async fn set_remote_arrivals(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.remote_arrivals = enabled;
-        prefs.clone()
-    };
-    let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.remote_arrivals = enabled;
+        })
         .await
-        .map_err(|e| e.to_string())??;
-    Ok(())
 }
 
 async fn capture_clipboard(state: &Arc<AppState>) -> Result<bool, String> {
@@ -3122,12 +3176,13 @@ async fn register_browser_native_host(
     .await
     .map_err(|e| e.to_string())??;
 
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.native_host_extension_ids = result.chrome_extension_ids.clone();
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await?;
+    let ext_ids = result.chrome_extension_ids.clone();
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.native_host_extension_ids = ext_ids;
+        })
+        .await?;
     let _ = app.emit("unisync://changed", ());
     Ok(result)
 }
@@ -3755,35 +3810,22 @@ fn clear_finished_transfers(app: AppHandle, state: State<'_, Arc<AppState>>) {
     let _ = app.emit("unisync://changed", ());
 }
 
-pub(crate) async fn persist_prefs_async(
-    state: &Arc<AppState>,
-    snapshot: DesktopPrefs,
-) -> Result<(), String> {
-    let st = state.clone();
-    tokio::task::spawn_blocking(move || st.write_prefs_serialized(&snapshot))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
 async fn apply_capture_enabled(
     app: &AppHandle,
     state: &Arc<AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    let (policy, snapshot) = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.capture_enabled = enabled && prefs.setup_completed;
-        let policy = PrivacyPolicyConfig {
-            capture_enabled: prefs.capture_enabled,
-            excluded_app_ids: Vec::new(),
-            excluded_app_substrings: prefs.excluded_apps.clone(),
-        };
-        (policy, prefs.clone())
-    };
+    let policy = state
+        .mutate_prefs_async(move |prefs| {
+            prefs.capture_enabled = enabled && prefs.setup_completed;
+            PrivacyPolicyConfig {
+                capture_enabled: prefs.capture_enabled,
+                excluded_app_ids: Vec::new(),
+                excluded_app_substrings: prefs.excluded_apps.clone(),
+            }
+        })
+        .await?;
     state.apply_privacy_to_services(policy);
-    if let Err(error) = persist_prefs_async(state, snapshot).await {
-        warn!("failed saving desktop preferences: {error}");
-    }
     refresh_tray(app, state).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -3794,26 +3836,20 @@ async fn apply_automatic_clipboard_sync(
     state: &Arc<AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    let updated = {
-        let prefs = read_unpoisoned(&state.prefs);
-        if prefs.automatic_clipboard_sync == enabled {
-            None
-        } else {
-            let mut next = prefs.clone();
-            next.automatic_clipboard_sync = enabled;
-            Some(next)
-        }
-    };
-    let Some(updated) = updated else {
-        refresh_tray(app, state).await;
-        return Ok(());
-    };
-    persist_prefs_async(state, updated.clone()).await?;
-    {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.automatic_clipboard_sync = enabled;
-    }
-    state.set_platform_automatic_clipboard_sync(enabled);
+    let st = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        remote_host::transition_auto_sync(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            &st.auto_sync,
+            enabled,
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     refresh_tray(app, state).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -3835,14 +3871,15 @@ async fn set_transfer_prefs(
     } else {
         Some(PathBuf::from(&clean))
     };
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.auto_accept_files = auto_accept_files;
-        prefs.download_dir = if clean.is_empty() { None } else { Some(clean) };
-        prefs.clone()
-    };
+    let clean_pref = if clean.is_empty() { None } else { Some(clean) };
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.auto_accept_files = auto_accept_files;
+            prefs.download_dir = clean_pref;
+        })
+        .await?;
     state.engine.set_transfer_config(auto_accept_files, dir_opt);
-    persist_prefs_async(state.inner(), snapshot).await?;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -4036,18 +4073,19 @@ async fn set_update_prefs(
     auto_check_updates: bool,
     feed_url: String,
 ) -> Result<(), String> {
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.auto_check_updates = auto_check_updates;
-        let clean = feed_url.trim();
-        prefs.sparkle_feed_url = if clean.is_empty() {
-            default_feed_url()
-        } else {
-            clean.to_string()
-        };
-        prefs.clone()
+    let clean = feed_url.trim().to_string();
+    let next_feed = if clean.is_empty() {
+        default_feed_url()
+    } else {
+        clean
     };
-    persist_prefs_async(state.inner(), snapshot).await?;
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.auto_check_updates = auto_check_updates;
+            prefs.sparkle_feed_url = next_feed;
+        })
+        .await?;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -4201,38 +4239,52 @@ async fn set_mcp_enabled(
     enabled: bool,
 ) -> Result<StatusDto, String> {
     if !enabled {
-        let snapshot = {
-            let mut prefs = write_unpoisoned(&state.prefs);
-            prefs.mcp_enabled = false;
-            prefs.clone()
-        };
-        if let Some(srv) = lock_unpoisoned(&state.mcp_server).take() {
+        state
+            .inner()
+            .mutate_prefs_async(|prefs| {
+                prefs.mcp_enabled = false;
+            })
+            .await?;
+        let srv = lock_unpoisoned(&state.mcp_server).take();
+        if let Some(srv) = srv {
             state.mcp_running.store(false, Ordering::Release);
             srv.shutdown();
         }
-        persist_prefs_async(state.inner(), snapshot).await?;
         let _ = app.emit("unisync://changed", ());
         return Ok(state.build_status_dto().await);
     }
 
+    let mut started_here = false;
     let already_running = lock_unpoisoned(&state.mcp_server).is_some();
     if !already_running {
         let srv = start_mcp_server_with_fallback(state.engine.clone(), &state.data_dir).await?;
         let mut guard = lock_unpoisoned(&state.mcp_server);
         if state.shutting_down.load(Ordering::Acquire) || guard.is_some() {
+            drop(guard);
             srv.shutdown();
         } else {
             *guard = Some(srv);
             state.mcp_running.store(true, Ordering::Release);
+            started_here = true;
         }
     }
 
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.mcp_enabled = true;
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await?;
+    if let Err(err) = state
+        .inner()
+        .mutate_prefs_async(|prefs| {
+            prefs.mcp_enabled = true;
+        })
+        .await
+    {
+        if started_here {
+            let srv = lock_unpoisoned(&state.mcp_server).take();
+            if let Some(srv) = srv {
+                state.mcp_running.store(false, Ordering::Release);
+                srv.shutdown();
+            }
+        }
+        return Err(err);
+    }
     let _ = app.emit("unisync://changed", ());
     Ok(state.build_status_dto().await)
 }
@@ -4249,11 +4301,6 @@ async fn complete_setup(
     enable_capture: bool,
     autostart: bool,
 ) -> Result<(), String> {
-    if autostart {
-        tokio::task::spawn_blocking(|| apply_os_autostart(true))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
     let clean_name = device_name.trim().to_string();
     let updated_name = if !clean_name.is_empty() {
         Some(
@@ -4266,23 +4313,64 @@ async fn complete_setup(
     } else {
         None
     };
-    let (policy, snapshot) = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.setup_completed = true;
-        prefs.capture_enabled = enable_capture;
-        if let Some(name) = updated_name {
-            prefs.device_name = Some(name);
+
+    let st = state.inner().clone();
+    let policy = tokio::task::spawn_blocking(move || -> Result<PrivacyPolicyConfig, String> {
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
         }
-        prefs.autostart = autostart;
+        let _writer = lock_unpoisoned(&st.prefs_writer);
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let prev_prefs = read_unpoisoned(&st.prefs).clone();
+        let prev_autostart = prev_prefs.autostart;
+        let prev_effective_autostart = lock_unpoisoned(&st.effective_os).launch_at_login;
+        let apply_os = autostart || prev_autostart != autostart;
+
+        if apply_os {
+            apply_os_autostart(autostart)?;
+        }
+
+        let mut candidate = prev_prefs;
+        candidate.setup_completed = true;
+        candidate.capture_enabled = enable_capture;
+        if let Some(name) = updated_name {
+            candidate.device_name = Some(name);
+        }
+        candidate.autostart = autostart;
         let policy = PrivacyPolicyConfig {
-            capture_enabled: prefs.capture_enabled,
+            capture_enabled: candidate.capture_enabled,
             excluded_app_ids: Vec::new(),
-            excluded_app_substrings: prefs.excluded_apps.clone(),
+            excluded_app_substrings: candidate.excluded_apps.clone(),
         };
-        (policy, prefs.clone())
-    };
+
+        if let Err(err) = write_desktop_prefs_to_dir(&st.data_dir, &candidate) {
+            if apply_os {
+                let rollback_target = prev_effective_autostart.unwrap_or(prev_autostart);
+                if rollback_target != autostart {
+                    if apply_os_autostart(rollback_target).is_ok() {
+                        lock_unpoisoned(&st.effective_os).launch_at_login = Some(rollback_target);
+                    } else {
+                        lock_unpoisoned(&st.effective_os).launch_at_login = None;
+                    }
+                } else {
+                    lock_unpoisoned(&st.effective_os).launch_at_login = Some(autostart);
+                }
+            }
+            return Err(err);
+        }
+
+        *write_unpoisoned(&st.prefs) = candidate;
+        if apply_os {
+            lock_unpoisoned(&st.effective_os).launch_at_login = Some(autostart);
+        }
+        Ok(policy)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     state.apply_privacy_to_services(policy);
-    persist_prefs_async(state.inner(), snapshot).await?;
     refresh_tray(&app, state.inner()).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -4299,12 +4387,12 @@ async fn set_device_name(
         .update_device_name_async(device_name)
         .await
         .map_err(|e| e.to_string())?;
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.device_name = Some(clean);
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await?;
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.device_name = Some(clean);
+        })
+        .await?;
     refresh_tray(&app, state.inner()).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -4338,36 +4426,82 @@ async fn set_hotkey(
     if clean.is_empty() {
         return Err("hotkey cannot be empty".into());
     }
-    let mut updated_hotkeys = read_unpoisoned(&state.prefs).effective_hotkeys();
-    updated_hotkeys.quick_shelf = clean.clone();
-    hotkeys::validate_hotkey_prefs(&updated_hotkeys)?;
+    let st = state.inner().clone();
+    let app_for_reg = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let _writer = lock_unpoisoned(&st.prefs_writer);
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let prev_prefs = read_unpoisoned(&st.prefs).clone();
+        let prev_hotkeys = prev_prefs.effective_hotkeys();
+        let mut updated_hotkeys = prev_hotkeys.clone();
+        updated_hotkeys.quick_shelf = clean.clone();
+        hotkeys::validate_hotkey_prefs(&updated_hotkeys)?;
 
-    let report = hotkeys::register_hotkey_prefs(&app, &updated_hotkeys, handle_hotkey_action)?;
-    if !report.failed.is_empty() {
-        let old = read_unpoisoned(&state.prefs).effective_hotkeys();
-        let restored = hotkeys::register_hotkey_prefs(&app, &old, handle_hotkey_action)
-            .map(|r| r.any_registered())
-            .unwrap_or(false);
-        state.hotkey_registered.store(restored, Ordering::Relaxed);
-        let msg = report
-            .failed
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(msg);
-    }
+        let report = hotkeys::register_hotkey_prefs_with_shutdown(
+            &app_for_reg,
+            &updated_hotkeys,
+            &st.shutting_down,
+            handle_hotkey_action,
+        )?;
+        if !report.failed.is_empty() {
+            let rb_result = hotkeys::register_hotkey_prefs_with_shutdown(
+                &app_for_reg,
+                &prev_hotkeys,
+                &st.shutting_down,
+                handle_hotkey_action,
+            );
+            let (rb_any, rb_preset) =
+                remote_host::evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            st.hotkey_registered.store(rb_any, Ordering::Relaxed);
+            lock_unpoisoned(&st.effective_os).hotkey_preset = rb_preset;
+            let msg = report
+                .failed
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(msg);
+        }
 
-    state
-        .hotkey_registered
-        .store(report.any_registered(), Ordering::Relaxed);
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.hotkey = clean;
-        prefs.hotkeys = Some(updated_hotkeys);
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await?;
+        let (any_registered, effective_preset) =
+            remote_host::evaluate_hotkey_registration(&updated_hotkeys, &Ok(report));
+
+        let mut candidate = prev_prefs;
+        candidate.hotkey = clean;
+        candidate.hotkeys = Some(updated_hotkeys);
+
+        if let Err(err) = write_desktop_prefs_to_dir(&st.data_dir, &candidate) {
+            if st.shutting_down.load(Ordering::Acquire) {
+                lock_unpoisoned(&st.effective_os).hotkey_preset = None;
+                return Err("Desktop host is shutting down.".into());
+            }
+            let rb_result = hotkeys::register_hotkey_prefs_with_shutdown(
+                &app_for_reg,
+                &prev_hotkeys,
+                &st.shutting_down,
+                handle_hotkey_action,
+            );
+            let (rb_any, rb_preset) =
+                remote_host::evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            st.hotkey_registered.store(rb_any, Ordering::Relaxed);
+            lock_unpoisoned(&st.effective_os).hotkey_preset = rb_preset;
+            return Err(err);
+        }
+
+        *write_unpoisoned(&st.prefs) = candidate;
+        st.hotkey_registered
+            .store(any_registered, Ordering::Relaxed);
+        lock_unpoisoned(&st.effective_os).hotkey_preset = effective_preset;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -4377,12 +4511,12 @@ async fn set_local_only_delete(
     state: State<'_, Arc<AppState>>,
     local_only: bool,
 ) -> Result<(), String> {
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.local_only_delete = local_only;
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.local_only_delete = local_only;
+        })
+        .await
 }
 
 #[tauri::command]
@@ -4390,13 +4524,14 @@ async fn set_url_previews_enabled(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.url_previews_enabled = enabled;
-        prefs.clone()
-    };
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.url_previews_enabled = enabled;
+        })
+        .await?;
     state.engine.set_url_previews_enabled(enabled);
-    persist_prefs_async(state.inner(), snapshot).await
+    Ok(())
 }
 
 #[tauri::command]
@@ -4404,12 +4539,12 @@ async fn set_incoming_sync_toasts(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.incoming_sync_toasts = enabled;
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.incoming_sync_toasts = enabled;
+        })
+        .await
 }
 
 #[tauri::command]
@@ -4420,17 +4555,18 @@ async fn set_retention_policy(
 ) -> Result<(), String> {
     let days = media_ttl_days.clamp(1, 365);
     let mb = max_storage_mb.clamp(128, 102_400);
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.media_ttl_days = days;
-        prefs.max_storage_mb = mb;
-        prefs.clone()
-    };
+    state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.media_ttl_days = days;
+            prefs.max_storage_mb = mb;
+        })
+        .await?;
     state.engine.set_retention_policy(
         (days as u64) * 24 * 60 * 60 * 1000,
         (mb as u64) * 1024 * 1024,
     );
-    persist_prefs_async(state.inner(), snapshot).await
+    Ok(())
 }
 
 #[tauri::command]
@@ -4439,20 +4575,95 @@ async fn set_excluded_apps(
     state: State<'_, Arc<AppState>>,
     apps: Vec<String>,
 ) -> Result<(), String> {
-    let (policy, snapshot) = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.excluded_apps = apps.clone();
-        let policy = PrivacyPolicyConfig {
-            capture_enabled: prefs.setup_completed && prefs.capture_enabled,
-            excluded_app_ids: Vec::new(),
-            excluded_app_substrings: apps,
-        };
-        (policy, prefs.clone())
-    };
+    let policy = state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            prefs.excluded_apps = apps.clone();
+            PrivacyPolicyConfig {
+                capture_enabled: prefs.setup_completed && prefs.capture_enabled,
+                excluded_app_ids: Vec::new(),
+                excluded_app_substrings: apps,
+            }
+        })
+        .await?;
     state.apply_privacy_to_services(policy);
-    persist_prefs_async(state.inner(), snapshot).await?;
     let _ = app.emit("unisync://changed", ());
     Ok(())
+}
+
+/// Probes the OS launch-at-login registration without mutating system state.
+///
+/// Returns `Some(true)` / `Some(false)` when the OS state can be reliably read, or `None` when
+/// unavailable/unreadable.
+fn detect_os_autostart_enabled() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        };
+
+        let to_wide =
+            |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let value_name = to_wide("UniSync");
+        let mut hkey = HKEY::default();
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Some(false);
+        }
+        if open_status.is_err() {
+            return None;
+        }
+        let query_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let _ = unsafe { RegCloseKey(hkey) };
+        if query_status.is_ok() {
+            Some(true)
+        } else if query_status == ERROR_FILE_NOT_FOUND {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unisync_platform_macos::launch_agent_plist_path()
+            .ok()
+            .map(|p| p.exists())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unisync_platform_linux::resolve_xdg_autostart_dir(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+        .ok()
+        .map(|dir| dir.join("unisync.desktop").exists())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 pub(crate) fn apply_os_autostart(enabled: bool) -> Result<(), String> {
@@ -4474,15 +4685,43 @@ pub(crate) fn apply_os_autostart(enabled: bool) -> Result<(), String> {
 
 #[tauri::command]
 async fn set_autostart(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || apply_os_autostart(enabled))
-        .await
-        .map_err(|e| e.to_string())??;
-    let snapshot = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        prefs.autostart = enabled;
-        prefs.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let _writer = lock_unpoisoned(&st.prefs_writer);
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let prev_prefs = read_unpoisoned(&st.prefs).clone();
+        let prev_autostart = prev_prefs.autostart;
+        let prev_effective = lock_unpoisoned(&st.effective_os).launch_at_login;
+
+        apply_os_autostart(enabled)?;
+
+        let mut candidate = prev_prefs;
+        candidate.autostart = enabled;
+        if let Err(err) = write_desktop_prefs_to_dir(&st.data_dir, &candidate) {
+            let rollback_target = prev_effective.unwrap_or(prev_autostart);
+            if rollback_target != enabled {
+                if apply_os_autostart(rollback_target).is_ok() {
+                    lock_unpoisoned(&st.effective_os).launch_at_login = Some(rollback_target);
+                } else {
+                    lock_unpoisoned(&st.effective_os).launch_at_login = None;
+                }
+            } else {
+                lock_unpoisoned(&st.effective_os).launch_at_login = Some(enabled);
+            }
+            return Err(err);
+        }
+
+        *write_unpoisoned(&st.prefs) = candidate;
+        lock_unpoisoned(&st.effective_os).launch_at_login = Some(enabled);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4496,15 +4735,18 @@ async fn configure_relay(
     let clean_url = url
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
-    let (effective_token, snapshot) = {
-        let mut prefs = write_unpoisoned(&state.prefs);
-        let next_token = resolve_relay_token_update(prefs.relay_token.clone(), token, clear_token);
-        prefs.relay_url = clean_url.clone();
-        prefs.relay_token = next_token.clone();
-        (next_token, prefs.clone())
-    };
+    let clean_url_for_prefs = clean_url.clone();
+    let effective_token = state
+        .inner()
+        .mutate_prefs_async(move |prefs| {
+            let next_token =
+                resolve_relay_token_update(prefs.relay_token.clone(), token, clear_token);
+            prefs.relay_url = clean_url_for_prefs;
+            prefs.relay_token = next_token.clone();
+            next_token
+        })
+        .await?;
     state.engine.configure_relay(clean_url, effective_token);
-    persist_prefs_async(state.inner(), snapshot).await?;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -4571,6 +4813,25 @@ fn hide_picker(app: AppHandle) {
     }
 }
 
+/// Detaches the engine's remote host delegate on a dedicated background thread so Tauri's
+/// main UI thread never blocks waiting on `UniSyncEngine`'s `remote_control.host` mutex while
+/// an in-flight remote operation may be waiting on a main-thread dispatch.
+pub(crate) fn detach_remote_host_delegate_async(
+    engine: Arc<UniSyncEngine>,
+) -> std::thread::JoinHandle<()> {
+    let engine_for_named = Arc::clone(&engine);
+    std::thread::Builder::new()
+        .name("unisync-detach-remote-host".into())
+        .spawn(move || {
+            engine_for_named.set_remote_host_delegate(None);
+        })
+        .unwrap_or_else(|_| {
+            std::thread::spawn(move || {
+                engine.set_remote_host_delegate(None);
+            })
+        })
+}
+
 fn shutdown_app_services(app: &AppHandle) {
     let Some(st) = app.try_state::<Arc<AppState>>() else {
         return;
@@ -4578,25 +4839,32 @@ fn shutdown_app_services(app: &AppHandle) {
     if st.shutting_down.swap(true, Ordering::SeqCst) {
         return;
     }
-    st.engine.set_remote_host_delegate(None);
+    // Detach the remote host delegate off the main thread AFTER setting `shutting_down` so
+    // an in-flight remote operation holding `remote_control.host` cannot deadlock with Quit.
+    let _ = detach_remote_host_delegate_async(Arc::clone(&st.engine));
+    st.auto_sync.shutdown();
     hotkeys::unregister_all_hotkeys(app);
     for handle in lock_unpoisoned(&st.background_tasks).drain(..) {
         handle.abort();
     }
-    if let Some(mut overlay_ipc) = lock_unpoisoned(&st.overlay_ipc).take() {
+    let overlay_ipc = lock_unpoisoned(&st.overlay_ipc).take();
+    if let Some(mut overlay_ipc) = overlay_ipc {
         overlay_ipc.stop();
     }
-    if let Some(mut wake) = lock_unpoisoned(&st.wake_listener).take() {
+    let wake = lock_unpoisoned(&st.wake_listener).take();
+    if let Some(mut wake) = wake {
         wake.stop();
     }
-    if let Some(srv) = lock_unpoisoned(&st.mcp_server).take() {
+    let srv = lock_unpoisoned(&st.mcp_server).take();
+    if let Some(srv) = srv {
         st.mcp_running.store(false, Ordering::Release);
         srv.shutdown();
     }
     #[cfg(windows)]
     {
         let _ = lock_unpoisoned(&st.notification_watcher).take();
-        if let Some(svc) = lock_unpoisoned(&st.clipboard).take() {
+        let svc = lock_unpoisoned(&st.clipboard).take();
+        if let Some(svc) = svc {
             svc.stop();
         }
     }
@@ -4970,6 +5238,39 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&plugins_dir);
             let plugin_host = PluginHost::new(plugins_dir, data_dir.join("plugin_approvals.json"));
 
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let detected_autostart = detect_os_autostart_enabled();
+            if let Some(os_enabled) = detected_autostart {
+                if os_enabled != prefs.autostart {
+                    warn!(
+                        configured = prefs.autostart,
+                        effective = os_enabled,
+                        "OS launch-at-login registration differs from configured desktop preference"
+                    );
+                }
+            }
+
+            #[cfg(windows)]
+            let clipboard_watcher_ready = clipboard_service.is_some();
+            #[cfg(target_os = "macos")]
+            let clipboard_watcher_ready = mac_clipboard_service.is_some();
+            #[cfg(target_os = "linux")]
+            let clipboard_watcher_ready = linux_clipboard_service.is_some();
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+            let clipboard_watcher_ready = false;
+
+            let (auto_sync_tx, auto_sync_rx) =
+                std::sync::mpsc::channel::<remote_host::AutoSyncWorkerMsg>();
+            let auto_sync_applier = Arc::new(remote_host::ChannelAutoSyncApplier::new(
+                auto_sync_tx,
+                Arc::clone(&shutting_down),
+            ));
+            let auto_sync = Arc::new(remote_host::AutoSyncCoordinator::new(
+                clipboard_watcher_ready.then_some(prefs.automatic_clipboard_sync),
+                Arc::clone(&shutting_down),
+                auto_sync_applier,
+            ));
+
             let app_state = Arc::new(AppState {
                 engine: engine.clone(),
                 data_dir: data_dir.clone(),
@@ -4985,8 +5286,13 @@ pub fn run() {
                 plugin_host,
                 mcp_server: Mutex::new(None),
                 mcp_running: Arc::new(AtomicBool::new(false)),
-                shutting_down: AtomicBool::new(false),
+                shutting_down: Arc::clone(&shutting_down),
                 hotkey_registered: Arc::new(AtomicBool::new(false)),
+                effective_os: Arc::new(Mutex::new(remote_host::EffectiveOsSettings::new(
+                    detected_autostart,
+                    None,
+                ))),
+                auto_sync,
                 pending_ui_refresh: AtomicBool::new(false),
                 last_external_hwnd: AtomicIsize::new(0),
                 tracked_clipboard_otps: Mutex::new(otp_bridge::TrackedClipboardOtps::default()),
@@ -5006,6 +5312,40 @@ pub fn run() {
                 #[cfg(target_os = "linux")]
                 linux_clipboard: Mutex::new(linux_clipboard_service),
             });
+
+            // Single ordered worker applying ALL local and remote automatic-clipboard-sync
+            // watcher updates synchronously on behalf of `app_state.auto_sync`.
+            {
+                let weak_state = Arc::downgrade(&app_state);
+                if let Err(err) = std::thread::Builder::new()
+                    .name("unisync-auto-sync-worker".into())
+                    .spawn(move || {
+                        while let Ok(msg) = auto_sync_rx.recv() {
+                            match msg {
+                                remote_host::AutoSyncWorkerMsg::Shutdown => break,
+                                remote_host::AutoSyncWorkerMsg::Apply { enabled, reply } => {
+                                    let result = match weak_state.upgrade() {
+                                        None => Err(remote_host::AutoSyncError::ShuttingDown),
+                                        Some(st) => {
+                                            if st.shutting_down.load(Ordering::Acquire) {
+                                                Err(remote_host::AutoSyncError::ShuttingDown)
+                                            } else {
+                                                st.set_platform_automatic_clipboard_sync(enabled)
+                                                    .map_err(
+                                                        remote_host::AutoSyncError::ApplyFailed,
+                                                    )
+                                            }
+                                        }
+                                    };
+                                    let _ = reply.send(result);
+                                }
+                            }
+                        }
+                    })
+                {
+                    warn!("failed spawning clipboard auto-sync worker thread: {err}");
+                }
+            }
 
             // Start Windows WinRT UserNotificationListener watcher & saved opt-in IMAP watcher
             // when smart OTP sync is enabled.
@@ -5445,23 +5785,27 @@ pub fn run() {
             // Register multi-action global shortcuts (`CD-01`–`CD-05`) with non-breaking migration
             // from legacy `DesktopPrefs.hotkey` (`copied_stack`, `quick_shelf`, `paste_next`, `main_window`).
             let effective_hotkeys = prefs.effective_hotkeys();
-            let hotkey_ok = match hotkeys::register_hotkey_prefs(
+            let startup_hotkey_result = hotkeys::register_hotkey_prefs(
                 &handle,
                 &effective_hotkeys,
                 handle_hotkey_action,
-            ) {
+            );
+            match &startup_hotkey_result {
                 Ok(report) => {
                     for (action, err) in &report.failed {
                         warn!(action = ?action, "failed registering global shortcut: {err}");
                     }
-                    report.any_registered()
                 }
                 Err(e) => {
                     warn!("failed validating/registering global shortcuts: {e}");
-                    false
                 }
-            };
+            }
+            let (hotkey_ok, effective_hotkey_preset) = remote_host::evaluate_hotkey_registration(
+                &effective_hotkeys,
+                &startup_hotkey_result,
+            );
             app_state.hotkey_registered.store(hotkey_ok, Ordering::Relaxed);
+            lock_unpoisoned(&app_state.effective_os).hotkey_preset = effective_hotkey_preset;
 
             // Build dynamic system tray / menu bar icon
             let status_item = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
@@ -5556,8 +5900,12 @@ pub fn run() {
                             });
                         } else {
                             tauri::async_runtime::spawn(async move {
-                                let _ =
-                                    apply_capture_enabled(&app_handle, &state, next_enabled).await;
+                                if let Err(error) =
+                                    apply_capture_enabled(&app_handle, &state, next_enabled).await
+                                {
+                                    warn!("failed toggling automatic capture: {error}");
+                                    refresh_tray(&app_handle, &state).await;
+                                }
                             });
                         }
                     }
@@ -5611,40 +5959,42 @@ pub fn run() {
                 .build(app)?;
 
             // Register opt-in personal remote host control delegate (PRO-86) using strictly
-            // non-engine handles; clipboard auto-sync updates run asynchronously outside engine locks.
+            // non-engine handles; tray refreshes are coalesced asynchronously via Notify so
+            // remote toggles refresh label/tooltip/checkmark without blocking on the main thread.
             {
-                let (auto_sync_tx, mut auto_sync_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<bool>();
+                let tray_refresh_notify = Arc::new(tokio::sync::Notify::new());
+                let notify_rx = Arc::clone(&tray_refresh_notify);
+                let tray_handle = handle.clone();
                 let weak_state = Arc::downgrade(&app_state);
-                let auto_sync_task = tauri::async_runtime::spawn(async move {
-                    while auto_sync_rx.recv().await.is_some() {
+                let tray_refresh_task = tauri::async_runtime::spawn(async move {
+                    loop {
+                        notify_rx.notified().await;
                         let Some(st) = weak_state.upgrade() else {
                             break;
                         };
                         if st.shutting_down.load(Ordering::Acquire) {
                             break;
                         }
-                        let desired = read_unpoisoned(&st.prefs).automatic_clipboard_sync;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            st.set_platform_automatic_clipboard_sync(desired);
-                        })
-                        .await;
+                        refresh_tray(&tray_handle, &st).await;
                     }
                 });
-                lock_unpoisoned(&app_state.background_tasks).push(auto_sync_task);
+                lock_unpoisoned(&app_state.background_tasks).push(tray_refresh_task);
 
                 let backend = remote_host::TauriRemoteHostBackend::new(
                     handle.clone(),
                     &app_state.data_dir,
                     Arc::clone(&app_state.mcp_running),
-                    Arc::clone(&app_state.tray_handles),
-                    auto_sync_tx,
+                    Arc::clone(&app_state.shutting_down),
+                    tray_refresh_notify,
                 );
                 let adapter = remote_host::DesktopRemoteHostAdapter::new(
                     Arc::clone(&app_state.prefs),
                     Arc::clone(&app_state.prefs_writer),
                     app_state.data_dir.clone(),
                     Arc::clone(&app_state.hotkey_registered),
+                    Arc::clone(&app_state.effective_os),
+                    Arc::clone(&app_state.auto_sync),
+                    Arc::clone(&app_state.shutting_down),
                     backend,
                 );
                 engine.set_remote_host_delegate(Some(Arc::new(adapter)));

@@ -7,7 +7,10 @@ use crate::overlay_windows::{
     ShelfPopoverAnchorRect, ShelfPopoverMode, StagedDragResult,
 };
 use crate::paste_stack::now_unix_ms;
-use crate::{persist_prefs_async, read_unpoisoned, write_unpoisoned, AppState};
+use crate::{
+    lock_unpoisoned, read_unpoisoned, remote_host, write_desktop_prefs_to_dir, write_unpoisoned,
+    AppState,
+};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
@@ -143,12 +146,63 @@ pub async fn set_hotkey_prefs(
 ) -> Result<HotkeyPrefs, String> {
     hotkeys::validate_hotkey_prefs(&prefs)?;
 
-    let report = hotkeys::register_hotkey_prefs(&app, &prefs, |app_handle, action| {
-        crate::handle_hotkey_action(app_handle, action);
-    })?;
-    state
-        .hotkey_registered
-        .store(report.any_registered(), Ordering::Relaxed);
+    let st = state.inner().clone();
+    let app_for_reg = app.clone();
+    let next_hotkeys = prefs.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let _writer = lock_unpoisoned(&st.prefs_writer);
+        if st.shutting_down.load(Ordering::Acquire) {
+            return Err("Desktop host is shutting down.".into());
+        }
+        let prev_prefs = read_unpoisoned(&st.prefs).clone();
+        let prev_hotkeys = prev_prefs.effective_hotkeys();
+
+        let report = hotkeys::register_hotkey_prefs_with_shutdown(
+            &app_for_reg,
+            &next_hotkeys,
+            &st.shutting_down,
+            |app_handle, action| {
+                crate::handle_hotkey_action(app_handle, action);
+            },
+        )?;
+        let (any_registered, effective_preset) =
+            remote_host::evaluate_hotkey_registration(&next_hotkeys, &Ok(report));
+
+        let mut candidate = prev_prefs;
+        candidate.hotkey = next_hotkeys.legacy_hotkey();
+        candidate.hotkeys = Some(next_hotkeys);
+
+        if let Err(err) = write_desktop_prefs_to_dir(&st.data_dir, &candidate) {
+            if st.shutting_down.load(Ordering::Acquire) {
+                lock_unpoisoned(&st.effective_os).hotkey_preset = None;
+                return Err("Desktop host is shutting down.".into());
+            }
+            let rb_result = hotkeys::register_hotkey_prefs_with_shutdown(
+                &app_for_reg,
+                &prev_hotkeys,
+                &st.shutting_down,
+                |app_handle, action| {
+                    crate::handle_hotkey_action(app_handle, action);
+                },
+            );
+            let (rb_any, rb_preset) =
+                remote_host::evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            st.hotkey_registered.store(rb_any, Ordering::Relaxed);
+            lock_unpoisoned(&st.effective_os).hotkey_preset = rb_preset;
+            return Err(err);
+        }
+
+        *write_unpoisoned(&st.prefs) = candidate;
+        st.hotkey_registered
+            .store(any_registered, Ordering::Relaxed);
+        lock_unpoisoned(&st.effective_os).hotkey_preset = effective_preset;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     if !prefs.experimental_auto_pop {
         let now = now_unix_ms();
@@ -159,13 +213,6 @@ pub async fn set_hotkey_prefs(
         overlay_windows::emit_paste_stack_changed(&app, &stack_dto);
     }
 
-    let snapshot = {
-        let mut guard = write_unpoisoned(&state.prefs);
-        guard.hotkey = prefs.legacy_hotkey();
-        guard.hotkeys = Some(prefs.clone());
-        guard.clone()
-    };
-    persist_prefs_async(state.inner(), snapshot).await?;
     let _ = app.emit("unisync://changed", ());
     Ok(prefs)
 }

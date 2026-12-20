@@ -159,6 +159,14 @@ let listGrantsCalls: number;
 let getHotkeyCalls: number;
 let failSetGrantError: string | null;
 let listGrantsOverride: (() => Promise<RemoteControlGrantsStateDto>) | null;
+let setGrantOverride:
+  | ((payload: {
+      controllerDeviceId: string;
+      grantedScopes: RemoteControlScope[];
+      label: string;
+    }) => Promise<RemoteControlGrantDto>)
+  | null;
+let getHotkeyOverride: (() => Promise<HotkeyPrefsDto>) | null;
 const originals = new Map<string, PropertyDescriptor | undefined>();
 
 beforeEach(async () => {
@@ -186,6 +194,8 @@ beforeEach(async () => {
   getHotkeyCalls = 0;
   failSetGrantError = null;
   listGrantsOverride = null;
+  setGrantOverride = null;
+  getHotkeyOverride = null;
 
   mockWindows("main");
   mockIPC(
@@ -204,6 +214,9 @@ beforeEach(async () => {
           label: string;
         };
         setGrantCalls.push(payload);
+        if (setGrantOverride) {
+          return await setGrantOverride(payload);
+        }
         if (failSetGrantError) {
           throw new Error(failSetGrantError);
         }
@@ -244,6 +257,9 @@ beforeEach(async () => {
       }
       if (cmd === "get_hotkey_prefs") {
         getHotkeyCalls += 1;
+        if (getHotkeyOverride) {
+          return await getHotkeyOverride();
+        }
         return structuredClone(hotkeyReply);
       }
       throw new Error("Unexpected IPC " + cmd);
@@ -900,5 +916,460 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     await expect(
       api.revokeRemoteControlGrant(PERSONAL_IPHONE_PEER.device_id),
     ).rejects.toThrow("not found");
+  });
+
+  test("M1: revoking phone A while a list refresh carrying phone B's active grant is in flight preserves phone B's grant", async () => {
+    const phoneA = PERSONAL_IPHONE_PEER;
+    const phoneB = PERSONAL_ANDROID_PEER;
+    const grantA: RemoteControlGrantDto = {
+      controller_device_id: phoneA.device_id,
+      granted_scopes: ["startup"],
+      granted_at_ms: 1_700_000_010_000,
+      label: "Alex's iPhone",
+    };
+    const grantB: RemoteControlGrantDto = {
+      controller_device_id: phoneB.device_id,
+      granted_scopes: ["hotkeys", "work_safe"],
+      granted_at_ms: 1_700_000_020_000,
+      label: "Pixel 9 Pro",
+    };
+
+    grantsState = {
+      grants: [grantA],
+      eligible_peers: [makeEligible(phoneA, grantA), makeEligible(phoneB, null)],
+    };
+
+    await mount(
+      <RemotePhoneControlsCard personalPeers={[SELF_DESKTOP_PEER, phoneA, phoneB]} />,
+    );
+
+    expect(getCard(phoneA.device_id).textContent).toContain("Authorized · 1 scope");
+    expect(getCard(phoneB.device_id).textContent).toContain("Not authorized");
+
+    // Start an authoritative refresh that will arrive carrying phone B's active grant
+    const inFlightRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
+    listGrantsOverride = () => inFlightRefresh.promise;
+
+    const refreshBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh trusted phones"]',
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    // While the refresh is in flight, revoke phone A and let the revoke complete first
+    await act(async () => {
+      getButtonInCard(phoneA.device_id, "Revoke Access")!.click();
+    });
+
+    expect(revokeGrantCalls).toEqual([{ controllerDeviceId: phoneA.device_id }]);
+    expect(getCard(phoneA.device_id).textContent).toContain("Not authorized");
+
+    // Now the in-flight refresh finishes carrying phone B's active grant (and pre-revoke phone A)
+    await act(async () => {
+      inFlightRefresh.resolve({
+        grants: [grantA, grantB],
+        eligible_peers: [makeEligible(phoneA, grantA), makeEligible(phoneB, grantB)],
+      });
+      await Promise.resolve();
+    });
+
+    const cardRoot = document.querySelector<HTMLElement>(
+      '[data-testid="remote-phone-controls-card"]',
+    )!;
+    // Phone A stays revoked; phone B's active grant is preserved and NOT dropped to "Default off"
+    expect(getCard(phoneA.device_id).textContent).toContain("Not authorized");
+    expect(getScopeCheckbox(phoneA.device_id, "startup").checked).toBe(false);
+    expect(getButtonInCard(phoneA.device_id, "Revoke Access")).toBeUndefined();
+
+    expect(getCard(phoneB.device_id).textContent).toContain("Authorized · 2 scopes");
+    expect(getScopeCheckbox(phoneB.device_id, "hotkeys").checked).toBe(true);
+    expect(getScopeCheckbox(phoneB.device_id, "work_safe").checked).toBe(true);
+    expect(getButtonInCard(phoneB.device_id, "Revoke Access")).toBeDefined();
+
+    expect(cardRoot.textContent).toContain("1 authorized");
+    expect(cardRoot.textContent).not.toContain("Default off");
+    expect(refreshBtn.disabled).toBe(false);
+  });
+
+  test("M1: authorizing phone A during an in-flight refresh preserves phone B's grant, guards overlapping refreshes, and blocks double-clicks", async () => {
+    const phoneA = PERSONAL_IPHONE_PEER;
+    const phoneB = PERSONAL_ANDROID_PEER;
+    const grantB: RemoteControlGrantDto = {
+      controller_device_id: phoneB.device_id,
+      granted_scopes: ["sync_policy"],
+      granted_at_ms: 1_700_000_030_000,
+      label: "Pixel 9 Pro",
+    };
+
+    grantsState = {
+      grants: [],
+      eligible_peers: [makeEligible(phoneA, null), makeEligible(phoneB, null)],
+    };
+
+    await mount(
+      <RemotePhoneControlsCard personalPeers={[SELF_DESKTOP_PEER, phoneA, phoneB]} />,
+    );
+
+    const refreshWithPhoneB = Promise.withResolvers<RemoteControlGrantsStateDto>();
+    listGrantsOverride = () => refreshWithPhoneB.promise;
+
+    const refreshBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh trusted phones"]',
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    // Gate set_remote_control_grant to verify double-click protection
+    const pendingSave = Promise.withResolvers<RemoteControlGrantDto>();
+    setGrantOverride = () => pendingSave.promise;
+
+    await act(async () => {
+      getScopeCheckbox(phoneA.device_id, "startup").click();
+    });
+
+    const authBtn = getButtonInCard(phoneA.device_id, "Authorize Phone")!;
+    await act(async () => {
+      // Two synchronous clicks in the same tick must send only one IPC call
+      authBtn.click();
+      authBtn.click();
+    });
+    expect(setGrantCalls).toHaveLength(1);
+
+    const savedGrantA: RemoteControlGrantDto = {
+      controller_device_id: phoneA.device_id,
+      granted_scopes: ["startup"],
+      granted_at_ms: 1_700_000_040_000,
+      label: "Alex's iPhone",
+    };
+    await act(async () => {
+      pendingSave.resolve(savedGrantA);
+      await Promise.resolve();
+    });
+
+    // Resolve the in-flight refresh carrying phone B's grant and stale null for phone A
+    await act(async () => {
+      refreshWithPhoneB.resolve({
+        grants: [grantB],
+        eligible_peers: [makeEligible(phoneA, null), makeEligible(phoneB, grantB)],
+      });
+      await Promise.resolve();
+    });
+
+    expect(getCard(phoneA.device_id).textContent).toContain("Authorized · 1 scope");
+    expect(getCard(phoneB.device_id).textContent).toContain("Authorized · 1 scope");
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("2 authorized");
+
+    // Overlapping refreshes: newer refresh #2 finishes first; slower older refresh #1 must not clobber #2
+    const olderRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
+    const newerRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
+    let overlapCount = 0;
+    listGrantsOverride = () => {
+      overlapCount += 1;
+      return overlapCount === 1 ? olderRefresh.promise : newerRefresh.promise;
+    };
+
+    await mount(
+      <RemotePhoneControlsCard
+        personalPeers={[SELF_DESKTOP_PEER, phoneA, phoneB]}
+        refreshSignal={1}
+      />,
+    );
+    await mount(
+      <RemotePhoneControlsCard
+        personalPeers={[SELF_DESKTOP_PEER, phoneA, phoneB]}
+        refreshSignal={2}
+      />,
+    );
+
+    const updatedGrantB: RemoteControlGrantDto = {
+      ...grantB,
+      granted_scopes: ["hotkeys", "sync_policy", "diagnostics_read"],
+      granted_at_ms: 1_700_000_050_000,
+    };
+    await act(async () => {
+      newerRefresh.resolve({
+        grants: [savedGrantA, updatedGrantB],
+        eligible_peers: [makeEligible(phoneA, savedGrantA), makeEligible(phoneB, updatedGrantB)],
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      olderRefresh.resolve({
+        grants: [],
+        eligible_peers: [makeEligible(phoneA, null), makeEligible(phoneB, null)],
+      });
+      await Promise.resolve();
+    });
+
+    expect(getCard(phoneA.device_id).textContent).toContain("Authorized · 1 scope");
+    expect(getCard(phoneB.device_id).textContent).toContain("Authorized · 3 scopes");
+  });
+
+  test("M2: initial list failure shows Authorization status unavailable + Retry and never renders Default off or empty state", async () => {
+    listGrantsOverride = async () => {
+      throw new Error("Remote control store locked");
+    };
+
+    await mount(
+      <RemotePhoneControlsCard
+        personalPeers={[SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER]}
+      />,
+    );
+
+    const cardRoot = document.querySelector<HTMLElement>(
+      '[data-testid="remote-phone-controls-card"]',
+    )!;
+    const unavailableEl = document.querySelector<HTMLElement>(
+      '[data-testid="remote-phone-unavailable"]',
+    );
+
+    expect(unavailableEl).not.toBeNull();
+    expect(unavailableEl!.getAttribute("role")).toBe("alert");
+    expect(cardRoot.textContent).toContain("Authorization status unavailable");
+    expect(cardRoot.textContent).toContain("Remote control store locked");
+    expect(cardRoot.textContent).not.toContain("Default off");
+    expect(cardRoot.textContent).not.toContain("No paired personal phones yet");
+    expect(document.querySelector('[data-testid="remote-phone-empty"]')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("Status unavailable");
+
+    const retryBtn = [...unavailableEl!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Retry",
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn!.disabled).toBe(false);
+
+    // Clicking Retry after native service recovers loads verified grant state cleanly
+    const grant: RemoteControlGrantDto = {
+      controller_device_id: PERSONAL_IPHONE_PEER.device_id,
+      granted_scopes: ["work_safe"],
+      granted_at_ms: 1_700_000_060_000,
+      label: "Alex's iPhone",
+    };
+    grantsState = {
+      grants: [grant],
+      eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, grant)],
+    };
+    listGrantsOverride = null;
+
+    await act(async () => {
+      retryBtn!.click();
+    });
+
+    expect(document.querySelector('[data-testid="remote-phone-unavailable"]')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("1 authorized");
+    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain(
+      "Authorized · 1 scope",
+    );
+  });
+
+  test("M2: subsequent refresh failure after verified load preserves verified grants marked stale/unverified + Retry", async () => {
+    const grant: RemoteControlGrantDto = {
+      controller_device_id: PERSONAL_IPHONE_PEER.device_id,
+      granted_scopes: ["startup", "work_safe"],
+      granted_at_ms: 1_700_000_070_000,
+      label: "Alex's iPhone",
+    };
+    grantsState = {
+      grants: [grant],
+      eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, grant)],
+    };
+
+    await mount(
+      <RemotePhoneControlsCard
+        personalPeers={[SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER]}
+      />,
+    );
+
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("1 authorized");
+    expect(document.querySelector('[data-testid="remote-phone-stale-banner"]')).toBeNull();
+
+    // Trigger a subsequent refresh failure
+    listGrantsOverride = async () => {
+      throw new Error("IPC transport reset");
+    };
+    const refreshBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh trusted phones"]',
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    const staleBanner = document.querySelector<HTMLElement>(
+      '[data-testid="remote-phone-stale-banner"]',
+    );
+    expect(staleBanner).not.toBeNull();
+    expect(staleBanner!.getAttribute("role")).toBe("alert");
+    expect(staleBanner!.textContent).toContain("unverified / stale");
+    expect(staleBanner!.textContent).toContain("IPC transport reset");
+
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("1 authorized · Unverified");
+    expect(document.querySelector('.remote-phone-list[data-stale="true"]')).not.toBeNull();
+
+    // Previously verified phone permissions remain visible and intact
+    const phoneCard = getCard(PERSONAL_IPHONE_PEER.device_id);
+    expect(phoneCard.textContent).toContain("Authorized · 2 scopes");
+    expect(getScopeCheckbox(PERSONAL_IPHONE_PEER.device_id, "startup").checked).toBe(true);
+    expect(getScopeCheckbox(PERSONAL_IPHONE_PEER.device_id, "work_safe").checked).toBe(true);
+
+    const retryBtn = [...staleBanner!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Retry",
+    );
+    expect(retryBtn).toBeDefined();
+
+    // Retrying after recovery clears stale markers
+    listGrantsOverride = null;
+    await act(async () => {
+      retryBtn!.click();
+    });
+
+    expect(document.querySelector('[data-testid="remote-phone-stale-banner"]')).toBeNull();
+    expect(document.querySelector('.remote-phone-list[data-stale="true"]')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("1 authorized");
+  });
+
+  test("M1/M2: slower older refresh resolving after a newer refresh fails cannot clear stale/unverified state or apply stale grants", async () => {
+    const grant: RemoteControlGrantDto = {
+      controller_device_id: PERSONAL_IPHONE_PEER.device_id,
+      granted_scopes: ["startup"],
+      granted_at_ms: 1_700_000_080_000,
+      label: "Alex's iPhone",
+    };
+    grantsState = {
+      grants: [grant],
+      eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, grant)],
+    };
+    const peers = [SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER];
+
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={0} />);
+    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Authorized · 1 scope");
+
+    const olderRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
+    const newerRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
+    let refreshAttempt = 0;
+    listGrantsOverride = () => {
+      refreshAttempt += 1;
+      return refreshAttempt === 1 ? olderRefresh.promise : newerRefresh.promise;
+    };
+
+    // Start slower older refresh (#1), then newer refresh (#2)
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={1} />);
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={2} />);
+
+    // Newer refresh (#2) fails first -> marks last verified state stale/unverified
+    await act(async () => {
+      newerRefresh.reject(new Error("Backend disconnected"));
+      await Promise.resolve();
+    });
+
+    const staleBanner = document.querySelector<HTMLElement>(
+      '[data-testid="remote-phone-stale-banner"]',
+    );
+    expect(staleBanner).not.toBeNull();
+    expect(staleBanner!.textContent).toContain("Backend disconnected");
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("1 authorized · Unverified");
+
+    // Slower older refresh (#1) resolves afterwards with stale unauthorized data
+    await act(async () => {
+      olderRefresh.resolve({
+        grants: [],
+        eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, null)],
+      });
+      await Promise.resolve();
+    });
+
+    // Older refresh MUST be ignored: stale banner, Retry, and last verified grant stay intact
+    const staleBannerAfter = document.querySelector<HTMLElement>(
+      '[data-testid="remote-phone-stale-banner"]',
+    );
+    expect(staleBannerAfter).not.toBeNull();
+    expect(staleBannerAfter!.textContent).toContain("Backend disconnected");
+    expect(
+      [...staleBannerAfter!.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === "Retry",
+      ),
+    ).toBeDefined();
+    expect(document.querySelector('.remote-phone-list[data-stale="true"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
+    ).toBe("1 authorized · Unverified");
+    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Authorized · 1 scope");
+  });
+
+  test("M3: SettingsModal remote-settings-changed preserves confirmed hotkey prefs when native get_hotkey_prefs fails", async () => {
+    const customHotkeys: HotkeyPrefsDto = {
+      ...DEFAULT_HOTKEYS,
+      preset: "plain_text_purist",
+      quick_shelf: "Alt+Shift+S",
+    };
+    const onHotkeyPrefsChange = mock(() => {});
+    const modalProps: SettingsModalProps = {
+      open: true,
+      initialTab: "transfers",
+      onClose: () => {},
+      status: makeStatus([SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER]),
+      appearance: { theme: "dark", accent: "indigo", density: "comfortable" },
+      changeAppearance: () => {},
+      spacesState: {
+        enabled: true,
+        active_scope: "work",
+        work_safe: true,
+        device_roles: {},
+        routing_rules: [],
+        auto_detect_app_space: true,
+        require_biometric_personal_unlock: false,
+      },
+      onSpacesStateChange: () => {},
+      hotkeyPrefs: customHotkeys,
+      onHotkeyPrefsChange,
+      onClipboardPolicyChange: () => {},
+      transfers: [],
+      plugins: [],
+      onRefreshPlugins: async () => {},
+      updateInfo: null,
+      updateProgress: null,
+      checkingUpdate: false,
+      installingUpdate: false,
+      onCheckUpdates: async () => {},
+      onInstallUpdate: async () => {},
+      onOpenPairDevice: () => {},
+      run: async (task) => {
+        await task();
+        return true;
+      },
+      notify: () => {},
+      removeUnpinned: () => {},
+    };
+
+    await mount(<SettingsModal {...modalProps} />);
+
+    getHotkeyOverride = async () => {
+      throw new Error("Native hotkey store busy");
+    };
+
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset" });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(getHotkeyCalls).toBe(1);
+    expect(onHotkeyPrefsChange).not.toHaveBeenCalled();
   });
 });

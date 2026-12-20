@@ -898,6 +898,8 @@ export default function App() {
     bare_digits_fast_paste: false,
     experimental_auto_pop: false,
   });
+  const spacesReadSeqRef = useRef(0);
+  const hotkeyReadSeqRef = useRef(0);
 
   // Detail Stage Interactive State
   const [ocrLensOpen, setOcrLensOpen] = useState(false);
@@ -1389,13 +1391,25 @@ export default function App() {
   }, [version, loadStatus, loadTransfers]);
 
   useEffect(() => {
+    let disposed = false;
+    const spacesSeq = ++spacesReadSeqRef.current;
+    const hotkeySeq = ++hotkeyReadSeqRef.current;
     void api.getSpacesState().then(st => {
+      if (disposed || spacesSeq !== spacesReadSeqRef.current) return;
       setSpacesState(st);
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
-    void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
-    void api.getPasteStackState().then(setPasteStack, () => {});
+    void api.getHotkeyPrefs().then(prefs => {
+      if (disposed || hotkeySeq !== hotkeyReadSeqRef.current) return;
+      setHotkeyPrefs(prefs);
+    }, () => {});
+    void api.getPasteStackState().then(stack => {
+      if (!disposed) setPasteStack(stack);
+    }, () => {});
     void refreshTeams();
+    return () => {
+      disposed = true;
+    };
   }, [refreshTeams]);
 
   useEffect(() => {
@@ -1540,6 +1554,7 @@ export default function App() {
 
   // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
+    let disposed = false;
     let refreshTimer = 0;
     const scheduleRefresh = () => {
       window.clearTimeout(refreshTimer);
@@ -1617,15 +1632,26 @@ export default function App() {
         focusMainItemRef.current(itemId);
       }),
       api.onSpacesChanged(st => {
+        if (disposed) return;
+        spacesReadSeqRef.current += 1;
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
       }),
       api.onRemoteSettingsChanged(() => {
+        if (disposed) return;
         scheduleRefresh();
-        void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
+        const hotkeySeq = ++hotkeyReadSeqRef.current;
+        void api.getHotkeyPrefs().then(prefs => {
+          if (!disposed && hotkeySeq === hotkeyReadSeqRef.current) {
+            setHotkeyPrefs(prefs);
+          }
+        }, () => {});
+        const spacesSeq = ++spacesReadSeqRef.current;
         void api.getSpacesState().then(st => {
-          setSpacesState(st);
-          if (st.work_safe) setActiveSpace("work");
+          if (!disposed && spacesSeq === spacesReadSeqRef.current) {
+            setSpacesState(st);
+            if (st.work_safe) setActiveSpace("work");
+          }
         }, () => {});
       }),
       api.onPasteStackChanged(nextStack => {
@@ -1647,6 +1673,7 @@ export default function App() {
     ];
     for (const l of stop) void l.catch(() => {});
     return () => {
+      disposed = true;
       window.clearTimeout(refreshTimer);
       for (const l of stop) void l.then(un => un(), () => {});
     };
@@ -1886,13 +1913,18 @@ export default function App() {
 
   const toggleWorkSafe = useCallback(async () => {
     if (!spacesState.enabled) return;
-    const next = await api.setWorkSafe(!spacesState.work_safe);
-    setSpacesState(next);
-    if (next.work_safe) {
-      setActiveSpace("work");
-      notify("Work Safe engaged", "Personal Space locked behind shield");
-    } else {
-      notify("Work Safe released", "Personal Space unlocked");
+    try {
+      const next = await api.setWorkSafe(!spacesState.work_safe);
+      spacesReadSeqRef.current += 1;
+      setSpacesState(next);
+      if (next.work_safe) {
+        setActiveSpace("work");
+        notify("Work Safe engaged", "Personal Space locked behind shield");
+      } else {
+        notify("Work Safe released", "Personal Space unlocked");
+      }
+    } catch (error) {
+      notify("Couldn't update Work Safe", String(error), { tone: "error" });
     }
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
@@ -4440,11 +4472,15 @@ export default function App() {
           changeAppearance={changeAppearance}
           spacesState={spacesState}
           onSpacesStateChange={next => {
+            spacesReadSeqRef.current += 1;
             setSpacesState(next);
             if (next.work_safe) setActiveSpace("work");
           }}
           hotkeyPrefs={hotkeyPrefs}
-          onHotkeyPrefsChange={setHotkeyPrefs}
+          onHotkeyPrefsChange={next => {
+            hotkeyReadSeqRef.current += 1;
+            setHotkeyPrefs(next);
+          }}
           onClipboardPolicyChange={saved => {
             // Invalidate any device poll started before the native save returned.
             statusRequest.current++;
