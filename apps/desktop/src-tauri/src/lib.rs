@@ -4754,14 +4754,20 @@ fn normalize_unix_path_str(raw: &str) -> String {
 
 #[allow(dead_code)]
 fn enclosing_macos_app_bundle_path(exe_path: &Path) -> Option<String> {
-    let raw = normalize_unix_path_str(&exe_path.to_string_lossy().replace('\\', "/"));
-    let parts: Vec<&str> = raw.split('/').collect();
-    for idx in (0..parts.len()).rev() {
-        let seg = parts[idx];
-        if seg.len() > 4 && seg[seg.len() - 4..].eq_ignore_ascii_case(".app") {
-            let joined = parts[..=idx].join("/");
-            if !joined.is_empty() {
-                return Some(joined);
+    let normalized = normalize_unix_path_str(&exe_path.to_string_lossy().replace('\\', "/"));
+    if normalized.is_empty() {
+        return None;
+    }
+    for ancestor in Path::new(&normalized).ancestors() {
+        let is_app = ancestor
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        let has_stem = ancestor.file_stem().is_some_and(|stem| !stem.is_empty());
+        if is_app && has_stem {
+            let bundle = normalize_unix_path_str(&ancestor.to_string_lossy().replace('\\', "/"));
+            if !bundle.is_empty() {
+                return Some(bundle);
             }
         }
     }
@@ -4769,105 +4775,403 @@ fn enclosing_macos_app_bundle_path(exe_path: &Path) -> Option<String> {
 }
 
 #[allow(dead_code)]
-fn xml_unescape(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn strip_xml_comments(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<!--".len()..];
+        let end = after_open.find("-->")?;
+        rest = &after_open[end + "-->".len()..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 #[allow(dead_code)]
-fn plist_value_after_key<'a>(content: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("<key>{key}</key>");
-    let pos = content.find(&needle)?;
-    Some(content[pos + needle.len()..].trim_start())
-}
-
-#[allow(dead_code)]
-fn plist_leading_bool(slice: &str) -> Option<bool> {
-    if slice.starts_with("<true/>") || slice.starts_with("<true />") {
-        Some(true)
-    } else if slice.starts_with("<false/>") || slice.starts_with("<false />") {
-        Some(false)
+fn decode_xml_numeric_entity(entity: &str) -> Option<char> {
+    let digits = entity.strip_prefix('#')?;
+    let code = if let Some(hex) = digits
+        .strip_prefix('x')
+        .or_else(|| digits.strip_prefix('X'))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
     } else {
+        if digits.is_empty() {
+            return None;
+        }
+        digits.parse::<u32>().ok()?
+    };
+    if code == 0 {
+        return None;
+    }
+    char::from_u32(code)
+}
+
+#[allow(dead_code)]
+fn xml_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => decode_xml_numeric_entity(entity),
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[allow(dead_code)]
+const MAX_PLIST_DEPTH: usize = 32;
+
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+enum PlistValue {
+    String(String),
+    Bool(bool),
+    Array(Vec<PlistValue>),
+    Dict(Vec<(String, PlistValue)>),
+    Other,
+}
+
+#[allow(dead_code)]
+struct PlistParser<'a> {
+    rest: &'a str,
+}
+
+#[allow(dead_code)]
+impl<'a> PlistParser<'a> {
+    fn skip_ws(&mut self) {
+        self.rest = self.rest.trim_start();
+    }
+
+    fn skip_prolog(&mut self) -> Option<()> {
+        self.rest = self.rest.strip_prefix('\u{feff}').unwrap_or(self.rest);
+        loop {
+            self.skip_ws();
+            if let Some(after_pi) = self.rest.strip_prefix("<?") {
+                let end = after_pi.find("?>")?;
+                self.rest = &after_pi[end + "?>".len()..];
+            } else if let Some(after_dt) = self.rest.strip_prefix("<!DOCTYPE") {
+                if !after_dt.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    return None;
+                }
+                self.skip_doctype()?;
+            } else {
+                break;
+            }
+        }
+        Some(())
+    }
+
+    fn skip_doctype(&mut self) -> Option<()> {
+        let mut quote: Option<char> = None;
+        let mut bracket_depth: usize = 0;
+        for (idx, ch) in self.rest.char_indices() {
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '>' if bracket_depth == 0 => {
+                    self.rest = &self.rest[idx + 1..];
+                    return Some(());
+                }
+                _ => {}
+            }
+        }
         None
+    }
+
+    fn read_open_tag(&mut self) -> Option<(&'a str, bool)> {
+        self.skip_ws();
+        let rest = self.rest.strip_prefix('<')?;
+        if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') {
+            return None;
+        }
+        let mut quote: Option<char> = None;
+        let mut end_idx: Option<usize> = None;
+        for (idx, ch) in rest.char_indices() {
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '<' => return None,
+                '>' => {
+                    end_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let end_idx = end_idx?;
+        let inside = &rest[..end_idx];
+        let (body, self_closing) = match inside.trim_end().strip_suffix('/') {
+            Some(stripped) => (stripped, true),
+            None => (inside, false),
+        };
+        let name_end = body
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(body.len());
+        let name = &body[..name_end];
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+        {
+            return None;
+        }
+        self.rest = &rest[end_idx + 1..];
+        Some((name, self_closing))
+    }
+
+    fn expect_close_tag(&mut self, expected: &str) -> Option<()> {
+        self.skip_ws();
+        let rest = self.rest.strip_prefix("</")?;
+        let end_idx = rest.find('>')?;
+        if rest[..end_idx].trim() != expected {
+            return None;
+        }
+        self.rest = &rest[end_idx + 1..];
+        Some(())
+    }
+
+    fn read_text_until_close_tag(&mut self, tag: &str) -> Option<String> {
+        let lt_idx = self.rest.find('<')?;
+        let text = &self.rest[..lt_idx];
+        self.rest = &self.rest[lt_idx..];
+        self.expect_close_tag(tag)?;
+        Some(xml_unescape(text))
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<PlistValue> {
+        if depth > MAX_PLIST_DEPTH {
+            return None;
+        }
+        let (tag, self_closing) = self.read_open_tag()?;
+        match tag {
+            "true" => {
+                if !self_closing {
+                    self.expect_close_tag("true")?;
+                }
+                Some(PlistValue::Bool(true))
+            }
+            "false" => {
+                if !self_closing {
+                    self.expect_close_tag("false")?;
+                }
+                Some(PlistValue::Bool(false))
+            }
+            "string" => {
+                if self_closing {
+                    Some(PlistValue::String(String::new()))
+                } else {
+                    Some(PlistValue::String(self.read_text_until_close_tag("string")?))
+                }
+            }
+            "integer" | "real" | "date" | "data" => {
+                if !self_closing {
+                    let _ = self.read_text_until_close_tag(tag)?;
+                }
+                Some(PlistValue::Other)
+            }
+            "array" => {
+                if self_closing {
+                    return Some(PlistValue::Array(Vec::new()));
+                }
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.rest.starts_with("</") {
+                        self.expect_close_tag("array")?;
+                        return Some(PlistValue::Array(items));
+                    }
+                    items.push(self.parse_value(depth + 1)?);
+                }
+            }
+            "dict" => {
+                if self_closing {
+                    return Some(PlistValue::Dict(Vec::new()));
+                }
+                let mut entries = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.rest.starts_with("</") {
+                        self.expect_close_tag("dict")?;
+                        return Some(PlistValue::Dict(entries));
+                    }
+                    let (key_tag, key_self_closing) = self.read_open_tag()?;
+                    if key_tag != "key" {
+                        return None;
+                    }
+                    let key = if key_self_closing {
+                        String::new()
+                    } else {
+                        self.read_text_until_close_tag("key")?
+                    };
+                    let value = self.parse_value(depth + 1)?;
+                    entries.push((key, value));
+                }
+            }
+            _ => None,
+        }
     }
 }
 
 #[allow(dead_code)]
-fn plist_leading_string(slice: &str) -> Option<String> {
-    let rest = slice.strip_prefix("<string>")?;
-    let end = rest.find("</string>")?;
-    Some(xml_unescape(&rest[..end]))
+fn parse_plist_root_dict(content: &str) -> Option<Vec<(String, PlistValue)>> {
+    let stripped = strip_xml_comments(content)?;
+    let mut parser = PlistParser { rest: &stripped };
+    parser.skip_prolog()?;
+    let (root_tag, root_self_closing) = parser.read_open_tag()?;
+    if root_tag != "plist" || root_self_closing {
+        return None;
+    }
+    let root_val = parser.parse_value(0)?;
+    parser.expect_close_tag("plist")?;
+    parser.skip_ws();
+    if !parser.rest.is_empty() {
+        return None;
+    }
+    match root_val {
+        PlistValue::Dict(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn plist_dict_get<'a>(entries: &'a [(String, PlistValue)], key: &str) -> Option<&'a PlistValue> {
+    entries
+        .iter()
+        .rev()
+        .find_map(|(k, v)| (k == key).then_some(v))
+}
+
+#[allow(dead_code)]
+fn plist_string_array(value: &PlistValue) -> Option<Vec<&str>> {
+    let PlistValue::Array(items) = value else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let PlistValue::String(s) = item else {
+            return None;
+        };
+        out.push(s.as_str());
+    }
+    Some(out)
+}
+
+#[allow(dead_code)]
+fn macos_open_targets_bundle(args: &[&str], bundle_path: &str) -> bool {
+    let open_opts = match args.iter().position(|&arg| arg == "--args") {
+        Some(idx) => &args[..idx],
+        None => args,
+    };
+    open_opts
+        .windows(2)
+        .any(|pair| pair[0] == "-a" && normalize_unix_path_str(pair[1]) == bundle_path)
 }
 
 /// Validates a macOS `com.unisync.desktop.plist` LaunchAgent file's contents against `expected_exe`.
 #[allow(dead_code)]
 fn validate_macos_launch_agent_plist(content: &str, expected_exe: &Path) -> bool {
-    let trimmed = content.trim();
-    if trimmed.is_empty()
-        || !trimmed.contains("<plist")
-        || !trimmed.contains("<dict>")
-        || !trimmed.contains("</plist>")
-    {
-        return false;
-    }
-    if plist_value_after_key(trimmed, "Disabled").and_then(plist_leading_bool) == Some(true) {
-        return false;
-    }
-    if plist_value_after_key(trimmed, "Label")
-        .and_then(plist_leading_string)
-        .as_deref()
-        != Some("com.unisync.desktop")
-    {
-        return false;
-    }
-    if plist_value_after_key(trimmed, "RunAtLoad").and_then(plist_leading_bool) != Some(true) {
-        return false;
-    }
-
-    let Some(after_args_key) = plist_value_after_key(trimmed, "ProgramArguments") else {
-        return false;
-    };
-    let Some(array_body) = after_args_key.strip_prefix("<array>") else {
-        return false;
-    };
-    let Some(array_end) = array_body.find("</array>") else {
-        return false;
-    };
-    let mut cursor = &array_body[..array_end];
-    let mut program_args = Vec::new();
-    while let Some(start) = cursor.find("<string>") {
-        let rest = &cursor[start + "<string>".len()..];
-        let Some(end) = rest.find("</string>") else {
-            return false;
-        };
-        program_args.push(xml_unescape(&rest[..end]));
-        cursor = &rest[end + "</string>".len()..];
-    }
-    let Some(first) = program_args.first() else {
-        return false;
-    };
-
     let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy().replace('\\', "/"));
     if expected_norm.is_empty() {
         return false;
     }
-    if normalize_unix_path_str(first) == expected_norm {
+
+    let Some(dict) = parse_plist_root_dict(content) else {
+        return false;
+    };
+
+    if matches!(
+        plist_dict_get(&dict, "Disabled"),
+        Some(PlistValue::Bool(true))
+    ) {
+        return false;
+    }
+    if !matches!(
+        plist_dict_get(&dict, "Label"),
+        Some(PlistValue::String(label)) if label == "com.unisync.desktop"
+    ) {
+        return false;
+    }
+    if !matches!(
+        plist_dict_get(&dict, "RunAtLoad"),
+        Some(PlistValue::Bool(true))
+    ) {
+        return false;
+    }
+
+    let program = match plist_dict_get(&dict, "Program") {
+        Some(PlistValue::String(prog)) => Some(prog.as_str()),
+        Some(_) => return false,
+        None => None,
+    };
+    let program_args = match plist_dict_get(&dict, "ProgramArguments") {
+        Some(val) => match plist_string_array(val) {
+            Some(args) => Some(args),
+            None => return false,
+        },
+        None => None,
+    };
+
+    let (exe, open_tail_args): (&str, &[&str]) = if let Some(prog) = program {
+        let tail = program_args
+            .as_deref()
+            .and_then(|args| args.get(1..))
+            .unwrap_or(&[]);
+        (prog, tail)
+    } else if let Some(args) = program_args.as_deref() {
+        let Some((first, tail)) = args.split_first() else {
+            return false;
+        };
+        (*first, tail)
+    } else {
+        return false;
+    };
+
+    if normalize_unix_path_str(exe) == expected_norm {
         return true;
     }
 
-    if let Some(bundle_path) = enclosing_macos_app_bundle_path(expected_exe) {
-        let is_open = first == "/usr/bin/open" || first == "open";
-        if is_open {
-            for pair in program_args.windows(2) {
-                if pair[0] == "-a" && normalize_unix_path_str(&pair[1]) == bundle_path {
-                    return true;
-                }
-            }
-        }
+    if (exe == "/usr/bin/open" || exe == "open")
+        && enclosing_macos_app_bundle_path(expected_exe)
+            .is_some_and(|bundle_path| macos_open_targets_bundle(open_tail_args, &bundle_path))
+    {
+        return true;
     }
+
     false
 }
 
@@ -8165,5 +8469,322 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn md_macos_plist_validator_strips_comments_parses_structurally_and_handles_unicode_and_entities()
+    {
+        let bin_exe = Path::new("/usr/local/bin/unisync-desktop");
+
+        // 1. XML comments: obsolete executable in ProgramArguments while current exe appears in a comment -> false.
+        let commented_current_exe_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.unisync.desktop</string>
+    <!-- <key>ProgramArguments</key><array><string>/usr/local/bin/unisync-desktop</string></array> -->
+    <key>ProgramArguments</key>
+    <array>
+        <!-- <string>/usr/local/bin/unisync-desktop</string> -->
+        <string>/opt/old/unisync-desktop</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#;
+        assert!(!validate_macos_launch_agent_plist(
+            commented_current_exe_plist,
+            bin_exe
+        ));
+
+        // Unclosed XML comments (including `<!-->` and `<!--->`) -> false without panicking.
+        for unclosed in [
+            r#"<plist version="1.0"><dict>
+                <!-- unclosed comment
+                <key>Label</key><string>com.unisync.desktop</string>
+                <key>Program</key><string>/usr/local/bin/unisync-desktop</string>
+                <key>RunAtLoad</key><true/>
+            </dict></plist>"#,
+            r#"<plist version="1.0"><dict>
+                <key>Label</key><string>com.unisync.desktop</string>
+                <key>Program</key><string>/usr/local/bin/unisync-desktop</string>
+                <key>RunAtLoad</key><true/>
+                <!-- trailing unclosed 日本語
+            </dict></plist>"#,
+            r#"<plist version="1.0"><dict><!--><key>Label</key><string>com.unisync.desktop</string><key>Program</key><string>/usr/local/bin/unisync-desktop</string><key>RunAtLoad</key><true/></dict></plist>"#,
+            r#"<plist version="1.0"><dict><!---><key>Label</key><string>com.unisync.desktop</string><key>Program</key><string>/usr/local/bin/unisync-desktop</string><key>RunAtLoad</key><true/></dict></plist>"#,
+        ] {
+            assert!(!validate_macos_launch_agent_plist(unclosed, bin_exe));
+        }
+
+        // Commented-out Disabled=true and commented-out obsolete ProgramArguments do NOT invalidate a valid plist.
+        let valid_with_comments = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.unisync.desktop</string>
+    <!-- <key>Disabled</key><true/> -->
+    <!-- <key>ProgramArguments</key><array><string>/opt/obsolete/unisync</string></array> -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/unisync-desktop</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            valid_with_comments,
+            bin_exe
+        ));
+
+        // Nested dict keys and unrelated string elements must NOT spoof top-level Program/Disabled/ProgramArguments.
+        let spoofed_nested_plist = r#"<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>StandardOutPath</key><string>/usr/local/bin/unisync-desktop</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>Program</key><string>/usr/local/bin/unisync-desktop</string>
+        <key>Disabled</key><true/>
+    </dict>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/obsolete/unisync-desktop</string>
+        <string>/usr/local/bin/unisync-desktop</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(!validate_macos_launch_agent_plist(
+            spoofed_nested_plist,
+            bin_exe
+        ));
+
+        let nested_disabled_valid_top_level = r#"<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>Disabled</key><true/>
+    </dict>
+    <key>Program</key><string>/usr/local/bin/unisync-desktop</string>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            nested_disabled_valid_top_level,
+            bin_exe
+        ));
+
+        // 2. `<key>Program</key><string>...</string>` valid and obsolete cases.
+        let valid_program_key = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>Program</key><string>/usr/local/bin/unisync-desktop</string>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            valid_program_key,
+            bin_exe
+        ));
+
+        let obsolete_program_key = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>Program</key><string>/opt/obsolete/unisync-desktop</string>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(!validate_macos_launch_agent_plist(
+            obsolete_program_key,
+            bin_exe
+        ));
+
+        // When both Program and ProgramArguments exist, launchd executes Program, not ProgramArguments[0].
+        let obsolete_program_with_current_argv = r#"<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>Program</key><string>/opt/obsolete/unisync-desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/unisync-desktop</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(!validate_macos_launch_agent_plist(
+            obsolete_program_with_current_argv,
+            bin_exe
+        ));
+
+        // Program=/usr/bin/open + ProgramArguments with -a bundle works, and args after `--args` cannot spoof `-a`.
+        let mac_bundle_exe = Path::new("/Applications/UniSync.app/Contents/MacOS/UniSync");
+        let valid_program_open = r#"<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>Program</key><string>/usr/bin/open</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-g</string>
+        <string>-a</string>
+        <string>/Applications/UniSync.app</string>
+        <string>--args</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            valid_program_open,
+            mac_bundle_exe
+        ));
+
+        let spoofed_after_args_open = r#"<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-a</string>
+        <string>/Applications/OldUniSync.app</string>
+        <string>--args</string>
+        <string>-a</string>
+        <string>/Applications/UniSync.app</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(!validate_macos_launch_agent_plist(
+            spoofed_after_args_open,
+            mac_bundle_exe
+        ));
+
+        // 3. Unicode path components in valid and invalid `.app` bundle paths (no panics!).
+        let jp_bundle_exe = Path::new("/Applications/ÜniSync/日本語.app/Contents/MacOS/unisync");
+        assert_eq!(
+            enclosing_macos_app_bundle_path(jp_bundle_exe).as_deref(),
+            Some("/Applications/ÜniSync/日本語.app")
+        );
+        assert_eq!(
+            enclosing_macos_app_bundle_path(Path::new(
+                r"\Applications\ÜniSync\日本語.app\Contents\MacOS\unisync"
+            ))
+            .as_deref(),
+            Some("/Applications/ÜniSync/日本語.app")
+        );
+        let cafe_bundle_exe = Path::new("/Users/café/UniSync.app/Contents/MacOS/UniSync");
+        assert_eq!(
+            enclosing_macos_app_bundle_path(cafe_bundle_exe).as_deref(),
+            Some("/Users/café/UniSync.app")
+        );
+        assert_eq!(
+            enclosing_macos_app_bundle_path(Path::new(
+                "/Users/café/日本語.APP/Contents/MacOS/unisync"
+            ))
+            .as_deref(),
+            Some("/Users/café/日本語.APP")
+        );
+        // Short multi-byte segments, non-.app Unicode paths, and dotfile `.app` must return None without panicking.
+        for non_bundle in [
+            Path::new("/éx/bin"),
+            Path::new("/ééx/bin"),
+            Path::new("/日本語/bin"),
+            Path::new("/aéaé/bin"),
+            Path::new("/Applications/.app/Contents/MacOS/unisync"),
+        ] {
+            assert_eq!(enclosing_macos_app_bundle_path(non_bundle), None);
+        }
+
+        let jp_open_plist = r#"<plist version="1.0"><dict>
+            <key>Label</key><string>com.unisync.desktop</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>/usr/bin/open</string>
+                <string>-a</string>
+                <string>/Applications/ÜniSync/日本語.app</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+        </dict></plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            jp_open_plist,
+            jp_bundle_exe
+        ));
+        assert!(!validate_macos_launch_agent_plist(
+            jp_open_plist,
+            cafe_bundle_exe
+        ));
+
+        let short_unicode_exe = Path::new("/éx/bin");
+        let short_unicode_plist = r#"<plist version="1.0"><dict>
+            <key>Label</key><string>com.unisync.desktop</string>
+            <key>Program</key><string>/éx/bin</string>
+            <key>RunAtLoad</key><true/>
+        </dict></plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            short_unicode_plist,
+            short_unicode_exe
+        ));
+        assert!(!validate_macos_launch_agent_plist(
+            short_unicode_plist,
+            Path::new("/日本語/bin")
+        ));
+
+        // 4. Single-pass XML entity unescaping and entities in valid executable paths.
+        assert_eq!(xml_unescape("&amp;lt;"), "&lt;");
+        assert_eq!(xml_unescape("&amp;amp;"), "&amp;");
+        assert_eq!(
+            xml_unescape("AT&amp;T &apos;UniSync&apos; &lt;v1&gt; &quot;app&quot;"),
+            "AT&T 'UniSync' <v1> \"app\""
+        );
+
+        let entity_bundle_exe =
+            Path::new("/Applications/AT&T's UniSync.app/Contents/MacOS/UniSync");
+        let entity_open_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-g</string>
+        <string>-a</string>
+        <string>/Applications/AT&amp;T&apos;s UniSync.app</string>
+        <string>--args</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            entity_open_plist,
+            entity_bundle_exe
+        ));
+
+        let entity_program_exe = Path::new("/opt/AT&T's Tools/UniSync &lt;bin&gt;/unisync");
+        let entity_program_plist = r#"<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>Program</key>
+    <string>/opt/AT&amp;T&apos;s Tools/UniSync &amp;lt;bin&amp;gt;/unisync</string>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>"#;
+        assert!(validate_macos_launch_agent_plist(
+            entity_program_plist,
+            entity_program_exe
+        ));
+        // Must NOT double-unescape `&amp;lt;` into `<`.
+        assert!(!validate_macos_launch_agent_plist(
+            entity_program_plist,
+            Path::new("/opt/AT&T's Tools/UniSync <bin>/unisync")
+        ));
     }
 }

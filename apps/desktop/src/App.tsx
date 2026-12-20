@@ -899,7 +899,10 @@ export default function App() {
     experimental_auto_pop: false,
   });
   const spacesReadSeqRef = useRef(0);
-  const hotkeyReadSeqRef = useRef(0);
+  const hotkeySeqRef = useRef(0);
+  const hotkeyAppliedSeqRef = useRef(0);
+  const pendingHotkeyReadSeqsRef = useRef(new Set<number>());
+  const pendingHotkeySaveSeqsRef = useRef(new Set<number>());
   const appMountedRef = useRef(true);
 
   useEffect(() => {
@@ -910,19 +913,59 @@ export default function App() {
   }, []);
 
   const refreshHotkeyPrefs = useCallback((isDisposed?: () => boolean) => {
-    const hotkeySeq = ++hotkeyReadSeqRef.current;
+    const seq = ++hotkeySeqRef.current;
+    pendingHotkeyReadSeqsRef.current.add(seq);
     return api.getHotkeyPrefs().then(
       prefs => {
-        if (!isDisposed?.() && appMountedRef.current && hotkeySeq === hotkeyReadSeqRef.current) {
+        pendingHotkeyReadSeqsRef.current.delete(seq);
+        if (!isDisposed?.() && appMountedRef.current && seq === hotkeySeqRef.current) {
+          hotkeyAppliedSeqRef.current = seq;
           setHotkeyPrefs(prefs);
         }
       },
-      () => {},
+      () => {
+        pendingHotkeyReadSeqsRef.current.delete(seq);
+      },
     );
   }, []);
 
+  const saveHotkeyPrefs = useCallback(
+    async (next: HotkeyPrefsDto): Promise<boolean> => {
+      const saveSeq = ++hotkeySeqRef.current;
+      pendingHotkeySaveSeqsRef.current.add(saveSeq);
+      try {
+        const saved = await api.setHotkeyPrefs(next);
+        pendingHotkeySaveSeqsRef.current.delete(saveSeq);
+        if (!appMountedRef.current) return false;
+        if (hotkeySeqRef.current === saveSeq) {
+          hotkeyAppliedSeqRef.current = saveSeq;
+          setHotkeyPrefs(saved);
+          return true;
+        }
+        // A newer remote event, read, or save started after saveSeq:
+        // Never apply the stale local ack and never invalidate pending newer reads.
+        // If the latest sequence was neither already applied nor currently pending,
+        // issue a fresh authoritative read so UI converges to backend state.
+        const latestSeq = hotkeySeqRef.current;
+        const latestAlreadyApplied = hotkeyAppliedSeqRef.current >= latestSeq;
+        const latestPending =
+          pendingHotkeyReadSeqsRef.current.has(latestSeq) ||
+          pendingHotkeySaveSeqsRef.current.has(latestSeq);
+        if (!latestAlreadyApplied && !latestPending) {
+          void refreshHotkeyPrefs();
+        }
+        return false;
+      } catch (err) {
+        pendingHotkeySaveSeqsRef.current.delete(saveSeq);
+        throw err;
+      }
+    },
+    [refreshHotkeyPrefs],
+  );
+
   const handleHotkeyPrefsChange = useCallback((next: HotkeyPrefsDto) => {
-    hotkeyReadSeqRef.current += 1;
+    const seq = ++hotkeySeqRef.current;
+    hotkeyAppliedSeqRef.current = seq;
     setHotkeyPrefs(next);
   }, []);
 
@@ -4494,6 +4537,7 @@ export default function App() {
           }}
           hotkeyPrefs={hotkeyPrefs}
           onHotkeyPrefsChange={handleHotkeyPrefsChange}
+          onSaveHotkeyPrefs={saveHotkeyPrefs}
           hotkeySyncManagedByHost
           onClipboardPolicyChange={saved => {
             // Invalidate any device poll started before the native save returned.

@@ -761,6 +761,8 @@ export interface SettingsModalProps {
   onSpacesStateChange: (next: SpacesStateDto) => void;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
+  /** Optional host-sequenced hotkey save handler shared with host reads. */
+  onSaveHotkeyPrefs?: (next: HotkeyPrefsDto) => Promise<boolean>;
   /** True when the host (App) already owns sequenced remote-settings-changed hotkey sync. */
   hotkeySyncManagedByHost?: boolean;
   onClipboardPolicyChange: (next: ClipboardDownloadPolicyState) => void;
@@ -839,6 +841,7 @@ export function SettingsModal({
   onSpacesStateChange,
   hotkeyPrefs,
   onHotkeyPrefsChange,
+  onSaveHotkeyPrefs,
   hotkeySyncManagedByHost = false,
   onClipboardPolicyChange,
   transfers,
@@ -870,8 +873,11 @@ export function SettingsModal({
   const [hotkeySaving, setHotkeySaving] = useState(false);
   const [hotkeyError, setHotkeyError] = useState("");
   const hotkeyMountedRef = useRef(true);
-  const hotkeyReadSeqRef = useRef(0);
   const hotkeySavingRef = useRef(false);
+  // Standalone fallback sequencing when SettingsModal is rendered directly without a host (App)
+  const standaloneHotkeySeqRef = useRef(0);
+  const standaloneHotkeyAppliedSeqRef = useRef(0);
+  const standalonePendingHotkeyReadSeqsRef = useRef(new Set<number>());
 
   useEffect(() => {
     hotkeyMountedRef.current = true;
@@ -883,6 +889,29 @@ export function SettingsModal({
   useEffect(() => {
     setHotkeyError("");
   }, [isOpen, hotkeyPrefs]);
+
+  const refreshStandaloneHotkeyPrefs = useCallback(
+    (isAlive?: () => boolean) => {
+      const seq = ++standaloneHotkeySeqRef.current;
+      standalonePendingHotkeyReadSeqsRef.current.add(seq);
+      return api.getHotkeyPrefs().then(
+        prefs => {
+          standalonePendingHotkeyReadSeqsRef.current.delete(seq);
+          if (
+            (isAlive ? isAlive() : hotkeyMountedRef.current) &&
+            seq === standaloneHotkeySeqRef.current
+          ) {
+            standaloneHotkeyAppliedSeqRef.current = seq;
+            onHotkeyPrefsChange?.(prefs);
+          }
+        },
+        () => {
+          standalonePendingHotkeyReadSeqsRef.current.delete(seq);
+        },
+      );
+    },
+    [onHotkeyPrefsChange],
+  );
 
   const saveHotkeyPrefs = useCallback(
     async (
@@ -898,13 +927,30 @@ export function SettingsModal({
       setHotkeySaving(true);
       setHotkeyError("");
       try {
-        const saved = await api.setHotkeyPrefs(next);
-        hotkeyReadSeqRef.current += 1;
-        onHotkeyPrefsChange(saved);
-        if (messages.successTitle) {
+        let applied: boolean;
+        if (onSaveHotkeyPrefs) {
+          applied = await onSaveHotkeyPrefs(next);
+        } else {
+          const saveSeq = ++standaloneHotkeySeqRef.current;
+          const saved = await api.setHotkeyPrefs(next);
+          if (standaloneHotkeySeqRef.current === saveSeq) {
+            standaloneHotkeyAppliedSeqRef.current = saveSeq;
+            onHotkeyPrefsChange(saved);
+            applied = true;
+          } else {
+            applied = false;
+            const latestSeq = standaloneHotkeySeqRef.current;
+            const latestAlreadyApplied = standaloneHotkeyAppliedSeqRef.current >= latestSeq;
+            const latestPending = standalonePendingHotkeyReadSeqsRef.current.has(latestSeq);
+            if (!hotkeySyncManagedByHost && !latestAlreadyApplied && !latestPending) {
+              void refreshStandaloneHotkeyPrefs();
+            }
+          }
+        }
+        if (applied && messages.successTitle) {
           notify(messages.successTitle, messages.successDetail);
         }
-        return true;
+        return applied;
       } catch (err) {
         const detail = String(err);
         if (hotkeyMountedRef.current) {
@@ -919,7 +965,7 @@ export function SettingsModal({
         }
       }
     },
-    [onHotkeyPrefsChange, notify],
+    [onSaveHotkeyPrefs, onHotkeyPrefsChange, hotkeySyncManagedByHost, refreshStandaloneHotkeyPrefs, notify],
   );
 
   // Spaces rule creator
@@ -1025,21 +1071,13 @@ export function SettingsModal({
       if (!alive) return;
       setRemoteControlsRefreshKey(k => k + 1);
       if (hotkeySyncManagedByHost) return;
-      const hotkeySeq = ++hotkeyReadSeqRef.current;
-      void api.getHotkeyPrefs().then(
-        prefs => {
-          if (alive && hotkeySeq === hotkeyReadSeqRef.current) {
-            onHotkeyPrefsChange?.(prefs);
-          }
-        },
-        () => {},
-      );
+      void refreshStandaloneHotkeyPrefs(() => alive);
     });
     return () => {
       alive = false;
       void unlistenPromise.then(unlisten => unlisten(), () => {});
     };
-  }, [isOpen, onHotkeyPrefsChange, hotkeySyncManagedByHost]);
+  }, [isOpen, hotkeySyncManagedByHost, refreshStandaloneHotkeyPrefs]);
 
   if (!isOpen) return null;
 
