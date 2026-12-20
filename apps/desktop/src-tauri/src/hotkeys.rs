@@ -54,6 +54,35 @@ pub enum HotkeyPresetId {
     StackOnly,
 }
 
+impl HotkeyPresetId {
+    /// All supported curated hotkey presets in canonical advertisement order.
+    pub const ALL: &'static [Self] = &[Self::Standard, Self::PlainTextPurist, Self::StackOnly];
+
+    /// Canonical snake_case preset ID matching serde wire representation and remote-control snapshots.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::PlainTextPurist => "plain_text_purist",
+            Self::StackOnly => "stack_only",
+        }
+    }
+
+    /// Strictly parses a canonical snake_case preset ID (rejecting unknown names, whitespace, and control chars).
+    pub fn parse_id(raw: &str) -> Option<Self> {
+        match raw {
+            "standard" => Some(Self::Standard),
+            "plain_text_purist" => Some(Self::PlainTextPurist),
+            "stack_only" => Some(Self::StackOnly),
+            _ => None,
+        }
+    }
+
+    /// Returns the bounded, unique, UTF-8 preset IDs advertised to remote controllers.
+    pub fn available_ids() -> Vec<String> {
+        Self::ALL.iter().map(|id| id.as_str().to_string()).collect()
+    }
+}
+
 /// Distinct global shortcut actions managed by UniSync Aether v5.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -789,5 +818,42 @@ mod tests {
 
         let decoded: HotkeyPrefs = serde_json::from_str(&json).expect("deserialize HotkeyPrefs");
         assert_eq!(decoded, prefs);
+    }
+
+    #[test]
+    fn hotkey_preset_id_advertisement_is_canonical_unique_and_strict() {
+        let ids = HotkeyPresetId::available_ids();
+        assert_eq!(ids, vec!["standard", "plain_text_purist", "stack_only"]);
+        assert!(ids.len() <= 64);
+
+        for (idx, id) in ids.iter().enumerate() {
+            assert!((1..=128).contains(&id.len()));
+            assert!(!id.trim().is_empty());
+            assert!(!id.chars().any(char::is_control));
+            assert!(!ids[..idx].contains(id));
+
+            let parsed = HotkeyPresetId::parse_id(id).expect("parse advertised id");
+            assert_eq!(parsed.as_str(), id);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("serialize preset"),
+                format!("\"{id}\"")
+            );
+        }
+
+        for invalid in [
+            "",
+            " ",
+            "Standard",
+            " standard",
+            "standard ",
+            "standard\n",
+            "standard\0",
+            "unknown_preset",
+        ] {
+            assert!(
+                HotkeyPresetId::parse_id(invalid).is_none(),
+                "must reject invalid preset id {invalid:?}"
+            );
+        }
     }
 }

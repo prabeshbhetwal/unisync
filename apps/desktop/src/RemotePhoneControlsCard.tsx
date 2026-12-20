@@ -1,0 +1,690 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, getDeviceTint, getDeviceTintSlot } from "./api";
+import { timeAgo } from "./clips";
+import {
+  LockIcon,
+  PlatformIcon,
+  RefreshIcon,
+  ShieldCheckIcon,
+  ShieldKeyholeIcon,
+  SmartphoneIcon,
+} from "./icons";
+import type {
+  EligibleRemoteControllerDto,
+  PeerDto,
+  RemoteControlGrantDto,
+  RemoteControlScope,
+} from "./types";
+
+export const REMOTE_CONTROLS_SECURITY_NOTICE =
+  "Pairing for clipboard sync alone grants zero remote control. Team-only peers are excluded. OS permissions, MCP server auth, script plugins, and save folders always require local approval on this computer.";
+
+export const REMOTE_CONTROL_SCOPE_OPTIONS: readonly {
+  scope: RemoteControlScope;
+  label: string;
+  description: string;
+}[] = [
+  {
+    scope: "startup",
+    label: "Startup",
+    description: "Toggle launch at login on this computer",
+  },
+  {
+    scope: "hotkeys",
+    label: "Hotkey presets",
+    description: "Switch between advertised global hotkey presets",
+  },
+  {
+    scope: "work_safe",
+    label: "Work Safe",
+    description: "Toggle Work Safe screen-share lock",
+  },
+  {
+    scope: "sync_policy",
+    label: "Sync policy",
+    description: "Adjust automatic clipboard sync and incoming download rule",
+  },
+  {
+    scope: "diagnostics_read",
+    label: "Read-only diagnostics",
+    description: "Inspect display session and local-only status indicators",
+  },
+] as const;
+
+const VALID_SCOPES = new Set<RemoteControlScope>(
+  REMOTE_CONTROL_SCOPE_OPTIONS.map((option) => option.scope),
+);
+
+const SCOPE_LABELS_BY_ID: Record<RemoteControlScope, string> = {
+  startup: "Startup",
+  hotkeys: "Hotkey presets",
+  work_safe: "Work Safe",
+  sync_policy: "Sync policy",
+  diagnostics_read: "Read-only diagnostics",
+};
+
+const MAX_LABEL_UTF8_BYTES = 128;
+
+export function isEligibleMobilePlatform(platform: string): boolean {
+  return /^(android|ios)$/i.test((platform || "").trim());
+}
+
+export function formatMobilePlatformLabel(platform: string): string {
+  const norm = (platform || "").trim().toLowerCase();
+  if (norm === "ios") return "iOS";
+  if (norm === "android") return "Android";
+  return platform;
+}
+
+export function normalizeRemoteControlScopes(
+  scopes: readonly string[] | null | undefined,
+): RemoteControlScope[] {
+  if (!scopes || scopes.length === 0) return [];
+  const selected = new Set<RemoteControlScope>();
+  for (const scope of scopes) {
+    if (VALID_SCOPES.has(scope as RemoteControlScope)) {
+      selected.add(scope as RemoteControlScope);
+    }
+  }
+  return REMOTE_CONTROL_SCOPE_OPTIONS.filter((opt) => selected.has(opt.scope)).map(
+    (opt) => opt.scope,
+  );
+}
+
+/**
+ * Trims, strips ASCII/C1 control characters, and caps to <= 128 UTF-8 bytes
+ * without splitting multi-byte characters.
+ */
+export function sanitizeRemoteControlLabel(raw: string, fallback = "Phone"): string {
+  const cleaned = (raw || "").replace(/[\u0000-\u001F\u007F-\u009F]/g, "").trim();
+  const candidate = cleaned || fallback;
+  const encoder = new TextEncoder();
+  if (encoder.encode(candidate).length <= MAX_LABEL_UTF8_BYTES) {
+    return candidate;
+  }
+  let out = "";
+  let byteLen = 0;
+  for (const ch of candidate) {
+    const chBytes = encoder.encode(ch).length;
+    if (byteLen + chBytes > MAX_LABEL_UTF8_BYTES) break;
+    out += ch;
+    byteLen += chBytes;
+  }
+  return out.trim() || fallback;
+}
+
+/**
+ * Defensively restricts eligible remote controllers to paired Personal Circle
+ * iOS/Android phones, strictly excluding Team-only peers, self, and desktops.
+ */
+export function filterEligibleRemotePhones(
+  peers: readonly EligibleRemoteControllerDto[],
+  options?: {
+    personalPeerIds?: ReadonlySet<string>;
+    excludedPeerIds?: ReadonlySet<string>;
+  },
+): EligibleRemoteControllerDto[] {
+  const seen = new Set<string>();
+  const filtered: EligibleRemoteControllerDto[] = [];
+
+  for (const peer of peers) {
+    const id = (peer.device_id || "").trim();
+    if (!id || seen.has(id)) continue;
+    if (!isEligibleMobilePlatform(peer.platform)) continue;
+
+    const raw = peer as EligibleRemoteControllerDto & {
+      is_self?: boolean;
+      is_team_only?: boolean;
+      team_only?: boolean;
+      team_circle_id?: string;
+      membership?: string;
+    };
+    if (
+      raw.is_self ||
+      raw.is_team_only ||
+      raw.team_only ||
+      Boolean(raw.team_circle_id) ||
+      raw.membership === "team"
+    ) {
+      continue;
+    }
+    if (options?.excludedPeerIds?.has(id)) continue;
+    if (options?.personalPeerIds && !options.personalPeerIds.has(id)) continue;
+
+    seen.add(id);
+    filtered.push({
+      ...peer,
+      grant: peer.grant
+        ? {
+            ...peer.grant,
+            granted_scopes: normalizeRemoteControlScopes(peer.grant.granted_scopes),
+          }
+        : null,
+    });
+  }
+
+  return filtered.sort(
+    (a, b) =>
+      Number(Boolean(b.grant)) - Number(Boolean(a.grant)) ||
+      Number(b.connected) - Number(a.connected) ||
+      a.device_name.localeCompare(b.device_name, undefined, { sensitivity: "base" }),
+  );
+}
+
+function grantSignature(grant: RemoteControlGrantDto | null): string {
+  if (!grant) return "none";
+  return `${grant.granted_at_ms}:${normalizeRemoteControlScopes(grant.granted_scopes).join(",")}`;
+}
+
+export interface RemotePhoneControlsCardProps {
+  /** Personal Circle peers from status.peers; non-self IDs bound eligible controllers. */
+  personalPeers?: readonly PeerDto[];
+  /** Optional peer IDs to defensively exclude (e.g. Team-only peers). */
+  excludedPeerIds?: ReadonlySet<string>;
+  /** Incrementing signal to refresh grants on remote-settings-changed events. */
+  refreshSignal?: number;
+  notify?: (title: string, detail?: string) => void;
+  onGrantsChanged?: () => void;
+}
+
+export function RemotePhoneControlsCard({
+  personalPeers,
+  excludedPeerIds,
+  refreshSignal = 0,
+  notify,
+  onGrantsChanged,
+}: RemotePhoneControlsCardProps) {
+  const [rawPeers, setRawPeers] = useState<EligibleRemoteControllerDto[]>([]);
+  const [rawGrants, setRawGrants] = useState<RemoteControlGrantDto[]>([]);
+  const [draftScopes, setDraftScopes] = useState<Record<string, RemoteControlScope[]>>({});
+  const [loading, setLoading] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [busyByDevice, setBusyByDevice] = useState<Record<string, "save" | "revoke">>({});
+  const [error, setError] = useState("");
+
+  const loadSeqRef = useRef(0);
+  const lastGrantSigRef = useRef<Record<string, string>>({});
+
+  const personalPeersKey = useMemo(
+    () =>
+      personalPeers
+        ? personalPeers.map((p) => `${p.device_id}:${p.is_self ? 1 : 0}:${p.connected ? 1 : 0}`).join("|")
+        : "",
+    [personalPeers],
+  );
+
+  const personalFilter = useMemo(() => {
+    if (!personalPeers) {
+      return {
+        personalPeerIds: undefined,
+        excluded: excludedPeerIds,
+      };
+    }
+    const allowed = new Set<string>();
+    const excluded = new Set<string>(excludedPeerIds ?? []);
+    for (const peer of personalPeers) {
+      if (peer.is_self) {
+        excluded.add(peer.device_id);
+      } else {
+        allowed.add(peer.device_id);
+      }
+    }
+    return {
+      personalPeerIds: allowed,
+      excluded,
+    };
+  }, [personalPeers, excludedPeerIds]);
+
+  const eligiblePhones = useMemo(
+    () =>
+      filterEligibleRemotePhones(rawPeers, {
+        personalPeerIds: personalFilter.personalPeerIds,
+        excludedPeerIds: personalFilter.excluded,
+      }),
+    [rawPeers, personalFilter],
+  );
+
+  const eligibleIds = useMemo(
+    () => new Set(eligiblePhones.map((peer) => peer.device_id)),
+    [eligiblePhones],
+  );
+
+  const orphanedGrants = useMemo(() => {
+    const seen = new Set<string>();
+    const out: RemoteControlGrantDto[] = [];
+    for (const grant of rawGrants) {
+      const id = (grant.controller_device_id || "").trim();
+      if (!id || eligibleIds.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        ...grant,
+        granted_scopes: normalizeRemoteControlScopes(grant.granted_scopes),
+      });
+    }
+    return out;
+  }, [rawGrants, eligibleIds]);
+
+  const loadGrants = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setError("");
+    try {
+      const state = await api.listRemoteControlGrants();
+      if (seq !== loadSeqRef.current) return;
+      const incomingPeers = Array.isArray(state?.eligible_peers) ? state.eligible_peers : [];
+      const incomingGrants = Array.isArray(state?.grants) ? state.grants : [];
+      const prevSigs = lastGrantSigRef.current;
+      const nextSigs: Record<string, string> = {};
+      for (const peer of incomingPeers) {
+        nextSigs[peer.device_id] = grantSignature(peer.grant);
+      }
+      lastGrantSigRef.current = nextSigs;
+
+      setRawPeers(incomingPeers);
+      setRawGrants(incomingGrants);
+      setHasLoaded(true);
+
+      setDraftScopes((prev) => {
+        const next: Record<string, RemoteControlScope[]> = {};
+        for (const peer of incomingPeers) {
+          const sig = nextSigs[peer.device_id];
+          const prevSig = prevSigs[peer.device_id];
+          if (prevSig !== sig || !(peer.device_id in prev)) {
+            next[peer.device_id] = normalizeRemoteControlScopes(peer.grant?.granted_scopes);
+          } else {
+            next[peer.device_id] = prev[peer.device_id];
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setError(String(err));
+      setHasLoaded(true);
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGrants();
+  }, [loadGrants, refreshSignal, personalPeersKey]);
+
+  const toggleScope = useCallback((deviceId: string, scope: RemoteControlScope, checked: boolean) => {
+    setError("");
+    setDraftScopes((prev) => {
+      const current = prev[deviceId] ?? [];
+      const nextSet = new Set<RemoteControlScope>(current);
+      if (checked) {
+        nextSet.add(scope);
+      } else {
+        nextSet.delete(scope);
+      }
+      return {
+        ...prev,
+        [deviceId]: normalizeRemoteControlScopes(Array.from(nextSet)),
+      };
+    });
+  }, []);
+
+  const handleSaveGrant = useCallback(
+    async (peer: EligibleRemoteControllerDto) => {
+      if (busyByDevice[peer.device_id]) return;
+      const selected = normalizeRemoteControlScopes(draftScopes[peer.device_id]);
+      if (selected.length === 0) return;
+
+      const sanitizedLabel = sanitizeRemoteControlLabel(peer.device_name);
+      loadSeqRef.current += 1;
+      setLoading(false);
+      setError("");
+      setBusyByDevice((prev) => ({ ...prev, [peer.device_id]: "save" }));
+      try {
+        const saved = await api.setRemoteControlGrant(
+          peer.device_id,
+          selected,
+          sanitizedLabel,
+        );
+        const normalizedGrant: RemoteControlGrantDto = {
+          ...saved,
+          granted_scopes: normalizeRemoteControlScopes(saved.granted_scopes),
+        };
+        loadSeqRef.current += 1;
+        setLoading(false);
+        lastGrantSigRef.current = {
+          ...lastGrantSigRef.current,
+          [peer.device_id]: grantSignature(normalizedGrant),
+        };
+        setRawPeers((prev) =>
+          prev.map((item) =>
+            item.device_id === peer.device_id ? { ...item, grant: normalizedGrant } : item,
+          ),
+        );
+        setRawGrants((prev) => [
+          ...prev.filter((grant) => grant.controller_device_id !== peer.device_id),
+          normalizedGrant,
+        ]);
+        setDraftScopes((prev) => ({
+          ...prev,
+          [peer.device_id]: normalizedGrant.granted_scopes,
+        }));
+        const count = normalizedGrant.granted_scopes.length;
+        notify?.(
+          peer.grant ? "Phone permissions updated" : "Trusted phone authorized",
+          `${peer.device_name} · ${count} ${count === 1 ? "scope" : "scopes"}`,
+        );
+        onGrantsChanged?.();
+      } catch (err) {
+        setError(String(err));
+        notify?.("Couldn't save phone permissions", String(err));
+      } finally {
+        setBusyByDevice((prev) => {
+          const next = { ...prev };
+          delete next[peer.device_id];
+          return next;
+        });
+      }
+    },
+    [busyByDevice, draftScopes, notify, onGrantsChanged],
+  );
+
+  const handleRevokeGrant = useCallback(
+    async (deviceId: string, displayName: string) => {
+      if (busyByDevice[deviceId]) return;
+      loadSeqRef.current += 1;
+      setLoading(false);
+      setError("");
+      setBusyByDevice((prev) => ({ ...prev, [deviceId]: "revoke" }));
+      try {
+        await api.revokeRemoteControlGrant(deviceId);
+        loadSeqRef.current += 1;
+        setLoading(false);
+        lastGrantSigRef.current = {
+          ...lastGrantSigRef.current,
+          [deviceId]: "none",
+        };
+        setRawPeers((prev) =>
+          prev.map((item) =>
+            item.device_id === deviceId ? { ...item, grant: null } : item,
+          ),
+        );
+        setRawGrants((prev) =>
+          prev.filter((grant) => grant.controller_device_id !== deviceId),
+        );
+        setDraftScopes((prev) => ({
+          ...prev,
+          [deviceId]: [],
+        }));
+        notify?.("Remote phone access revoked", displayName);
+        onGrantsChanged?.();
+      } catch (err) {
+        setError(String(err));
+        notify?.("Couldn't revoke phone access", String(err));
+      } finally {
+        setBusyByDevice((prev) => {
+          const next = { ...prev };
+          delete next[deviceId];
+          return next;
+        });
+      }
+    },
+    [busyByDevice, notify, onGrantsChanged],
+  );
+
+  const authorizedCount =
+    eligiblePhones.filter((p) => p.grant !== null).length + orphanedGrants.length;
+
+  return (
+    <section
+      className="settings-card"
+      aria-label="Trusted Phone Controls (Opt-In)"
+      data-testid="remote-phone-controls-card"
+    >
+      <div className="ws-section-head">
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <ShieldKeyholeIcon size={14} active color="var(--sig-em)" />
+          <strong>Trusted Phone Controls (Opt-In)</strong>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span className="kbd">
+            {authorizedCount > 0 ? `${authorizedCount} authorized` : "Default off"}
+          </span>
+          <button
+            type="button"
+            className="btn xs"
+            disabled={loading}
+            onClick={() => void loadGrants()}
+            aria-label="Refresh trusted phones"
+          >
+            <RefreshIcon size={11} />
+            {loading ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      </div>
+
+      <div className="remote-controls-callout" role="note">
+        <LockIcon size={13} color="var(--sig-amber)" style={{ marginTop: 1 }} />
+        <p>{REMOTE_CONTROLS_SECURITY_NOTICE}</p>
+      </div>
+
+      {error && (
+        <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 11 }}>
+          {error}
+        </small>
+      )}
+
+      {loading && !hasLoaded ? (
+        <div className="remote-phone-empty">
+          <SmartphoneIcon size={16} color="var(--ink-3)" />
+          <span>Checking paired personal phones…</span>
+        </div>
+      ) : eligiblePhones.length === 0 && orphanedGrants.length === 0 ? (
+        <div className="remote-phone-empty" data-testid="remote-phone-empty">
+          <SmartphoneIcon size={16} color="var(--ink-3)" />
+          <div>
+            <div style={{ fontSize: 11.5, fontWeight: 590, color: "var(--ink-1)" }}>
+              No paired personal phones yet
+            </div>
+            <div style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+              Pair your iOS or Android phone in Personal Circle Devices above to optionally grant scoped remote controls.
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="remote-phone-list">
+          {eligiblePhones.map((peer) => {
+            const selectedScopes = draftScopes[peer.device_id] ?? [];
+            const selectedSet = new Set<RemoteControlScope>(selectedScopes);
+            const grantedCount = peer.grant?.granted_scopes.length ?? 0;
+            const isAuthorized = peer.grant !== null;
+            const busyAction = busyByDevice[peer.device_id];
+            const isBusy = Boolean(busyAction);
+            const slot = getDeviceTintSlot(peer.device_id);
+            const tint = getDeviceTint(slot);
+            const statusText = peer.connected
+              ? "Online"
+              : peer.last_seen_ms
+                ? `Offline · Last seen ${timeAgo(peer.last_seen_ms)}`
+                : "Offline";
+
+            return (
+              <article
+                key={peer.device_id}
+                className={`remote-phone-item${isAuthorized ? " is-authorized" : ""}`}
+                data-device-id={peer.device_id}
+                aria-label={`${peer.device_name} remote control permissions`}
+              >
+                <div className="remote-phone-header">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <PlatformIcon
+                      platform={peer.platform}
+                      size={15}
+                      color={tint.dark}
+                      active={peer.connected}
+                    />
+                    <span
+                      className={`dot ${peer.connected ? "" : "off"}`}
+                      aria-hidden="true"
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
+                        }}
+                      >
+                        <strong style={{ fontSize: 12 }} className="trunc">
+                          {peer.device_name}
+                        </strong>
+                        <span className="kbd">{formatMobilePlatformLabel(peer.platform)}</span>
+                      </div>
+                      <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                        {statusText}
+                      </div>
+                    </div>
+                  </div>
+
+                  {isAuthorized ? (
+                    <span className="btn xs em" style={{ cursor: "default" }}>
+                      <ShieldCheckIcon size={11} />
+                      Authorized · {grantedCount} {grantedCount === 1 ? "scope" : "scopes"}
+                    </span>
+                  ) : (
+                    <span className="kbd">Not authorized</span>
+                  )}
+                </div>
+
+                <div
+                  className="remote-scope-grid"
+                  role="group"
+                  aria-label={`Allowed controls for ${peer.device_name}`}
+                >
+                  {REMOTE_CONTROL_SCOPE_OPTIONS.map((option) => {
+                    const checked = selectedSet.has(option.scope);
+                    return (
+                      <label
+                        key={option.scope}
+                        className={`remote-scope-option${checked ? " is-checked" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          data-scope={option.scope}
+                          checked={checked}
+                          disabled={isBusy}
+                          onChange={(e) =>
+                            toggleScope(peer.device_id, option.scope, e.target.checked)
+                          }
+                        />
+                        <span className="remote-scope-copy">
+                          <span className="remote-scope-title">{option.label}</span>
+                          <small>{option.description}</small>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="remote-phone-actions">
+                  {isAuthorized && selectedScopes.length === 0 && (
+                    <small className="remote-phone-hint">
+                      Select at least 1 scope to save, or click Revoke Access.
+                    </small>
+                  )}
+                  <button
+                    type="button"
+                    className="btn sm pri"
+                    disabled={selectedScopes.length === 0 || isBusy}
+                    onClick={() => void handleSaveGrant(peer)}
+                  >
+                    {busyAction === "save"
+                      ? isAuthorized
+                        ? "Saving…"
+                        : "Authorizing…"
+                      : isAuthorized
+                        ? "Save Permissions"
+                        : "Authorize Phone"}
+                  </button>
+
+                  {isAuthorized && (
+                    <button
+                      type="button"
+                      className="btn sm rose"
+                      disabled={isBusy}
+                      onClick={() => void handleRevokeGrant(peer.device_id, peer.device_name)}
+                    >
+                      {busyAction === "revoke" ? "Revoking…" : "Revoke Access"}
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+
+          {orphanedGrants.length > 0 && (
+            <div className="remote-orphan-section" data-testid="remote-orphaned-grants">
+              <div className="ws-section-head">
+                <strong style={{ fontSize: 11.5 }}>
+                  Other active grants ({orphanedGrants.length})
+                </strong>
+                <span className="ws-section-meta">
+                  Not currently matched to a paired personal phone
+                </span>
+              </div>
+              {orphanedGrants.map((grant) => {
+                const isBusy = Boolean(busyByDevice[grant.controller_device_id]);
+                const scopeCount = grant.granted_scopes.length;
+                const displayLabel = grant.label || "Unlisted device";
+                return (
+                  <article
+                    key={grant.controller_device_id}
+                    className="remote-phone-item is-orphaned"
+                    data-orphan-grant-id={grant.controller_device_id}
+                    aria-label={`${displayLabel} orphaned remote control grant`}
+                  >
+                    <div className="remote-phone-header">
+                      <div style={{ minWidth: 0 }}>
+                        <strong style={{ fontSize: 12 }} className="trunc">
+                          {displayLabel}
+                        </strong>
+                        <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                          {grant.controller_device_id}
+                        </div>
+                      </div>
+                      <span className="btn xs amb" style={{ cursor: "default" }}>
+                        Authorized · {scopeCount} {scopeCount === 1 ? "scope" : "scopes"}
+                      </span>
+                    </div>
+
+                    <div className="remote-orphan-scopes">
+                      {grant.granted_scopes.map((scope) => (
+                        <span key={scope} className="kbd">
+                          {SCOPE_LABELS_BY_ID[scope]}
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="remote-phone-actions">
+                      <button
+                        type="button"
+                        className="btn sm rose"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleRevokeGrant(grant.controller_device_id, displayLabel)
+                        }
+                      >
+                        {isBusy ? "Revoking…" : "Revoke Access"}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -41,6 +41,7 @@ import {
 import { VerificationMotif } from "./motif";
 import { OtpSettingsSection } from "./OtpSettingsSection";
 import { privacyShortcutLabel } from "./PrivacyToggle";
+import { RemotePhoneControlsCard } from "./RemotePhoneControlsCard";
 import { UNLIMITED_ATTACHMENT_BYTES } from "./clipboard-policy";
 import type {
   Appearance,
@@ -901,6 +902,7 @@ export function SettingsModal({
   const [sendNote, setSendNote] = useState("");
   const [sendingFiles, setSendingFiles] = useState(false);
   const [revokePeer, setRevokePeer] = useState<PeerDto | null>(null);
+  const [remoteControlsRefreshKey, setRemoteControlsRefreshKey] = useState(0);
 
   // Encrypted Backup
   const [backupMode, setBackupMode] = useState<"export" | "import" | null>(null);
@@ -960,6 +962,25 @@ export function SettingsModal({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [isOpen, onClose, recordingField, hotkeyPrefs, onHotkeyPrefsChange, notify]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let alive = true;
+    const unlistenPromise = api.onRemoteSettingsChanged(() => {
+      if (!alive) return;
+      setRemoteControlsRefreshKey(k => k + 1);
+      void api.getHotkeyPrefs().then(
+        prefs => {
+          if (alive) onHotkeyPrefsChange?.(prefs);
+        },
+        () => {},
+      );
+    });
+    return () => {
+      alive = false;
+      void unlistenPromise.then(unlisten => unlisten(), () => {});
+    };
+  }, [isOpen, onHotkeyPrefsChange]);
 
   if (!isOpen) return null;
 
@@ -1817,6 +1838,12 @@ export function SettingsModal({
                   </div>
                 </div>
 
+                <RemotePhoneControlsCard
+                  personalPeers={status.peers}
+                  refreshSignal={remoteControlsRefreshKey}
+                  notify={notify}
+                />
+
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>Direct Any-Size File Transfers (QUIC BLAKE3)</strong>
@@ -2265,7 +2292,9 @@ export function SettingsModal({
           confirm={() => {
             const target = revokePeer;
             setRevokePeer(null);
-            void run(() => api.revokeDevice(target.device_id, "Removed through UniSync desktop"), "Device revoked");
+            void run(() => api.revokeDevice(target.device_id, "Removed through UniSync desktop"), "Device revoked").then(ok => {
+              if (ok) setRemoteControlsRefreshKey(k => k + 1);
+            });
           }}
         />
       )}

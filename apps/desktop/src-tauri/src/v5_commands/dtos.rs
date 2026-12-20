@@ -7,7 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use unisync_core::{ShieldRule, ShieldSeverity, ShieldVerdict, SpaceRuleMatchKind};
 use unisync_protocol::{
-    ColorInfo, SpaceId, SpaceRole, TeamAutoAcceptPolicy, TeamJoinPolicy, TeamRole, TeamTtlMode,
+    ColorInfo, RemoteControlGrant, RemoteControlScope, SpaceId, SpaceRole, TeamAutoAcceptPolicy,
+    TeamJoinPolicy, TeamRole, TeamTtlMode,
 };
 
 // =============================================================================
@@ -18,6 +19,7 @@ pub const EVENT_OPEN_TEAM_DISPATCH: &str = "unisync://open-team-dispatch";
 pub const EVENT_TEAM_OFFER: &str = "unisync://team-offer";
 pub const EVENT_TEAM_RECEIPT: &str = "unisync://team-receipt";
 pub const EVENT_SPACES_CHANGED: &str = "unisync://spaces-changed";
+pub const EVENT_REMOTE_SETTINGS_CHANGED: &str = "remote-settings-changed";
 
 /// Deserializes a JSON field into `Some(Option<T>)` whenever the key is present
 /// (so `null` becomes `Some(None)` while an omitted key stays `None` via `#[serde(default)]`).
@@ -704,6 +706,60 @@ pub struct TeamArrivalOfferDto {
 }
 
 // =============================================================================
+// Opt-In Remote Computer Controls DTOs (PRO-86)
+// =============================================================================
+
+/// Wire JSON scope representation matching `RemoteControlScope` in `apps/desktop/src/types.ts`
+/// (`"startup" | "hotkeys" | "work_safe" | "sync_policy" | "diagnostics_read"`).
+pub type RemoteControlScopeDto = RemoteControlScope;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteControlGrantDto {
+    pub controller_device_id: String,
+    pub granted_scopes: Vec<RemoteControlScopeDto>,
+    pub granted_at_ms: u64,
+    pub label: String,
+}
+
+impl From<RemoteControlGrant> for RemoteControlGrantDto {
+    fn from(grant: RemoteControlGrant) -> Self {
+        Self {
+            controller_device_id: grant.controller_device_id.to_hex(),
+            granted_scopes: grant.granted_scopes,
+            granted_at_ms: grant.granted_at_ms,
+            label: grant.label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EligibleRemoteControllerDto {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub connected: bool,
+    pub last_seen_ms: Option<u64>,
+    pub grant: Option<RemoteControlGrantDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteControlGrantsStateDto {
+    pub grants: Vec<RemoteControlGrantDto>,
+    pub eligible_peers: Vec<EligibleRemoteControllerDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeRemoteControlGrantDto {
+    pub revoked: bool,
+}
+
+/// Payload for `"remote-settings-changed"` (`{ change: string }` in `apps/desktop/src/types.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSettingsChangedEventDto {
+    pub change: String,
+}
+
+// =============================================================================
 // Event Payloads (camelCase matching apps/desktop/src/api.ts)
 // =============================================================================
 
@@ -928,5 +984,69 @@ mod tests {
         assert_eq!(val["can_undo_last_pop"], true);
         let rt: PasteStackStateDto = serde_json::from_value(val).unwrap();
         assert_eq!(rt, state);
+    }
+
+    #[test]
+    fn remote_control_dtos_round_trip_matching_types_ts() {
+        let scopes = vec![
+            RemoteControlScopeDto::Startup,
+            RemoteControlScopeDto::Hotkeys,
+            RemoteControlScopeDto::WorkSafe,
+            RemoteControlScopeDto::SyncPolicy,
+            RemoteControlScopeDto::DiagnosticsRead,
+        ];
+        let scopes_val = serde_json::to_value(&scopes).unwrap();
+        assert_eq!(
+            scopes_val,
+            serde_json::json!([
+                "startup",
+                "hotkeys",
+                "work_safe",
+                "sync_policy",
+                "diagnostics_read"
+            ])
+        );
+
+        let grant = RemoteControlGrantDto {
+            controller_device_id: "0123456789abcdef0123456789abcdef".to_string(),
+            granted_scopes: scopes,
+            granted_at_ms: 1_700_000_000_000,
+            label: "Prabesh iPhone".to_string(),
+        };
+        let state = RemoteControlGrantsStateDto {
+            grants: vec![grant.clone()],
+            eligible_peers: vec![EligibleRemoteControllerDto {
+                device_id: grant.controller_device_id.clone(),
+                device_name: "Prabesh iPhone".to_string(),
+                platform: "Ios".to_string(),
+                connected: true,
+                last_seen_ms: Some(1_700_000_001_000),
+                grant: Some(grant),
+            }],
+        };
+        let val = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            val["grants"][0]["controller_device_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(val["eligible_peers"][0]["platform"], "Ios");
+        assert_eq!(val["eligible_peers"][0]["connected"], true);
+        let rt: RemoteControlGrantsStateDto = serde_json::from_value(val).unwrap();
+        assert_eq!(rt, state);
+
+        let revoked = RevokeRemoteControlGrantDto { revoked: true };
+        assert_eq!(
+            serde_json::to_value(&revoked).unwrap(),
+            serde_json::json!({ "revoked": true })
+        );
+
+        assert_eq!(EVENT_REMOTE_SETTINGS_CHANGED, "remote-settings-changed");
+        let ev = RemoteSettingsChangedEventDto {
+            change: "startup".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&ev).unwrap(),
+            serde_json::json!({ "change": "startup" })
+        );
     }
 }

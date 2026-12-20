@@ -44,6 +44,7 @@ mod otp_bridge;
 mod overlay_windows;
 mod paste_stack;
 mod positioning;
+mod remote_host;
 mod v5_commands;
 
 const TRAY_ID: &str = "unisync-tray";
@@ -618,10 +619,10 @@ struct ItemArrived {
     preview: String,
 }
 
-struct TrayHandles {
+pub(crate) struct TrayHandles {
     status_item: MenuItem<tauri::Wry>,
     capture_item: CheckMenuItem<tauri::Wry>,
-    auto_sync_item: CheckMenuItem<tauri::Wry>,
+    pub(crate) auto_sync_item: CheckMenuItem<tauri::Wry>,
 }
 
 pub(crate) struct AppState {
@@ -639,14 +640,15 @@ pub(crate) struct AppState {
     /// Tracked background tasks aborted cleanly during shutdown.
     background_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     /// Dynamic tray menu handles updated on peer/pause/auto-sync changes.
-    tray_handles: Mutex<Option<TrayHandles>>,
-    pub(crate) prefs: RwLock<DesktopPrefs>,
-    prefs_writer: Mutex<()>,
+    tray_handles: Arc<Mutex<Option<TrayHandles>>>,
+    pub(crate) prefs: Arc<RwLock<DesktopPrefs>>,
+    prefs_writer: Arc<Mutex<()>>,
     pub(crate) paste_lock: tokio::sync::Mutex<()>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
+    mcp_running: Arc<AtomicBool>,
     shutting_down: AtomicBool,
-    pub(crate) hotkey_registered: AtomicBool,
+    pub(crate) hotkey_registered: Arc<AtomicBool>,
     pending_ui_refresh: AtomicBool,
     #[allow(dead_code)]
     pub(crate) last_external_hwnd: AtomicIsize,
@@ -668,6 +670,34 @@ pub(crate) struct AppState {
     linux_clipboard: Mutex<Option<Arc<LinuxClipboardService>>>,
 }
 
+pub(crate) fn write_desktop_prefs_to_dir(
+    data_dir: &Path,
+    prefs: &DesktopPrefs,
+) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
+    let temp = data_dir.join("desktop_prefs.json.tmp");
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&temp).map_err(|e| e.to_string())?
+    };
+    if let Err(err) = file.write_all(&json).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.to_string());
+    }
+    drop(file);
+    std::fs::rename(&temp, data_dir.join("desktop_prefs.json")).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        e.to_string()
+    })
+}
+
 impl AppState {
     fn write_prefs_serialized(&self, prefs: &DesktopPrefs) -> Result<(), String> {
         let _writer = lock_unpoisoned(&self.prefs_writer);
@@ -675,22 +705,24 @@ impl AppState {
     }
 
     fn write_prefs(&self, prefs: &DesktopPrefs) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
-        let temp = self.data_dir.join("desktop_prefs.json.tmp");
-        let mut file = {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            opts.open(&temp).map_err(|e| e.to_string())?
-        };
-        file.write_all(&json).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
-        std::fs::rename(&temp, self.data_dir.join("desktop_prefs.json")).map_err(|e| e.to_string())
+        write_desktop_prefs_to_dir(&self.data_dir, prefs)
+    }
+
+    fn set_platform_automatic_clipboard_sync(&self, enabled: bool) {
+        #[cfg(windows)]
+        if let Some(service) = lock_unpoisoned(&self.clipboard).as_ref() {
+            service.set_automatic_sync(enabled);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(service) = lock_unpoisoned(&self.mac_clipboard).as_ref() {
+            service.set_automatic_sync(enabled);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(service) = lock_unpoisoned(&self.linux_clipboard).as_ref() {
+            service.set_automatic_sync(enabled);
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        let _ = enabled;
     }
 
     fn effective_download_dir(&self) -> PathBuf {
@@ -3781,18 +3813,7 @@ async fn apply_automatic_clipboard_sync(
         let mut prefs = write_unpoisoned(&state.prefs);
         prefs.automatic_clipboard_sync = enabled;
     }
-    #[cfg(windows)]
-    if let Some(service) = lock_unpoisoned(&state.clipboard).as_ref() {
-        service.set_automatic_sync(enabled);
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(service) = lock_unpoisoned(&state.mac_clipboard).as_ref() {
-        service.set_automatic_sync(enabled);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(service) = lock_unpoisoned(&state.linux_clipboard).as_ref() {
-        service.set_automatic_sync(enabled);
-    }
+    state.set_platform_automatic_clipboard_sync(enabled);
     refresh_tray(app, state).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -4186,6 +4207,7 @@ async fn set_mcp_enabled(
             prefs.clone()
         };
         if let Some(srv) = lock_unpoisoned(&state.mcp_server).take() {
+            state.mcp_running.store(false, Ordering::Release);
             srv.shutdown();
         }
         persist_prefs_async(state.inner(), snapshot).await?;
@@ -4201,6 +4223,7 @@ async fn set_mcp_enabled(
             srv.shutdown();
         } else {
             *guard = Some(srv);
+            state.mcp_running.store(true, Ordering::Release);
         }
     }
 
@@ -4432,7 +4455,7 @@ async fn set_excluded_apps(
     Ok(())
 }
 
-fn apply_os_autostart(enabled: bool) -> Result<(), String> {
+pub(crate) fn apply_os_autostart(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
@@ -4555,6 +4578,7 @@ fn shutdown_app_services(app: &AppHandle) {
     if st.shutting_down.swap(true, Ordering::SeqCst) {
         return;
     }
+    st.engine.set_remote_host_delegate(None);
     hotkeys::unregister_all_hotkeys(app);
     for handle in lock_unpoisoned(&st.background_tasks).drain(..) {
         handle.abort();
@@ -4566,6 +4590,7 @@ fn shutdown_app_services(app: &AppHandle) {
         wake.stop();
     }
     if let Some(srv) = lock_unpoisoned(&st.mcp_server).take() {
+        st.mcp_running.store(false, Ordering::Release);
         srv.shutdown();
     }
     #[cfg(windows)]
@@ -4953,14 +4978,15 @@ pub fn run() {
                 wake_listener: Mutex::new(wake_listener),
                 overlay_ipc: Mutex::new(overlay_ipc),
                 background_tasks: Mutex::new(Vec::new()),
-                tray_handles: Mutex::new(None),
-                prefs: RwLock::new(prefs.clone()),
-                prefs_writer: Mutex::new(()),
+                tray_handles: Arc::new(Mutex::new(None)),
+                prefs: Arc::new(RwLock::new(prefs.clone())),
+                prefs_writer: Arc::new(Mutex::new(())),
                 paste_lock: tokio::sync::Mutex::new(()),
                 plugin_host,
                 mcp_server: Mutex::new(None),
+                mcp_running: Arc::new(AtomicBool::new(false)),
                 shutting_down: AtomicBool::new(false),
-                hotkey_registered: AtomicBool::new(false),
+                hotkey_registered: Arc::new(AtomicBool::new(false)),
                 pending_ui_refresh: AtomicBool::new(false),
                 last_external_hwnd: AtomicIsize::new(0),
                 tracked_clipboard_otps: Mutex::new(otp_bridge::TrackedClipboardOtps::default()),
@@ -5046,6 +5072,7 @@ pub fn run() {
                                 let mut guard = lock_unpoisoned(&st_mcp.mcp_server);
                                 if guard.is_none() {
                                     *guard = Some(srv);
+                                    st_mcp.mcp_running.store(true, Ordering::Release);
                                 } else {
                                     srv.shutdown();
                                 }
@@ -5583,6 +5610,46 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // Register opt-in personal remote host control delegate (PRO-86) using strictly
+            // non-engine handles; clipboard auto-sync updates run asynchronously outside engine locks.
+            {
+                let (auto_sync_tx, mut auto_sync_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<bool>();
+                let weak_state = Arc::downgrade(&app_state);
+                let auto_sync_task = tauri::async_runtime::spawn(async move {
+                    while auto_sync_rx.recv().await.is_some() {
+                        let Some(st) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if st.shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let desired = read_unpoisoned(&st.prefs).automatic_clipboard_sync;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st.set_platform_automatic_clipboard_sync(desired);
+                        })
+                        .await;
+                    }
+                });
+                lock_unpoisoned(&app_state.background_tasks).push(auto_sync_task);
+
+                let backend = remote_host::TauriRemoteHostBackend::new(
+                    handle.clone(),
+                    &app_state.data_dir,
+                    Arc::clone(&app_state.mcp_running),
+                    Arc::clone(&app_state.tray_handles),
+                    auto_sync_tx,
+                );
+                let adapter = remote_host::DesktopRemoteHostAdapter::new(
+                    Arc::clone(&app_state.prefs),
+                    Arc::clone(&app_state.prefs_writer),
+                    app_state.data_dir.clone(),
+                    Arc::clone(&app_state.hotkey_registered),
+                    backend,
+                );
+                engine.set_remote_host_delegate(Some(Arc::new(adapter)));
+            }
+
             // Populate initial live tray status & tooltip
             {
                 let tray_handle = handle.clone();
@@ -5788,6 +5855,10 @@ pub fn run() {
             v5_commands::overlay::get_hotkey_prefs,
             v5_commands::overlay::set_hotkey_prefs,
             v5_commands::overlay::stage_items_for_drag,
+            // PRO-86 — Opt-In Remote Computer Controls (3)
+            v5_commands::remote_control::list_remote_control_grants,
+            v5_commands::remote_control::set_remote_control_grant,
+            v5_commands::remote_control::revoke_remote_control_grant,
         ])
         .build(tauri::generate_context!())
         .expect("error building UniSync desktop")

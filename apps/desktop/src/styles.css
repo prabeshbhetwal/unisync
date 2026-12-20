@@ -4423,3 +4423,130 @@ kbd {
     -webkit-backdrop-filter: none;
   }
 }
+
+/* =============================================================================
+   TRUSTED PHONE CONTROLS (PRO-86 OPT-IN REMOTE COMPUTER CONTROLS)
+   ============================================================================= */
+.remote-controls-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px solid var(--sig-amber-bdr);
+}
+.remote-controls-callout p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.remote-phone-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px dashed var(--rim);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.remote-phone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.remote-phone-item {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 11px;
+  border-radius: 11px;
+  background: var(--surface-well);
+  border: 1px solid var(--rim-lo);
+  transition: border-color 120ms, background 120ms;
+}
+.remote-phone-item.is-authorized {
+  border-color: var(--sig-em-bdr);
+}
+.remote-phone-item.is-orphaned {
+  border-color: var(--sig-amber-bdr);
+}
+.remote-phone-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.remote-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 6px;
+}
+.remote-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  background: var(--surface-1);
+  border: 1px solid var(--rim-lo);
+  cursor: pointer;
+  transition: border-color 110ms, background 110ms;
+}
+.remote-scope-option:hover {
+  border-color: var(--rim);
+}
+.remote-scope-option.is-checked {
+  background: var(--us-accent-subtle);
+  border-color: var(--us-accent-border);
+}
+.remote-scope-option input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.remote-scope-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.remote-scope-title {
+  font-size: 11.5px;
+  font-weight: 590;
+  color: var(--ink-1);
+}
+.remote-scope-copy small {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--ink-3);
+}
+.remote-phone-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.remote-phone-hint {
+  margin-right: auto;
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+.remote-orphan-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--rim-lo);
+}
+.remote-orphan-scopes {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}

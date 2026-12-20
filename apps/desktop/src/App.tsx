@@ -1620,6 +1620,14 @@ export default function App() {
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
       }),
+      api.onRemoteSettingsChanged(() => {
+        scheduleRefresh();
+        void api.getHotkeyPrefs().then(setHotkeyPrefs, () => {});
+        void api.getSpacesState().then(st => {
+          setSpacesState(st);
+          if (st.work_safe) setActiveSpace("work");
+        }, () => {});
+      }),
       api.onPasteStackChanged(nextStack => {
         setPasteStack(nextStack);
       }),
