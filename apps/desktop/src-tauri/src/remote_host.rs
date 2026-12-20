@@ -28,7 +28,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -195,27 +195,18 @@ pub(crate) fn evaluate_hotkey_registration_for_platform(
     }
 }
 
-const TICKET_PENDING: u8 = 0;
-const TICKET_CANCELLED: u8 = 1;
-const TICKET_COMPLETED: u8 = 2;
-
 /// Monotonic sequence ticket issued by [`AutoSyncCoordinator`] to prevent stale or timed-out
 /// watcher updates from overwriting newer automatic-clipboard-sync transitions.
 #[derive(Debug, Clone)]
 pub(crate) struct AutoSyncTicket {
     pub(crate) seq: u64,
     pub(crate) desired: bool,
-    pub(crate) handoff_state: Arc<AtomicU8>,
+    pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 impl AutoSyncTicket {
     pub(crate) fn cancel(&self) {
-        let _ = self.handoff_state.compare_exchange(
-            TICKET_PENDING,
-            TICKET_CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -225,7 +216,7 @@ impl AutoSyncTicket {
 pub(crate) struct AutoSyncApplyRequest {
     pub(crate) ticket_seq: u64,
     pub(crate) desired: bool,
-    pub(crate) handoff_state: Arc<AtomicU8>,
+    pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) latest_seq: Arc<AtomicU64>,
     pub(crate) committed_desired: Arc<AtomicBool>,
 }
@@ -280,7 +271,7 @@ pub(crate) enum AutoSyncWorkerMsg {
     Apply {
         ticket_seq: u64,
         desired: bool,
-        handoff_state: Arc<AtomicU8>,
+        cancelled: Arc<AtomicBool>,
         latest_seq: Arc<AtomicU64>,
         committed_desired: Arc<AtomicBool>,
         reply: std::sync::mpsc::SyncSender<Result<bool, AutoSyncError>>,
@@ -310,7 +301,7 @@ pub(crate) fn run_auto_sync_worker<F>(
             AutoSyncWorkerMsg::Apply {
                 ticket_seq,
                 desired,
-                handoff_state,
+                cancelled,
                 latest_seq,
                 committed_desired,
                 reply,
@@ -320,7 +311,7 @@ pub(crate) fn run_auto_sync_worker<F>(
                     break;
                 }
                 let current_latest = latest_seq.load(Ordering::Acquire);
-                if handoff_state.load(Ordering::Acquire) == TICKET_CANCELLED
+                if cancelled.load(Ordering::Acquire)
                     || ticket_seq < current_latest
                 {
                     let _ = reply.send(Err(AutoSyncError::StaleSequence {
@@ -339,34 +330,21 @@ pub(crate) fn run_auto_sync_worker<F>(
                 }
 
                 let post_latest = latest_seq.load(Ordering::Acquire);
-                let superseded = ticket_seq < post_latest;
-                let completed_handoff = !superseded
-                    && handoff_state
-                        .compare_exchange(
-                            TICKET_PENDING,
-                            TICKET_COMPLETED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok();
-
-                if completed_handoff {
-                    let applied_value = result.as_ref().ok().copied();
-                    if reply.send(result).is_err() {
-                        if let Some(applied) = applied_value {
-                            let target = committed_desired.load(Ordering::Acquire);
-                            if applied != target && !shutting_down.load(Ordering::Acquire) {
-                                let _ = apply_fn(target);
-                            }
-                        }
-                    }
-                } else {
-                    if let Ok(applied) = result {
-                        let target = committed_desired.load(Ordering::Acquire);
-                        if applied != target && !shutting_down.load(Ordering::Acquire) {
-                            let _ = apply_fn(target);
-                        }
-                    }
+                let stale = ticket_seq < post_latest || cancelled.load(Ordering::Acquire);
+                let applied = result.as_ref().ok().copied();
+                // A rendezvous succeeds only if the caller actually received the result.
+                // A timeout can race the send even after the cancellation check above.
+                if !stale && reply.send(result).is_ok() {
+                    continue;
+                }
+                let target = committed_desired.load(Ordering::Acquire);
+                if applied.is_some_and(|value| value != target)
+                    && !shutting_down.load(Ordering::Acquire)
+                    && !matches!(apply_fn(target), Ok(actual) if actual == target)
+                {
+                    warn!("failed to restore clipboard watcher after an abandoned update");
+                }
+                if stale {
                     let _ = reply.send(Err(AutoSyncError::StaleSequence {
                         requested_seq: ticket_seq,
                         latest_seq: post_latest.max(ticket_seq),
@@ -414,7 +392,8 @@ impl AutoSyncApplier for ChannelAutoSyncApplier {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(AutoSyncError::ShuttingDown);
         }
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        // No buffering: a late send must fail so the worker restores the last commit.
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(0);
         {
             let guard = lock_unpoisoned(&self.tx);
             let Some(tx) = guard.as_ref() else {
@@ -427,7 +406,7 @@ impl AutoSyncApplier for ChannelAutoSyncApplier {
             tx.send(AutoSyncWorkerMsg::Apply {
                 ticket_seq: req.ticket_seq,
                 desired: req.desired,
-                handoff_state: Arc::clone(&req.handoff_state),
+                cancelled: Arc::clone(&req.cancelled),
                 latest_seq: Arc::clone(&req.latest_seq),
                 committed_desired: Arc::clone(&req.committed_desired),
                 reply: reply_tx,
@@ -442,56 +421,20 @@ impl AutoSyncApplier for ChannelAutoSyncApplier {
         }
         match reply_rx.recv_timeout(self.timeout) {
             Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                req.handoff_state.store(TICKET_CANCELLED, Ordering::Release);
+            Err(err) => {
+                req.cancelled.store(true, Ordering::Release);
                 if self.shutting_down.load(Ordering::Acquire) {
-                    Err(AutoSyncError::ShuttingDown)
-                } else {
-                    Err(AutoSyncError::WorkerFailed(
-                        "clipboard auto-sync worker exited unexpectedly".into(),
-                    ))
+                    return Err(AutoSyncError::ShuttingDown);
                 }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                match req.handoff_state.compare_exchange(
-                    TICKET_PENDING,
-                    TICKET_CANCELLED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        if self.shutting_down.load(Ordering::Acquire) {
-                            Err(AutoSyncError::ShuttingDown)
-                        } else {
-                            Err(AutoSyncError::WorkerFailed(
-                                "clipboard auto-sync update timed out".into(),
-                            ))
-                        }
+                let message = match err {
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                        "clipboard auto-sync worker exited unexpectedly"
                     }
-                    Err(TICKET_COMPLETED) => {
-                        match reply_rx.recv_timeout(Duration::from_millis(200)) {
-                            Ok(result) => result,
-                            Err(_) => {
-                                if self.shutting_down.load(Ordering::Acquire) {
-                                    Err(AutoSyncError::ShuttingDown)
-                                } else {
-                                    Err(AutoSyncError::WorkerFailed(
-                                        "clipboard auto-sync worker ack lost".into(),
-                                    ))
-                                }
-                            }
-                        }
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        "clipboard auto-sync update timed out"
                     }
-                    Err(_) => {
-                        if self.shutting_down.load(Ordering::Acquire) {
-                            Err(AutoSyncError::ShuttingDown)
-                        } else {
-                            Err(AutoSyncError::WorkerFailed(
-                                "clipboard auto-sync update cancelled".into(),
-                            ))
-                        }
-                    }
-                }
+                };
+                Err(AutoSyncError::WorkerFailed(message.into()))
             }
         }
     }
@@ -580,7 +523,7 @@ impl AutoSyncCoordinator {
         Ok(AutoSyncTicket {
             seq,
             desired,
-            handoff_state: Arc::new(AtomicU8::new(TICKET_PENDING)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -609,7 +552,7 @@ impl AutoSyncCoordinator {
         let req = AutoSyncApplyRequest {
             ticket_seq: ticket.seq,
             desired: ticket.desired,
-            handoff_state: Arc::clone(&ticket.handoff_state),
+            cancelled: Arc::clone(&ticket.cancelled),
             latest_seq: Arc::clone(&self.latest_seq),
             committed_desired: Arc::clone(&self.committed_desired),
         };
@@ -697,21 +640,18 @@ pub(crate) fn transition_auto_sync(
     next_prefs.automatic_clipboard_sync = desired;
 
     if let Err(err) = write_desktop_prefs_to_dir(data_dir, &next_prefs) {
-        if prev_effective != Some(desired) {
-            if let Some(rollback_target) = prev_effective {
-                if !coordinator.is_shutting_down() {
-                    let rb_ok = coordinator
-                        .issue_ticket(rollback_target)
-                        .and_then(|rb_ticket| coordinator.apply_ticket(rb_ticket))
-                        .is_ok_and(|applied| applied == rollback_target);
-                    if !rb_ok {
-                        coordinator.mark_effective_unknown();
-                    }
-                } else {
-                    coordinator.mark_effective_unknown();
-                }
-            } else {
+        // A previous timeout invalidates the live cache, but the last committed
+        // setting is still known. Never leave a failed enable running in that case.
+        if desired != prev_enabled {
+            let restored = coordinator
+                .issue_ticket(prev_enabled)
+                .and_then(|ticket| coordinator.apply_ticket(ticket))
+                .is_ok_and(|applied| applied == prev_enabled);
+            if !restored {
                 coordinator.mark_effective_unknown();
+                return Err(AutoSyncError::PersistFailed(format!(
+                    "{err}. Could not restore clipboard watcher state."
+                )));
             }
         }
         return Err(AutoSyncError::PersistFailed(err));
@@ -728,6 +668,7 @@ pub(crate) fn transition_auto_sync(
 pub(crate) trait RemoteHostBackend: Send + Sync {
     fn display_session(&self) -> RemoteDisplaySession;
     fn hotkey_target_platform(&self) -> TargetPlatform;
+    fn os_autostart(&self) -> Option<bool>;
     fn apply_os_autostart(&self, enabled: bool) -> Result<(), String>;
     fn register_hotkeys(&self, prefs: &HotkeyPrefs) -> Result<HotkeyRegistrationReport, String>;
     fn request_tray_refresh(&self);
@@ -772,6 +713,10 @@ impl RemoteHostBackend for TauriRemoteHostBackend {
 
     fn hotkey_target_platform(&self) -> TargetPlatform {
         TargetPlatform::current()
+    }
+
+    fn os_autostart(&self) -> Option<bool> {
+        crate::detect_os_autostart_enabled()
     }
 
     fn apply_os_autostart(&self, enabled: bool) -> Result<(), String> {
@@ -900,7 +845,8 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
 
         let prev_prefs = read_unpoisoned(&self.prefs).clone();
         let prev_autostart = prev_prefs.autostart;
-        let prev_effective = lock_unpoisoned(&self.effective_os).launch_at_login;
+        // Login items may have changed outside the app since launch.
+        let prev_effective = self.backend.os_autostart();
 
         if self.backend.apply_os_autostart(enabled).is_err() {
             if self.is_shutting_down() {
@@ -918,22 +864,26 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
         let mut next_prefs = prev_prefs;
         next_prefs.autostart = enabled;
 
-        if write_desktop_prefs_to_dir(&self.data_dir, &next_prefs).is_err() {
-            warn!("remote host declined startup change: persisting desktop preferences failed");
+        if self.backend.os_autostart() != Some(enabled)
+            || write_desktop_prefs_to_dir(&self.data_dir, &next_prefs).is_err()
+        {
+            warn!("remote host could not verify or persist startup change");
             let rollback_target = prev_effective.unwrap_or(prev_autostart);
             if rollback_target != enabled {
                 if self.is_shutting_down() {
                     lock_unpoisoned(&self.effective_os).launch_at_login = None;
                     return Err(RemoteHostError::UnsupportedOnPlatform);
                 }
-                if self.backend.apply_os_autostart(rollback_target).is_ok() {
+                if self.backend.apply_os_autostart(rollback_target).is_ok()
+                    && self.backend.os_autostart() == Some(rollback_target)
+                {
                     lock_unpoisoned(&self.effective_os).launch_at_login = Some(rollback_target);
                 } else {
                     warn!("remote host startup rollback failed; marking effective startup unavailable");
                     lock_unpoisoned(&self.effective_os).launch_at_login = None;
                 }
             } else {
-                lock_unpoisoned(&self.effective_os).launch_at_login = Some(enabled);
+                lock_unpoisoned(&self.effective_os).launch_at_login = self.backend.os_autostart();
             }
             return Err(RemoteHostError::Declined);
         }
@@ -1094,7 +1044,7 @@ impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapte
 
         RemoteHostSettings {
             display_session: self.backend.display_session(),
-            startup_enabled: effective.launch_at_login,
+            startup_enabled: self.backend.os_autostart(),
             hotkey_preset: effective
                 .hotkey_preset
                 .filter(|preset| {
@@ -1167,6 +1117,8 @@ mod tests {
         display_session: RemoteDisplaySession,
         target_platform: TargetPlatform,
         fail_autostart: bool,
+        os_autostart: Option<bool>,
+        ignore_autostart: bool,
         fail_autostart_values: Vec<bool>,
         fail_hotkey_preset: Option<HotkeyPresetId>,
         fail_hotkey_presets: Vec<HotkeyPresetId>,
@@ -1191,6 +1143,8 @@ mod tests {
                 display_session: RemoteDisplaySession::Native,
                 target_platform: TargetPlatform::current(),
                 fail_autostart: false,
+                os_autostart: Some(false),
+                ignore_autostart: false,
                 fail_autostart_values: Vec::new(),
                 fail_hotkey_preset: None,
                 fail_hotkey_presets: Vec::new(),
@@ -1240,12 +1194,20 @@ mod tests {
             lock_unpoisoned(&self.state).target_platform
         }
 
+        fn os_autostart(&self) -> Option<bool> {
+            lock_unpoisoned(&self.state).os_autostart
+        }
+
         fn apply_os_autostart(&self, enabled: bool) -> Result<(), String> {
             let mut st = lock_unpoisoned(&self.state);
             st.autostart_calls.push(enabled);
             if st.fail_autostart || st.fail_autostart_values.contains(&enabled) {
+                st.os_autostart = None;
                 Err("simulated autostart failure".into())
             } else {
+                if !st.ignore_autostart {
+                    st.os_autostart = Some(enabled);
+                }
                 Ok(())
             }
         }
@@ -1318,6 +1280,7 @@ mod tests {
         initial_effective: EffectiveOsSettings,
     ) -> AdapterHarness {
         lock_unpoisoned(&backend.state).current_watcher_auto_sync = prefs.automatic_clipboard_sync;
+        lock_unpoisoned(&backend.state).os_autostart = initial_effective.launch_at_login;
         let initial_auto_sync = Some(prefs.automatic_clipboard_sync);
         let prefs_arc = Arc::new(RwLock::new(prefs));
         let prefs_writer = Arc::new(Mutex::new(()));
@@ -1438,6 +1401,29 @@ mod tests {
         } else {
             assert_eq!(platform, RemoteHostPlatform::Linux);
         }
+    }
+
+    #[test]
+    fn startup_snapshot_tracks_external_changes_and_declines_unconfirmed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = MockBackend::default();
+        let (adapter, prefs, _) = make_adapter(dir.path(), DesktopPrefs::default(), backend.clone());
+        lock_unpoisoned(&backend.state).os_autostart = Some(true);
+        assert_eq!(adapter.settings().startup_enabled, Some(true));
+        lock_unpoisoned(&backend.state).os_autostart = None;
+        assert_eq!(adapter.settings().startup_enabled, None);
+        {
+            let mut state = lock_unpoisoned(&backend.state);
+            state.os_autostart = Some(false);
+            state.ignore_autostart = true;
+        }
+        assert!(matches!(
+            adapter.apply(RemoteHostChange::Startup(true)),
+            Err(RemoteHostError::Declined)
+        ));
+        assert!(!read_unpoisoned(&prefs).autostart);
+        assert!(!dir.path().join("desktop_prefs.json").exists());
+        assert!(lock_unpoisoned(&backend.state).emitted_events.is_empty());
     }
 
     #[test]
@@ -1941,6 +1927,9 @@ mod tests {
             }
             fn hotkey_target_platform(&self) -> TargetPlatform {
                 TargetPlatform::Windows
+            }
+            fn os_autostart(&self) -> Option<bool> {
+                None
             }
             fn apply_os_autostart(&self, _enabled: bool) -> Result<(), String> {
                 if self.shutting_down.load(Ordering::Acquire) {
@@ -2477,6 +2466,79 @@ mod tests {
                 assert_eq!(recorded_calls, vec![true, false, false]);
             }
         }
+    }
+
+    #[test]
+    fn h2_failed_persist_after_timeout_restores_the_committed_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = DesktopPrefs {
+            automatic_clipboard_sync: false,
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
+        // Fail the next atomic write without disturbing the committed file.
+        std::fs::create_dir(dir.path().join("desktop_prefs.json.tmp")).unwrap();
+        let prefs = Arc::new(RwLock::new(initial));
+        let writer = Arc::new(Mutex::new(()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut coord = AutoSyncCoordinator::new(
+            Some(false),
+            stop.clone(),
+            Arc::new(ChannelAutoSyncApplier::with_timeout(
+                tx.clone(),
+                stop.clone(),
+                Duration::from_millis(10),
+            )),
+        );
+
+        // Hold the worker until the first enable has definitely timed out.
+        assert!(matches!(
+            transition_auto_sync(&prefs, &writer, dir.path(), &coord, true),
+            Err(AutoSyncError::WorkerFailed(_))
+        ));
+        assert_eq!(coord.effective_enabled(), None);
+        coord.applier = Arc::new(ChannelAutoSyncApplier::new(tx, stop.clone()));
+        let worker = std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            run_auto_sync_worker(rx, stop, |enabled| {
+                calls.push(enabled);
+                Ok(enabled)
+            });
+            calls
+        });
+        let retry = transition_auto_sync(&prefs, &writer, dir.path(), &coord, true);
+        coord.shutdown();
+        assert_eq!(worker.join().unwrap(), vec![true, false]);
+        assert!(matches!(retry, Err(AutoSyncError::PersistFailed(_))));
+        assert_eq!(coord.effective_enabled(), Some(false));
+        assert!(!read_unpoisoned(&prefs).automatic_clipboard_sync);
+        assert!(!read_persisted_prefs(dir.path()).automatic_clipboard_sync);
+    }
+
+    #[test]
+    fn h2_worker_restores_watcher_when_acknowledgement_cannot_be_delivered() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (reply, receiver) = std::sync::mpsc::sync_channel(0);
+        tx.send(AutoSyncWorkerMsg::Apply {
+            ticket_seq: 1,
+            desired: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            latest_seq: Arc::new(AtomicU64::new(1)),
+            committed_desired: Arc::new(AtomicBool::new(false)),
+            reply,
+        })
+        .unwrap();
+        drop(tx);
+        let mut receiver = Some(receiver);
+        let mut calls = Vec::new();
+        run_auto_sync_worker(rx, Arc::new(AtomicBool::new(false)), |enabled| {
+            calls.push(enabled);
+            // Lose the caller during apply, without setting the cancellation flag.
+            drop(receiver.take());
+            Ok(enabled)
+        });
+        assert_eq!(calls, vec![true, false]);
     }
 
     #[test]

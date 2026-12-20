@@ -664,12 +664,21 @@ where
 
     let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
     let shutdown_in_main = shutting_down.map(Arc::clone);
+    let deadline = Instant::now() + timeout;
+    // A stalled event loop can resume after both the request and its rollback
+    // timed out. Never start a queued OS change after the caller's deadline.
     let dispatch_res = enqueue_on_main(Box::new(move || {
         if shutdown_in_main
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
             let _ = reply_tx.send(Err("Desktop host is shutting down.".into()));
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = reply_tx.send(Err(
+                "timed out waiting for main-thread global shortcut operation".into(),
+            ));
             return;
         }
         let res = op();
@@ -684,7 +693,6 @@ where
         });
     }
 
-    let deadline = Instant::now() + timeout;
     loop {
         if is_shutting_down() {
             return Err("Desktop host is shutting down.".into());
@@ -771,7 +779,8 @@ where
         return Err("Desktop host is shutting down.".into());
     }
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
+    gs.unregister_all()
+        .map_err(|_| "Could not clear the previous global shortcuts.".to_string())?;
 
     let cb = Arc::new(callback);
     let mut report = HotkeyRegistrationReport::default();
@@ -1095,6 +1104,26 @@ mod tests {
                 "must reject invalid preset id {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn expired_shortcut_request_cannot_change_os_bindings_when_ui_resumes() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let result = dispatch_shortcut_op_on_main_thread(
+            false,
+            None,
+            Duration::ZERO,
+            |task| send.send(task).map_err(|_| "queue closed".to_string()),
+            move || {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().contains("timed out"));
+        receive.try_recv().unwrap()();
+        assert!(!called.load(Ordering::Acquire));
     }
 
     #[test]

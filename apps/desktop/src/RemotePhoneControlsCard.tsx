@@ -296,8 +296,11 @@ export function RemotePhoneControlsCard({
       if (loadStartSeq < settledListSeqRef.current) return;
       settledListSeqRef.current = loadStartSeq;
 
-      const incomingPeers = Array.isArray(state?.eligible_peers) ? state.eligible_peers : [];
-      const incomingGrants = Array.isArray(state?.grants) ? state.grants : [];
+      if (!Array.isArray(state?.eligible_peers) || !Array.isArray(state?.grants)) {
+        throw new Error("The desktop returned an incomplete permissions list.");
+      }
+      const incomingPeers = state.eligible_peers;
+      const incomingGrants = state.grants;
 
       // Reconcile per device: preserve any local save/revoke that committed after this
       // refresh started, while applying the refresh's authoritative state for all other devices.
@@ -489,6 +492,12 @@ export function RemotePhoneControlsCard({
           sanitizedLabel,
         );
         if (!mountedRef.current) return;
+        if (saved?.controller_device_id !== peer.device_id ||
+            !Array.isArray(saved.granted_scopes) ||
+            saved.granted_scopes.length !== selected.length ||
+            !selected.every(scope => saved.granted_scopes.includes(scope))) {
+          throw new Error("The desktop did not confirm the requested permissions. Refresh to verify access.");
+        }
         const normalizedGrant: RemoteControlGrantDto = {
           ...saved,
           granted_scopes: normalizeRemoteControlScopes(saved.granted_scopes),
@@ -556,8 +565,11 @@ export function RemotePhoneControlsCard({
       busyByDeviceRef.current = { ...busyByDeviceRef.current, [deviceId]: "revoke" };
       setBusyByDevice((prev) => ({ ...prev, [deviceId]: "revoke" }));
       try {
-        await api.revokeRemoteControlGrant(deviceId);
+        const response = await api.revokeRemoteControlGrant(deviceId);
         if (!mountedRef.current) return;
+        if (typeof response?.revoked !== "boolean") {
+          throw new Error("The desktop did not confirm revocation. Refresh to verify access.");
+        }
         const commitSeq = ++opSeqRef.current;
         deviceCommitsRef.current[deviceId] = {
           commitSeq,
@@ -584,7 +596,7 @@ export function RemotePhoneControlsCard({
           ...prev,
           [deviceId]: [],
         }));
-        notify?.("Remote phone access revoked", displayName);
+        notify?.(response.revoked ? "Remote phone access revoked" : "Phone access was already off", displayName);
         onGrantsChanged?.();
       } catch (err) {
         if (!mountedRef.current) return;

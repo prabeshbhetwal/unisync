@@ -205,6 +205,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // Switch to genuine non-Tauri browser-preview mode (!isTauri() and no native invoke)
     clearMocks();
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     Object.defineProperty(globalThis, "isTauri", { value: false, configurable: true });
 
     const previewSpaces = await api.getSpacesState();

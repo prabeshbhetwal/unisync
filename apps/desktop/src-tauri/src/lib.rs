@@ -2014,6 +2014,13 @@ fn format_tray_status_label(
     }
 }
 
+// AppIndicator ignores hover tooltips. Keep the full status in the menu and
+// clear the short panel label as soon as automatic sync resumes.
+#[cfg(any(target_os = "linux", test))]
+fn linux_tray_title(setup_completed: bool, automatic_sync: bool) -> Option<&'static str> {
+    (setup_completed && !automatic_sync).then_some("Manual")
+}
+
 async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
     if state.shutting_down.load(Ordering::Acquire) {
         return;
@@ -2053,6 +2060,8 @@ async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
         }
         if let Some(tray) = app_for_main.tray_by_id(TRAY_ID) {
             let _ = tray.set_tooltip(Some(&tooltip));
+            #[cfg(target_os = "linux")]
+            let _ = tray.set_title(linux_tray_title(setup_completed, automatic_sync));
         }
     });
 }
@@ -5301,15 +5310,32 @@ fn detect_file_autostart_enabled(
     expected_exe: &Path,
     validator: fn(&str, &Path) -> bool,
 ) -> Option<bool> {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Never wait on a FIFO or follow a substituted symlink during an RPC.
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
     };
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_AUTOSTART_ENTRY_BYTES {
         return Some(false);
     }
-    evaluate_autostart_read_result(std::fs::read_to_string(path), expected_exe, validator)
+    let mut content = String::new();
+    file.take(MAX_AUTOSTART_ENTRY_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    if content.len() as u64 > MAX_AUTOSTART_ENTRY_BYTES {
+        return None;
+    }
+    evaluate_autostart_read_result(Ok(content), expected_exe, validator)
 }
 
 /// Probes the OS launch-at-login registration without mutating system state.
@@ -7009,6 +7035,13 @@ mod tests {
         assert!(!should_hide_on_toggle(true, false, false));
         assert!(!should_hide_on_toggle(true, true, true));
         assert!(!should_hide_on_toggle(false, false, false));
+    }
+
+    #[test]
+    fn linux_tray_title_clears_when_automatic_sync_resumes() {
+        assert_eq!(linux_tray_title(false, false), None);
+        assert_eq!(linux_tray_title(true, false), Some("Manual"));
+        assert_eq!(linux_tray_title(true, true), None);
     }
 
     #[test]

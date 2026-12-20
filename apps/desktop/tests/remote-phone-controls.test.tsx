@@ -371,6 +371,7 @@ describe("RemotePhoneControlsCard pure helpers", () => {
 
   test("API fallback starts with empty grants (opt-in default off)", async () => {
     clearMocks();
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     const state = await api.listRemoteControlGrants();
     expect(state.grants).toEqual([]);
     expect(state.eligible_peers).toEqual([]);
@@ -902,6 +903,45 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(getCard(id).textContent).toContain(
       "Select at least 1 scope to save, or click Revoke Access.",
     );
+  });
+
+  test("a partially initialized Tauri bridge cannot simulate a grant or a revocation", async () => {
+    clearMocks();
+    expect("__TAURI_INTERNALS__" in window).toBe(true);
+    const id = PERSONAL_IPHONE_PEER.device_id;
+    await expect(api.listRemoteControlGrants()).rejects.toThrow();
+    await expect(api.setRemoteControlGrant(id, ["startup"], "Phone")).rejects.toThrow();
+    await expect(api.revokeRemoteControlGrant(id)).rejects.toThrow();
+  });
+
+  test("an incomplete permission response never reports default off", async () => {
+    listGrantsOverride = async () => ({ eligible_peers: [] } as unknown as RemoteControlGrantsStateDto);
+    await mount(<RemotePhoneControlsCard />);
+    expect(document.body.textContent).toContain("incomplete permissions list");
+    expect(document.body.textContent).not.toContain("Default off");
+  });
+
+  test("a mismatched save or missing revocation receipt cannot change confirmed permissions", async () => {
+    const id = PERSONAL_IPHONE_PEER.device_id;
+    const grant: RemoteControlGrantDto = {
+      controller_device_id: id, label: "Phone", granted_at_ms: 1, granted_scopes: ["startup"],
+    };
+    mockIPC(async (command) => {
+      if (command === "list_remote_control_grants") {
+        return { grants: [grant], eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, grant)] };
+      }
+      if (command === "set_remote_control_grant") return grant;
+      if (command === "revoke_remote_control_grant") return {};
+      throw new Error("Unexpected command");
+    });
+    await mount(<RemotePhoneControlsCard />);
+    await act(async () => { getScopeCheckbox(id, "hotkeys").click(); });
+    await act(async () => { getButtonInCard(id, "Save Permissions")!.click(); });
+    expect(document.body.textContent).toContain("did not confirm the requested permissions");
+    expect(getCard(id).textContent).toContain("Authorized · 1 scope");
+    await act(async () => { getButtonInCard(id, "Revoke Access")!.click(); });
+    expect(document.body.textContent).toContain("did not confirm revocation");
+    expect(getCard(id).textContent).toContain("Authorized · 1 scope");
   });
 
   test("native Tauri missing-command rejection is never replaced with fake in-memory security grants", async () => {

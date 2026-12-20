@@ -580,15 +580,9 @@ function listenWithFallback<T>(
     });
 }
 
-function hasNativeTauriInvoke(): boolean {
-  if (typeof window === "undefined") return false;
-  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
-    .__TAURI_INTERNALS__;
-  return typeof internals?.invoke === "function";
-}
-
 function isTauriRuntime(): boolean {
-  return isTauri() || hasNativeTauriInvoke();
+  // An incomplete native bridge must never simulate a successful permission change.
+  return isTauri() || (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window);
 }
 
 /**
@@ -602,7 +596,7 @@ async function invokeWithFallback<T>(
   args: Record<string, unknown> | undefined,
   fallback: () => T | Promise<T>,
 ): Promise<T> {
-  if (!isTauriRuntime()) {
+  if (!import.meta.env.PROD && !isTauriRuntime()) {
     return await fallback();
   }
   return await invoke<T>(command, args);
