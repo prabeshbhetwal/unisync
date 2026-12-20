@@ -930,7 +930,6 @@ export default function App() {
           pendingHotkeyReadSeqsRef.current.delete(seq);
           if (
             needsHotkeyReconcileAfterReadFailRef.current &&
-            pendingHotkeyReadSeqsRef.current.size === 0 &&
             seq === hotkeySeqRef.current &&
             !isDisposed?.() &&
             appMountedRef.current

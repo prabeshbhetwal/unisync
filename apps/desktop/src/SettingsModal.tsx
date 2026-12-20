@@ -913,7 +913,6 @@ export function SettingsModal({
             standalonePendingHotkeyReadSeqsRef.current.delete(seq);
             if (
               standaloneNeedsHotkeyReconcileAfterReadFailRef.current &&
-              standalonePendingHotkeyReadSeqsRef.current.size === 0 &&
               seq === standaloneHotkeySeqRef.current &&
               (!isAlive || isAlive()) &&
               hotkeyMountedRef.current &&
