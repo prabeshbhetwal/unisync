@@ -216,6 +216,8 @@ export function RemotePhoneControlsCard({
   >({});
   const busyByDeviceRef = useRef<Record<string, "save" | "revoke">>({});
   const lastGrantSigRef = useRef<Record<string, string>>({});
+  const latestAuthoritativeGrantRef = useRef<Record<string, RemoteControlGrantDto | null>>({});
+  const failedMutationSeqRef = useRef<Record<string, number>>({});
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -346,11 +348,45 @@ export function RemotePhoneControlsCard({
       }
 
       const prevSigs = lastGrantSigRef.current;
+      const busyAtSettle = { ...busyByDeviceRef.current };
       const nextSigs: Record<string, string> = {};
+      const nextAuthGrants: Record<string, RemoteControlGrantDto | null> = {};
+      const syncDraftById = new Map<string, RemoteControlScope[]>();
+
       for (const peer of reconciledPeers) {
-        nextSigs[peer.device_id] = grantSignature(peer.grant);
+        const id = peer.device_id;
+        const incomingSig = grantSignature(peer.grant);
+        nextAuthGrants[id] = peer.grant;
+
+        const prevSig = prevSigs[id];
+        const hasPrevSig = id in prevSigs;
+        const isBusy = Boolean(busyAtSettle[id]);
+        const failedSeq = failedMutationSeqRef.current[id];
+        const shouldReconcileFailed = failedSeq !== undefined && loadStartSeq > failedSeq;
+
+        if (isBusy && hasPrevSig) {
+          // Do not advance the synced grant signature while this device has an
+          // in-flight mutation; if that mutation fails, preserving the prior
+          // signature ensures draft scopes reconcile to authoritative backend
+          // state instead of staying sticky across identical refreshes.
+          nextSigs[id] = prevSig;
+        } else if (!hasPrevSig || prevSig !== incomingSig || shouldReconcileFailed) {
+          nextSigs[id] = incomingSig;
+          syncDraftById.set(id, normalizeRemoteControlScopes(peer.grant?.granted_scopes));
+          delete failedMutationSeqRef.current[id];
+        } else {
+          nextSigs[id] = incomingSig;
+        }
       }
+
+      for (const id of Object.keys(failedMutationSeqRef.current)) {
+        if (!(id in nextAuthGrants)) {
+          delete failedMutationSeqRef.current[id];
+        }
+      }
+
       lastGrantSigRef.current = nextSigs;
+      latestAuthoritativeGrantRef.current = nextAuthGrants;
 
       setRawPeers(reconciledPeers);
       setRawGrants(reconciledGrants);
@@ -364,14 +400,12 @@ export function RemotePhoneControlsCard({
         const next: Record<string, RemoteControlScope[]> = {};
         for (const peer of reconciledPeers) {
           const id = peer.device_id;
-          const sig = nextSigs[id];
-          const prevSig = prevSigs[id];
-          if (busyByDeviceRef.current[id] && id in prev) {
+          if (syncDraftById.has(id)) {
+            next[id] = syncDraftById.get(id)!;
+          } else if (id in prev) {
             next[id] = prev[id];
-          } else if (prevSig !== sig || !(id in prev)) {
-            next[id] = normalizeRemoteControlScopes(peer.grant?.granted_scopes);
           } else {
-            next[id] = prev[id];
+            next[id] = normalizeRemoteControlScopes(peer.grant?.granted_scopes);
           }
         }
         return next;
@@ -394,6 +428,7 @@ export function RemotePhoneControlsCard({
 
   const toggleScope = useCallback((deviceId: string, scope: RemoteControlScope, checked: boolean) => {
     setActionError("");
+    delete failedMutationSeqRef.current[deviceId];
     setDraftScopes((prev) => {
       const current = prev[deviceId] ?? [];
       const nextSet = new Set<RemoteControlScope>(current);
@@ -407,6 +442,34 @@ export function RemotePhoneControlsCard({
         [deviceId]: normalizeRemoteControlScopes(Array.from(nextSet)),
       };
     });
+  }, []);
+
+  const reconcileFailedMutation = useCallback((deviceId: string, failSeq: number) => {
+    if (deviceId in latestAuthoritativeGrantRef.current) {
+      const authoritativeGrant = latestAuthoritativeGrantRef.current[deviceId];
+      const authoritativeSig = grantSignature(authoritativeGrant);
+      if (authoritativeSig !== lastGrantSigRef.current[deviceId]) {
+        // An authoritative refresh updated this device's backend grant while the
+        // failed mutation was in flight. Reconcile the draft immediately to the
+        // authoritative backend scopes so stale failed checkboxes cannot remain
+        // falsely selected against the updated grant state.
+        lastGrantSigRef.current = {
+          ...lastGrantSigRef.current,
+          [deviceId]: authoritativeSig,
+        };
+        delete failedMutationSeqRef.current[deviceId];
+        setDraftScopes((prev) =>
+          deviceId in prev
+            ? {
+                ...prev,
+                [deviceId]: normalizeRemoteControlScopes(authoritativeGrant?.granted_scopes),
+              }
+            : prev,
+        );
+        return;
+      }
+    }
+    failedMutationSeqRef.current[deviceId] = failSeq;
   }, []);
 
   const handleSaveGrant = useCallback(
@@ -439,6 +502,11 @@ export function RemotePhoneControlsCard({
           ...lastGrantSigRef.current,
           [peer.device_id]: grantSignature(normalizedGrant),
         };
+        latestAuthoritativeGrantRef.current = {
+          ...latestAuthoritativeGrantRef.current,
+          [peer.device_id]: normalizedGrant,
+        };
+        delete failedMutationSeqRef.current[peer.device_id];
         setRawPeers((prev) =>
           prev.map((item) =>
             item.device_id === peer.device_id ? { ...item, grant: normalizedGrant } : item,
@@ -460,9 +528,11 @@ export function RemotePhoneControlsCard({
         onGrantsChanged?.();
       } catch (err) {
         if (!mountedRef.current) return;
-        actionErrorSeqRef.current = ++opSeqRef.current;
+        const failSeq = ++opSeqRef.current;
+        actionErrorSeqRef.current = failSeq;
         setActionError(String(err));
         notify?.("Couldn't save phone permissions", String(err));
+        reconcileFailedMutation(peer.device_id, failSeq);
       } finally {
         const nextBusy = { ...busyByDeviceRef.current };
         delete nextBusy[peer.device_id];
@@ -476,7 +546,7 @@ export function RemotePhoneControlsCard({
         }
       }
     },
-    [draftScopes, notify, onGrantsChanged],
+    [draftScopes, notify, onGrantsChanged, reconcileFailedMutation],
   );
 
   const handleRevokeGrant = useCallback(
@@ -497,6 +567,11 @@ export function RemotePhoneControlsCard({
           ...lastGrantSigRef.current,
           [deviceId]: "none",
         };
+        latestAuthoritativeGrantRef.current = {
+          ...latestAuthoritativeGrantRef.current,
+          [deviceId]: null,
+        };
+        delete failedMutationSeqRef.current[deviceId];
         setRawPeers((prev) =>
           prev.map((item) =>
             item.device_id === deviceId ? { ...item, grant: null } : item,
@@ -513,9 +588,11 @@ export function RemotePhoneControlsCard({
         onGrantsChanged?.();
       } catch (err) {
         if (!mountedRef.current) return;
-        actionErrorSeqRef.current = ++opSeqRef.current;
+        const failSeq = ++opSeqRef.current;
+        actionErrorSeqRef.current = failSeq;
         setActionError(String(err));
         notify?.("Couldn't revoke phone access", String(err));
+        reconcileFailedMutation(deviceId, failSeq);
       } finally {
         const nextBusy = { ...busyByDeviceRef.current };
         delete nextBusy[deviceId];
@@ -529,7 +606,7 @@ export function RemotePhoneControlsCard({
         }
       }
     },
-    [notify, onGrantsChanged],
+    [notify, onGrantsChanged, reconcileFailedMutation],
   );
 
   const authorizedCount =

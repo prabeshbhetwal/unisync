@@ -69,6 +69,10 @@ let failSpacesRead: boolean;
 let failHotkeysRead: boolean;
 let spacesReadCalls: number;
 let hotkeysReadCalls: number;
+let getHotkeyOverride: (() => Promise<HotkeyPrefsDto>) | null;
+let setHotkeyPrefsOverride: ((prefs: HotkeyPrefsDto) => Promise<HotkeyPrefsDto>) | null;
+let setHotkeyPrefsCalls: HotkeyPrefsDto[];
+let legacySetHotkeyCalls: string[];
 const originals = new Map<string, PropertyDescriptor | undefined>();
 
 beforeEach(async () => {
@@ -90,10 +94,14 @@ beforeEach(async () => {
   failHotkeysRead = false;
   spacesReadCalls = 0;
   hotkeysReadCalls = 0;
+  getHotkeyOverride = null;
+  setHotkeyPrefsOverride = null;
+  setHotkeyPrefsCalls = [];
+  legacySetHotkeyCalls = [];
 
   mockWindows("main");
   mockIPC(
-    async (cmd) => {
+    async (cmd, args) => {
       if (cmd === "get_spaces_state") {
         spacesReadCalls += 1;
         if (failSpacesRead) {
@@ -109,16 +117,29 @@ beforeEach(async () => {
       }
       if (cmd === "get_hotkey_prefs") {
         hotkeysReadCalls += 1;
+        if (getHotkeyOverride) {
+          return await getHotkeyOverride();
+        }
         if (failHotkeysRead) {
           throw new Error("Native get_hotkey_prefs IPC failure");
         }
         return structuredClone(CONFIRMED_HOTKEYS);
       }
       if (cmd === "set_hotkey_prefs") {
+        const payload = (args as { prefs: HotkeyPrefsDto }).prefs;
+        setHotkeyPrefsCalls.push(structuredClone(payload));
+        if (setHotkeyPrefsOverride) {
+          return await setHotkeyPrefsOverride(payload);
+        }
         if (failHotkeysRead) {
           throw new Error("Native set_hotkey_prefs IPC failure");
         }
-        return structuredClone(CONFIRMED_HOTKEYS);
+        return structuredClone(payload);
+      }
+      if (cmd === "set_hotkey") {
+        const hotkey = (args as { hotkey: string }).hotkey;
+        legacySetHotkeyCalls.push(hotkey);
+        return undefined;
       }
       if (cmd === "get_content_hidden") return false;
       if (cmd === "get_status") return structuredClone(STATUS);
@@ -241,5 +262,246 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(activePresetAfter?.textContent).toContain("Plain-Text Purist");
     expect(activePresetAfter?.textContent).not.toContain("Standard (Recommended)");
     expect(document.body.textContent).toContain("Alt+Shift+S");
+  });
+
+  test("M-C: mounted App + SettingsModal handles rapid out-of-order remote-settings-changed hotkey updates so Stack Only wins over late Standard", async () => {
+    const standardHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "standard",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "Ctrl+Shift+V",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+    const stackOnlyHotkeys: HotkeyPrefsDto = {
+      ...CONFIRMED_HOTKEYS,
+      preset: "stack_only",
+      copied_stack: "Alt+Shift+V",
+      quick_shelf: "",
+      paste_next: "Ctrl+Alt+Shift+V",
+    };
+
+    await mount(<App />);
+
+    // Open Settings -> Hotkeys & Stack tab
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+
+    const openHotkeysTab = async () => {
+      const btn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Hotkeys & Stack"),
+      );
+      expect(btn).toBeDefined();
+      await act(async () => {
+        btn!.click();
+      });
+    };
+    await openHotkeysTab();
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Plain-Text Purist",
+    );
+
+    // Intercept subsequent get_hotkey_prefs calls triggered by rapid remote-settings-changed events
+    const deferredReads: Array<PromiseWithResolvers<HotkeyPrefsDto>> = [];
+    getHotkeyOverride = () => {
+      const deferred = Promise.withResolvers<HotkeyPrefsDto>();
+      deferredReads.push(deferred);
+      return deferred.promise;
+    };
+
+    // Emit two rapid remote-settings-changed events: Standard -> Stack Only
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset", preset: "standard" });
+      await emit("remote-settings-changed", { change: "hotkey_preset", preset: "stack_only" });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Single sequenced reader in App issues exactly 1 hotkey fetch per event (no duplicate SettingsModal fetch)
+    expect(deferredReads).toHaveLength(2);
+
+    // Newer Stack Only reply arrives first
+    await act(async () => {
+      deferredReads[1]!.resolve(structuredClone(stackOnlyHotkeys));
+      await Promise.resolve();
+    });
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Stack Only",
+    );
+    const getQuickShelfKeycapText = () => {
+      const row = [...document.querySelectorAll(".setting-row")].find((el) =>
+        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+      );
+      return row?.querySelector("button")?.textContent?.trim();
+    };
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+
+    // Stale Standard reply arrives late out-of-order and MUST NOT overwrite Stack Only
+    await act(async () => {
+      deferredReads[0]!.resolve(structuredClone(standardHotkeys));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+
+    const activePresetAfterLateReply =
+      document.querySelector<HTMLButtonElement>(".dev-row.is-active");
+    expect(activePresetAfterLateReply?.textContent).toContain("Stack Only");
+    expect(activePresetAfterLateReply?.textContent).not.toContain("Standard (Recommended)");
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+
+    // Close and reopen SettingsModal to confirm App's source-of-truth state also retains Stack Only
+    const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn!.click();
+    });
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+    await openHotkeysTab();
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Stack Only",
+    );
+    expect(getQuickShelfKeycapText()).toBe("Unbound");
+  });
+
+  test("M-F: local hotkey preset save calls set_hotkey_prefs without legacy set_hotkey and handles rejection without applying failed preset", async () => {
+    await mount(<App />);
+
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+
+    const openHotkeysTab = async () => {
+      const btn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Hotkeys & Stack"),
+      );
+      expect(btn).toBeDefined();
+      await act(async () => {
+        btn!.click();
+      });
+    };
+    await openHotkeysTab();
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Plain-Text Purist",
+    );
+
+    const findPresetButton = (name: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(".dev-row")].find((b) =>
+        b.textContent?.includes(name),
+      );
+
+    // 1. Local save to Standard (which has a non-empty quick_shelf) calls set_hotkey_prefs ONLY,
+    // NEVER legacy set_hotkey.
+    const standardBtn = findPresetButton("Standard (Recommended)");
+    expect(standardBtn).toBeDefined();
+    await act(async () => {
+      standardBtn!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(setHotkeyPrefsCalls).toHaveLength(1);
+    expect(setHotkeyPrefsCalls[0]!.preset).toBe("standard");
+    expect(setHotkeyPrefsCalls[0]!.quick_shelf.length).toBeGreaterThan(0);
+    expect(legacySetHotkeyCalls).toEqual([]);
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Standard (Recommended)",
+    );
+    expect(document.querySelector('[data-testid="hotkey-error"]')).toBeNull();
+
+    // 2. Interactive keycap recorder for Quick Shelf also calls set_hotkey_prefs ONLY, NEVER set_hotkey.
+    const quickShelfRow = [...document.querySelectorAll(".setting-row")].find((el) =>
+      el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+    );
+    const quickShelfBtn = quickShelfRow?.querySelector<HTMLButtonElement>("button");
+    expect(quickShelfBtn).not.toBeNull();
+    await act(async () => {
+      quickShelfBtn!.click();
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new win.KeyboardEvent("keydown", {
+          key: "k",
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(setHotkeyPrefsCalls).toHaveLength(2);
+    expect(setHotkeyPrefsCalls[1]!.quick_shelf).toBe("Ctrl+Shift+K");
+    expect(legacySetHotkeyCalls).toEqual([]);
+
+    // 3. Rejection (e.g., partial local registration failure rolled back in Rust) surfaces the error
+    // cleanly and does NOT apply the failed preset to App or SettingsModal state.
+    setHotkeyPrefsOverride = async () => {
+      throw new Error("Partial hotkey registration failed for Quick Shelf (Alt+Shift+S); rolled back");
+    };
+
+    const puristBtn = findPresetButton("Plain-Text Purist");
+    expect(puristBtn).toBeDefined();
+    await act(async () => {
+      puristBtn!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(setHotkeyPrefsCalls).toHaveLength(3);
+    expect(setHotkeyPrefsCalls[2]!.preset).toBe("plain_text_purist");
+    expect(legacySetHotkeyCalls).toEqual([]);
+
+    const errorEl = document.querySelector<HTMLElement>('[data-testid="hotkey-error"]');
+    expect(errorEl).not.toBeNull();
+    expect(errorEl!.getAttribute("role")).toBe("alert");
+    expect(errorEl!.textContent).toContain(
+      "Partial hotkey registration failed for Quick Shelf (Alt+Shift+S); rolled back",
+    );
+    expect(document.body.textContent).toContain("Couldn't apply hotkey preset");
+
+    // Active preset MUST remain Standard (never falsely switched to Plain-Text Purist)
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Standard (Recommended)",
+    );
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).not.toContain(
+      "Plain-Text Purist",
+    );
+
+    // Close and reopen SettingsModal to confirm App state also retained Standard + Ctrl+Shift+K
+    const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
+    await act(async () => {
+      closeBtn!.click();
+    });
+    await act(async () => {
+      await emit("unisync://picker-shown", "settings");
+    });
+    await act(async () => {
+      await Bun.sleep(10);
+    });
+    await openHotkeysTab();
+
+    expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
+      "Standard (Recommended)",
+    );
+    expect(document.body.textContent).toContain("Ctrl+Shift+K");
   });
 });

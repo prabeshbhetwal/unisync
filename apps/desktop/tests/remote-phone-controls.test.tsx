@@ -1372,4 +1372,213 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(getHotkeyCalls).toBe(1);
     expect(onHotkeyPrefsChange).not.toHaveBeenCalled();
   });
+
+  test("M-B: busy save failing while an authoritative refresh arrives reconciles draft scopes cleanly across subsequent refreshes", async () => {
+    const id = PERSONAL_IPHONE_PEER.device_id;
+    const peers = [SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER];
+    grantsState = {
+      grants: [],
+      eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, null)],
+    };
+
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={0} />);
+
+    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getScopeCheckbox(id, "startup").checked).toBe(false);
+    expect(getScopeCheckbox(id, "sync_policy").checked).toBe(false);
+
+    // User selects Startup and clicks Authorize Phone, keeping the save in flight
+    const pendingSave = Promise.withResolvers<RemoteControlGrantDto>();
+    setGrantOverride = () => pendingSave.promise;
+
+    await act(async () => {
+      getScopeCheckbox(id, "startup").click();
+    });
+    expect(getScopeCheckbox(id, "startup").checked).toBe(true);
+
+    await act(async () => {
+      getButtonInCard(id, "Authorize Phone")!.click();
+    });
+    expect(setGrantCalls).toHaveLength(1);
+
+    // While the device is busy saving Startup, an authoritative refresh arrives
+    // carrying backend grant with Sync Policy active and NOT Startup
+    const backendSyncGrant: RemoteControlGrantDto = {
+      controller_device_id: id,
+      granted_scopes: ["sync_policy"],
+      granted_at_ms: 1_700_000_500_000,
+      label: "Alex's iPhone",
+    };
+    grantsState = {
+      grants: [backendSyncGrant],
+      eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, backendSyncGrant)],
+    };
+
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={1} />);
+    expect(getCard(id).textContent).toContain("Authorized · 1 scope");
+
+    // Now the in-flight save of Startup fails
+    await act(async () => {
+      pendingSave.reject(new Error("Save rejected: grant updated concurrently"));
+      await Promise.resolve();
+    });
+
+    // Error is surfaced AND draft immediately reconciles to authoritative backend scopes
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      "Save rejected: grant updated concurrently",
+    );
+    expect(getCard(id).textContent).toContain("Authorized · 1 scope");
+    expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
+    expect(getScopeCheckbox(id, "startup").checked).toBe(false);
+
+    // Subsequent identical refresh clears the action error and MUST keep Sync Policy checked
+    // and Startup unchecked (never leaving Startup falsely checked with no error)
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={2} />);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(getCard(id).textContent).toContain("Authorized · 1 scope");
+    expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
+    expect(getScopeCheckbox(id, "startup").checked).toBe(false);
+
+    // Explicit Refresh button click with identical backend grant remains accurate
+    const refreshBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh trusted phones"]',
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
+    expect(getScopeCheckbox(id, "startup").checked).toBe(false);
+  });
+
+  test("M-B: failed save against unchanged backend grant reconciles stale draft on subsequent refresh", async () => {
+    const id = PERSONAL_IPHONE_PEER.device_id;
+    const peers = [SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER];
+    const backendSyncGrant: RemoteControlGrantDto = {
+      controller_device_id: id,
+      granted_scopes: ["sync_policy"],
+      granted_at_ms: 1_700_000_510_000,
+      label: "Alex's iPhone",
+    };
+    grantsState = {
+      grants: [backendSyncGrant],
+      eligible_peers: [makeEligible(PERSONAL_IPHONE_PEER, backendSyncGrant)],
+    };
+
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={0} />);
+    expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
+    expect(getScopeCheckbox(id, "startup").checked).toBe(false);
+
+    // User adds Startup and starts Save Permissions
+    const pendingSave = Promise.withResolvers<RemoteControlGrantDto>();
+    setGrantOverride = () => pendingSave.promise;
+
+    await act(async () => {
+      getScopeCheckbox(id, "startup").click();
+    });
+    await act(async () => {
+      getButtonInCard(id, "Save Permissions")!.click();
+    });
+
+    // While busy, authoritative refresh confirms backend still only has Sync Policy
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={1} />);
+
+    // Save rejects
+    await act(async () => {
+      pendingSave.reject(new Error("Remote control store write failed"));
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      "Remote control store write failed",
+    );
+
+    // Subsequent identical refresh clears the error and reconciles the failed draft
+    await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={2} />);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(getCard(id).textContent).toContain("Authorized · 1 scope");
+    expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
+    expect(getScopeCheckbox(id, "startup").checked).toBe(false);
+  });
+
+  test("M-C: standalone SettingsModal sequences rapid remote-settings-changed hotkey fetches so Stack Only wins over late Standard", async () => {
+    const standardHotkeys: HotkeyPrefsDto = {
+      ...DEFAULT_HOTKEYS,
+      preset: "standard",
+      quick_shelf: "Ctrl+Shift+V",
+    };
+    const stackOnlyHotkeys: HotkeyPrefsDto = {
+      ...DEFAULT_HOTKEYS,
+      preset: "stack_only",
+      quick_shelf: "",
+    };
+
+    const onHotkeyPrefsChange = mock(() => {});
+    const modalProps: SettingsModalProps = {
+      open: true,
+      initialTab: "hotkeys",
+      onClose: () => {},
+      status: makeStatus([SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER]),
+      appearance: { theme: "dark", accent: "indigo", density: "comfortable" },
+      changeAppearance: () => {},
+      spacesState: {
+        enabled: true,
+        active_scope: "personal",
+        work_safe: false,
+        device_roles: {},
+        routing_rules: [],
+        auto_detect_app_space: true,
+        require_biometric_personal_unlock: false,
+      },
+      onSpacesStateChange: () => {},
+      hotkeyPrefs: DEFAULT_HOTKEYS,
+      onHotkeyPrefsChange,
+      onClipboardPolicyChange: () => {},
+      transfers: [],
+      plugins: [],
+      onRefreshPlugins: async () => {},
+      updateInfo: null,
+      updateProgress: null,
+      checkingUpdate: false,
+      installingUpdate: false,
+      onCheckUpdates: async () => {},
+      onInstallUpdate: async () => {},
+      onOpenPairDevice: () => {},
+      run: async (task) => {
+        await task();
+        return true;
+      },
+      notify: () => {},
+      removeUnpinned: () => {},
+    };
+
+    await mount(<SettingsModal {...modalProps} />);
+
+    const replyStandard = Promise.withResolvers<HotkeyPrefsDto>();
+    const replyStackOnly = Promise.withResolvers<HotkeyPrefsDto>();
+    let fetchIndex = 0;
+    getHotkeyOverride = () => {
+      fetchIndex += 1;
+      return fetchIndex === 1 ? replyStandard.promise : replyStackOnly.promise;
+    };
+
+    await act(async () => {
+      await emit("remote-settings-changed", { change: "hotkey_preset" });
+      await emit("remote-settings-changed", { change: "hotkey_preset" });
+    });
+
+    expect(getHotkeyCalls).toBe(2);
+
+    // Newer Stack Only resolves first, then stale Standard resolves late
+    await act(async () => {
+      replyStackOnly.resolve(stackOnlyHotkeys);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      replyStandard.resolve(standardHotkeys);
+      await Promise.resolve();
+    });
+
+    expect(onHotkeyPrefsChange).toHaveBeenCalledTimes(1);
+    expect(onHotkeyPrefsChange).toHaveBeenCalledWith(stackOnlyHotkeys);
+  });
 });

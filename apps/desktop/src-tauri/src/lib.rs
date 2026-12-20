@@ -723,6 +723,71 @@ where
     Ok(result)
 }
 
+/// Derives the active runtime [`PrivacyPolicyConfig`] from committed [`DesktopPrefs`].
+pub(crate) fn privacy_policy_from_prefs(prefs: &DesktopPrefs) -> PrivacyPolicyConfig {
+    PrivacyPolicyConfig {
+        capture_enabled: prefs.setup_completed && prefs.capture_enabled,
+        excluded_app_ids: Vec::new(),
+        excluded_app_substrings: prefs.excluded_apps.clone(),
+    }
+}
+
+/// Mutates privacy preferences transactionally under `prefs_writer`, persists to disk, commits in
+/// memory, and invokes `apply_runtime(&policy)` **inside** the `prefs_writer` critical section so
+/// concurrent capture and exclusion updates can NEVER apply runtime policies out of order relative
+/// to persisted preferences.
+pub(crate) fn mutate_privacy_prefs_transactional<M, A>(
+    prefs: &Arc<RwLock<DesktopPrefs>>,
+    prefs_writer: &Arc<Mutex<()>>,
+    data_dir: &Path,
+    mutate: M,
+    apply_runtime: A,
+) -> Result<PrivacyPolicyConfig, String>
+where
+    M: FnOnce(&mut DesktopPrefs),
+    A: FnOnce(&PrivacyPolicyConfig),
+{
+    let _writer = lock_unpoisoned(prefs_writer);
+    let mut candidate = read_unpoisoned(prefs).clone();
+    mutate(&mut candidate);
+    let policy = privacy_policy_from_prefs(&candidate);
+    write_desktop_prefs_to_dir(data_dir, &candidate)?;
+    *write_unpoisoned(prefs) = candidate;
+    apply_runtime(&policy);
+    Ok(policy)
+}
+
+/// Registers browser native messaging manifests and updates `native_host_extension_ids` in a single
+/// `prefs_writer` critical section so omitted (`None`) extension IDs always read the latest saved
+/// IDs and concurrent registrations never desync manifests from persisted preferences.
+pub(crate) fn register_browser_native_host_transactional<F>(
+    prefs: &Arc<RwLock<DesktopPrefs>>,
+    prefs_writer: &Arc<Mutex<()>>,
+    data_dir: &Path,
+    chrome_extension_ids: Option<Vec<String>>,
+    register_fn: F,
+) -> Result<otp_bridge::NativeHostRegistrationDto, String>
+where
+    F: FnOnce(&Path, &[String]) -> Result<otp_bridge::NativeHostRegistrationDto, String>,
+{
+    let validated_override = match chrome_extension_ids {
+        Some(provided) => Some(otp_bridge::normalize_chrome_extension_ids(&provided)?),
+        None => None,
+    };
+
+    let _writer = lock_unpoisoned(prefs_writer);
+    let mut candidate = read_unpoisoned(prefs).clone();
+    let effective_ids = match validated_override {
+        Some(ids) => ids,
+        None => candidate.native_host_extension_ids.clone(),
+    };
+    let result = register_fn(data_dir, &effective_ids)?;
+    candidate.native_host_extension_ids = result.chrome_extension_ids.clone();
+    write_desktop_prefs_to_dir(data_dir, &candidate)?;
+    *write_unpoisoned(prefs) = candidate;
+    Ok(result)
+}
+
 impl AppState {
     fn mutate_prefs_sync<F, R>(&self, mutate: F) -> Result<R, String>
     where
@@ -3162,27 +3227,19 @@ async fn register_browser_native_host(
     state: State<'_, Arc<AppState>>,
     chrome_extension_ids: Option<Vec<String>>,
 ) -> Result<otp_bridge::NativeHostRegistrationDto, String> {
-    let ids = match chrome_extension_ids {
-        Some(provided) => otp_bridge::normalize_chrome_extension_ids(&provided)?,
-        None => read_unpoisoned(&state.prefs)
-            .native_host_extension_ids
-            .clone(),
-    };
-    let data_dir = state.data_dir.clone();
-    let ids_clone = ids.clone();
+    let st = state.inner().clone();
     let result = tokio::task::spawn_blocking(move || {
-        otp_bridge::register_browser_native_host(&data_dir, &ids_clone)
+        register_browser_native_host_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            chrome_extension_ids,
+            otp_bridge::register_browser_native_host,
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    let ext_ids = result.chrome_extension_ids.clone();
-    state
-        .inner()
-        .mutate_prefs_async(move |prefs| {
-            prefs.native_host_extension_ids = ext_ids;
-        })
-        .await?;
     let _ = app.emit("unisync://changed", ());
     Ok(result)
 }
@@ -3815,17 +3872,22 @@ async fn apply_capture_enabled(
     state: &Arc<AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    let policy = state
-        .mutate_prefs_async(move |prefs| {
-            prefs.capture_enabled = enabled && prefs.setup_completed;
-            PrivacyPolicyConfig {
-                capture_enabled: prefs.capture_enabled,
-                excluded_app_ids: Vec::new(),
-                excluded_app_substrings: prefs.excluded_apps.clone(),
-            }
-        })
-        .await?;
-    state.apply_privacy_to_services(policy);
+    let st = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        mutate_privacy_prefs_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            |prefs| {
+                prefs.capture_enabled = enabled && prefs.setup_completed;
+            },
+            |policy| {
+                st.apply_privacy_to_services(policy.clone());
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     refresh_tray(app, state).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -4315,7 +4377,7 @@ async fn complete_setup(
     };
 
     let st = state.inner().clone();
-    let policy = tokio::task::spawn_blocking(move || -> Result<PrivacyPolicyConfig, String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
@@ -4339,11 +4401,7 @@ async fn complete_setup(
             candidate.device_name = Some(name);
         }
         candidate.autostart = autostart;
-        let policy = PrivacyPolicyConfig {
-            capture_enabled: candidate.capture_enabled,
-            excluded_app_ids: Vec::new(),
-            excluded_app_substrings: candidate.excluded_apps.clone(),
-        };
+        let policy = privacy_policy_from_prefs(&candidate);
 
         if let Err(err) = write_desktop_prefs_to_dir(&st.data_dir, &candidate) {
             if apply_os {
@@ -4365,12 +4423,14 @@ async fn complete_setup(
         if apply_os {
             lock_unpoisoned(&st.effective_os).launch_at_login = Some(autostart);
         }
-        Ok(policy)
+        // Apply runtime privacy policy inside `prefs_writer` so setup completion cannot race
+        // concurrent capture or excluded-app updates.
+        st.apply_privacy_to_services(policy);
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    state.apply_privacy_to_services(policy);
     refresh_tray(&app, state.inner()).await;
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -4442,13 +4502,34 @@ async fn set_hotkey(
         updated_hotkeys.quick_shelf = clean.clone();
         hotkeys::validate_hotkey_prefs(&updated_hotkeys)?;
 
-        let report = hotkeys::register_hotkey_prefs_with_shutdown(
+        let reg_result = hotkeys::register_hotkey_prefs_with_shutdown(
             &app_for_reg,
             &updated_hotkeys,
             &st.shutting_down,
             handle_hotkey_action,
-        )?;
-        if !report.failed.is_empty() {
+        );
+        if st.shutting_down.load(Ordering::Acquire) {
+            lock_unpoisoned(&st.effective_os).hotkey_preset = None;
+            return Err("Desktop host is shutting down.".into());
+        }
+        let report = match reg_result {
+            Ok(report) => report,
+            Err(err) => {
+                let rb_result = hotkeys::register_hotkey_prefs_with_shutdown(
+                    &app_for_reg,
+                    &prev_hotkeys,
+                    &st.shutting_down,
+                    handle_hotkey_action,
+                );
+                let (rb_any, rb_preset) =
+                    remote_host::evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+                st.hotkey_registered.store(rb_any, Ordering::Relaxed);
+                lock_unpoisoned(&st.effective_os).hotkey_preset = rb_preset;
+                return Err(err);
+            }
+        };
+        let expected = updated_hotkeys.bindings().len();
+        if !report.failed.is_empty() || report.registered.len() != expected {
             let rb_result = hotkeys::register_hotkey_prefs_with_shutdown(
                 &app_for_reg,
                 &prev_hotkeys,
@@ -4459,12 +4540,20 @@ async fn set_hotkey(
                 remote_host::evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
             st.hotkey_registered.store(rb_any, Ordering::Relaxed);
             lock_unpoisoned(&st.effective_os).hotkey_preset = rb_preset;
-            let msg = report
-                .failed
-                .into_iter()
-                .map(|(_, e)| e)
-                .collect::<Vec<_>>()
-                .join("; ");
+            let msg = if report.failed.is_empty() {
+                format!(
+                    "Only {} of {} shortcuts registered with the OS.",
+                    report.registered.len(),
+                    expected
+                )
+            } else {
+                report
+                    .failed
+                    .into_iter()
+                    .map(|(_, e)| e)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
             return Err(msg);
         }
 
@@ -4575,26 +4664,355 @@ async fn set_excluded_apps(
     state: State<'_, Arc<AppState>>,
     apps: Vec<String>,
 ) -> Result<(), String> {
-    let policy = state
-        .inner()
-        .mutate_prefs_async(move |prefs| {
-            prefs.excluded_apps = apps.clone();
-            PrivacyPolicyConfig {
-                capture_enabled: prefs.setup_completed && prefs.capture_enabled,
-                excluded_app_ids: Vec::new(),
-                excluded_app_substrings: apps,
-            }
-        })
-        .await?;
-    state.apply_privacy_to_services(policy);
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        mutate_privacy_prefs_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            |prefs| {
+                prefs.excluded_apps = apps;
+            },
+            |policy| {
+                st.apply_privacy_to_services(policy.clone());
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
 
+#[allow(dead_code)]
+const MAX_AUTOSTART_ENTRY_BYTES: u64 = 64 * 1024;
+
+#[allow(dead_code)]
+fn normalize_windows_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[allow(dead_code)]
+fn extract_windows_command_exe(command: &str) -> Option<&str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let (exe, _tail) = rest.split_once('"')?;
+        let exe = exe.trim();
+        (!exe.is_empty()).then_some(exe)
+    } else {
+        trimmed.split_whitespace().next().filter(|s| !s.is_empty())
+    }
+}
+
+/// Validates a Windows `HKCU\...\Run\UniSync` command string against `expected_exe`.
+#[allow(dead_code)]
+fn validate_windows_autostart_command(command: &str, expected_exe: &Path) -> bool {
+    let expected = normalize_windows_exe_path(&expected_exe.to_string_lossy());
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(cmd_exe) = extract_windows_command_exe(command) else {
+        return false;
+    };
+    normalize_windows_exe_path(cmd_exe) == expected
+}
+
+/// Evaluates a Windows autostart registry probe result into `Some(true)` / `Some(false)` / `None`.
+#[cfg(test)]
+fn evaluate_windows_autostart_probe(
+    probe: std::io::Result<Option<String>>,
+    expected_exe: &Path,
+) -> Option<bool> {
+    match probe {
+        Ok(Some(cmd)) => Some(validate_windows_autostart_command(&cmd, expected_exe)),
+        Ok(None) => Some(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+#[allow(dead_code)]
+fn normalize_unix_path_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        "/".to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
+#[allow(dead_code)]
+fn enclosing_macos_app_bundle_path(exe_path: &Path) -> Option<String> {
+    let raw = normalize_unix_path_str(&exe_path.to_string_lossy().replace('\\', "/"));
+    let parts: Vec<&str> = raw.split('/').collect();
+    for idx in (0..parts.len()).rev() {
+        let seg = parts[idx];
+        if seg.len() > 4 && seg[seg.len() - 4..].eq_ignore_ascii_case(".app") {
+            let joined = parts[..=idx].join("/");
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn xml_unescape(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+#[allow(dead_code)]
+fn plist_value_after_key<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("<key>{key}</key>");
+    let pos = content.find(&needle)?;
+    Some(content[pos + needle.len()..].trim_start())
+}
+
+#[allow(dead_code)]
+fn plist_leading_bool(slice: &str) -> Option<bool> {
+    if slice.starts_with("<true/>") || slice.starts_with("<true />") {
+        Some(true)
+    } else if slice.starts_with("<false/>") || slice.starts_with("<false />") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn plist_leading_string(slice: &str) -> Option<String> {
+    let rest = slice.strip_prefix("<string>")?;
+    let end = rest.find("</string>")?;
+    Some(xml_unescape(&rest[..end]))
+}
+
+/// Validates a macOS `com.unisync.desktop.plist` LaunchAgent file's contents against `expected_exe`.
+#[allow(dead_code)]
+fn validate_macos_launch_agent_plist(content: &str, expected_exe: &Path) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains("<plist")
+        || !trimmed.contains("<dict>")
+        || !trimmed.contains("</plist>")
+    {
+        return false;
+    }
+    if plist_value_after_key(trimmed, "Disabled").and_then(plist_leading_bool) == Some(true) {
+        return false;
+    }
+    if plist_value_after_key(trimmed, "Label")
+        .and_then(plist_leading_string)
+        .as_deref()
+        != Some("com.unisync.desktop")
+    {
+        return false;
+    }
+    if plist_value_after_key(trimmed, "RunAtLoad").and_then(plist_leading_bool) != Some(true) {
+        return false;
+    }
+
+    let Some(after_args_key) = plist_value_after_key(trimmed, "ProgramArguments") else {
+        return false;
+    };
+    let Some(array_body) = after_args_key.strip_prefix("<array>") else {
+        return false;
+    };
+    let Some(array_end) = array_body.find("</array>") else {
+        return false;
+    };
+    let mut cursor = &array_body[..array_end];
+    let mut program_args = Vec::new();
+    while let Some(start) = cursor.find("<string>") {
+        let rest = &cursor[start + "<string>".len()..];
+        let Some(end) = rest.find("</string>") else {
+            return false;
+        };
+        program_args.push(xml_unescape(&rest[..end]));
+        cursor = &rest[end + "</string>".len()..];
+    }
+    let Some(first) = program_args.first() else {
+        return false;
+    };
+
+    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy().replace('\\', "/"));
+    if expected_norm.is_empty() {
+        return false;
+    }
+    if normalize_unix_path_str(first) == expected_norm {
+        return true;
+    }
+
+    if let Some(bundle_path) = enclosing_macos_app_bundle_path(expected_exe) {
+        let is_open = first == "/usr/bin/open" || first == "open";
+        if is_open {
+            for pair in program_args.windows(2) {
+                if pair[0] == "-a" && normalize_unix_path_str(&pair[1]) == bundle_path {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn extract_xdg_exec_program(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars().peekable();
+    let mut out = String::new();
+    if chars.peek() == Some(&'"') {
+        chars.next();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let escaped = chars.next()?;
+                    out.push(escaped);
+                }
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '%' => {
+                    if chars.peek() == Some(&'%') {
+                        chars.next();
+                    }
+                    out.push('%');
+                }
+                other => out.push(other),
+            }
+        }
+        if !closed {
+            return None;
+        }
+    } else {
+        while let Some(ch) = chars.next() {
+            if ch.is_ascii_whitespace() {
+                break;
+            }
+            if ch == '%' {
+                if chars.peek() == Some(&'%') {
+                    chars.next();
+                }
+                out.push('%');
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Validates a Linux XDG `.desktop` autostart entry's contents against `expected_exe`.
+#[allow(dead_code)]
+fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
+    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy().replace('\\', "/"));
+    if expected_norm.is_empty() {
+        return false;
+    }
+
+    let mut saw_desktop_entry = false;
+    let mut in_desktop_entry = false;
+    let mut entry_type: Option<&str> = None;
+    let mut exec_val: Option<&str> = None;
+    let mut hidden = false;
+    let mut gnome_enabled = true;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            if in_desktop_entry {
+                saw_desktop_entry = true;
+            }
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Type" => entry_type = Some(val.trim()),
+            "Exec" => exec_val = Some(val.trim()),
+            "Hidden" => hidden = val.trim().eq_ignore_ascii_case("true"),
+            "X-GNOME-Autostart-enabled" => {
+                gnome_enabled = !val.trim().eq_ignore_ascii_case("false");
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_desktop_entry || hidden || !gnome_enabled || entry_type != Some("Application") {
+        return false;
+    }
+    let Some(exec_str) = exec_val else {
+        return false;
+    };
+    let Some(program) = extract_xdg_exec_program(exec_str) else {
+        return false;
+    };
+    normalize_unix_path_str(&program) == expected_norm
+}
+
+#[allow(dead_code)]
+fn evaluate_autostart_read_result(
+    read_res: std::io::Result<String>,
+    expected_exe: &Path,
+    validator: fn(&str, &Path) -> bool,
+) -> Option<bool> {
+    match read_res {
+        Ok(content) => Some(validator(&content, expected_exe)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+#[allow(dead_code)]
+fn detect_file_autostart_enabled(
+    path: &Path,
+    expected_exe: &Path,
+    validator: fn(&str, &Path) -> bool,
+) -> Option<bool> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    if !meta.is_file() || meta.len() > MAX_AUTOSTART_ENTRY_BYTES {
+        return Some(false);
+    }
+    evaluate_autostart_read_result(std::fs::read_to_string(path), expected_exe, validator)
+}
+
 /// Probes the OS launch-at-login registration without mutating system state.
 ///
-/// Returns `Some(true)` / `Some(false)` when the OS state can be reliably read, or `None` when
-/// unavailable/unreadable.
+/// Validates the actual autostart entry content against the current UniSync executable so empty,
+/// malformed, disabled, or obsolete registrations never report `Some(true)`. Returns `Some(false)`
+/// when absent or invalid, and `None` when the OS registration cannot be reliably read.
 fn detect_os_autostart_enabled() -> Option<bool> {
     #[cfg(windows)]
     {
@@ -4604,8 +5022,10 @@ fn detect_os_autostart_enabled() -> Option<bool> {
         use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{
             RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
         };
 
+        let exe = std::env::current_exe().ok()?;
         let to_wide =
             |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
         let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -4626,39 +5046,89 @@ fn detect_os_autostart_enabled() -> Option<bool> {
         if open_status.is_err() {
             return None;
         }
-        let query_status = unsafe {
+
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        let size_status = unsafe {
             RegQueryValueExW(
                 hkey,
                 PCWSTR(value_name.as_ptr()),
                 None,
+                Some(&mut reg_type),
                 None,
+                Some(&mut byte_len),
+            )
+        };
+        if size_status == ERROR_FILE_NOT_FOUND {
+            let _ = unsafe { RegCloseKey(hkey) };
+            return Some(false);
+        }
+        if size_status.is_err() {
+            let _ = unsafe { RegCloseKey(hkey) };
+            return None;
+        }
+        if (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            || byte_len == 0
+            || u64::from(byte_len) > MAX_AUTOSTART_ENTRY_BYTES
+        {
+            let _ = unsafe { RegCloseKey(hkey) };
+            return Some(false);
+        }
+
+        let mut buf = vec![0u8; byte_len as usize];
+        let mut read_len = byte_len;
+        let read_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
                 None,
-                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut read_len),
             )
         };
         let _ = unsafe { RegCloseKey(hkey) };
-        if query_status.is_ok() {
-            Some(true)
-        } else if query_status == ERROR_FILE_NOT_FOUND {
-            Some(false)
-        } else {
-            None
+        if read_status == ERROR_FILE_NOT_FOUND {
+            return Some(false);
         }
+        if read_status.is_err() {
+            return None;
+        }
+        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+            return Some(false);
+        }
+        let used = (read_len as usize).min(buf.len());
+        let units: Vec<u16> = buf[..used]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk))
+            .collect();
+        let nul_pos = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let Ok(command) = String::from_utf16(&units[..nul_pos]) else {
+            return Some(false);
+        };
+        Some(validate_windows_autostart_command(&command, &exe))
     }
     #[cfg(target_os = "macos")]
     {
-        unisync_platform_macos::launch_agent_plist_path()
-            .ok()
-            .map(|p| p.exists())
+        let exe = std::env::current_exe().ok()?;
+        let path = unisync_platform_macos::launch_agent_plist_path().ok()?;
+        detect_file_autostart_enabled(&path, &exe, validate_macos_launch_agent_plist)
     }
     #[cfg(target_os = "linux")]
     {
-        unisync_platform_linux::resolve_xdg_autostart_dir(
+        let exe = std::env::current_exe().ok()?;
+        let dir = unisync_platform_linux::resolve_xdg_autostart_dir(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
         )
-        .ok()
-        .map(|dir| dir.join("unisync.desktop").exists())
+        .ok()?;
+        detect_file_autostart_enabled(
+            &dir.join("unisync.desktop"),
+            &exe,
+            validate_linux_desktop_entry,
+        )
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -4986,6 +5456,7 @@ fn emit_or_defer_changed(app: &AppHandle, state: &Arc<AppState>) {
 }
 
 pub fn run() {
+    hotkeys::mark_main_thread();
     let _ = tracing_subscriber::fmt()
         .with_env_filter("unisync=info,warn")
         .try_init();
@@ -5082,6 +5553,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
+            hotkeys::mark_main_thread();
             let handle = app.handle().clone();
             let data_owner = match preacquired_owner.take() {
                 Some(guard) => guard,
@@ -5317,30 +5789,25 @@ pub fn run() {
             // watcher updates synchronously on behalf of `app_state.auto_sync`.
             {
                 let weak_state = Arc::downgrade(&app_state);
+                let worker_shutting_down = Arc::clone(&app_state.shutting_down);
                 if let Err(err) = std::thread::Builder::new()
                     .name("unisync-auto-sync-worker".into())
                     .spawn(move || {
-                        while let Ok(msg) = auto_sync_rx.recv() {
-                            match msg {
-                                remote_host::AutoSyncWorkerMsg::Shutdown => break,
-                                remote_host::AutoSyncWorkerMsg::Apply { enabled, reply } => {
-                                    let result = match weak_state.upgrade() {
-                                        None => Err(remote_host::AutoSyncError::ShuttingDown),
-                                        Some(st) => {
-                                            if st.shutting_down.load(Ordering::Acquire) {
-                                                Err(remote_host::AutoSyncError::ShuttingDown)
-                                            } else {
-                                                st.set_platform_automatic_clipboard_sync(enabled)
-                                                    .map_err(
-                                                        remote_host::AutoSyncError::ApplyFailed,
-                                                    )
-                                            }
-                                        }
-                                    };
-                                    let _ = reply.send(result);
+                        remote_host::run_auto_sync_worker(
+                            auto_sync_rx,
+                            worker_shutting_down,
+                            move |enabled| match weak_state.upgrade() {
+                                None => Err(remote_host::AutoSyncError::ShuttingDown),
+                                Some(st) => {
+                                    if st.shutting_down.load(Ordering::Acquire) {
+                                        Err(remote_host::AutoSyncError::ShuttingDown)
+                                    } else {
+                                        st.set_platform_automatic_clipboard_sync(enabled)
+                                            .map_err(remote_host::AutoSyncError::ApplyFailed)
+                                    }
                                 }
-                            }
-                        }
+                            },
+                        );
                     })
                 {
                     warn!("failed spawning clipboard auto-sync worker thread: {err}");
@@ -5785,7 +6252,7 @@ pub fn run() {
             // Register multi-action global shortcuts (`CD-01`–`CD-05`) with non-breaking migration
             // from legacy `DesktopPrefs.hotkey` (`copied_stack`, `quick_shelf`, `paste_next`, `main_window`).
             let effective_hotkeys = prefs.effective_hotkeys();
-            let startup_hotkey_result = hotkeys::register_hotkey_prefs(
+            let startup_hotkey_result = hotkeys::register_hotkey_prefs_on_main_thread(
                 &handle,
                 &effective_hotkeys,
                 handle_hotkey_action,
@@ -7099,5 +7566,604 @@ mod tests {
         .is_err());
 
         engine.shutdown();
+    }
+
+    #[test]
+    fn h_privacy_concurrent_capture_and_exclusion_updates_never_apply_out_of_order() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let initial = DesktopPrefs {
+            setup_completed: true,
+            capture_enabled: true,
+            excluded_apps: Vec::new(),
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
+
+        let prefs = Arc::new(RwLock::new(initial));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let runtime_policy = Arc::new(Mutex::new(privacy_policy_from_prefs(
+            &read_unpoisoned(&prefs),
+        )));
+        let applied_log = Arc::new(Mutex::new(Vec::<PrivacyPolicyConfig>::new()));
+
+        // Part 1: Deterministic gate inside Thread 1's `apply_runtime` proves Thread 2 CANNOT
+        // overtake Thread 1 and apply a newer runtime policy before Thread 1 finishes applying.
+        let (t1_in_apply_tx, t1_in_apply_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_t1_tx, release_t1_rx) = std::sync::mpsc::channel::<()>();
+        let (t2_started_tx, t2_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let t2_applied = Arc::new(AtomicBool::new(false));
+
+        let p1 = Arc::clone(&prefs);
+        let w1 = Arc::clone(&prefs_writer);
+        let d1 = dir.path().to_path_buf();
+        let r1 = Arc::clone(&runtime_policy);
+        let log1 = Arc::clone(&applied_log);
+        let t1 = std::thread::spawn(move || {
+            mutate_privacy_prefs_transactional(
+                &p1,
+                &w1,
+                &d1,
+                |prefs| {
+                    prefs.excluded_apps = vec!["1Password".into()];
+                },
+                |policy| {
+                    let _ = t1_in_apply_tx.send(());
+                    release_t1_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release t1");
+                    *lock_unpoisoned(&r1) = policy.clone();
+                    lock_unpoisoned(&log1).push(policy.clone());
+                },
+            )
+            .expect("t1 exclusion update")
+        });
+
+        t1_in_apply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 entered apply_runtime");
+
+        let p2 = Arc::clone(&prefs);
+        let w2 = Arc::clone(&prefs_writer);
+        let d2 = dir.path().to_path_buf();
+        let r2 = Arc::clone(&runtime_policy);
+        let log2 = Arc::clone(&applied_log);
+        let t2_applied_flag = Arc::clone(&t2_applied);
+        let t2 = std::thread::spawn(move || {
+            let _ = t2_started_tx.send(());
+            mutate_privacy_prefs_transactional(
+                &p2,
+                &w2,
+                &d2,
+                |prefs| {
+                    prefs.capture_enabled = false;
+                },
+                |policy| {
+                    t2_applied_flag.store(true, Ordering::SeqCst);
+                    *lock_unpoisoned(&r2) = policy.clone();
+                    lock_unpoisoned(&log2).push(policy.clone());
+                },
+            )
+            .expect("t2 capture disable")
+        });
+
+        t2_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t2 started");
+        // Give t2 time to attempt acquiring prefs_writer — it MUST remain blocked until t1 finishes!
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !t2_applied.load(Ordering::SeqCst),
+            "concurrent capture update must not overtake in-flight exclusion runtime apply"
+        );
+
+        release_t1_tx.send(()).expect("release t1");
+        t1.join().expect("t1 panicked");
+        t2.join().expect("t2 panicked");
+
+        let log = lock_unpoisoned(&applied_log).clone();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].capture_enabled);
+        assert_eq!(log[0].excluded_app_substrings, vec!["1Password"]);
+        assert!(!log[1].capture_enabled);
+        assert_eq!(log[1].excluded_app_substrings, vec!["1Password"]);
+
+        let policy_key = |p: &PrivacyPolicyConfig| {
+            (
+                p.capture_enabled,
+                p.excluded_app_ids.clone(),
+                p.excluded_app_substrings.clone(),
+            )
+        };
+
+        let persisted: DesktopPrefs =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("desktop_prefs.json")).unwrap())
+                .unwrap();
+        let active = lock_unpoisoned(&runtime_policy).clone();
+        assert_eq!(
+            policy_key(&active),
+            policy_key(&privacy_policy_from_prefs(&persisted))
+        );
+        assert_eq!(
+            policy_key(&active),
+            policy_key(&privacy_policy_from_prefs(&read_unpoisoned(&prefs)))
+        );
+        assert!(!active.capture_enabled);
+        assert_eq!(active.excluded_app_substrings, vec!["1Password"]);
+
+        // Part 2: Concurrent multi-round barrier stress test racing capture toggles and exclusion
+        // updates — runtime policy must ALWAYS match persisted disk & in-memory prefs.
+        for round in 0..24 {
+            let barrier = Arc::new(Barrier::new(2));
+            let b_cap = Arc::clone(&barrier);
+            let p_cap = Arc::clone(&prefs);
+            let w_cap = Arc::clone(&prefs_writer);
+            let d_cap = dir.path().to_path_buf();
+            let r_cap = Arc::clone(&runtime_policy);
+            let next_capture = round % 2 == 0;
+            let cap_thread = std::thread::spawn(move || {
+                b_cap.wait();
+                mutate_privacy_prefs_transactional(
+                    &p_cap,
+                    &w_cap,
+                    &d_cap,
+                    |prefs| {
+                        prefs.capture_enabled = next_capture;
+                    },
+                    |policy| {
+                        *lock_unpoisoned(&r_cap) = policy.clone();
+                    },
+                )
+                .expect("capture toggle")
+            });
+
+            let b_exc = Arc::clone(&barrier);
+            let p_exc = Arc::clone(&prefs);
+            let w_exc = Arc::clone(&prefs_writer);
+            let d_exc = dir.path().to_path_buf();
+            let r_exc = Arc::clone(&runtime_policy);
+            let next_excluded = vec![format!("VaultApp-{round}")];
+            let exc_thread = std::thread::spawn(move || {
+                b_exc.wait();
+                mutate_privacy_prefs_transactional(
+                    &p_exc,
+                    &w_exc,
+                    &d_exc,
+                    |prefs| {
+                        prefs.excluded_apps = next_excluded;
+                    },
+                    |policy| {
+                        *lock_unpoisoned(&r_exc) = policy.clone();
+                    },
+                )
+                .expect("exclusion update")
+            });
+
+            cap_thread.join().unwrap();
+            exc_thread.join().unwrap();
+
+            let disk_prefs: DesktopPrefs = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("desktop_prefs.json")).unwrap(),
+            )
+            .unwrap();
+            let mem_policy = privacy_policy_from_prefs(&read_unpoisoned(&prefs));
+            let disk_policy = privacy_policy_from_prefs(&disk_prefs);
+            let active_policy = lock_unpoisoned(&runtime_policy).clone();
+            assert_eq!(policy_key(&active_policy), policy_key(&disk_policy));
+            assert_eq!(policy_key(&active_policy), policy_key(&mem_policy));
+        }
+    }
+
+    #[test]
+    fn ma_concurrent_and_omitted_native_host_registration_preserves_latest_ids_and_manifest_consistency(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let old_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let new_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let third_id = "cccccccccccccccccccccccccccccccc".to_string();
+
+        let initial = DesktopPrefs {
+            native_host_extension_ids: vec![old_id.clone()],
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
+
+        let prefs = Arc::new(RwLock::new(initial));
+        let prefs_writer = Arc::new(Mutex::new(()));
+        let manifest_path = dir.path().join("chromium-manifest.json");
+
+        let write_test_manifest = |manifest_file: &Path, ids: &[String]| {
+            let normalized = otp_bridge::normalize_chrome_extension_ids(ids)?;
+            let (chromium, _) = otp_bridge::build_native_host_manifests(
+                Path::new("/usr/local/bin/unisync-native-host"),
+                &normalized,
+            );
+            std::fs::write(manifest_file, serde_json::to_vec_pretty(&chromium).unwrap())
+                .map_err(|e| e.to_string())?;
+            Ok(otp_bridge::NativeHostRegistrationDto {
+                host_name: otp_bridge::NATIVE_HOST_NAME.to_string(),
+                registered: true,
+                launcher_path: "/usr/local/bin/unisync-native-host".to_string(),
+                unisync_binary: None,
+                registered_browsers: vec!["Chrome".into()],
+                manifest_paths: vec![manifest_file.to_string_lossy().to_string()],
+                chrome_extension_ids: normalized,
+                warning: None,
+            })
+        };
+
+        // Part 1: Explicit registration with `new_id` pauses inside manifest writing while a
+        // concurrent omitted (`None`) registration starts. Because reading omitted IDs and
+        // writing manifests both occur inside `prefs_writer`, the omitted call sees `new_id`
+        // (never restoring superseded `old_id`).
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (omitted_started_tx, omitted_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let p1 = Arc::clone(&prefs);
+        let w1 = Arc::clone(&prefs_writer);
+        let d1 = dir.path().to_path_buf();
+        let m1 = manifest_path.clone();
+        let id_for_t1 = new_id.clone();
+        let t_explicit = std::thread::spawn(move || {
+            register_browser_native_host_transactional(
+                &p1,
+                &w1,
+                &d1,
+                Some(vec![id_for_t1]),
+                |_, ids| {
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release explicit registration");
+                    write_test_manifest(&m1, ids)
+                },
+            )
+            .expect("explicit registration succeeds")
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit registration entered prefs_writer");
+
+        let p2 = Arc::clone(&prefs);
+        let w2 = Arc::clone(&prefs_writer);
+        let d2 = dir.path().to_path_buf();
+        let m2 = manifest_path.clone();
+        let t_omitted = std::thread::spawn(move || {
+            let _ = omitted_started_tx.send(());
+            register_browser_native_host_transactional(&p2, &w2, &d2, None, |_, ids| {
+                write_test_manifest(&m2, ids)
+            })
+            .expect("omitted registration succeeds")
+        });
+
+        omitted_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("omitted registration started");
+        std::thread::sleep(Duration::from_millis(30));
+        release_tx.send(()).expect("release explicit registration");
+
+        let res_explicit = t_explicit.join().expect("explicit thread panicked");
+        let res_omitted = t_omitted.join().expect("omitted thread panicked");
+
+        assert_eq!(res_explicit.chrome_extension_ids, vec![new_id.clone()]);
+        assert_eq!(
+            res_omitted.chrome_extension_ids,
+            vec![new_id.clone()],
+            "omitted registration must read latest IDs inside prefs_writer instead of stale pre-lock IDs"
+        );
+        assert_eq!(
+            read_unpoisoned(&prefs).native_host_extension_ids,
+            vec![new_id.clone()]
+        );
+        let saved: DesktopPrefs = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("desktop_prefs.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.native_host_extension_ids, vec![new_id.clone()]);
+        let manifest_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            manifest_json["allowed_origins"],
+            serde_json::json!([format!("chrome-extension://{new_id}/")])
+        );
+
+        // Part 2: Concurrent explicit registrations never desync manifest from persisted prefs.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b_a = Arc::clone(&barrier);
+        let p_a = Arc::clone(&prefs);
+        let w_a = Arc::clone(&prefs_writer);
+        let d_a = dir.path().to_path_buf();
+        let m_a = manifest_path.clone();
+        let id_a = new_id.clone();
+        let ta = std::thread::spawn(move || {
+            b_a.wait();
+            register_browser_native_host_transactional(&p_a, &w_a, &d_a, Some(vec![id_a]), |_, ids| {
+                write_test_manifest(&m_a, ids)
+            })
+            .unwrap()
+        });
+
+        let b_b = Arc::clone(&barrier);
+        let p_b = Arc::clone(&prefs);
+        let w_b = Arc::clone(&prefs_writer);
+        let d_b = dir.path().to_path_buf();
+        let m_b = manifest_path.clone();
+        let id_b = third_id.clone();
+        let tb = std::thread::spawn(move || {
+            b_b.wait();
+            register_browser_native_host_transactional(&p_b, &w_b, &d_b, Some(vec![id_b]), |_, ids| {
+                write_test_manifest(&m_b, ids)
+            })
+            .unwrap()
+        });
+
+        ta.join().unwrap();
+        tb.join().unwrap();
+
+        let saved_after: DesktopPrefs = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("desktop_prefs.json")).unwrap(),
+        )
+        .unwrap();
+        let mem_ids = read_unpoisoned(&prefs).native_host_extension_ids.clone();
+        assert_eq!(saved_after.native_host_extension_ids, mem_ids);
+        assert_eq!(mem_ids.len(), 1);
+        let expected_origin = format!("chrome-extension://{}/", mem_ids[0]);
+        let manifest_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            manifest_after["allowed_origins"],
+            serde_json::json!([expected_origin]),
+            "on-disk manifest allowed_origins must always match persisted preferences"
+        );
+    }
+
+    #[test]
+    fn md_autostart_validation_covers_windows_macos_linux_valid_empty_obsolete_missing_and_io_error()
+    {
+        let dir = tempfile::tempdir().unwrap();
+
+        // --- 1. Windows registry command validation & probe outcomes ---
+        let win_exe = Path::new(r"C:\Program Files\UniSync\UniSync.exe");
+        assert!(validate_windows_autostart_command(
+            r#""C:\Program Files\UniSync\UniSync.exe" --minimized"#,
+            win_exe
+        ));
+        assert!(validate_windows_autostart_command(
+            r#""\\?\c:\program files\unisync\unisync.exe" --minimized"#,
+            win_exe
+        ));
+        assert!(validate_windows_autostart_command(
+            r"C:\UniSync\UniSync.exe --minimized",
+            Path::new(r"C:\UniSync\UniSync.exe")
+        ));
+        // Empty, whitespace, unclosed quote, or obsolete/different executable -> false.
+        assert!(!validate_windows_autostart_command("", win_exe));
+        assert!(!validate_windows_autostart_command("   ", win_exe));
+        assert!(!validate_windows_autostart_command(r#""" --minimized"#, win_exe));
+        assert!(!validate_windows_autostart_command(
+            r#""C:\Program Files\UniSync\UniSync.exe"#,
+            win_exe
+        ));
+        assert!(!validate_windows_autostart_command(
+            r#""C:\OldInstall\UniSync.exe" --minimized"#,
+            win_exe
+        ));
+        assert!(!validate_windows_autostart_command(
+            r#""C:\Windows\System32\notepad.exe""#,
+            win_exe
+        ));
+
+        assert_eq!(
+            evaluate_windows_autostart_probe(
+                Ok(Some(r#""C:\Program Files\UniSync\UniSync.exe" --minimized"#.into())),
+                win_exe
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            evaluate_windows_autostart_probe(Ok(Some(String::new())), win_exe),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate_windows_autostart_probe(Ok(None), win_exe),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate_windows_autostart_probe(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing Run value"
+                )),
+                win_exe
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate_windows_autostart_probe(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "registry access denied"
+                )),
+                win_exe
+            ),
+            None
+        );
+
+        // --- 2. macOS LaunchAgent .plist validation & file/IO-error outcomes ---
+        let mac_bundle_exe = Path::new("/Applications/UniSync.app/Contents/MacOS/UniSync");
+        let valid_bundle_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.unisync.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-g</string>
+        <string>-a</string>
+        <string>/Applications/UniSync.app</string>
+        <string>--args</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#;
+        let plist_path = dir.path().join("com.unisync.desktop.plist");
+
+        // Missing plist -> Some(false)
+        assert_eq!(
+            detect_file_autostart_enabled(
+                &plist_path,
+                mac_bundle_exe,
+                validate_macos_launch_agent_plist
+            ),
+            Some(false)
+        );
+        // Valid bundle plist -> Some(true)
+        std::fs::write(&plist_path, valid_bundle_plist).unwrap();
+        assert_eq!(
+            detect_file_autostart_enabled(
+                &plist_path,
+                mac_bundle_exe,
+                validate_macos_launch_agent_plist
+            ),
+            Some(true)
+        );
+        // Valid standalone binary plist -> Some(true)
+        let mac_bin_exe = Path::new("/usr/local/bin/unisync-desktop");
+        let valid_bin_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Label</key><string>com.unisync.desktop</string>
+    <key>ProgramArguments</key><array><string>/usr/local/bin/unisync-desktop</string><string>--minimized</string></array>
+    <key>RunAtLoad</key><true/>
+</dict></plist>"#;
+        assert!(validate_macos_launch_agent_plist(valid_bin_plist, mac_bin_exe));
+
+        // Empty plist -> Some(false)
+        std::fs::write(&plist_path, "").unwrap();
+        assert_eq!(
+            detect_file_autostart_enabled(
+                &plist_path,
+                mac_bundle_exe,
+                validate_macos_launch_agent_plist
+            ),
+            Some(false)
+        );
+        // Obsolete bundle path -> Some(false)
+        std::fs::write(
+            &plist_path,
+            valid_bundle_plist.replace("/Applications/UniSync.app", "/Applications/OldUniSync.app"),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_file_autostart_enabled(
+                &plist_path,
+                mac_bundle_exe,
+                validate_macos_launch_agent_plist
+            ),
+            Some(false)
+        );
+        // Disabled or RunAtLoad=false -> false
+        assert!(!validate_macos_launch_agent_plist(
+            &valid_bundle_plist.replace("<true/>", "<false/>"),
+            mac_bundle_exe
+        ));
+        assert!(!validate_macos_launch_agent_plist(
+            &valid_bundle_plist.replace(
+                "<key>RunAtLoad</key>",
+                "<key>Disabled</key><true/><key>RunAtLoad</key>"
+            ),
+            mac_bundle_exe
+        ));
+        // Permission / IO error -> None (unavailable)
+        assert_eq!(
+            evaluate_autostart_read_result(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EACCES"
+                )),
+                mac_bundle_exe,
+                validate_macos_launch_agent_plist
+            ),
+            None
+        );
+
+        // --- 3. Linux XDG .desktop entry validation & file/IO-error outcomes ---
+        let linux_exe = Path::new("/usr/bin/unisync-desktop");
+        let desktop_path = dir.path().join("unisync.desktop");
+
+        // Missing .desktop -> Some(false)
+        assert_eq!(
+            detect_file_autostart_enabled(&desktop_path, linux_exe, validate_linux_desktop_entry),
+            Some(false)
+        );
+        // Valid .desktop -> Some(true)
+        let valid_desktop = "[Desktop Entry]\nType=Application\nName=UniSync\nExec=/usr/bin/unisync-desktop --minimized\nX-GNOME-Autostart-enabled=true\n";
+        std::fs::write(&desktop_path, valid_desktop).unwrap();
+        assert_eq!(
+            detect_file_autostart_enabled(&desktop_path, linux_exe, validate_linux_desktop_entry),
+            Some(true)
+        );
+        // Valid quoted Exec= with spaces, %, and $ escaping -> Some(true)
+        let escaped_linux_exe = Path::new("/opt/My Apps/UniSync 100%/$bin/unisync");
+        let escaped_desktop = "[Desktop Entry]\nType=Application\nName=UniSync\nExec=\"/opt/My Apps/UniSync 100%%/\\$bin/unisync\" --minimized\nX-GNOME-Autostart-enabled=true\n";
+        assert!(validate_linux_desktop_entry(
+            escaped_desktop,
+            escaped_linux_exe
+        ));
+        // Empty .desktop -> Some(false)
+        std::fs::write(&desktop_path, "").unwrap();
+        assert_eq!(
+            detect_file_autostart_enabled(&desktop_path, linux_exe, validate_linux_desktop_entry),
+            Some(false)
+        );
+        // Obsolete executable -> Some(false)
+        std::fs::write(
+            &desktop_path,
+            "[Desktop Entry]\nType=Application\nExec=/opt/old/unisync-desktop --minimized\nX-GNOME-Autostart-enabled=true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_file_autostart_enabled(&desktop_path, linux_exe, validate_linux_desktop_entry),
+            Some(false)
+        );
+        // Hidden=true or X-GNOME-Autostart-enabled=false or invalid Type -> false
+        assert!(!validate_linux_desktop_entry(
+            "[Desktop Entry]\nType=Application\nExec=/usr/bin/unisync-desktop\nHidden=true\n",
+            linux_exe
+        ));
+        assert!(!validate_linux_desktop_entry(
+            "[Desktop Entry]\nType=Application\nExec=/usr/bin/unisync-desktop\nX-GNOME-Autostart-enabled=false\n",
+            linux_exe
+        ));
+        assert!(!validate_linux_desktop_entry(
+            "[Desktop Entry]\nType=Link\nExec=/usr/bin/unisync-desktop\n",
+            linux_exe
+        ));
+        // NotFound -> Some(false), PermissionDenied -> None
+        assert_eq!(
+            evaluate_autostart_read_result(
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+                linux_exe,
+                validate_linux_desktop_entry
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate_autostart_read_result(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EACCES"
+                )),
+                linux_exe,
+                validate_linux_desktop_entry
+            ),
+            None
+        );
     }
 }

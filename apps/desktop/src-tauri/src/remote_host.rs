@@ -28,7 +28,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -160,12 +160,25 @@ impl EffectiveOsSettings {
     }
 }
 
-/// Evaluates a hotkey registration attempt and returns `(any_registered, effective_hotkey_preset)`.
+/// Evaluates a hotkey registration attempt on the current platform and returns
+/// `(any_registered, effective_hotkey_preset)`.
 ///
 /// A preset is reported as effectively active (`Some(prefs.preset)`) ONLY when registration
-/// succeeded with zero failed bindings and every configured binding registered cleanly.
+/// succeeded with zero failed bindings, every configured binding registered cleanly, AND the
+/// configured shortcuts match the canonical bindings of `prefs.preset` (customized bindings
+/// never advertise a canonical preset ID).
 pub(crate) fn evaluate_hotkey_registration(
     prefs: &HotkeyPrefs,
+    result: &Result<HotkeyRegistrationReport, String>,
+) -> (bool, Option<HotkeyPresetId>) {
+    evaluate_hotkey_registration_for_platform(prefs, TargetPlatform::current(), result)
+}
+
+/// Platform-parameterized variant of [`evaluate_hotkey_registration`] for cross-OS host
+/// evaluation and unit testing.
+pub(crate) fn evaluate_hotkey_registration_for_platform(
+    prefs: &HotkeyPrefs,
+    platform: TargetPlatform,
     result: &Result<HotkeyRegistrationReport, String>,
 ) -> (bool, Option<HotkeyPresetId>) {
     match result {
@@ -174,18 +187,47 @@ pub(crate) fn evaluate_hotkey_registration(
             let expected = prefs.bindings().len();
             let all_ok =
                 report.failed.is_empty() && report.registered.len() == expected && expected > 0;
-            (any_registered, all_ok.then_some(prefs.preset))
+            let matches_canonical =
+                all_ok && hotkeys::matches_canonical_preset_bindings(prefs, prefs.preset, platform);
+            (any_registered, matches_canonical.then_some(prefs.preset))
         }
         Err(_) => (false, None),
     }
 }
 
-/// Monotonic sequence ticket issued by [`AutoSyncCoordinator`] to prevent stale watcher updates
-/// from overwriting newer automatic-clipboard-sync transitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const TICKET_PENDING: u8 = 0;
+const TICKET_CANCELLED: u8 = 1;
+const TICKET_COMPLETED: u8 = 2;
+
+/// Monotonic sequence ticket issued by [`AutoSyncCoordinator`] to prevent stale or timed-out
+/// watcher updates from overwriting newer automatic-clipboard-sync transitions.
+#[derive(Debug, Clone)]
 pub(crate) struct AutoSyncTicket {
     pub(crate) seq: u64,
     pub(crate) desired: bool,
+    pub(crate) handoff_state: Arc<AtomicU8>,
+}
+
+impl AutoSyncTicket {
+    pub(crate) fn cancel(&self) {
+        let _ = self.handoff_state.compare_exchange(
+            TICKET_PENDING,
+            TICKET_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// Sequence-tracked request passed from [`AutoSyncCoordinator`] into [`AutoSyncApplier`] and the
+/// FIFO auto-sync worker thread.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoSyncApplyRequest {
+    pub(crate) ticket_seq: u64,
+    pub(crate) desired: bool,
+    pub(crate) handoff_state: Arc<AtomicU8>,
+    pub(crate) latest_seq: Arc<AtomicU64>,
+    pub(crate) committed_desired: Arc<AtomicBool>,
 }
 
 /// Explicit failure reasons returned by [`AutoSyncCoordinator`] and [`transition_auto_sync`].
@@ -229,17 +271,111 @@ impl fmt::Display for AutoSyncError {
 
 /// Pluggable platform clipboard watcher executor used by [`AutoSyncCoordinator`].
 pub(crate) trait AutoSyncApplier: Send + Sync {
-    fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError>;
+    fn apply_watcher(&self, req: &AutoSyncApplyRequest) -> Result<bool, AutoSyncError>;
     fn shutdown(&self) {}
 }
 
 /// Message processed in FIFO order by the desktop auto-sync worker thread.
 pub(crate) enum AutoSyncWorkerMsg {
     Apply {
-        enabled: bool,
+        ticket_seq: u64,
+        desired: bool,
+        handoff_state: Arc<AtomicU8>,
+        latest_seq: Arc<AtomicU64>,
+        committed_desired: Arc<AtomicBool>,
         reply: std::sync::mpsc::SyncSender<Result<bool, AutoSyncError>>,
     },
     Shutdown,
+}
+
+/// Executes the ordered clipboard auto-sync worker loop used in production and deterministic
+/// regression tests.
+///
+/// Guarantees:
+/// - Skips tickets that were cancelled (e.g. caller timed out) or superseded (`ticket_seq < latest_seq`)
+///   BEFORE touching the clipboard watcher.
+/// - If a ticket is cancelled, superseded, or loses its reply receiver WHILE `apply_fn` is
+///   executing, immediately reconciles the watcher back to `committed_desired` so a timed-out
+///   enable can never leave the clipboard watcher silently active.
+pub(crate) fn run_auto_sync_worker<F>(
+    rx: std::sync::mpsc::Receiver<AutoSyncWorkerMsg>,
+    shutting_down: Arc<AtomicBool>,
+    mut apply_fn: F,
+) where
+    F: FnMut(bool) -> Result<bool, AutoSyncError>,
+{
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            AutoSyncWorkerMsg::Shutdown => break,
+            AutoSyncWorkerMsg::Apply {
+                ticket_seq,
+                desired,
+                handoff_state,
+                latest_seq,
+                committed_desired,
+                reply,
+            } => {
+                if shutting_down.load(Ordering::Acquire) {
+                    let _ = reply.send(Err(AutoSyncError::ShuttingDown));
+                    break;
+                }
+                let current_latest = latest_seq.load(Ordering::Acquire);
+                if handoff_state.load(Ordering::Acquire) == TICKET_CANCELLED
+                    || ticket_seq < current_latest
+                {
+                    let _ = reply.send(Err(AutoSyncError::StaleSequence {
+                        requested_seq: ticket_seq,
+                        latest_seq: current_latest.max(ticket_seq),
+                        effective_enabled: None,
+                    }));
+                    continue;
+                }
+
+                let result = apply_fn(desired);
+
+                if shutting_down.load(Ordering::Acquire) {
+                    let _ = reply.send(Err(AutoSyncError::ShuttingDown));
+                    break;
+                }
+
+                let post_latest = latest_seq.load(Ordering::Acquire);
+                let superseded = ticket_seq < post_latest;
+                let completed_handoff = !superseded
+                    && handoff_state
+                        .compare_exchange(
+                            TICKET_PENDING,
+                            TICKET_COMPLETED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok();
+
+                if completed_handoff {
+                    let applied_value = result.as_ref().ok().copied();
+                    if reply.send(result).is_err() {
+                        if let Some(applied) = applied_value {
+                            let target = committed_desired.load(Ordering::Acquire);
+                            if applied != target && !shutting_down.load(Ordering::Acquire) {
+                                let _ = apply_fn(target);
+                            }
+                        }
+                    }
+                } else {
+                    if let Ok(applied) = result {
+                        let target = committed_desired.load(Ordering::Acquire);
+                        if applied != target && !shutting_down.load(Ordering::Acquire) {
+                            let _ = apply_fn(target);
+                        }
+                    }
+                    let _ = reply.send(Err(AutoSyncError::StaleSequence {
+                        requested_seq: ticket_seq,
+                        latest_seq: post_latest.max(ticket_seq),
+                        effective_enabled: None,
+                    }));
+                }
+            }
+        }
+    }
 }
 
 /// Production [`AutoSyncApplier`] backed by a dedicated ordered worker channel.
@@ -274,7 +410,7 @@ impl ChannelAutoSyncApplier {
 }
 
 impl AutoSyncApplier for ChannelAutoSyncApplier {
-    fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError> {
+    fn apply_watcher(&self, req: &AutoSyncApplyRequest) -> Result<bool, AutoSyncError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(AutoSyncError::ShuttingDown);
         }
@@ -289,7 +425,11 @@ impl AutoSyncApplier for ChannelAutoSyncApplier {
                 });
             };
             tx.send(AutoSyncWorkerMsg::Apply {
-                enabled,
+                ticket_seq: req.ticket_seq,
+                desired: req.desired,
+                handoff_state: Arc::clone(&req.handoff_state),
+                latest_seq: Arc::clone(&req.latest_seq),
+                committed_desired: Arc::clone(&req.committed_desired),
                 reply: reply_tx,
             })
             .map_err(|_| {
@@ -303,6 +443,7 @@ impl AutoSyncApplier for ChannelAutoSyncApplier {
         match reply_rx.recv_timeout(self.timeout) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                req.handoff_state.store(TICKET_CANCELLED, Ordering::Release);
                 if self.shutting_down.load(Ordering::Acquire) {
                     Err(AutoSyncError::ShuttingDown)
                 } else {
@@ -312,12 +453,44 @@ impl AutoSyncApplier for ChannelAutoSyncApplier {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if self.shutting_down.load(Ordering::Acquire) {
-                    Err(AutoSyncError::ShuttingDown)
-                } else {
-                    Err(AutoSyncError::WorkerFailed(
-                        "clipboard auto-sync update timed out".into(),
-                    ))
+                match req.handoff_state.compare_exchange(
+                    TICKET_PENDING,
+                    TICKET_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if self.shutting_down.load(Ordering::Acquire) {
+                            Err(AutoSyncError::ShuttingDown)
+                        } else {
+                            Err(AutoSyncError::WorkerFailed(
+                                "clipboard auto-sync update timed out".into(),
+                            ))
+                        }
+                    }
+                    Err(TICKET_COMPLETED) => {
+                        match reply_rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(result) => result,
+                            Err(_) => {
+                                if self.shutting_down.load(Ordering::Acquire) {
+                                    Err(AutoSyncError::ShuttingDown)
+                                } else {
+                                    Err(AutoSyncError::WorkerFailed(
+                                        "clipboard auto-sync worker ack lost".into(),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if self.shutting_down.load(Ordering::Acquire) {
+                            Err(AutoSyncError::ShuttingDown)
+                        } else {
+                            Err(AutoSyncError::WorkerFailed(
+                                "clipboard auto-sync update cancelled".into(),
+                            ))
+                        }
+                    }
                 }
             }
         }
@@ -342,12 +515,16 @@ struct AutoSyncCoordinatorState {
 ///
 /// Guarantees:
 /// - Every transition receives a strictly monotonic sequence number.
-/// - Stale or superseded tickets are rejected without mutating the clipboard watcher.
+/// - Stale, cancelled, or superseded tickets are rejected without mutating the clipboard watcher.
+/// - Timeout or lost ack immediately invalidates cached `effective_enabled` to `None` so
+///   subsequent transitions never early-return from stale cache and always reconcile explicitly.
 /// - Channel-send, worker, timeout, and watcher errors are never ignored.
 /// - Callers only observe `Ok(desired)` after the effective watcher state matches `desired`.
 pub(crate) struct AutoSyncCoordinator {
     shutting_down: Arc<AtomicBool>,
     state: Mutex<AutoSyncCoordinatorState>,
+    latest_seq: Arc<AtomicU64>,
+    committed_desired: Arc<AtomicBool>,
     apply_lock: Mutex<()>,
     applier: Arc<dyn AutoSyncApplier>,
 }
@@ -365,6 +542,8 @@ impl AutoSyncCoordinator {
                 last_applied_seq: 0,
                 effective_enabled: initial_effective,
             }),
+            latest_seq: Arc::new(AtomicU64::new(0)),
+            committed_desired: Arc::new(AtomicBool::new(initial_effective.unwrap_or(false))),
             apply_lock: Mutex::new(()),
             applier,
         }
@@ -382,6 +561,10 @@ impl AutoSyncCoordinator {
         lock_unpoisoned(&self.state).effective_enabled = None;
     }
 
+    pub(crate) fn set_committed_desired(&self, desired: bool) {
+        self.committed_desired.store(desired, Ordering::Release);
+    }
+
     pub(crate) fn shutdown(&self) {
         self.applier.shutdown();
     }
@@ -392,23 +575,29 @@ impl AutoSyncCoordinator {
         }
         let mut st = lock_unpoisoned(&self.state);
         st.latest_issued_seq = st.latest_issued_seq.saturating_add(1);
+        let seq = st.latest_issued_seq;
+        self.latest_seq.store(seq, Ordering::Release);
         Ok(AutoSyncTicket {
-            seq: st.latest_issued_seq,
+            seq,
             desired,
+            handoff_state: Arc::new(AtomicU8::new(TICKET_PENDING)),
         })
     }
 
     pub(crate) fn apply_ticket(&self, ticket: AutoSyncTicket) -> Result<bool, AutoSyncError> {
         if self.is_shutting_down() {
+            ticket.cancel();
             return Err(AutoSyncError::ShuttingDown);
         }
         let _exec = lock_unpoisoned(&self.apply_lock);
         if self.is_shutting_down() {
+            ticket.cancel();
             return Err(AutoSyncError::ShuttingDown);
         }
         {
             let st = lock_unpoisoned(&self.state);
             if ticket.seq <= st.last_applied_seq || ticket.seq < st.latest_issued_seq {
+                ticket.cancel();
                 return Err(AutoSyncError::StaleSequence {
                     requested_seq: ticket.seq,
                     latest_seq: st.latest_issued_seq.max(st.last_applied_seq),
@@ -417,7 +606,26 @@ impl AutoSyncCoordinator {
             }
         }
 
-        let applied = self.applier.apply_watcher(ticket.desired)?;
+        let req = AutoSyncApplyRequest {
+            ticket_seq: ticket.seq,
+            desired: ticket.desired,
+            handoff_state: Arc::clone(&ticket.handoff_state),
+            latest_seq: Arc::clone(&self.latest_seq),
+            committed_desired: Arc::clone(&self.committed_desired),
+        };
+        let applied = match self.applier.apply_watcher(&req) {
+            Ok(applied) => applied,
+            Err(err) => {
+                if matches!(
+                    err,
+                    AutoSyncError::WorkerFailed(_) | AutoSyncError::ShuttingDown
+                ) {
+                    ticket.cancel();
+                    lock_unpoisoned(&self.state).effective_enabled = None;
+                }
+                return Err(err);
+            }
+        };
         if applied != ticket.desired {
             lock_unpoisoned(&self.state).effective_enabled = Some(applied);
             return Err(AutoSyncError::ApplyFailed(format!(
@@ -467,9 +675,11 @@ pub(crate) fn transition_auto_sync(
     let prev_effective = coordinator.effective_enabled();
 
     if prev_enabled == desired && prev_effective == Some(desired) {
+        coordinator.set_committed_desired(desired);
         return Ok(desired);
     }
 
+    coordinator.set_committed_desired(prev_enabled);
     let ticket = coordinator.issue_ticket(desired)?;
     let actual = coordinator.apply_ticket(ticket)?;
     if actual != desired {
@@ -508,6 +718,7 @@ pub(crate) fn transition_auto_sync(
     }
 
     *write_unpoisoned(prefs) = next_prefs;
+    coordinator.set_committed_desired(desired);
     Ok(desired)
 }
 
@@ -784,10 +995,11 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
         }
 
         let (any_registered, effective_preset) =
-            evaluate_hotkey_registration(&next_hotkeys, &reg_result);
+            evaluate_hotkey_registration_for_platform(&next_hotkeys, platform, &reg_result);
         if effective_preset != Some(preset_id) {
             let rb_result = self.backend.register_hotkeys(&prev_hotkeys);
-            let (rb_any, rb_preset) = evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            let (rb_any, rb_preset) =
+                evaluate_hotkey_registration_for_platform(&prev_hotkeys, platform, &rb_result);
             self.hotkey_registered.store(rb_any, Ordering::Relaxed);
             lock_unpoisoned(&self.effective_os).hotkey_preset = rb_preset;
             warn!(
@@ -812,7 +1024,8 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
                 return Err(RemoteHostError::UnsupportedOnPlatform);
             }
             let rb_result = self.backend.register_hotkeys(&prev_hotkeys);
-            let (rb_any, rb_preset) = evaluate_hotkey_registration(&prev_hotkeys, &rb_result);
+            let (rb_any, rb_preset) =
+                evaluate_hotkey_registration_for_platform(&prev_hotkeys, platform, &rb_result);
             self.hotkey_registered.store(rb_any, Ordering::Relaxed);
             lock_unpoisoned(&self.effective_os).hotkey_preset = rb_preset;
             warn!(
@@ -826,7 +1039,7 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
         *write_unpoisoned(&self.prefs) = next_prefs;
         self.hotkey_registered
             .store(any_registered, Ordering::Relaxed);
-        lock_unpoisoned(&self.effective_os).hotkey_preset = Some(preset_id);
+        lock_unpoisoned(&self.effective_os).hotkey_preset = effective_preset;
         drop(_writer);
 
         if !self.is_shutting_down() {
@@ -870,6 +1083,8 @@ impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapte
         }
         let prefs = read_unpoisoned(&self.prefs).clone();
         let effective = lock_unpoisoned(&self.effective_os).clone();
+        let effective_hotkeys = prefs.effective_hotkeys();
+        let platform = self.backend.hotkey_target_platform();
         let mcp_enabled_or_running = prefs.mcp_enabled || self.backend.mcp_running();
         let quick_save_configured = prefs
             .download_dir
@@ -882,6 +1097,13 @@ impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapte
             startup_enabled: effective.launch_at_login,
             hotkey_preset: effective
                 .hotkey_preset
+                .filter(|preset| {
+                    hotkeys::matches_canonical_preset_bindings(
+                        &effective_hotkeys,
+                        *preset,
+                        platform,
+                    )
+                })
                 .map(|preset| preset.as_str().to_string()),
             available_hotkey_presets: HotkeyPresetId::available_ids(),
             auto_sync: self.auto_sync.effective_enabled(),
@@ -967,7 +1189,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 display_session: RemoteDisplaySession::Native,
-                target_platform: TargetPlatform::Windows,
+                target_platform: TargetPlatform::current(),
                 fail_autostart: false,
                 fail_autostart_values: Vec::new(),
                 fail_hotkey_preset: None,
@@ -995,7 +1217,8 @@ mod tests {
     }
 
     impl AutoSyncApplier for MockBackend {
-        fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError> {
+        fn apply_watcher(&self, req: &AutoSyncApplyRequest) -> Result<bool, AutoSyncError> {
+            let enabled = req.desired;
             let mut st = lock_unpoisoned(&self.state);
             st.auto_sync_calls.push(enabled);
             if st.fail_auto_sync_watcher || st.fail_auto_sync_values.contains(&enabled) {
@@ -1267,6 +1490,7 @@ mod tests {
     fn hotkey_preset_switches_preserves_options_rolls_back_on_failure_and_rejects_invalid() {
         let dir = tempfile::tempdir().unwrap();
         let backend = MockBackend::default();
+        lock_unpoisoned(&backend.state).target_platform = TargetPlatform::Windows;
         let mut initial_hotkeys = HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
         initial_hotkeys.main_window = Some("Ctrl+Alt+Shift+U".into());
         initial_hotkeys.bare_digits_fast_paste = true;
@@ -1965,7 +2189,8 @@ mod tests {
         }
 
         impl AutoSyncApplier for BarrierWatcherApplier {
-            fn apply_watcher(&self, enabled: bool) -> Result<bool, AutoSyncError> {
+            fn apply_watcher(&self, req: &AutoSyncApplyRequest) -> Result<bool, AutoSyncError> {
+                let enabled = req.desired;
                 if enabled {
                     if let Some(tx) = lock_unpoisoned(&self.entered_enable_tx).take() {
                         let _ = tx.send(());
@@ -2116,7 +2341,142 @@ mod tests {
         crashing_worker.join().unwrap();
         assert!(read_unpoisoned(&prefs).automatic_clipboard_sync);
         assert!(read_persisted_prefs(dir.path()).automatic_clipboard_sync);
-        assert_eq!(coord2.effective_enabled(), Some(true));
+        assert_eq!(
+            coord2.effective_enabled(),
+            None,
+            "lost worker ack must invalidate cached effective state to None"
+        );
+    }
+
+    #[test]
+    fn h2_timed_out_enable_invalidates_cache_cancels_or_reconciles_worker_and_subsequent_disable_converges(
+    ) {
+        // Reproduces BOTH H2 variants deterministically:
+        // Case A: Initial Disabled -> Enable times out BEFORE worker enters watcher apply ->
+        //         delayed worker runs and skips cancelled ticket -> subsequent Disable explicitly
+        //         runs (no stale-cache early return) -> watcher, coordinator, memory, disk Disabled.
+        // Case B: Initial Disabled -> Enable enters watcher apply and blocks past timeout ->
+        //         caller times out & invalidates cache -> delayed worker finishes applying `true`,
+        //         detects cancellation/lost ack, and reconciles watcher back to `false` ->
+        //         subsequent Disable explicitly runs -> watcher, coordinator, memory, disk Disabled.
+        for timeout_during_apply in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let initial_prefs = DesktopPrefs {
+                automatic_clipboard_sync: false,
+                ..DesktopPrefs::default()
+            };
+            write_desktop_prefs_to_dir(dir.path(), &initial_prefs).unwrap();
+
+            let actual_watcher = Arc::new(AtomicBool::new(false));
+            let watcher_calls = Arc::new(Mutex::new(Vec::<bool>::new()));
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel::<AutoSyncWorkerMsg>();
+            let (worker_started_tx, worker_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_worker_tx, release_worker_rx) = std::sync::mpsc::channel::<()>();
+
+            let watcher_for_worker = Arc::clone(&actual_watcher);
+            let calls_for_worker = Arc::clone(&watcher_calls);
+            let shutdown_for_worker = Arc::clone(&shutting_down);
+            let (worker_ready_tx, worker_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let worker = std::thread::spawn(move || {
+                let _ = worker_ready_tx.send(());
+                if !timeout_during_apply {
+                    // Case A: block BEFORE reading the queued Enable message until caller times out.
+                    let _ = worker_started_tx.send(());
+                    let _ = release_worker_rx.recv_timeout(Duration::from_secs(5));
+                }
+                let mut blocked_first_enable = false;
+                run_auto_sync_worker(rx, shutdown_for_worker, move |enabled| {
+                    if timeout_during_apply && enabled && !blocked_first_enable {
+                        blocked_first_enable = true;
+                        // Case B: block INSIDE apply_fn until caller has timed out and cancelled!
+                        let _ = worker_started_tx.send(());
+                        let _ = release_worker_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    watcher_for_worker.store(enabled, Ordering::SeqCst);
+                    lock_unpoisoned(&calls_for_worker).push(enabled);
+                    Ok(enabled)
+                });
+            });
+
+            worker_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker thread spawned");
+            if !timeout_during_apply {
+                worker_started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker started");
+            }
+
+            let timeout = if timeout_during_apply {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(40)
+            };
+            let applier = Arc::new(ChannelAutoSyncApplier::with_timeout(
+                tx,
+                Arc::clone(&shutting_down),
+                timeout,
+            ));
+            let coord = Arc::new(AutoSyncCoordinator::new(
+                Some(false),
+                Arc::clone(&shutting_down),
+                applier,
+            ));
+            let prefs = Arc::new(RwLock::new(initial_prefs));
+            let prefs_writer = Arc::new(Mutex::new(()));
+
+            // Step 1: Enable times out while worker is delayed.
+            let enable_err = transition_auto_sync(&prefs, &prefs_writer, dir.path(), &coord, true)
+                .expect_err("delayed enable must time out");
+            assert!(matches!(enable_err, AutoSyncError::WorkerFailed(_)));
+
+            if timeout_during_apply {
+                // Worker deterministically entered apply_fn before the 150ms timeout expired.
+                worker_started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker entered apply_fn");
+            }
+
+            // Coordinator MUST have invalidated cached effective state immediately on timeout.
+            assert_eq!(
+                coord.effective_enabled(),
+                None,
+                "timeout must invalidate cached effective_enabled to None"
+            );
+            assert!(!read_unpoisoned(&prefs).automatic_clipboard_sync);
+            assert!(!read_persisted_prefs(dir.path()).automatic_clipboard_sync);
+
+            // Step 2: Release delayed worker so it finishes processing the timed-out Enable.
+            release_worker_tx.send(()).expect("release delayed worker");
+
+            // Step 3: Subsequent Disable MUST NOT early-return from stale cache; it must run
+            // through the worker and converge the actual watcher, coordinator, memory, and disk.
+            let disable_res =
+                transition_auto_sync(&prefs, &prefs_writer, dir.path(), &coord, false)
+                    .expect("subsequent disable must execute and converge");
+            assert!(!disable_res);
+
+            coord.shutdown();
+            worker.join().expect("auto-sync worker panicked");
+
+            assert!(
+                !actual_watcher.load(Ordering::SeqCst),
+                "ACTUAL clipboard watcher must be Disabled (timeout_during_apply={timeout_during_apply})"
+            );
+            assert_eq!(coord.effective_enabled(), Some(false));
+            assert!(!read_unpoisoned(&prefs).automatic_clipboard_sync);
+            assert!(!read_persisted_prefs(dir.path()).automatic_clipboard_sync);
+
+            let recorded_calls = lock_unpoisoned(&watcher_calls).clone();
+            if !timeout_during_apply {
+                // Cancelled pre-apply Enable was skipped completely; only Disable ran!
+                assert_eq!(recorded_calls, vec![false]);
+            } else {
+                // Mid-apply Enable ran -> worker reconciled back to false -> subsequent Disable ran!
+                assert_eq!(recorded_calls, vec![true, false, false]);
+            }
+        }
     }
 
     #[test]
@@ -2259,14 +2619,20 @@ mod tests {
                 "shortcut already taken by OS".into(),
             )],
         });
-        let (any_reg, effective_partial) =
-            evaluate_hotkey_registration(&configured_hotkeys, &partial_report);
+        let (any_reg, effective_partial) = evaluate_hotkey_registration_for_platform(
+            &configured_hotkeys,
+            TargetPlatform::Windows,
+            &partial_report,
+        );
         assert!(any_reg);
         assert_eq!(effective_partial, None);
 
         // Complete startup registration failure -> any_registered=false, effective preset=None.
-        let (any_reg_err, effective_err) =
-            evaluate_hotkey_registration(&configured_hotkeys, &Err("backend error".into()));
+        let (any_reg_err, effective_err) = evaluate_hotkey_registration_for_platform(
+            &configured_hotkeys,
+            TargetPlatform::Windows,
+            &Err("backend error".into()),
+        );
         assert!(!any_reg_err);
         assert_eq!(effective_err, None);
 
@@ -2278,6 +2644,7 @@ mod tests {
             ..DesktopPrefs::default()
         };
         let backend = MockBackend::default();
+        lock_unpoisoned(&backend.state).target_platform = TargetPlatform::Windows;
         let harness = make_adapter_harness(
             dir.path(),
             configured_prefs,
@@ -2441,5 +2808,96 @@ mod tests {
             Err(RemoteHostError::UnsupportedOnPlatform)
         ));
         assert_eq!(lock_unpoisoned(&backend.state).tray_refresh_calls, 2);
+    }
+
+    #[test]
+    fn me_customized_hotkey_bindings_do_not_advertise_canonical_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = TargetPlatform::Windows;
+
+        // 1. Canonical Standard preset with full clean registration advertises Some(Standard).
+        let canonical_std = HotkeyPrefs::for_preset(HotkeyPresetId::Standard, platform);
+        let ok_report = Ok(HotkeyRegistrationReport {
+            registered: canonical_std.bindings().into_iter().map(|(a, _)| a).collect(),
+            failed: Vec::new(),
+        });
+        let (any_ok, effective_ok) =
+            evaluate_hotkey_registration_for_platform(&canonical_std, platform, &ok_report);
+        assert!(any_ok);
+        assert_eq!(effective_ok, Some(HotkeyPresetId::Standard));
+
+        // 2. Customized bindings keeping `preset: Standard` (e.g. modified quick_shelf) MUST NOT
+        //    advertise canonical `Standard` in evaluation or in `RemoteHostSettings` snapshots.
+        let mut customized = canonical_std.clone();
+        customized.quick_shelf = "Ctrl+Shift+K".into();
+        let custom_report = Ok(HotkeyRegistrationReport {
+            registered: customized.bindings().into_iter().map(|(a, _)| a).collect(),
+            failed: Vec::new(),
+        });
+        let (any_custom, effective_custom) =
+            evaluate_hotkey_registration_for_platform(&customized, platform, &custom_report);
+        assert!(any_custom, "customized bindings are still registered");
+        assert_eq!(
+            effective_custom, None,
+            "customized Standard bindings must NOT report canonical Some(Standard)"
+        );
+
+        let backend = MockBackend::default();
+        lock_unpoisoned(&backend.state).target_platform = platform;
+        let prefs = DesktopPrefs {
+            hotkey: customized.legacy_hotkey(),
+            hotkeys: Some(customized.clone()),
+            ..DesktopPrefs::default()
+        };
+        // Even if EffectiveOsSettings were seeded with Some(Standard), settings() double-checks
+        // canonical bindings and reports None instead of falsely advertising "standard".
+        let harness = make_adapter_harness(
+            dir.path(),
+            prefs,
+            backend.clone(),
+            EffectiveOsSettings::new(Some(false), Some(HotkeyPresetId::Standard)),
+        );
+        assert_eq!(
+            harness.adapter.settings().hotkey_preset,
+            None,
+            "host snapshot must NOT advertise customized bindings as canonical 'standard'"
+        );
+
+        // Switching explicitly to a canonical preset updates snapshot cleanly to that preset.
+        harness
+            .adapter
+            .apply(RemoteHostChange::HotkeyPreset("plain_text_purist".into()))
+            .expect("switch to canonical plain_text_purist");
+        assert_eq!(
+            harness.adapter.settings().hotkey_preset.as_deref(),
+            Some("plain_text_purist")
+        );
+
+        // If a subsequent remote switch fails and rolls back to customized bindings,
+        // effective_os.hotkey_preset stays None (not falsely Standard).
+        let mut custom_stack = HotkeyPrefs::for_preset(HotkeyPresetId::StackOnly, platform);
+        custom_stack.copied_stack = "Alt+Shift+C".into();
+        let custom_prefs = DesktopPrefs {
+            hotkey: custom_stack.legacy_hotkey(),
+            hotkeys: Some(custom_stack),
+            ..DesktopPrefs::default()
+        };
+        let backend2 = MockBackend::default();
+        lock_unpoisoned(&backend2.state).target_platform = platform;
+        lock_unpoisoned(&backend2.state).fail_hotkey_preset = Some(HotkeyPresetId::Standard);
+        let harness2 = make_adapter_harness(
+            dir.path(),
+            custom_prefs,
+            backend2,
+            EffectiveOsSettings::new(Some(false), None),
+        );
+        assert!(matches!(
+            harness2
+                .adapter
+                .apply(RemoteHostChange::HotkeyPreset("standard".into())),
+            Err(RemoteHostError::Declined)
+        ));
+        assert!(harness2.hotkey_registered.load(Ordering::Relaxed));
+        assert_eq!(harness2.adapter.settings().hotkey_preset, None);
     }
 }

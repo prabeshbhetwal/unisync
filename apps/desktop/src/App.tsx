@@ -900,6 +900,31 @@ export default function App() {
   });
   const spacesReadSeqRef = useRef(0);
   const hotkeyReadSeqRef = useRef(0);
+  const appMountedRef = useRef(true);
+
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
+
+  const refreshHotkeyPrefs = useCallback((isDisposed?: () => boolean) => {
+    const hotkeySeq = ++hotkeyReadSeqRef.current;
+    return api.getHotkeyPrefs().then(
+      prefs => {
+        if (!isDisposed?.() && appMountedRef.current && hotkeySeq === hotkeyReadSeqRef.current) {
+          setHotkeyPrefs(prefs);
+        }
+      },
+      () => {},
+    );
+  }, []);
+
+  const handleHotkeyPrefsChange = useCallback((next: HotkeyPrefsDto) => {
+    hotkeyReadSeqRef.current += 1;
+    setHotkeyPrefs(next);
+  }, []);
 
   // Detail Stage Interactive State
   const [ocrLensOpen, setOcrLensOpen] = useState(false);
@@ -1393,16 +1418,12 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     const spacesSeq = ++spacesReadSeqRef.current;
-    const hotkeySeq = ++hotkeyReadSeqRef.current;
     void api.getSpacesState().then(st => {
       if (disposed || spacesSeq !== spacesReadSeqRef.current) return;
       setSpacesState(st);
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
-    void api.getHotkeyPrefs().then(prefs => {
-      if (disposed || hotkeySeq !== hotkeyReadSeqRef.current) return;
-      setHotkeyPrefs(prefs);
-    }, () => {});
+    void refreshHotkeyPrefs(() => disposed);
     void api.getPasteStackState().then(stack => {
       if (!disposed) setPasteStack(stack);
     }, () => {});
@@ -1410,7 +1431,7 @@ export default function App() {
     return () => {
       disposed = true;
     };
-  }, [refreshTeams]);
+  }, [refreshTeams, refreshHotkeyPrefs]);
 
   useEffect(() => {
     if (!status?.setup_completed) return;
@@ -1640,12 +1661,7 @@ export default function App() {
       api.onRemoteSettingsChanged(() => {
         if (disposed) return;
         scheduleRefresh();
-        const hotkeySeq = ++hotkeyReadSeqRef.current;
-        void api.getHotkeyPrefs().then(prefs => {
-          if (!disposed && hotkeySeq === hotkeyReadSeqRef.current) {
-            setHotkeyPrefs(prefs);
-          }
-        }, () => {});
+        void refreshHotkeyPrefs(() => disposed);
         const spacesSeq = ++spacesReadSeqRef.current;
         void api.getSpacesState().then(st => {
           if (!disposed && spacesSeq === spacesReadSeqRef.current) {
@@ -1677,7 +1693,7 @@ export default function App() {
       window.clearTimeout(refreshTimer);
       for (const l of stop) void l.then(un => un(), () => {});
     };
-  }, [refresh, checkUpdates, notify, refreshTeams]);
+  }, [refresh, checkUpdates, notify, refreshTeams, refreshHotkeyPrefs]);
 
   // Native OS file drag-and-drop into Main Split captures into clipboard history
   useEffect(() => {
@@ -4477,10 +4493,8 @@ export default function App() {
             if (next.work_safe) setActiveSpace("work");
           }}
           hotkeyPrefs={hotkeyPrefs}
-          onHotkeyPrefsChange={next => {
-            hotkeyReadSeqRef.current += 1;
-            setHotkeyPrefs(next);
-          }}
+          onHotkeyPrefsChange={handleHotkeyPrefsChange}
+          hotkeySyncManagedByHost
           onClipboardPolicyChange={saved => {
             // Invalidate any device poll started before the native save returned.
             statusRequest.current++;

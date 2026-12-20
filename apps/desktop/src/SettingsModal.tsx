@@ -761,6 +761,8 @@ export interface SettingsModalProps {
   onSpacesStateChange: (next: SpacesStateDto) => void;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
+  /** True when the host (App) already owns sequenced remote-settings-changed hotkey sync. */
+  hotkeySyncManagedByHost?: boolean;
   onClipboardPolicyChange: (next: ClipboardDownloadPolicyState) => void;
   transfers: FileTransferDto[];
   plugins: PluginDto[];
@@ -837,6 +839,7 @@ export function SettingsModal({
   onSpacesStateChange,
   hotkeyPrefs,
   onHotkeyPrefsChange,
+  hotkeySyncManagedByHost = false,
   onClipboardPolicyChange,
   transfers,
   plugins,
@@ -862,8 +865,62 @@ export function SettingsModal({
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
   const [capturingNow, setCapturingNow] = useState(false);
 
-  // Hotkey Recorder
+  // Hotkey Recorder & Save State
   const [recordingField, setRecordingField] = useState<"copied_stack" | "quick_shelf" | "paste_next" | "main_window" | null>(null);
+  const [hotkeySaving, setHotkeySaving] = useState(false);
+  const [hotkeyError, setHotkeyError] = useState("");
+  const hotkeyMountedRef = useRef(true);
+  const hotkeyReadSeqRef = useRef(0);
+  const hotkeySavingRef = useRef(false);
+
+  useEffect(() => {
+    hotkeyMountedRef.current = true;
+    return () => {
+      hotkeyMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setHotkeyError("");
+  }, [isOpen, hotkeyPrefs]);
+
+  const saveHotkeyPrefs = useCallback(
+    async (
+      next: HotkeyPrefsDto,
+      messages: {
+        successTitle?: string;
+        successDetail?: string;
+        errorTitle: string;
+      },
+    ) => {
+      if (hotkeySavingRef.current) return false;
+      hotkeySavingRef.current = true;
+      setHotkeySaving(true);
+      setHotkeyError("");
+      try {
+        const saved = await api.setHotkeyPrefs(next);
+        hotkeyReadSeqRef.current += 1;
+        onHotkeyPrefsChange(saved);
+        if (messages.successTitle) {
+          notify(messages.successTitle, messages.successDetail);
+        }
+        return true;
+      } catch (err) {
+        const detail = String(err);
+        if (hotkeyMountedRef.current) {
+          setHotkeyError(detail);
+        }
+        notify(messages.errorTitle, detail);
+        return false;
+      } finally {
+        hotkeySavingRef.current = false;
+        if (hotkeyMountedRef.current) {
+          setHotkeySaving(false);
+        }
+      }
+    },
+    [onHotkeyPrefsChange, notify],
+  );
 
   // Spaces rule creator
   const [ruleKind, setRuleKind] = useState<SpaceRoutingMatchKind>("app_id");
@@ -943,16 +1000,11 @@ export function SettingsModal({
         }
         if (recorded) {
           const nextPrefs: HotkeyPrefsDto = { ...hotkeyPrefs, [recordingField]: recorded };
-          void api.setHotkeyPrefs(nextPrefs).then(
-            saved => {
-              onHotkeyPrefsChange(saved);
-              if (recordingField === "quick_shelf") {
-                void api.setHotkey(recorded).catch(() => {});
-              }
-              notify("Hotkey updated", recorded);
-            },
-            err => notify("Couldn't update hotkey", String(err)),
-          );
+          void saveHotkeyPrefs(nextPrefs, {
+            successTitle: "Hotkey updated",
+            successDetail: recorded,
+            errorTitle: "Couldn't update hotkey",
+          });
           setRecordingField(null);
         }
         return;
@@ -964,7 +1016,7 @@ export function SettingsModal({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isOpen, onClose, recordingField, hotkeyPrefs, onHotkeyPrefsChange, notify]);
+  }, [isOpen, onClose, recordingField, hotkeyPrefs, saveHotkeyPrefs, notify]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -972,9 +1024,13 @@ export function SettingsModal({
     const unlistenPromise = api.onRemoteSettingsChanged(() => {
       if (!alive) return;
       setRemoteControlsRefreshKey(k => k + 1);
+      if (hotkeySyncManagedByHost) return;
+      const hotkeySeq = ++hotkeyReadSeqRef.current;
       void api.getHotkeyPrefs().then(
         prefs => {
-          if (alive) onHotkeyPrefsChange?.(prefs);
+          if (alive && hotkeySeq === hotkeyReadSeqRef.current) {
+            onHotkeyPrefsChange?.(prefs);
+          }
         },
         () => {},
       );
@@ -983,7 +1039,7 @@ export function SettingsModal({
       alive = false;
       void unlistenPromise.then(unlisten => unlisten(), () => {});
     };
-  }, [isOpen, onHotkeyPrefsChange]);
+  }, [isOpen, onHotkeyPrefsChange, hotkeySyncManagedByHost]);
 
   if (!isOpen) return null;
 
@@ -1016,16 +1072,10 @@ export function SettingsModal({
       quick_shelf: p.quick_shelf,
       paste_next: p.paste_next,
     };
-    try {
-      const saved = await api.setHotkeyPrefs(next);
-      onHotkeyPrefsChange(saved);
-      if (p.quick_shelf) {
-        void api.setHotkey(p.quick_shelf).catch(() => {});
-      }
-      notify(`Applied "${p.name}" preset`);
-    } catch (err) {
-      notify("Couldn't apply hotkey preset", String(err));
-    }
+    await saveHotkeyPrefs(next, {
+      successTitle: `Applied "${p.name}" preset`,
+      errorTitle: "Couldn't apply hotkey preset",
+    });
   }
 
   const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
@@ -1477,6 +1527,7 @@ export function SettingsModal({
                           key={pid}
                           type="button"
                           className={`dev-row${active ? " is-active" : ""}`}
+                          disabled={hotkeySaving}
                           style={{
                             flexDirection: "column",
                             alignItems: "flex-start",
@@ -1491,6 +1542,11 @@ export function SettingsModal({
                       );
                     })}
                   </div>
+                  {hotkeyError && (
+                    <small role="alert" data-testid="hotkey-error" style={{ color: "var(--sig-rose)" }}>
+                      {hotkeyError}
+                    </small>
+                  )}
                 </div>
 
                 <div className="settings-card">
@@ -1515,6 +1571,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           className={`btn sm mono ${isRec ? "amb" : ""}`}
+                          disabled={hotkeySaving}
                           onClick={() => setRecordingField(isRec ? null : field)}
                         >
                           <KeyboardIcon size={12} />
@@ -1544,14 +1601,13 @@ export function SettingsModal({
                       type="checkbox"
                       role="switch"
                       checked={hotkeyPrefs.bare_digits_fast_paste}
-                      onChange={async e => {
-                        try {
-                          const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, bare_digits_fast_paste: e.target.checked });
-                          onHotkeyPrefsChange(saved);
-                        } catch (err) {
-                          notify("Couldn't update hotkey settings", String(err));
-                        }
-                      }}
+                      disabled={hotkeySaving}
+                      onChange={e =>
+                        void saveHotkeyPrefs(
+                          { ...hotkeyPrefs, bare_digits_fast_paste: e.target.checked },
+                          { errorTitle: "Couldn't update hotkey settings" },
+                        )
+                      }
                     />
                   </label>
                   <label className="setting-row">
@@ -1567,14 +1623,13 @@ export function SettingsModal({
                       type="checkbox"
                       role="switch"
                       checked={hotkeyPrefs.experimental_auto_pop}
-                      onChange={async e => {
-                        try {
-                          const saved = await api.setHotkeyPrefs({ ...hotkeyPrefs, experimental_auto_pop: e.target.checked });
-                          onHotkeyPrefsChange(saved);
-                        } catch (err) {
-                          notify("Couldn't update hotkey settings", String(err));
-                        }
-                      }}
+                      disabled={hotkeySaving}
+                      onChange={e =>
+                        void saveHotkeyPrefs(
+                          { ...hotkeyPrefs, experimental_auto_pop: e.target.checked },
+                          { errorTitle: "Couldn't update hotkey settings" },
+                        )
+                      }
                     />
                   </label>
                   <div className="ws-settings-divider" />
