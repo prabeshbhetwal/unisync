@@ -31,7 +31,7 @@ struct SettingsView: View {
             List {
                 Section("Appearance") {
                     Picker("Theme", selection: $appearance.mode) {
-                        ForEach(ThemeMode.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                        ForEach(ThemeMode.allCases) { Text($0.displayName).tag($0) }
                     }
                     .tint(appearance.accent.fg(for: effectiveScheme))
                     .id("themePicker-\(appearance.accent.rawValue)-\(effectiveScheme)")

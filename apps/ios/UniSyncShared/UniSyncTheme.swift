@@ -128,6 +128,9 @@ public enum USMotion {
 enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
     case system, dark, light
     var id: String { rawValue }
+    var displayName: String {
+        switch self { case .system: return "System"; case .dark: return "Graphite"; case .light: return "Paper" }
+    }
 }
 
 enum AccentPalette: String, CaseIterable, Identifiable, Sendable {

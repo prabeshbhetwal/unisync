@@ -826,26 +826,26 @@ final class UniSyncSharedTests: XCTestCase {
 
     func testSharedLightAndDarkColors() throws {
         // Dark surfaces and text
-        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .dark), "#07090C")
-        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .dark), "#07090C")
-        XCTAssertEqual(UniSyncTokens.hex("surface.base", .dark), "#0F1218E6")
-        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .dark), "#080A0EC2")
-        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .dark), "#151921F0")
+        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .dark), "#111317")
+        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .dark), "#111317")
+        XCTAssertEqual(UniSyncTokens.hex("surface.base", .dark), "#191C22")
+        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .dark), "#22262F")
+        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .dark), "#191C22")
         XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .dark), "#1A1E27F2")
         XCTAssertEqual(UniSyncTokens.hex("surface.floating", .dark), "#1E232DF7")
-        XCTAssertEqual(UniSyncTokens.hex("text.primary", .dark), "#F3F5FA")
+        XCTAssertEqual(UniSyncTokens.hex("text.primary", .dark), "#F2F4F8")
         XCTAssertEqual(UniSyncTokens.hex("text.secondary", .dark), "#A6AEBD")
         XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .dark), "#747E90")
 
         // Light surfaces and text
-        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .light), "#EBE9E4")
-        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .light), "#EBE9E4")
-        XCTAssertEqual(UniSyncTokens.hex("surface.base", .light), "#FAF9F6ED")
-        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .light), "#E2E0DAA6")
-        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .light), "#FFFFFFF7")
+        XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .light), "#F6F5F2")
+        XCTAssertEqual(UniSyncTokens.hex("surface.canvas", .light), "#F6F5F2")
+        XCTAssertEqual(UniSyncTokens.hex("surface.base", .light), "#FFFFFF")
+        XCTAssertEqual(UniSyncTokens.hex("surface.recess", .light), "#EEEDE9")
+        XCTAssertEqual(UniSyncTokens.hex("surface.raised", .light), "#FFFFFF")
         XCTAssertEqual(UniSyncTokens.hex("surface.overlay", .light), "#FAF9F6F5")
         XCTAssertEqual(UniSyncTokens.hex("surface.floating", .light), "#FFFFFFFC")
-        XCTAssertEqual(UniSyncTokens.hex("text.primary", .light), "#11141B")
+        XCTAssertEqual(UniSyncTokens.hex("text.primary", .light), "#14161A")
         XCTAssertEqual(UniSyncTokens.hex("text.secondary", .light), "#4B5361")
         XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#687080")
 

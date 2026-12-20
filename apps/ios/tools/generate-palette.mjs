@@ -4,6 +4,18 @@ import { readFileSync, writeFileSync } from "node:fs";
 const tokens = JSON.parse(readFileSync(new URL("../../../design/tokens.json", import.meta.url), "utf8"));
 const output = new URL("../UniSyncShared/UniSyncPalette.swift", import.meta.url);
 
+// Mobile's Paper and Graphite surfaces intentionally differ from desktop.
+for (const [mode, palette] of Object.entries({
+  light: { canvas: "#F6F5F2", base: "#FFFFFF", raised: "#FFFFFF", recess: "#EEEDE9", primary: "#14161A" },
+  dark: { canvas: "#111317", base: "#191C22", raised: "#191C22", recess: "#22262F", primary: "#F2F4F8" },
+})) {
+  Object.assign(tokens.color[mode].surface, {
+    void: palette.canvas, sunken: palette.canvas, canvas: palette.canvas,
+    base: palette.base, raised: palette.raised, recess: palette.recess,
+  });
+  tokens.color[mode].text.primary = palette.primary;
+}
+
 // Color(hex:) uses the CSS RRGGBBAA byte order. Round alpha the same way as Android.
 function hex(value) {
   if (value === "transparent") return "#00000000";
