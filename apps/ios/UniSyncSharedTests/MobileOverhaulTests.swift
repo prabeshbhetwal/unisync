@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 
 final class MobileOverhaulTests: XCTestCase {
     private func team(_ id: String, count: Int = 3) -> ShareTeam {
@@ -146,7 +147,8 @@ final class MobileOverhaulTests: XCTestCase {
             switch operation {
             case "dispatch.clips":
                 XCTAssertEqual(args["ids"] as? [String], ["i"])
-                return ["clips": [["id": "i", "review_version": "version1", "is_otp": false]]]
+                return ["clips": [["id": "i", "review_version": "version1", "is_otp": false,
+                                    "blob_cached": true, "availability": "local_cached"]]]
             case "teams.state": return directory
             case "dispatch.sendMultiTeam":
                 XCTAssertEqual(args["review_versions"] as? [String: String], ["i": "version1"])
@@ -180,6 +182,7 @@ final class MobileOverhaulTests: XCTestCase {
 
     @MainActor
     func testSubmittingIsNotCancellableAndCompletionDoesNotClaimDelivery() async throws {
+        let (polling, signal) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
         let delivery = MultiTeamDelivery { operation, _ in
             switch operation {
             case "teams.state":
@@ -188,16 +191,22 @@ final class MobileOverhaulTests: XCTestCase {
                     ["id":"p0", "name":"Other", "isSelf":false]]]]]
             case "dispatch.sendMultiTeam": return ["state":"submitting", "undo_id":"u"]
             case "dispatch.multiTeamResult":
-                return ["state":"complete", "results":[["team_id":"a", "submitted":true, "error":NSNull()]]]
+                await withCheckedContinuation { signal.yield($0) }
+                return ["state":"complete", "results":[["team_id":"a", "submitted":true, "error":" \n "]]]
             default: throw SharedBridgeError(message: "Unexpected operation")
             }
         }
         var draft = MultiTeamShareState(destination: .teams)
         draft.toggleWhole(team("a", count: 1))
-        let task = Task { try await delivery.send(draft, ids: ["i"], versions: ["i":"v"]) }
-        await Task.yield()
+        let task = Task {
+            defer { signal.finish() }
+            return try await delivery.send(draft, ids: ["i"], versions: ["i":"v"])
+        }
+        var iterator = polling.makeAsyncIterator()
+        guard let resume = await iterator.next() else { return XCTFail("Never polled a submitting send") }
         XCTAssertFalse(delivery.undoAvailable)
         delivery.undo()
+        resume.resume()
         let result = try await task.value
         XCTAssertEqual(result, "Alpha · Submitted")
     }
@@ -233,6 +242,202 @@ final class MobileOverhaulTests: XCTestCase {
     private func response(_ value: Any, status: String = "confirmed", id: String = "d") throws -> RemoteComputer.Response {
         let json: [String:Any] = ["request_id":"r", "host_device_id":id, "snapshot":value, "message":"Response", "status":status]
         return try JSONDecoder().decode(RemoteComputer.Response.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    func testIncomingPolicyWireBoundaries() throws {
+        let computer = try host(snapshot())
+        let maxBytes: UInt64 = 9_007_199_254_740_991
+        func value(_ mode: ClipboardDownloadMode, _ bytes: UInt64) -> [String: Any]? {
+            ComputerChange.incoming(mode, bytes).arguments(for: computer)?["value"] as? [String: Any]
+        }
+        for mode in [ClipboardDownloadMode.off, .textOnly] {
+            for bytes in [0, maxBytes] {
+                let policy = try XCTUnwrap(value(mode, bytes))
+                XCTAssertEqual(policy["mode"] as? String, mode.rawValue)
+                XCTAssertEqual(policy["limit_bytes"] as? UInt64, 0)
+            }
+        }
+        XCTAssertNil(value(.sizeLimit, 0))
+        XCTAssertNil(value(.sizeLimit, maxBytes + 1))
+        for bytes in [1, maxBytes] {
+            XCTAssertEqual(value(.sizeLimit, bytes)?["limit_bytes"] as? UInt64, bytes)
+        }
+        XCTAssertFalse(ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: maxBytes + 1).isValid)
+        XCTAssertTrue(ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: maxBytes).isUnlimited)
+    }
+
+    func testUnknownPlatformsAndSessionsKeepTheDirectoryReadable() throws {
+        for session: Any in [NSNull(), "future"] as [Any] {
+            var state = snapshot()
+            state["display_session"] = session
+            XCTAssertEqual(try host(state).validSnapshot?.display_session, .unknown)
+        }
+        let hosts: [[String: Any]] = ["future", "linux"].map { platform in
+            ["device_id": "d", "host_name": "Desk", "platform": platform, "online": true,
+             "authorized": true, "last_seen_ms": 123, "snapshot": snapshot(platform: platform)]
+        }
+        let list = try JSONDecoder().decode(RemoteComputer.ListResponse.self,
+                                            from: JSONSerialization.data(withJSONObject: ["hosts": hosts]))
+        XCTAssertEqual(list.hosts.map(\.platform), [.unknown, .linux])
+        XCTAssertFalse(list.hosts[0].canEdit)
+        var computer = list.hosts[1]
+        for fields: [String: Any] in [[:], ["request_id": NSNull(), "message": NSNull()]] {
+            var data = fields
+            data["host_device_id"] = "d"
+            data["status"] = "confirmed"
+            data["snapshot"] = snapshot(seen: 200)
+            let reply = try JSONDecoder().decode(RemoteComputer.Response.self,
+                                                 from: JSONSerialization.data(withJSONObject: data))
+            XCTAssertNil(reply.request_id)
+            XCTAssertNil(reply.message)
+            XCTAssertFalse(computer.accept(reply))
+        }
+    }
+
+    func testCancelledWithoutIDAndEmptyResultError() throws {
+        for data in [["state": "cancelled"], ["state": "cancelled", "undo_id": ""]] {
+            XCTAssertEqual(try MultiTeamSubmission(data, expectedTeams: ["a"], undoID: "u"), .cancelled)
+        }
+        XCTAssertThrowsError(try MultiTeamSubmission(["state": "cancelled", "undo_id": "other"],
+                                                      expectedTeams: ["a"], undoID: "u"))
+        for error in ["", " \t\n"] {
+            let data: [String: Any] = ["state": "complete", "results": [
+                ["team_id": "a", "submitted": true, "error": error]
+            ]]
+            guard case .complete(let rows) = try MultiTeamSubmission(data, expectedTeams: ["a"]) else {
+                return XCTFail("Expected completion")
+            }
+            XCTAssertNil(rows[0].error)
+        }
+    }
+
+    @MainActor
+    func testMetadataReadAndTicketedWrite() async throws {
+        let item = UUID(), ticket = UUID()
+        var calls: [String] = []
+        let request: ShareRequest = { op, args in
+            calls.append(op)
+            XCTAssertEqual(args["item_id"] as? String, item.uuidString)
+            if op == "share.metadata" {
+                XCTAssertEqual(args.count, 1)
+                return ["description": "Initial"]
+            }
+            XCTAssertEqual(args["ticket"] as? String, ticket.uuidString)
+            XCTAssertEqual(args["description"] as? String, "Edited")
+            return ["updated": true]
+        }
+        let description = try await MultiTeamShareState.loadDescription(id: item, using: request)
+        XCTAssertEqual(description, "Initial")
+        var draft = MultiTeamShareState()
+        draft.clipboardDescription = "  Edited\n"
+        draft.tagText = "one, two , one,  "
+        XCTAssertEqual(draft.tags, ["one", "two"])
+        try await draft.saveDescription(id: item, ticket: ticket, using: request)
+        XCTAssertEqual(calls, ["share.metadata", "share.setMetadata"])
+    }
+
+    @MainActor
+    func testUncachedClipFailsReview() async {
+        for (cached, availability) in [(false, "local_cached"), (true, "remote_online"), (false, "remote_offline")] {
+            let delivery = MultiTeamDelivery { _, _ in
+                ["clips": [["id": "i", "review_version": "v", "is_otp": false,
+                            "blob_cached": cached, "availability": availability]]]
+            }
+            do {
+                _ = try await delivery.review(["i"])
+                XCTFail("Must download first")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("Download")) }
+        }
+    }
+
+    @MainActor
+    func testBackgroundBeforeUndoAvailableAndTaskCancellation() async throws {
+        for interrupt in ["teams.state", "dispatch.sendMultiTeam", "dispatch.multiTeamResult"] {
+            var calls: [String] = []
+            weak var current: MultiTeamDelivery?
+            let delivery = MultiTeamDelivery { operation, args in
+                calls.append(operation)
+                if operation == interrupt {
+                    if operation == "dispatch.multiTeamResult" {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        try Task.checkCancellation()
+                    } else {
+                        XCTAssertFalse(current?.undoAvailable ?? true)
+                        current?.undo()
+                    }
+                }
+                switch operation {
+                case "teams.state":
+                    return ["teams": [["id": "a", "name": "Alpha", "members": [
+                        ["id": "me", "name": "Local", "isSelf": true],
+                        ["id": "p0", "name": "Other", "isSelf": false]]]]]
+                case "dispatch.sendMultiTeam":
+                    XCTAssertEqual(args["undo_delay_secs"] as? Int, 1)
+                    return ["state": "pending", "undo_id": "u"]
+                case "dispatch.undoMultiTeam":
+                    try Task.checkCancellation()
+                    XCTAssertEqual(args["undo_id"] as? String, "u")
+                    return ["state": "cancelled"]
+                default: throw SharedBridgeError(message: "Unexpected operation")
+                }
+            }
+            current = delivery
+            var draft = MultiTeamShareState(destination: .teams, undoSeconds: MultiTeamShareState.extensionUndoSeconds)
+            draft.toggleWhole(team("a", count: 1))
+            let task = Task { [draft] in
+                try await delivery.send(draft, ids: ["i"], versions: ["i": "v"], engineDeadline: .now + .seconds(2))
+            }
+            let result = try await task.value
+            XCTAssertEqual(result, "Team send cancelled.")
+            switch interrupt {
+            case "teams.state": XCTAssertEqual(calls, ["teams.state"])
+            case "dispatch.sendMultiTeam": XCTAssertEqual(calls, ["teams.state", interrupt, "dispatch.undoMultiTeam"])
+            default: XCTAssertEqual(calls, ["teams.state", "dispatch.sendMultiTeam", interrupt, "dispatch.undoMultiTeam"])
+            }
+            XCTAssertFalse(delivery.undoAvailable)
+        }
+    }
+
+    @MainActor
+    func testExtensionCannotStartTeamSendWithoutUndoHeadroom() async {
+        let delivery = MultiTeamDelivery { operation, _ in
+            XCTFail("Unexpected request \(operation) after the engine budget expired")
+            return [:]
+        }
+        var draft = MultiTeamShareState(destination: .teams, undoSeconds: MultiTeamShareState.extensionUndoSeconds)
+        draft.toggleWhole(team("a", count: 1))
+        do {
+            _ = try await delivery.send(draft, ids: ["i"], versions: ["i": "v"], engineDeadline: .now)
+            XCTFail("Must not start a team send after the deadline")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Not enough time"))
+        }
+    }
+
+    func testPaletteMeetsAAOnBothSurfacesAndAllAccents() {
+        func luminance(_ color: Color) -> Double {
+            let rgb = color.resolve(in: EnvironmentValues())
+            func linear(_ component: Float) -> Double {
+                let value = Double(component)
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(rgb.red) + 0.7152 * linear(rgb.green) + 0.0722 * linear(rgb.blue)
+        }
+        func ratio(_ lhs: Color, _ rhs: Color) -> Double {
+            let a = luminance(lhs), b = luminance(rhs)
+            return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            for surface in ["surface.raised", "surface.recess"] {
+                XCTAssertGreaterThanOrEqual(ratio(UniSyncTokens.color("text.tertiary", scheme),
+                                                  UniSyncTokens.color(surface, scheme)), 4.5, "\(scheme) \(surface)")
+            }
+            for accent in AccentPalette.allCases {
+                XCTAssertGreaterThanOrEqual(ratio(.white, accent.whiteTextFill(for: scheme)), 4.5, "\(scheme) \(accent)")
+                XCTAssertGreaterThanOrEqual(ratio(accent.onSolid(for: scheme), accent.solid(for: scheme)),
+                                            4.5, "\(scheme) \(accent)")
+            }
+        }
     }
 
     func testLinuxStatusAndLocalOnlyScopeNeverAuthorisesChanges() throws {
@@ -294,17 +499,17 @@ final class MobileOverhaulTests: XCTestCase {
     }
 
     func testTimelineSidesOnlyWhileMovingOrScrubbing() {
-        let now = Date()
+        let now = ContinuousClock.now
         var timeline = EdgeTimelineState()
         XCTAssertFalse(timeline.visible(at: now))
         timeline.moved(at: now)
-        XCTAssertTrue(timeline.visible(at: now.addingTimeInterval(0.9)))
-        XCTAssertFalse(timeline.visible(at: now.addingTimeInterval(1)))
+        XCTAssertTrue(timeline.visible(at: now + .milliseconds(900)))
+        XCTAssertFalse(timeline.visible(at: now + .seconds(1)))
         timeline.scrolling = true
-        XCTAssertTrue(timeline.visible(at: now.addingTimeInterval(12)))
+        XCTAssertTrue(timeline.visible(at: now + .seconds(12)))
         timeline.scrolling = false
         timeline.scrubbing = true
-        XCTAssertTrue(timeline.visible(at: now.addingTimeInterval(10)))
+        XCTAssertTrue(timeline.visible(at: now + .seconds(10)))
         XCTAssertNil(EdgeTimelineState.index(fraction: 0, count: 0))
         XCTAssertEqual(EdgeTimelineState.index(fraction: -1, count: 10), 0)
         XCTAssertEqual(EdgeTimelineState.index(fraction: 1.2, count: 10), 9)
@@ -347,6 +552,13 @@ final class MobileOverhaulTests: XCTestCase {
         XCTAssertEqual(find("graphite"), [.appearance])
         XCTAssertEqual(find("paired computers"), [.computers])
         XCTAssertEqual(find("download limit"), [.clipboard])
+        XCTAssertEqual(find("Cobalt"), [.appearance])
+        XCTAssertEqual(find("Unlimited MB"), [.clipboard])
+        XCTAssertEqual(find("E2EE"), [.privacy])
+        XCTAssertEqual(find("Retention"), [.storage])
+        XCTAssertEqual(find("Vault Passphrase"), [.storage])
+        XCTAssertTrue(IOSSetting.computers.matches("office mac", hostnames: ["Office Mac"]))
+        XCTAssertFalse(IOSSetting.clipboard.matches("Office", hostnames: ["Office Mac"]))
         for unsupported in ["Shizuku","Quick Tile","Auto-copy OTP","Clear-on-expiry","Team Inbox","Copied Stack"] {
             XCTAssertTrue(find(unsupported).isEmpty)
         }

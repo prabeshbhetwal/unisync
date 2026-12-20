@@ -11,6 +11,11 @@ struct SettingsView: View {
     @State private var relayTokenDraft = ""
     @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
     @AppStorage("workspace.linkPreviews") private var linkPreviews = false
+    @Environment(\.dockTabIsActive) private var active
+    @State private var hosts: [RemoteComputer] = []
+    @State private var hostProblem: String?
+    @State private var loadingHosts = false
+    @State private var refreshNumber = 0
     @State private var search = ""
     @AppStorage(TimelineSide.key) private var timelineSide = TimelineSide.right
     @State private var savingPreviewPreference = false
@@ -28,23 +33,66 @@ struct SettingsView: View {
         ClipboardDownloadPolicy.parseLimitMiB(draftLimitMiB) ?? ClipboardDownloadPolicy.defaultIOSLimitBytes
     }
 
+    private struct HostRefresh: Equatable {
+        struct Peer: Equatable {
+            let id, name: String
+            let online: Bool
+        }
+        let active, ready: Bool
+        let peers: [Peer]
+        let number: Int
+    }
+
+    private var hostRefresh: HostRefresh {
+        HostRefresh(active: active, ready: store.nativeReady,
+                    peers: store.circle.peers.map { .init(id: $0.id, name: $0.name, online: $0.online) },
+                    number: refreshNumber)
+    }
+
+    // Load outside the filtered list so a search for a hostname can reveal this section.
+    private func refreshHosts() async {
+        guard active else { return }
+        guard store.nativeReady else {
+            hosts = []
+            loadingHosts = false
+            hostProblem = "Waiting for UniSync to connect."
+            return
+        }
+        loadingHosts = true
+        defer { if !Task.isCancelled { loadingHosts = false } }
+        do {
+            let data = try await MobileWorkspace.request("remote.listHosts")
+            let list = try JSONDecoder().decode(RemoteComputer.ListResponse.self, from: JSONSerialization.data(withJSONObject: data))
+            try Task.checkCancellation()
+            hosts = list.hosts
+            hostProblem = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            hosts = []
+            hostProblem = "Couldn’t load paired computers."
+        }
+    }
+
     var body: some View {
+        let settings = IOSSetting.allCases.filter { $0.matches(search, hostnames: hosts.map(\.host_name)) }
         NavigationStack {
             List {
-                ForEach(IOSSetting.allCases.filter { $0.matches(search) }, id: \.self) { setting in
+                ForEach(settings, id: \.self) { setting in
                     section(setting)
                         .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
-                if !IOSSetting.allCases.contains(where: { $0.matches(search) }) {
-                    ContentUnavailableView.search(text: search)
-                }
+            }
+            .overlay {
+                if settings.isEmpty { ContentUnavailableView.search(text: search) }
             }
             .searchable(text: $search, prompt: "Search settings")
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Settings")
-            .onAppear {
+            .task(id: hostRefresh) { await refreshHosts() }
+            .onChange(of: active, initial: true) { _, visible in
+                guard visible else { relayTokenDraft = ""; return }
                 syncDraftFromStore()
                 if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
                 if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
@@ -77,7 +125,10 @@ struct SettingsView: View {
                 }
 
             case .clipboard: clipboardAndSyncSection
-            case .computers: PairedComputersSection()
+            case .computers:
+                PairedComputersSection(hosts: hosts, problem: hostProblem, loading: loadingHosts) {
+                    refreshNumber += 1
+                }
             case .codes: otpAndShortcutsSection
             case .shortcuts:
                 Section {
@@ -236,18 +287,24 @@ struct SettingsView: View {
                 LabeledContent("Shared storage", value: UniSyncSharedContainer.isAvailable ? "Available" : "Unavailable")
                 Text("Choose UniSync in Share → More. Only iOS can show whether it’s in your favourites.")
             }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             Section("Shortcuts automations") {
                 Text("In Shortcuts, create a Message or Email automation. Pass the message to Capture OTP in UniSync.")
                 if let url = URL(string: "shortcuts://") { Link("Open Shortcuts", destination: url) }
             }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             Section("UniSync Keyboard") {
                 Text("This build doesn’t include a keyboard extension. If your build includes one, add it under Settings → General → Keyboard → Keyboards.")
             }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             Section("Background transfers") {
-                LabeledContent("Background grace", value: store.backgroundGraceActive ? "Active" : "Inactive")
+                LabeledContent("Background grace", value: "Automatic on background")
                 Text("iOS may allow up to 20 seconds for active transfers to finish when you leave. Keep UniSync open for longer transfers.")
             }
+            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
         }
+        .scrollContentBackground(.hidden)
+        .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .navigationTitle("Shortcuts & Keyboard")
     }
 

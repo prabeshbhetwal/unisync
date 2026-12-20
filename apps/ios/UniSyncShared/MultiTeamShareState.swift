@@ -32,6 +32,8 @@ struct MultiTeamShareState {
     var tagText = ""
     var circleNote = ""
     var teamMessage = ""
+    static let appUndoDelays = [5, 10, 15]
+    static let extensionUndoSeconds = 1
     var undoSeconds = 5
     var devices: Set<String> = []
     var expanded: Set<String> = []
@@ -39,8 +41,18 @@ struct MultiTeamShareState {
     private(set) var wholeTeams: Set<String> = []
 
     var tags: [String] {
-        tagText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var seen = Set<String>()
+        return tagText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
+
+    var trimmedDescription: String { clipboardDescription.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    @MainActor static func loadDescription(id: UUID, using request: ShareRequest = MobileWorkspace.request) async throws -> String {
+        let data = try await request("share.metadata", ["item_id": id.uuidString])
+        return data["description"] as? String ?? ""
+    }
+
     var recipientCount: Int { selected.values.reduce(0) { $0 + $1.count } }
     var selectedTeamIDs: Set<String> { Set(selected.keys) }
 
@@ -64,12 +76,12 @@ struct MultiTeamShareState {
     }
 
     func metadataArguments(id: UUID, ticket: UUID) -> [String: Any] {
-        let body = clipboardDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = trimmedDescription
         return ["item_id": id.uuidString, "ticket": ticket.uuidString, "description": body.isEmpty ? NSNull() : body as Any]
     }
 
-    @MainActor func saveDescription(id: UUID, ticket: UUID) async throws {
-        let response = try await MobileWorkspace.request("share.setMetadata", metadataArguments(id: id, ticket: ticket))
+    @MainActor func saveDescription(id: UUID, ticket: UUID, using request: ShareRequest = MobileWorkspace.request) async throws {
+        let response = try await request("share.setMetadata", metadataArguments(id: id, ticket: ticket))
         guard response["updated"] as? Bool == true else {
             throw SharedBridgeError(message: "The description wasn’t updated.")
         }
@@ -78,7 +90,8 @@ struct MultiTeamShareState {
     func dispatchArguments(teams: [ShareTeam], ids: [String], versions: [String: String]) throws -> [String: Any] {
         guard destination == .teams, recipientCount > 0, !ids.isEmpty,
               Set(ids).count == ids.count, Set(ids) == Set(versions.keys),
-              versions.values.allSatisfy({ !$0.isEmpty }), [5, 10, 15].contains(undoSeconds) else {
+              versions.values.allSatisfy({ !$0.isEmpty }),
+              Self.appUndoDelays.contains(undoSeconds) || undoSeconds == Self.extensionUndoSeconds else {
             throw SharedBridgeError(message: "Review your clips and recipients again.")
         }
         let targets = try selected.keys.sorted().map { key -> [String: Any] in
@@ -107,7 +120,12 @@ enum MultiTeamSubmission: Equatable {
     struct Result: Equatable, Decodable {
         let team_id: String
         let submitted: Bool
-        let error: String?
+        private let rawError: String?
+        private enum CodingKeys: String, CodingKey { case team_id, submitted, rawError = "error" }
+        var error: String? {
+            let message = rawError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return message?.isEmpty == true ? nil : message
+        }
     }
 
     init(_ data: [String: Any], expectedTeams: Set<String>, undoID: String? = nil) throws {
@@ -120,11 +138,15 @@ enum MultiTeamSubmission: Equatable {
             self = .complete(results)
             return
         }
+        if data["state"] as? String == "cancelled" {
+            if let id = data["undo_id"] as? String, !id.isEmpty, let undoID, id != undoID { throw invalid }
+            self = .cancelled
+            return
+        }
         guard let id = data["undo_id"] as? String, !id.isEmpty, undoID == nil || id == undoID else { throw invalid }
         switch data["state"] as? String {
         case "pending": self = .pending(id)
         case "submitting": self = .submitting(id)
-        case "cancelled": self = .cancelled
         default: throw invalid
         }
     }
@@ -134,7 +156,8 @@ enum MultiTeamSubmission: Equatable {
 final class MultiTeamDelivery: ObservableObject {
     @Published private(set) var undoAvailable = false
     @Published private(set) var progress = ""
-    private var undoRequested = false
+    private var cancelRequested = false
+    private var sending = false
     private let request: ShareRequest
 
     init(request: @escaping ShareRequest = MobileWorkspace.request) {
@@ -142,8 +165,9 @@ final class MultiTeamDelivery: ObservableObject {
     }
 
     func undo() {
+        guard sending else { return }
+        cancelRequested = true
         guard undoAvailable else { return }
-        undoRequested = true
         undoAvailable = false
         progress = "Requesting cancellation…"
     }
@@ -154,6 +178,9 @@ final class MultiTeamDelivery: ObservableObject {
         for row in data["clips"] as? [[String: Any]] ?? [] {
             guard let id = row["id"] as? String, let version = row["review_version"] as? String,
                   !version.isEmpty, row["is_otp"] as? Bool == false else { continue }
+            guard row["blob_cached"] as? Bool == true, row["availability"] as? String == "local_cached" else {
+                throw SharedBridgeError(message: "Download the attachment to this device, then refresh teams.")
+            }
             versions[id] = version
         }
         guard !ids.isEmpty, Set(ids) == Set(versions.keys) else {
@@ -162,18 +189,31 @@ final class MultiTeamDelivery: ObservableObject {
         return versions
     }
 
-    func send(_ draft: MultiTeamShareState, ids: [String], versions: [String: String]) async throws -> String {
-        undoRequested = false
+    func send(_ draft: MultiTeamShareState, ids: [String], versions: [String: String],
+              engineDeadline: ContinuousClock.Instant? = nil) async throws -> String {
+        guard !sending else { throw SharedBridgeError(message: "A team send is already in progress.") }
+        sending = true
+        cancelRequested = false
         progress = "Checking recipients…"
-        defer { undoAvailable = false; progress = "" }
+        defer { sending = false; undoAvailable = false; progress = "" }
+        func requireSendBudget() throws {
+            try Task.checkCancellation()
+            if let engineDeadline, ContinuousClock.now + .seconds(draft.undoSeconds) + .milliseconds(200) >= engineDeadline {
+                throw SharedBridgeError(message: "Not enough time to send. Open UniSync to share the saved clips.")
+            }
+        }
+        try requireSendBudget()
         let teams = try await ShareTeam.load(using: request)
+        guard !cancelRequested, !Task.isCancelled else { return "Team send cancelled." }
+        try requireSendBudget()
         let args = try draft.dispatchArguments(teams: teams, ids: ids, versions: versions)
         let result = try await request("dispatch.sendMultiTeam", args)
         var submission = try MultiTeamSubmission(result, expectedTeams: draft.selectedTeamIDs)
         let undoDeadline = ContinuousClock.now + .seconds(draft.undoSeconds)
-        let deadline = undoDeadline + .seconds(30)
+        let deadline = engineDeadline ?? undoDeadline + .seconds(30)
+        let interval: Duration = engineDeadline == nil ? .milliseconds(300) : .milliseconds(80)
         var attemptedUndo = false
-        while ContinuousClock.now < deadline {
+        while true {
             switch submission {
             case .cancelled:
                 return "Team send cancelled."
@@ -186,18 +226,35 @@ final class MultiTeamDelivery: ObservableObject {
                 }.joined(separator: "\n")
             case .pending(let id), .submitting(let id):
                 let pending = submission == .pending(id)
-                undoAvailable = pending && !attemptedUndo && !undoRequested
+                undoAvailable = pending && !attemptedUndo && !cancelRequested
                 let remaining = max(0, ContinuousClock.now.duration(to: undoDeadline).components.seconds + 1)
                 progress = undoAvailable && remaining > 0 ? "Sending in \(remaining)s…" : "Checking send status…"
-                if !undoRequested { try await Task.sleep(for: .milliseconds(300)) }
-                let cancel = undoRequested && pending && !attemptedUndo
-                undoRequested = false
-                attemptedUndo = attemptedUndo || cancel
-                let reply = try await request(
-                    cancel ? "dispatch.undoMultiTeam" : "dispatch.multiTeamResult", ["undo_id": id])
-                submission = try MultiTeamSubmission(reply, expectedTeams: draft.selectedTeamIDs, undoID: id)
+                do {
+                    if !(pending && cancelRequested && !attemptedUndo) {
+                        try await Task.sleep(until: min(deadline, .now + interval), clock: .continuous)
+                    }
+                    try Task.checkCancellation()
+                    if ContinuousClock.now >= deadline || (pending && cancelRequested && !attemptedUndo) {
+                        throw CancellationError()
+                    }
+                    let reply = try await request("dispatch.multiTeamResult", ["undo_id": id])
+                    submission = try MultiTeamSubmission(reply, expectedTeams: draft.selectedTeamIDs, undoID: id)
+                } catch {
+                    // Backgrounding can also coincide with a failed status read.
+                    guard error is CancellationError || Task.isCancelled || cancelRequested else { throw error }
+                    guard pending, !attemptedUndo else {
+                        throw SharedBridgeError(message: "Send status unknown. Check team history before trying again.")
+                    }
+                    attemptedUndo = true
+                    undoAvailable = false
+                    // MobileWorkspace rejects cancelled callers. Await an independent cleanup
+                    // task before the extension stops the engine and releases instance.lock.
+                    submission = try await Task { @MainActor [request] in
+                        let reply = try await request("dispatch.undoMultiTeam", ["undo_id": id])
+                        return try MultiTeamSubmission(reply, expectedTeams: draft.selectedTeamIDs, undoID: id)
+                    }.value
+                }
             }
         }
-        throw SharedBridgeError(message: "Send status unknown. Check team history before trying again.")
     }
 }

@@ -23,6 +23,7 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
 }
 
 struct WorkspaceHome: View {
+    @Environment(\.dismiss) private var dismiss
     @Binding var path: [WorkspaceTool]
     @EnvironmentObject private var store: UniSyncStore
     @EnvironmentObject private var appearance: UniSyncAppearance
@@ -74,6 +75,11 @@ struct WorkspaceHome: View {
                 .listRowBackground(UniSyncTokens.color("surface.raised", effective))
             }
             .navigationTitle("Quick Shelf")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: WorkspaceTool.self) { tool in
                 switch tool {

@@ -6,8 +6,10 @@ struct ShareDestinationFields: View {
     let peers: [SharedPeerSummary]
     let teams: [ShareTeam]
     var canEditDescription = true
+    var descriptionUnavailable = false
     var teamStatus: String?
-    var reloadTeams: () async -> Void
+    var reloadingTeams = false
+    var reloadTeams: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -24,7 +26,7 @@ struct ShareDestinationFields: View {
                 if canEditDescription {
                     TextField("Description (optional)", text: $draft.clipboardDescription, axis: .vertical)
                         .lineLimit(1...4)
-                } else {
+                } else if !descriptionUnavailable {
                     if !draft.clipboardDescription.isEmpty { Text(draft.clipboardDescription) }
                     Text("Descriptions can only be edited just after capture.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -46,10 +48,11 @@ struct ShareDestinationFields: View {
             case .teams:
                 if let teamStatus {
                     Text(teamStatus).font(.footnote).foregroundStyle(.secondary)
-                    Button("Refresh teams") { Task { await reloadTeams() } }
                 } else if teams.isEmpty {
                     Text("No teams yet. Join a team in UniSync.").foregroundStyle(.secondary)
                 }
+                Button("Refresh teams", action: reloadTeams)
+                    .disabled(reloadingTeams)
                 ForEach(teams) { team in
                     let open = draft.expanded.contains(team.id)
                     HStack(spacing: 10) {
@@ -90,8 +93,12 @@ struct ShareDestinationFields: View {
                 Text("Recipients · \(draft.recipientCount)    Teams · \(draft.selected.count)")
                     .font(.subheadline.weight(.medium)).monospacedDigit()
                 TextField("Message (optional)", text: $draft.teamMessage, axis: .vertical)
-                Picker("Undo delay", selection: $draft.undoSeconds) {
-                    ForEach([5, 10, 15], id: \.self) { Text("\($0)s").tag($0) }
+                if draft.undoSeconds == MultiTeamShareState.extensionUndoSeconds {
+                    LabeledContent("Undo delay", value: "\(draft.undoSeconds)s")
+                } else {
+                    Picker("Undo delay", selection: $draft.undoSeconds) {
+                        ForEach(MultiTeamShareState.appUndoDelays, id: \.self) { Text("\($0)s").tag($0) }
+                    }
                 }
             }
         }

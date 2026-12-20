@@ -199,7 +199,6 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var queueDrainRequested = false
     private var queueObserver: ShareQueueDarwinObserver?
     #if canImport(UIKit)
-    var backgroundGraceActive: Bool { backgroundTaskID != .invalid && hasActiveTransfers }
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
 
@@ -845,7 +844,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         // Reuse the OS handoff grant only for an action or a recently observed live
         // prompt. No discovery, state polling or automatic decisions in the background.
-        let teamDeadline = ContinuousClock.now.advanced(by: .seconds(12))
+        let teamDeadline = ContinuousClock.now.advanced(by: .seconds(20))
         #if canImport(UIKit)
         let allowTeamGrace = backgroundTaskID != .invalid && hasLiveTeamWork
         #else
@@ -856,8 +855,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             guard let self else { return }
             if activeBeforeSuspend || allowTeamGrace {
                 // Give short in-flight transfers or captures a brief window to finish inside the iOS background grant.
-                let deadline = Date().addingTimeInterval(20)
-                while Date() < deadline && !Task.isCancelled && !self.appActive {
+                while ContinuousClock.now < teamDeadline && !Task.isCancelled && !self.appActive {
                     if activeBeforeSuspend && self.nativeReady {
                         let refreshed = await Task.detached {
                             let bridge = UniSyncIOSBridge.shared

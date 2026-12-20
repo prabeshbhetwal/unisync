@@ -1812,6 +1812,7 @@ public final class QuickShelfController: ObservableObject {
 
     private let requester: WorkspaceRequester
     private let searchDebounceNanoseconds: UInt64
+    private let startPinned: Bool
     private var hasLoadedOnce = false
     private var queryGeneration: Int = 0
     private var debounceTask: Task<Void, Never>?
@@ -1821,10 +1822,16 @@ public final class QuickShelfController: ObservableObject {
 
     public init(
         searchDebounceMilliseconds: UInt64 = 180,
+        startPinned: Bool = false,
         requester: @escaping WorkspaceRequester
     ) {
         self.searchDebounceNanoseconds = searchDebounceMilliseconds * 1_000_000
         self.requester = requester
+        self.startPinned = startPinned
+        if startPinned {
+            activeTab = "pinned"
+            activeTabKind = .pinned
+        }
     }
 
     // MARK: - Derived View State
@@ -2054,7 +2061,7 @@ public final class QuickShelfController: ObservableObject {
                 recentlyDeletedClip = nil
                 clearResults()
             }
-            applyState(state, teamsList: teamsResponse, applyDefaultTab: applyDefaultTab && !hasLoadedOnce)
+            applyState(state, teamsList: teamsResponse, applyDefaultTab: applyDefaultTab && !hasLoadedOnce && !startPinned)
             hasLoadedOnce = true
             await runQuery(cursor: nil, append: false)
         } catch {

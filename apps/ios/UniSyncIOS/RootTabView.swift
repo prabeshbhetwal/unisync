@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var dockTabIsActive = true
+}
+
 struct RootTabView: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
@@ -10,6 +14,9 @@ struct RootTabView: View {
     @State private var upgradeGuide: UpgradeGuide?
     @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.displayScale) private var displayScale
+    @State private var keyboardVisible = false
     @State private var navigation = DockNavigation()
     @State private var visited: Set<DockTab> = [.clips]
     @ObservedObject private var shortcuts = WorkspaceShortcuts.shared
@@ -26,6 +33,7 @@ struct RootTabView: View {
             ForEach(DockTab.allCases) { tab in
                 if visited.contains(tab) || navigation.tab == tab {
                     destination(tab)
+                        .environment(\.dockTabIsActive, navigation.tab == tab)
                         .opacity(navigation.tab == tab ? 1 : 0)
                         .allowsHitTesting(navigation.tab == tab)
                         .accessibilityHidden(navigation.tab != tab)
@@ -33,23 +41,32 @@ struct RootTabView: View {
             }
         }
         .onChange(of: navigation.tab) { _, tab in visited.insert(tab) }
-        .safeAreaInset(edge: .bottom, spacing: 0) { dock }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !keyboardVisible { dock.transition(.identity) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            keyboardVisible = false
+        }
         .sensoryFeedback(.selection, trigger: navigation.tab)
         .sheet(item: $navigation.panel, onDismiss: { workspacePath = [] }) { panel in
-            switch panel {
-            case .circle:
-                CirclePairingView()
-                    .presentationDragIndicator(.visible)
-                    .alert("UniSync", isPresented: Binding(
-                        get: { store.message != nil },
-                        set: { if !$0 { store.message = nil } }
-                    )) { Button("OK") { store.message = nil } }
-                    message: { Text(store.message ?? "") }
-            case .shelf:
-                WorkspaceHome(path: $workspacePath)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+            Group {
+                switch panel {
+                case .circle:
+                    CirclePairingView().presentationDragIndicator(.visible)
+                case .shelf:
+                    WorkspaceHome(path: $workspacePath)
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
             }
+            .alert("UniSync", isPresented: Binding(
+                get: { store.message != nil },
+                set: { if !$0 { store.message = nil } }
+            )) { Button("OK") { store.message = nil } }
+            message: { Text(store.message ?? "") }
         }
         .onChange(of: store.showCircle, initial: true) { _, show in
             if show {
@@ -163,9 +180,9 @@ struct RootTabView: View {
             alertMessage = message
         }
         .alert("UniSync", isPresented: Binding(
-            get: { navigation.panel != .circle && alertMessage != nil && upgradeGuide == nil && incomingPairing == nil },
+            get: { navigation.panel == nil && alertMessage != nil && upgradeGuide == nil && incomingPairing == nil },
             set: { presented in
-                if !presented {
+                if !presented, navigation.panel == nil {
                     alertMessage = nil
                     store.message = nil
                 }
@@ -209,7 +226,9 @@ struct RootTabView: View {
     }
 
     private var dock: some View {
-        HStack(spacing: 2) {
+        let colors = appearance.effectiveScheme(for: scheme)
+        let pending = store.workspaceSummary?.pending ?? 0
+        return HStack(spacing: 2) {
             ForEach(DockTab.allCases) { tab in
                 let active = tab == navigation.tab
                 let badge = tab == .clips ? store.pendingClipboardBadgeCount :
@@ -244,14 +263,28 @@ struct RootTabView: View {
             Button { navigation.open(.shelf) } label: {
                 Image(systemName: "chevron.up").fontWeight(.semibold)
                     .frame(width: 44, height: 46).contentShape(Rectangle())
+                    .overlay(alignment: .topTrailing) {
+                        if pending > 0 {
+                            Circle().fill(.tint).frame(width: 7, height: 7).padding(7)
+                        }
+                    }
             }
             .accessibilityIdentifier("dock.shelf")
             .accessibilityLabel("Quick Shelf")
-            .accessibilityValue("\(store.workspaceSummary?.pending ?? 0) pending")
+            .accessibilityValue(pending > 0 ? "\(pending) pending" : "")
         }
         .buttonStyle(.plain)
         .padding(5)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background {
+            if reduceTransparency {
+                Capsule().fill(UniSyncTokens.color("surface.floating", colors))
+                    .background(UniSyncTokens.color("surface.raised", colors), in: Capsule())
+            } else {
+                Capsule().fill(.ultraThinMaterial)
+            }
+        }
+        .overlay { Capsule().strokeBorder(UniSyncTokens.color("border.default", colors), lineWidth: 1 / displayScale) }
+        .padding(.horizontal, 12)
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
         .animation(reduceMotion ? nil : .snappy(duration: 0.23), value: navigation.tab)
         .simultaneousGesture(DragGesture(minimumDistance: 14).onEnded {
@@ -262,6 +295,8 @@ struct RootTabView: View {
 }
 
 private struct VerificationCodesView: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var store: UniSyncStore
     @State private var detail: PasteItem?
 
@@ -283,6 +318,8 @@ private struct VerificationCodesView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(UniSyncTokens.color("surface.canvas", appearance.effectiveScheme(for: scheme)))
             .overlay {
                 if store.activeOtps.isEmpty {
                     ContentUnavailableView("No active codes", systemImage: "key",

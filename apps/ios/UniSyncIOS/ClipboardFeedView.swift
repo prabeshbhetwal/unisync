@@ -43,7 +43,11 @@ struct ClipboardFeedView: View {
     @AppStorage(TimelineSide.key) private var side = TimelineSide.right
     @State private var timeline = EdgeTimelineState()
     @State private var timelineVisible = false
+    @Environment(\.dockTabIsActive) private var active
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var scrubDate: Date?
+    @State private var scrubIndex = 0
+    @State private var railFrame = CGRect.zero
     @GestureState private var drag: ClipDrag?
     @GestureState private var scrubbing = false
     @State private var targets: [ClipDrag.Target: CGRect] = [:]
@@ -81,6 +85,8 @@ struct ClipboardFeedView: View {
         ]
     }
 
+    private var timelineEnabled: Bool { active && !selecting && drag == nil && store.filtered.count > 1 }
+
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -91,33 +97,45 @@ struct ClipboardFeedView: View {
                     }
                 }
                 .modifier(ScrollActivity { moving in
-                    guard !moving || drag == nil else { return }
+                    guard timelineEnabled else { return }
                     timeline.scrolling = moving
                     recordMotion()
                 })
+                .scrollDisabled(drag != nil || scrubbing)
                 .overlay(alignment: side == .right ? .trailing : .leading) {
-                    if timelineVisible, drag == nil, store.filtered.count > 1 {
+                    if timelineEnabled, timelineVisible || voiceOver {
                         timelineRail(proxy)
-                            .transition(.opacity)
                     }
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: timelineVisible)
+                // Observe drags from the 44pt rail without putting a hit-test shield over row taps.
+                .simultaneousGesture(timelineDrag(proxy), including: timelineEnabled && timelineVisible ? .all : .subviews)
                 .task(id: timeline.lastMotion) {
-                    guard timeline.lastMotion != nil else { return }
-                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                    timelineVisible = timeline.visible(at: Date())
+                    guard let motion = timeline.lastMotion else { return }
+                    do { try await Task.sleep(until: motion + .seconds(1), clock: .continuous) } catch { return }
+                    guard timeline.lastMotion == motion else { return }
+                    timelineVisible = timeline.visible(at: .now)
                 }
                 .overlay(alignment: .bottom) {
                     if let drag { dropTargets(drag) }
                 }
-                .onDisappear {
-                    timeline = EdgeTimelineState()
-                    timelineVisible = false
+                .overlay {
+                    if let drag { dragPreview(drag) }
                 }
+                .onChange(of: scrubbing) { _, moving in
+                    timeline.scrubbing = moving && timelineEnabled
+                    if !moving {
+                        scrubDate = nil
+                        if timelineEnabled { recordMotion() }
+                    }
+                }
+                .onChange(of: timelineEnabled) { _, enabled in
+                    if !enabled { resetTimeline() }
+                }
+                .onDisappear { resetTimeline() }
                 .onPreferenceChange(DropFrames.self) { targets = $0 }
                 .confirmationDialog("Send these clips?", isPresented: Binding(
                     get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
-                ), presenting: confirmation) { drop in
+                ), titleVisibility: .visible, presenting: confirmation) { drop in
                     Button("Send \(drop.ids.count) to \(drop.peer.name)") { sync(drop) }
                     Button("Cancel", role: .cancel) {}
                 }
@@ -153,6 +171,14 @@ struct ClipboardFeedView: View {
                     if selecting {
                         Menu {
                             workspaceActions(store.selected)
+                            Menu("Sync to device", systemImage: "laptopcomputer.and.iphone") {
+                                ForEach(store.circle.peers) { peer in
+                                    Button(peer.name) {
+                                        confirmation = DeviceDrop(peer: peer, ids: store.selected)
+                                    }
+                                }
+                            }
+                            .disabled(sending || store.circle.peers.isEmpty)
                         } label: {
                             Label("Workspace", systemImage: "ellipsis.circle")
                         }
@@ -170,6 +196,7 @@ struct ClipboardFeedView: View {
                         PasteButton(supportedContentTypes: [.item]) { store.captureFromPasteboard($0) }
                             .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
                             .labelStyle(.iconOnly)
+                            .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
                             .accessibilityIdentifier("clipboard.paste")
                         Menu {
                             if let deletion = store.pendingDeletes.last, store.visibleDeleteToast == nil {
@@ -321,21 +348,26 @@ struct ClipboardFeedView: View {
                             onOpenDetails: { detail = item },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) }
                         )
+                        .padding(.trailing, showsHandle(item.id) ? 48 : 0)
                         .overlay(alignment: .trailing) { dragHandle(for: item.id) }
                         .id(item.id)
                         .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
                         .listRowSeparatorTint(UniSyncTokens.color("border.subtle", effectiveScheme))
                         .listRowBackground(Color.clear)
                         .swipeActions(edge: .leading) {
-                            pinButton(item)
-                                .tint(UniSyncTokens.color("status.warning.solid", .light))
+                            if !selecting {
+                                pinButton(item)
+                                    .tint(UniSyncTokens.color("status.warning.solid", .light))
+                            }
                         }
                         .swipeActions {
-                            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
-                                .disabled(store.nativeMode && !store.nativeReady)
+                            if !selecting {
+                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                    .disabled(store.nativeMode && !store.nativeReady)
+                            }
                         }
                         .contextMenu {
-                            itemContextMenu(for: item)
+                            if !selecting { itemContextMenu(for: item) }
                         }
                     }
                 }
@@ -400,10 +432,11 @@ struct ClipboardFeedView: View {
                                 onSmartAction: { performQuickSmartAction(for: item) },
                                 onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) }
                             )
+                            .padding(.bottom, showsHandle(item.id) ? 48 : 0)
                             .overlay(alignment: .bottomTrailing) { dragHandle(for: item.id) }
                             .id(item.id)
                             .contextMenu {
-                                itemContextMenu(for: item)
+                                if !selecting { itemContextMenu(for: item) }
                             }
                         }
                     }
@@ -649,16 +682,39 @@ struct ClipboardFeedView: View {
         }
     }
 
+    private func resetTimeline() {
+        timeline = EdgeTimelineState()
+        timelineVisible = false
+        scrubDate = nil
+        scrubIndex = 0
+    }
+
     private func recordMotion() {
         timeline.moved()
         timelineVisible = true
+    }
+
+    private func timelineDrag(_ proxy: ScrollViewProxy) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .global)
+            .updating($scrubbing) { gesture, state, _ in
+                state = timelineEnabled && timelineVisible && railFrame.contains(gesture.startLocation)
+            }
+            .onChanged { gesture in
+                guard timelineEnabled, timelineVisible, railFrame.contains(gesture.startLocation) else { return }
+                let clips = store.filtered
+                let fraction = (gesture.location.y - railFrame.minY) / railFrame.height
+                guard let index = EdgeTimelineState.index(fraction: fraction, count: clips.count) else { return }
+                scrubIndex = index
+                scrubDate = clips[index].updatedAt
+                proxy.scrollTo(clips[index].id, anchor: .top)
+            }
     }
 
     private func timelineRail(_ proxy: ScrollViewProxy) -> some View {
         GeometryReader { geometry in
             Capsule().fill(.secondary.opacity(0.45)).frame(width: 5)
                 .padding(.vertical, 8)
-                .frame(width: 32, height: geometry.size.height)
+                .frame(width: 44, height: geometry.size.height)
                 .contentShape(Rectangle())
                 .overlay(alignment: side == .right ? .trailing : .leading) {
                     if let scrubDate {
@@ -668,37 +724,57 @@ struct ClipboardFeedView: View {
                             .offset(x: side == .right ? -26 : 26)
                     }
                 }
-                .gesture(DragGesture(minimumDistance: 0).updating($scrubbing) { _, state, _ in
-                    state = true
-                }.onChanged { gesture in
-                    let clips = store.filtered
-                    guard let index = EdgeTimelineState.index(
-                        fraction: gesture.location.y / geometry.size.height, count: clips.count
-                    ) else { return }
-                    scrubDate = clips[index].updatedAt
-                    proxy.scrollTo(clips[index].id, anchor: .top)
-                })
-                .onChange(of: scrubbing) { _, active in
-                    timeline.scrubbing = active
-                    if !active {
-                        scrubDate = nil
-                        recordMotion()
-                    }
-                }
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Clipboard timeline")
+                .accessibilityValue(scrubDate?.formatted(date: .abbreviated, time: .shortened) ?? "")
+                .accessibilityAdjustableAction { direction in
+                    let clips = store.filtered
+                    guard clips.count > 1 else { return }
+                    let delta = direction == .increment ? 1 : -1
+                    scrubIndex = min(clips.count - 1, max(0, scrubIndex + delta))
+                    scrubDate = clips[scrubIndex].updatedAt
+                    proxy.scrollTo(clips[scrubIndex].id, anchor: .top)
+                    recordMotion()
+                }
         }
-        .frame(width: 32, height: 180)
+        .frame(width: 44, height: 180)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { railFrame = $0 }
+        .allowsHitTesting(voiceOver && timelineEnabled)
+        .onDisappear {
+            railFrame = .zero
+            scrubDate = nil
+            timeline.scrubbing = false
+        }
+    }
+
+    private func showsHandle(_ id: UUID) -> Bool {
+        selecting && store.selected.contains(id) && !sending
+    }
+
+    private func dragPreview(_ drag: ClipDrag) -> some View {
+        GeometryReader { geometry in
+            let frame = geometry.frame(in: .global)
+            Label("\(drag.ids.count)", systemImage: "doc.on.doc.fill")
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
+                .padding(10)
+                .background(appearance.accent.solid(for: effectiveScheme), in: Capsule())
+                .position(x: min(max(44, drag.location.x - frame.minX), frame.width - 44),
+                          y: max(24, drag.location.y - frame.minY - 50))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     // An in-process gesture keeps clip contents and identifiers out of external drag sessions.
     @ViewBuilder private func dragHandle(for id: UUID) -> some View {
-        if selecting, store.selected.contains(id), !sending {
+        if showsHandle(id) {
             Image(systemName: "line.3.horizontal")
                 .frame(width: 44, height: 44)
                 .background(.regularMaterial, in: Circle())
                 .contentShape(Rectangle())
                 .accessibilityLabel("Drag selected clips")
-                .highPriorityGesture(DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($drag) { gesture, state, _ in
                         state = ClipDrag(source: id, selection: store.selected, location: gesture.location)
                     }
@@ -736,7 +812,7 @@ struct ClipboardFeedView: View {
             Text(name).font(.caption.weight(.medium)).lineLimit(2)
         }
         .frame(maxWidth: .infinity, minHeight: 64)
-        .background(payload.target(in: targets) == target ? Color.accentColor.opacity(0.2) : .clear,
+        .background(payload.target(in: targets) == target ? appearance.accent.solid(for: effectiveScheme).opacity(0.2) : .clear,
                     in: RoundedRectangle(cornerRadius: 14))
         .background(GeometryReader { proxy in
             Color.clear.preference(key: DropFrames.self, value: [target: proxy.frame(in: .global)])
@@ -2054,10 +2130,17 @@ private struct ScrollActivity: ViewModifier {
                 if moving || old == .interacting || old == .decelerating { onMotion(moving) }
             }
         } else {
-            content.simultaneousGesture(DragGesture(minimumDistance: 6).updating($dragging) { motion, active, _ in
-                active = abs(motion.translation.height) > abs(motion.translation.width)
-            })
+            // Observe the List's pan in global coordinates and retain the vertical
+            // direction through drift. GestureState also resets on interruption.
+            content.simultaneousGesture(
+                DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                    .updating($dragging) { motion, active, _ in
+                        if abs(motion.translation.height) > abs(motion.translation.width) { active = true }
+                    },
+                including: .all
+            )
             .onChange(of: dragging) { _, active in onMotion(active) }
+            .onDisappear { if dragging { onMotion(false) } }
         }
     }
 }

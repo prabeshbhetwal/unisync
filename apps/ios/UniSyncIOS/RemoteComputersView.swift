@@ -1,10 +1,10 @@
 import SwiftUI
 
 struct PairedComputersSection: View {
-    @EnvironmentObject private var store: UniSyncStore
-    @State private var hosts: [RemoteComputer] = []
-    @State private var problem: String?
-    @State private var loading = false
+    let hosts: [RemoteComputer]
+    let problem: String?
+    let loading: Bool
+    let refresh: () -> Void
 
     var body: some View {
         Section {
@@ -22,34 +22,13 @@ struct PairedComputersSection: View {
             if loading { ProgressView() }
             else if let problem {
                 Text(problem).foregroundStyle(.secondary)
-                Button("Retry") { Task { await refresh() } }
             } else if hosts.isEmpty { Text("No paired computers").foregroundStyle(.secondary) }
+            Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
+                .disabled(loading)
         } header: {
             Text("Paired computers")
         } footer: {
             Text("Allow remote changes on each personal computer. Only the settings it shares appear here.")
-        }
-        .task(id: store.nativeReady) { await refresh() }
-    }
-
-    private func refresh() async {
-        guard store.nativeReady else {
-            hosts = []
-            problem = "Waiting for UniSync to connect."
-            return
-        }
-        loading = true
-        defer { loading = false }
-        do {
-            let data = try await MobileWorkspace.request("remote.listHosts")
-            let list = try JSONDecoder().decode(RemoteComputer.ListResponse.self, from: JSONSerialization.data(withJSONObject: data))
-            try Task.checkCancellation()
-            hosts = list.hosts
-            problem = nil
-        } catch {
-            guard !Task.isCancelled else { return }
-            hosts = []
-            problem = "Couldn’t load paired computers."
         }
     }
 }
@@ -58,7 +37,12 @@ struct RemoteComputersView: View {
     @State var host: RemoteComputer
     @State private var busy = false
     @State private var status: String?
-    @State private var limit = ""
+    @State private var limit = ClipboardDownloadPolicy.limitInput(ClipboardDownloadPolicy.defaultIOSLimitBytes)
+    @State private var unlimited = false
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dockTabIsActive) private var active
+    private var colors: ColorScheme { appearance.effectiveScheme(for: scheme) }
     @State private var stale = true
     @Environment(\.scenePhase) private var phase
 
@@ -85,13 +69,15 @@ struct RemoteComputersView: View {
                 if busy { ProgressView() }
                 else { Button("Refresh") { Task { await request() } } }
             }
+            .listRowBackground(UniSyncTokens.color("surface.raised", colors))
 
             if let snapshot = host.validSnapshot {
                 if host.authorized && snapshot.authorized {
                     Section {
                         controls(snapshot)
                     }
-                    .disabled(stale || busy || !host.canEdit || phase != .active)
+                    .listRowBackground(UniSyncTokens.color("surface.raised", colors))
+                    .disabled(stale || busy || !host.canEdit || phase != .active || !active)
                 }
                 if !snapshot.local_only_statuses.isEmpty {
                     Section("Managed on this computer") {
@@ -109,15 +95,24 @@ struct RemoteComputersView: View {
                             }
                         }
                     }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", colors))
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(UniSyncTokens.color("surface.canvas", colors))
         .navigationTitle(host.host_name)
-        .task(id: phase) {
-            if let bytes = host.validSnapshot?.limit_bytes { limit = ClipboardDownloadPolicy.limitInput(bytes) }
-            if phase == .active, host.online { await request() }
+        .task(id: phase == .active && active) {
+            syncLimit()
+            if active, phase == .active, host.online { await request() }
             else { stale = true }
         }
+    }
+
+    private func syncLimit() {
+        let bytes = host.validSnapshot?.limit_bytes ?? 0
+        unlimited = bytes == ClipboardDownloadPolicy.unlimitedBytes
+        if !unlimited, bytes > 0 { limit = ClipboardDownloadPolicy.limitInput(bytes) }
     }
 
     @ViewBuilder private func controls(_ snapshot: ComputerSnapshot) -> some View {
@@ -145,15 +140,17 @@ struct RemoteComputersView: View {
                     ForEach(ClipboardDownloadMode.allCases) { Text($0.title).tag($0) }
                 }
                 if mode == .sizeLimit {
+                    Toggle("Unlimited", isOn: $unlimited)
+                    let proposed = unlimited ? ClipboardDownloadPolicy.unlimitedBytes : ClipboardDownloadPolicy.parseLimitMiB(limit)
                     HStack {
-                        TextField("Limit in MB", text: $limit).keyboardType(.decimalPad)
-                        Text("MB").foregroundStyle(.secondary)
-                        Button("Apply") {
-                            if let bytes = ClipboardDownloadPolicy.parseLimitMiB(limit) {
-                                Task { await request(.incoming(.sizeLimit, bytes)) }
-                            }
+                        if !unlimited {
+                            TextField("Limit in MB", text: $limit).keyboardType(.decimalPad)
+                            Text("MB").foregroundStyle(.secondary)
                         }
-                        .disabled(ClipboardDownloadPolicy.parseLimitMiB(limit) == nil)
+                        Button("Apply") {
+                            if let proposed { Task { await request(.incoming(.sizeLimit, proposed)) } }
+                        }
+                        .disabled(proposed == nil || proposed == bytes)
                     }
                 }
             }
@@ -170,24 +167,24 @@ struct RemoteComputersView: View {
         guard !busy else { return }
         var args: [String: Any] = ["device_id": host.id]
         if let change {
-            guard !stale, phase == .active, let allowed = change.arguments(for: host) else { return }
+            guard active, !stale, phase == .active, let allowed = change.arguments(for: host) else { return }
             args = allowed
         }
         busy = true
         status = nil
         defer {
             busy = false
-            if let bytes = host.validSnapshot?.limit_bytes { limit = ClipboardDownloadPolicy.limitInput(bytes) }
+            syncLimit()
         }
         do {
             let data = try await MobileWorkspace.request(change == nil ? "remote.fetchHost" : "remote.requestChange", args)
             let reply = try JSONDecoder().decode(RemoteComputer.Response.self, from: JSONSerialization.data(withJSONObject: data))
             guard host.accept(reply) else {
                 stale = true
-                status = reply.message.isEmpty || reply.status == "confirmed" ? "No fresh confirmation. Refresh to check." : reply.message
+                status = reply.message?.isEmpty != false || reply.status == "confirmed" ? "No fresh confirmation. Refresh to check." : reply.message
                 return
             }
-            stale = phase != .active
+            stale = !active || phase != .active
             if change != nil && host.canEdit { status = "Confirmed by \(host.host_name)" }
         } catch {
             stale = true

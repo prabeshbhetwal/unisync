@@ -91,6 +91,29 @@ final class UniSyncSharedTests: XCTestCase {
         secondLock.release()
     }
 
+    func testShareExtensionLockContentionIsBoundedAndCancellable() async throws {
+        let directory = tempRoot.appending(path: "BusyProfile", directoryHint: .isDirectory)
+        let host = try DataDirOwnerLock.tryAcquire(in: directory, role: "ios-app")
+        defer { host.release() }
+        let cancelled = Task { try await DataDirOwnerLock.acquireForShareExtension(in: directory) }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled lock request succeeded")
+        } catch is CancellationError {}
+        let start = ContinuousClock.now
+        do {
+            _ = try await DataDirOwnerLock.acquireForShareExtension(in: directory)
+            XCTFail("The host still owns the shared profile")
+        } catch SharedContainerError.lockBusy {
+            XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(1250))
+        }
+        host.release()
+        let owner = try await DataDirOwnerLock.acquireForShareExtension(in: directory)
+        owner.release()
+        try DataDirOwnerLock.tryAcquire(in: directory, role: "ios-app").release()
+    }
+
     func testCustomAttachmentLimitAndUnlimitedCircleRule() throws {
         let mib = ClipboardDownloadPolicy.mib
         let unlimited = ClipboardDownloadPolicy.unlimitedBytes
@@ -835,7 +858,7 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(UniSyncTokens.hex("surface.floating", .dark), "#1E232DF7")
         XCTAssertEqual(UniSyncTokens.hex("text.primary", .dark), "#F2F4F8")
         XCTAssertEqual(UniSyncTokens.hex("text.secondary", .dark), "#A6AEBD")
-        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .dark), "#747E90")
+        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .dark), "#909AAB")
 
         // Light surfaces and text
         XCTAssertEqual(UniSyncTokens.hex("surface.sunken", .light), "#F6F5F2")
@@ -847,7 +870,7 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(UniSyncTokens.hex("surface.floating", .light), "#FFFFFFFC")
         XCTAssertEqual(UniSyncTokens.hex("text.primary", .light), "#14161A")
         XCTAssertEqual(UniSyncTokens.hex("text.secondary", .light), "#4B5361")
-        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#687080")
+        XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#606879")
 
         // Cobalt default accent on preserved `indigo` key
         XCTAssertEqual(AccentPalette.indigo.displayName, "Cobalt")

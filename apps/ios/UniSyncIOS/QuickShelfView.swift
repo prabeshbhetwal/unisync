@@ -20,11 +20,8 @@ struct QuickShelfView: View {
     @State private var renameDraft = ""
     @FocusState private var searchFocused: Bool
 
-    @State private var startPinned: Bool
-
     init(controller: QuickShelfController? = nil, startPinned: Bool = false) {
-        _startPinned = State(initialValue: startPinned)
-        let resolved = controller ?? QuickShelfController { operation, args in
+        let resolved = controller ?? QuickShelfController(startPinned: startPinned) { operation, args in
             try await MobileWorkspace.request(operation, args)
         }
         _controller = StateObject(wrappedValue: resolved)
@@ -103,11 +100,7 @@ struct QuickShelfView: View {
             if hasLoadedContent {
                 do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             }
-            await controller.refreshAll(applyDefaultTab: !startPinned)
-            if startPinned, !Task.isCancelled, store.nativeReady {
-                await controller.selectTab("pinned")
-                startPinned = false
-            }
+            await controller.refreshAll(applyDefaultTab: true)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await controller.refreshAll() } }

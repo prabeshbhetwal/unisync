@@ -4,6 +4,9 @@ struct ShareSheetView: View {
     let ids: [UUID]
     private let source: PasteItem?
     @EnvironmentObject private var store: UniSyncStore
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+    private var colors: ColorScheme { appearance.effectiveScheme(for: scheme) }
     @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
     @State private var draft: MultiTeamShareState
@@ -13,8 +16,13 @@ struct ShareSheetView: View {
     @State private var teamStatus: String? = "Loading teams…"
     @State private var originalDescription = ""
     @State private var metadataLoaded = false
-    @State private var originalTags = ""
+    @State private var originalTags: [String] = []
+    @State private var metadataFailed = false
+    @State private var metadataAttempt = 0
+    @State private var reviewAttempt = 0
+    @State private var loadingTeams = false
     @State private var sending = false
+    @State private var leftDuringReview = false
     @State private var confirm = false
     @State private var external = false
     @State private var result: String?
@@ -38,11 +46,19 @@ struct ShareSheetView: View {
     private var canEdit: Bool {
         metadataLoaded && !ids.isEmpty && ids.allSatisfy { store.captureTicket(for: $0) != nil }
     }
+    private var descriptionChanged: Bool {
+        metadataLoaded && draft.trimmedDescription != originalDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private var tagsChanged: Bool {
+        if ids.count == 1 { return draft.tags != originalTags }
+        let additions = Set(draft.tags)
+        return clips.contains { clip in !additions.isSubset(of: clip.tags) }
+    }
     private var ready: Bool {
         guard !ids.isEmpty, !sending, store.nativeReady else { return false }
         switch draft.destination {
         case .clipboard:
-            return clips.count == ids.count && (draft.clipboardDescription != originalDescription || draft.tagText != originalTags)
+            return clips.count == ids.count && (descriptionChanged || tagsChanged)
         case .circle:
             return clips.count == ids.count && !clips.contains(where: \.isOtp) && !draft.devices.isEmpty && draft.devices.isSubset(of: Set(peers.map(\.id)))
         case .teams:
@@ -55,7 +71,7 @@ struct ShareSheetView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let result {
                     Text(result).font(.headline)
-                    Button("Done") { dismiss() }.buttonStyle(.borderedProminent)
+                    Button("Done") { dismiss() }.buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: colors))
                 } else {
                     if ids.count == 1, let clip = clips.first {
                         Label(clip.isOtp ? "Verification code" : (clip.fileName ?? clip.text), systemImage: clip.type.symbol)
@@ -64,7 +80,16 @@ struct ShareSheetView: View {
                         Text("\(ids.count) selected clips").font(.headline)
                     }
                     ShareDestinationFields(draft: $draft, peers: peers, teams: teams,
-                                           canEditDescription: canEdit, teamStatus: teamStatus, reloadTeams: loadTeams)
+                                           canEditDescription: canEdit, descriptionUnavailable: !metadataLoaded,
+                                           teamStatus: teamStatus, reloadingTeams: loadingTeams) {
+                        reviewAttempt += 1
+                    }
+                    if draft.destination == .clipboard, !metadataLoaded {
+                        if metadataFailed {
+                            Text("Couldn’t read this clip’s description.").font(.footnote)
+                            Button("Retry") { metadataAttempt += 1 }
+                        } else { ProgressView("Loading description…") }
+                    }
                     if draft.destination == .circle, clips.contains(where: \.isOtp) {
                         Text("Verification codes use the separate code sync settings.").font(.footnote)
                     } else if draft.destination == .circle, !draft.circleNote.isEmpty {
@@ -83,7 +108,12 @@ struct ShareSheetView: View {
             }
             .disabled(sending)
             .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(UniSyncTokens.color("surface.raised", colors), in: RoundedRectangle(cornerRadius: 16))
+            .padding()
         }
+        .scrollContentBackground(.hidden)
+        .background(UniSyncTokens.color("surface.canvas", colors))
         .navigationTitle("Share")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(sending)
@@ -93,7 +123,10 @@ struct ShareSheetView: View {
             }
         }
         .onChange(of: phase) { _, phase in
-            if phase == .background { delivery.undo() }
+            if phase == .background, sending, draft.destination == .teams {
+                leftDuringReview = true
+                delivery.undo()
+            }
         }
         .interactiveDismissDisabled(sending)
         .safeAreaInset(edge: .bottom) {
@@ -105,7 +138,7 @@ struct ShareSheetView: View {
                     Text(draft.destination == .clipboard ? "Save changes" : "Review send")
                         .frame(maxWidth: .infinity, minHeight: 36)
                 }
-                .buttonStyle(.borderedProminent).disabled(!ready).padding()
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: colors)).disabled(!ready).padding()
             }
         }
         .confirmationDialog("Send \(ids.count) clips?", isPresented: $confirm, titleVisibility: .visible) {
@@ -115,26 +148,37 @@ struct ShareSheetView: View {
                  ? peers.filter { draft.devices.contains($0.id) }.map(\.name).joined(separator: ", ")
                  : teams.filter { draft.selected[$0.id] != nil }.map { "\($0.name) · \(draft.selected[$0.id]?.count ?? 0)" }.joined(separator: "\n"))
         }
-        .task {
+        .task(id: metadataAttempt) {
             guard !metadataLoaded else { return }
-            if ids.count == 1, let clip = clips.first {
-                originalTags = clip.tags.joined(separator: ", ")
-                draft.tagText = originalTags
-                do {
-                    let metadata = try await MobileWorkspace.request("share.metadata", ["item_id": clip.id.uuidString])
-                    originalDescription = metadata["description"] as? String ?? ""
-                    draft.clipboardDescription = originalDescription
-                    metadataLoaded = true
-                } catch { problem = "Couldn’t read this clip’s description." }
-            } else { metadataLoaded = true }
+            guard ids.count == 1, let clip = clips.first else { metadataLoaded = true; return }
+            if metadataAttempt == 0 {
+                draft.tagText = clip.tags.joined(separator: ", ")
+                originalTags = draft.tags
+            }
+            metadataFailed = false
+            do {
+                let description = try await MultiTeamShareState.loadDescription(id: clip.id)
+                try Task.checkCancellation()
+                originalDescription = description
+                draft.clipboardDescription = description
+                metadataLoaded = true
+            } catch { metadataFailed = !Task.isCancelled }
         }
-        .task(id: draft.destination) {
-            if draft.destination == .teams, teams.isEmpty { await loadTeams() }
+        .task(id: draft.destination == .teams ? reviewAttempt : nil) {
+            guard draft.destination == .teams else {
+                versions = [:]
+                teamStatus = "Loading teams…"
+                return
+            }
+            await loadTeams()
         }
     }
 
     private func loadTeams() async {
+        loadingTeams = true
+        versions = [:]
         teamStatus = "Loading teams…"
+        defer { if !Task.isCancelled { loadingTeams = false } }
         do {
             let directory = try await ShareTeam.load()
             let reviewed = try await delivery.review(itemIDs)
@@ -142,12 +186,13 @@ struct ShareSheetView: View {
             teams = directory
             versions = reviewed
             teamStatus = nil
-        } catch { teamStatus = error.localizedDescription }
+        } catch { if !Task.isCancelled { teamStatus = error.localizedDescription } }
     }
 
     private func submit() {
         guard ready else { return }
         sending = true
+        leftDuringReview = false
         problem = nil
         Task {
             defer { sending = false; store.refresh() }
@@ -155,7 +200,7 @@ struct ShareSheetView: View {
                 for id in ids { try await store.requireVisible(id) }
                 switch draft.destination {
                 case .teams:
-                    guard phase == .active, !store.teamActionInProgress else {
+                    guard !leftDuringReview, phase == .active, !store.teamActionInProgress else {
                         throw SharedBridgeError(message: "Return to the app and review your selection.")
                     }
                     store.teamActionInProgress = true
@@ -176,15 +221,17 @@ struct ShareSheetView: View {
 
     private func save() async throws {
         for id in ids {
-            if draft.clipboardDescription != originalDescription {
+            if descriptionChanged {
                 guard let ticket = store.captureTicket(for: id) else {
                     throw SharedBridgeError(message: "The capture ticket has expired.")
                 }
                 try await draft.saveDescription(id: id, ticket: ticket)
+                if ids.count == 1 { originalDescription = draft.trimmedDescription }
             }
-            if draft.tagText != originalTags {
-                let existing = ids.count == 1 ? [] : (clips.first { $0.id == id }?.tags ?? [])
-                let tags = existing + draft.tags.filter { !existing.contains($0) }
+            if tagsChanged {
+                let existing = clips.first { $0.id == id }?.tags ?? []
+                let tags = ids.count == 1 ? draft.tags : existing + draft.tags.filter { !existing.contains($0) }
+                guard tags != existing else { continue }
                 let response: NativeUpdatedResult = try await Task.detached {
                     try SharedNativeCapture.decode(UniSyncIOSBridge.shared.setTags(id, tags: tags))
                 }.value

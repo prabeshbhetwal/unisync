@@ -35,7 +35,7 @@ final class ShareViewController: UIViewController {
         hosting.didMove(toParent: self)
 
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
-        Task { await model.load(extensionItems: items) }
+        model.load(extensionItems: items)
     }
 
     private func cancelExtension() {
@@ -44,7 +44,7 @@ final class ShareViewController: UIViewController {
         let delivery = model.cancelAndCleanup()
         Task {
             // The host can suspend us immediately after cancelRequest. Release the profile first.
-            await delivery?.value
+            await delivery.value
             extensionContext?.cancelRequest(withError: NSError(
                 domain: NSCocoaErrorDomain,
                 code: NSUserCancelledError,
@@ -61,7 +61,7 @@ final class ShareViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if !finishing && (isBeingDismissed || isMovingFromParent) { model.cancelAndCleanup() }
+        if !finishing && (isBeingDismissed || isMovingFromParent) { cancelExtension() }
     }
 }
 
@@ -121,7 +121,7 @@ final class ShareExtensionModel: ObservableObject {
     @Published private(set) var phase: Phase = .loading
     @Published private(set) var items: [SharedAttachmentItem] = []
     @Published private(set) var snapshot: SharedRuntimeSnapshot?
-    @Published var draft = MultiTeamShareState()
+    @Published var draft = MultiTeamShareState(undoSeconds: MultiTeamShareState.extensionUndoSeconds)
     @Published private(set) var teams: [ShareTeam] = []
     @Published private(set) var teamStatus: String? = "Loading teams…"
     @Published private(set) var loadingTeams = false
@@ -130,6 +130,7 @@ final class ShareExtensionModel: ObservableObject {
     let entryID = UUID()
     private let cleanupGuard: StagingCleanupGuard
     private var activeDeliveryTask: Task<Void, Never>?
+    private var closing = false
 
     init() {
         cleanupGuard = StagingCleanupGuard(entryID: entryID)
@@ -145,7 +146,7 @@ final class ShareExtensionModel: ObservableObject {
     }
 
     var canSubmit: Bool {
-        guard phase == .ready, !items.isEmpty, !loadingTeams else { return false }
+        guard !closing, phase == .ready, !items.isEmpty, activeDeliveryTask == nil else { return false }
         switch draft.destination {
         case .clipboard: return true
         case .circle:
@@ -160,7 +161,14 @@ final class ShareExtensionModel: ObservableObject {
         return saved.flatMap { $0.isEmpty ? nil : $0 } ?? UIDevice.current.name
     }
 
-    func load(extensionItems: [NSExtensionItem]) async {
+    func load(extensionItems: [NSExtensionItem]) {
+        activeDeliveryTask = Task {
+            defer { activeDeliveryTask = nil }
+            await extract(extensionItems: extensionItems)
+        }
+    }
+
+    private func extract(extensionItems: [NSExtensionItem]) async {
         guard UniSyncSharedContainer.isAvailable else {
             phase = .failed(
                 "Sharing from other apps is unavailable right now. Open UniSync directly to share or paste."
@@ -171,6 +179,7 @@ final class ShareExtensionModel: ObservableObject {
         let loadedSnapshot = await Task.detached(priority: .userInitiated) {
             SharedImportQueue.loadRuntimeSnapshot()
         }.value
+        guard !Task.isCancelled else { return }
         snapshot = loadedSnapshot
         do {
             let stagingDir = try SharedImportQueue.createStagingDirectory(for: entryID)
@@ -179,6 +188,7 @@ final class ShareExtensionModel: ObservableObject {
                 from: extensionItems,
                 stagingFilesDirectory: stagingDir
             )
+            try Task.checkCancellation()
             items = extracted
             phase = .ready
         } catch {
@@ -187,34 +197,31 @@ final class ShareExtensionModel: ObservableObject {
         }
     }
 
-    /// Use a short exclusive session to list teams, then reacquire and revalidate on send.
-    /// Never keep the shared profile locked while the user edits a draft.
-    private func withTeamEngine<T>(_ action: (URL) async throws -> T) async throws -> T {
+    // Count startup, capture and review against the host's 4.75s retry window.
+    // Reserve two seconds for native shutdown. Never poll while editing the draft.
+    private func withTeamEngine<T>(_ action: (URL, ContinuousClock.Instant) async throws -> T) async throws -> T {
         guard let profile = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized(),
               UniSyncIOSBridge.shared.available else {
             throw SharedBridgeError(message: "Open UniSync to finish setup first.")
         }
         let name = deviceName
-        let lock = try await Task.detached(priority: .userInitiated) {
-            let owner = try DataDirOwnerLock.tryAcquire(in: profile, role: "ios-share-extension")
-            let bridge = UniSyncIOSBridge.shared
-            do {
+        let lock = try await DataDirOwnerLock.acquireForShareExtension(in: profile)
+        let deadline = ContinuousClock.now + .milliseconds(2500)
+        let result: Result<T, Error>
+        do {
+            try Task.checkCancellation()
+            try await Task.detached(priority: .userInitiated) {
+                let bridge = UniSyncIOSBridge.shared
                 _ = bridge.registerSharedKeychainVault()
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profile), !receipt.referencesRebased {
                     throw SharedBridgeError(message: "Open UniSync to finish updating your shared profile.")
                 }
                 let _: NativeStart = try SharedNativeCapture.decode(
                     bridge.start(dataDir: profile.path, deviceName: name, lowMemory: true))
-                return owner
-            } catch {
-                owner.release()
-                throw error
-            }
-        }.value
-        let result: Result<T, Error>
-        do {
+            }.value
             try Task.checkCancellation()
-            result = .success(try await action(profile))
+            guard ContinuousClock.now < deadline else { throw CancellationError() }
+            result = .success(try await action(profile, deadline))
         } catch { result = .failure(error) }
         await Task.detached {
             _ = UniSyncIOSBridge.shared.stop()
@@ -223,16 +230,21 @@ final class ShareExtensionModel: ObservableObject {
         return try result.get()
     }
 
-    func loadTeams() async {
-        guard !loadingTeams, phase == .ready else { return }
+    func loadTeams() {
+        guard !closing, activeDeliveryTask == nil, phase == .ready else { return }
         loadingTeams = true
-        defer { loadingTeams = false }
         teamStatus = "Loading teams…"
-        do {
-            teams = try await withTeamEngine { _ in try await ShareTeam.load() }
-            teamStatus = nil
-        } catch {
-            teamStatus = "Couldn’t load teams. Wait for UniSync to finish using the shared profile and retry."
+        activeDeliveryTask = Task {
+            defer {
+                activeDeliveryTask = nil
+                loadingTeams = false
+            }
+            do {
+                teams = try await withTeamEngine { _, _ in try await ShareTeam.load() }
+                teamStatus = nil
+            } catch {
+                teamStatus = "Couldn’t load teams. Wait for UniSync to finish using the shared profile and retry."
+            }
         }
     }
 
@@ -246,7 +258,7 @@ final class ShareExtensionModel: ObservableObject {
                 activeDeliveryTask = nil
             }
             do {
-                let outcome = try await withTeamEngine { profile in
+                let outcome = try await withTeamEngine { profile, deadline in
                     let batch = try await Task.detached(priority: .userInitiated) {
                         try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profile)
                     }.value
@@ -254,8 +266,10 @@ final class ShareExtensionModel: ObservableObject {
                     guard batch.allCaptured else {
                         throw SharedBridgeError(message: "Some items were protected or already captured. Review them in UniSync.")
                     }
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else { throw CancellationError() }
                     let versions = try await delivery.review(ids)
-                    return try await delivery.send(reviewed, ids: ids, versions: versions)
+                    return try await delivery.send(reviewed, ids: ids, versions: versions, engineDeadline: deadline)
                 }
                 phase = .finished(.teamResult(outcome))
             } catch {
@@ -264,11 +278,15 @@ final class ShareExtensionModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    func cancelAndCleanup() -> Task<Void, Never>? {
-        activeDeliveryTask?.cancel()
-        cleanupGuard.discardNow()
-        return activeDeliveryTask
+    func cancelAndCleanup() -> Task<Void, Never> {
+        closing = true
+        delivery.undo()
+        let active = activeDeliveryTask
+        active?.cancel()
+        return Task { [cleanupGuard] in
+            await active?.value
+            cleanupGuard.discardNow()
+        }
     }
 
     func commitAndAttemptDelivery() {
@@ -371,23 +389,7 @@ final class ShareExtensionModel: ObservableObject {
         phase = .sending("Connecting to your Circle…")
 
         let delivery = Task.detached(priority: .userInitiated) {
-            // Retry briefly in case the host app was just minimized and is finishing releasing ownership.
-            var acquiredLock: DataDirOwnerLock?
-            for attempt in 0..<6 {
-                if Task.isCancelled { break }
-                do {
-                    acquiredLock = try DataDirOwnerLock.tryAcquire(in: profileDir, role: "ios-share-extension")
-                    break
-                } catch SharedContainerError.lockBusy {
-                    if attempt < 5 {
-                        try? await Task.sleep(for: .milliseconds(250))
-                    }
-                } catch {
-                    break
-                }
-            }
-
-            guard let ownerLock = acquiredLock else {
+            guard let ownerLock = try? await DataDirOwnerLock.acquireForShareExtension(in: profileDir) else {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return ShareOutcomeKind.queued(
                     title: "Sent to UniSync",
@@ -568,6 +570,7 @@ private struct ShareExtensionRootView: View {
     let onCancel: () -> Void
     let onFinish: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
 
     private var effectiveScheme: ColorScheme {
         appearance.effectiveScheme(for: scheme)
@@ -585,7 +588,7 @@ private struct ShareExtensionRootView: View {
                             EmptyView()
                         } else {
                             Button("Cancel", action: onCancel)
-                                .disabled(model.isSaving)
+                                .disabled(model.isSaving && !model.loadingTeams)
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
@@ -594,6 +597,9 @@ private struct ShareExtensionRootView: View {
                         }
                     }
                 }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background, model.isSaving, model.draft.destination == .teams { onCancel() }
         }
         .preferredColorScheme(appearance.colorScheme)
         .tint(appearance.accent.solid(for: effectiveScheme))
@@ -726,20 +732,20 @@ private struct ShareExtensionRootView: View {
                 } label: {
                     Text(actionTitle).frame(maxWidth: .infinity, minHeight: 36)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
                 .disabled(!model.canSubmit)
                 .padding()
             }
         }
         .interactiveDismissDisabled(model.isSaving)
-        .task(id: model.draft.destination) {
-            if model.draft.destination == .teams && model.teams.isEmpty { await model.loadTeams() }
+        .onChange(of: model.draft.destination, initial: true) { _, destination in
+            if destination == .teams && model.teams.isEmpty { model.loadTeams() }
         }
         .confirmationDialog("Save to Clipboard and send to \(model.draft.recipientCount) team recipients?",
                             isPresented: $confirmingTeams, titleVisibility: .visible) {
             Button("Save and send") { model.commitAndAttemptDelivery() }
         } message: {
-            Text("Your personal sync rules apply. Undo cancels only the team send.")
+            Text("Your personal sync rules apply. You have one second to undo the team send.")
         }
     }
 

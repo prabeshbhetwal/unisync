@@ -1,12 +1,19 @@
 import Foundation
 
 enum ComputerPlatform: String, Decodable {
-    case macos, windows, linux
+    case macos, windows, linux, unknown
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .unknown
+    }
+
     var badge: String {
         switch self {
         case .macos: "On Mac"
         case .windows: "On PC"
         case .linux: "On Linux"
+        case .unknown: "On computer"
         }
     }
 }
@@ -14,6 +21,11 @@ enum ComputerPlatform: String, Decodable {
 struct ComputerSnapshot: Decodable {
     enum Session: String, Decodable {
         case native, x11, wayland, unknown
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String?.self)
+            self = value.flatMap(Self.init(rawValue:)) ?? .unknown
+        }
+
         var label: String { self == .x11 ? "X11" : rawValue.capitalized }
     }
     struct LocalStatus: Decodable {
@@ -74,8 +86,10 @@ enum ComputerChange {
         case .hotkey(let preset) where snapshot.available_hotkey_presets.contains(preset):
             action = "set_hotkey_preset"; value = preset
         case .incoming(let mode, let bytes) where snapshot.incoming_mode != nil:
+            let policy = ClipboardDownloadPolicy(mode: mode, limitBytes: bytes).normalized
+            guard policy.isValid else { return nil }
             action = "set_incoming_policy"
-            value = ["mode": mode.rawValue, "limit_bytes": mode == .sizeLimit ? bytes : 0] as [String: Any]
+            value = ["mode": mode.rawValue, "limit_bytes": policy.limitBytes] as [String: Any]
         default: return nil
         }
         return ["device_id": host.id, "action": action, "value": value]
@@ -85,7 +99,8 @@ enum ComputerChange {
 struct RemoteComputer: Decodable, Identifiable {
     struct ListResponse: Decodable { let hosts: [RemoteComputer] }
     struct Response: Decodable {
-        let request_id, host_device_id, message, status: String
+        let request_id, message: String?
+        let host_device_id, status: String
         let snapshot: ComputerSnapshot?
     }
 
@@ -100,7 +115,7 @@ struct RemoteComputer: Decodable, Identifiable {
         return snapshot
     }
     var canEdit: Bool {
-        online && authorized && validSnapshot?.online == true && validSnapshot?.authorized == true
+        platform != .unknown && online && authorized && validSnapshot?.online == true && validSnapshot?.authorized == true
     }
 
     @discardableResult
@@ -110,7 +125,7 @@ struct RemoteComputer: Decodable, Identifiable {
         if ["unauthorized", "team_peer_forbidden", "local_approval_required"].contains(response.status) {
             authorized = false
         }
-        guard response.status == "confirmed", !response.request_id.isEmpty,
+        guard response.status == "confirmed", response.request_id?.isEmpty == false,
               let fresh = response.snapshot, fresh.host_device_id == id, fresh.platform == platform,
               fresh.last_seen_ms >= (validSnapshot?.last_seen_ms ?? 0) else { return false }
         snapshot = fresh
