@@ -3,8 +3,8 @@ import Combine
 
 typealias ShareRequest = @MainActor (String, [String: Any]) async throws -> [String: Any]
 
-struct ShareTeam: Identifiable, Equatable, Decodable {
-    struct Member: Identifiable, Equatable, Decodable {
+struct ShareTeam: Identifiable, Equatable, Decodable, Sendable {
+    struct Member: Identifiable, Equatable, Decodable, Sendable {
         let id, name: String
         let isSelf: Bool
     }

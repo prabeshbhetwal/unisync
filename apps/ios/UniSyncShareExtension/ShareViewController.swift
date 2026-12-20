@@ -206,7 +206,7 @@ final class ShareExtensionModel: ObservableObject {
 
     // Count startup, capture and review against the host's 4.75s retry window.
     // Reserve two seconds for native shutdown. Never poll while editing the draft.
-    private func withTeamEngine<T>(_ action: (URL, ContinuousClock.Instant) async throws -> T) async throws -> T {
+    private func withTeamEngine<T: Sendable>(_ action: @MainActor (URL, ContinuousClock.Instant) async throws -> T) async throws -> T {
         guard let profile = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized(),
               UniSyncIOSBridge.shared.available else {
             throw SharedBridgeError(message: "Open UniSync to finish setup first.")
