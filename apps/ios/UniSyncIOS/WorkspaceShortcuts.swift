@@ -2,11 +2,11 @@ import AppIntents
 import SwiftUI
 
 enum WorkspaceTool: String, AppEnum, Sendable {
-    case inbox, shelf, stack
+    case members, inbox, shelf, stack
 
     static var typeDisplayRepresentation: TypeDisplayRepresentation { "Workspace tool" }
     static var caseDisplayRepresentations: [WorkspaceTool: DisplayRepresentation] {
-        [.inbox: "Team Inbox", .shelf: "Quick Shelf", .stack: "Copied Stack"]
+        [.members: "Teams & members", .inbox: "Team Inbox", .shelf: "Quick Shelf", .stack: "Copied Stack"]
     }
 }
 

@@ -56,6 +56,21 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     @Published var items: [PasteItem] = []
     @Published private(set) var workspaceSummary: WorkspaceSummary?
+    @Published var selectedTeamID = ""
+    @Published var teamActionInProgress = false
+    var teamNotice: (text: String, success: Bool, teamID: String?)?
+    private static let teamRequestKey = "teams.pendingRequestID"
+    var teamJoin = TeamJoinState(requestID: UserDefaults.standard.string(forKey: UniSyncStore.teamRequestKey)) {
+        didSet {
+            if oldValue.requestID != teamJoin.requestID {
+                UserDefaults.standard.set(teamJoin.requestID, forKey: Self.teamRequestKey)
+            }
+        }
+    }
+    var teamPromptDeadline: ContinuousClock.Instant?
+    private var hasLiveTeamWork: Bool {
+        teamActionInProgress || (teamPromptDeadline.map { $0 > ContinuousClock.now } ?? false)
+    }
     @Published var circle = CircleStatus()
     @Published private(set) var nearbyDevices: [NativeNearbyDevice] = []
     @Published private(set) var nearbyPairing: NativeNearbyPairing?
@@ -791,6 +806,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 startNativeEngine(isInitialLaunch: false)
             } else {
                 noteForeground()
+                if nativeReady && presencePoll == nil { startPresencePoll() }
                 if nativeReady { Task { await MailCodes.resume() } }
             }
             publishRuntimeSnapshot(active: true)
@@ -824,14 +840,22 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         beginBackgroundTaskIfNeeded()
         #endif
 
+        // Reuse the OS handoff grant only for an action or a recently observed live
+        // prompt. No discovery, state polling or automatic decisions in the background.
+        let teamDeadline = ContinuousClock.now.advanced(by: .seconds(12))
+        #if canImport(UIKit)
+        let allowTeamGrace = backgroundTaskID != .invalid && hasLiveTeamWork
+        #else
+        let allowTeamGrace = false
+        #endif
         let activeBeforeSuspend = hasActiveTransfers || !materializationTasks.isEmpty || capturing
         suspendTask = Task { [weak self] in
             guard let self else { return }
-            if activeBeforeSuspend {
+            if activeBeforeSuspend || allowTeamGrace {
                 // Give short in-flight transfers or captures a brief window to finish inside the iOS background grant.
                 let deadline = Date().addingTimeInterval(20)
                 while Date() < deadline && !Task.isCancelled && !self.appActive {
-                    if self.nativeReady {
+                    if activeBeforeSuspend && self.nativeReady {
                         let refreshed = await Task.detached {
                             let bridge = UniSyncIOSBridge.shared
                             let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
@@ -845,18 +869,18 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                             self.applyTransfers(list, pairedPeerIDs: refreshed.1)
                         }
                     }
-                    if !self.hasActiveTransfers && self.materializationTasks.isEmpty && !self.capturing {
+                    let waitingForTeam = allowTeamGrace && ContinuousClock.now < teamDeadline && self.hasLiveTeamWork
+                    if !waitingForTeam && !self.hasActiveTransfers && self.materializationTasks.isEmpty && !self.capturing {
                         break
                     }
                     try? await Task.sleep(for: .milliseconds(500))
                 }
             }
-            guard !Task.isCancelled, !self.appActive else {
-                self.suspendTask = nil
-                self.endBackgroundTaskIfNeeded()
-                return
-            }
+            // Foregrounding or expiration already ended this task's grant. A
+            // subsequent background transition may now own a different grant.
+            guard !Task.isCancelled, !self.appActive else { return }
             await self.releaseEngineForSuspension(reason: "iOS suspended UniSync while this transfer was in progress.")
+            guard !Task.isCancelled else { return }
             self.suspendTask = nil
             self.endBackgroundTaskIfNeeded()
         }
@@ -949,7 +973,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard backgroundTaskID == .invalid else { return }
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "org.unisync.ios.suspend-handoff") { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.appActive, self.backgroundTaskID != .invalid else { return }
                 self.suspendTask?.cancel()
                 self.suspendTask = nil
                 await self.releaseEngineForSuspension(reason: "iOS background execution time expired before the transfer completed.")

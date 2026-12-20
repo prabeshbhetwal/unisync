@@ -846,6 +846,27 @@ impl Storage {
         snapshot: &TeamCircleSnapshot,
         local_role: TeamRole,
     ) -> Result<(), StorageError> {
+        self.save_team_snapshot(snapshot, local_role, false, None)
+    }
+
+    /// An explicit, verified join may reactivate a previously left circle.
+    /// Ordinary epoch updates must never restore access or reset preferences.
+    pub(crate) fn install_team_snapshot(
+        &self,
+        snapshot: &TeamCircleSnapshot,
+        local_role: TeamRole,
+        request: Option<Uuid>,
+    ) -> Result<(), StorageError> {
+        self.save_team_snapshot(snapshot, local_role, true, request)
+    }
+
+    fn save_team_snapshot(
+        &self,
+        snapshot: &TeamCircleSnapshot,
+        local_role: TeamRole,
+        install: bool,
+        request: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         let mut snapshot_cbor = Vec::new();
         ciborium::into_writer(snapshot, &mut snapshot_cbor)
             .map_err(|e| StorageError::Cbor(e.to_string()))?;
@@ -882,9 +903,10 @@ impl Storage {
                     join_policy = excluded.join_policy,
                     lan_only = excluded.lan_only,
                     allow_mesh_vpn = excluded.allow_mesh_vpn,
+                    auto_accept_policy = CASE WHEN ?15 THEN 'ask_every_time' ELSE team_circles.auto_accept_policy END,
                     epoch = excluded.epoch,
                     status = CASE
-                        WHEN excluded.status = 'dissolved' THEN 'dissolved'
+                        WHEN ?15 OR excluded.status = 'dissolved' THEN excluded.status
                         ELSE team_circles.status
                     END,
                     snapshot_cbor = excluded.snapshot_cbor,
@@ -904,8 +926,22 @@ impl Storage {
                     snapshot_cbor,
                     created_at_ms as i64,
                     updated_at_ms as i64,
+                    install,
                 ],
             )?;
+
+            // A resumed client can identify exactly which request installed a
+            // membership even if it missed the reply or the engine restarted.
+            if let Some(id) = request {
+                tx.execute(
+                    "INSERT INTO kv_config (key,value) VALUES ('team/last_join',?1)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [format!("{id}:{tid_hex}")],
+                )?;
+            } else if install {
+                tx.execute("DELETE FROM kv_config WHERE key='team/last_join' AND value LIKE ?1",
+                    [format!("%:{tid_hex}")])?;
+            }
 
             // Preserve existing per-sender auto_accept_sender & per-device last_seen_ms
             let mut prev_user_auto: HashMap<String, bool> = HashMap::new();
@@ -1154,6 +1190,8 @@ impl Storage {
             if changed == 0 {
                 return Ok(false);
             }
+            tx.execute("DELETE FROM kv_config WHERE key='team/last_join' AND value LIKE ?1",
+                [format!("%:{tid_hex}")])?;
             tx.execute(
                 "DELETE FROM team_member_devices WHERE team_circle_id = ?1",
                 params![&tid_hex],

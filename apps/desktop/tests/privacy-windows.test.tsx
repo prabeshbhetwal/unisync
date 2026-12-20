@@ -380,6 +380,25 @@ test("choosing Teams on a personal pairing prompt declines history access first"
   }
 });
 
+test("declining a withdrawn request leaves no approval error behind", async () => {
+  const previous = replies.team_activity;
+  replies.team_activity = { waiting: [], offers: [], requests: [{
+    request_id: "withdrawn", device_name: "Nearby Mac", display_name: "Alex",
+    verification_code: "104 278", team_circle_id: "0".repeat(32),
+  }] };
+  interruptApproval = true;
+  try {
+    await mount(<App />);
+    await clickButton("Decline");
+    expect(document.querySelector('[aria-label="Team request"]')).toBeNull();
+    expect(responses[0]).toMatchObject({ requestId: "withdrawn", approve: false });
+    expect(document.body.textContent).not.toContain("Couldn’t complete this request");
+    expect(document.body.textContent).not.toContain("Couldn’t decline");
+  } finally {
+    replies.team_activity = previous;
+  }
+});
+
 test("an interrupted approval stays visible after the native request closes", async () => {
   const previous = replies.team_activity;
   replies.list_team_circles = [teamA];

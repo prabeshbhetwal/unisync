@@ -1,0 +1,103 @@
+import Foundation
+
+/// Only the outgoing request UUID needs to survive suspension or a relaunch.
+/// The code, peer details and invitation stay in the foreground view.
+struct TeamJoinState {
+    static let hostChooses = String(repeating: "0", count: 32)
+
+    struct Request: Decodable, Identifiable {
+        struct Tile: Decodable {
+            let background, glyph, description: String
+            let lightInk: Bool
+        }
+        let id, teamId, peerDeviceId, name, device, platform, code: String
+        let incoming: Bool
+        let tiles: [Tile]
+
+        var hostChooses: Bool { teamId == TeamJoinState.hostChooses }
+
+        func matches(deviceID: String?, roomID: String?) -> Bool {
+            guard !incoming, UUID(uuidString: id) != nil else { return false }
+            if let deviceID {
+                return roomID == nil && hostChooses && peerDeviceId == deviceID
+            }
+            return !hostChooses && teamId == roomID
+        }
+    }
+
+    struct Completion: Decodable {
+        let requestId, teamId: String
+    }
+
+    enum Outcome: Equatable {
+        case joined(String)
+        case unconfirmed
+    }
+
+    private(set) var requestID: String?
+    private(set) var cancelling = false
+    private var missingSince: Date?
+    private var unconfirmedID: String?
+    private var dismissedID: String?
+
+    init(requestID: String? = nil) {
+        self.requestID = requestID
+    }
+
+    mutating func track(_ id: String) {
+        if unconfirmedID == id { unconfirmedID = nil }
+        requestID = id
+        missingSince = nil
+        cancelling = false
+    }
+
+    mutating func cancel(_ id: String, accepted: Bool) {
+        guard requestID == id else { return }
+        if accepted {
+            dismissedID = id
+            requestID = nil
+            missingSince = nil
+        }
+        // A late cancellation can race installation. Keep the UUID until state settles.
+        cancelling = !accepted
+    }
+
+    mutating func reconcile(
+        requests: inout [Request], completion: Completion?, activeTeams: [String], now: Date = Date()
+    ) -> Outcome? {
+        requests.removeAll { $0.id == dismissedID }
+        if let live = requests.first(where: { !$0.incoming }), live.id != requestID {
+            if let requestID { unconfirmedID = requestID }
+            track(live.id)
+        }
+        if let completion, completion.teamId != Self.hostChooses,
+           activeTeams.contains(completion.teamId),
+           completion.requestId == requestID || completion.requestId == unconfirmedID {
+            dismissedID = completion.requestId
+            requests.removeAll { $0.id == completion.requestId }
+            if requestID == completion.requestId {
+                requestID = nil
+                missingSince = nil
+                cancelling = false
+            }
+            unconfirmedID = nil
+            return .joined(completion.teamId)
+        }
+        guard let requestID else { return nil }
+        if requests.contains(where: { !$0.incoming && $0.id == requestID }) {
+            missingSince = nil
+            return nil
+        }
+        // Native may have consumed the prompt while it commits membership.
+        // Allow several state reads, then unblock Join without claiming a refusal.
+        guard let missingSince else {
+            self.missingSince = now
+            return nil
+        }
+        guard now.timeIntervalSince(missingSince) >= 5 else { return nil }
+        unconfirmedID = requestID
+        self.requestID = nil
+        cancelling = false
+        return .unconfirmed
+    }
+}

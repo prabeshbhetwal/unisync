@@ -182,6 +182,26 @@ fn discover_team_host(source: &UniSyncEngine, target: &UniSyncEngine) {
 }
 
 #[tokio::test]
+async fn device_selection_creates_a_first_circle_and_tracks_the_exact_join() {
+    let dir = tempdir().unwrap();
+    let start = |name: &str| UniSyncEngine::start(loopback_config(&dir.path().join(name), name));
+    let host = start("Phone A").await.unwrap();
+    let guest = start("Phone B").await.unwrap();
+    discover_team_host(&guest, &host);
+    let candidate = guest.nearby_team_hosts().pop().unwrap();
+    let request = guest.ask_to_join_team(candidate.device_id).await.unwrap();
+    let incoming = host.pending_team_nearby_joins().pop().unwrap();
+    assert_eq!(request.verification_code, incoming.verification_code);
+    assert!(guest.last_joined_team_request().is_none());
+    let tid = host.create_circle_for_team_join(incoming.request_id, "Studio".into()).await.unwrap();
+    assert_eq!(guest.last_joined_team_request(), Some((request.request_id, tid)));
+    assert_eq!(guest.active_members().len(), 1);
+    assert_eq!(host.active_members().len(), 1);
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
 async fn legacy_solo_can_host_its_former_owner_without_personal_sync() {
     let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
     let host = UniSyncEngine::start(loopback_config(a.path(), "Previous host")).await.unwrap();

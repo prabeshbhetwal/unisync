@@ -169,8 +169,10 @@ struct RootTabView: View {
             Button("Sync my own devices") { store.respondToNearbyPairing(prompt, approve: true) }
             Button("Use Teams instead") {
                 store.respondToNearbyPairing(prompt, approve: false)
-                workspacePath = []
                 tab = 4
+                workspacePath = [.members]
+                store.showToast("Tap Join team, then choose a nearby device.",
+                                symbol: "person.3", kind: .info, duration: .seconds(7))
             }
             Button("Deny", role: .cancel) { store.respondToNearbyPairing(prompt, approve: false) }
         } message: { prompt in

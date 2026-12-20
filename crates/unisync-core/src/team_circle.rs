@@ -881,12 +881,53 @@ impl TeamCircleManager {
         reason: impl Into<String>,
         now_ms: u64,
     ) -> Result<RevocationOutcome, TeamCircleError> {
+        // The public management action never grants a co-host permission to
+        // remove privileged devices. A failed join has a separate exact receipt.
+        if self.role_of_device(&author_identity.device_id()) == Some(TeamRole::CoHost)
+            && self.role_of_device(&target_device_id) != Some(TeamRole::Member)
+        {
+            return Err(TeamCircleError::InsufficientPermission(
+                "CoHost may only revoke Member devices".into(),
+            ));
+        }
+        self.commit_device_revocation(author_identity, target_device_id, reason.into(), now_ms)
+    }
+
+    pub(crate) fn is_current_admission(&self, target: DeviceId, admission: &TeamEpoch) -> bool {
+        self.is_active_device(&target)
+            && latest_device_admission(&self.snapshot.epoch_chain, target) == Some(admission)
+    }
+
+    /// Only the outstanding handshake owns this receipt. A delayed timeout
+    /// cannot revoke a replacement admission of the same physical device.
+    pub(crate) fn abort_admission(
+        &mut self,
+        author: &DeviceIdentity,
+        target: DeviceId,
+        admission: &TeamEpoch,
+        now_ms: u64,
+    ) -> Result<RevocationOutcome, TeamCircleError> {
+        if admission.body.author_device_id != author.device_id()
+            || !self.is_current_admission(target, admission)
+        {
+            return Err(TeamCircleError::InvalidState("admission has changed".into()));
+        }
+        self.commit_device_revocation(author, target, "Join did not finish".into(), now_ms)
+    }
+
+    fn commit_device_revocation(
+        &mut self,
+        author_identity: &DeviceIdentity,
+        target_device_id: DeviceId,
+        reason: String,
+        now_ms: u64,
+    ) -> Result<RevocationOutcome, TeamCircleError> {
         self.ensure_not_dissolved()?;
         let (author_user, _) = self.require_active_author(author_identity)?;
         let author_user_id = author_user.profile.user_id;
         let action = TeamAction::RevokeDevice {
             target_device_id,
-            reason: reason.into(),
+            reason,
         };
         let epoch = self.sign_and_commit(author_identity, author_user_id, action, now_ms)?;
         let key_grant = self.rotate_secret_for_latest_epoch()?;
@@ -1003,7 +1044,7 @@ impl TeamCircleManager {
 
     /// Verifies and appends a single next epoch (`current_epoch + 1`).
     pub fn apply_remote_epoch(&mut self, epoch: TeamEpoch) -> Result<(), TeamCircleError> {
-        verify_next_team_epoch(&self.snapshot.latest_epoch, &epoch)?;
+        verify_team_successor(&self.snapshot.epoch_chain, &epoch)?;
         self.snapshot.epoch_chain.push(epoch.clone());
         self.snapshot.latest_epoch = epoch;
         Ok(())
@@ -1128,7 +1169,7 @@ impl TeamCircleManager {
         let next_epoch_num = prev.body.epoch + 1;
         let prev_epoch_hash = prev.epoch_hash()?;
         let next_state = compute_next_team_state(
-            prev,
+            &self.snapshot.epoch_chain,
             author_identity.device_id(),
             author_user_id,
             next_epoch_num,
@@ -1152,7 +1193,7 @@ impl TeamCircleManager {
         };
         let signed = sign_team_epoch(body, author_identity)?;
         // Self-check against wire verifier to guarantee local commits always pass remote validation.
-        verify_next_team_epoch(prev, &signed)?;
+        verify_team_successor(&self.snapshot.epoch_chain, &signed)?;
         self.snapshot.epoch_chain.push(signed.clone());
         self.snapshot.latest_epoch = signed.clone();
         Ok(signed)
@@ -1356,14 +1397,29 @@ fn canonicalize_users(users: &mut [TeamUserEntry]) {
     users.sort_by_key(|u| u.profile.user_id);
 }
 
+// Look through unrelated changes, but never cross a later admission. Replacing
+// a previously active device entry is not proof of a new device joining.
+fn latest_device_admission(chain: &[TeamEpoch], target: DeviceId) -> Option<&TeamEpoch> {
+    let index = chain.iter().rposition(|epoch| matches!(&epoch.body.action,
+        TeamAction::AddDevice { device, .. } if device.profile.device_id == target
+    ))?;
+    if index > 0 && chain[index - 1].body.users.iter().any(|user|
+        user.devices.iter().any(|device| device.profile.device_id == target))
+    {
+        return None;
+    }
+    Some(&chain[index])
+}
+
 fn compute_next_team_state(
-    prev: &TeamEpoch,
+    chain: &[TeamEpoch],
     author_device_id: DeviceId,
     author_user_id: UserId,
     next_epoch: u64,
     timestamp_ms: u64,
     action: &TeamAction,
 ) -> Result<ComputedTeamState, TeamCircleError> {
+    let prev = chain.last().ok_or(TeamCircleError::EmptyChain)?;
     if prev.body.dissolved {
         return Err(TeamCircleError::Dissolved);
     }
@@ -1647,12 +1703,16 @@ fn compute_next_team_state(
             match author_user.role {
                 TeamRole::Host => {}
                 TeamRole::CoHost => {
-                    // A co-host may undo their own just-signed companion admission
-                    // when the joining device never confirms installation.
+                    // Check the signed history, not the reason string or just
+                    // the preceding policy change. Only the original admitting
+                    // device may withdraw its own co-host companion.
                     let undo_own_add = target_owner.profile.user_id == author_user_id
-                        && prev.body.author_device_id == author_device_id
-                        && matches!(&prev.body.action, TeamAction::AddDevice { device, .. }
-                            if device.profile.device_id == *target_device_id);
+                        && latest_device_admission(chain, *target_device_id).is_some_and(|add|
+                            add.body.author_device_id == author_device_id
+                                && add.body.author_user_id == author_user_id
+                                && matches!(&add.body.action, TeamAction::AddDevice {
+                                    user, role: TeamRole::CoHost, ..
+                                } if user.user_id == author_user_id));
                     if target_owner.role != TeamRole::Member && !undo_own_add {
                         return Err(TeamCircleError::InsufficientPermission(
                             "CoHost may only revoke Member devices".into(),
@@ -1848,14 +1908,20 @@ pub fn verify_team_epoch_chain(chain: &[TeamEpoch]) -> Result<(), TeamCircleErro
     let msg = first.signing_bytes()?;
     verify_ed25519(&founder_device.profile.ed25519_pub, &msg, &first.signature)?;
 
-    for window in chain.windows(2) {
-        verify_next_team_epoch(&window[0], &window[1])?;
+    for (index, next) in chain.iter().enumerate().skip(1) {
+        verify_team_successor(&chain[..index], next)?;
     }
     Ok(())
 }
 
-/// Validates that `next` is a legitimate, cryptographically authorized successor to `prev`.
+/// Checks a direct successor. Operations requiring older admission evidence
+/// must be verified with the full chain or TeamCircleManager::apply_remote_epoch.
 pub fn verify_next_team_epoch(prev: &TeamEpoch, next: &TeamEpoch) -> Result<(), TeamCircleError> {
+    verify_team_successor(std::slice::from_ref(prev), next)
+}
+
+fn verify_team_successor(chain: &[TeamEpoch], next: &TeamEpoch) -> Result<(), TeamCircleError> {
+    let prev = chain.last().ok_or(TeamCircleError::EmptyChain)?;
     if next.body.team_circle_id != prev.body.team_circle_id {
         return Err(TeamCircleError::TeamCircleIdMismatch);
     }
@@ -1889,7 +1955,7 @@ pub fn verify_next_team_epoch(prev: &TeamEpoch, next: &TeamEpoch) -> Result<(), 
     verify_ed25519(&author_device.profile.ed25519_pub, &msg, &next.signature)?;
 
     let expected = compute_next_team_state(
-        prev,
+        chain,
         next.body.author_device_id,
         next.body.author_user_id,
         next.body.epoch,
@@ -2280,9 +2346,9 @@ mod tests {
         let binding = alice_user.sign_device_binding(
             tablet_profile.device_id, &tablet_profile.ed25519_pub, 1006,
         );
-        interrupted.add_device(
+        let admission = interrupted.add_device(
             &alice_dev1, alice_user.make_profile("Alice", 2).unwrap(), TeamRole::CoHost,
-            TeamDeviceEntry { profile: tablet_profile, binding, added_at_ms: 1006 }, 1006,
+            TeamDeviceEntry { profile: tablet_profile.clone(), binding: binding.clone(), added_at_ms: 1006 }, 1006,
         ).unwrap();
         for (author, target) in [
             (&alice_dev2, tablet.device_id()),
@@ -2294,10 +2360,34 @@ mod tests {
                 Err(TeamCircleError::InsufficientPermission(_))
             ));
         }
-        interrupted.revoke_device(&alice_dev1, tablet.device_id(), "interrupted", 1007).unwrap();
+        let mut intervening = interrupted.clone();
+        let mut policy = intervening.policy().clone();
+        policy.join_policy = TeamJoinPolicy::Locked;
+        let change = intervening.update_policy(&host_dev, policy.clone(), 1007).unwrap();
+        assert!(intervening.abort_admission(&alice_dev2, tablet.device_id(), &admission, 1008).is_err());
+        assert!(intervening.revoke_device(&alice_dev1, tablet.device_id(), "Join did not finish", 1008).is_err());
+        let rollback = intervening.abort_admission(&alice_dev1, tablet.device_id(), &admission, 1008).unwrap();
+        let after = TeamCircleManager::from_snapshot(intervening.snapshot().clone()).unwrap();
+        assert!(!after.is_active_device(&tablet.device_id()));
+        assert_eq!(after.policy(), &policy);
+        assert_ne!(after.team_secret_epoch_key(), mgr.team_secret_epoch_key());
+        let mut observer = mgr.clone();
+        observer.apply_remote_epoch(admission.clone()).unwrap();
+        observer.apply_remote_epoch(change).unwrap();
+        observer.apply_remote_epoch(rollback.epoch).unwrap();
+        observer.apply_key_grant(rollback.key_grant).unwrap();
+        assert_eq!(observer.snapshot(), after.snapshot());
+
+        interrupted.abort_admission(&alice_dev1, tablet.device_id(), &admission, 1007).unwrap();
         let restored = TeamCircleManager::from_snapshot(interrupted.snapshot().clone()).unwrap();
         assert!(!restored.is_active_device(&tablet.device_id()));
         assert!(restored.is_active_device(&alice_dev2.device_id()));
+        interrupted.add_device(
+            &alice_dev1, alice_user.make_profile("Alice", 2).unwrap(), TeamRole::CoHost,
+            TeamDeviceEntry { profile: tablet_profile, binding, added_at_ms: 1009 }, 1009,
+        ).unwrap();
+        assert!(interrupted.abort_admission(&alice_dev1, tablet.device_id(), &admission, 1010).is_err());
+        assert!(interrupted.is_active_device(&tablet.device_id()));
 
         // CoHost can lock join_policy, but cannot alter lan_only or revoke Host
         let mut lock_policy = mgr.policy().clone();

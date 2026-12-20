@@ -38,12 +38,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,14 +57,11 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.QrCodeCard
 import org.unisync.android.ui.components.SectionLabel
@@ -75,6 +69,7 @@ import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.text.DateFormat
@@ -97,45 +92,35 @@ private fun JSONObject.rows(key: String): List<JSONObject> {
     return List(array.length()) { array.getJSONObject(it) }
 }
 
-private val JSONObject.teamKey get() = getString("id")
 private val JSONObject.titleText get() = getString("name")
+private val JSONObject.roomName get() =
+    if (titleText == "Private room · ${teamKey.take(8)}") "Private room" else titleText
 private fun JSONObject.target() = JSONObject().put("id", teamKey).put("epoch", getLong("epoch"))
 private fun expiryText(ms: Long) = if (ms > 0) {
     "Expires " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(ms))
 } else "Until dissolved"
 
-private data class TeamCommand(
-    val operation: String,
-    val args: JSONObject,
-    val success: String = "",
-    val confirm: String? = null,
-    val detail: String = "",
-    val destructive: Boolean = false
-)
-
-private suspend fun teamsCall(operation: String, args: JSONObject = JSONObject()) =
-    withContext(Dispatchers.IO) { UniSyncBridge.workspace("teams.$operation", args) }
-
 @Composable
 fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
-    val scope = rememberCoroutineScope()
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val model = viewModel<TeamsScreenModel>()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateAsState()
     val scroll = rememberLazyListState()
     var state by remember { mutableStateOf<JSONObject?>(null) }
-    var selected by remember { mutableStateOf("") }
     var form by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var revision by remember { mutableIntStateOf(0) }
     var loadFailed by remember { mutableStateOf(false) }
+    var refreshed by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<TeamCommand?>(null) }
     // Invitations and user-entered credentials are never persisted in saved instance state.
     var invite by remember { mutableStateOf<JSONObject?>(null) }
     var credential by remember { mutableStateOf("") }
     var roomId by remember { mutableStateOf("") }
     var scanner by remember { mutableStateOf(false) }
-    val foreground = lifecycle == Lifecycle.State.RESUMED
-    var pending by remember { mutableStateOf<String?>(null) }
+    val foreground = lifecycleState == Lifecycle.State.RESUMED
+    val busy = model.busy
+    val revision = model.revision
     var requests by remember { mutableStateOf(emptyList<JSONObject>()) }
+    val pending = requests.firstOrNull { !it.getBoolean("incoming") }
 
     // The join field and the verification cards live in the Activity window.
     // Keep it protected through onPause and never undo an existing secure flag.
@@ -148,123 +133,101 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         onDispose { if (added) window?.clearFlags(secure) }
     }
 
-    LaunchedEffect(lifecycle) {
-        if (lifecycle < Lifecycle.State.STARTED) scanner = false
+    LaunchedEffect(lifecycleState) {
+        if (lifecycleState < Lifecycle.State.STARTED) scanner = false
         if (!foreground) {
+            refreshed = false
             invite = null
             credential = ""
             confirmation = null
         }
     }
+    val feedback = model.feedback
+    LaunchedEffect(foreground, feedback) {
+        if (!foreground || feedback == null) return@LaunchedEffect
+        model.takeFeedback()
+        if (feedback.success) actions.confirmFeedback() else actions.rejectFeedback()
+        if (feedback.text.isNotBlank()) actions.message(feedback.text)
+    }
     LaunchedEffect(foreground, busy, revision) {
         if (!foreground || busy) return@LaunchedEffect
         while (isActive) {
-            val current = revision
             try {
                 val result = teamsCall("state")
-                if (current != revision || busy) return@LaunchedEffect
+                if (revision != model.revision || model.busy || lifecycle.currentState != Lifecycle.State.RESUMED) {
+                    return@LaunchedEffect
+                }
                 val prompts = result.rows("requests")
-                val waiting = prompts.firstOrNull { !it.getBoolean("incoming") }?.getString("teamId")
+                val outgoingId = prompts.firstOrNull { !it.getBoolean("incoming") }?.teamKey
+                val receipt = result.optJSONObject("lastJoinedRequest")?.let {
+                    TeamJoinReceipt(it.getString("requestId"), it.getString("teamId"))
+                }
                 val teams = result.rows("teams")
-                pending?.let { previous ->
-                    if (waiting == null) {
-                        if (teams.any { it.teamKey == previous }) {
-                            selected = previous
-                            form = ""
-                            credential = ""
-                            roomId = ""
-                            actions.message("Joined team")
-                        } else {
-                            actions.message("Request ended without joining. Check with the host.")
-                        }
-                    }
+                val activeTeamIds = teams.map { it.teamKey }.toSet()
+                val joined = model.reconcile(outgoingId, receipt, activeTeamIds)
+                if (joined != null) {
+                    form = ""
+                    credential = ""
+                    roomId = ""
+                    scanner = false
                 }
                 if (invite != null && teams.none { it.teamKey == invite?.teamKey && it.getBoolean("canInvite") }) {
                     invite = null
                 }
-                requests = prompts
-                pending = waiting
+                val completedRequestId = receipt?.takeIf {
+                    it.teamId != HOST_CHOOSES_TEAM && it.teamId in activeTeamIds
+                }?.requestId
+                requests = prompts.filterNot { !it.getBoolean("incoming") && it.teamKey == completedRequestId }
+                confirmation?.takeIf { it.operation == "respond" }?.let { response ->
+                    if (requests.none {
+                            it.teamKey == response.args.getString("requestId") &&
+                                it.getString("code") == response.args.getString("code")
+                        }) confirmation = null
+                }
                 state = result
+                refreshed = true
                 loadFailed = false
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (current == revision) {
+                if (revision == model.revision && !model.busy) {
                     invite = null
                     confirmation = null
                     requests = emptyList()
                     loadFailed = true
                 }
             }
-            delay(if (pending != null || form == "join") 1500L else 3000L)
+            delay(if (requests.any { !it.getBoolean("incoming") } || form == "join") 1500L else 3000L)
         }
+    }
+    LaunchedEffect(pending?.teamKey, model.selected) {
+        scroll.requestScrollToItem(0)
     }
 
     fun run(command: TeamCommand) {
-        if (busy) return
-        busy = true
-        revision++
-        scope.launch {
-            try {
-                val result = teamsCall(command.operation, command.args)
-                when (command.operation) {
-                    "respond" -> if (result.has("id")) {
-                        selected = result.teamKey
-                        form = ""
-                        credential = ""
-                        roomId = ""
-                    }
-                    "create", "join" -> {
-                        selected = result.teamKey
-                        form = ""
-                        credential = ""
-                        roomId = ""
-                        scroll.scrollToItem(0)
-                    }
-                    "nearby" -> {
-                        pending = command.args.teamKey
-                        if (lifecycle == Lifecycle.State.RESUMED) {
-                            requests = listOf(result.getJSONObject("request")) + requests.filter { it.getBoolean("incoming") }
-                        }
-                        form = ""
-                        credential = ""
-                        roomId = ""
-                        scroll.scrollToItem(0)
-                    }
-                    "cancelRequest" -> {
-                        pending = null
-                        requests = requests.filter { it.getBoolean("incoming") }
-                    }
-                    "invite" -> if (lifecycle == Lifecycle.State.RESUMED) invite = result
-                    "leave" -> selected = ""
-                }
-                if (lifecycle == Lifecycle.State.RESUMED) {
-                    actions.confirmFeedback()
-                    if (command.success.isNotBlank()) actions.message(command.success)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (lifecycle == Lifecycle.State.RESUMED) {
-                    actions.rejectFeedback()
-                    actions.message(e.message ?: "Couldn’t complete this action. Try again.")
-                }
-            } finally {
-                busy = false
-                revision++
+        if (lifecycle.currentState != Lifecycle.State.RESUMED || model.busy || !refreshed || loadFailed) return
+        refreshed = false
+        model.run(command) { result ->
+            val closeForm = command.operation in setOf("create", "join", "nearby") ||
+                command.operation == "respond" && command.args.getBoolean("approve")
+            if (closeForm) {
+                form = ""
+                credential = ""
+                roomId = ""
             }
+            if (command.operation == "invite" && lifecycle.currentState == Lifecycle.State.RESUMED) invite = result
         }
     }
 
     val submit: (TeamCommand) -> Unit = { command ->
-        if (foreground && !busy && !loadFailed) {
+        if (lifecycle.currentState == Lifecycle.State.RESUMED && !model.busy && refreshed && !loadFailed) {
             if (command.confirm != null) confirmation = command else run(command)
         }
     }
     if (scanner) {
         QrScannerScreen(
             onScanned = { value ->
-                if (!scanner || lifecycle != Lifecycle.State.RESUMED) return@QrScannerScreen
+                if (!scanner || lifecycle.currentState != Lifecycle.State.RESUMED) return@QrScannerScreen
                 scanner = false
                 if (value.startsWith("unisync://team/v1/") && value.encodeToByteArray().size <= 8192) {
                     credential = value
@@ -279,8 +242,9 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
 
     val teams = state?.rows("teams").orEmpty()
     val rooms = state?.rows("rooms").orEmpty()
-    val team = teams.find { it.teamKey == selected } ?: teams.firstOrNull()
-    val enabled = foreground && !busy && !loadFailed && state != null
+    val devices = state?.rows("nearbyDevices").orEmpty()
+    val team = teams.find { it.teamKey == model.selected } ?: teams.firstOrNull()
+    val enabled = foreground && !busy && !loadFailed && refreshed
     LazyColumn(
         state = scroll,
         modifier = modifier.fillMaxSize().imePadding(),
@@ -303,19 +267,20 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                             modifier = Modifier.weight(1f)
                         ) { Text(label) }
                     }
-                    IconButton(onClick = { revision++ }, enabled = !busy) {
+                    IconButton(onClick = model::refresh, enabled = !busy) {
                         Icon(UniSyncIcons.Syncing, "Refresh teams")
                     }
                 }
                 if (loadFailed) Text("Couldn’t refresh teams. Tap refresh to retry.", color = MaterialTheme.colorScheme.error)
-                if (busy || state == null && !loadFailed) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (foreground && !refreshed && !loadFailed) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         }
-        if (foreground) {
+        if (foreground && refreshed && !loadFailed) {
             items(requests, key = { "request-" + it.teamKey }) { request ->
                 val id = request.getString("teamId")
-                val name = (teams + rooms).find { it.teamKey == id }?.titleText ?: "Nearby team"
-                TeamVerification(request, name, teams, enabled, submit)
+                val name = teams.find { it.teamKey == id }?.titleText ?: rooms.find { it.teamKey == id }?.roomName
+                val peer = devices.find { it.teamKey == request.optString("peerDeviceId") }
+                TeamVerification(request, name, peer, teams, enabled, submit)
             }
         }
         when (form) {
@@ -324,7 +289,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 item("join") {
                     TeamJoinForm(
                         state?.optString("profile").orEmpty(), credential, { credential = it },
-                        rooms, roomId, { roomId = it }, { scanner = true }, enabled && pending == null, submit
+                        devices, rooms, roomId, { roomId = it }, { scanner = true }, enabled && pending == null, submit
                     )
                 }
             }
@@ -332,7 +297,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 item("team") {
                     UniSyncCard(Modifier.fillMaxWidth()) {
                         TeamChoice("Current team", teams.associate { it.teamKey to "${it.getString("monogram")}  ·  ${it.titleText}" }, team.teamKey, !busy) {
-                            selected = it
+                            model.select(it)
                         }
                         TeamNote("${team.getString("role")} · ${team.getInt("online")} online")
                         TeamNote(expiryText(team.optLong("expiresAt")))
@@ -429,7 +394,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(data.getString("code").chunked(3).joinToString(" "), style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Monospace)
                     QrCodeCard(content = data.getString("qr"))
-                    TeamNote("Room ${data.teamKey.take(8)} · ${expiryText(data.getLong("expiresAt"))}")
+                    TeamNote(expiryText(data.getLong("expiresAt")))
                     TeamNote("Only show this to people you trust. Either invite lets someone join without approval.")
                 }
             },
@@ -517,12 +482,36 @@ private fun TeamCreation(enabled: Boolean, submit: (TeamCommand) -> Unit) {
 @Composable
 private fun TeamJoinForm(
     profile: String, credential: String, edit: (String) -> Unit,
-    rooms: List<JSONObject>, roomId: String, select: (String) -> Unit,
+    devices: List<JSONObject>, rooms: List<JSONObject>, roomId: String, select: (String) -> Unit,
     scan: () -> Unit, enabled: Boolean, submit: (TeamCommand) -> Unit
 ) {
+    SectionLabel("Nearby devices")
+    TeamNote("Ask someone nearby to add you to a team or create one together. Keep UniSync open on both devices.")
+    if (devices.isEmpty() && enabled) TeamNote("No nearby devices found yet.")
+    devices.forEach { device ->
+        val name = device.titleText.ifBlank { "Nearby device" }
+        UniSyncCard(Modifier.fillMaxWidth()) {
+            Text(name, style = MaterialTheme.typography.titleMedium)
+            TeamNote(platformLabel(device.optString("platform")))
+            OutlinedButton(onClick = {
+                submit(TeamCommand("nearby", JSONObject().put("deviceId", device.teamKey),
+                    confirm = "Send team request",
+                    detail = "Share your name and device name with $name? Compare the six-digit code on both screens. Your personal clipboard history stays private."))
+            }, enabled = enabled) { Text("Ask to join") }
+        }
+    }
+
+    val roomLabels = rooms.map { room ->
+        listOf(room.roomName, room.optString("host")).filter(String::isNotBlank).joinToString(" · ")
+    }
+    val labelCounts = roomLabels.groupingBy { it }.eachCount()
+    val roomOptions = rooms.mapIndexed { index, room ->
+        val label = roomLabels[index]
+        room.teamKey to if (labelCounts.getValue(label) > 1) "$label (${index + 1})" else label
+    }.toMap()
     UniSyncCard(Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Join a team", style = MaterialTheme.typography.titleLarge)
+            Text("Use an invite", style = MaterialTheme.typography.titleLarge)
             TeamNote("You’ll share your name ($profile) and device with the team. Use invites only from hosts you trust.")
             val isLink = credential.trim().startsWith("unisync://team/v1/")
             val selectedRoom = if (roomId.isEmpty()) rooms.singleOrNull() else rooms.find { it.teamKey == roomId }
@@ -543,8 +532,8 @@ private fun TeamJoinForm(
                 Text("Scan team QR", Modifier.padding(start = 8.dp))
             }
             if (!isLink && (rooms.isNotEmpty() || roomId.isNotEmpty())) {
-                val options = linkedMapOf("" to if (rooms.size == 1) rooms.first().titleText else "Choose a room")
-                rooms.forEach { options[it.teamKey] = "${it.titleText} · ${it.teamKey.take(8)}" }
+                val options = linkedMapOf("" to (roomOptions.values.singleOrNull() ?: "Choose a room"))
+                options.putAll(roomOptions)
                 if (!options.containsKey(roomId)) options[roomId] = "Room unavailable"
                 TeamChoice("Room for this code", options, roomId, enabled, select)
             }
@@ -558,15 +547,14 @@ private fun TeamJoinForm(
         }
     }
     SectionLabel("Nearby rooms")
-    if (rooms.isEmpty()) TeamNote("No rooms found yet. Connect to the host’s network or scan their QR code.")
+    if (rooms.isEmpty() && enabled) TeamNote("No rooms found yet. Connect to the host’s network or scan their QR code.")
     rooms.forEach { room ->
         UniSyncCard(Modifier.fillMaxWidth()) {
-            Text(room.titleText, style = MaterialTheme.typography.titleMedium)
-            TeamNote(listOf(room.getString("host"), room.teamKey.take(8)).filter(String::isNotEmpty).joinToString(" · "))
+            Text(roomOptions.getValue(room.teamKey), style = MaterialTheme.typography.titleMedium)
             if (room.getBoolean("nearby")) {
                 OutlinedButton(onClick = {
                     submit(TeamCommand("nearby", JSONObject().put("id", room.teamKey), confirm = "Request access",
-                        detail = "Send your name and device to ${room.titleText}? Compare the verification code with the host in person."))
+                        detail = "Send your name and device to ${room.roomName}? Compare the six-digit code with the host in person. Your personal clipboard history stays private."))
                 }, enabled = enabled) { Text("Ask host to join") }
             } else TeamNote("Invite code or QR required")
         }
@@ -574,12 +562,25 @@ private fun TeamJoinForm(
 }
 
 @Composable
-private fun TeamVerification(p: JSONObject, team: String, teams: List<JSONObject>, enabled: Boolean, submit: (TeamCommand) -> Unit) {
+private fun TeamVerification(
+    p: JSONObject, teamName: String?, peer: JSONObject?, teams: List<JSONObject>,
+    enabled: Boolean, submit: (TeamCommand) -> Unit
+) {
     val incoming = p.getBoolean("incoming")
-    val device = "${p.getString("device")} · ${p.getString("platform")}"
+    val deviceName = p.optString("device").ifBlank { peer?.titleText.orEmpty().ifBlank { "Nearby device" } }
+    val platform = p.optString("platform").ifBlank { peer?.optString("platform").orEmpty() }
+    val device = "$deviceName · ${platformLabel(platform)}"
+    val teamId = p.getString("teamId")
+    val choose = teamId == HOST_CHOOSES_TEAM
+    val team = teamName ?: "nearby team"
     val code = p.getString("code")
     UniSyncCard(Modifier.fillMaxWidth(), borderColor = UniSyncTheme.colors.accent.border) {
-        Text(if (incoming) "Join request · $team" else "Waiting for $team", style = MaterialTheme.typography.titleMedium)
+        Text(when {
+            incoming && choose -> "Nearby team request"
+            incoming -> "Join request · $team"
+            choose -> "Waiting for approval"
+            else -> "Waiting for $team"
+        }, style = MaterialTheme.typography.titleMedium)
         Text(if (incoming) "${p.titleText} · $device" else device)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             val tiles = p.rows("tiles")
@@ -600,15 +601,16 @@ private fun TeamVerification(p: JSONObject, team: String, teams: List<JSONObject
             }
             Text(code, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Monospace)
         }
-        TeamNote("Compare the six digits on both screens. Decline if they differ.")
+        TeamNote(if (incoming) "Compare the six digits on both screens. Decline if they differ."
+            else "Ask the other person to open Teams & members and compare codes. Cancel if their code differs.")
+        TeamNote("Personal clipboard history stays private.")
         if (!incoming) {
             TextButton(onClick = {
                 submit(TeamCommand("cancelRequest", JSONObject().put("requestId", p.teamKey), "Request cancelled"))
             }, enabled = enabled) { Text("Cancel request") }
         }
         if (incoming) {
-            val choose = p.getString("teamId") == "0".repeat(32)
-            fun response(yes: Boolean) = JSONObject().put("id", p.getString("teamId")).put("chooseCircle", choose)
+            fun response(yes: Boolean) = JSONObject().put("id", teamId).put("chooseCircle", choose)
                 .put("requestId", p.teamKey).put("approve", yes).put("code", code)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton({ submit(TeamCommand("respond", response(false), "Request declined")) }, enabled = enabled) { Text("Decline") }
@@ -620,7 +622,7 @@ private fun TeamVerification(p: JSONObject, team: String, teams: List<JSONObject
             if (choose) {
                 var newName by remember(p.teamKey) { mutableStateOf("") }
                 val trimmed = newName.trim()
-                TeamNote("Choose a circle or create a new one. Your clipboard history stays private.")
+                TeamNote("Choose a team or create one for this person.")
                 teams.filter { it.getBoolean("canInvite") && it.getString("joinPolicy") == "code_and_nearby" }.forEach { circle ->
                     Button(onClick = {
                         submit(TeamCommand("respond", response(true).put("id", circle.teamKey), "Device added",
@@ -628,11 +630,11 @@ private fun TeamVerification(p: JSONObject, team: String, teams: List<JSONObject
                     }, enabled = enabled) { Text("Add to ${circle.titleText}") }
                 }
                 OutlinedTextField(newName, { newName = it }, Modifier.fillMaxWidth(), enabled,
-                    singleLine = true, label = { Text("New circle name") },
+                    singleLine = true, label = { Text("New team name") },
                     isError = trimmed.encodeToByteArray().size > 64)
                 Button(onClick = {
                     submit(TeamCommand("respond", response(true).put("newCircleName", trimmed),
-                        "Circle created and device added", "Compare codes",
+                        "Team created and device added", "Compare codes",
                         "Only add ${p.titleText} to $trimmed if their device shows $code."))
                 }, enabled = enabled && trimmed.isNotEmpty() && trimmed.encodeToByteArray().size <= 64) {
                     Text("Create and add")
@@ -671,7 +673,7 @@ private fun TeamPerson(team: JSONObject, member: JSONObject, enabled: Boolean, s
                     TextButton(onClick = {
                         val args = target().put("scope", "device").put("deviceId", device.teamKey)
                         submit(TeamCommand("revoke", args, "Device revoked", "Revoke device",
-                            "Remove ${device.titleText} (${device.teamKey.take(8)}) belonging to $name from ${team.titleText}? They will lose access to this circle.", true))
+                            "Remove ${device.titleText} belonging to $name from ${team.titleText}? They will lose access to this circle.", true))
                     }, enabled = enabled) { Text("Revoke device", color = MaterialTheme.colorScheme.error) }
                 }
             }

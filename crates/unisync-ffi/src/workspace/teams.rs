@@ -212,6 +212,7 @@ fn prompt(p: &TeamNearbyJoinPrompt) -> Value {
         .collect();
     json!({
         "id":p.request_id.to_string(), "teamId":p.team_circle_id.to_hex(), "incoming":p.incoming,
+        "peerDeviceId":p.peer_device_id.to_hex(),
         "name":p.display_name, "device":p.device_name, "platform":p.platform.display_name(),
         "code":p.verification_code, "tiles":tiles
     })
@@ -358,7 +359,8 @@ pub(crate) async fn handle(
         if !engine.pending_team_nearby_joins().iter().any(|p| !p.incoming && p.request_id == rid) {
             return Err("This join request has ended.".into());
         }
-        engine.respond_team_nearby_join(rid, false).map_err(failure)?;
+        engine.respond_team_nearby_join(rid, false)
+            .map_err(|_| "This request has already ended. Check your circles.")?;
         return Ok(json!({}));
     }
     if op == "respond" && args.get("chooseCircle").and_then(Value::as_bool) == Some(true) {
@@ -378,7 +380,8 @@ pub(crate) async fn handle(
             if selected != request.team_circle_id {
                 return Err(INVALID.into());
             }
-            let name = string(&args, "newCircleName")?.to_owned();
+            let name = validate_team_name(string(&args, "newCircleName")?)
+                .map_err(|_| "Choose a shorter circle name without line breaks.")?;
             engine.create_circle_for_team_join(rid, name).await.map_err(failure)?
         } else {
             engine.approve_team_join_in(rid, selected).await.map_err(failure)?
@@ -424,8 +427,17 @@ pub(crate) async fn handle(
             .filter(|r| !room_addresses(local, &r.endpoints).is_empty())
             .collect();
         if op == "state" {
+            let nearby = engine.nearby_team_hosts().into_iter().map(|p| json!({
+                "id": p.device_id.to_hex(), "name": p.device_name,
+                "platform": p.platform.display_name()
+            })).collect::<Vec<_>>();
+            let last_joined = engine.last_joined_team_request()
+                .filter(|(_, tid)| joined(*tid))
+                .map(|(request, tid)| json!({"requestId":request, "teamId":tid.to_hex()}));
             return Ok(json!({
                 "teams":teams.iter().map(|t| directory(t,true)).collect::<Vec<_>>(),
+                "nearbyDevices":nearby,
+                "lastJoinedRequest":last_joined,
                 "rooms":rooms.iter().map(room_view).collect::<Vec<_>>(),
                 "requests":requests.iter().filter(|p| p.team_circle_id == TeamCircleId([0; 16]) || joined(p.team_circle_id) == p.incoming).map(prompt).collect::<Vec<_>>(),
                 "profile":engine.user_identity().display_name
@@ -438,6 +450,18 @@ pub(crate) async fn handle(
             return Err(
                 "A nearby request is already pending. Wait for the host to respond.".into(),
             );
+        }
+        if args.get("deviceId").is_some() {
+            if op != "nearby" || args.get("id").is_some() || args.get("credential").is_some() {
+                return Err(INVALID.into());
+            }
+            let device = DeviceId::from_hex(string(&args, "deviceId")?).map_err(|_| INVALID)?;
+            if !engine.nearby_team_hosts().iter().any(|p| p.device_id == device) {
+                return Err("Device unavailable. Check that both apps are open and nearby.".into());
+            }
+            let p = engine.ask_to_join_team(device).await
+                .map_err(|_| "Couldn’t reach this device. Try again or use a team invite.")?;
+            return Ok(json!({"request":prompt(&p)}));
         }
         let selected = args.get("id").map(|_| team_id(&args)).transpose()?;
         let room = || match selected {
@@ -514,6 +538,7 @@ pub(crate) async fn handle(
             let (rid, approve) = decision(t, &args)?;
             if approve {
                 engine.approve_team_join_in(rid, id).await.map_err(failure)?;
+                return Ok(json!({"id":id.to_hex()}));
             } else {
                 engine.respond_team_nearby_join(rid, false)
                     .map_err(|_| "This join request has ended.")?;
@@ -727,6 +752,9 @@ mod tests {
         let peer = fixture(tmp.path().join("peer"), "Guest fixture").await;
         let choose = TeamCircleId([0; 16]);
         let pending = peer.request_team_nearby_join(choose, Some(host.local_quic_addr())).await.unwrap();
+        let waiting = handle(peer.clone(), "state", json!({})).await.unwrap();
+        assert_eq!(waiting["requests"][0]["peerDeviceId"], host.device_id().to_hex());
+        assert!(waiting["lastJoinedRequest"].is_null());
         let incoming = host.pending_team_nearby_joins().pop().unwrap();
         let mut args = json!({
             "chooseCircle": true, "id": choose.to_hex(), "newCircleName": "Studio",
@@ -744,8 +772,52 @@ mod tests {
         assert_eq!(peer.active_members().len(), 1);
         assert!(handle(host.clone(), "respond", args).await.is_err());
         assert_eq!(host.list_team_circles().unwrap().len(), 1);
+        let late = json!({"requestId":pending.request_id});
+        assert!(handle(peer.clone(), "cancelRequest", late).await.is_err());
+        peer.shutdown();
+        drop(peer);
+        let peer = fixture(tmp.path().join("peer"), "Guest fixture").await;
+        let state = handle(peer.clone(), "state", json!({})).await.unwrap();
+        assert_eq!(state["lastJoinedRequest"], json!({
+            "requestId":pending.request_id, "teamId":team.team_circle_id.to_hex()
+        }));
+        peer.leave_team_circle(team.team_circle_id, false).await.unwrap();
+        let state = handle(peer.clone(), "state", json!({})).await.unwrap();
+        assert!(state["lastJoinedRequest"].is_null());
+        let tid = team.team_circle_id;
+        if host.team_circles_registry().read().unwrap().get(&tid).unwrap().is_active_device(&peer.device_id()) {
+            host.revoke_team_member(tid, peer.user_identity().user_id, Some(peer.device_id()), None).await.unwrap();
+        }
+        let (code, _) = host.rotate_team_join_credentials(tid, 3600).unwrap();
+        peer.join_team_circle_room_code(tid, host.local_quic_addr(), &code).await.unwrap();
+        peer.shutdown();
+        drop(peer);
+        let peer = fixture(tmp.path().join("peer"), "Guest fixture").await;
+        let state = handle(peer.clone(), "state", json!({})).await.unwrap();
+        assert_eq!(state["teams"][0]["id"], tid.to_hex());
+        assert!(state["lastJoinedRequest"].is_null());
         host.shutdown();
         peer.shutdown();
+    }
+
+    #[tokio::test]
+    async fn device_requests_never_fall_back_to_room_or_personal_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = fixture(tmp.path().to_owned(), "Phone").await;
+        let id = engine.device_id().to_hex();
+        for args in [
+            json!({"deviceId":id}),
+            json!({"deviceId":id, "id":TeamCircleId([0;16]).to_hex()}),
+            json!({"deviceId":"missing", "credential":"123456"}),
+        ] {
+            assert!(handle(engine.clone(), "nearby", args).await.is_err());
+        }
+        let state = handle(engine.clone(), "state", json!({})).await.unwrap();
+        assert_eq!(state["nearbyDevices"], json!([]));
+        assert_eq!(state["requests"], json!([]));
+        assert_eq!(state["teams"], json!([]));
+        assert_eq!(engine.active_members().len(), 1);
+        engine.shutdown();
     }
 
     #[tokio::test]
@@ -779,7 +851,8 @@ mod tests {
         });
         assert!(handle(host.clone(), "respond", args.clone()).await.is_err());
         args["code"] = json!(peer_prompt.verification_code);
-        handle(host.clone(), "respond", args.clone()).await.unwrap();
+        let response = handle(host.clone(), "respond", args.clone()).await.unwrap();
+        assert_eq!(response["id"], t.team_circle_id.to_hex());
         assert!(handle(host.clone(), "respond", args).await.is_err());
         let joined = tokio::time::timeout(std::time::Duration::from_secs(6), async {
             loop {

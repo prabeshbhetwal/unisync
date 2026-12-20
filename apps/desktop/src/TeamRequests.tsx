@@ -51,6 +51,13 @@ export function TeamRequestDialog({ request, circles, onDecision, onFailure }: {
       });
       onDecision(approve ? created ?? teamCircleId : undefined);
     } catch {
+      if (!approve) {
+        // A withdrawn request may disappear before Decline reaches the engine.
+        // Only show a retry while that same prompt is still on screen.
+        setError("Couldn’t decline this request. Try again.");
+        onDecision();
+        return;
+      }
       const message = "Couldn’t complete this request. Check the circle and ask them to try again.";
       setError(message);
       onFailure(message);
