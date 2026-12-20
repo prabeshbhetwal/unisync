@@ -75,7 +75,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -2281,13 +2280,15 @@ internal fun QuickShelfContent(
     val engineStatus by UniSyncBridge.status.collectAsStateWithLifecycle()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    val otpConfig by produceState(initialValue = OtpConfig(), bridgeVersion) {
-        value = withContext(Dispatchers.IO) {
+    var otpConfig by remember { mutableStateOf(OtpConfig()) }
+    LaunchedEffect(bridgeVersion) {
+        otpConfig = withContext(Dispatchers.IO) {
             runCatching { UniSyncBridge.getOtpConfig() }.getOrNull() ?: OtpConfig()
         }
     }
-    val downloadPolicy by produceState<ClipboardDownloadPolicy?>(null, bridgeVersion, engineStatus?.deviceId) {
-        value = withContext(Dispatchers.IO) {
+    var downloadPolicy by remember { mutableStateOf<ClipboardDownloadPolicy?>(null) }
+    LaunchedEffect(bridgeVersion, engineStatus?.deviceId) {
+        downloadPolicy = withContext(Dispatchers.IO) {
             runCatching { UniSyncBridge.clipboardDownloadPolicy().effective }.getOrNull()
         }
     }

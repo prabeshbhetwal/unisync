@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,12 +99,18 @@ fun EdgeTimeline(
     )
 
     if (targetAlpha == 0f && alpha == 0f) return
-    val layoutInfo = listState.layoutInfo
-    val totalItems = layoutInfo.totalItemsCount
-    val visibleItems = layoutInfo.visibleItemsInfo.size
-    if (!EdgeTimelineLogic.needed(visibleItems, totalItems)) return
-    val thumbFraction = EdgeTimelineLogic.thumbFraction(visibleItems, totalItems)
-    val offsetFraction = EdgeTimelineLogic.offsetFraction(listState.firstVisibleItemIndex, visibleItems, totalItems)
+    // Layout info changes on every scroll pixel. The thumb only depends on item counts and index.
+    val thumb by remember(listState) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            val visible = layout.visibleItemsInfo.size
+            if (!EdgeTimelineLogic.needed(visible, total)) return@derivedStateOf null
+            EdgeTimelineLogic.thumbFraction(visible, total) to
+                EdgeTimelineLogic.offsetFraction(listState.firstVisibleItemIndex, visible, total)
+        }
+    }
+    val (thumbFraction, offsetFraction) = thumb ?: return
     val alignment = if (side == EdgeTimelineSide.LEFT) Alignment.CenterStart else Alignment.CenterEnd
     Box(
         modifier = modifier

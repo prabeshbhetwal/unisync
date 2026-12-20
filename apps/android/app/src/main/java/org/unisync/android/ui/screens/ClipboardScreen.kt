@@ -38,8 +38,8 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -145,8 +145,9 @@ fun ClipboardScreen(
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmPinned by remember { mutableStateOf<PasteItem?>(null) }
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
-    val policy by produceState<ClipboardDownloadPolicy?>(null, version, status?.deviceId) {
-        value = withContext(Dispatchers.IO) {
+    var policy by remember { mutableStateOf<ClipboardDownloadPolicy?>(null) }
+    LaunchedEffect(version, status?.deviceId) {
+        policy = withContext(Dispatchers.IO) {
             runCatching { UniSyncBridge.clipboardDownloadPolicy().effective }.getOrNull()
         }
     }

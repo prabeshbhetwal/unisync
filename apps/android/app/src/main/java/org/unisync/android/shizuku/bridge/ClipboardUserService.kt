@@ -126,7 +126,9 @@ internal class ClipboardMonitor(
         // delayed notifications, never open the existing image on registration.
         private var previous = manager.primaryClipDescription?.takeIf {
             it.timestamp == 0L && !it.isBlocked() &&
-                (!it.hasMimeType("image/*") || it.classificationStatus == ClipDescription.CLASSIFICATION_NOT_COMPLETE)
+                (!it.hasMimeType("image/*") ||
+                    (Build.VERSION.SDK_INT >= 31 &&
+                        it.classificationStatus == ClipDescription.CLASSIFICATION_NOT_COMPLETE))
         }?.let {
             manager.primaryClip?.let(::selectClip)?.let { item -> computeClipHash(item.clip) }
         }
@@ -175,7 +177,8 @@ internal class ClipboardMonitor(
                     // A new photo can reuse the same URI. When the only event is
                     // completion of classification, prefer skipping a possible replay.
                     if (previous == fingerprint && (selection.image == null ||
-                            source.description.classificationStatus == ClipDescription.CLASSIFICATION_COMPLETE)
+                            (Build.VERSION.SDK_INT >= 31 &&
+                                source.description.classificationStatus == ClipDescription.CLASSIFICATION_COMPLETE))
                     ) return
                 }
                 previous = null
