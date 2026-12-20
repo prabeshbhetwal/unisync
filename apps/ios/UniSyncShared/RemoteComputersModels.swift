@@ -55,6 +55,15 @@ struct ComputerSnapshot: Decodable {
     let incoming_mode: ClipboardDownloadMode?
     let limit_bytes: UInt64?
     let local_only_statuses: [LocalStatus]
+
+    var selectableHotkeyPresets: [String] {
+        granted_scopes.contains("hotkeys") ? available_hotkey_presets : []
+    }
+
+    var selectedHotkeyPreset: String? {
+        guard let hotkey_preset, selectableHotkeyPresets.contains(hotkey_preset) else { return nil }
+        return hotkey_preset
+    }
 }
 
 // An explicit null still means an unknown session. Older hosts omit the field entirely.
@@ -91,7 +100,7 @@ enum ComputerChange {
             action = "set_work_safe"; value = flag
         case .automatic(let flag) where snapshot.auto_sync != nil:
             action = "set_auto_sync"; value = flag
-        case .hotkey(let preset) where snapshot.available_hotkey_presets.contains(preset):
+        case .hotkey(let preset) where snapshot.selectableHotkeyPresets.contains(preset):
             action = "set_hotkey_preset"; value = preset
         case .incoming(let mode, let bytes) where snapshot.incoming_mode != nil:
             let policy = ClipboardDownloadPolicy(mode: mode, limitBytes: bytes).normalized
@@ -115,9 +124,13 @@ struct RemoteComputer: Decodable, Identifiable {
     let device_id, host_name: String
     let platform: ComputerPlatform
     var online, authorized: Bool
-    let last_seen_ms: Int64
+    let last_seen_ms: Int64?
     private(set) var snapshot: ComputerSnapshot?
     var id: String { device_id }
+    var lastSeenDate: Date? {
+        guard let ms = validSnapshot?.last_seen_ms ?? last_seen_ms, ms > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(ms) / 1000)
+    }
     var validSnapshot: ComputerSnapshot? {
         guard snapshot?.host_device_id == id, snapshot?.platform == platform else { return nil }
         return snapshot

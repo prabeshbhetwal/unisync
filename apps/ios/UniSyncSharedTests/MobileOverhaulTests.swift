@@ -268,6 +268,41 @@ final class MobileOverhaulTests: XCTestCase {
         return try JSONDecoder().decode(RemoteComputer.Response.self, from: JSONSerialization.data(withJSONObject: json))
     }
 
+    func testUnknownHostLastSeenDoesNotDiscardOtherComputers() throws {
+        let hosts: [[String: Any]] = [
+            ["device_id":"unseen", "host_name":"New", "platform":"macos", "online":false,
+             "authorized":false, "last_seen_ms":NSNull(), "snapshot":NSNull()],
+            ["device_id":"known", "host_name":"Known", "platform":"windows", "online":false,
+             "authorized":false, "last_seen_ms":12000, "snapshot":NSNull()],
+            ["device_id":"d", "host_name":"Desk", "platform":"linux", "online":true,
+             "authorized":true, "last_seen_ms":NSNull(), "snapshot":snapshot(seen: 34000)]
+        ]
+        let list = try JSONDecoder().decode(RemoteComputer.ListResponse.self,
+            from: JSONSerialization.data(withJSONObject: ["hosts": hosts]))
+        XCTAssertEqual(list.hosts.map(\.id), ["unseen", "known", "d"])
+        XCTAssertEqual(list.hosts.map(\.lastSeenDate), [nil, Date(timeIntervalSince1970: 12), Date(timeIntervalSince1970: 34)])
+        XCTAssertFalse(list.hosts[0].canEdit)
+    }
+
+    func testCustomHotkeysAllowOnlyGrantedAdvertisedReplacements() throws {
+        var data = snapshot(scopes: ["hotkeys"])
+        data["hotkey_preset"] = NSNull()
+        let custom = try host(data)
+        let settings = try XCTUnwrap(custom.validSnapshot)
+        XCTAssertNil(settings.selectedHotkeyPreset)
+        XCTAssertEqual(settings.selectableHotkeyPresets, ["default", "vim"])
+        XCTAssertEqual(ComputerChange.hotkey("vim").arguments(for: custom)?["value"] as? String, "vim")
+        XCTAssertNil(ComputerChange.hotkey("custom").arguments(for: custom))
+        data["hotkey_preset"] = "obsolete"
+        XCTAssertNil(try host(data).validSnapshot?.selectedHotkeyPreset)
+        data["available_hotkey_presets"] = [String]()
+        XCTAssertEqual(try host(data).validSnapshot?.selectableHotkeyPresets, [])
+        let denied = try host(snapshot(scopes: ["startup"]))
+        XCTAssertEqual(denied.validSnapshot?.selectableHotkeyPresets, [])
+        XCTAssertNil(ComputerChange.hotkey("vim").arguments(for: denied))
+        XCTAssertEqual(try host(snapshot()).validSnapshot?.selectedHotkeyPreset, "default")
+    }
+
     func testIncomingPolicyWireBoundaries() throws {
         let computer = try host(snapshot())
         let maxBytes: UInt64 = 9_007_199_254_740_991

@@ -58,9 +58,9 @@ struct RemoteComputersView: View {
                 } else {
                     Label("Online", systemImage: "checkmark.circle")
                 }
-                let seen = host.validSnapshot?.last_seen_ms ?? host.last_seen_ms
-                if seen > 0 {
-                    LabeledContent("Last seen") { Text(Date(timeIntervalSince1970: Double(seen) / 1000), style: .relative) }
+                LabeledContent("Last seen") {
+                    if let seen = host.lastSeenDate { Text(seen, style: .relative) }
+                    else { Text("Unknown") }
                 }
                 if host.platform == .linux, let session = host.validSnapshot?.display_session {
                     LabeledContent("Display session", value: session.label)
@@ -128,10 +128,17 @@ struct RemoteComputersView: View {
         if snapshot.granted_scopes.contains("startup"), let enabled = snapshot.startup_enabled {
             Toggle("Open at login", isOn: binding(enabled, ComputerChange.startup))
         }
-        if snapshot.granted_scopes.contains("hotkeys"), let preset = snapshot.hotkey_preset,
-           !snapshot.available_hotkey_presets.isEmpty {
-            Picker("Hotkeys", selection: binding(preset, ComputerChange.hotkey)) {
-                ForEach(snapshot.available_hotkey_presets, id: \.self) { Text($0).tag($0) }
+        let presets = snapshot.selectableHotkeyPresets
+        if !presets.isEmpty {
+            let selection = Binding<String?>(get: { snapshot.selectedHotkeyPreset }, set: { preset in
+                guard let preset else { return }
+                Task { await request(.hotkey(preset)) }
+            })
+            Picker("Hotkeys", selection: selection) {
+                if snapshot.selectedHotkeyPreset == nil {
+                    Text("Custom or unknown").tag(nil as String?).disabled(true)
+                }
+                ForEach(presets, id: \.self) { Text($0).tag(Optional($0)) }
             }
         }
         if snapshot.granted_scopes.contains("work_safe"), let safe = snapshot.work_safe {
