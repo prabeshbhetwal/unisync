@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-21
+
+### Added
+- Control a paired computer from your phone. On the computer, open **Settings → Devices & Transfers → Trusted Phone Controls** to choose what each phone can change. Access starts off and you can revoke it at any time.
+- Open **Paired computers** on your phone to adjust startup, keyboard shortcuts, Work Safe and clipboard sync where permitted. Offline computers show their last known settings. Changes require a live connection.
+- Share from Android or iOS to your clipboard, your own devices or several Teams at once. Review recipients and see the result for each Team. A private clipboard description stays separate from the message you send.
+
+### Changed
+- Find older clips with the timeline along the edge of the screen. Open **Quick Shelf** from the mobile dock to reach pinned clips and Team Inbox. On Android, you can also open Copied Stack here.
+
+### Fixed
+- Android shares keep all captured text and links in order and report partial deliveries. Pinned verification codes stay out of Quick Shelf previews.
+- On iOS, computers with no connection history stay visible. You can choose a shortcut preset even when the computer uses custom bindings.
+
 ## [0.11.2] - 2026-12-20
 
 ### Changed
