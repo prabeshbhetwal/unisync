@@ -311,9 +311,7 @@ pub(crate) fn run_auto_sync_worker<F>(
                     break;
                 }
                 let current_latest = latest_seq.load(Ordering::Acquire);
-                if cancelled.load(Ordering::Acquire)
-                    || ticket_seq < current_latest
-                {
+                if cancelled.load(Ordering::Acquire) || ticket_seq < current_latest {
                     let _ = reply.send(Err(AutoSyncError::StaleSequence {
                         requested_seq: ticket_seq,
                         latest_seq: current_latest.max(ticket_seq),

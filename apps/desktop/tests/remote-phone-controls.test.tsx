@@ -376,6 +376,26 @@ describe("RemotePhoneControlsCard pure helpers", () => {
     expect(state.grants).toEqual([]);
     expect(state.eligible_peers).toEqual([]);
   });
+
+  test("a built browser preview works while packaged app origins require a native bridge", async () => {
+    clearMocks();
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    const previousProd = process.env.PROD;
+    process.env.PROD = "true";
+    try {
+      win.happyDOM.setURL("http://localhost:4173/");
+      expect((await api.listRemoteControlGrants()).grants).toEqual([]);
+      for (const url of ["tauri://localhost/", "http://tauri.localhost/", "https://tauri.localhost/"]) {
+        win.happyDOM.setURL(url);
+        await expect(api.listRemoteControlGrants()).rejects.toThrow();
+        await expect(api.setRemoteControlGrant("phone", ["startup"], "Phone")).rejects.toThrow();
+        await expect(api.revokeRemoteControlGrant("phone")).rejects.toThrow();
+      }
+    } finally {
+      if (previousProd === undefined) delete process.env.PROD;
+      else process.env.PROD = previousProd;
+    }
+  });
 });
 
 describe("Trusted Phone Controls (Opt-In) UI", () => {

@@ -581,8 +581,13 @@ function listenWithFallback<T>(
 }
 
 function isTauriRuntime(): boolean {
-  // An incomplete native bridge must never simulate a successful permission change.
-  return isTauri() || (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window);
+  if (isTauri()) return true;
+  if (typeof window === "undefined") return false;
+  // A packaged app must fail closed even when its bridge is missing. A browser
+  // running vite preview serves the same production bundle on a different origin.
+  return "__TAURI_INTERNALS__" in window ||
+    window.location.protocol === "tauri:" ||
+    window.location.hostname === "tauri.localhost";
 }
 
 /**
@@ -596,7 +601,7 @@ async function invokeWithFallback<T>(
   args: Record<string, unknown> | undefined,
   fallback: () => T | Promise<T>,
 ): Promise<T> {
-  if (!import.meta.env.PROD && !isTauriRuntime()) {
+  if (!isTauriRuntime()) {
     return await fallback();
   }
   return await invoke<T>(command, args);
