@@ -13,7 +13,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.unisync.android.nativebridge.PeerInfo
 import org.robolectric.annotation.Config
+import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.ui.screens.MultiTeamSubmission
 import org.unisync.android.ui.screens.ShareDestination
@@ -449,11 +452,67 @@ class ShareSheetLogicTest {
     }
 
     @Test
+    fun `multi-item share keeps capture order and tickets across Teams and Circle despite a missed ack`() = runBlocking {
+        fun response(id: String, suppressed: Boolean = false, ticket: String = "ticket-$id") = JSONObject().put("ok", true)
+            .put("data", JSONObject().put("id", id).put("primary_type", "Text")
+                .put("capture_ticket", ticket).put("suppressed", suppressed))
+        val batch = checkNotNull(ClipboardCapture.engineResult(listOf(
+            response("b", ticket = "expired"), response("hidden", suppressed = true), response("a"), response("b")
+        ), recordShare = true).details)
+        val request = ShareSheetLogic.buildSendMultiTeamRequest(
+            mapOf(teamAId to TeamShareSelection(allMembers = true)), batch.itemIds,
+            mapOf("b" to "v1", "a" to "v2"), "", 0
+        )
+        assertEquals(JSONArray(listOf("b", "a")).toString(), request.getJSONArray("item_ids").toString())
+
+        val calls = mutableListOf<String>()
+        val repository = ShareSheetRepository(WorkspaceTransport { operation, args ->
+            val id = args.getString("item_id")
+            when (operation) {
+                "share.setMetadata" -> {
+                    calls += "$id:" + args.getString("ticket")
+                    JSONObject().put("updated", true)
+                }
+                "workspace.sync" -> {
+                    calls += "$id:" + args.getString("device_id")
+                    JSONObject().put("acknowledged", calls.size != 3)
+                }
+                else -> error("Unexpected operation")
+            }
+        })
+        val peers = listOf("one", "two").map { PeerInfo(it, it, "Android", false, true, null) }
+        val result = repository.sendCircle(RuntimeEnvironment.getApplication(), batch, peers, "note")
+        assertEquals(listOf("b:ticket-b", "a:ticket-a", "b:one", "a:one", "b:two", "a:two"), calls)
+        assertEquals("Confirmed 3 of 4 clip deliveries", result)
+    }
+
+    @Test
+    fun `generic share never submits a partial batch or a later OTP`() {
+        fun capture(second: JSONObject) = ClipboardCapture.engineResult(
+            listOf(
+                JSONObject().put("ok", true).put("data", JSONObject().put("id", "first")),
+                JSONObject().put("ok", true).put("data", second)
+            ),
+            recordShare = true
+        )
+        for (badId in listOf(null, JSONObject.NULL, " ", "null", 123)) {
+            val malformed = capture(JSONObject().put("id", badId))
+            assertEquals(CaptureResult.FAILED, malformed.result)
+            assertNull(malformed.details)
+        }
+        val suppressed = capture(JSONObject().put("suppressed", true))
+        assertEquals(listOf("first"), suppressed.details?.itemIds)
+        val otp = capture(JSONObject().put("id", "second").put("otp_info", JSONObject().put("code", "654321")))
+        assertEquals(CaptureResult.CAPTURED, otp.result)
+        assertNull(otp.details)
+    }
+
+    @Test
     fun `capture details keep their own attachment and ignore null tickets`() {
-        fun details(id: String, ticket: Any) = ClipboardCapture.extractShareDetails(listOf(
+        fun details(id: String, ticket: Any) = ClipboardCapture.engineResult(listOf(
             JSONObject().put("ok", true).put("data", JSONObject()
                 .put("id", id).put("primary_type", "Image").put("capture_ticket", ticket))
-        ))
+        ), recordShare = true).details?.records?.single()
         val first = checkNotNull(details("item-a", "ticket-a"))
         val second = checkNotNull(details("item-b", "ticket-b"))
         assertEquals("item-a", first.item.id)

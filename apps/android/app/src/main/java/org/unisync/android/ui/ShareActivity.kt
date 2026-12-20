@@ -40,7 +40,7 @@ import org.unisync.android.R
 import org.unisync.android.clipboard.CapturePayload
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
-import org.unisync.android.clipboard.ShareCaptureDetails
+import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.sharePayload
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
@@ -86,10 +86,9 @@ class ShareActivity : ComponentActivity() {
                     current == null -> ShareProgressSheet(onDismiss = { finish() })
                     current.result == CaptureResult.CAPTURED && current.details != null -> {
                         ShareBottomSheet(
-                            title = current.title,
+                            title = if (current.details.records.size > 1) "${current.details.records.size} shared items" else current.title,
                             preview = current.preview,
-                            item = current.details.item,
-                            captureTicket = current.details.ticket,
+                            batch = current.details,
                             peers = status?.peers.orEmpty(),
                             repository = repository,
                             onDone = { message ->
@@ -139,7 +138,7 @@ private fun ShareProgressSheet(onDismiss: () -> Unit) {
 
 internal data class ShareCaptureOutcome(
     val result: CaptureResult,
-    val details: ShareCaptureDetails?,
+    val details: ShareBatch?,
     val title: String,
     val preview: String
 )

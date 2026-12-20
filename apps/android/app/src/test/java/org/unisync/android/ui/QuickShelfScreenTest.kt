@@ -921,6 +921,19 @@ class QuickShelfScreenTest {
             .put("prefs", prefs)
     }
 
+    @Test
+    fun `generic pinned previews exclude verification codes while retaining ordinary pins`() {
+        val otp = QuickShelfCodec.parseShelfClip(sampleClipJson(
+            CLIP_OTP, DEV_SELF, "My Phone", previewText = "123456", isPinned = true, includeOtp = true
+        )).pasteItem
+        val text = QuickShelfCodec.parseShelfClip(sampleClipJson(
+            CLIP_WORK_TEXT, DEV_SELF, "My Phone", isPinned = true
+        )).pasteItem
+        assertTrue(otp.isOtp)
+        assertEquals(listOf(text), quickShelfPreviews(listOf(otp, text)))
+        assertTrue(quickShelfPreviews(listOf(otp)).isEmpty())
+    }
+
     private fun sampleClipJson(
         id: String,
         originDeviceId: String,

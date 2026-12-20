@@ -219,7 +219,15 @@ internal fun Intent.sharePayload(): CapturePayload {
 
 /** The record and its ticket always belong to the same capture request. */
 internal data class ShareCaptureDetails(val item: PasteItem, val ticket: String?)
-internal data class CaptureOutcome(val result: CaptureResult, val details: ShareCaptureDetails? = null)
+
+internal class ShareBatch(val records: List<ShareCaptureDetails>) {
+    init { require(records.isNotEmpty()) }
+
+    val itemIds = records.map { it.item.id }
+    val editable = records.all { it.ticket != null }
+}
+
+internal data class CaptureOutcome(val result: CaptureResult, val details: ShareBatch? = null)
 
 internal object ClipboardCapture {
     private val captureLock = Mutex()
@@ -494,27 +502,35 @@ internal object ClipboardCapture {
         return LocalAttachment(file, mime)
     }
 
-    private fun engineResult(results: List<JSONObject>, recordShare: Boolean): CaptureOutcome {
+    internal fun engineResult(results: List<JSONObject>, recordShare: Boolean): CaptureOutcome {
         val result = when {
             results.any { !it.optBoolean("ok") } -> CaptureResult.FAILED
             results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
             else -> CaptureResult.CAPTURED
         }
-        val details = if (recordShare && result == CaptureResult.CAPTURED) extractShareDetails(results) else null
-        return CaptureOutcome(result, details)
+        if (!recordShare || result != CaptureResult.CAPTURED) return CaptureOutcome(result)
+        val records = extractShareDetails(results) ?: return CaptureOutcome(CaptureResult.FAILED)
+        // An OTP requires its own explicit action. Keep the batch local instead of forwarding a subset.
+        if (results.size > 1 && records.any { it.item.isOtp }) {
+            return CaptureOutcome(CaptureResult.CAPTURED)
+        }
+        // Issuing a new ticket invalidates the prior one for that ID. Keep the
+        // first position in the share but use the latest record and ticket.
+        return CaptureOutcome(result, ShareBatch(records.associateBy { it.item.id }.values.toList()))
     }
 
-    /** Pulls the captured item id + capture ticket out of the first successful capture response. */
-    internal fun extractShareDetails(results: List<JSONObject>): ShareCaptureDetails? {
-        for (response in results) {
-            val data = response.optJSONObject("data") ?: continue
-            if (!response.optBoolean("ok") || data.optBoolean("suppressed")) continue
+    private fun extractShareDetails(results: List<JSONObject>): List<ShareCaptureDetails>? {
+        val records = results.mapNotNull { response ->
+            if (!response.optBoolean("ok")) return null
+            val data = response.optJSONObject("data") ?: return null
+            if (data.optBoolean("suppressed")) return@mapNotNull null
+            val id = data.opt("id") as? String ?: return null
+            if (id.isBlank() || id == "null") return null
             val item = UniSyncBridge.parsePasteItem(data)
-            if (item.id.isBlank() || item.id == "null") continue
             val ticket = (data.opt("capture_ticket") as? String)?.takeIf { it.isNotBlank() && it != "null" }
-            return ShareCaptureDetails(item, ticket)
+            ShareCaptureDetails(item, ticket)
         }
-        return null
+        return records.takeIf { it.isNotEmpty() }
     }
 }
 

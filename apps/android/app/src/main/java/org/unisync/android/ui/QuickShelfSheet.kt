@@ -32,6 +32,10 @@ import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
+// OTP copy and reveal require the dedicated card's privacy controls.
+internal fun quickShelfPreviews(pinnedItems: List<PasteItem>): List<PasteItem> =
+    pinnedItems.filterNot { it.isOtp }
+
 /**
  * PRO-86 Wave 2 — pull-up Quick Shelf, opened from the floating dock handle.
  * Pinned clips up top, then Copied Stack, Team Inbox and the Spaces switcher,
@@ -66,12 +70,13 @@ internal fun QuickShelfSheet(
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary
             )
-            if (pinnedItems.isNotEmpty()) {
+            val previews = quickShelfPreviews(pinnedItems)
+            if (previews.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(vertical = 2.dp)
                 ) {
-                    items(pinnedItems, key = { it.id }) { item ->
+                    items(previews, key = { it.id }) { item ->
                         UniSyncCard(
                             modifier = Modifier.width(180.dp).height(72.dp),
                             contentPadding = PaddingValues(10.dp),

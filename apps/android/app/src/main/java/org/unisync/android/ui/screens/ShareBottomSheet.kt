@@ -50,7 +50,7 @@ import org.json.JSONObject
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.offerToRecipients
-import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
@@ -103,13 +103,13 @@ internal class ShareSheetRepository(
 
     suspend fun sendCircle(
         context: Context,
-        item: PasteItem,
-        ticket: String?,
+        batch: ShareBatch,
         targets: List<PeerInfo>,
         note: String
     ): String = withContext(Dispatchers.IO) {
         require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
-        if (item.isAttachment) {
+        val item = batch.records.singleOrNull()?.item
+        if (item?.isAttachment == true) {
             // Capture may already have deleted the provider copy. Resolve both entry points
             // from the scoped record, then keep transfer-owned copies until Rust finishes.
             val files = ClipboardFiles.get(context, item)
@@ -119,31 +119,37 @@ internal class ShareSheetRepository(
                 SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
                 error("Could not prepare every attachment. Nothing was sent.")
             }
-            val batch = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
+            val offers = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
             SendStageManager.refreshTransfers(context)
-            check(batch.started > 0 || batch.unconfirmed > 0) { "Could not start the transfer" }
+            check(offers.started > 0 || offers.unconfirmed > 0) { "Could not start the transfer" }
             return@withContext buildList {
-                if (batch.started > 0) add("Started sending to ${batch.started} of ${targets.size} devices")
-                if (batch.unconfirmed > 0) add("Check recent transfers before retrying")
+                if (offers.started > 0) add("Started sending to ${offers.started} of ${targets.size} devices")
+                if (offers.unconfirmed > 0) add("Check recent transfers before retrying")
             }.joinToString(". ")
         }
 
         // workspace.sync carries no note. Only a fresh capture can save an explicit local note.
-        if (ticket != null && note.isNotBlank()) {
-            check(setMetadata(item.id, ticket, note)) { "Could not save the local note" }
+        if (batch.editable && note.isNotBlank()) {
+            for ((clip, ticket) in batch.records) {
+                check(setMetadata(clip.id, checkNotNull(ticket), note)) { "Could not save the local note" }
+            }
         }
         var sent = 0
         for (peer in targets) {
-            try {
-                if (sendToDevice(item.id, peer.deviceId)) sent++
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Continue to the next selected device and account for failures in the summary.
+            for (id in batch.itemIds) {
+                try {
+                    if (sendToDevice(id, peer.deviceId)) sent++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Continue with the remaining clips and devices.
+                }
             }
         }
         check(sent > 0) { "No device acknowledged the clip" }
-        if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
+        if (batch.itemIds.size > 1) {
+            "Confirmed $sent of ${batch.itemIds.size * targets.size} clip deliveries"
+        } else if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
     }
 
     suspend fun sendMultiTeam(
@@ -180,18 +186,17 @@ internal class ShareSheetRepository(
 internal fun ShareBottomSheet(
     title: String,
     preview: String,
-    item: PasteItem,
-    captureTicket: String?,
+    batch: ShareBatch,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
     onDone: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val payloadKey = item.id to captureTicket
+    val payloadKey = batch.records.map { it.item.id to it.ticket }
     val state = remember(payloadKey) { ShareDraftState() }
     key(payloadKey) {
-        SharePayload(title, preview, item, captureTicket, peers, repository, onDone, onDismiss, modifier, state)
+        SharePayload(title, preview, batch, peers, repository, onDone, onDismiss, modifier, state)
     }
 }
 
@@ -200,8 +205,7 @@ internal fun ShareBottomSheet(
 private fun SharePayload(
     title: String,
     preview: String,
-    item: PasteItem,
-    captureTicket: String?,
+    batch: ShareBatch,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
     onDone: (String) -> Unit,
@@ -216,8 +220,9 @@ private fun SharePayload(
     val session = remember(repository, state) { TeamShareSession(scope, repository, state) { done(it) } }
     var existingDescription by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(item.id) {
-        if (captureTicket == null) {
+    val item = batch.records.singleOrNull()?.item
+    LaunchedEffect(item?.id) {
+        if (item != null && !batch.editable) {
             existingDescription = runCatching { repository.existingDescription(item.id) }.getOrNull()
         }
     }
@@ -297,17 +302,19 @@ private fun SharePayload(
             when (state.destination) {
                 ShareDestination.CLIPBOARD -> ClipboardDestination(
                     state = state,
-                    captureTicket = captureTicket,
+                    editable = batch.editable,
                     existingDescription = existingDescription,
                     busy = state.busy,
                     onSave = {
-                        val ticket = captureTicket ?: return@ClipboardDestination
                         send {
-                            check(repository.setMetadata(item.id, ticket, state.clipboardDescription)) {
-                                "Could not save the clipboard description"
-                            }
                             val tags = state.tags()
-                            if (tags.isNotEmpty()) check(repository.tag(item.id, ticket, tags)) { "Could not save tags" }
+                            for ((clip, ticket) in batch.records) {
+                                checkNotNull(ticket)
+                                check(repository.setMetadata(clip.id, ticket, state.clipboardDescription)) {
+                                    "Could not save the clipboard description"
+                                }
+                                if (tags.isNotEmpty()) check(repository.tag(clip.id, ticket, tags)) { "Could not save tags" }
+                            }
                             "Saved to clipboard"
                         }
                     }
@@ -317,16 +324,16 @@ private fun SharePayload(
                     state = state,
                     peers = peers.filterNot { it.isSelf },
                     busy = state.busy,
-                    attachment = item.isAttachment,
-                    canSaveLocalNote = captureTicket != null,
+                    attachment = item?.isAttachment == true,
+                    canSaveLocalNote = batch.editable,
                     onSend = { targets ->
-                        send { repository.sendCircle(context, item, captureTicket, targets, state.circleNote) }
+                        send { repository.sendCircle(context, batch, targets, state.circleNote) }
                     }
                 )
 
                 ShareDestination.TEAMS -> TeamsDestination(
                     state = state,
-                    itemIds = listOf(item.id),
+                    itemIds = batch.itemIds,
                     repository = repository,
                     session = session
                 )
@@ -338,13 +345,12 @@ private fun SharePayload(
 @Composable
 private fun ClipboardDestination(
     state: ShareDraftState,
-    captureTicket: String?,
+    editable: Boolean,
     existingDescription: String?,
     busy: Boolean,
     onSave: () -> Unit
 ) {
     val colors = LocalUniSyncColors.current
-    val editable = captureTicket != null
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedTextField(
             value = state.tagsText,

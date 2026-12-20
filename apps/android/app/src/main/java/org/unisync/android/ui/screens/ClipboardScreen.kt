@@ -60,6 +60,8 @@ import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
+import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.ShareCaptureDetails
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.ClipCard
@@ -548,8 +550,7 @@ fun ClipboardScreen(
             title = maskedCode ?: item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
                 ?: item.fileName?.takeIf { it.isNotBlank() } ?: "Clip",
             preview = maskedCode ?: item.previewText,
-            item = item,
-            captureTicket = null,
+            batch = ShareBatch(listOf(ShareCaptureDetails(item, null))),
             peers = peers,
             repository = remember { ShareSheetRepository() },
             onDone = { message ->
