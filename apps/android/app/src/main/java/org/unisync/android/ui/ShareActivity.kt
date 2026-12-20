@@ -6,46 +6,105 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.R
+import org.unisync.android.clipboard.CapturePayload
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.ShareCaptureDetails
 import org.unisync.android.clipboard.sharePayload
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.screens.ShareBottomSheet
+import org.unisync.android.ui.screens.ShareSheetRepository
+import org.unisync.android.ui.theme.UniSyncTheme
+import org.unisync.android.ui.theme.rememberUniSyncPrefsState
 
 private const val LARGE_SHARE_THRESHOLD_BYTES = 1_048_576L // 1 MiB
 private const val SHARE_PROGRESS_NOTIFICATION_ID = 14135
 
-/** Keep the transient activity alive until its share URI grants have been used. */
+/**
+ * PRO-86 Wave 2 — compact bottom share sheet ingress.
+ *
+ * The activity is a translucent bottom-sheet host that rises over the source app. Tapping
+ * outside or swiping down dismisses cleanly back to the source app. After the capture lands,
+ * the same [ShareBottomSheet] component used for in-app sharing offers Clipboard, Circle and
+ * Teams destinations.
+ */
 class ShareActivity : ComponentActivity() {
     private val model by viewModels<ShareCaptureModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-        window.attributes = window.attributes.apply { alpha = 0f }
-        window.setWindowAnimations(0)
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) {
             finish()
             return
         }
-        lifecycleScope.launch {
-            val result = model.result.filterNotNull().first()
-            Toast.makeText(applicationContext, result.message, Toast.LENGTH_SHORT).show()
-            finish()
+        setContent {
+            val prefs = rememberUniSyncPrefsState()
+            UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
+                val outcome by model.outcome.collectAsState()
+                val status by UniSyncBridge.status.collectAsState()
+                val repository = remember { ShareSheetRepository() }
+
+                LaunchedEffect(outcome) {
+                    if (outcome?.result != CaptureResult.CAPTURED) return@LaunchedEffect
+                    withContext(Dispatchers.IO) { runCatching { UniSyncBridge.getStatus() } }
+                }
+
+                val current = outcome
+                when {
+                    current == null -> ShareProgressSheet(onDismiss = { finish() })
+                    current.result == CaptureResult.CAPTURED && current.details != null -> {
+                        ShareBottomSheet(
+                            title = current.title,
+                            preview = current.preview,
+                            item = current.details.item,
+                            captureTicket = current.details.ticket,
+                            peers = status?.peers.orEmpty(),
+                            repository = repository,
+                            onDone = { message ->
+                                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+                                finish()
+                            },
+                            onDismiss = { finish() }
+                        )
+                    }
+                    else -> LaunchedEffect(current) {
+                        Toast.makeText(applicationContext, current.result.message, Toast.LENGTH_SHORT).show()
+                        finish()
+                    }
+                }
+            }
         }
     }
 
@@ -55,8 +114,38 @@ class ShareActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ShareProgressSheet(onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 40.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+            Text(
+                "Adding to UniSync…",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+internal data class ShareCaptureOutcome(
+    val result: CaptureResult,
+    val details: ShareCaptureDetails?,
+    val title: String,
+    val preview: String
+)
+
 internal class ShareCaptureModel : ViewModel() {
-    val result = MutableStateFlow<CaptureResult?>(null)
+    val outcome = MutableStateFlow<ShareCaptureOutcome?>(null)
     private var started = false
 
     fun submit(context: Context, intent: Intent) {
@@ -65,19 +154,20 @@ internal class ShareCaptureModel : ViewModel() {
         viewModelScope.launch {
             val payload = runCatching { intent.sharePayload() }.getOrNull()
             if (payload == null) {
-                result.value = CaptureResult.FAILED
+                outcome.value = ShareCaptureOutcome(CaptureResult.FAILED, null, "", "")
                 return@launch
             }
+            val (title, preview) = withContext(Dispatchers.IO) { describePayload(context, payload) }
             if (payload.sensitive) {
-                result.value = CaptureResult.SKIPPED
+                outcome.value = ShareCaptureOutcome(CaptureResult.SKIPPED, null, title, preview)
                 return@launch
             }
             if (payload.attachments.isEmpty() && payload.text.isEmpty()) {
-                result.value = CaptureResult.EMPTY
+                outcome.value = ShareCaptureOutcome(CaptureResult.EMPTY, null, title, preview)
                 return@launch
             }
             if (!UniSyncForegroundService.start(context)) {
-                result.value = CaptureResult.UNAVAILABLE
+                outcome.value = ShareCaptureOutcome(CaptureResult.UNAVAILABLE, null, title, preview)
                 return@launch
             }
 
@@ -86,20 +176,41 @@ internal class ShareCaptureModel : ViewModel() {
             } else {
                 0L
             }
-            val showProgress = totalBytes > LARGE_SHARE_THRESHOLD_BYTES
-            if (showProgress) {
-                Toast.makeText(context, "Adding ${payload.attachments.size} file(s) to UniSync…", Toast.LENGTH_SHORT).show()
+            if (totalBytes > LARGE_SHARE_THRESHOLD_BYTES) {
                 showShareProgressNotification(context, payload.attachments.size)
             }
             try {
-                result.value = ClipboardCapture.capture(context, payload, "Android Share")
+                val (result, details) = ClipboardCapture.captureForShare(context, payload)
+                outcome.value = ShareCaptureOutcome(result, details, title, preview)
             } finally {
-                if (showProgress) {
-                    cancelShareProgressNotification(context)
-                }
+                cancelShareProgressNotification(context)
             }
         }
     }
+
+    /** Automatic title + preview for the shared content (no manual naming step). */
+    private fun describePayload(context: Context, payload: CapturePayload): Pair<String, String> {
+        val text = payload.text.firstOrNull()?.text?.takeIf { it.isNotBlank() }
+        if (text != null) {
+            val title = text.lineSequence().firstOrNull()?.trim()?.take(80)?.ifBlank { null }
+                ?: "Shared text"
+            return title to text.take(280)
+        }
+        val names = payload.attachments.map { displayName(context, it) }
+        val title = when (names.size) {
+            0 -> "Shared content"
+            1 -> names.first()
+            else -> "${names.size} files"
+        }
+        return title to names.take(3).joinToString(", ")
+    }
+
+    private fun displayName(context: Context, uri: Uri): String =
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment ?: "Attachment"
 
     private fun estimateAttachmentBytes(context: Context, uris: List<Uri>): Long {
         var total = 0L

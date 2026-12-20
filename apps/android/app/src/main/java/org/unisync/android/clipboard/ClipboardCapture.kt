@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -55,7 +56,7 @@ internal const val OWN_CLIP_EXTRA = "org.unisync.android.clipboard.OWN_CLIP"
 internal const val MAX_IMAGE_BYTES = 16L * 1024 * 1024
 
 internal fun clipboardManager(context: Context): ClipboardManager =
-    context.getSystemService(ClipboardManager::class.java)
+    checkNotNull(context.getSystemService(ClipboardManager::class.java)) { "Clipboard service unavailable" }
 
 internal fun ClipDescription.shouldSkipCapture(): Boolean =
     extras?.run { getBoolean(OWN_CLIP_EXTRA) || getBoolean(SENSITIVE_EXTRA) } == true
@@ -216,6 +217,10 @@ internal fun Intent.sharePayload(): CapturePayload {
     return payload.copy(fromShare = true, sensitive = payload.sensitive || shouldSkipCapture())
 }
 
+/** The record and its ticket always belong to the same capture request. */
+internal data class ShareCaptureDetails(val item: PasteItem, val ticket: String?)
+internal data class CaptureOutcome(val result: CaptureResult, val details: ShareCaptureDetails? = null)
+
 internal object ClipboardCapture {
     private val captureLock = Mutex()
     private val capturedRevisions = LruCache<Long, Unit>(32)
@@ -311,42 +316,60 @@ internal object ClipboardCapture {
         preparedImage: LocalAttachment?,
         imageHash: String?,
         canCapture: () -> Boolean
-    ): CaptureResult =
+    ): CaptureResult = captureOutcome(context, payload, source, preparedImage, imageHash, canCapture).result
+
+    suspend fun captureForShare(context: Context, payload: CapturePayload): CaptureOutcome =
+        captureOutcome(context, payload, "Android Share", null, null) { true }
+
+    private suspend fun captureOutcome(
+        context: Context,
+        payload: CapturePayload,
+        source: String,
+        preparedImage: LocalAttachment?,
+        imageHash: String?,
+        canCapture: () -> Boolean
+    ): CaptureOutcome =
         withContext(Dispatchers.IO) {
-            if (payload.sensitive) return@withContext CaptureResult.SKIPPED
-            if (payload.attachments.isEmpty() && payload.text.isEmpty()) return@withContext CaptureResult.EMPTY
-            if (!UniSyncForegroundService.awaitEngine()) return@withContext CaptureResult.UNAVAILABLE
+            if (payload.sensitive) return@withContext CaptureOutcome(CaptureResult.SKIPPED)
+            if (payload.attachments.isEmpty() && payload.text.isEmpty()) return@withContext CaptureOutcome(CaptureResult.EMPTY)
+            if (!UniSyncForegroundService.awaitEngine()) return@withContext CaptureOutcome(CaptureResult.UNAVAILABLE)
             captureLock.withLock {
                 // The keyboard or automatic sync setting can change during engine startup.
-                if (!canCapture()) return@withLock CaptureResult.PAUSED
+                if (!canCapture()) return@withLock CaptureOutcome(CaptureResult.PAUSED)
                 // A Share intent is a fresh user action. Some galleries reuse the
                 // same URI for different images, even on timestamp-less devices.
                 if (!payload.fromShare && alreadyCapturedPayload(context, payload, imageHash)) {
-                    return@withLock CaptureResult.ALREADY_CAPTURED
+                    return@withLock CaptureOutcome(CaptureResult.ALREADY_CAPTURED)
                 }
                 var capturedImageHash = imageHash
-                val result = try {
+                val outcome = try {
                     when {
-                        preparedImage != null -> captureImage(preparedImage, source)
+                        preparedImage != null -> captureImage(preparedImage, source, payload.fromShare)
                         payload.attachments.isNotEmpty() -> captureAttachments(context, payload, source, canCapture) {
                             capturedImageHash = it
                         }
-                        else -> engineResult(payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) })
+                        else -> engineResult(
+                            payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) },
+                            recordShare = payload.fromShare
+                        )
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    CaptureResult.FAILED
+                    CaptureOutcome(CaptureResult.FAILED)
                 }
-                if (!payload.fromShare && (result == CaptureResult.CAPTURED || result == CaptureResult.SKIPPED)) {
+                if (!payload.fromShare && (outcome.result == CaptureResult.CAPTURED || outcome.result == CaptureResult.SKIPPED)) {
                     recordCaptured(context, payload.timestamp, payload.contentHash, capturedImageHash)
                 }
-                result
+                outcome
             }
         }
 
-    private fun captureImage(image: LocalAttachment, source: String): CaptureResult =
-        engineResult(listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source)))
+    private fun captureImage(image: LocalAttachment, source: String, recordShare: Boolean): CaptureOutcome =
+        engineResult(
+            listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source)),
+            recordShare = recordShare
+        )
 
     private fun captureAttachments(
         context: Context,
@@ -354,7 +377,7 @@ internal object ClipboardCapture {
         source: String,
         canCapture: () -> Boolean,
         onImageHash: (String) -> Unit
-    ): CaptureResult {
+    ): CaptureOutcome {
         // The engine keeps files above its cache threshold as local references. Stage them in filesDir.
         val root = File(context.filesDir, "clipboard-imports").apply { mkdirs() }
         val stage = Files.createTempDirectory(root.toPath(), "capture-").toFile()
@@ -364,11 +387,11 @@ internal object ClipboardCapture {
             val staged = try {
                 payload.attachments.map { stageAttachment(context, it, payload.advertisedTypes, stage) }
             } catch (_: Exception) {
-                return CaptureResult.UNREADABLE
+                return CaptureOutcome(CaptureResult.UNREADABLE)
             }
             // A slow provider can outlive the user's opt-in. Discard the stage without
             // recording the revision so the user can still share the same image later.
-            if (!canCapture()) return CaptureResult.PAUSED
+            if (!canCapture()) return CaptureOutcome(CaptureResult.PAUSED)
             singleDesktopImage(staged)?.let { image ->
                 if (!payload.fromShare && payload.timestamp == 0L && UniSyncPrefs.shizukuCapture(context)) {
                     val digest = MessageDigest.getInstance("SHA-256")
@@ -381,11 +404,11 @@ internal object ClipboardCapture {
                         }
                     }
                     onImageHash(digest.digest().joinToString("") { "%02x".format(it) })
-                    if (!canCapture()) return CaptureResult.PAUSED
+                    if (!canCapture()) return CaptureOutcome(CaptureResult.PAUSED)
                 }
                 // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
                 // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
-                return captureImage(image, source)
+                return captureImage(image, source, recordShare = payload.fromShare)
             }
             // If JNI fails after committing, let maintenance check the persisted
             // source paths before it removes anything from this stage.
@@ -397,7 +420,7 @@ internal object ClipboardCapture {
             }
             canDiscardStaging = response.optBoolean("ok") &&
                 (paths != null || response.optJSONObject("data")?.optBoolean("suppressed") == true)
-            return engineResult(listOf(response))
+            return engineResult(listOf(response), recordShare = payload.fromShare)
         } finally {
             if (canDiscardStaging) {
                 stage.listFiles()?.filterNot { it.absolutePath in retained }?.forEach { it.delete() }
@@ -471,10 +494,27 @@ internal object ClipboardCapture {
         return LocalAttachment(file, mime)
     }
 
-    private fun engineResult(results: List<JSONObject>): CaptureResult = when {
-        results.any { !it.optBoolean("ok") } -> CaptureResult.FAILED
-        results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
-        else -> CaptureResult.CAPTURED
+    private fun engineResult(results: List<JSONObject>, recordShare: Boolean): CaptureOutcome {
+        val result = when {
+            results.any { !it.optBoolean("ok") } -> CaptureResult.FAILED
+            results.all { it.optJSONObject("data")?.optBoolean("suppressed") == true } -> CaptureResult.SKIPPED
+            else -> CaptureResult.CAPTURED
+        }
+        val details = if (recordShare && result == CaptureResult.CAPTURED) extractShareDetails(results) else null
+        return CaptureOutcome(result, details)
+    }
+
+    /** Pulls the captured item id + capture ticket out of the first successful capture response. */
+    internal fun extractShareDetails(results: List<JSONObject>): ShareCaptureDetails? {
+        for (response in results) {
+            val data = response.optJSONObject("data") ?: continue
+            if (!response.optBoolean("ok") || data.optBoolean("suppressed")) continue
+            val item = UniSyncBridge.parsePasteItem(data)
+            if (item.id.isBlank() || item.id == "null") continue
+            val ticket = (data.opt("capture_ticket") as? String)?.takeIf { it.isNotBlank() && it != "null" }
+            return ShareCaptureDetails(item, ticket)
+        }
+        return null
     }
 }
 
