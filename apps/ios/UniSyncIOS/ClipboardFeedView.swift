@@ -315,7 +315,7 @@ struct ClipboardFeedView: View {
                     } else {
                         InlineStreamRow(
                             item: item,
-                            maskCode: selecting && store.otpConfig.maskByDefault,
+                            maskCode: (selecting && store.otpConfig.maskByDefault) || store.isOtpMasked(item),
                             isExpanded: !selecting && expandedItemID == item.id,
                             selection: store.selected.firstIndex(of: item.id).map { $0 + 1 },
                             receiptState: store.deliveryReceiptState(for: item),
@@ -672,6 +672,7 @@ struct ClipboardFeedView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 2)
             }
+            .accessibilityIdentifier("clipboard.smartViews")
             .onChange(of: store.filter) { _, newValue in
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: USMotion.normalDuration)) {
                     proxy.scrollTo(newValue, anchor: .center)
@@ -1160,6 +1161,7 @@ struct InlineStreamRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("clipboard.row.\(item.type.rawValue).\(item.id.uuidString)")
                 .accessibilityHint(isExpanded ? "Double-tap to collapse inline drawer" : "Double-tap to expand inline preview and actions")
 
                 DeliveryReceiptBadge(
@@ -1799,6 +1801,7 @@ struct MasonryClipTile: View {
                     .clipped()
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("clipboard.row.\(item.type.rawValue).\(item.id.uuidString)")
             .accessibilityLabel("Media, \(item.fileName ?? "Image")")
 
             LinearGradient(

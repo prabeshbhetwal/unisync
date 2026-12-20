@@ -1,5 +1,8 @@
 import SwiftUI
 import UIKit
+#if DEBUG && targetEnvironment(simulator)
+import UniformTypeIdentifiers
+#endif
 
 extension EnvironmentValues {
     @Entry var dockTabIsActive = true
@@ -25,6 +28,9 @@ struct RootTabView: View {
     @State private var workspacePath: [WorkspaceTool] = []
     @State private var incomingPairing: NativeNearbyPairing?
     @State private var alertMessage: String?
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var seededUITestClipboard = false
+    #endif
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
@@ -55,6 +61,11 @@ struct RootTabView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
             keyboardVisible = false
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { seedUITestClipboard() }
+        }
+        #endif
         .sensoryFeedback(.selection, trigger: navigation.tab)
         .sheet(item: $navigation.panel, onDismiss: { workspacePath = [] }) { panel in
             Group {
@@ -230,6 +241,42 @@ struct RootTabView: View {
         }
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    private func seedUITestClipboard() {
+        let environment = ProcessInfo.processInfo.environment
+        guard !seededUITestClipboard,
+              environment["UNISYNC_LOOPBACK_ONLY"] == "1",
+              environment["UNISYNC_DISABLE_MDNS"] == "1",
+              environment["UNISYNC_DISABLE_IROH"] == "1" else { return }
+
+        let item: [String: Any]
+        if let text = environment["UNISYNC_UI_TEST_CLIPBOARD_TEXT"], !text.isEmpty {
+            item = [UTType.utf8PlainText.identifier: text]
+        } else if let text = environment["UNISYNC_UI_TEST_CLIPBOARD_IMAGE_TEXT"], !text.isEmpty {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let size = CGSize(width: 1600, height: 500)
+            let png = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+                UIColor.white.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+                (text as NSString).draw(at: CGPoint(x: 100, y: 100), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 96),
+                    .foregroundColor: UIColor.black,
+                ])
+                // Keep repeated OCR fixtures distinct for clipboard content deduplication.
+                UIColor(hue: .random(in: 0..<1), saturation: 0.8, brightness: 0.8, alpha: 1).setFill()
+                context.fill(CGRect(x: 1584, y: 484, width: 16, height: 16))
+            }
+            item = [UTType.png.identifier: png]
+        } else {
+            return
+        }
+
+        seededUITestClipboard = true
+        UIPasteboard.general.setItems([item], options: [.localOnly: true])
+    }
+    #endif
+
     @ViewBuilder private func destination(_ tab: DockTab) -> some View {
         switch tab {
         case .clips: ClipboardFeedView()
@@ -332,6 +379,7 @@ private struct VerificationCodesView: View {
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 }
             }
+            .accessibilityIdentifier("codes.list")
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", appearance.effectiveScheme(for: scheme)))
