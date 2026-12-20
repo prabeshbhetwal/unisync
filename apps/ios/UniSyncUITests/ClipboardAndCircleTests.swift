@@ -105,20 +105,20 @@ final class ClipboardAndCircleTests: XCTestCase {
         settingsTab.tap()
 
         let enabled = app.switches["settings.otp.enabled"].firstMatch
-        scrollToHittable(enabled, in: app, maxSwipes: 8)
+        scrollToSettingsControl(enabled, in: app)
         if enabled.value as? String != "1" {
             tapSwitchControl(enabled)
             waitForSwitchValue(enabled, expected: "1", timeout: 5)
         }
         let maskSetting = app.switches["settings.otp.maskByDefault"].firstMatch
-        scrollToHittable(maskSetting, in: app)
+        scrollToSettingsControl(maskSetting, in: app)
         let expected = maskByDefault ? "1" : "0"
         if maskSetting.value as? String != expected {
             tapSwitchControl(maskSetting)
             waitForSwitchValue(maskSetting, expected: expected, timeout: 5)
         }
         let testCapture = app.buttons["settings.otp.testCapture"].firstMatch
-        scrollToHittable(testCapture, in: app, maxSwipes: 8)
+        scrollToSettingsControl(testCapture, in: app)
         testCapture.tap()
         XCTAssertTrue(app.navigationBars["Codes"].waitForExistence(timeout: 10))
         let capturedCode = codes.matching(NSPredicate(format: "NOT (identifier IN %@)", previousCodes)).firstMatch
@@ -191,7 +191,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         settingsTab.tap()
 
         let setting = app.switches["settings.automaticClipboardSync"].firstMatch
-        scrollToHittable(setting, in: app)
+        scrollToSettingsControl(setting, in: app)
         if setting.value as? String != "1" {
             tapSwitchControl(setting)
             waitForSwitchValue(setting, expected: "1", timeout: 5)
@@ -212,7 +212,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(relaunchedSettings.waitForExistence(timeout: 10))
         relaunchedSettings.tap()
         let relaunchedSetting = app.switches["settings.automaticClipboardSync"].firstMatch
-        scrollToHittable(relaunchedSetting, in: app)
+        scrollToSettingsControl(relaunchedSetting, in: app)
         waitForSwitchValue(relaunchedSetting, expected: "0", timeout: 5)
 
         let clipboardTab = app.buttons["dock.Clips"]
@@ -226,7 +226,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
 
         relaunchedSettings.tap()
-        scrollToHittable(relaunchedSetting, in: app)
+        scrollToSettingsControl(relaunchedSetting, in: app)
         tapSwitchControl(relaunchedSetting)
         waitForSwitchValue(relaunchedSetting, expected: "1", timeout: 5)
     }
@@ -271,7 +271,8 @@ final class ClipboardAndCircleTests: XCTestCase {
         if !extracted.waitForExistence(timeout: 10) {
             app.swipeUp()
         }
-        XCTAssertTrue(extracted.waitForExistence(timeout: 10))
+        // A cold simulator can still be loading Vision. Require the exact new fixture.
+        XCTAssertTrue(extracted.waitForExistence(timeout: 30))
     }
 
     @MainActor
@@ -406,19 +407,32 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    private func scrollToSettingsControl(
+        _ control: XCUIElement,
+        in app: XCUIApplication,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        scrollToHittable(control, in: app, maxSwipes: 8, file: file, line: line)
+        // XCTest can hit a sliver of a row while its switch is behind the dock or search bar.
+        // Drag inside the list and stop before lifting to avoid flinging past the control.
+        let dock = app.buttons["dock.Settings"]
+        for _ in 0..<3 where control.frame.maxY >= dock.frame.minY {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertLessThan(control.frame.maxY, dock.frame.minY, file: file, line: line)
+        XCTAssertTrue(control.isHittable, file: file, line: line)
+    }
+
+    @MainActor
     private func tapSwitchControl(_ setting: XCUIElement) {
-        let initial = setting.value as? String
         let innerSwitch = setting.switches.firstMatch
         if innerSwitch.exists && innerSwitch.isHittable {
             innerSwitch.tap()
         } else {
             setting.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
-        }
-        if initial != nil, (setting.value as? String) == initial {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
-            if (setting.value as? String) == initial {
-                setting.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-            }
         }
     }
 
