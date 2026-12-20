@@ -1,0 +1,129 @@
+import SwiftUI
+
+/// Both surfaces use exactly the same controls and destination-specific bindings.
+struct ShareDestinationFields: View {
+    @Binding var draft: MultiTeamShareState
+    let peers: [SharedPeerSummary]
+    let teams: [ShareTeam]
+    var canEditDescription = true
+    var teamStatus: String?
+    var reloadTeams: () async -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Destination", selection: $draft.destination) {
+                ForEach(MultiTeamShareState.Destination.allCases, id: \.self) {
+                    Text($0.rawValue).tag($0)
+                }
+            }
+            .pickerStyle(.segmented)
+            switch draft.destination {
+            case .clipboard:
+                TextField("Tags (comma separated)", text: $draft.tagText)
+                    .textInputAutocapitalization(.never)
+                if canEditDescription {
+                    TextField("Description (optional)", text: $draft.clipboardDescription, axis: .vertical)
+                        .lineLimit(1...4)
+                } else {
+                    if !draft.clipboardDescription.isEmpty { Text(draft.clipboardDescription) }
+                    Text("Descriptions can only be edited just after capture.").font(.footnote).foregroundStyle(.secondary)
+                }
+            case .circle:
+                if peers.isEmpty {
+                    Text("Pair a personal device in UniSync first.").foregroundStyle(.secondary)
+                } else {
+                    let all = Set(peers.map(\.id))
+                    Button(draft.devices == all ? "Clear selection" : "Select All") {
+                        draft.devices = draft.devices == all ? [] : all
+                    }
+                    ForEach(peers) { peer in
+                        check(peer.name, selected: draft.devices.contains(peer.id), detail: peer.online ? "Online" : "Offline") {
+                            if !draft.devices.insert(peer.id).inserted { draft.devices.remove(peer.id) }
+                        }
+                    }
+                }
+                TextField("Note (optional)", text: $draft.circleNote, axis: .vertical)
+            case .teams:
+                if let teamStatus {
+                    Text(teamStatus).font(.footnote).foregroundStyle(.secondary)
+                    Button("Refresh teams") { Task { await reloadTeams() } }
+                } else if teams.isEmpty {
+                    Text("No teams yet. Join a team in UniSync.").foregroundStyle(.secondary)
+                }
+                ForEach(teams) { team in
+                    let open = draft.expanded.contains(team.id)
+                    HStack(spacing: 10) {
+                        Button {
+                            draft.toggleWhole(team)
+                        } label: {
+                            Image(systemName: draft.wholeTeams.contains(team.id) ? "checkmark.circle.fill" : "circle")
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Whole team, \(team.name)")
+                        .accessibilityAddTraits(draft.wholeTeams.contains(team.id) ? .isSelected : [])
+                        .disabled(team.recipients.isEmpty)
+                        Button {
+                            if open { draft.expanded.remove(team.id) }
+                            else { draft.expanded.insert(team.id) }
+                        } label: {
+                            HStack {
+                                Text(team.name)
+                                Spacer()
+                                Text("\(draft.selected[team.id]?.count ?? 0)/\(team.recipients.count)")
+                                    .monospacedDigit().foregroundStyle(.secondary)
+                                Image(systemName: open ? "chevron.up" : "chevron.down").font(.caption)
+                            }
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(open ? "Hide members" : "Show members")
+                    }
+                    if open {
+                        ForEach(team.recipients) { member in
+                            check(member.name, selected: draft.selected[team.id]?.contains(member.id) == true) {
+                                draft.toggle(member.id, in: team)
+                            }.padding(.leading, 54)
+                        }
+                    }
+                    Divider()
+                }
+                Text("Recipients · \(draft.recipientCount)    Teams · \(draft.selected.count)")
+                    .font(.subheadline.weight(.medium)).monospacedDigit()
+                TextField("Message (optional)", text: $draft.teamMessage, axis: .vertical)
+                Picker("Undo delay", selection: $draft.undoSeconds) {
+                    ForEach([5, 10, 15], id: \.self) { Text("\($0)s").tag($0) }
+                }
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+    }
+
+    private func check(_ name: String, selected: Bool, detail: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                Text(name).foregroundStyle(.primary)
+                Spacer()
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct ShareProgress: View {
+    @ObservedObject var delivery: MultiTeamDelivery
+    var fallback: String
+    var body: some View {
+        HStack {
+            ProgressView()
+            Text(delivery.progress.isEmpty ? fallback : delivery.progress)
+            Spacer()
+            if delivery.undoAvailable { Button("Undo") { delivery.undo() }.buttonStyle(.bordered) }
+        }
+        .padding()
+    }
+}

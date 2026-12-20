@@ -20,7 +20,10 @@ struct QuickShelfView: View {
     @State private var renameDraft = ""
     @FocusState private var searchFocused: Bool
 
-    init(controller: QuickShelfController? = nil) {
+    @State private var startPinned: Bool
+
+    init(controller: QuickShelfController? = nil, startPinned: Bool = false) {
+        _startPinned = State(initialValue: startPinned)
         let resolved = controller ?? QuickShelfController { operation, args in
             try await MobileWorkspace.request(operation, args)
         }
@@ -100,7 +103,11 @@ struct QuickShelfView: View {
             if hasLoadedContent {
                 do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             }
-            await controller.refreshAll(applyDefaultTab: true)
+            await controller.refreshAll(applyDefaultTab: !startPinned)
+            if startPinned, !Task.isCancelled, store.nativeReady {
+                await controller.selectTab("pinned")
+                startPinned = false
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await controller.refreshAll() } }
@@ -152,7 +159,8 @@ struct QuickShelfView: View {
                 .presentationCornerRadius(28)
         }
         .sheet(item: $shareItem) { item in
-            ClipboardShareView(item: item)
+            NavigationStack { ShareSheetView(ids: [item.id], source: item) }
+                .presentationDetents([.medium, .large])
         }
         .alert(
             "Rename Device Tab",

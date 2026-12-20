@@ -125,7 +125,7 @@ struct PasteDetailSheet: View {
                     Section("Workspace") {
                         SyncClipMenu(itemID: item.id)
                         NavigationLink("Send to Team") {
-                            TeamDispatchView(initialIDs: [item.id.uuidString]).navigationTitle("Send to Team")
+                            ShareSheetView(ids: [item.id], destination: .teams)
                         }
                         NavigationLink("Copied Stack") {
                             CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")

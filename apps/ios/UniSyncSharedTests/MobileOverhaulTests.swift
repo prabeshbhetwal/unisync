@@ -1,0 +1,354 @@
+import XCTest
+
+final class MobileOverhaulTests: XCTestCase {
+    private func team(_ id: String, count: Int = 3) -> ShareTeam {
+        let members = (0..<count).map { ShareTeam.Member(id: "p\($0)", name: "Person \($0)", isSelf: false) }
+        return ShareTeam(id: id, name: id, members: members + [.init(id: "me", name: "Me", isSelf: true)])
+    }
+
+    func testAll64MemberCombinationsWithOverlappingUserIDs() throws {
+        let teams = [team("a"), team("b")]
+        for mask in 0..<64 {
+            var draft = MultiTeamShareState(destination: .teams)
+            for bit in 0..<6 where mask & (1 << bit) != 0 {
+                draft.toggle("p\(bit % 3)", in: teams[bit / 3])
+            }
+            XCTAssertEqual(draft.recipientCount, mask.nonzeroBitCount)
+            let build = { try draft.dispatchArguments(teams: teams, ids: ["i"], versions: ["i": "v"]) }
+            if mask == 0 {
+                XCTAssertThrowsError(try build())
+                continue
+            }
+            let args = try build()
+            XCTAssertTrue(JSONSerialization.isValidJSONObject(args))
+            let targets = try XCTUnwrap(args["team_targets"] as? [[String: Any]])
+            XCTAssertEqual(targets.count, draft.selected.count)
+            for index in 0..<2 {
+                let expected = (0..<3).filter { mask & (1 << (index * 3 + $0)) != 0 }.map { "p\($0)" }
+                let target = targets.first { $0["team_id"] as? String == teams[index].id }
+                XCTAssertEqual(target?["recipient_user_ids"] as? [String] ?? [], expected)
+                XCTAssertNil(target?["all_members"])
+            }
+        }
+    }
+
+    func testMixedWholeAndIndividualTargetsAndToggleOff() throws {
+        let a = team("a"), b = team("b")
+        var draft = MultiTeamShareState(destination: .teams)
+        draft.toggleWhole(a)
+        draft.toggle("p1", in: b)
+        draft.toggle("me", in: b)
+        XCTAssertEqual(draft.recipientCount, 4)
+        let args = try draft.dispatchArguments(teams: [a, b], ids: ["i"], versions: ["i": "r"])
+        let targets = try XCTUnwrap(args["team_targets"] as? [[String: Any]])
+        XCTAssertEqual(targets[0]["all_members"] as? Bool, true)
+        XCTAssertNil(targets[0]["recipient_user_ids"])
+        XCTAssertEqual(targets[1]["recipient_user_ids"] as? [String], ["p1"])
+        draft.toggle("p2", in: a)
+        XCTAssertFalse(draft.wholeTeams.contains(a.id))
+        XCTAssertEqual(draft.selected[a.id], ["p0", "p1"])
+        draft.toggleWhole(b)
+        draft.toggleWhole(b)
+        XCTAssertNil(draft.selected[b.id])
+        XCTAssertEqual(draft.recipientCount, 2)
+    }
+
+    func testRejectUnreviewedMissingOrChangedSelections() {
+        let a = team("a")
+        var draft = MultiTeamShareState(destination: .teams)
+        draft.toggleWhole(a)
+        XCTAssertThrowsError(try draft.dispatchArguments(teams: [a], ids: ["i"], versions: [:]))
+        XCTAssertThrowsError(try draft.dispatchArguments(teams: [a], ids: ["i"], versions: ["i": ""]))
+        XCTAssertThrowsError(try draft.dispatchArguments(teams: [a], ids: ["i", "i"], versions: ["i": "v"]))
+        XCTAssertThrowsError(try draft.dispatchArguments(teams: [team("a", count: 4)], ids: ["i"], versions: ["i": "v"]))
+        XCTAssertThrowsError(try draft.dispatchArguments(teams: [], ids: ["i"], versions: ["i": "v"]))
+        draft.destination = .clipboard
+        XCTAssertThrowsError(try draft.dispatchArguments(teams: [a], ids: ["i"], versions: ["i": "v"]))
+    }
+
+    func testDraftIsolationAndTicketedMetadata() throws {
+        var draft = MultiTeamShareState()
+        draft.clipboardDescription = "personal-only"
+        draft.tagText = "private, docs"
+        draft.destination = .circle
+        draft.circleNote = "device-only"
+        draft.devices = ["mac"]
+        draft.destination = .teams
+        draft.teamMessage = "  project  "
+        draft.undoSeconds = 10
+        draft.toggleWhole(team("a"))
+        let args = try draft.dispatchArguments(teams: [team("a")], ids: ["1","2"], versions: ["1":"r","2":"s"])
+        XCTAssertEqual(Set(args.keys), ["team_targets","item_ids","review_versions","message","undo_delay_secs","shield_policy"])
+        XCTAssertEqual(args["message"] as? String, "project")
+        XCTAssertEqual(args["undo_delay_secs"] as? Int, 10)
+        XCTAssertEqual(args["item_ids"] as? [String], ["1","2"])
+        XCTAssertEqual(args["review_versions"] as? [String:String], ["1":"r","2":"s"])
+        draft.destination = .circle
+        XCTAssertEqual(draft.circleNote, "device-only")
+        draft.destination = .clipboard
+        XCTAssertEqual(draft.tags, ["private", "docs"])
+        let item = UUID(), ticket = UUID()
+        let metadata = draft.metadataArguments(id: item, ticket: ticket)
+        XCTAssertEqual(metadata as? [String: String], [
+            "item_id": item.uuidString, "ticket": ticket.uuidString, "description": "personal-only"])
+        draft.clipboardDescription = " "
+        XCTAssertTrue(draft.metadataArguments(id: item, ticket: ticket)["description"] is NSNull)
+        XCTAssertEqual(draft.teamMessage, "  project  ")
+    }
+
+    func testQueueIsolationAndTextTransferBytes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let content = [SharedAttachmentItem(kind: .text, text: "Résumé 🌱")]
+        let circle = SharedQueueEntry(destination: .directTransfer, note: "note", clipboardDescription: "private", items: content)
+        let clipboard = SharedQueueEntry(note: "note", clipboardDescription: "private", items: content)
+        let encoded = try JSONEncoder().encode(clipboard)
+        XCTAssertNil(clipboard.note)
+        XCTAssertEqual(try JSONDecoder().decode(SharedQueueEntry.self, from: encoded).clipboardDescription, "private")
+        XCTAssertNil(circle.clipboardDescription)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(circle), as: UTF8.self).contains("private"))
+        var staged = circle
+        staged.items = try SharedImportQueue.stageTextTransfers(circle, overrideRoot: root)
+        let urls = try SharedNativeCapture.resolveDirectTransferFiles(for: staged, overrideRoot: root)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(urls.first)), Data("Résumé 🌱".utf8))
+        XCTAssertEqual(try SharedImportQueue.stageTextTransfers(clipboard, overrideRoot: root), content)
+    }
+
+    func testPendingUndoAndPartialResultsAreNotDelivery() throws {
+        for (state, expected) in [("pending", MultiTeamSubmission.pending("u")), ("submitting", .submitting("u")), ("cancelled", .cancelled)] {
+            XCTAssertEqual(try MultiTeamSubmission(["state": state, "undo_id": "u"], expectedTeams: ["a"], undoID: "u"), expected)
+        }
+        XCTAssertThrowsError(try MultiTeamSubmission(["state": "pending", "undo_id": "x"], expectedTeams: ["a"], undoID: "u"))
+        let completed: [String: Any] = ["state": "complete", "results": [
+            ["team_id":"a", "submitted":true, "receipt":["id": "receipt"], "error":NSNull()],
+            ["team_id":"b", "submitted":false, "receipt":NSNull(), "error":"declined"]
+        ]]
+        guard case .complete(let results) = try MultiTeamSubmission(completed, expectedTeams: ["a","b"]) else {
+            return XCTFail("Missing results")
+        }
+        XCTAssertTrue(results[0].submitted)
+        XCTAssertFalse(results[1].submitted)
+        XCTAssertEqual(results[1].error, "declined")
+        XCTAssertThrowsError(try MultiTeamSubmission(completed, expectedTeams: ["a","b","c"]))
+    }
+
+    @MainActor
+    func testBridgeSequenceReviewSubmitPollAndConfirmCancellation() async throws {
+        let directory: [String: Any] = ["teams": [
+            ["id": "a", "name": "A", "members": [
+                ["id": "me", "name": "Local", "isSelf": true],
+                ["id": "p0", "name": "Remote", "isSelf": false]
+            ]]
+        ]]
+        var calls: [String] = []
+        let delivery = MultiTeamDelivery { operation, args in
+            calls.append(operation)
+            switch operation {
+            case "dispatch.clips":
+                XCTAssertEqual(args["ids"] as? [String], ["i"])
+                return ["clips": [["id": "i", "review_version": "version1", "is_otp": false]]]
+            case "teams.state": return directory
+            case "dispatch.sendMultiTeam":
+                XCTAssertEqual(args["review_versions"] as? [String: String], ["i": "version1"])
+                return ["state": "pending", "undo_id": "ticket"]
+            case "dispatch.multiTeamResult":
+                XCTAssertEqual(args as? [String: String], ["undo_id": "ticket"])
+                return ["state": "pending", "undo_id": "ticket"]
+            case "dispatch.undoMultiTeam":
+                XCTAssertEqual(args as? [String: String], ["undo_id": "ticket"])
+                return ["state": "cancelled", "undo_id": "ticket"]
+            default: throw SharedBridgeError(message: "Unexpected operation")
+            }
+        }
+        let versions = try await delivery.review(["i"])
+        var draft = MultiTeamShareState(destination: .teams)
+        draft.toggleWhole(team("a", count: 1))
+        let task = Task { try await delivery.send(draft, ids: ["i"], versions: versions) }
+        defer { task.cancel() }
+        for _ in 0..<100 where !calls.contains("dispatch.multiTeamResult") {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(delivery.undoAvailable)
+        delivery.undo()
+        delivery.undo()
+        let result = try await task.value
+        XCTAssertEqual(result, "Team send cancelled.")
+        XCTAssertEqual(calls.filter { $0 == "dispatch.undoMultiTeam" }.count, 1)
+        XCTAssertEqual(calls.filter { $0 == "dispatch.sendMultiTeam" }.count, 1)
+        XCTAssertFalse(delivery.undoAvailable)
+    }
+
+    @MainActor
+    func testSubmittingIsNotCancellableAndCompletionDoesNotClaimDelivery() async throws {
+        let delivery = MultiTeamDelivery { operation, _ in
+            switch operation {
+            case "teams.state":
+                return ["teams":[["id":"a", "name":"Alpha", "members":[
+                    ["id":"me", "name":"Local", "isSelf":true],
+                    ["id":"p0", "name":"Other", "isSelf":false]]]]]
+            case "dispatch.sendMultiTeam": return ["state":"submitting", "undo_id":"u"]
+            case "dispatch.multiTeamResult":
+                return ["state":"complete", "results":[["team_id":"a", "submitted":true, "error":NSNull()]]]
+            default: throw SharedBridgeError(message: "Unexpected operation")
+            }
+        }
+        var draft = MultiTeamShareState(destination: .teams)
+        draft.toggleWhole(team("a", count: 1))
+        let task = Task { try await delivery.send(draft, ids: ["i"], versions: ["i":"v"]) }
+        await Task.yield()
+        XCTAssertFalse(delivery.undoAvailable)
+        delivery.undo()
+        let result = try await task.value
+        XCTAssertEqual(result, "Alpha · Submitted")
+    }
+
+    @MainActor
+    func testProtectedClipFailsBeforeSending() async {
+        let delivery = MultiTeamDelivery { _, _ in
+            ["clips":[["id":"i", "review_version":"sensitive", "is_otp":true]]]
+        }
+        do {
+            _ = try await delivery.review(["i"])
+            XCTFail("An OTP must not be shared as a normal clip.")
+        } catch { XCTAssertTrue(error is SharedBridgeError) }
+    }
+
+    private func snapshot(scopes: [String] = ["startup", "hotkeys", "work_safe", "sync_policy"],
+                          online: Bool = true, seen: Int = 123, platform: String = "linux") -> [String: Any] {
+        ["host_device_id":"d", "host_name":"Desk", "platform":platform, "display_session":"wayland",
+         "online":online, "last_seen_ms":seen, "authorized":true, "granted_scopes":scopes,
+         "startup_enabled":false, "hotkey_preset":"default", "available_hotkey_presets":["default","vim"],
+         "work_safe":true, "auto_sync":false, "incoming_mode":"size_limit", "limit_bytes":2048,
+         "local_only_statuses":[["capability":"os_accessibility", "enabled":true],
+                                ["capability":"backup_passphrase", "enabled":NSNull()]]]
+    }
+
+    private func host(_ value: Any, online: Bool = true, authorized: Bool = true) throws -> RemoteComputer {
+        let json: [String: Any] = ["hosts":[["device_id":"d", "host_name":"Desk", "platform":"linux",
+            "online":online, "authorized":authorized, "last_seen_ms":123, "snapshot":value]]]
+        let list = try JSONDecoder().decode(RemoteComputer.ListResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        return try XCTUnwrap(list.hosts.first)
+    }
+
+    private func response(_ value: Any, status: String = "confirmed", id: String = "d") throws -> RemoteComputer.Response {
+        let json: [String:Any] = ["request_id":"r", "host_device_id":id, "snapshot":value, "message":"Response", "status":status]
+        return try JSONDecoder().decode(RemoteComputer.Response.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    func testLinuxStatusAndLocalOnlyScopeNeverAuthorisesChanges() throws {
+        let computer = try host(snapshot(scopes: ["diagnostics_read", "os_accessibility", "backup_passphrase"]))
+        let state = try XCTUnwrap(computer.validSnapshot)
+        XCTAssertEqual(state.display_session.label, "Wayland")
+        XCTAssertEqual(ComputerSnapshot.Session.x11.label, "X11")
+        XCTAssertEqual(state.local_only_statuses.first?.enabled, true)
+        XCTAssertNil(state.local_only_statuses.last?.enabled)
+        XCTAssertEqual(computer.platform.badge, "On Linux")
+        XCTAssertEqual(ComputerPlatform.macos.badge, "On Mac")
+        XCTAssertEqual(ComputerPlatform.windows.badge, "On PC")
+        for change in changes { XCTAssertNil(change.arguments(for: computer)) }
+    }
+
+    private var changes: [ComputerChange] {
+        [.startup(true), .workSafe(false), .automatic(true), .hotkey("vim"), .incoming(.sizeLimit, 4096)]
+    }
+
+    func testOnlyGrantedControlsHaveExactChangePayloads() throws {
+        let actions = ["set_startup","set_work_safe","set_auto_sync","set_hotkey_preset","set_incoming_policy"]
+        for (index, change) in changes.enumerated() {
+            let computer = try host(snapshot(scopes: [change.scope]))
+            let args = try XCTUnwrap(change.arguments(for: computer))
+            XCTAssertEqual(args["device_id"] as? String, "d")
+            XCTAssertEqual(args["action"] as? String, actions[index])
+            XCTAssertTrue(JSONSerialization.isValidJSONObject(args))
+            for other in changes where change.scope != other.scope { XCTAssertNil(other.arguments(for: computer)) }
+        }
+        let computer = try host(snapshot())
+        XCTAssertNil(ComputerChange.hotkey("unknown").arguments(for: computer))
+        let policy = try XCTUnwrap(changes.last?.arguments(for: computer)?["value"] as? [String:Any])
+        XCTAssertEqual(policy["mode"] as? String, "size_limit")
+        XCTAssertEqual(policy["limit_bytes"] as? UInt64, 4096)
+    }
+
+    func testOfflineUnauthorizedMissingOrMismatchedSnapshotIsReadOnly() throws {
+        for computer in try [host(snapshot(), online:false), host(snapshot(online:false)), host(snapshot(), authorized:false),
+                             host(NSNull()), host(snapshot(platform:"windows"))] {
+            XCTAssertFalse(computer.canEdit)
+            for change in changes { XCTAssertNil(change.arguments(for: computer)) }
+        }
+    }
+
+    func testOnlyConfirmedMatchingFreshSnapshotReplacesState() throws {
+        var computer = try host(snapshot())
+        XCTAssertFalse(computer.accept(try response(NSNull())))
+        XCTAssertFalse(computer.accept(try response(snapshot(seen: 124), id:"other")))
+        XCTAssertFalse(computer.accept(try response(snapshot(seen: 120))))
+        for status in ["declined", "unauthorized", "team_peer_forbidden", "local_approval_required",
+                       "unsupported_on_platform", "host_offline", "invalid_request"] {
+            XCTAssertFalse(computer.accept(try response(snapshot(seen: 200), status: status)))
+            XCTAssertEqual(computer.validSnapshot?.last_seen_ms, 123)
+        }
+        XCTAssertFalse(computer.canEdit)
+        XCTAssertTrue(computer.accept(try response(snapshot(seen: 201))))
+        XCTAssertTrue(computer.canEdit)
+        XCTAssertEqual(computer.validSnapshot?.last_seen_ms, 201)
+    }
+
+    func testTimelineSidesOnlyWhileMovingOrScrubbing() {
+        let now = Date()
+        var timeline = EdgeTimelineState()
+        XCTAssertFalse(timeline.visible(at: now))
+        timeline.moved(at: now)
+        XCTAssertTrue(timeline.visible(at: now.addingTimeInterval(0.9)))
+        XCTAssertFalse(timeline.visible(at: now.addingTimeInterval(1)))
+        timeline.scrolling = true
+        XCTAssertTrue(timeline.visible(at: now.addingTimeInterval(12)))
+        timeline.scrolling = false
+        timeline.scrubbing = true
+        XCTAssertTrue(timeline.visible(at: now.addingTimeInterval(10)))
+        XCTAssertNil(EdgeTimelineState.index(fraction: 0, count: 0))
+        XCTAssertEqual(EdgeTimelineState.index(fraction: -1, count: 10), 0)
+        XCTAssertEqual(EdgeTimelineState.index(fraction: 1.2, count: 10), 9)
+        for side in TimelineSide.allCases { XCTAssertEqual(TimelineSide(rawValue: side.rawValue), side) }
+    }
+
+    func testDockAndShelfDoNotChangeSelectedTab() {
+        var state = DockNavigation()
+        XCTAssertEqual(DockTab.allCases.map(\.rawValue), ["Clips","Codes","Transfers","Settings"])
+        state.tab = .transfers
+        state.pullUp(distance: 10)
+        XCTAssertNil(state.panel)
+        state.pullUp(distance: 40)
+        XCTAssertEqual(state.panel, .shelf)
+        state.open(.circle)
+        XCTAssertEqual(state.panel, .circle)
+        XCTAssertEqual(state.tab, .transfers)
+    }
+
+    func testDragCancellationPreservesSelectionAndDropRequiresTarget() throws {
+        let selected = [UUID(), UUID()]
+        XCTAssertNil(ClipDrag(source: UUID(), selection: selected, location: .zero))
+        var drag = try XCTUnwrap(ClipDrag(source: selected[1], selection: selected, location: .zero))
+        let targets: [ClipDrag.Target:CGRect] = [.queue: CGRect(x:10,y:10,width:40,height:40),
+                                                  .device("id"): CGRect(x:60,y:10,width:40,height:40)]
+        XCTAssertNil(drag.target(in: targets))
+        XCTAssertEqual(drag.ids, selected)
+        drag.location = CGPoint(x: 15,y: 25)
+        XCTAssertEqual(drag.target(in: targets), .queue)
+        drag.location = CGPoint(x: 75,y: 25)
+        XCTAssertEqual(drag.target(in: targets), .device("id"))
+    }
+
+    func testIOSSearchIsLimitedToImplementedSettings() {
+        func find(_ query: String) -> [IOSSetting] { IOSSetting.allCases.filter { $0.matches(query) } }
+        XCTAssertEqual(find("   "), IOSSetting.allCases)
+        XCTAssertEqual(find("KEYBOARD"), [.shortcuts])
+        XCTAssertEqual(find("IMAP"), [.codes])
+        XCTAssertEqual(find("work safe"), [.privacy])
+        XCTAssertEqual(find("graphite"), [.appearance])
+        XCTAssertEqual(find("paired computers"), [.computers])
+        XCTAssertEqual(find("download limit"), [.clipboard])
+        for unsupported in ["Shizuku","Quick Tile","Auto-copy OTP","Clear-on-expiry","Team Inbox","Copied Stack"] {
+            XCTAssertTrue(find(unsupported).isEmpty)
+        }
+    }
+}
