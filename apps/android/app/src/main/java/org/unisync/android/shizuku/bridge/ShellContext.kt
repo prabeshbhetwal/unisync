@@ -121,6 +121,7 @@ internal class ShellContext private constructor(base: Context) : ContextWrapper(
     }
 }
 
+@RequiresApi(30)
 internal fun ImageCandidate.openGrantedImage(
     hasGrant: () -> Boolean,
     offered: String? = null,
@@ -144,6 +145,7 @@ internal fun ImageCandidate.openGrantedImage(
 
 // A raw descriptor cannot express an asset subrange. Also reject providers that return a
 // writable handle or a device/socket when asked for a read-only image.
+@RequiresApi(30)
 private fun AssetFileDescriptor.isWholeReadOnlyFile(): Boolean {
     if (startOffset != 0L || (declaredLength >= 0 && declaredLength != parcelFileDescriptor.statSize)) {
         return false
