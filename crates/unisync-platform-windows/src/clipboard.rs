@@ -167,6 +167,18 @@ fn write_ephemeral_otp_markers(fmts: &RegisteredFormats) -> Result<(), PlatformE
 /// immediately without leaking the verification code into Windows `Win+V` history or causing
 /// clipboard recapture echo loops.
 pub fn write_otp_to_clipboard(code: &str) -> Result<(), String> {
+    write_tracked_otp(None, code)
+}
+
+// Keep only the latest OTP write. The revision is captured while we still
+// hold OpenClipboard and does not expose the code or item ID to other apps.
+static OTP_WRITE: Mutex<Option<(Option<u128>, u32)>> = Mutex::new(None);
+
+pub fn write_otp_item_to_clipboard(id: u128, code: &str) -> Result<(), String> {
+    write_tracked_otp(Some(id), code)
+}
+
+fn write_tracked_otp(id: Option<u128>, code: &str) -> Result<(), String> {
     let clean = code.trim();
     if clean.is_empty() {
         return Err("OTP code must not be empty".into());
@@ -187,6 +199,9 @@ pub fn write_otp_to_clipboard(code: &str) -> Result<(), String> {
     write_ephemeral_otp_markers(fmts).map_err(|e| e.to_string())?;
     let bytes = encode_utf16_nul(clean);
     set_global_bytes(CF_UNICODETEXT as u32, &bytes).map_err(|e| e.to_string())?;
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    *OTP_WRITE.lock().unwrap_or_else(|e| e.into_inner()) =
+        (sequence != 0).then_some((id, sequence));
     Ok(())
 }
 
@@ -194,17 +209,31 @@ pub fn write_otp_to_clipboard(code: &str) -> Result<(), String> {
 /// if so, clears the clipboard cleanly so expired or burned 2FA codes never linger.
 /// Returns `Ok(true)` if cleared, `Ok(false)` if the user copied something else in the meantime.
 pub fn clear_clipboard_if_matches(code: &str) -> Result<bool, String> {
+    clear_tracked_otp(None, code)
+}
+
+pub fn clear_otp_item_if_matches(id: u128, code: &str) -> Result<bool, String> {
+    clear_tracked_otp(Some(id), code)
+}
+
+fn clear_tracked_otp(id: Option<u128>, code: &str) -> Result<bool, String> {
     if code.trim().is_empty() {
         return Ok(false);
     }
     open_clipboard_with_retry(ptr::null_mut()).map_err(|e| e.to_string())?;
     let _guard = ClipboardCloseGuard;
 
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    if *OTP_WRITE.lock().unwrap_or_else(|e| e.into_inner()) != Some((id, sequence)) {
+        return Ok(false);
+    }
     let current = match read_raw_format_outcome(CF_UNICODETEXT as u32) {
         RawReadOutcome::Bytes(raw) => decode_unicode_text_bytes(&raw),
         _ => None,
     };
-    if !clipboard_text_matches_otp(current.as_deref(), code) {
+    if !clipboard_text_matches_otp(current.as_deref(), code)
+        || unsafe { GetClipboardSequenceNumber() } != sequence
+    {
         return Ok(false);
     }
     if unsafe { EmptyClipboard() } == 0 {
@@ -214,6 +243,7 @@ pub fn clear_clipboard_if_matches(code: &str) -> Result<bool, String> {
         }
         .to_string());
     }
+    *OTP_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(true)
 }
 
@@ -2636,6 +2666,28 @@ mod tests {
         // Clearing with the matching code (trimmed) empties the clipboard cleanly.
         assert!(clear_clipboard_if_matches(" 482910 ").expect("matching clear"));
         assert_eq!(read_plain_text_now().unwrap(), None);
+
+        write_otp_item_to_clipboard(1, "482910").unwrap();
+        write_otp_item_to_clipboard(2, "482910").unwrap();
+        assert!(!clear_otp_item_if_matches(1, "482910").unwrap());
+        assert!(clear_otp_item_if_matches(2, "482910").unwrap());
+        write_otp_to_clipboard("482910").unwrap();
+        write_plain_text_without_origin("482910").expect("identical foreign copy");
+        {
+            open_clipboard_with_retry(ptr::null_mut()).unwrap();
+            let _guard = ClipboardCloseGuard;
+            set_global_bytes(formats().html, b"<strong>482910</strong>\0").unwrap();
+        }
+        assert!(!clear_clipboard_if_matches("482910").unwrap());
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some("482910"));
+        {
+            open_clipboard_with_retry(ptr::null_mut()).unwrap();
+            let _guard = ClipboardCloseGuard;
+            assert!(matches!(
+                read_raw_format_outcome(formats().html),
+                RawReadOutcome::Bytes(_)
+            ));
+        }
 
         // If the user later copies something else, clearing the old OTP MUST NOT clobber it.
         write_plain_text_without_origin("Quarterly revenue report").expect("write user text");

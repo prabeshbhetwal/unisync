@@ -636,6 +636,9 @@ pub async fn respond_team_offer(
         None => None,
     };
 
+    // The local consent decision precedes the network acknowledgement.
+    // Revoke replay before deciding, without holding a lock across the await.
+    let _response = state.team_offer_batch.responding(uuid);
     state
         .engine
         .respond_team_offer(

@@ -85,11 +85,11 @@ pub use autostart::{
 };
 #[cfg(target_os = "macos")]
 pub use clipboard::{
-    clean_staging_item, clear_pasteboard_if_matches, current_change_count, default_staging_root,
-    fulfill_lazy_file_token, probe_pasteboard, read_pasteboard_snapshot,
-    register_lazy_remote_files, write_image_with_origin, write_otp_to_pasteboard,
-    write_record_plain_text_to_pasteboard, write_record_to_pasteboard,
-    write_record_to_pasteboard_with_staging, write_text_with_origin,
+    clean_staging_item, clear_otp_item_if_matches, clear_pasteboard_if_matches,
+    current_change_count, default_staging_root, fulfill_lazy_file_token, probe_pasteboard,
+    read_pasteboard_snapshot, register_lazy_remote_files, write_image_with_origin,
+    write_otp_item_to_pasteboard, write_otp_to_pasteboard, write_record_plain_text_to_pasteboard,
+    write_record_to_pasteboard, write_record_to_pasteboard_with_staging, write_text_with_origin,
     write_text_with_origin_and_url, CapturedImage, LazyFileRegistration, MacosClipboardService,
     PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
 };

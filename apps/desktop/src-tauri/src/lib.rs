@@ -71,20 +71,20 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    clear_clipboard_if_matches, disable_process_power_throttling, get_foreground_hwnd,
+    clear_otp_item_if_matches, disable_process_power_throttling, get_foreground_hwnd,
     notification_access_status, request_notification_access as win_request_notification_access,
     restore_foreground_hwnd, set_autostart as platform_set_autostart, simulate_paste_ctrl_v,
-    write_otp_to_clipboard, NotificationStatusReport, WindowsClipboardService,
+    write_otp_item_to_clipboard, NotificationStatusReport, WindowsClipboardService,
     WindowsNotificationWatcher,
 };
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
     check_messages_access, check_native_sparkle_updates,
-    clear_pasteboard_if_matches as mac_clear_pasteboard_if_matches,
+    clear_otp_item_if_matches as mac_clear_otp_item_if_matches,
     deactivate_and_restore_previous_app, is_accessibility_trusted, is_native_sparkle_available,
     remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
-    start_native_sparkle, write_otp_to_pasteboard as mac_write_otp_to_pasteboard,
+    start_native_sparkle, write_otp_item_to_pasteboard as mac_write_otp_item_to_pasteboard,
     write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
     write_record_to_pasteboard_with_staging as mac_write_record_with_staging,
     BackgroundActivityGuard, MacosClipboardService, MessagesAccessStatus, MessagesOtpWatcher,
@@ -853,6 +853,7 @@ pub(crate) struct AppState {
     /// Active OTP IDs locally dismissed from the Ambient HUD popup (via `hide_otp_pill`) without
     /// deleting them from history or hiding other Ambient HUD satellites (Paste Stack / Team Blades).
     hud_dismissed_otp_ids: Arc<Mutex<HashSet<Uuid>>>,
+    team_offer_batch: event_pump::TeamOfferBatch,
     imap_running: AtomicBool,
     imap_last_error: Mutex<Option<String>>,
     pub(crate) overlays: overlay_windows::OverlayRuntimeState,
@@ -1710,14 +1711,16 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
     #[cfg(windows)]
     {
         let code_for_win = paste_code.clone();
-        tokio::task::spawn_blocking(move || write_otp_to_clipboard(&code_for_win))
+        let id = record.id.as_u128();
+        tokio::task::spawn_blocking(move || write_otp_item_to_clipboard(id, &code_for_win))
             .await
             .map_err(|e| e.to_string())??;
     }
     #[cfg(target_os = "macos")]
     {
         let code_for_mac = paste_code.clone();
-        tokio::task::spawn_blocking(move || mac_write_otp_to_pasteboard(&code_for_mac))
+        let id = record.id.as_u128();
+        tokio::task::spawn_blocking(move || mac_write_otp_item_to_pasteboard(id, &code_for_mac))
             .await
             .map_err(|e| e.to_string())??;
     }
@@ -1808,7 +1811,7 @@ pub(crate) async fn clear_tracked_otp_clipboard(
             {
                 let _ = tokio::task::spawn_blocking(move || {
                     for code in codes {
-                        if clear_clipboard_if_matches(&code).unwrap_or(false) {
+                        if clear_otp_item_if_matches(item_id.as_u128(), &code).unwrap_or(false) {
                             break;
                         }
                     }
@@ -1819,7 +1822,8 @@ pub(crate) async fn clear_tracked_otp_clipboard(
             {
                 let _ = tokio::task::spawn_blocking(move || {
                     for code in codes {
-                        if mac_clear_pasteboard_if_matches(&code).unwrap_or(false) {
+                        if mac_clear_otp_item_if_matches(item_id.as_u128(), &code).unwrap_or(false)
+                        {
                             break;
                         }
                     }
@@ -6707,6 +6711,10 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
         let _ = self.app.emit("unisync://transfer", dto);
     }
 
+    fn team_batch(&self) -> &event_pump::TeamOfferBatch {
+        &self.state.team_offer_batch
+    }
+
     fn pending_team_offers(&self) -> Vec<unisync_core::TeamArrivalOfferSnapshot> {
         self.state.engine.list_pending_team_offers()
     }
@@ -7115,6 +7123,7 @@ pub fn run() {
                 tracked_clipboard_otps: Mutex::new(otp_bridge::TrackedClipboardOtps::default()),
                 otp_paste_grace_until: Arc::new(Mutex::new(HashMap::new())),
                 hud_dismissed_otp_ids: Arc::new(Mutex::new(HashSet::new())),
+                team_offer_batch: event_pump::TeamOfferBatch::default(),
                 imap_running: AtomicBool::new(false),
                 imap_last_error: Mutex::new(None),
                 overlays: overlay_windows::OverlayRuntimeState::new(),
@@ -10610,6 +10619,7 @@ mod tests {
             })
         };
         let first = capture(120456).await.unwrap().unwrap();
+        assert!(engine.set_pinned(first.id, true).await.unwrap());
         assert_eq!(
             dismiss_otp_from_hud(&engine, &dismissed, None),
             Some(first.id)
@@ -10621,6 +10631,13 @@ mod tests {
         assert_eq!(page.len(), 100);
         let newer = &page[0];
         assert!(page.iter().all(|rec| rec.id != first.id));
+        // Pinning a code before newer arrivals must not reorder the HUD.
+        let independent_dismissals = Mutex::new(HashSet::new());
+        assert_eq!(collect_visible_active_otps(&engine, None)[0].id, newer.id);
+        assert_eq!(
+            dismiss_otp_from_hud(&engine, &independent_dismissals, None),
+            Some(newer.id)
+        );
         // Make the first page entirely ineligible. The oldest active OTP
         // must still be visible and be the default dismissal target.
         let hidden_page = Mutex::new(page.iter().map(|r| r.id).collect::<HashSet<_>>());

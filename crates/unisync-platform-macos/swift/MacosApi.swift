@@ -716,7 +716,8 @@ public func unisync_macos_pb_write_otp(
 @_cdecl("unisync_macos_pb_clear_if_matches")
 public func unisync_macos_pb_clear_if_matches(
     _ codePtr: UnsafePointer<UInt8>?,
-    _ codeLen: Int
+    _ codeLen: Int,
+    _ expectedChangeCount: Int64
 ) -> Int32 {
     guard let expectedRaw = stringFromBytes(codePtr, codeLen) else {
         return -1
@@ -728,11 +729,13 @@ public func unisync_macos_pb_clear_if_matches(
 
     return runOnMainIfAppRunning {
         let pb = NSPasteboard.general
-        guard let currentRaw = decodePlainTextFallback(pb) else {
+        guard Int64(pb.changeCount) == expectedChangeCount,
+              pb.types?.contains(transientPasteboardType) == true,
+              let currentRaw = decodePlainTextFallback(pb) else {
             return 0
         }
         let current = currentRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard current == expected else {
+        guard current == expected, Int64(pb.changeCount) == expectedChangeCount else {
             return 0
         }
         pb.clearContents()

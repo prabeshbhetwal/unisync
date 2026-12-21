@@ -65,9 +65,9 @@ pub enum PlatformError {
 
 #[cfg(windows)]
 pub use clipboard::{
-    clear_clipboard_if_matches, clipboard_text_matches_otp, normalize_hdrop_paths,
-    write_otp_to_clipboard, ClipboardWriteRequest, WindowsClipboardService,
-    EPHEMERAL_OTP_PRIVACY_FORMATS,
+    clear_clipboard_if_matches, clear_otp_item_if_matches, clipboard_text_matches_otp,
+    normalize_hdrop_paths, write_otp_item_to_clipboard, write_otp_to_clipboard,
+    ClipboardWriteRequest, WindowsClipboardService, EPHEMERAL_OTP_PRIVACY_FORMATS,
 };
 #[cfg(windows)]
 pub use input::{

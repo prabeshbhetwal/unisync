@@ -35,7 +35,11 @@ extern "C" {
         code_len: usize,
     ) -> i64;
 
-    pub fn unisync_macos_pb_clear_if_matches(code_ptr: *const u8, code_len: usize) -> i32;
+    pub fn unisync_macos_pb_clear_if_matches(
+        code_ptr: *const u8,
+        code_len: usize,
+        expected_change_count: i64,
+    ) -> i32;
 
     pub fn unisync_macos_decode_attributed_body(
         data_ptr: *const u8,
