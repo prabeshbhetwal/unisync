@@ -122,64 +122,73 @@ pub async fn paste_stack_next_inner(
     plain_text_only: bool,
 ) -> Result<PasteStackPopResultDto, String> {
     state.overlays.require_visible_content()?;
-    let _paste = state.paste_lock.lock().await;
+    let (item_id, result_dto, is_otp, fallback_codes) = {
+        let _paste = state.paste_lock.lock().await;
+        state.overlays.require_visible_content()?;
 
-    let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
-    notify_stack_changed(app, state, &result_dto.state);
+        let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
+        notify_stack_changed(app, state, &result_dto.state);
 
-    let Some(item_id) = popped_id else {
-        return Ok(result_dto);
-    };
+        let Some(item_id) = popped_id else {
+            return Ok(result_dto);
+        };
 
-    let rec = match state.engine.storage().get_item(item_id) {
-        Ok(Some(record)) if !record.is_deleted => record,
-        Ok(_) => return Ok(result_dto),
-        Err(err) => return Err(err.to_string()),
-    };
+        let eng_lookup = Arc::clone(&state.engine);
+        let rec = match tokio::task::spawn_blocking(move || eng_lookup.storage().get_item(item_id))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Ok(Some(record)) if !record.is_deleted => record,
+            Ok(_) => return Ok(result_dto),
+            Err(err) => return Err(err.to_string()),
+        };
 
-    let is_otp = rec.otp_info.is_some();
-    let fallback_codes = rec
-        .otp_info
-        .as_ref()
-        .map(|o| vec![o.code.clone(), o.normalized_code.clone()])
-        .unwrap_or_default();
+        let is_otp = rec.otp_info.is_some();
+        let fallback_codes = rec
+            .otp_info
+            .as_ref()
+            .map(|o| vec![o.code.clone(), o.normalized_code.clone()])
+            .unwrap_or_default();
 
-    if is_otp {
-        let _ = crate::write_ephemeral_otp_clipboard(state, &rec).await?;
-    } else {
-        state.write_to_os_clipboard(rec, plain_text_only).await?;
-    }
-
-    // Dismiss quick-overlay if it was open when Paste Next was triggered.
-    overlay_windows::hide_quick_overlay(app, &state.overlays);
-    if let Some(main_win) = app.get_webview_window(overlay_windows::MAIN_WINDOW_LABEL) {
-        if main_win.is_focused().unwrap_or(false) {
-            let _ = main_win.hide();
+        if is_otp {
+            let _ = crate::write_ephemeral_otp_clipboard(state, &rec).await?;
+        } else {
+            state.write_to_os_clipboard(rec, plain_text_only).await?;
         }
-    }
 
-    // Prefer live external foreground window (zero-focus paste from ambient HUD or global hotkey),
-    // falling back to OverlayRuntimeState::last_target() / last_external_hwnd.
-    #[cfg(windows)]
-    {
-        let live_fg = unisync_platform_windows::get_foreground_hwnd().unwrap_or(0);
-        if live_fg != 0 && !overlay_windows::is_own_window_hwnd(app, live_fg) {
-            let mut target = state.overlays.last_target();
-            target.win_hwnd = live_fg;
-            state.overlays.set_last_target(target);
-        } else if state.overlays.last_target().win_hwnd == 0 {
-            let fallback_hwnd = state.last_external_hwnd.load(std::sync::atomic::Ordering::Relaxed);
-            if fallback_hwnd != 0 {
-                let mut target = state.overlays.last_target();
-                target.win_hwnd = fallback_hwnd;
-                state.overlays.set_last_target(target);
+        // Dismiss quick-overlay if it was open when Paste Next was triggered.
+        overlay_windows::hide_quick_overlay(app, &state.overlays);
+        if let Some(main_win) = app.get_webview_window(overlay_windows::MAIN_WINDOW_LABEL) {
+            if main_win.is_focused().unwrap_or(false) {
+                let _ = main_win.hide();
             }
         }
-    }
 
-    if let Err(err) = overlay_windows::restore_target_and_paste(&state.overlays).await {
-        warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
-    }
+        // Prefer live external foreground window (zero-focus paste from ambient HUD or global hotkey),
+        // falling back to OverlayRuntimeState::last_target() / last_external_hwnd.
+        #[cfg(windows)]
+        {
+            let live_fg = unisync_platform_windows::get_foreground_hwnd().unwrap_or(0);
+            if live_fg != 0 && !overlay_windows::is_own_window_hwnd(app, live_fg) {
+                let mut target = state.overlays.last_target();
+                target.win_hwnd = live_fg;
+                state.overlays.set_last_target(target);
+            } else if state.overlays.last_target().win_hwnd == 0 {
+                let fallback_hwnd = state.last_external_hwnd.load(std::sync::atomic::Ordering::Relaxed);
+                if fallback_hwnd != 0 {
+                    let mut target = state.overlays.last_target();
+                    target.win_hwnd = fallback_hwnd;
+                    state.overlays.set_last_target(target);
+                }
+            }
+        }
+
+        if let Err(err) = overlay_windows::restore_target_and_paste(&state.overlays).await {
+            warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
+        }
+
+        (item_id, result_dto, is_otp, fallback_codes)
+    };
 
     if is_otp {
         let otp_cfg = state.engine.otp_config();
@@ -198,8 +207,11 @@ pub async fn paste_stack_next_inner(
                     },
                 );
                 crate::sync_ambient_hud(&app_clear, &st_clear);
+                st_clear.request_tray_refresh();
             });
         }
+        crate::sync_ambient_hud(app, state);
+        state.request_tray_refresh();
         let _ = app.emit("unisync://changed", ());
     }
 

@@ -1186,6 +1186,7 @@ private func applyKeyOnlyPanelProperties(_ panel: NSPanel) {
     panel.level = uniSyncOverlayPanelLevel
     panel.collectionBehavior = uniSyncOverlayCollectionBehavior
     panel.hidesOnDeactivate = false
+    panel.canHide = false
     panel.isOpaque = false
     panel.backgroundColor = .clear
 }
@@ -1199,6 +1200,7 @@ private func applyPassiveHudPanelProperties(_ panel: NSPanel) {
     panel.level = uniSyncOverlayPanelLevel
     panel.collectionBehavior = uniSyncOverlayCollectionBehavior
     panel.hidesOnDeactivate = false
+    panel.canHide = false
     panel.isOpaque = false
     panel.backgroundColor = .clear
 }
@@ -2181,6 +2183,7 @@ private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) 
         if panel.level != expectedLevel { err = "KeyOnlyPanel.level != .popUpMenu"; return }
         if panel.collectionBehavior != expectedBehavior { err = "KeyOnlyPanel.collectionBehavior mismatch"; return }
         if panel.hidesOnDeactivate { err = "KeyOnlyPanel.hidesOnDeactivate must be false"; return }
+        if panel.canHide { err = "KeyOnlyPanel.canHide must be false"; return }
         if panel.isOpaque { err = "KeyOnlyPanel.isOpaque must be false"; return }
         if panel.backgroundColor != .clear { err = "KeyOnlyPanel.backgroundColor must be .clear"; return }
 
@@ -2226,6 +2229,7 @@ private func runLiveAppKitPanelSelfTest(_ report: inout PanelSelfTestReportDTO) 
         if panel.level != expectedLevel { err = "PassiveHudPanel.level != .popUpMenu"; return }
         if panel.collectionBehavior != expectedBehavior { err = "PassiveHudPanel.collectionBehavior mismatch"; return }
         if panel.hidesOnDeactivate { err = "PassiveHudPanel.hidesOnDeactivate must be false"; return }
+        if panel.canHide { err = "PassiveHudPanel.canHide must be false"; return }
         if panel.isOpaque { err = "PassiveHudPanel.isOpaque must be false"; return }
         if panel.backgroundColor != .clear { err = "PassiveHudPanel.backgroundColor must be .clear"; return }
 
@@ -2770,32 +2774,81 @@ public func unisync_macos_simulate_paste_cmd_v() -> Int32 {
 
 // MARK: - App Nap Prevention & Sleep/Wake Observer
 
-private final class ActivityTokenBox: @unchecked Sendable {
-    let token: NSObjectProtocol
-    init(token: NSObjectProtocol) {
-        self.token = token
+private final class BackgroundActivityRegistry: @unchecked Sendable {
+    static let shared = BackgroundActivityRegistry()
+    static let defaultReason = "UniSync continuous background sync"
+
+    private let lock = NSLock()
+    private var nextHandle: UInt64 = 1
+    private var activeTokens: [UInt64: NSObjectProtocol] = [:]
+
+    func begin(reason: String) -> UInt64 {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveReason = trimmed.isEmpty ? Self.defaultReason : String(trimmed.prefix(512))
+        let options: ProcessInfo.ActivityOptions = [
+            .userInitiatedAllowingIdleSystemSleep,
+            .latencyCritical,
+        ]
+        let token = ProcessInfo.processInfo.beginActivity(
+            options: options,
+            reason: effectiveReason
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        while nextHandle == 0 || activeTokens[nextHandle] != nil {
+            nextHandle &+= 1
+        }
+        let handle = nextHandle
+        nextHandle &+= 1
+        activeTokens[handle] = token
+        return handle
     }
+
+    @discardableResult
+    func end(handle: UInt64) -> Bool {
+        guard handle != 0 else { return false }
+        let token: NSObjectProtocol? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return activeTokens.removeValue(forKey: handle)
+        }()
+        guard let token else { return false }
+        ProcessInfo.processInfo.endActivity(token)
+        return true
+    }
+
+    func activeCount() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return UInt64(activeTokens.count)
+    }
+}
+
+private func decodeActivityReason(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> String {
+    guard let raw = stringFromBytes(ptr, len) else {
+        return BackgroundActivityRegistry.defaultReason
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? BackgroundActivityRegistry.defaultReason : String(trimmed.prefix(512))
 }
 
 @_cdecl("unisync_macos_begin_background_activity")
 public func unisync_macos_begin_background_activity(
     _ reasonPtr: UnsafePointer<UInt8>?,
     _ reasonLen: Int
-) -> UnsafeMutableRawPointer? {
-    let reason = stringFromBytes(reasonPtr, reasonLen) ?? "UniSync background clipboard sync"
-    let token = ProcessInfo.processInfo.beginActivity(
-        options: .userInitiatedAllowingIdleSystemSleep,
-        reason: reason
-    )
-    let box = ActivityTokenBox(token: token)
-    return Unmanaged.passRetained(box).toOpaque()
+) -> UInt64 {
+    let reason = decodeActivityReason(reasonPtr, reasonLen)
+    return BackgroundActivityRegistry.shared.begin(reason: reason)
 }
 
 @_cdecl("unisync_macos_end_background_activity")
-public func unisync_macos_end_background_activity(_ handle: UnsafeMutableRawPointer?) {
-    guard let handle else { return }
-    let box = Unmanaged<ActivityTokenBox>.fromOpaque(handle).takeRetainedValue()
-    ProcessInfo.processInfo.endActivity(box.token)
+public func unisync_macos_end_background_activity(_ handle: UInt64) -> Bool {
+    return BackgroundActivityRegistry.shared.end(handle: handle)
+}
+
+@_cdecl("unisync_macos_background_activity_active_count")
+public func unisync_macos_background_activity_active_count() -> UInt64 {
+    return BackgroundActivityRegistry.shared.activeCount()
 }
 
 public typealias UnisyncWakeCallbackFn = @convention(c) (UnsafeMutableRawPointer?) -> Void

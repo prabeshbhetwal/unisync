@@ -192,6 +192,17 @@ impl WindowsRevisionTracker {
                 if self.committed_seq == Some(seq) || self.in_flight_seq != Some(seq) {
                     return NextRetryStep::Done;
                 }
+                // If a newer clipboard update already arrived while this revision was contended,
+                // follow it immediately instead of wasting backoff sleeping on an obsolete seq.
+                if let Some(newer) = self.pending_seq.take() {
+                    if newer != seq && self.committed_seq != Some(newer) {
+                        self.in_flight_seq = Some(newer);
+                        return NextRetryStep::FollowRevision {
+                            seq: newer,
+                            delay: DEFAULT_INITIAL_COALESCE,
+                        };
+                    }
+                }
                 if attempt < self.max_retries {
                     let next_attempt = attempt + 1;
                     NextRetryStep::RetrySameRevision {
@@ -378,5 +389,26 @@ mod tests {
         assert_eq!(tracker.in_flight_seq(), None);
         assert_eq!(tracker.pending_seq(), None);
         assert_eq!(tracker.take_pending(), None);
+    }
+
+    #[test]
+    fn transient_contention_fast_forwards_when_newer_pending_revision_already_queued() {
+        let mut tracker = WindowsRevisionTracker::new(70, 5);
+        assert!(tracker.queue_update(71));
+        assert_eq!(tracker.take_pending(), Some(71));
+
+        // While attempt 0 on seq 71 hits OpenClipboard contention, seq 72 arrives.
+        assert!(tracker.queue_update(72));
+        let step = tracker.finish_attempt(71, 0, AttemptOutcome::TransientContention);
+        assert_eq!(
+            step,
+            NextRetryStep::FollowRevision {
+                seq: 72,
+                delay: DEFAULT_INITIAL_COALESCE,
+            }
+        );
+        assert_eq!(tracker.in_flight_seq(), Some(72));
+        assert_eq!(tracker.pending_seq(), None);
+        assert_eq!(tracker.committed_seq(), Some(70));
     }
 }
