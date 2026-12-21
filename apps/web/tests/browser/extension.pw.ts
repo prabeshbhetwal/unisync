@@ -1,0 +1,200 @@
+import { chromium, expect, test as base, type Page } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+
+const extension = fileURLToPath(new URL("../../../extension", import.meta.url));
+const alarmName = "unisync-bg-sync";
+
+const test = base.extend<{ optionsPage: Page }>({
+  optionsPage: async ({}, use) => {
+    // An empty profile path creates an ephemeral profile owned by Playwright.
+    const context = await chromium.launchPersistentContext("", {
+      channel: "chromium",
+      headless: true,
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+    });
+    try {
+      const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+      const page = await context.newPage();
+      await page.goto(new URL("options.html", worker.url()).href);
+      await expect(page.locator("#count")).toContainText("stored locally");
+      await use(page);
+    } finally {
+      await context.close();
+    }
+  },
+});
+
+async function popup(options: Page) {
+  const page = await options.context().newPage();
+  await page.goto(new URL("popup.html", options.url()).href);
+  // Keep this tab open for assertions and never read or replace the OS clipboard.
+  await page.evaluate(() => {
+    window.close = () => {};
+    let buffer = "Synthetic browser note";
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        readText: async () => buffer,
+        writeText: async (text: string) => { buffer = text; },
+      },
+    });
+  });
+  return page;
+}
+
+test("options persist, popup actions update the encrypted vault, and undo restores a clip", async ({ optionsPage: options }) => {
+  for (const preset of ["Personal", "Work", "Work Profile", ""]) {
+    await options.locator(`[data-profile-preset="${preset}"]`).click();
+    await expect(options.locator("#space-profile-hint")).toHaveValue(preset);
+  }
+  await options.locator("#space-profile-hint").fill("Synthetic profile");
+  await options.locator("#space-profile-save").click();
+  await expect(options.locator("#space-status")).toContainText("Synthetic profile");
+  await options.locator("#space-default").selectOption("work");
+  await expect(options.locator("#space-status")).toContainText("Work Space");
+  await options.locator("#otp-enabled").uncheck();
+  await expect(options.locator("#otp-status")).toContainText("paused");
+  await options.locator("#otp-enabled").check();
+  await expect(options.locator("#otp-status")).toContainText("enabled");
+  await options.locator("#mute-domain-input").fill("example.org");
+  await options.locator("#mute-domain-add").click();
+  await expect(options.locator("#muted-domains-list")).toContainText("example.org");
+  await options.reload();
+  await expect(options.locator("#space-profile-hint")).toHaveValue("Synthetic profile");
+  await expect(options.locator("#space-default")).toHaveValue("work");
+  await options.getByRole("button", { name: "Unmute" }).click();
+  await expect(options.locator("#muted-domains-list")).not.toContainText("example.org");
+  await expect(options.locator("#otp-status")).toContainText("Unmuted example.org");
+  await options.locator("#test").click();
+  await expect(options.locator("#bridge")).toContainText("Local only");
+  await options.locator("#space-default").selectOption("personal");
+  await expect(options.locator("#space-status")).toContainText("Personal Space");
+
+  const page = await popup(options);
+  await page.locator("#appearance").click();
+  await page.locator("#theme").selectOption("dark");
+  await page.locator('[data-accent="amber"]').click();
+  await expect(options.locator("html")).toHaveAttribute("data-accent", "amber");
+  await page.locator("#close-appearance").click();
+  await page.locator("#space-all").click();
+  await page.locator("#capture").click();
+  const card = page.locator("li.clip-item").filter({ hasText: "Synthetic browser note" });
+  const action = (name: string) => card.getByRole("button", { name, exact: true });
+  await action("Pin").click();
+  await action("Unpin").click();
+  await action("Move to Work").click();
+  await expect(card).toHaveAttribute("data-space", "work");
+  await page.locator("#space-personal").click();
+  await expect(card).toHaveCount(0);
+  await page.locator("#space-work").click();
+  await expect(card).toHaveCount(1);
+  await page.locator("#search").fill("no-match");
+  await expect(card).toHaveCount(0);
+  await page.locator("#search").press("Escape");
+  await expect(card).toHaveCount(1);
+  if (await card.getAttribute("data-expanded") !== "true") await card.locator(".card-hit").click();
+  await action("Remove").click();
+  await expect(card).toHaveCount(0);
+  await page.locator("#undo").click();
+  await expect(card).toHaveCount(1);
+  await page.locator("#space-all").click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.locator("#choose-file").click();
+  await (await chooser).setFiles({ name: "test.bin", mimeType: "application/octet-stream", buffer: Buffer.from([0, 1, 255]) });
+  await expect(page.locator("#list")).toContainText("test.bin");
+  await expect(options.locator("#count")).toContainText("2 clips");
+});
+
+test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP actions", async ({ optionsPage: options }) => {
+  const context = options.context();
+  const cdp = await context.newCDPSession(options);
+  let versionId: string | undefined;
+  const transitions: string[] = [];
+  cdp.on("ServiceWorker.workerVersionUpdated", ({ versions }) => {
+    for (const version of versions) {
+      if (version.scriptURL === new URL("background.js", options.url()).href) {
+        transitions.push(version.runningStatus);
+        versionId = version.versionId;
+      }
+    }
+  });
+  await cdp.send("ServiceWorker.enable");
+  await expect.poll(() => versionId).toBeTruthy();
+  type VaultItem = {
+    text: string;
+    otpInfo?: { consumedAtMs?: number };
+    otpDismissed?: boolean;
+  };
+  const state = (): Promise<{ items: VaultItem[] }> =>
+    options.evaluate(() => chrome.runtime.sendMessage({ type: "GET_STATE" }));
+  const alarm = await options.evaluate(async (name) => {
+    const registered = await chrome.alarms.get(name);
+    await chrome.runtime.sendMessage({ type: "set_otp_settings", settings: { burnAfterPaste: true, maskByDefault: true } });
+    await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 317842." });
+    await chrome.runtime.sendMessage({ type: "SAVE_CLIP", item: { text: "Persistent synthetic clip" } });
+    // Force maintenance to re-probe after wake. Reading storage alone does not wake the worker.
+    await chrome.storage.session.remove("unisync_desktop_probe");
+    await chrome.alarms.create(name, { when: Date.now() + 2500, periodInMinutes: 1 });
+    return registered;
+  }, alarmName);
+  expect(alarm?.periodInMinutes).toBe(1);
+  // Playwright retains its Worker handle across MV3 suspensions. Chrome reports
+  // actual stops and restarts on the same registration via the CDP lifecycle.
+  transitions.length = 0;
+  await cdp.send("ServiceWorker.stopWorker", { versionId: versionId! });
+  await expect.poll(() => transitions).toContain("stopped");
+  await expect.poll(() => options.evaluate(async () => {
+    const probe = await chrome.storage.session.get("unisync_desktop_probe");
+    return Boolean(probe.unisync_desktop_probe);
+  }), { timeout: 12_000 }).toBe(true);
+  expect(transitions.slice(transitions.indexOf("stopped") + 1)).toContain("running");
+  expect((await state()).items).toHaveLength(2);
+  const page = await popup(options);
+  const otp = page.locator("#list .otp-card");
+  await otp.locator(".card-hit").click();
+  const action = (name: string) => otp.getByRole("button", { name, exact: true });
+  await action("Reveal").click();
+  await action("Mask").click();
+  await action("Copy Only").click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("317842");
+  await expect.poll(async () => (await state()).items.find((item) => item.otpInfo)?.otpInfo?.consumedAtMs).toBeTruthy();
+  await action("Copy & Burn").click();
+  await expect(otp).toHaveCount(0);
+  expect((await state()).items.map((item) => item.text)).toEqual(["Persistent synthetic clip"]);
+  await options.evaluate(() => chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 804297." }));
+  await otp.locator(".card-hit").click();
+  await action("Not an OTP").click();
+  await expect(otp).toHaveCount(0);
+  const dismissed = (await state()).items.find((item) => item.otpDismissed);
+  expect(dismissed?.text).toContain("804297");
+  expect(dismissed?.otpInfo).toBeUndefined();
+});
+
+test("the content script keeps codes private until keyboard acceptance and burns after fill", async ({ optionsPage: options }) => {
+  if (!(await options.locator("#otp-burn").isChecked())) {
+    await options.locator("#otp-burn").check();
+    await expect(options.locator("#otp-status")).toContainText("burned after pasting");
+  }
+  await options.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 617394." });
+  });
+  const tab = await options.context().newPage();
+  const url = "http://127.0.0.1/synthetic-otp";
+  await tab.route(url, (route) => route.fulfill({
+    contentType: "text/html",
+    body: '<!doctype html><input aria-label="Code" autocomplete="one-time-code" inputmode="numeric">',
+  }));
+  const response = await tab.goto(url);
+  expect(response?.ok()).toBe(true);
+  const field = tab.locator('input[autocomplete="one-time-code"]');
+  await field.focus();
+  const chip = tab.locator("[data-unisync-otp-host]");
+  await expect(chip).toHaveCount(1);
+  expect(await chip.evaluate((host) => host.shadowRoot === null)).toBe(true);
+  await expect(field).toHaveValue("");
+  await field.press("Enter");
+  await expect(field).toHaveValue("617394");
+  await expect(chip).toHaveCount(0);
+  await expect.poll(() => options.evaluate(async () =>
+    (await chrome.runtime.sendMessage({ type: "GET_STATE" })).items.length,
+  )).toBe(0);
+});

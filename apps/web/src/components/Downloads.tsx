@@ -75,8 +75,10 @@ export function Downloads() {
       );
       if (!response.ok) throw Error();
       const release = await response.json();
-      const files = release.assets
-        .filter((a: { browser_download_url: string }) =>
+      const rawAssets = Array.isArray(release?.assets) ? release.assets : [];
+      const files = rawAssets
+        .filter((a: { browser_download_url?: string }) =>
+          typeof a?.browser_download_url === "string" &&
           a.browser_download_url.startsWith(repo + "/releases/download/"),
         )
         .map((a: { name: string; browser_download_url: string }) => ({
