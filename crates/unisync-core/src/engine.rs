@@ -7432,7 +7432,9 @@ mod pairing_rotation_tests {
         //    invalid escape `\q`, backreference `\1`, invalid capture group names, empty/whitespace,
         //    and size-limit overflow) WITHOUT mutating in-memory `engine.otp_config()` or persisted
         //    `otp_config.json`.
+        let padded = format!("{}a", " ".repeat(512));
         let invalid_cases = [
+            ("padded-over-limit", padded.as_str(), true),
             ("bad-escape", r"OTP\q(\d{6})", true),
             ("lookahead", r"(?=123)\d{6}", true),
             ("backref", r"(\d{3})\1", true),

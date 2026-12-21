@@ -3483,29 +3483,25 @@ async fn pro124_auto_accept_lost_ack_idempotency_and_sender_restart_offering_rec
     })
     .await;
 
-    // Restart Guest at `guest_addr`, deliver the exact offer with lost ACK so Guest's AutoAcceptAll
-    // immediately transitions Guest's DB row to `Streaming` BEFORE Host receives `TeamDispatchOfferAck`!
-    let guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
+    // Quiesce the real sender so neither a fast response nor its periodic
+    // queue can complete delivery before the duplicate reaches Streaming.
     let wire_auto_offer = build_offer_wire_from_host_db(&host, did_auto);
+    host.shutdown();
+    let guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
     send_raw_team_offer_over_quic(&host, &guest, tid, &wire_auto_offer, false).await;
-
-    eventually("AutoAcceptAll moves guest dispatch to Streaming (or Completed)", || async {
-        guest
-            .engine
-            .storage()
-            .get_team_dispatch(did_auto)
-            .unwrap()
-            .is_some_and(|r| {
-                matches!(
-                    r.status,
-                    TeamDispatchStatus::Streaming | TeamDispatchStatus::AcceptedVerified
-                )
-            })
-    })
-    .await;
-
-    // Host's retry loop retries the duplicate `TeamDispatchOffer` while Guest is ALREADY `Streaming`!
-    // Guest MUST NOT reply `TeamDispatchCancel` — it must re-ACK and complete the transfer!
+    eventually("automatic decision committed before replay", || async {
+        guest.engine.storage().get_team_dispatch(did_auto).unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::Streaming)
+    }).await;
+    guest.engine.set_team_auto_accept_policy(tid, TeamAutoAcceptPolicy::AskEveryTime).unwrap();
+    let replay = send_raw_team_offer_over_quic(&host, &guest, tid, &wire_auto_offer, true).await;
+    assert!(matches!(replay,
+        Some(TeamWireMessage::TeamDispatchOfferAck { dispatch_id, .. }) if dispatch_id == did_auto
+    ));
+    assert_eq!(guest.engine.storage().get_team_dispatch(did_auto).unwrap().unwrap().status,
+               TeamDispatchStatus::Streaming);
+    drop(host);
+    let host = restart_live_node(host_cfg.clone(), host_vault.clone(), host_addr).await;
     eventually("AutoAccept lost-ACK retry completes cleanly to AcceptedVerified", || async {
         let h_status = host
             .engine
@@ -3534,6 +3530,7 @@ async fn pro124_auto_accept_lost_ack_idempotency_and_sender_restart_offering_rec
         Some(auto_file_bytes.as_slice())
     );
 
+    // The changed policy must not reclassify the original automatic choice.
     // Duplicate retry AFTER AutoAccept already reached `AcceptedVerified` MUST still re-ACK
     // idempotently (NEVER `TeamDispatchCancel`!) and MUST NOT duplicate Team Inbox entries.
     let replay_completed =
@@ -3772,4 +3769,132 @@ async fn pro124_auto_accept_lost_ack_idempotency_and_sender_restart_offering_rec
 
     host_final.shutdown();
     guest_final.shutdown();
+}
+
+/// The sender has already received the offer ACK, so its offline queue cannot
+/// rescue the response. Only the receiver's persisted choice can finish this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_offline_subset_survives_both_restarts_and_future_sender_trust() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let host_addr = host.engine.local_quic_addr();
+    let guest_addr = guest.engine.local_quic_addr();
+    let circle = host
+        .engine
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Durable selection".into(),
+            ttl_mode: TeamTtlMode::Persistent,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = circle.team_circle_id;
+    guest
+        .engine
+        .join_team_circle_room_code(tid, host_addr, &circle.room_code.unwrap())
+        .await
+        .unwrap();
+    let mut item_ids = Vec::new();
+    for text in ["selected example", "excluded example"] {
+        item_ids.push(
+            host.engine
+                .capture_manual_text(text.into(), None, None, &probe())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+        );
+    }
+    let batch = host
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest.engine.user_identity().user_id,
+                recipient_device_ids: vec![guest.engine.device_id()],
+                item_ids,
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("offer already acknowledged", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(id)
+            .unwrap()
+            .unwrap()
+            .status
+            == TeamDispatchStatus::AwaitingConsent
+    })
+    .await;
+    let wire = build_offer_wire_from_host_db(&host, id);
+    let selected = guest.engine.list_pending_team_offers()[0].items[0].team_item_id;
+    host.shutdown();
+    let err = guest
+        .engine
+        .respond_team_offer(
+            id,
+            TeamOfferAction::AcceptSubset,
+            Some(vec![selected]),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("saved for retry"), "{err}");
+    assert!(guest.engine.list_pending_team_offers().is_empty());
+    let guest_cfg = guest.config.clone();
+    let guest_vault = guest.vault.clone();
+    guest.shutdown();
+    drop(guest);
+    let guest = restart_live_node(guest_cfg, guest_vault, guest_addr).await;
+    assert!(guest.engine.list_pending_team_offers().is_empty());
+    // An identical duplicate on a separate real link must preserve the manual
+    // subset, even though future offers from this sender are now trusted.
+    assert!(
+        matches!(send_raw_team_offer_over_quic(&host, &guest, tid, &wire, true).await,
+        Some(TeamWireMessage::TeamDispatchOfferAck { dispatch_id, .. }) if dispatch_id == id)
+    );
+    assert!(guest
+        .engine
+        .respond_team_offer(id, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .is_err());
+    let host_cfg = host.config.clone();
+    let host_vault = host.vault.clone();
+    drop(host);
+    let host = restart_live_node(host_cfg, host_vault, host_addr).await;
+    eventually(
+        "persisted response completes with a visible receipt",
+        || async {
+            host.engine
+                .list_recent_team_receipts(Some(tid))
+                .iter()
+                .flat_map(|batch| &batch.device_receipts)
+                .any(|r| {
+                    r.dispatch_id == id
+                        && r.status == TeamDispatchStatus::AcceptedVerified
+                        && r.accepted_item_count == 1
+                        && r.blake3_receipt.is_some()
+                })
+        },
+    )
+    .await;
+    let inbox = guest.engine.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].items.len(), 1);
+    assert_eq!(inbox[0].items[0].row.team_item_id, selected);
+    let items = host.engine.storage().list_dispatch_items(id).unwrap();
+    assert_eq!(items[1].decision, TeamDispatchItemDecision::Skipped);
+    assert!(
+        matches!(send_raw_team_offer_over_quic(&host, &guest, tid, &wire, true).await,
+        Some(TeamWireMessage::TeamDispatchCancel { dispatch_id, .. }) if dispatch_id == id)
+    );
+    host.shutdown();
+    guest.shutdown();
 }

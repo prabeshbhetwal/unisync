@@ -496,7 +496,7 @@ fn compile_custom_otp_regex(pattern: &str) -> Result<Regex, String> {
     if trimmed.is_empty() {
         return Err("OTP regex pattern must not be empty".to_string());
     }
-    if trimmed.len() > MAX_CUSTOM_RULE_PATTERN_LEN {
+    if pattern.len() > MAX_CUSTOM_RULE_PATTERN_LEN {
         return Err(format!(
             "OTP regex pattern exceeds maximum length of {MAX_CUSTOM_RULE_PATTERN_LEN} bytes"
         ));
@@ -2075,7 +2075,10 @@ mod tests {
         // Invalid Rust regexes / unsupported PCRE features / bad group names / empty / overlong /
         // size-limit overflow (empirically verified against regex 1.13.2 / regex-syntax 0.8.12):
         let overlong = format!(r"(\d{{6}}){}", "a".repeat(MAX_CUSTOM_RULE_PATTERN_LEN));
+        let padded = format!("{}a", " ".repeat(MAX_CUSTOM_RULE_PATTERN_LEN));
+        assert!(validate_otp_regex(&padded[1..]).is_ok());
         let invalid_patterns: Vec<&str> = vec![
+            &padded,
             "",
             "   \t\n  ",
             r"OTP\q(\d{6})",
