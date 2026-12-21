@@ -108,9 +108,13 @@ struct SettingsView: View {
             .task(id: hostRefresh) { await refreshHosts() }
             .task(id: active && scenePhase == .active) {
                 guard active, scenePhase == .active else { return }
-                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                let denied = await withCheckedContinuation { continuation in
+                    UNUserNotificationCenter.current().getNotificationSettings { @Sendable settings in
+                        continuation.resume(returning: settings.authorizationStatus == .denied)
+                    }
+                }
                 guard !Task.isCancelled, !requestingNotificationPermission else { return }
-                notificationPermissionDenied = settings.authorizationStatus == .denied
+                notificationPermissionDenied = denied
             }
             .onChange(of: active, initial: true) { _, visible in
                 guard visible else { relayTokenDraft = ""; return }
