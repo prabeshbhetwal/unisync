@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
 import { act, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import { OtpPillCard, type OtpPillCardProps } from "../src/OtpPill";
@@ -67,6 +68,8 @@ test("OTP controls dispatch their own actions, show pager, mask and expiry state
   expect(document.querySelector('[aria-label="Mask code"]')?.getAttribute("aria-pressed")).toBe("true");
   await render(<OtpPillCard {...props} nowMs={now + 180_001} />);
   expect(document.querySelector<HTMLButtonElement>(".otp-pill-actions button")?.disabled).toBe(true);
+  const actions = document.querySelectorAll<HTMLButtonElement>(".otp-pill-actions button");
+  expect([...actions].map(button => button.disabled)).toEqual([true, true, false, false]);
   expect(document.querySelector<HTMLElement>(".otp-pill-hud")?.dataset.expired).toBe("true");
 });
 
@@ -138,3 +141,26 @@ test("ambient OTP actions send the selected item to their dedicated IPC commands
   await clickText("Not OTP");
   expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
 });
+
+for (const satellite of ["stack", "offer"] as const) {
+  test(`closing the OTP preserves the active ${satellite}`, async () => {
+    const calls: string[] = [];
+    const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+    const stack = { armed: satellite === "stack", mode: "fifo", items: [], can_undo_last_pop: false, auto_pop_experimental: false };
+    mockWindows("ambient-hud");
+    mockIPC((command) => {
+      calls.push(command);
+      if (command === "list_active_otps") return [live];
+      if (command === "get_paste_stack_state") return stack;
+      if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+      if (command === "get_content_hidden") return false;
+      if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+      return null;
+    }, { shouldMockEvents: true });
+    await render(<AmbientHudWindow />);
+    if (satellite === "offer") await act(async () => { await emit("unisync://team-offer", { dispatch_id: "offer", team_circle_name: "Team", sender_display_name: "Alex", sender_initials: "A", sender_device_name: "Phone", total_bytes: 0, has_sensitive_items: false, items: [] }); });
+    await click('[aria-label="Close code pill"]');
+    expect(calls).not.toContain("hide_otp_pill");
+    expect(document.querySelector(satellite === "stack" ? ".fifo-hud" : ".edge-blade")).not.toBeNull();
+  });
+}

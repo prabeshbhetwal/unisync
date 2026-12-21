@@ -47,6 +47,7 @@ beforeEach(async () => {
     if (command === "create_team_circle" || command === "join_team_circle_code") return circle;
     if (command === "respond_team_nearby_join") return "circle";
     if (command === "set_otp_config") return (args as { config: unknown }).config;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
     if (command === "get_otp_capture_status") {
       if (!captureStatus) throw new Error("unavailable");
       return captureStatus;
@@ -91,9 +92,11 @@ for (const [ttlLabel, ttlMode] of [["4h", "ephemeral_4h"], ["12 hours", "today"]
       const props = modalProps();
       await mount(<TeamCircleModal {...props} />);
       await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Design Sprint"]')!, "  Design  ");
-      await click(ttlLabel); await click(policyLabel);
-      const switches = document.querySelectorAll<HTMLInputElement>('input[role="switch"]');
-      await act(async () => { switches[0].click(); switches[1].click(); });
+      await click(ttlLabel);
+      await act(async () => document.querySelector<HTMLElement>("details summary")!.click());
+      await click(policyLabel);
+      const toggle = (text: string) => [...document.querySelectorAll("label")].find(label => label.textContent?.includes(text))!.querySelector<HTMLInputElement>('input[role="switch"]')!;
+      await act(async () => { toggle("Allow a private network").click(); toggle("Hide this circle nearby").click(); });
       await click("Create circle");
       expect(calls).toContainEqual({ command: "create_team_circle", args: {
         name: "Design", monogram: null, ttlMode, joinPolicy, lanOnly: false, allowMeshVpn: true, stealthMdns: true,
@@ -238,6 +241,43 @@ test("OTP rules accept the advertised Rust case-insensitive syntax, reject malfo
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules[0].enabled).toBe(false);
   await click("Remove rule Bank");
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules).toEqual([]);
+});
+
+test("OTP rules reject an empty flag-only pattern and keep the draft after a failed save", async () => {
+  await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true }} run={async task => { await task(); return true; }} notify={mock()} />);
+  const name = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  await change(name, "Bank"); await change(pattern, "(?i)"); await click("Add rule");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("empty");
+  expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
+  await change(pattern, "(?im)code[0-9]+");
+  rejected = "set_otp_config";
+  await click("Add rule");
+  expect(name.value).toBe("Bank"); expect(pattern.value).toBe("(?im)code[0-9]+");
+  rejected = null;
+  await click("Add rule");
+  expect(name.value).toBe(""); expect(pattern.value).toBe("");
+});
+
+for (const prefix of ["(?i)", "(?m)", "(?s)", "(?im)", "(?x)"]) {
+  test(`OTP rule permits native inline flag ${prefix}`, async () => {
+    await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }} run={async task => { await task(); return true; }} notify={mock()} />);
+    await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
+    await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, `${prefix}code([0-9]+)`);
+    await click("Add rule");
+    expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(1);
+  });
+}
+
+test("OTP rules enforce the native pattern byte limit", async () => {
+  const initial = { ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] };
+  const section = (config: typeof initial) => <OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />;
+  await mount(section(initial));
+  await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
+  await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, "é".repeat(257));
+  await click("Add rule");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("512 bytes");
+  expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
 });
 
 test("IMAP test and enable send the current connection settings and clear the password field", async () => {

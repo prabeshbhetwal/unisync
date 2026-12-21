@@ -177,17 +177,24 @@ impl AmbientHudStateDto {
 
     /// Estimates the logical height needed by active satellites in the right-edge HUD stack.
     pub fn estimated_logical_height(&self) -> f64 {
-        let mut h = 16.0; // vertical outer padding
+        let mut h: f64 = 16.0; // vertical outer padding
         if !self.privacy_veil && !self.active_otps.is_empty() {
             // Reserve room for the three card rows, progress track and shadow bleed.
             h += 160.0;
         }
         if !self.privacy_veil && (self.paste_stack.armed || !self.paste_stack.items.is_empty()) {
             h += 50.0;
+            if self.active_otps.is_empty() && self.pending_team_offers.is_empty() {
+                // Keep space above the solo queue for its upwards-opening menu.
+                h = h.max(180.0);
+            }
         }
         if !self.privacy_veil && !self.pending_team_offers.is_empty() {
             let visible_blades = self.pending_team_offers.len().min(2) as f64;
-            h += visible_blades * 196.0;
+            h += visible_blades * 244.0;
+            if self.pending_team_offers.len() > 2 {
+                h += 24.0;
+            }
         }
         h.clamp(AMBIENT_HUD_MIN_HEIGHT_LOGICAL, AMBIENT_HUD_MAX_HEIGHT_LOGICAL)
     }
@@ -2139,9 +2146,13 @@ mod tests {
         hud.paste_stack.armed = true;
         assert_eq!(hud.estimated_logical_height(), 226.0);
         hud.pending_team_offers.push(serde_json::json!({ "dispatch_id": "d-1" }));
-        assert_eq!(hud.estimated_logical_height(), 422.0);
+        assert_eq!(hud.estimated_logical_height(), 470.0);
         hud.privacy_veil = true;
         assert_eq!(hud.estimated_logical_height(), AMBIENT_HUD_MIN_HEIGHT_LOGICAL);
+        hud.privacy_veil = false;
+        hud.active_otps.clear();
+        hud.pending_team_offers.clear();
+        assert_eq!(hud.estimated_logical_height(), 180.0);
     }
 
     #[test]

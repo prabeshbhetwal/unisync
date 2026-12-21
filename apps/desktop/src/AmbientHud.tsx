@@ -571,7 +571,7 @@ export function AmbientHudWindow() {
   if (hidden || privacyVeil) return null;
   const showOtp = Boolean(currentOtp);
   const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone;
-  const visibleOffers = pendingOffers;
+  const visibleOffers = pendingOffers.slice(0, 2);
 
   const handleOtpPaste = async () => {
     if (otpBusy || !currentOtp) return;
@@ -665,7 +665,9 @@ export function AmbientHudWindow() {
           onDismiss={() => void handleOtpDismiss()}
           onClose={() => {
             setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
-            void api.hideOtpPill().catch(() => {});
+            if (!showStack && pendingOffers.length === 0 && activeOtps.length <= 1) {
+              void api.hideOtpPill().catch(() => {});
+            }
           }}
           onPrev={() => setOtpIndex((idx) => (idx - 1 + activeOtps.length) % activeOtps.length)}
           onNext={() => setOtpIndex((idx) => (idx + 1) % activeOtps.length)}
@@ -712,6 +714,9 @@ export function AmbientHudWindow() {
           }}
         />
       ))}
+      {pendingOffers.length > visibleOffers.length && (
+        <small className="mono" style={{ color: "var(--ink-2)" }}>+{pendingOffers.length - visibleOffers.length} more offers</small>
+      )}
     </main>
   );
 }

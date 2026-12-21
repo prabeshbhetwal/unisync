@@ -3167,7 +3167,12 @@ kbd {
   align-items: flex-end;
   gap: 8px;
   background: transparent;
+  min-height: 100vh;
+  max-height: 100vh;
+  overflow-y: auto;
 }
+.ambient-hud-stack > * { flex-shrink: 0; }
+.ambient-hud-stack > :first-child { margin-top: auto; }
 
 .otp-pill-hud {
   width: 100%;
@@ -3201,15 +3206,15 @@ kbd {
   gap: 4px;
 }
 .otp-pill-title { min-width: 0; flex: 1; color: var(--ink-1); font-size: 12px; }
-.otp-pill-title strong { min-width: 0; flex: 0 1 auto; }
+.otp-pill-title strong { min-width: 0; flex: 0 0 auto; max-width: 55%; }
 .otp-pill-badge { display: inline-flex; flex: none; }
-.otp-pill-origin { min-width: 0; color: var(--ink-3); font-size: 10px; }
+.otp-pill-origin { min-width: 0; flex: 0 10 auto; color: var(--ink-3); font-size: 10px; }
 .otp-pill-head-right, .otp-pill-pager, .otp-pill-code-meta { flex: none; }
 .otp-pill-pager { gap: 1px; color: var(--ink-2); }
 .otp-pill-pager small { font-size: 9px; white-space: nowrap; }
 .otp-pill-hud .otp-channel-pill, .otp-pill-hud .otp-countdown-pill,
 .otp-pill-hud .otp-copied-pill {
-  min-height: 20px;
+  height: 20px;
   padding: 0 6px;
   font-size: 9px;
   white-space: nowrap;
@@ -3217,20 +3222,21 @@ kbd {
 .otp-pill-hud .otp-channel-pill { flex: none; }
 .otp-pill-hud .otp-countdown-pill { font-variant-numeric: tabular-nums; }
 .otp-pill-hud .otp-countdown-pill.is-urgent { color: var(--sig-amber); border-color: var(--sig-amber-bdr); }
-.otp-pill-hud .otp-pill-mini-btn { flex: none; width: 21px; padding: 0; }
+.otp-pill-hud .otp-pill-mini-btn { flex: none; width: 21px; height: 21px; border-radius: 6px; padding: 0; }
 .otp-pill-code-row { gap: 10px; min-width: 0; min-height: 30px; }
-.otp-pill-code { min-width: 0; overflow: hidden; color: var(--ink-1); font-size: 20px; font-weight: 650; line-height: 1.2; white-space: nowrap; }
+.otp-pill-code { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink-1); font-size: 20px; font-weight: 650; line-height: 1.2; white-space: nowrap; }
 .otp-pill-code.is-masked { letter-spacing: 2px; }
 .otp-pill-hud .otp-copied-pill { gap: 3px; color: var(--sig-em); background: var(--sig-em-sub); border-color: var(--sig-em-bdr); }
 .otp-pill-actions { display: grid; grid-template-columns: 1fr 1fr 1fr 1.15fr; gap: 6px; }
 .otp-pill-hud .otp-pill-btn { min-width: 0; padding: 0 3px; gap: 3px; white-space: nowrap; }
 .otp-pill-hud .otp-pill-not-otp { background: transparent; }
+.otp-pill-hud .btn:not(.pri):hover:not(:disabled) { border-color: color-mix(in srgb, var(--ink-1) 28%, transparent); }
 .otp-pill-progress-track { position: absolute; left: 12px; right: 12px; bottom: 5px; height: 2.5px; border-radius: 99px; background: var(--surface-well); overflow: hidden; }
 .otp-pill-progress-fill { height: 100%; border-radius: inherit; background: var(--sig-amber); transition: width 500ms linear; }
 
 .fifo-hud {
   min-width: 212px;
-  max-width: 324px;
+  max-width: 328px;
   height: 36px;
   padding: 0 8px 0 10px;
   border-radius: 9999px;

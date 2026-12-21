@@ -132,10 +132,17 @@ test("main history search and content tabs send their active filters and clear c
     Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "meeting");
     input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
   });
-  await act(async () => { await Bun.sleep(200); });
+  for (let i = 0; i < 40 && !callsWithArgs.some(c => c.command === "search_items_page" && (c.args as { query?: string }).query === "meeting"); i++) {
+    await act(async () => { await Bun.sleep(20); });
+  }
   expect(callsWithArgs.some(c => c.command === "search_items_page" && (c.args as { query?: string }).query === "meeting")).toBe(true);
+  const beforeClear = callsWithArgs.length;
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!.click());
   expect(input.value).toBe("");
+  for (let i = 0; i < 40 && !callsWithArgs.slice(beforeClear).some(c => c.command === "search_items_page" && (c.args as { query: string | null }).query === null); i++) {
+    await act(async () => { await Bun.sleep(20); });
+  }
+  expect(callsWithArgs.slice(beforeClear).some(c => c.command === "search_items_page" && (c.args as { query: string | null }).query === null)).toBe(true);
   await clickButton("Images");
   await act(async () => { await Bun.sleep(30); });
   expect(callsWithArgs.some(c => c.command === "search_items_page" && (c.args as { kind?: string }).kind === "Image")).toBe(true);
