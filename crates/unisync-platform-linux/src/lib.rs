@@ -336,17 +336,16 @@ mod platform {
             mark_wayland_data_control_unsupported();
         }
 
-        fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
-            x11_backend::read_x11_plain_text()
-        }
-
-        fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError> {
-            x11_backend::clear_x11_clipboard()
+        fn clear_x11_clipboard_if_matches(
+            &mut self,
+            expected: &str,
+        ) -> Result<bool, LinuxPlatformError> {
+            x11_backend::clear_x11_clipboard_if_matches(expected)
         }
     }
 
     /// Clears the Linux clipboard (Wayland via `wl-copy --clear` with automatic XWayland
-    /// fallback, or X11 via clearing `CLIPBOARD` selection ownership) ONLY when its current
+    /// fallback, or X11 via releasing UniSync-owned `CLIPBOARD` selection ownership) when its current
     /// plain-text content matches `expected` (trimmed).
     ///
     /// Returns `Ok(true)` if cleared, or `Ok(false)` if `expected` was empty, the clipboard was

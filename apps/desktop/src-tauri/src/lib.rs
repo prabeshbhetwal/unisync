@@ -41,6 +41,8 @@ mod image_preview;
 mod image_viewer_tools;
 mod manual_capture;
 mod native_security;
+mod operation_queue;
+use operation_queue::PasteQueue;
 mod otp_bridge;
 mod overlay_windows;
 mod paste_stack;
@@ -666,14 +668,7 @@ pub(crate) fn evaluate_live_otp_delivery(
     if lock_unpoisoned(hud_dismissed_otp_ids).contains(&item_id) {
         return None;
     }
-    let live_record = engine
-        .list_active_otps()
-        .ok()?
-        .into_iter()
-        .find(|rec| rec.id == item_id)?;
-    if !event_pump::is_unconsumed_active_otp(&live_record) {
-        return None;
-    }
+    let live_record = find_live_otp(engine, item_id).ok()??;
     if lock_unpoisoned(hud_dismissed_otp_ids).contains(&item_id) {
         return None;
     }
@@ -696,15 +691,15 @@ pub(crate) enum IncomingOtpWorkOutcome {
 }
 
 /// Executes one queued incoming OTP item off the broadcast pump, re-reading live OTP config,
-/// session HUD dismissals, and engine eligibility right before acquiring `paste_lock`, right
-/// after acquiring `paste_lock` (before touching the OS clipboard), and again right before
+/// session HUD dismissals, and engine eligibility right before starting the paste turn, right
+/// after starting the paste turn (before touching the OS clipboard), and again right before
 /// emitting `"otp-arrival"` so queued items behind slow clipboard work never use stale config
 /// or copy/announce an already-disabled, HUD-dismissed, consumed, burned, dismissed, or expired code.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_incoming_otp_work<CopyFn, CopyFut, EmitFn>(
     engine: &Arc<UniSyncEngine>,
     hud_dismissed_otp_ids: &Arc<Mutex<HashSet<Uuid>>>,
-    paste_lock: &tokio::sync::Mutex<()>,
+    paste_queue: &PasteQueue,
     shutting_down: &AtomicBool,
     item_id: Uuid,
     origin_device_name: String,
@@ -733,7 +728,7 @@ where
     };
 
     let auto_copied = if initial.auto_copy {
-        let _paste = paste_lock.lock().await;
+        let _paste = paste_queue.enter().await;
         if shutting_down.load(Ordering::Acquire) {
             return IncomingOtpWorkOutcome::SkippedIneligible;
         }
@@ -828,8 +823,8 @@ pub(crate) struct AppState {
     /// Strictly FIFO worker channel for ephemeral OTP clipboard auto-copy and expiry auto-clear.
     otp_clipboard_tx: tokio::sync::mpsc::UnboundedSender<OtpClipboardWork>,
     pub(crate) prefs: Arc<RwLock<DesktopPrefs>>,
-    pub(crate) prefs_writer: Arc<Mutex<()>>,
-    pub(crate) paste_lock: tokio::sync::Mutex<()>,
+    pub(crate) prefs_writer: Arc<crate::operation_queue::WriteQueue>,
+    pub(crate) paste_queue: PasteQueue,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
     mcp_running: Arc<AtomicBool>,
@@ -841,7 +836,7 @@ pub(crate) struct AppState {
     #[allow(dead_code)]
     pub(crate) last_external_hwnd: AtomicIsize,
     tracked_clipboard_otps: Mutex<otp_bridge::TrackedClipboardOtps>,
-    /// Per-OTP paste grace deadlines (`Instant::now() + 350ms`) recorded inside `paste_lock` so
+    /// Per-OTP paste grace deadlines (`Instant::now() + 350ms`) recorded during the paste turn so
     /// immediate burn/delete/expiry events defer clipboard clearing until the target app finishes
     /// reading the pasted verification code.
     otp_paste_grace_until: Arc<Mutex<HashMap<Uuid, Instant>>>,
@@ -898,18 +893,18 @@ pub(crate) fn write_desktop_prefs_to_dir(
 /// Executes a read-modify-persist-commit transaction on [`DesktopPrefs`] strictly serialized
 /// under `prefs_writer`.
 ///
-/// Lock order: `prefs_writer` -> brief `prefs.read()` -> atomic disk write -> brief `prefs.write()`.
+/// Transaction order: `prefs_writer` -> brief `prefs.read()` -> atomic disk write -> brief `prefs.write()`.
 /// On disk write failure, in-memory `prefs` is left completely untouched.
 pub(crate) fn mutate_prefs_transactional<F, R>(
     prefs: &Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: &Arc<Mutex<()>>,
+    prefs_writer: &Arc<crate::operation_queue::WriteQueue>,
     data_dir: &Path,
     mutate: F,
 ) -> Result<R, String>
 where
     F: FnOnce(&mut DesktopPrefs) -> R,
 {
-    let _writer = lock_unpoisoned(prefs_writer);
+    let _writer = prefs_writer.enter();
     let mut candidate = read_unpoisoned(prefs).clone();
     let result = mutate(&mut candidate);
     write_desktop_prefs_to_dir(data_dir, &candidate)?;
@@ -932,7 +927,7 @@ pub(crate) fn privacy_policy_from_prefs(prefs: &DesktopPrefs) -> PrivacyPolicyCo
 /// to persisted preferences.
 pub(crate) fn mutate_privacy_prefs_transactional<M, A>(
     prefs: &Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: &Arc<Mutex<()>>,
+    prefs_writer: &Arc<crate::operation_queue::WriteQueue>,
     data_dir: &Path,
     mutate: M,
     apply_runtime: A,
@@ -941,7 +936,7 @@ where
     M: FnOnce(&mut DesktopPrefs),
     A: FnOnce(&PrivacyPolicyConfig),
 {
-    let _writer = lock_unpoisoned(prefs_writer);
+    let _writer = prefs_writer.enter();
     let mut candidate = read_unpoisoned(prefs).clone();
     mutate(&mut candidate);
     let policy = privacy_policy_from_prefs(&candidate);
@@ -956,7 +951,7 @@ where
 /// IDs and concurrent registrations never desync manifests from persisted preferences.
 pub(crate) fn register_browser_native_host_transactional<F>(
     prefs: &Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: &Arc<Mutex<()>>,
+    prefs_writer: &Arc<crate::operation_queue::WriteQueue>,
     data_dir: &Path,
     chrome_extension_ids: Option<Vec<String>>,
     register_fn: F,
@@ -969,7 +964,7 @@ where
         None => None,
     };
 
-    let _writer = lock_unpoisoned(prefs_writer);
+    let _writer = prefs_writer.enter();
     let mut candidate = read_unpoisoned(prefs).clone();
     let effective_ids = match validated_override {
         Some(ids) => ids,
@@ -1355,6 +1350,53 @@ fn remember_external_foreground_window(app: &AppHandle, win: &tauri::WebviewWind
     }
 }
 
+// list_active_otps is a 100-row preview. Use the visible, keyset-paginated
+// OTP query for membership checks, in particular before pruning any dismissals.
+fn all_active_otps(engine: &UniSyncEngine) -> Result<Vec<PasteRecord>, String> {
+    let filter = ShelfSearchFilter {
+        active_otp_only: true,
+        sort_order: SortOrder::ChronologicalOnly,
+        limit: 100,
+        ..Default::default()
+    };
+    let mut records = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = engine
+            .storage()
+            .search_items_page(&filter, cursor.as_ref(), false)
+            .map_err(|err| err.to_string())?;
+        records.extend(page.items.into_iter().filter(|rec| rec.otp_info.is_some()));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(records);
+        }
+    }
+}
+
+fn find_live_otp(engine: &UniSyncEngine, item_id: Uuid) -> Result<Option<PasteRecord>, String> {
+    Ok(all_active_otps(engine)?
+        .into_iter()
+        .find(|rec| rec.id == item_id && event_pump::is_unconsumed_active_otp(rec)))
+}
+
+fn live_hud_otps(
+    engine: &UniSyncEngine,
+    dismissed: Option<&Mutex<HashSet<Uuid>>>,
+) -> Result<Vec<PasteRecord>, String> {
+    // A dismissal made while SQLite is busy belongs to a later snapshot.
+    let previous = dismissed.map(|ids| lock_unpoisoned(ids).clone());
+    let mut live = all_active_otps(engine)?;
+    live.retain(event_pump::is_unconsumed_active_otp);
+    if let (Some(ids), Some(previous)) = (dismissed, previous) {
+        if !previous.is_empty() {
+            let active: HashSet<_> = live.iter().map(|rec| rec.id).collect();
+            lock_unpoisoned(ids).retain(|id| !previous.contains(id) || active.contains(id));
+        }
+    }
+    Ok(live)
+}
+
 /// Collects active, unexpired, non-deleted, unconsumed OTP records currently eligible for live
 /// HUD/overlay display, respecting `otp_config.enabled` and optional per-session HUD dismissals
 /// (pruning any dismissed IDs that are no longer live/unconsumed in storage).
@@ -1365,25 +1407,12 @@ pub(crate) fn collect_visible_active_otps(
     if !engine.otp_config().enabled {
         return Vec::new();
     }
-    let live = engine.list_active_otps().unwrap_or_default();
-    if let Some(dismissed_lock) = hud_dismissed_otp_ids {
-        let live_ids: HashSet<Uuid> = live
-            .iter()
-            .filter(|rec| event_pump::is_unconsumed_active_otp(rec))
-            .map(|r| r.id)
-            .collect();
-        let mut dismissed = lock_unpoisoned(dismissed_lock);
-        dismissed.retain(|id| live_ids.contains(id));
-        live.into_iter()
-            .filter(|rec| {
-                event_pump::is_unconsumed_active_otp(rec) && !dismissed.contains(&rec.id)
-            })
-            .collect()
-    } else {
-        live.into_iter()
-            .filter(event_pump::is_unconsumed_active_otp)
-            .collect()
+    let mut live = live_hud_otps(engine, hud_dismissed_otp_ids).unwrap_or_default();
+    if let Some(ids) = hud_dismissed_otp_ids {
+        let dismissed = lock_unpoisoned(ids);
+        live.retain(|rec| !dismissed.contains(&rec.id));
     }
+    live
 }
 
 /// Dismisses a single active OTP from the Ambient HUD satellite without touching Paste Stack,
@@ -1398,28 +1427,14 @@ pub(crate) fn dismiss_otp_from_hud(
     hud_dismissed_otp_ids: &Mutex<HashSet<Uuid>>,
     item_id: Option<Uuid>,
 ) -> Option<Uuid> {
-    let live = engine.list_active_otps().unwrap_or_default();
-    let live_ids: HashSet<Uuid> = live
-        .iter()
-        .filter(|rec| event_pump::is_unconsumed_active_otp(rec))
-        .map(|rec| rec.id)
-        .collect();
+    let live = live_hud_otps(engine, Some(hud_dismissed_otp_ids)).ok()?;
     let mut dismissed = lock_unpoisoned(hud_dismissed_otp_ids);
-    dismissed.retain(|id| live_ids.contains(id));
-
-    let target_id = match item_id {
-        Some(id) if live_ids.contains(&id) => Some(id),
-        Some(_) => None,
-        None => live
-            .into_iter()
-            .find(|rec| event_pump::is_unconsumed_active_otp(rec) && !dismissed.contains(&rec.id))
-            .map(|rec| rec.id),
-    };
-
-    if let Some(id) = target_id {
-        dismissed.insert(id);
-    }
-    target_id
+    let target = live.iter().find(|rec| match item_id {
+        Some(id) => rec.id == id,
+        None => !dismissed.contains(&rec.id),
+    })?;
+    dismissed.insert(target.id);
+    Some(target.id)
 }
 
 /// Reconciles `hud_dismissed_otp_ids` after saving [`OtpConfig`].
@@ -1436,29 +1451,18 @@ pub(crate) fn reconcile_hud_dismissed_otps_after_config_update(
         lock_unpoisoned(hud_dismissed_otp_ids).clear();
         return;
     }
-    let live_ids: HashSet<Uuid> = engine
-        .list_active_otps()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(event_pump::is_unconsumed_active_otp)
-        .map(|rec| rec.id)
-        .collect();
-    lock_unpoisoned(hud_dismissed_otp_ids).retain(|id| live_ids.contains(id));
+    // An incomplete query must leave all existing dismissals intact.
+    let _ = live_hud_otps(engine, Some(hud_dismissed_otp_ids));
 }
 
 /// Loads and validates an active, unexpired, non-deleted, unconsumed OTP record for manual
-/// copy/paste. Must be called AFTER acquiring `paste_lock` so a concurrent burn, consume,
+/// copy/paste. Must be called AFTER starting the paste turn so a concurrent burn, consume,
 /// dismiss, delete, or expiry never races ahead and leaves a stale code written to the clipboard.
 pub(crate) fn load_live_manual_otp_record(
     engine: &UniSyncEngine,
     item_id: Uuid,
 ) -> Result<PasteRecord, String> {
-    engine
-        .list_active_otps()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|rec| rec.id == item_id)
-        .filter(event_pump::is_unconsumed_active_otp)
+    find_live_otp(engine, item_id)?
         .ok_or_else(|| "Verification code is no longer available".to_string())
 }
 
@@ -1497,12 +1501,12 @@ pub(crate) fn remaining_otp_paste_grace(
     remaining
 }
 
-/// Executes a manual OTP copy serialized under `paste_lock`, loading and validating the live OTP
-/// record INSIDE `paste_lock` before touching the OS clipboard.
+/// Executes a manual OTP copy serialized by `paste_queue`, loading and validating the live OTP
+/// record during the paste turn before touching the OS clipboard.
 pub(crate) async fn copy_otp_item_with<WriteFn, WriteFut>(
     engine: &Arc<UniSyncEngine>,
     overlays: &overlay_windows::OverlayRuntimeState,
-    paste_lock: &tokio::sync::Mutex<()>,
+    paste_queue: &PasteQueue,
     item_id: Uuid,
     write_clipboard: WriteFn,
 ) -> Result<String, String>
@@ -1511,7 +1515,7 @@ where
     WriteFut: std::future::Future<Output = Result<String, String>>,
 {
     overlays.require_visible_content()?;
-    let _paste = paste_lock.lock().await;
+    let _paste = paste_queue.enter().await;
     overlays.require_visible_content()?;
     let eng = Arc::clone(engine);
     let rec = tokio::task::spawn_blocking(move || load_live_manual_otp_record(&eng, item_id))
@@ -1520,16 +1524,16 @@ where
     write_clipboard(rec).await
 }
 
-/// Executes the `paste_lock`-serialized critical section of `paste_otp_item`: acquires
-/// `paste_lock` FIRST, re-validates privacy veil and loads the live OTP record INSIDE
-/// `paste_lock`, writes it ephemerally to the clipboard, sends the paste keystroke, and records
-/// the paste grace deadline BEFORE releasing `paste_lock` so immediate burn/delete/expiry events
+/// Executes the serialized critical section of `paste_otp_item`: acquires
+/// a paste turn FIRST, re-validates privacy veil and loads the live OTP record INSIDE
+/// `paste_queue`, writes it ephemerally to the clipboard, sends the paste keystroke, and records
+/// the paste grace deadline BEFORE ending the paste turn so immediate burn/delete/expiry events
 /// defer clipboard clearing until after the paste grace period elapses.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_paste_otp_critical_section<WriteFn, WriteFut, PasteFn, PasteFut>(
     engine: &Arc<UniSyncEngine>,
     overlays: &overlay_windows::OverlayRuntimeState,
-    paste_lock: &tokio::sync::Mutex<()>,
+    paste_queue: &PasteQueue,
     otp_paste_grace_until: &Mutex<HashMap<Uuid, Instant>>,
     paste_grace_duration: Duration,
     item_id: Uuid,
@@ -1543,7 +1547,7 @@ where
     PasteFut: std::future::Future<Output = Result<(), String>>,
 {
     overlays.require_visible_content()?;
-    let _paste = paste_lock.lock().await;
+    let _paste = paste_queue.enter().await;
     overlays.require_visible_content()?;
     let eng = Arc::clone(engine);
     let rec = tokio::task::spawn_blocking(move || load_live_manual_otp_record(&eng, item_id))
@@ -1556,13 +1560,21 @@ where
         .unwrap_or_default();
 
     let _written = write_clipboard(rec).await?;
-    send_paste().await?;
-    record_otp_paste_grace(
-        otp_paste_grace_until,
-        item_id,
-        Instant::now() + paste_grace_duration,
-    );
+    paste_with_otp_grace(otp_paste_grace_until, item_id, paste_grace_duration, send_paste()).await?;
     Ok(fallback_codes)
+}
+
+// Both direct and stack paste establish the deadline before another clipboard
+// operation can run. A failed paste has no pending target read.
+async fn paste_with_otp_grace(
+    deadlines: &Mutex<HashMap<Uuid, Instant>>,
+    item_id: Uuid,
+    grace: Duration,
+    paste: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    paste.await?;
+    record_otp_paste_grace(deadlines, item_id, Instant::now() + grace);
+    Ok(())
 }
 
 /// Pure/testable builder for [`overlay_windows::AmbientHudStateDto`] shared by production HUD
@@ -1624,10 +1636,7 @@ fn sync_otp_pill_visibility(app: &AppHandle, state: &Arc<AppState>) {
     sync_ambient_hud(app, state);
 }
 
-pub(crate) async fn write_ephemeral_otp_clipboard(
-    state: &Arc<AppState>,
-    record: &PasteRecord,
-) -> Result<String, String> {
+fn otp_clipboard_codes(record: &PasteRecord) -> Result<(String, String), String> {
     let (display_code, paste_code) = if let Some(ref otp) = record.otp_info {
         let norm = otp.normalized_code.trim();
         let paste = if !norm.is_empty() {
@@ -1647,6 +1656,14 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
     if paste_code.is_empty() {
         return Err("Verification code is empty".into());
     }
+    Ok((display_code, paste_code))
+}
+
+pub(crate) async fn write_ephemeral_otp_clipboard(
+    state: &Arc<AppState>,
+    record: &PasteRecord,
+) -> Result<String, String> {
+    let (display_code, paste_code) = otp_clipboard_codes(record)?;
 
     #[cfg(windows)]
     {
@@ -1664,23 +1681,25 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        state.write_to_os_clipboard(record.clone(), true).await?;
+        // Plain-text mode alone would paste the entire originating message.
+        let payload = plain_clipboard_record(state.engine.device_id(), paste_code.clone());
+        state.write_to_os_clipboard(payload, true).await?;
     }
 
     lock_unpoisoned(&state.tracked_clipboard_otps).track(record.id, &display_code, &paste_code);
     Ok(paste_code)
 }
 
-/// Serializes draining `tracked_clipboard_otps` and running `clear_codes` under `paste_lock`
+/// Serializes draining `tracked_clipboard_otps` and running `clear_codes` by `paste_queue`
 /// while respecting any active paste grace deadline (`otp_paste_grace_until`) so:
 /// 1. Any concurrent in-flight `write_ephemeral_otp_clipboard` (which calls `track(...)` while
-///    holding `paste_lock`) completes before `take(...)` runs, preventing missed clears or orphans;
+///    occupying the paste queue) completes before `take(...)` runs, preventing missed clears or orphans;
 /// 2. Immediate deletion/burn/expiry events during an active paste grace window defer the clear
-///    until after the grace period elapses (sleeping WITHOUT holding `paste_lock`) instead of
+///    until after the grace period elapses (sleeping WITHOUT occupying the paste queue) instead of
 ///    wiping the clipboard before the target application reads Ctrl+V/Cmd+V.
 pub(crate) async fn clear_tracked_otp_clipboard_with<F, Fut>(
     engine: &UniSyncEngine,
-    paste_lock: &tokio::sync::Mutex<()>,
+    paste_queue: &PasteQueue,
     tracked_clipboard_otps: &Mutex<otp_bridge::TrackedClipboardOtps>,
     otp_paste_grace_until: &Mutex<HashMap<Uuid, Instant>>,
     item_id: Uuid,
@@ -1692,7 +1711,7 @@ pub(crate) async fn clear_tracked_otp_clipboard_with<F, Fut>(
 {
     loop {
         let grace_wait = {
-            let _paste = paste_lock.lock().await;
+            let _paste = paste_queue.enter().await;
             if let Some(delay) = remaining_otp_paste_grace(otp_paste_grace_until, item_id) {
                 Some(delay)
             } else {
@@ -1725,7 +1744,7 @@ pub(crate) async fn clear_tracked_otp_clipboard(
 ) {
     clear_tracked_otp_clipboard_with(
         &state.engine,
-        &state.paste_lock,
+        &state.paste_queue,
         &state.tracked_clipboard_otps,
         &state.otp_paste_grace_until,
         item_id,
@@ -3455,7 +3474,7 @@ async fn copy_otp_item(
     copy_otp_item_with(
         &state.engine,
         &state.overlays,
-        &state.paste_lock,
+        &state.paste_queue,
         parsed_id,
         move |rec| async move { write_ephemeral_otp_clipboard(&st_write, &rec).await },
     )
@@ -3561,14 +3580,14 @@ async fn paste_otp_item(
     let app_paste = app.clone();
     let st_paste = state.inner().clone();
 
-    // Acquire `paste_lock` FIRST, validate live OTP eligibility INSIDE `paste_lock`, write
+    // Acquire a paste turn FIRST, validate live OTP eligibility during the paste turn, write
     // ephemerally to the OS clipboard, simulate paste, and record the 350ms paste grace window
-    // BEFORE releasing `paste_lock` (and before calling `consume_otp` which may trigger immediate
+    // BEFORE ending the paste turn (and before calling `consume_otp` which may trigger immediate
     // `Delete` when `burn_after_paste` is enabled).
     let fallback_codes = execute_paste_otp_critical_section(
         &state.engine,
         &state.overlays,
-        &state.paste_lock,
+        &state.paste_queue,
         &state.otp_paste_grace_until,
         OTP_PASTE_GRACE_PERIOD,
         rec_id,
@@ -3611,7 +3630,6 @@ async fn paste_otp_item(
         // Ctrl+V/Cmd+V before wiping the ephemeral clipboard value; deletion/burn events on the
         // event pump also honor `otp_paste_grace_until` so they cannot race ahead and clear early.
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(OTP_PASTE_GRACE_PERIOD).await;
             clear_tracked_otp_clipboard(&st_clear, rec_id, fallback_codes).await;
             let _ = app_clear.emit(
                 "otp-expired",
@@ -3920,7 +3938,7 @@ async fn paste_item(
     let rec_id = rec.id;
 
     {
-        let _paste = state.paste_lock.lock().await;
+        let _paste = state.paste_queue.enter().await;
         state.overlays.require_visible_content()?;
         state.write_to_os_clipboard(rec, plain_text_only).await?;
 
@@ -3965,18 +3983,11 @@ async fn paste_item(
     Ok(promoted_dto)
 }
 
-#[tauri::command]
-async fn copy_value(
-    state: State<'_, Arc<AppState>>,
-    value: String,
-    promote_item_id: Option<String>,
-) -> Result<Option<PasteItemDto>, String> {
-    state.overlays.require_visible_content()?;
-    let device = state.engine.device_id();
+fn plain_clipboard_record(device: DeviceId, value: String) -> PasteRecord {
     let stamp = HlcTimestamp::zero(device);
     let size = value.len() as u64;
     // Use the platform bridge so clipboard writes carry UniSync's origin marker.
-    let record = PasteRecord {
+    PasteRecord {
         id: Uuid::now_v7(),
         origin_device_id: device,
         created_hlc: stamp,
@@ -4004,9 +4015,19 @@ async fn copy_value(
         expires_at_ms: None,
         relay_seen: Vec::new(),
         otp_info: None,
-    };
+    }
+}
+
+#[tauri::command]
+async fn copy_value(
+    state: State<'_, Arc<AppState>>,
+    value: String,
+    promote_item_id: Option<String>,
+) -> Result<Option<PasteItemDto>, String> {
+    state.overlays.require_visible_content()?;
+    let record = plain_clipboard_record(state.engine.device_id(), value);
     {
-        let _paste = state.paste_lock.lock().await;
+        let _paste = state.paste_queue.enter().await;
         state.overlays.require_visible_content()?;
         state.write_to_os_clipboard(record, true).await?;
     }
@@ -4032,7 +4053,7 @@ async fn copy_image_bytes(
     .await
     .map_err(|e| format!("Failed to decode image payload: {e}"))??;
 
-    let _paste = state.paste_lock.lock().await;
+    let _paste = state.paste_queue.enter().await;
     let device = state.engine.device_id();
     // Write strictly to the local OS clipboard with UniSync's origin marker + self-write
     // suppression; never store a blob, mutate history DB, or upload/sync.
@@ -5009,7 +5030,7 @@ async fn complete_setup(
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
-        let _writer = lock_unpoisoned(&st.prefs_writer);
+        let _writer = st.prefs_writer.enter();
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
@@ -5120,7 +5141,7 @@ async fn set_hotkey(
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
-        let _writer = lock_unpoisoned(&st.prefs_writer);
+        let _writer = st.prefs_writer.enter();
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
@@ -6109,7 +6130,7 @@ async fn set_autostart(state: State<'_, Arc<AppState>>, enabled: bool) -> Result
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
-        let _writer = lock_unpoisoned(&st.prefs_writer);
+        let _writer = st.prefs_writer.enter();
         if st.shutting_down.load(Ordering::Acquire) {
             return Err("Desktop host is shutting down.".into());
         }
@@ -7014,8 +7035,8 @@ pub fn run() {
                 changed_dispatch: Arc::new(event_pump::ChangedDispatchCoalescer::new()),
                 otp_clipboard_tx,
                 prefs: Arc::new(RwLock::new(prefs.clone())),
-                prefs_writer: Arc::new(Mutex::new(())),
-                paste_lock: tokio::sync::Mutex::new(()),
+                prefs_writer: Arc::new(crate::operation_queue::WriteQueue::default()),
+                paste_queue: PasteQueue::new(),
                 plugin_host,
                 mcp_server: Mutex::new(None),
                 mcp_running: Arc::new(AtomicBool::new(false)),
@@ -7226,7 +7247,7 @@ pub fn run() {
                                 let outcome = execute_incoming_otp_work(
                                     &st.engine,
                                     &st.hud_dismissed_otp_ids,
-                                    &st.paste_lock,
+                                    &st.paste_queue,
                                     &st.shutting_down,
                                     item_id,
                                     origin_device_name,
@@ -8703,7 +8724,7 @@ mod tests {
         write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
 
         let prefs = Arc::new(RwLock::new(initial));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let runtime_policy = Arc::new(Mutex::new(privacy_policy_from_prefs(
             &read_unpoisoned(&prefs),
         )));
@@ -8891,7 +8912,7 @@ mod tests {
         write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
 
         let prefs = Arc::new(RwLock::new(initial));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let manifest_path = dir.path().join("chromium-manifest.json");
 
         let write_test_manifest = |manifest_file: &Path, ids: &[String]| {
@@ -9698,7 +9719,7 @@ mod tests {
     async fn queued_otp_worker_rechecks_live_config_and_eligibility_behind_slow_clipboard_work() {
         let (_dir, engine) = test_engine("OTP-Queued-Worker", PlatformKind::Windows).await;
         let hud_dismissed = Arc::new(Mutex::new(HashSet::new()));
-        let paste_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let paste_queue = Arc::new(PasteQueue::new());
         let shutting_down = Arc::new(AtomicBool::new(false));
 
         let capture_code = |code: &str| {
@@ -9726,7 +9747,7 @@ mod tests {
         let otp_when_dismissed = capture_code("100004").await;
         let otp_when_hud_dismissed = capture_code("100007").await;
         let otp_when_auto_copy_toggled = capture_code("100005").await;
-        let otp_blocked_on_paste_lock = capture_code("100006").await;
+        let otp_blocked_on_paste_queue = capture_code("100006").await;
         let otp_invalidated_mid_copy = capture_code("100008").await;
         let otp_mask_toggled_mid_copy = capture_code("100009").await;
 
@@ -9746,7 +9767,7 @@ mod tests {
         let worker = {
             let eng = Arc::clone(&engine);
             let hd = Arc::clone(&hud_dismissed);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let sd = Arc::clone(&shutting_down);
             let copied_ids = Arc::clone(&copied_ids);
             let emitted = Arc::clone(&emitted);
@@ -9935,9 +9956,9 @@ mod tests {
             "live auto_copy_incoming=false must prevent clipboard write"
         );
 
-        // Hold `paste_lock` (simulating concurrent slow paste), enqueue `otp_blocked_on_paste_lock`,
-        // then burn it BEFORE releasing `paste_lock`: worker must re-check eligibility AFTER
-        // acquiring `paste_lock` and skip both copying and announcing!
+        // Hold `paste_queue` (simulating concurrent slow paste), enqueue `otp_blocked_on_paste_queue`,
+        // then burn it BEFORE ending the paste turn: worker must re-check eligibility AFTER
+        // starting the paste turn and skip both copying and announcing!
         engine
             .set_otp_config(OtpConfig {
                 enabled: true,
@@ -9946,18 +9967,18 @@ mod tests {
                 ..Default::default()
             })
             .expect("re-enable auto-copy");
-        let held_paste = paste_lock.lock().await;
+        let held_paste = paste_queue.enter().await;
         tx.send(OtpClipboardWork::IncomingOtp {
-            item_id: otp_blocked_on_paste_lock.id,
+            item_id: otp_blocked_on_paste_queue.id,
             origin_device_name: "Pixel".into(),
             allow_auto_copy: true,
         })
         .expect("enqueue paste-lock-blocked item");
         tokio::task::yield_now().await;
         assert!(engine
-            .consume_otp(otp_blocked_on_paste_lock.id, true)
+            .consume_otp(otp_blocked_on_paste_queue.id, true)
             .await
-            .expect("burn item while paste_lock held"));
+            .expect("burn item while paste_queue held"));
         drop(held_paste);
 
         // Mid-`copy_to_clipboard` invalidation (HUD-dismissed during copy) -> MUST skip `emit_arrival`!
@@ -9999,8 +10020,8 @@ mod tests {
         let outs = lock_unpoisoned(&outcomes);
         assert_eq!(outs[7], IncomingOtpWorkOutcome::SkippedIneligible);
         assert!(
-            !lock_unpoisoned(&copied_ids).contains(&otp_blocked_on_paste_lock.id),
-            "burned OTP blocked on paste_lock must never copy after lock release"
+            !lock_unpoisoned(&copied_ids).contains(&otp_blocked_on_paste_queue.id),
+            "burned OTP blocked on paste_queue must never copy after lock release"
         );
         assert_eq!(
             outs[8],
@@ -10030,20 +10051,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_tracked_otp_clipboard_serializes_under_paste_lock_before_draining_tracked_ids() {
+    async fn clear_tracked_otp_clipboard_serializes_under_paste_queue_before_draining_tracked_ids() {
         let (_dir, engine) = test_engine("OTP-Clear-Lock-Order", PlatformKind::Windows).await;
-        let paste_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let paste_queue = Arc::new(PasteQueue::new());
         let tracked = Arc::new(Mutex::new(otp_bridge::TrackedClipboardOtps::default()));
         let paste_grace = Arc::new(Mutex::new(HashMap::<Uuid, Instant>::new()));
         let cleared = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let item_id = Uuid::now_v7();
 
-        // Simulate an in-flight `write_ephemeral_otp_clipboard` holding `paste_lock` before it
+        // Simulate an in-flight `write_ephemeral_otp_clipboard` occupying the paste queue before it
         // finishes calling `tracked.track(item_id, ...)`.
-        let held_write = paste_lock.lock().await;
+        let held_write = paste_queue.enter().await;
         let clear_task = {
             let eng = Arc::clone(&engine);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let tr = Arc::clone(&tracked);
             let pg = Arc::clone(&paste_grace);
             let cl = Arc::clone(&cleared);
@@ -10063,7 +10084,7 @@ mod tests {
             })
         };
 
-        // Yield so `clear_task` blocks on `paste_lock` rather than draining early.
+        // Yield so `clear_task` blocks on `paste_queue` rather than draining early.
         tokio::task::yield_now().await;
         lock_unpoisoned(&tracked).track(item_id, "123 456", "123456");
         drop(held_write);
@@ -10076,10 +10097,10 @@ mod tests {
         assert_eq!(
             *lock_unpoisoned(&cleared),
             vec![vec!["123 456".to_string(), "123456".to_string()]],
-            "clear_codes must receive the tracked codes written right before paste_lock released"
+            "clear_codes must receive the tracked codes written right before paste_queue released"
         );
 
-        // When `auto_clear_clipboard_on_expiry == false`, still serialize under `paste_lock` and
+        // When `auto_clear_clipboard_on_expiry == false`, still serialize by `paste_queue` and
         // drain `tracked_clipboard_otps` without invoking OS clipboard clear.
         engine
             .set_otp_config(OtpConfig {
@@ -10088,10 +10109,10 @@ mod tests {
             })
             .expect("disable auto_clear_clipboard_on_expiry");
         let item_id_2 = Uuid::now_v7();
-        let held_write_2 = paste_lock.lock().await;
+        let held_write_2 = paste_queue.enter().await;
         let clear_task_2 = {
             let eng = Arc::clone(&engine);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let tr = Arc::clone(&tracked);
             let pg = Arc::clone(&paste_grace);
             let cl = Arc::clone(&cleared);
@@ -10502,10 +10523,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dismissal_survives_more_than_one_page_and_stack_writes_only_the_code() {
+        let (_dir, engine) = test_engine("OTP-pages", PlatformKind::Windows).await;
+        let dismissed = Mutex::new(HashSet::new());
+        let mut ids = Vec::new();
+        for n in 0..101 {
+            let code = (410_501 + n).to_string();
+            let message = format!("Your example verification code is {code}");
+            let mut rec = engine
+                .capture_otp(OtpCaptureInput {
+                    raw_text: message.clone(),
+                    title: Some("Example".into()),
+                    sender: None,
+                    app_id: None,
+                    app_name: None,
+                    channel: unisync_protocol::OtpChannel::Sms,
+                    received_at_ms: 0,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(rec.id);
+            if n == 0 {
+                assert_eq!(dismiss_otp_from_hud(&engine, &dismissed, Some(rec.id)), Some(rec.id));
+                rec.representations = plain_clipboard_record(engine.device_id(), message).representations;
+                let (_, paste) = otp_clipboard_codes(&rec).unwrap();
+                let payload = plain_clipboard_record(engine.device_id(), paste);
+                assert_eq!(payload.plain_text_preview().as_deref(), Some(code.as_str()));
+                assert_eq!(payload.representations.len(), 1);
+                assert!(payload.otp_info.is_none());
+            }
+        }
+        assert_eq!(engine.list_active_otps().unwrap().len(), 100);
+        assert_eq!(all_active_otps(&engine).unwrap().len(), 101);
+        reconcile_hud_dismissed_otps_after_config_update(&engine, &dismissed, &engine.otp_config());
+        assert!(lock_unpoisoned(&dismissed).contains(&ids[0]));
+        assert!(v5_commands::stack::live_stack_record(&engine, ids[0], true)
+            .unwrap()
+            .is_some());
+        engine.consume_otp(ids[100], true).await.unwrap();
+        let visible = collect_visible_active_otps(&engine, Some(&dismissed));
+        assert_eq!(visible.len(), 99);
+        assert!(visible.iter().all(|rec| rec.id != ids[0]));
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn manual_copy_and_paste_otp_never_write_stale_code_after_concurrent_burn_consume_or_expiry() {
         let (_dir, engine) = test_engine("OTP-H5-Manual-Lock", PlatformKind::Windows).await;
         let overlays = Arc::new(overlay_windows::OverlayRuntimeState::new());
-        let paste_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let paste_queue = Arc::new(PasteQueue::new());
         let paste_grace = Arc::new(Mutex::new(HashMap::<Uuid, Instant>::new()));
 
         let capture_code = |code: &'static str| {
@@ -10534,13 +10601,13 @@ mod tests {
         let written_ids = Arc::new(Mutex::new(Vec::<Uuid>::new()));
         let pasted_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        // Hold `paste_lock` while manual copy & paste commands are queued waiting for it.
-        let held_lock = paste_lock.lock().await;
+        // Hold `paste_queue` while manual copy & paste commands are queued waiting for it.
+        let held_lock = paste_queue.enter().await;
 
         let copy_burned_task = {
             let eng = Arc::clone(&engine);
             let ov = Arc::clone(&overlays);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let wr = Arc::clone(&written_ids);
             let id = otp_burned.id;
             tokio::spawn(async move {
@@ -10555,7 +10622,7 @@ mod tests {
         let paste_consumed_task = {
             let eng = Arc::clone(&engine);
             let ov = Arc::clone(&overlays);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let pg = Arc::clone(&paste_grace);
             let wr = Arc::clone(&written_ids);
             let pc = Arc::clone(&pasted_count);
@@ -10584,7 +10651,7 @@ mod tests {
         let copy_dismissed_task = {
             let eng = Arc::clone(&engine);
             let ov = Arc::clone(&overlays);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let wr = Arc::clone(&written_ids);
             let id = otp_dismissed.id;
             tokio::spawn(async move {
@@ -10596,10 +10663,10 @@ mod tests {
             })
         };
 
-        // Yield so all three manual tasks are parked awaiting `paste_lock`.
+        // Yield so all three manual tasks are parked awaiting `paste_queue`.
         tokio::task::yield_now().await;
 
-        // Concurrently burn, consume, and dismiss the three OTPs BEFORE releasing `paste_lock`.
+        // Concurrently burn, consume, and dismiss the three OTPs BEFORE ending the paste turn.
         assert!(engine.consume_otp(otp_burned.id, true).await.expect("burn"));
         assert!(engine
             .consume_otp(otp_consumed.id, false)
@@ -10609,20 +10676,25 @@ mod tests {
             .dismiss_otp(otp_dismissed.id, false)
             .await
             .expect("dismiss"));
+        for id in [otp_burned.id, otp_consumed.id, otp_dismissed.id] {
+            assert!(v5_commands::stack::live_stack_record(&engine, id, true)
+                .unwrap()
+                .is_none());
+        }
 
         drop(held_lock);
 
         assert!(
             copy_burned_task.await.expect("join").is_err(),
-            "manual copy must abort when OTP was burned while waiting on paste_lock"
+            "manual copy must abort when OTP was burned while waiting on paste_queue"
         );
         assert!(
             paste_consumed_task.await.expect("join").is_err(),
-            "manual paste must abort when OTP was consumed while waiting on paste_lock"
+            "manual paste must abort when OTP was consumed while waiting on paste_queue"
         );
         assert!(
             copy_dismissed_task.await.expect("join").is_err(),
-            "manual copy must abort when OTP was dismissed while waiting on paste_lock"
+            "manual copy must abort when OTP was dismissed while waiting on paste_queue"
         );
         assert!(
             lock_unpoisoned(&written_ids).is_empty(),
@@ -10630,12 +10702,12 @@ mod tests {
         );
         assert_eq!(pasted_count.load(Ordering::SeqCst), 0);
 
-        // Positive control: a still-active unconsumed OTP copies cleanly under `paste_lock`.
+        // Positive control: a still-active unconsumed OTP copies cleanly by `paste_queue`.
         let wr_ok = Arc::clone(&written_ids);
         let copied = copy_otp_item_with(
             &engine,
             &overlays,
-            &paste_lock,
+            &paste_queue,
             otp_still_live.id,
             move |rec| async move {
                 lock_unpoisoned(&wr_ok).push(rec.id);
@@ -10663,7 +10735,7 @@ mod tests {
             .expect("enable burn_after_paste");
 
         let overlays = overlay_windows::OverlayRuntimeState::new();
-        let paste_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let paste_queue = Arc::new(PasteQueue::new());
         let tracked = Arc::new(Mutex::new(otp_bridge::TrackedClipboardOtps::default()));
         let paste_grace = Arc::new(Mutex::new(HashMap::<Uuid, Instant>::new()));
 
@@ -10682,12 +10754,12 @@ mod tests {
             .expect("otp stored");
 
         // 1. Execute paste critical section: writes + tracks OTP, simulates Ctrl+V, and records
-        //    the 350ms paste grace deadline BEFORE releasing `paste_lock`.
+        //    the 350ms paste grace deadline BEFORE ending the paste turn.
         let tr_write = Arc::clone(&tracked);
         let fallback_codes = execute_paste_otp_critical_section(
             &engine,
             &overlays,
-            &paste_lock,
+            &paste_queue,
             &paste_grace,
             OTP_PASTE_GRACE_PERIOD,
             otp.id,
@@ -10709,7 +10781,7 @@ mod tests {
         let cleared_at = Arc::new(Mutex::new(Option::<(Instant, Vec<String>)>::None));
         let clear_task = {
             let eng = Arc::clone(&engine);
-            let pl = Arc::clone(&paste_lock);
+            let pl = Arc::clone(&paste_queue);
             let tr = Arc::clone(&tracked);
             let pg = Arc::clone(&paste_grace);
             let ca = Arc::clone(&cleared_at);
@@ -10730,7 +10802,7 @@ mod tests {
             })
         };
 
-        // Mid-grace check (~100ms in): clipboard MUST NOT be cleared yet AND `paste_lock` must
+        // Mid-grace check (~100ms in): clipboard MUST NOT be cleared yet AND `paste_queue` must
         // remain free (not held across the sleep!).
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -10742,8 +10814,10 @@ mod tests {
             "tracked OTP codes must remain intact until grace period elapses"
         );
         assert!(
-            paste_lock.try_lock().is_ok(),
-            "paste_lock must NOT be held while waiting out the paste grace window"
+            tokio::time::timeout(Duration::from_millis(120), paste_queue.enter())
+                .await
+                .is_ok(),
+            "paste queue must remain available while waiting out the paste grace window"
         );
 
         // Wait for the deferred clear to complete after the 350ms grace window elapses.

@@ -169,8 +169,7 @@ impl TrayAttentionSnapshot {
     /// Intended to be called on a blocking worker thread (never on the UI or async runtime thread).
     pub(crate) fn collect(engine: &UniSyncEngine) -> Self {
         let active_otp_count = if engine.otp_config().enabled {
-            engine
-                .list_active_otps()
+            crate::all_active_otps(engine)
                 .map(|v| v.into_iter().filter(is_unconsumed_active_otp).count())
                 .unwrap_or(0)
         } else {
@@ -306,6 +305,8 @@ pub(crate) fn macos_tray_badge_title(attention: &TrayAttentionSnapshot) -> Optio
 /// Live engine snapshot collected during `RecvError::Lagged(skipped)` recovery.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveReconciliationSnapshot {
+    local_device_id: unisync_protocol::DeviceId,
+    otp_read_complete: bool,
     pub otp_config: OtpConfig,
     /// `(record, resolved_origin_device_name)` for every currently active unexpired OTP.
     pub active_otps: Vec<(PasteRecord, String)>,
@@ -329,8 +330,9 @@ impl LiveReconciliationSnapshot {
         hud_dismissed_otp_ids: HashSet<Uuid>,
     ) -> Self {
         let otp_config = engine.otp_config();
-        let active_otps: Vec<(PasteRecord, String)> = engine
-            .list_active_otps()
+        let records = crate::all_active_otps(engine);
+        let otp_read_complete = records.is_ok();
+        let active_otps: Vec<(PasteRecord, String)> = records
             .unwrap_or_default()
             .into_iter()
             .map(|rec| {
@@ -360,6 +362,8 @@ impl LiveReconciliationSnapshot {
             active_transfers,
         );
         Self {
+            local_device_id: engine.device_id(),
+            otp_read_complete,
             otp_config,
             active_otps,
             tracked_clipboard_otp_ids,
@@ -466,6 +470,9 @@ pub(crate) struct EventPumpTracker {
     live_delivered_otp_keys: HashMap<Uuid, OtpRecencyKey>,
     delivered_otp_ids: BoundedIdSet,
     delivered_team_offer_ids: BoundedIdSet,
+    // The last snapshot can exceed the event ring. Keep its membership separately so
+    // replaying older offers cannot evict IDs of newer, still-buffered events.
+    pending_snapshot_ids: HashSet<Uuid>,
     seen_transfer_states: HashMap<Uuid, (TransferStatus, u64, u32)>,
     transfer_last_emit: HashMap<Uuid, Instant>,
 }
@@ -490,7 +497,9 @@ impl EventPumpTracker {
     /// broadcast event). `allow_auto_copy` is `false` whenever a strictly newer live OTP has
     /// already been delivered so an out-of-order older code never overwrites a newer code.
     pub(crate) fn note_otp_received(&mut self, record: &PasteRecord) -> Option<bool> {
-        if !self.delivered_otp_ids.insert(record.id) {
+        if self.live_delivered_otp_keys.contains_key(&record.id)
+            || !self.delivered_otp_ids.insert(record.id)
+        {
             return None;
         }
         let key = otp_recency_key(record);
@@ -523,7 +532,8 @@ impl EventPumpTracker {
     /// Records an incoming `EngineEvent::TeamOfferArrived` and returns `true` iff this dispatch
     /// has NOT already been delivered (e.g. by lag recovery before a still-buffered event).
     pub(crate) fn note_team_offer_arrived(&mut self, dispatch_id: Uuid) -> bool {
-        self.delivered_team_offer_ids.insert(dispatch_id)
+        !self.pending_snapshot_ids.contains(&dispatch_id)
+            && self.delivered_team_offer_ids.insert(dispatch_id)
     }
 
     pub(crate) fn note_transfer_updated(
@@ -592,20 +602,20 @@ impl EventPumpTracker {
             .map(|(rec, _)| rec.id)
             .collect();
 
-        let mut expired_set: HashSet<Uuid> = self
-            .seen_active_otp_ids
-            .iter()
-            .copied()
-            .filter(|id| !live_otp_ids.contains(id))
-            .collect();
-        for tracked_id in snapshot.tracked_clipboard_otp_ids {
-            if !live_otp_ids.contains(&tracked_id) {
-                expired_set.insert(tracked_id);
-            }
+        // A failed database read is not evidence that a tracked code expired.
+        let mut expired_set = HashSet::new();
+        if snapshot.otp_read_complete {
+            expired_set.extend(
+                self.seen_active_otp_ids
+                    .iter()
+                    .copied()
+                    .chain(snapshot.tracked_clipboard_otp_ids)
+                    .filter(|id| !live_otp_ids.contains(id)),
+            );
+            self.seen_active_otp_ids.retain(|id| live_otp_ids.contains(id));
+            self.live_delivered_otp_keys
+                .retain(|id, _| live_unconsumed_otp_ids.contains(id));
         }
-        self.seen_active_otp_ids.retain(|id| live_otp_ids.contains(id));
-        self.live_delivered_otp_keys
-            .retain(|id, _| live_unconsumed_otp_ids.contains(id));
         let max_prior_delivered_live_key = self.live_delivered_otp_keys.values().copied().max();
 
         // Storage returns active OTPs newest-first (`ORDER BY updated_phys_ms DESC, ...`).
@@ -623,7 +633,8 @@ impl EventPumpTracker {
                 .iter()
                 .rev()
                 .find(|(rec, _)| {
-                    is_unconsumed_active_otp(rec)
+                    rec.origin_device_id != snapshot.local_device_id
+                        && is_unconsumed_active_otp(rec)
                         && !snapshot.hud_dismissed_otp_ids.contains(&rec.id)
                 })
                 .map(|(rec, _)| (rec.id, otp_recency_key(rec)))
@@ -636,10 +647,15 @@ impl EventPumpTracker {
         // `live_otp_ids` / `seen_active_otp_ids` so subsequent expiry tracking stays intact.
         let mut newly_arrived_otps = Vec::new();
         for (rec, origin_name) in sorted_active_otps {
+            if rec.origin_device_id == snapshot.local_device_id {
+                self.note_local_otp_captured(rec.id);
+                continue;
+            }
             self.seen_active_otp_ids.insert(rec.id);
             if snapshot.otp_config.enabled
                 && is_unconsumed_active_otp(&rec)
                 && !snapshot.hud_dismissed_otp_ids.contains(&rec.id)
+                && !self.live_delivered_otp_keys.contains_key(&rec.id)
                 && self.delivered_otp_ids.insert(rec.id)
             {
                 self.live_delivered_otp_keys
@@ -658,13 +674,20 @@ impl EventPumpTracker {
         let mut expired_otp_ids: Vec<Uuid> = expired_set.into_iter().collect();
         expired_otp_ids.sort();
 
-        // 2. Pending Team offers: surface every unseen pending offer using bounded deduplication.
+        // Replace snapshot membership on every recovery. Only ordinary arrivals consume
+        // the bounded FIFO, and resolved offers fall out of the next snapshot.
+        let mut pending = HashSet::with_capacity(snapshot.pending_team_offers.len());
         let mut newly_arrived_team_offers = Vec::new();
         for offer in snapshot.pending_team_offers {
-            if self.delivered_team_offer_ids.insert(offer.dispatch_id.0) {
+            let id = offer.dispatch_id.0;
+            if pending.insert(id)
+                && !self.pending_snapshot_ids.contains(&id)
+                && !self.delivered_team_offer_ids.ids.contains(&id)
+            {
                 newly_arrived_team_offers.push(offer);
             }
         }
+        self.pending_snapshot_ids = pending;
 
         // 3. Active & state-changed file transfers: always emit all active transfers plus any
         //    transfer whose status/bytes/completed_files changed during the lag window.
@@ -1440,6 +1463,8 @@ mod tests {
         assert!(d2.emit_transfer);
 
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (sample_otp_record(otp_seen, "111111"), "iPhone".into()),
@@ -1522,6 +1547,8 @@ mod tests {
         let xfer_id = Uuid::now_v7();
 
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![(sample_otp_record(otp_id, "904218"), "Work iPhone".into())],
             tracked_clipboard_otp_ids: vec![expired_otp_id],
@@ -1578,8 +1605,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_engine_lag_recovery_captures_live_otp_and_clears_when_burned() {
+    async fn lost_local_otp_refreshes_hud_without_incoming_copy_and_clears_when_burned() {
         let (_dir, engine) = test_engine("Desktop-Lag-QA", PlatformKind::Windows).await;
+        engine
+            .set_otp_config(OtpConfig {
+                enabled: true,
+                auto_copy_incoming: true,
+                ..Default::default()
+            })
+            .expect("enable incoming copy");
         let _team = engine
             .create_team_circle(CreateTeamCircleParams {
                 name: "Ops".into(),
@@ -1617,12 +1651,13 @@ mod tests {
         ));
 
         // 1. Trigger a real broadcast overflow -> live engine snapshot reconciles active OTP.
+        let _ = tx.send(EngineEvent::LocalPasteCaptured(otp.clone()));
         for _ in 0..8 {
             let _ = tx.send(EngineEvent::PeerDiscoveryChanged);
         }
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if !lock_unpoisoned(&recorded).otp_arrivals.is_empty() {
+                if lock_unpoisoned(&recorded).changed_immediate > 0 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1633,8 +1668,8 @@ mod tests {
 
         {
             let rec = lock_unpoisoned(&recorded);
-            assert_eq!(rec.otp_arrivals.len(), 1);
-            assert_eq!(rec.otp_arrivals[0].0, otp.id);
+            assert!(rec.otp_arrivals.is_empty());
+            assert!(rec.simulated_clipboard_code.is_none());
             assert!(rec.ambient_hud_syncs >= 1);
             assert!(rec.tray_refreshes >= 1);
             assert!(rec.changed_immediate >= 1);
@@ -1658,7 +1693,7 @@ mod tests {
 
         {
             let rec = lock_unpoisoned(&recorded);
-            assert_eq!(rec.otp_arrivals.len(), 1, "must not re-emit already seen OTP");
+            assert!(rec.otp_arrivals.is_empty());
             assert_eq!(rec.otp_expired, vec![(otp.id, true)]);
         }
 
@@ -1875,10 +1910,8 @@ mod tests {
 
         let rec = lock_unpoisoned(&recorded);
         assert_eq!(rec.presence_lags, vec![8]);
-        assert!(
-            rec.otp_arrivals.iter().any(|(id, _)| *id == otp.id),
-            "lag recovery must surface active OTP"
-        );
+        assert_eq!(otp.origin_device_id, receiver.device_id());
+        assert!(rec.otp_arrivals.is_empty(), "the OTP was captured locally");
         assert!(
             rec.team_offers.contains(&expected_offer_id),
             "lag recovery must surface pending Team offer"
@@ -1912,6 +1945,8 @@ mod tests {
         };
 
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: otp_cfg,
             active_otps: vec![(sample_otp_record(active_id, "123456"), "Phone".into())],
             tracked_clipboard_otp_ids: vec![stale_tracked_id],
@@ -1947,6 +1982,8 @@ mod tests {
         let (tx, rx) = broadcast::channel::<EngineEvent>(64);
         let xfer_id = Uuid::now_v7();
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: Vec::new(),
             tracked_clipboard_otp_ids: Vec::new(),
@@ -2045,6 +2082,8 @@ mod tests {
 
         // Live snapshot already holds BOTH arrivals when `RecvError::Lagged` runs.
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![(otp_rec, "Pixel 9".into())],
             tracked_clipboard_otp_ids: Vec::new(),
@@ -2098,6 +2137,8 @@ mod tests {
         let oldest = sample_otp_record_at(oldest_id, "111111", 1_000, 1);
 
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (newest, "Phone".into()),
@@ -2154,6 +2195,8 @@ mod tests {
         let tie_newest_id = Uuid::now_v7();
         let tie_oldest_id = Uuid::now_v7();
         let tie_snap = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (sample_otp_record(tie_newest_id, "888888"), "iPhone".into()),
@@ -2185,6 +2228,8 @@ mod tests {
         hud_dismissed.insert(dismissed_newest_id);
 
         let snap_with_dismissed = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (
@@ -2232,6 +2277,8 @@ mod tests {
 
         // Subsequent lag after `dismissed_newest_id` expires must still emit expiry for it.
         let snap_after_dismissed_expired = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (
@@ -2282,6 +2329,8 @@ mod tests {
         let (manual_tx, manual_rx) = broadcast::channel::<EngineEvent>(16);
         let (plain_sink, plain_recorded) = RecordingPumpSink::with_static_snapshot(
             LiveReconciliationSnapshot {
+                local_device_id: DeviceId([0; 16]),
+                otp_read_complete: true,
                 otp_config: OtpConfig::default(),
                 active_otps: Vec::new(),
                 tracked_clipboard_otp_ids: Vec::new(),
@@ -2450,6 +2499,8 @@ mod tests {
 
         // Storage returns active OTPs newest-first: [B (newer), A (older unseen)].
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (newer_b.clone(), "Phone".into()),
@@ -2555,6 +2606,8 @@ mod tests {
         assert_eq!(tracker.note_otp_received(&older_first), Some(true));
 
         let snap_newer = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![
                 (newer_second.clone(), "Phone".into()),
@@ -2582,6 +2635,8 @@ mod tests {
         let mut fresh_tracker = EventPumpTracker::new();
         let single_otp = sample_otp_record_at(Uuid::now_v7(), "424242", 3_000, 1);
         let snap_single = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps: vec![(single_otp.clone(), "Phone".into())],
             tracked_clipboard_otp_ids: Vec::new(),
@@ -2628,9 +2683,16 @@ mod tests {
         }
         // Storage returns active OTPs newest-first.
         active_otps.reverse();
+        pending_offers.reverse();
+        pending_offers.extend(
+            (0..MAX_DELIVERED_DEDUP_IDS).map(|_| sample_team_offer(Uuid::now_v7(), "Eng")),
+        );
+        let offer_count = pending_offers.len();
         drop(tx);
 
         let snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_read_complete: true,
             otp_config: OtpConfig::default(),
             active_otps,
             tracked_clipboard_otp_ids: Vec::new(),
@@ -2640,6 +2702,15 @@ mod tests {
             spaces_state: SpacesState::default(),
             tray_attention: TrayAttentionSnapshot::default(),
         };
+        let mut replay = EventPumpTracker::new();
+        let first = replay.reconcile_from_snapshot(1, snapshot.clone());
+        assert_eq!(first.newly_arrived_team_offers.len(), offer_count);
+        let second = replay.reconcile_from_snapshot(1, snapshot.clone());
+        assert!(second.newly_arrived_team_offers.is_empty());
+        let mut empty = snapshot.clone();
+        empty.pending_team_offers.clear();
+        replay.reconcile_from_snapshot(1, empty);
+        assert!(replay.pending_snapshot_ids.is_empty());
         let (sink, recorded) = RecordingPumpSink::with_static_snapshot(snapshot);
 
         run_engine_event_pump(
@@ -2660,13 +2731,13 @@ mod tests {
         );
         assert_eq!(
             rec.team_offers.len(),
-            OVERLAP_COUNT,
+            offer_count,
             ">512 buffered Team offers behind a lag gap must each deliver exactly once"
         );
         let unique_otps: HashSet<Uuid> = rec.otp_arrivals.iter().map(|(id, _)| *id).collect();
         let unique_offers: HashSet<Uuid> = rec.team_offers.iter().copied().collect();
         assert_eq!(unique_otps.len(), OVERLAP_COUNT);
-        assert_eq!(unique_offers.len(), OVERLAP_COUNT);
+        assert_eq!(unique_offers.len(), offer_count);
 
         // M1 Part B: Repeated Team offers well past MAX_DELIVERED_DEDUP_IDS without ANY lag must
         // stay strictly bounded in memory and still deduplicate recent repeated offer IDs.

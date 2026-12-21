@@ -22,6 +22,61 @@ use unisync_platform_linux::{
 };
 use unisync_protocol::{PairingMode, PasteType, PlatformKind};
 
+#[test]
+#[ignore = "requires an isolated X11 display, such as Xvfb"]
+fn otp_clear_preserves_replacement_text_and_external_owner() {
+    use unisync_platform_linux::clear_clipboard_if_matches;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::{CURRENT_TIME, NONE};
+
+    if detect_display_backend() != DisplayBackend::X11 {
+        return;
+    }
+    let (conn, screen) = RustConnection::connect(None).unwrap();
+    let clipboard = conn
+        .intern_atom(false, b"CLIPBOARD")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let write = |text: &str| write_clipboard_text(text).unwrap();
+
+    write("482910");
+    write("a later UniSync copy");
+    assert!(!clear_clipboard_if_matches("482910").unwrap());
+    assert!(clear_clipboard_if_matches("a later UniSync copy").unwrap());
+    assert_eq!(
+        conn.get_selection_owner(clipboard)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .owner,
+        NONE
+    );
+
+    write("482910");
+    let external = conn.setup().roots[screen].root;
+    conn.set_selection_owner(external, clipboard, CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(!clear_clipboard_if_matches("482910").unwrap());
+    assert_eq!(
+        conn.get_selection_owner(clipboard)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .owner,
+        external
+    );
+    conn.set_selection_owner(NONE, clipboard, CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 fn make_png(width: u32, height: u32) -> Vec<u8> {
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(width, height, |x, y| {
         Rgba([

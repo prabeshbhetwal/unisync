@@ -9,7 +9,6 @@ use crate::paste_stack::{
 };
 use crate::AppState;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::warn;
 use uuid::Uuid;
@@ -114,6 +113,27 @@ pub fn load_paste_stack(
     Ok(dto)
 }
 
+// A queued OTP may have been consumed, locally hidden, or expired since the stack
+// was armed. Resolve against the same visible set used by explicit OTP paste.
+pub(crate) fn live_stack_record(
+    engine: &unisync_core::UniSyncEngine,
+    item_id: Uuid,
+    queued_as_otp: bool,
+) -> Result<Option<unisync_protocol::PasteRecord>, String> {
+    // DismissOtp removes the classification. Never fall back to pasting the
+    // original message as ordinary text when the entry was queued as an OTP.
+    if queued_as_otp {
+        return crate::find_live_otp(engine, item_id);
+    }
+    let Some(record) = engine.storage().get_item(item_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if record.otp_info.is_some() {
+        return crate::find_live_otp(engine, item_id);
+    }
+    Ok((!record.is_deleted).then_some(record))
+}
+
 /// Core async execution of zero-focus `Paste Next` shared by the IPC command, global hotkey
 /// (`Ctrl+Alt+Shift+V` / `Control+Shift+V`), Wayland `owner_ipc` trigger, and `paste_sequential`.
 pub async fn paste_stack_next_inner(
@@ -123,7 +143,7 @@ pub async fn paste_stack_next_inner(
 ) -> Result<PasteStackPopResultDto, String> {
     state.overlays.require_visible_content()?;
     let (item_id, result_dto, is_otp, fallback_codes) = {
-        let _paste = state.paste_lock.lock().await;
+        let _paste = state.paste_queue.enter().await;
         state.overlays.require_visible_content()?;
 
         let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
@@ -134,14 +154,16 @@ pub async fn paste_stack_next_inner(
         };
 
         let eng_lookup = Arc::clone(&state.engine);
-        let rec = match tokio::task::spawn_blocking(move || eng_lookup.storage().get_item(item_id))
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            Ok(Some(record)) if !record.is_deleted => record,
-            Ok(_) => return Ok(result_dto),
-            Err(err) => return Err(err.to_string()),
+        let queued_as_otp = result_dto.popped.as_ref().is_some_and(|entry| entry.is_otp);
+        let Some(rec) = tokio::task::spawn_blocking(move || {
+            live_stack_record(&eng_lookup, item_id, queued_as_otp)
+        })
+        .await
+        .map_err(|e| e.to_string())??
+        else {
+            return Ok(result_dto);
         };
+        state.overlays.require_visible_content()?;
 
         let is_otp = rec.otp_info.is_some();
         let fallback_codes = rec
@@ -183,7 +205,19 @@ pub async fn paste_stack_next_inner(
             }
         }
 
-        if let Err(err) = overlay_windows::restore_target_and_paste(&state.overlays).await {
+        let paste = overlay_windows::restore_target_and_paste(&state.overlays);
+        let result = if is_otp {
+            crate::paste_with_otp_grace(
+                &state.otp_paste_grace_until,
+                item_id,
+                crate::OTP_PASTE_GRACE_PERIOD,
+                paste,
+            )
+            .await
+        } else {
+            paste.await
+        };
+        if let Err(err) = result {
             warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
         }
 
@@ -197,7 +231,6 @@ pub async fn paste_stack_next_inner(
             let st_clear = state.clone();
             let app_clear = app.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
                 crate::clear_tracked_otp_clipboard(&st_clear, item_id, fallback_codes).await;
                 let _ = app_clear.emit(
                     "otp-expired",

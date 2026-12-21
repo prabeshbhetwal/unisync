@@ -131,6 +131,11 @@ fn swift_rust_ffi_symbol_parity_and_app_nap_contract() {
         "Rust src/ffi.rs declares symbols missing from swift/MacosApi.swift: {missing_in_swift:?}"
     );
 
+    // Keep the original, pre-URL C entry point available to older callers. All
+    // other Swift exports must have a matching declaration in the Rust bridge.
+    let swift_only: HashSet<_> = swift_set.difference(&rust_set).copied().collect();
+    assert_eq!(swift_only, HashSet::from(["unisync_macos_pb_write_text"]));
+
     // Required App Nap symbols must be declared on both sides with matching u64/UInt64 + bool/Bool ABI.
     for required in [
         "unisync_macos_begin_background_activity",
