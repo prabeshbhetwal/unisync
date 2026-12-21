@@ -12,10 +12,12 @@ pub mod state;
 pub mod window;
 
 pub use state::{
-    effective_clipboard_backend, escape_xdg_desktop_exec, evaluate_remote_clipboard_policy,
-    is_attachment_record, record_attachment_bytes, render_xdg_autostart_desktop_entry,
-    resolve_xdg_autostart_dir, wayland_exclusion_blocks_capture, wayland_watch_proven_healthy,
-    LinuxRemoteRevisionGuard, RemotePastePolicyDecision, WaylandWatchExitKind, WaylandWatchPolicy,
+    classify_wayland_watch_stderr, effective_clipboard_backend, escape_xdg_desktop_exec,
+    evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
+    render_xdg_autostart_desktop_entry, resolve_xdg_autostart_dir,
+    wayland_exclusion_blocks_capture, wayland_watch_proven_healthy, LinuxRemoteRevisionGuard,
+    RemotePastePolicyDecision, WaylandWatchExitKind, WaylandWatchPolicy, X11OwnerGenerationFence,
+    X11OwnerToken,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 pub use window::{

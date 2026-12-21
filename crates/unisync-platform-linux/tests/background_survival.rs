@@ -7,14 +7,17 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use unisync_platform_linux::state::{
     abort_global_self_write, begin_global_self_write, global_self_write_tracker,
     WAYLAND_WATCH_MAX_RETRY_BACKOFF, WAYLAND_WATCH_MIN_RETRY_BACKOFF,
 };
 use unisync_platform_linux::{
-    effective_clipboard_backend, render_xdg_autostart_desktop_entry, wayland_watch_proven_healthy,
-    DisplayBackend, WaylandWatchExitKind, WaylandWatchPolicy,
+    classify_wayland_watch_stderr, effective_clipboard_backend,
+    render_xdg_autostart_desktop_entry, wayland_watch_proven_healthy, DisplayBackend,
+    WaylandWatchExitKind, WaylandWatchPolicy, X11OwnerGenerationFence,
 };
 
 fn read_linux_src(rel: &str) -> String {
@@ -189,16 +192,22 @@ fn linux_background_survival_source_contracts_hold() {
     let lib_src = read_linux_src("src/lib.rs");
 
     // X11 selection owner creates its own independent unmapped window on screen.root (never tied
-    // to Tauri's main window) and cleans up / invalidates its cached handle on disconnect, panic,
-    // or ack timeout so background writes always auto-recover.
+    // to Tauri's main window), fences & cancels timed-out or replaced owner threads BEFORE
+    // dropping cached handles, and destroys the owner window on exit so a delayed old owner
+    // can never reclaim CLIPBOARD after timeout.
     assert!(x11_src.contains("struct OwnerSlotGuard"));
     assert!(x11_src.contains("invalidate_owner_if_matching(handle.shared.owner_window)"));
+    assert!(x11_src.contains("X11OwnerGenerationFence"));
+    assert!(x11_src.contains("handle.cancel_and_wake()"));
+    assert!(x11_src.contains("can_claim_selection()"));
+    assert!(x11_src.contains("can_execute_write("));
+    assert!(x11_src.contains("destroy_window(shared.owner_window)"));
     assert!(x11_src.contains("screen.root"));
     assert!(x11_src.contains("xfixes_select_selection_input"));
 
-    // Wayland watcher classifies stderr on exit, proves real health before resetting backoff,
-    // and reaps child + reader thread cleanly on Drop.
-    assert!(wayland_src.contains("WaylandWatchExitKind::CompositorUnsupported"));
+    // Wayland watcher classifies stderr on exit via shared classifier, proves real health before
+    // resetting backoff, and reaps child + reader thread cleanly on Drop.
+    assert!(wayland_src.contains("classify_wayland_watch_stderr(&stderr)"));
     assert!(wayland_src.contains("WaylandWatchExitKind::Transient"));
     assert!(wayland_src.contains("observed_real_event"));
     assert!(wayland_src.contains("pub fn is_proven_healthy(&self) -> bool"));
@@ -219,4 +228,80 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(lib_src.contains("if watcher.is_proven_healthy()"));
     assert!(lib_src.contains("struct AbortOnDrop"));
     assert!(lib_src.contains("let mut active_prepare = AbortOnDrop(None);"));
+}
+
+#[test]
+fn wayland_watch_upstream_gnome_diagnostic_latches_unsupported_while_transient_retries() {
+    let mut policy = WaylandWatchPolicy::new();
+    let t0 = Instant::now();
+
+    // Transient stderr outputs must keep watch recoverable (never latch CompositorUnsupported).
+    for transient in [
+        "Failed to connect to a Wayland display\n",
+        "wl-paste: write error: Broken pipe\n",
+        "The Wayland connection broke. Did the Wayland compositor die?",
+        "",
+    ] {
+        let kind = classify_wayland_watch_stderr(transient);
+        assert_eq!(kind, WaylandWatchExitKind::Transient);
+        assert!(policy.record_exit(Some("wayland-0"), kind, t0).is_some());
+        assert!(!policy.is_compositor_unsupported(Some("wayland-0")));
+    }
+
+    // Exact upstream `wl-clipboard` GNOME Wayland diagnostic latches CompositorUnsupported
+    // immediately so the monitor switches cleanly to XWayland.
+    let gnome_kind = classify_wayland_watch_stderr(
+        "Compositor doesn't support the wlr-data-control protocol\n",
+    );
+    assert_eq!(gnome_kind, WaylandWatchExitKind::CompositorUnsupported);
+    assert_eq!(policy.record_exit(Some("wayland-0"), gnome_kind, t0), None);
+    assert!(policy.is_compositor_unsupported(Some("wayland-0")));
+    assert_eq!(
+        effective_clipboard_backend(
+            Some(OsStr::new("wayland-0")),
+            Some(OsStr::new(":0")),
+            policy.is_compositor_unsupported(Some("wayland-0")),
+        ),
+        Some(DisplayBackend::X11)
+    );
+}
+
+#[test]
+fn x11_delayed_old_owner_thread_never_reclaims_selection_after_timeout_cancel() {
+    let fence = X11OwnerGenerationFence::new();
+    let old_owner = fence.issue();
+    let old_cmd_cancelled = Arc::new(AtomicBool::new(false));
+    let timeout_done = Arc::new(Barrier::new(2));
+
+    let delayed_owner = Arc::clone(&old_owner);
+    let delayed_cmd = Arc::clone(&old_cmd_cancelled);
+    let wait_for_timeout = Arc::clone(&timeout_done);
+    let old_thread = std::thread::spawn(move || {
+        // Simulate a stalled X11 owner thread unblocking ONLY after the 3s timeout already
+        // cancelled it and started a replacement owner.
+        wait_for_timeout.wait();
+        let allowed_to_claim = delayed_owner.can_execute_write(&delayed_cmd);
+        let owner_still_live = delayed_owner.can_claim_selection();
+        // Owner cleanup path idempotently cancels on exit.
+        delayed_owner.cancel();
+        (allowed_to_claim, owner_still_live)
+    });
+
+    // Timeout path cancels command and owner BEFORE replacing the handle.
+    old_cmd_cancelled.store(true, Ordering::Release);
+    old_owner.cancel();
+    let new_owner = fence.issue();
+    let new_cmd_cancelled = Arc::new(AtomicBool::new(false));
+    assert!(new_owner.can_execute_write(&new_cmd_cancelled));
+
+    // Release delayed old owner thread and verify it refuses to reclaim selection AND leaves
+    // the replacement owner unaffected.
+    timeout_done.wait();
+    let (old_allowed, old_live) = old_thread.join().expect("old owner thread must not panic");
+    assert!(!old_allowed, "delayed old owner must NEVER claim CLIPBOARD after timeout");
+    assert!(!old_live, "cancelled old owner must exit cleanly");
+    assert!(
+        new_owner.can_execute_write(&new_cmd_cancelled),
+        "old owner cleanup must never disturb the replacement owner generation"
+    );
 }

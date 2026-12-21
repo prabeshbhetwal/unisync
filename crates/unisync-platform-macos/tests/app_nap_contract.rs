@@ -211,12 +211,21 @@ fn swift_rust_ffi_symbol_parity_and_app_nap_contract() {
     );
 
     // macOS remote paste applier must offload heavy downloads into a latest-wins cancellable child
-    // task so `events.recv()` never stalls behind slow multi-MB image pulls.
+    // task so `events.recv()` never stalls behind slow multi-MB image pulls, and must register
+    // in-flight image retry state BEFORE spawning async prep so early availability events are
+    // retained and retried rather than discarded.
     let clipboard_rs = read_crate_file("src/clipboard.rs");
     assert!(
         clipboard_rs.contains("struct AbortOnDrop")
             && clipboard_rs.contains("let mut active_prepare = AbortOnDrop(None);"),
         "macOS run_remote_paste_applier must use AbortOnDrop to avoid stalling event pump"
+    );
+    assert!(
+        clipboard_rs.contains("PendingImageRetryState")
+            && clipboard_rs.contains(".begin_in_flight(")
+            && clipboard_rs.contains(".finish_in_flight_retryable_err(")
+            && clipboard_rs.contains("PendingImage::resolve_ready_retry("),
+        "macOS run_remote_paste_applier must retain availability notifications arriving before/during async prep"
     );
 
     // Verify build.rs still compiles Swift in Swift 6 mode and links Foundation/AppKit.
@@ -474,7 +483,7 @@ fn live_macos_app_nap_activity_assertion_roundtrip_and_idempotency() {
     // Direct FFI begin/end + duplicate-end safety
     let h1 = begin_background_activity("UniSync live App Nap FFI test");
     assert_ne!(h1, INVALID_ACTIVITY_HANDLE);
-    assert!(active_background_activity_count() >= baseline + 1);
+    assert!(active_background_activity_count() > baseline);
     assert!(end_background_activity(h1));
     assert!(
         !end_background_activity(h1),
@@ -491,14 +500,14 @@ fn live_macos_app_nap_activity_assertion_roundtrip_and_idempotency() {
         let guard = BackgroundActivityGuard::begin_default();
         assert!(guard.is_active());
         assert_eq!(guard.reason(), DEFAULT_BACKGROUND_ACTIVITY_REASON);
-        assert!(active_background_activity_count() >= baseline + 1);
+        assert!(active_background_activity_count() > baseline);
         assert!(guard.end());
         assert!(!guard.end());
     }
     {
         let guard = BackgroundActivityGuard::begin("UniSync live guard drop test");
         assert!(guard.is_active());
-        assert!(active_background_activity_count() >= baseline + 1);
+        assert!(active_background_activity_count() > baseline);
     }
 
     assert_eq!(active_background_activity_count(), baseline);

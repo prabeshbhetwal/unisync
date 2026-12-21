@@ -500,6 +500,199 @@ pub fn group_manifest_by_top_level_roots(
         .collect())
 }
 
+/// Outcome of delivering a `ClipboardDownloadAvailabilityChanged` notification to
+/// [`PendingImageRetryState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityOutcome<Meta> {
+    /// No matching live image is in flight or awaiting availability.
+    Ignored,
+    /// A matching live image preparation is currently in flight; availability has been latched
+    /// so if live preparation fails with a retryable engine error, it will immediately retry.
+    RecordedForInFlight,
+    /// A previously failed live image preparation was awaiting availability and has been consumed
+    /// once for retry.
+    ReadyToRetry(Meta),
+}
+
+#[derive(Debug)]
+enum PendingImagePhase<Id, Meta> {
+    Idle,
+    InFlight {
+        attempt_id: u64,
+        item: Id,
+        meta: Meta,
+        availability_observed: bool,
+    },
+    AwaitingAvailability {
+        attempt_id: u64,
+        item: Id,
+        meta: Meta,
+    },
+}
+
+/// Coordinates the single latest live remote image delivery across asynchronous preparation so
+/// availability notifications arriving before or during async prep are coalesced and retried
+/// immediately if live preparation fails with a retryable error.
+#[derive(Debug)]
+pub struct PendingImageRetryState<Id, Meta> {
+    next_attempt_id: u64,
+    phase: PendingImagePhase<Id, Meta>,
+}
+
+impl<Id, Meta> Default for PendingImageRetryState<Id, Meta> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Id, Meta> PendingImageRetryState<Id, Meta> {
+    pub fn new() -> Self {
+        Self {
+            next_attempt_id: 0,
+            phase: PendingImagePhase::Idle,
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, PendingImagePhase::Idle)
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        matches!(self.phase, PendingImagePhase::InFlight { .. })
+    }
+
+    pub fn is_awaiting_availability(&self) -> bool {
+        matches!(self.phase, PendingImagePhase::AwaitingAvailability { .. })
+    }
+
+    /// Clears any in-flight or awaiting retry state (e.g. on local copy, policy/space/circle
+    /// change, or when superseded by a newer remote paste).
+    pub fn clear(&mut self) {
+        self.phase = PendingImagePhase::Idle;
+    }
+
+    /// Registers a live remote image BEFORE spawning/awaiting async preparation and returns a
+    /// monotonic attempt identifier fencing stale completions or wakeups.
+    pub fn begin_in_flight(&mut self, item: Id, meta: Meta) -> u64 {
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1);
+        if self.next_attempt_id == 0 {
+            self.next_attempt_id = 1;
+        }
+        let attempt_id = self.next_attempt_id;
+        self.phase = PendingImagePhase::InFlight {
+            attempt_id,
+            item,
+            meta,
+            availability_observed: false,
+        };
+        attempt_id
+    }
+
+    /// Clears an in-flight entry if `attempt_id` is still active (e.g. when async prep succeeded,
+    /// failed with a non-retryable error, or the session/pasteboard changed).
+    pub fn clear_in_flight(&mut self, attempt_id: u64) {
+        if matches!(
+            self.phase,
+            PendingImagePhase::InFlight {
+                attempt_id: cur,
+                ..
+            } if cur == attempt_id
+        ) {
+            self.phase = PendingImagePhase::Idle;
+        }
+    }
+
+    /// Transitions a matching in-flight attempt to `AwaitingAvailability` after a retryable engine
+    /// fetch error. Returns `Some(attempt_id)` when an availability notification already arrived
+    /// before/during async prep so the caller immediately dispatches the retry.
+    pub fn finish_in_flight_retryable_err(&mut self, attempt_id: u64) -> Option<u64> {
+        let matches_attempt = matches!(
+            self.phase,
+            PendingImagePhase::InFlight {
+                attempt_id: cur,
+                ..
+            } if cur == attempt_id
+        );
+        if !matches_attempt {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.phase, PendingImagePhase::Idle);
+        match prev {
+            PendingImagePhase::InFlight {
+                attempt_id,
+                item,
+                meta,
+                availability_observed,
+            } => {
+                self.phase = PendingImagePhase::AwaitingAvailability {
+                    attempt_id,
+                    item,
+                    meta,
+                };
+                availability_observed.then_some(attempt_id)
+            }
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+
+    /// Consumes a ready retry queued for `attempt_id` at most once without disturbing any newer
+    /// attempt (even for the same item ID).
+    pub fn take_awaiting_for_attempt(&mut self, attempt_id: u64) -> Option<(Id, Meta)> {
+        let matches_attempt = matches!(
+            self.phase,
+            PendingImagePhase::AwaitingAvailability {
+                attempt_id: cur,
+                ..
+            } if cur == attempt_id
+        );
+        if !matches_attempt {
+            return None;
+        }
+        match std::mem::replace(&mut self.phase, PendingImagePhase::Idle) {
+            PendingImagePhase::AwaitingAvailability { item, meta, .. } => Some((item, meta)),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+}
+
+impl<Id: Copy + Eq, Meta> PendingImageRetryState<Id, Meta> {
+    /// Handles a `ClipboardDownloadAvailabilityChanged(id)` notification.
+    ///
+    /// - If `id` is currently `InFlight`, latches `availability_observed = true` so the event is
+    ///   never lost before async prep finishes.
+    /// - If `id` is `AwaitingAvailability`, consumes it once and returns `ReadyToRetry(meta)`.
+    pub fn on_availability_changed(&mut self, id: Id) -> AvailabilityOutcome<Meta> {
+        match &mut self.phase {
+            PendingImagePhase::InFlight {
+                item,
+                availability_observed,
+                ..
+            } if *item == id => {
+                *availability_observed = true;
+                AvailabilityOutcome::RecordedForInFlight
+            }
+            PendingImagePhase::AwaitingAvailability { item, .. } if *item == id => {
+                match std::mem::replace(&mut self.phase, PendingImagePhase::Idle) {
+                    PendingImagePhase::AwaitingAvailability { meta, .. } => {
+                        AvailabilityOutcome::ReadyToRetry(meta)
+                    }
+                    other => {
+                        self.phase = other;
+                        AvailabilityOutcome::Ignored
+                    }
+                }
+            }
+            _ => AvailabilityOutcome::Ignored,
+        }
+    }
+}
+
 /// Default bounded same-revision retry limit on transient pasteboard contention.
 pub const DEFAULT_MAX_SAME_REV_RETRIES: u32 = 5;
 
@@ -1367,5 +1560,114 @@ mod tests {
         assert!(!otp_pasteboard_matches(Some("999999"), "482910"));
         assert!(!otp_pasteboard_matches(None, "482910"));
         assert!(!otp_pasteboard_matches(Some("482910"), "   "));
+    }
+
+    #[test]
+    fn pending_image_retains_and_retries_availability_arriving_before_or_during_async_prep() {
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+        assert!(state.is_idle());
+
+        // 1. Register in-flight BEFORE async prep runs.
+        let attempt = state.begin_in_flight(101, "rev-1");
+        assert!(state.has_in_flight());
+
+        // Unrelated item availability is ignored without clearing in-flight state.
+        assert_eq!(
+            state.on_availability_changed(999),
+            AvailabilityOutcome::Ignored
+        );
+        assert!(state.has_in_flight());
+
+        // 2. Availability arrives early (before/during async prep finishes) -> MUST be retained!
+        assert_eq!(
+            state.on_availability_changed(101),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+        // Repeated early notifications stay coalesced cleanly.
+        assert_eq!(
+            state.on_availability_changed(101),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+
+        // 3. Async prep fails with a retryable engine error -> immediately signals ready retry!
+        assert_eq!(state.finish_in_flight_retryable_err(attempt), Some(attempt));
+        assert!(state.is_awaiting_availability());
+
+        // 4. Applier consumes the ready retry ONCE.
+        assert_eq!(state.take_awaiting_for_attempt(attempt), Some((101, "rev-1")));
+        assert!(state.is_idle());
+
+        // 5. Duplicate wakeups or extra availability events do NOT double-retry.
+        assert_eq!(state.take_awaiting_for_attempt(attempt), None);
+        assert_eq!(
+            state.on_availability_changed(101),
+            AvailabilityOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn pending_image_early_availability_does_not_double_apply_when_async_prep_succeeds() {
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+        let attempt = state.begin_in_flight(202, "rev-ok");
+        assert_eq!(
+            state.on_availability_changed(202),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+
+        // Async prep succeeds -> clears in-flight state cleanly with zero pending retry.
+        state.clear_in_flight(attempt);
+        assert!(state.is_idle());
+        assert_eq!(state.finish_in_flight_retryable_err(attempt), None);
+        assert_eq!(state.take_awaiting_for_attempt(attempt), None);
+        assert_eq!(
+            state.on_availability_changed(202),
+            AvailabilityOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn pending_image_invalidation_and_supersession_prevent_stale_retry_resurrection() {
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+
+        // Invalidation (local copy / policy / space / circle change) while in-flight prevents
+        // the old failed prep from resurrecting a retry, even if availability arrived earlier.
+        let a1 = state.begin_in_flight(303, "rev-1");
+        assert_eq!(
+            state.on_availability_changed(303),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+        state.clear();
+        assert!(state.is_idle());
+        assert_eq!(state.finish_in_flight_retryable_err(a1), None);
+        assert!(state.is_idle());
+
+        // Supersession by a newer remote paste (even for the SAME item ID!) fences off the old
+        // attempt's failure, clear, and stale retry wakeup.
+        let a2 = state.begin_in_flight(404, "rev-old");
+        assert_eq!(
+            state.on_availability_changed(404),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+        let a3 = state.begin_in_flight(404, "rev-new");
+        assert_ne!(a2, a3);
+
+        // Old attempt finishing or clearing cannot disturb `a3`.
+        state.clear_in_flight(a2);
+        assert!(state.has_in_flight());
+        assert_eq!(state.finish_in_flight_retryable_err(a2), None);
+        assert_eq!(state.take_awaiting_for_attempt(a2), None);
+
+        // `a3` fails without having observed availability -> awaits future availability.
+        assert_eq!(state.finish_in_flight_retryable_err(a3), None);
+        assert!(state.is_awaiting_availability());
+        // Stale wakeup for `a2` cannot steal `a3` even though both share item ID `404`!
+        assert_eq!(state.take_awaiting_for_attempt(a2), None);
+        assert!(state.is_awaiting_availability());
+        // Matching availability event consumes `a3` once.
+        assert_eq!(
+            state.on_availability_changed(404),
+            AvailabilityOutcome::ReadyToRetry("rev-new")
+        );
+        assert!(state.is_idle());
     }
 }

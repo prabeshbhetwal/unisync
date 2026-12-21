@@ -8,7 +8,8 @@ use crate::DisplayBackend;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unisync_protocol::{
     ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
@@ -790,6 +791,103 @@ impl LinuxMonitorState {
     }
 }
 
+/// Monotonic generation fence coordinating X11 selection-owner thread lifecycles.
+///
+/// Guarantees that whenever an X11 owner handle is invalidated (e.g., after the 3s ownership
+/// ack timeout, wake failure, or a `DISPLAY` switch), the superseded owner thread is both
+/// explicitly cancelled and fenced off by a newer generation BEFORE its cached handle is
+/// dropped, so a delayed old owner thread can never reclaim `CLIPBOARD` ownership after timeout.
+#[derive(Debug, Default)]
+pub struct X11OwnerGenerationFence {
+    active_generation: AtomicU64,
+}
+
+/// Per-owner-thread cancellation and generation token bound to an [`X11OwnerGenerationFence`].
+#[derive(Debug)]
+pub struct X11OwnerToken {
+    fence: Arc<X11OwnerGenerationFence>,
+    generation: u64,
+    cancelled: AtomicBool,
+}
+
+impl X11OwnerGenerationFence {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active_generation: AtomicU64::new(0),
+        })
+    }
+
+    /// Issues a strictly monotonic generation token, immediately superseding any prior owner.
+    pub fn issue(self: &Arc<Self>) -> Arc<X11OwnerToken> {
+        let mut generation = self.active_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if generation == 0 {
+            generation = self.active_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        }
+        Arc::new(X11OwnerToken {
+            fence: Arc::clone(self),
+            generation,
+            cancelled: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns the latest issued or invalidated generation value.
+    pub fn current_generation(&self) -> u64 {
+        self.active_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` iff `generation` is still the sole active generation.
+    pub fn is_current(&self, generation: u64) -> bool {
+        generation != 0 && self.active_generation.load(Ordering::Acquire) == generation
+    }
+
+    /// Advances the fence past `generation` only if it is still current, immediately fencing
+    /// off a timed-out/invalidated owner without disturbing any newer replacement owner.
+    fn invalidate_generation(&self, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        let next = match generation.wrapping_add(1) {
+            0 => 1,
+            v => v,
+        };
+        let _ = self.active_generation.compare_exchange(
+            generation,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+impl X11OwnerToken {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Explicitly cancels this owner token and advances the generation fence so it can never
+    /// pass [`Self::can_claim_selection`] again, even before a replacement owner starts.
+    /// Idempotent and thread-safe; a late cancel never disturbs a newer owner's generation.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.fence.invalidate_generation(self.generation);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` iff this owner has neither been cancelled nor superseded by a newer
+    /// generation. Checked by the X11 owner thread before claiming `CLIPBOARD` ownership.
+    pub fn can_claim_selection(&self) -> bool {
+        !self.is_cancelled() && self.fence.is_current(self.generation)
+    }
+
+    /// Returns `true` iff both this owner token AND the pending write command are still active.
+    pub fn can_execute_write(&self, command_cancelled: &AtomicBool) -> bool {
+        self.can_claim_selection() && !command_cancelled.load(Ordering::Acquire)
+    }
+}
+
 /// Classifies non-zero stderr output from `wl-paste` / `xclip` / `xsel` into either
 /// an empty/non-matching clipboard or a display-server / backend unavailability error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,11 +897,43 @@ pub enum BackendFailureKind {
     DisplayOrBackendUnavailable,
 }
 
+fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
+    // Normalize curly apostrophes and ASCII case so upstream `wl-clipboard` diagnostics
+    // (e.g. "Compositor doesn't support the wlr-data-control protocol") match reliably.
+    let normalized = stderr.replace('\u{2019}', "'").to_ascii_lowercase();
+
+    let mentions_data_control = normalized.contains("data-control")
+        || normalized.contains("data_control")
+        || normalized.contains("data control");
+
+    let indicates_unsupported = normalized.contains("doesn't support")
+        || normalized.contains("does not support")
+        || normalized.contains("not supported")
+        || normalized.contains("unsupported")
+        || normalized.contains("no data control")
+        || normalized.contains("no data-control")
+        || normalized.contains("no data_control")
+        || normalized.contains("missing protocol")
+        || normalized.contains("missing required protocol")
+        || normalized.contains("protocol not found")
+        || normalized.contains("protocol is not available");
+
+    if mentions_data_control && indicates_unsupported {
+        return true;
+    }
+
+    (normalized.contains("compositor doesn't support")
+        || normalized.contains("compositor does not support"))
+        && normalized.contains("protocol")
+}
+
 pub fn classify_backend_stderr(stderr: &str) -> BackendFailureKind {
+    if is_compositor_unsupported_stderr(stderr) {
+        return BackendFailureKind::CompositorUnsupported;
+    }
+
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("compositor does not support") {
-        BackendFailureKind::CompositorUnsupported
-    } else if lower.contains("can't open display")
+    if lower.contains("can't open display")
         || lower.contains("cannot open display")
         || lower.contains("failed to connect to a wayland display")
         || lower.contains("wayland_display")
@@ -816,6 +946,18 @@ pub fn classify_backend_stderr(stderr: &str) -> BackendFailureKind {
         BackendFailureKind::DisplayOrBackendUnavailable
     } else {
         BackendFailureKind::EmptyOrUnsupportedType
+    }
+}
+
+/// Maps `wl-paste --watch` exit stderr into [`WaylandWatchExitKind`].
+///
+/// Only explicit missing data-control protocol diagnostics latch `CompositorUnsupported`;
+/// transient disconnects, broken pipes, compositor restarts, and empty stderr remain `Transient`.
+pub fn classify_wayland_watch_stderr(stderr: &str) -> WaylandWatchExitKind {
+    match classify_backend_stderr(stderr) {
+        BackendFailureKind::CompositorUnsupported => WaylandWatchExitKind::CompositorUnsupported,
+        BackendFailureKind::DisplayOrBackendUnavailable
+        | BackendFailureKind::EmptyOrUnsupportedType => WaylandWatchExitKind::Transient,
     }
 }
 
@@ -1318,5 +1460,117 @@ mod tests {
                 reason: "policy_off"
             }
         );
+    }
+
+    #[test]
+    fn classifies_upstream_wl_clipboard_unsupported_diagnostics_without_false_positives() {
+        let unsupported_cases = [
+            "Compositor doesn't support the wlr-data-control protocol",
+            "Compositor doesn't support the wlr-data-control protocol\n",
+            "Compositor doesn\u{2019}t support the wlr-data-control protocol",
+            "Compositor doesn't support the ext-data-control protocol",
+            "Compositor doesn't support the data-control protocol",
+            "Compositor does not support the data-control protocol",
+            "Compositor does not support the wlr-data-control protocol",
+            "The Wayland compositor does not support the zwlr_data_control_manager_v1 protocol",
+            "Error: zwlr_data_control_manager_v1 is not supported",
+            "ext_data_control_manager_v1 unsupported by compositor",
+            "ext-data-control protocol not supported",
+            "No data control protocol available",
+            "Error: no data-control",
+            "Missing required protocol: zwlr_data_control_manager_v1",
+            "COMPOSITOR DOESN'T SUPPORT THE WLR-DATA-CONTROL PROTOCOL",
+        ];
+        for stderr in unsupported_cases {
+            assert_eq!(
+                classify_backend_stderr(stderr),
+                BackendFailureKind::CompositorUnsupported,
+                "expected CompositorUnsupported for stderr={stderr:?}"
+            );
+            assert_eq!(
+                classify_wayland_watch_stderr(stderr),
+                WaylandWatchExitKind::CompositorUnsupported,
+                "expected watch CompositorUnsupported for stderr={stderr:?}"
+            );
+        }
+
+        // Transient exits, broken pipes, compositor restarts, missing display, and protocol
+        // runtime errors MUST NOT latch CompositorUnsupported!
+        let transient_cases = [
+            "",
+            "   \n",
+            "Broken pipe",
+            "wl-paste: write error: Broken pipe",
+            "Failed to connect to a Wayland display",
+            "The Wayland connection broke. Did the Wayland compositor die?",
+            "WAYLAND_DISPLAY is not set",
+            "XDG_RUNTIME_DIR is not set",
+            "Error: Can't open display: :0",
+            "Connection refused",
+            "Nothing is copied",
+            "No selection",
+            "Error: target STRING not available",
+            "zwlr_data_control_device_v1: Broken pipe",
+            "wlr-data-control: connection reset by peer during compositor restart",
+        ];
+        for stderr in transient_cases {
+            assert_ne!(
+                classify_backend_stderr(stderr),
+                BackendFailureKind::CompositorUnsupported,
+                "must NOT misclassify transient stderr={stderr:?} as CompositorUnsupported"
+            );
+            assert_eq!(
+                classify_wayland_watch_stderr(stderr),
+                WaylandWatchExitKind::Transient,
+                "expected watch Transient for stderr={stderr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn x11_owner_generation_fence_cancels_timed_out_owner_without_disturbing_replacement() {
+        let fence = X11OwnerGenerationFence::new();
+        assert_eq!(fence.current_generation(), 0);
+        assert!(!fence.is_current(0));
+
+        // 1. Initial owner starts active and can execute non-cancelled commands.
+        let owner1 = fence.issue();
+        let cmd1_cancelled = Arc::new(AtomicBool::new(false));
+        assert_eq!(owner1.generation(), 1);
+        assert!(owner1.can_claim_selection());
+        assert!(owner1.can_execute_write(&cmd1_cancelled));
+
+        // 2. Ownership acquisition times out (3s): mark command cancelled and cancel owner1
+        //    BEFORE dropping cached handle. Both command and owner are fenced immediately,
+        //    even before any replacement owner starts.
+        cmd1_cancelled.store(true, Ordering::Release);
+        owner1.cancel();
+        assert!(owner1.is_cancelled());
+        assert!(!owner1.can_claim_selection());
+        assert!(!owner1.can_execute_write(&cmd1_cancelled));
+        assert!(!fence.is_current(owner1.generation()));
+
+        // 3. Replacement owner starts on a strictly higher generation.
+        let owner2 = fence.issue();
+        let cmd2_cancelled = Arc::new(AtomicBool::new(false));
+        assert!(owner2.generation() > owner1.generation());
+        assert!(owner2.can_claim_selection());
+        assert!(owner2.can_execute_write(&cmd2_cancelled));
+
+        // 4. Delayed old owner1 waking late (and even calling cancel() idempotently during
+        //    cleanup) CANNOT claim selection and CANNOT invalidate owner2!
+        assert!(!owner1.can_claim_selection());
+        owner1.cancel();
+        assert!(owner2.can_claim_selection());
+        assert!(owner2.can_execute_write(&cmd2_cancelled));
+
+        // 5. Direct supersession (e.g. DISPLAY switch) fences owner2 via generation even
+        //    before owner2.cancel() runs.
+        let owner3 = fence.issue();
+        assert!(owner3.generation() > owner2.generation());
+        assert!(!owner2.can_claim_selection());
+        assert!(owner3.can_claim_selection());
+        owner2.cancel();
+        assert!(owner3.can_claim_selection());
     }
 }

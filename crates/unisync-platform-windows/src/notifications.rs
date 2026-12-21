@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 #[cfg(any(windows, test))]
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 #[cfg(any(windows, test))]
@@ -27,8 +27,8 @@ use windows::UI::Notifications::Management::{
 };
 #[cfg(windows)]
 use windows::UI::Notifications::{
-    KnownNotificationBindings, NotificationKinds, UserNotification, UserNotificationChangedEventArgs,
-    UserNotificationChangedKind,
+    KnownNotificationBindings, NotificationBinding, NotificationKinds, UserNotification,
+    UserNotificationChangedEventArgs, UserNotificationChangedKind,
 };
 #[cfg(windows)]
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -38,6 +38,10 @@ const WINDOWS_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
 const TICKS_PER_MS: i64 = 10_000;
 #[cfg(any(windows, test))]
 const MAX_SEEN_NOTIFICATION_IDS: usize = 512;
+/// Maximum number of failed or empty text-extraction attempts for a single notification ID
+/// before suppressing it so permanently unreadable or non-text toasts never spin polling sweeps.
+#[cfg(any(windows, test))]
+const MAX_EXTRACTION_ATTEMPTS: u8 = 4;
 #[cfg(any(windows, test))]
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 #[cfg(any(windows, test))]
@@ -181,12 +185,14 @@ pub fn map_notification_to_otp_input(notif: &RawWindowsNotification) -> Option<O
     })
 }
 
-/// Bounded FIFO deduplication ring for WinRT notification IDs.
+/// Bounded FIFO deduplication ring and bounded retry tracker for WinRT notification IDs.
 #[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 struct SeenNotificationIds {
     set: HashSet<u32>,
     order: VecDeque<u32>,
+    extraction_failures: HashMap<u32, u8>,
+    failure_order: VecDeque<u32>,
 }
 
 #[cfg(any(windows, test))]
@@ -196,6 +202,7 @@ impl SeenNotificationIds {
     }
 
     fn insert(&mut self, id: u32) -> bool {
+        self.clear_extraction_failures(id);
         if !self.set.insert(id) {
             return false;
         }
@@ -207,20 +214,72 @@ impl SeenNotificationIds {
         }
         true
     }
+
+    #[cfg(test)]
+    fn extraction_failure_count(&self, id: u32) -> u8 {
+        self.extraction_failures.get(&id).copied().unwrap_or(0)
+    }
+
+    fn clear_extraction_failures(&mut self, id: u32) {
+        if self.extraction_failures.remove(&id).is_some() {
+            if let Some(pos) = self.failure_order.iter().position(|&x| x == id) {
+                self.failure_order.remove(pos);
+            }
+        }
+    }
+
+    /// Records a failed or empty text-extraction attempt for `id`.
+    ///
+    /// Returns `(attempts, suppressed)`:
+    /// - While `attempts < MAX_EXTRACTION_ATTEMPTS`, `id` remains unseen (`suppressed = false`)
+    ///   so subsequent polling sweeps retry extraction.
+    /// - Once `attempts >= MAX_EXTRACTION_ATTEMPTS`, `id` is permanently marked seen
+    ///   (`suppressed = true`) and cleared from the pending retry map.
+    fn record_extraction_failure(&mut self, id: u32) -> (u8, bool) {
+        if self.set.contains(&id) {
+            return (MAX_EXTRACTION_ATTEMPTS, true);
+        }
+        let next = self
+            .extraction_failures
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if next >= MAX_EXTRACTION_ATTEMPTS {
+            self.insert(id);
+            return (next, true);
+        }
+        let is_new = self.extraction_failures.insert(id, next).is_none();
+        if is_new {
+            self.failure_order.push_back(id);
+            while self.failure_order.len() > MAX_SEEN_NOTIFICATION_IDS {
+                if let Some(evicted) = self.failure_order.pop_front() {
+                    self.extraction_failures.remove(&evicted);
+                }
+            }
+        }
+        (next, false)
+    }
 }
 
-/// Returns `true` for WinRT / RPC disconnect HRESULTs indicating that `WpnUserService` or
-/// Explorer restarted and the cached `UserNotificationListener` proxy must be re-acquired.
+/// Returns `true` for WinRT / RPC transport disconnect HRESULTs indicating that `WpnUserService`
+/// or Explorer restarted and the cached `UserNotificationListener` proxy is dead.
 #[cfg(any(windows, test))]
-fn is_reconnectable_winrt_hresult(code: u32) -> bool {
+fn is_rpc_disconnect_hresult(code: u32) -> bool {
     matches!(
         code,
         0x8001_0108 // RPC_E_DISCONNECTED
             | 0x8007_06BA // RPC_S_SERVER_UNAVAILABLE
             | 0x8007_06BE // RPC_S_CALL_FAILED
             | 0x8007_06BF // RPC_S_CALL_FAILED_DNE
-            | 0x8007_0490 // ERROR_NOT_FOUND / stale COM channel
     )
+}
+
+/// Returns `true` for WinRT / RPC disconnect HRESULTs indicating that `WpnUserService` or
+/// Explorer restarted and the cached `UserNotificationListener` proxy must be re-acquired.
+#[cfg(any(windows, test))]
+fn is_reconnectable_winrt_hresult(code: u32) -> bool {
+    is_rpc_disconnect_hresult(code) || code == 0x8007_0490 // ERROR_NOT_FOUND / stale COM channel
 }
 
 /// Pure-Rust health & reconnect state machine for the Windows notification listener loop.
@@ -267,35 +326,94 @@ impl NotificationListenerHealth {
     }
 }
 
-/// Pure delivery decision helper enforcing the critical invariant that a notification ID is ONLY
-/// recorded in [`SeenNotificationIds`] AFTER fetching the notification succeeded.
-///
-/// If WinRT transiently fails `GetNotification(id)` (e.g. while `WpnUserService` is still
-/// committing a newly arrived toast), leaving `id` unseen ensures the next fallback sweep retries
-/// and delivers the OTP instead of permanently dropping it.
+/// Error phase when reading a WinRT notification by ID.
 #[cfg(any(windows, test))]
-fn process_notification_fetch<F>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotificationReadError {
+    /// `UserNotificationListener::GetNotification(id)` failed before a `UserNotification` proxy
+    /// was obtained; leaves `id` unseen without consuming text-extraction retry budget.
+    LookupFailed(u32),
+    /// A `UserNotification` proxy was obtained, but reading WinRT visual/binding/text elements
+    /// failed transiently or permanently.
+    TextExtractionFailed(u32),
+}
+
+/// Result of attempting to read and process a single WinRT notification ID.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotificationProcessOutcome {
+    /// `id` was already marked seen (previously delivered, ignored as self, or suppressed).
+    AlreadySeen,
+    /// Text extraction succeeded and a non-self `OtpCaptureInput` was delivered.
+    Delivered,
+    /// Notification originated from UniSync itself and was marked seen immediately.
+    IgnoredSelf,
+    /// Notification had no readable text yet (e.g. partial/in-flight or image-only toast).
+    /// `suppressed` becomes `true` once `attempts` reaches [`MAX_EXTRACTION_ATTEMPTS`].
+    DeferredEmpty { attempts: u8, suppressed: bool },
+    /// WinRT text extraction failed with `hresult`.
+    /// `suppressed` becomes `true` once `attempts` reaches [`MAX_EXTRACTION_ATTEMPTS`].
+    ExtractionFailed {
+        hresult: u32,
+        attempts: u8,
+        suppressed: bool,
+    },
+    /// `GetNotification(id)` failed before text extraction could run; `id` remains unseen.
+    LookupFailed(u32),
+}
+
+/// Pure delivery decision helper enforcing the critical invariant that a notification ID is ONLY
+/// permanently recorded in [`SeenNotificationIds`] once text extraction succeeds (or for UniSync
+/// self-notifications, or after exhausting [`MAX_EXTRACTION_ATTEMPTS`] on permanently unreadable
+/// or empty notifications).
+///
+/// If WinRT transiently fails `GetNotification(id)` or subsequent WinRT text extraction (e.g.
+/// partial/in-flight toast XML binding or transient RPC glitch), leaving `id` unseen ensures the
+/// next fallback sweep retries and delivers the OTP instead of permanently dropping it.
+#[cfg(any(windows, test))]
+fn process_notification_read<F>(
     seen: &mut SeenNotificationIds,
     id: u32,
-    fetch: impl FnOnce(u32) -> Result<Option<RawWindowsNotification>, u32>,
+    read: impl FnOnce(u32) -> Result<RawWindowsNotification, NotificationReadError>,
     on_input: &mut F,
-) -> Result<bool, u32>
+) -> NotificationProcessOutcome
 where
     F: FnMut(OtpCaptureInput),
 {
     if seen.contains(id) {
-        return Ok(false);
+        return NotificationProcessOutcome::AlreadySeen;
     }
-    let raw = fetch(id)?;
-    // Mark as seen ONLY after WinRT returned a definitive result (never on transient fetch Err).
-    seen.insert(id);
-    if let Some(raw) = raw {
-        if let Some(input) = map_notification_to_otp_input(&raw) {
-            on_input(input);
-            return Ok(true);
+    let raw = match read(id) {
+        Ok(raw) => raw,
+        Err(NotificationReadError::LookupFailed(hresult)) => {
+            return NotificationProcessOutcome::LookupFailed(hresult);
+        }
+        Err(NotificationReadError::TextExtractionFailed(hresult)) => {
+            let (attempts, suppressed) = seen.record_extraction_failure(id);
+            return NotificationProcessOutcome::ExtractionFailed {
+                hresult,
+                attempts,
+                suppressed,
+            };
+        }
+    };
+
+    if is_self_notification_app(raw.app_id.as_deref(), raw.app_name.as_deref()) {
+        seen.insert(id);
+        return NotificationProcessOutcome::IgnoredSelf;
+    }
+
+    if let Some(input) = map_notification_to_otp_input(&raw) {
+        seen.insert(id);
+        on_input(input);
+        NotificationProcessOutcome::Delivered
+    } else {
+        let (attempts, suppressed) = seen.record_extraction_failure(id);
+        NotificationProcessOutcome::DeferredEmpty {
+            attempts,
+            suppressed,
         }
     }
-    Ok(false)
 }
 
 #[cfg(windows)]
@@ -409,8 +527,26 @@ pub fn request_notification_access() -> NotificationStatusReport {
 }
 
 #[cfg(windows)]
-fn extract_raw_notification(notif: &UserNotification) -> Option<RawWindowsNotification> {
-    let notification_id = notif.Id().ok()?;
+fn extract_binding_text_lines(
+    binding: &NotificationBinding,
+    out: &mut Vec<String>,
+) -> Result<(), u32> {
+    let elements = binding.GetTextElements().map_err(|e| e.code().0 as u32)?;
+    let count = elements.Size().map_err(|e| e.code().0 as u32)?;
+    for idx in 0..count {
+        let el = elements.GetAt(idx).map_err(|e| e.code().0 as u32)?;
+        let text = el.Text().map_err(|e| e.code().0 as u32)?;
+        let s = text.to_string_lossy();
+        if !s.trim().is_empty() {
+            out.push(s);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract_raw_notification(notif: &UserNotification) -> Result<RawWindowsNotification, u32> {
+    let notification_id = notif.Id().map_err(|e| e.code().0 as u32)?;
     let created_at_ms = notif
         .CreationTime()
         .map(|dt| filetime_100ns_to_unix_ms(dt.UniversalTime))
@@ -429,53 +565,26 @@ fn extract_raw_notification(notif: &UserNotification) -> Option<RawWindowsNotifi
         Err(_) => (None, None),
     };
 
+    let inner = notif.Notification().map_err(|e| e.code().0 as u32)?;
+    let visual = inner.Visual().map_err(|e| e.code().0 as u32)?;
+
     let mut text_lines = Vec::new();
-    if let Ok(inner) = notif.Notification() {
-        if let Ok(visual) = inner.Visual() {
-            let toast_binding = KnownNotificationBindings::ToastGeneric()
-                .ok()
-                .and_then(|template| visual.GetBinding(&template).ok());
-            if let Some(binding) = toast_binding {
-                if let Ok(elements) = binding.GetTextElements() {
-                    if let Ok(count) = elements.Size() {
-                        for idx in 0..count {
-                            if let Ok(el) = elements.GetAt(idx) {
-                                if let Ok(text) = el.Text() {
-                                    let s = text.to_string_lossy();
-                                    if !s.trim().is_empty() {
-                                        text_lines.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if let Ok(bindings) = visual.Bindings() {
-                if let Ok(bcount) = bindings.Size() {
-                    for bidx in 0..bcount {
-                        if let Ok(binding) = bindings.GetAt(bidx) {
-                            if let Ok(elements) = binding.GetTextElements() {
-                                if let Ok(count) = elements.Size() {
-                                    for idx in 0..count {
-                                        if let Ok(el) = elements.GetAt(idx) {
-                                            if let Ok(text) = el.Text() {
-                                                let s = text.to_string_lossy();
-                                                if !s.trim().is_empty() {
-                                                    text_lines.push(s);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    let toast_binding = KnownNotificationBindings::ToastGeneric()
+        .ok()
+        .and_then(|template| visual.GetBinding(&template).ok());
+    if let Some(binding) = toast_binding {
+        extract_binding_text_lines(&binding, &mut text_lines)?;
+    }
+    if text_lines.is_empty() {
+        let bindings = visual.Bindings().map_err(|e| e.code().0 as u32)?;
+        let bcount = bindings.Size().map_err(|e| e.code().0 as u32)?;
+        for bidx in 0..bcount {
+            let binding = bindings.GetAt(bidx).map_err(|e| e.code().0 as u32)?;
+            extract_binding_text_lines(&binding, &mut text_lines)?;
         }
     }
 
-    Some(RawWindowsNotification {
+    Ok(RawWindowsNotification {
         notification_id,
         app_id,
         app_name,
@@ -720,23 +829,57 @@ fn run_notification_watcher_thread(
         match wake_rx.recv_timeout(poll_timeout) {
             Ok(WatcherSignal::Stop) => break,
             Ok(WatcherSignal::NotificationAdded(id)) => {
-                if seen.contains(id) {
-                    continue;
-                }
-                let mut dispatch = |input: OtpCaptureInput| invoke_callback_safely(&callback, input);
-                match process_notification_fetch(
+                let mut dispatch =
+                    |input: OtpCaptureInput| invoke_callback_safely(&callback, input);
+                match process_notification_read(
                     &mut seen,
                     id,
                     |notif_id| {
                         let notif = listener
                             .GetNotification(notif_id)
-                            .map_err(|e| e.code().0 as u32)?;
-                        Ok(extract_raw_notification(&notif))
+                            .map_err(|e| NotificationReadError::LookupFailed(e.code().0 as u32))?;
+                        extract_raw_notification(&notif)
+                            .map_err(NotificationReadError::TextExtractionFailed)
                     },
                     &mut dispatch,
                 ) {
-                    Ok(_) => health.record_success(),
-                    Err(code) => {
+                    NotificationProcessOutcome::AlreadySeen => {}
+                    NotificationProcessOutcome::Delivered
+                    | NotificationProcessOutcome::IgnoredSelf => {
+                        health.record_success();
+                    }
+                    NotificationProcessOutcome::DeferredEmpty {
+                        attempts,
+                        suppressed,
+                    } => {
+                        health.record_success();
+                        debug!(
+                            notification_id = id,
+                            attempts,
+                            suppressed,
+                            "WinRT push toast had no readable text yet; leaving unseen unless retry cap reached"
+                        );
+                    }
+                    NotificationProcessOutcome::ExtractionFailed {
+                        hresult,
+                        attempts,
+                        suppressed,
+                    } => {
+                        let reconnect = if is_rpc_disconnect_hresult(hresult) {
+                            health.record_error(hresult)
+                        } else {
+                            false
+                        };
+                        debug!(
+                            notification_id = id,
+                            hresult = format_args!("0x{hresult:08X}"),
+                            attempts,
+                            suppressed,
+                            reconnect,
+                            "WinRT toast text extraction failed; keeping ID unseen until retry cap"
+                        );
+                    }
+                    NotificationProcessOutcome::LookupFailed(code) => {
                         let reconnect = health.record_error(code);
                         debug!(
                             notification_id = id,
@@ -749,7 +892,7 @@ fn run_notification_watcher_thread(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Safety-net sweep for newly added toast IDs in case WinRT coalesced an event
-                // or a prior push GetNotification(id) transiently failed.
+                // or a prior push lookup / text extraction transiently failed.
                 let sweep_res: Result<(), u32> = (|| {
                     let op = listener
                         .GetNotificationsAsync(NotificationKinds::Toast)
@@ -760,19 +903,69 @@ fn run_notification_watcher_thread(
                         if stop_flag.load(Ordering::Acquire) {
                             break;
                         }
-                        let Ok(notif) = list.GetAt(i) else {
-                            continue;
+                        let notif = match list.GetAt(i) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                let code = err.code().0 as u32;
+                                if is_rpc_disconnect_hresult(code) {
+                                    return Err(code);
+                                }
+                                continue;
+                            }
                         };
-                        let Ok(id) = notif.Id() else {
-                            continue;
+                        let id = match notif.Id() {
+                            Ok(id) => id,
+                            Err(err) => {
+                                let code = err.code().0 as u32;
+                                if is_rpc_disconnect_hresult(code) {
+                                    return Err(code);
+                                }
+                                continue;
+                            }
                         };
-                        if seen.contains(id) {
-                            continue;
-                        }
-                        seen.insert(id);
-                        if let Some(raw) = extract_raw_notification(&notif) {
-                            if let Some(input) = map_notification_to_otp_input(&raw) {
-                                invoke_callback_safely(&callback, input);
+                        let mut dispatch =
+                            |input: OtpCaptureInput| invoke_callback_safely(&callback, input);
+                        match process_notification_read(
+                            &mut seen,
+                            id,
+                            |_| {
+                                extract_raw_notification(&notif)
+                                    .map_err(NotificationReadError::TextExtractionFailed)
+                            },
+                            &mut dispatch,
+                        ) {
+                            NotificationProcessOutcome::AlreadySeen
+                            | NotificationProcessOutcome::Delivered
+                            | NotificationProcessOutcome::IgnoredSelf => {}
+                            NotificationProcessOutcome::DeferredEmpty {
+                                attempts,
+                                suppressed,
+                            } => {
+                                debug!(
+                                    notification_id = id,
+                                    attempts,
+                                    suppressed,
+                                    "WinRT sweep toast had no readable text yet"
+                                );
+                            }
+                            NotificationProcessOutcome::ExtractionFailed {
+                                hresult,
+                                attempts,
+                                suppressed,
+                            } => {
+                                debug!(
+                                    notification_id = id,
+                                    hresult = format_args!("0x{hresult:08X}"),
+                                    attempts,
+                                    suppressed,
+                                    "WinRT sweep toast text extraction failed"
+                                );
+                                if is_rpc_disconnect_hresult(hresult) {
+                                    return Err(hresult);
+                                }
+                            }
+                            NotificationProcessOutcome::LookupFailed(hresult) => {
+                                return Err(hresult);
                             }
                         }
                     }
@@ -923,22 +1116,26 @@ mod tests {
         let mut delivered = Vec::new();
 
         // Attempt 1: transient WinRT GetNotification failure must NOT mark id=99 as seen!
-        let err = process_notification_fetch(
+        let outcome = process_notification_read(
             &mut seen,
             99,
-            |_| Err(0x8000_4005),
+            |_| Err(NotificationReadError::LookupFailed(0x8000_4005)),
             &mut |input| delivered.push(input),
         );
-        assert_eq!(err, Err(0x8000_4005));
+        assert_eq!(
+            outcome,
+            NotificationProcessOutcome::LookupFailed(0x8000_4005)
+        );
         assert!(!seen.contains(99));
+        assert_eq!(seen.extraction_failure_count(99), 0);
         assert!(delivered.is_empty());
 
         // Attempt 2: sweep/retry succeeds -> delivers OTP AND marks id=99 as seen.
-        let ok = process_notification_fetch(
+        let ok = process_notification_read(
             &mut seen,
             99,
             |id| {
-                Ok(Some(RawWindowsNotification {
+                Ok(RawWindowsNotification {
                     notification_id: id,
                     app_id: Some("Microsoft.YourPhone_8wekyb3d8bbwe!App".into()),
                     app_name: Some("Phone Link".into()),
@@ -947,23 +1144,262 @@ mod tests {
                         "Your verification code is 654321".into(),
                     ],
                     created_at_ms: 1_735_000_030_000,
-                }))
+                })
             },
             &mut |input| delivered.push(input),
         );
-        assert_eq!(ok, Ok(true));
+        assert_eq!(ok, NotificationProcessOutcome::Delivered);
         assert!(seen.contains(99));
+        assert_eq!(seen.extraction_failure_count(99), 0);
         assert_eq!(delivered.len(), 1);
 
         // Attempt 3: duplicate sweep for id=99 is skipped without re-querying WinRT or re-delivering.
-        let dup = process_notification_fetch(
+        let dup = process_notification_read(
             &mut seen,
             99,
             |_| panic!("already-seen notification ID must not re-query WinRT"),
             &mut |input| delivered.push(input),
         );
-        assert_eq!(dup, Ok(false));
+        assert_eq!(dup, NotificationProcessOutcome::AlreadySeen);
         assert_eq!(delivered.len(), 1);
+    }
+
+    #[test]
+    fn transient_text_extraction_failure_recovers_on_retry_and_delivers_otp() {
+        let mut seen = SeenNotificationIds::default();
+        let mut delivered = Vec::new();
+
+        // Attempt 1: GetNotification(101) succeeded, but WinRT visual/text extraction failed
+        // transiently (e.g. RPC glitch or in-flight toast). ID MUST remain unseen.
+        let step1 = process_notification_read(
+            &mut seen,
+            101,
+            |_| Err(NotificationReadError::TextExtractionFailed(0x8000_4005)),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(
+            step1,
+            NotificationProcessOutcome::ExtractionFailed {
+                hresult: 0x8000_4005,
+                attempts: 1,
+                suppressed: false,
+            }
+        );
+        assert!(!seen.contains(101));
+        assert_eq!(seen.extraction_failure_count(101), 1);
+        assert!(delivered.is_empty());
+
+        // Attempt 2: toast XML binding is still hydrating and transiently yields empty text.
+        // ID MUST still remain unseen below the retry cap.
+        let step2 = process_notification_read(
+            &mut seen,
+            101,
+            |id| {
+                Ok(RawWindowsNotification {
+                    notification_id: id,
+                    app_id: Some("Microsoft.YourPhone_8wekyb3d8bbwe!App".into()),
+                    app_name: Some("Phone Link".into()),
+                    text_lines: vec!["   ".into()],
+                    created_at_ms: 1_735_000_040_000,
+                })
+            },
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(
+            step2,
+            NotificationProcessOutcome::DeferredEmpty {
+                attempts: 2,
+                suppressed: false,
+            }
+        );
+        assert!(!seen.contains(101));
+        assert_eq!(seen.extraction_failure_count(101), 2);
+        assert!(delivered.is_empty());
+
+        // Attempt 3: next polling tick extracts the full toast text -> delivers OTP, marks ID seen,
+        // and clears pending failure tracking.
+        let step3 = process_notification_read(
+            &mut seen,
+            101,
+            |id| {
+                Ok(RawWindowsNotification {
+                    notification_id: id,
+                    app_id: Some("Microsoft.YourPhone_8wekyb3d8bbwe!App".into()),
+                    app_name: Some("Phone Link".into()),
+                    text_lines: vec![
+                        "GitHub".into(),
+                        "Your login verification code is 819203".into(),
+                    ],
+                    created_at_ms: 1_735_000_040_000,
+                })
+            },
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(step3, NotificationProcessOutcome::Delivered);
+        assert!(seen.contains(101));
+        assert_eq!(seen.extraction_failure_count(101), 0);
+        assert_eq!(delivered.len(), 1);
+        let extracted =
+            extract_otp(&delivered[0], &OtpConfig::default()).expect("extract recovered OTP");
+        assert_eq!(extracted.normalized_code, "819203");
+
+        // Attempt 4: already seen, never queried again.
+        let step4 = process_notification_read(
+            &mut seen,
+            101,
+            |_| panic!("recovered notification ID must not re-query WinRT"),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(step4, NotificationProcessOutcome::AlreadySeen);
+        assert_eq!(delivered.len(), 1);
+    }
+
+    #[test]
+    fn permanently_failing_text_extraction_hits_retry_cap_and_is_suppressed() {
+        let mut seen = SeenNotificationIds::default();
+        let mut delivered = Vec::new();
+
+        for expected_attempt in 1..MAX_EXTRACTION_ATTEMPTS {
+            let outcome = process_notification_read(
+                &mut seen,
+                202,
+                |_| Err(NotificationReadError::TextExtractionFailed(0x8007_000E)),
+                &mut |input| delivered.push(input),
+            );
+            assert_eq!(
+                outcome,
+                NotificationProcessOutcome::ExtractionFailed {
+                    hresult: 0x8007_000E,
+                    attempts: expected_attempt,
+                    suppressed: false,
+                }
+            );
+            assert!(!seen.contains(202));
+            assert_eq!(seen.extraction_failure_count(202), expected_attempt);
+        }
+
+        // Final retry reaches MAX_EXTRACTION_ATTEMPTS -> permanently suppressed and cleared from
+        // pending failure tracking so polling sweeps never spin forever.
+        let final_outcome = process_notification_read(
+            &mut seen,
+            202,
+            |_| Err(NotificationReadError::TextExtractionFailed(0x8007_000E)),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(
+            final_outcome,
+            NotificationProcessOutcome::ExtractionFailed {
+                hresult: 0x8007_000E,
+                attempts: MAX_EXTRACTION_ATTEMPTS,
+                suppressed: true,
+            }
+        );
+        assert!(seen.contains(202));
+        assert_eq!(seen.extraction_failure_count(202), 0);
+        assert!(delivered.is_empty());
+
+        // Subsequent sweep tick must short-circuit without invoking WinRT again.
+        let skipped = process_notification_read(
+            &mut seen,
+            202,
+            |_| panic!("suppressed notification ID must not re-query WinRT"),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(skipped, NotificationProcessOutcome::AlreadySeen);
+        assert!(delivered.is_empty());
+    }
+
+    #[test]
+    fn permanently_empty_notification_hits_retry_cap_while_self_toast_is_marked_immediately() {
+        let mut seen = SeenNotificationIds::default();
+        let mut delivered = Vec::new();
+
+        // Permanently non-text / empty toast stays unseen until the bounded retry cap, then is
+        // suppressed so polling stops retrying it.
+        for expected_attempt in 1..MAX_EXTRACTION_ATTEMPTS {
+            let outcome = process_notification_read(
+                &mut seen,
+                303,
+                |id| {
+                    Ok(RawWindowsNotification {
+                        notification_id: id,
+                        app_id: Some("ImageOnlyApp".into()),
+                        app_name: Some("ImageOnlyApp".into()),
+                        text_lines: vec![],
+                        created_at_ms: 1_735_000_050_000,
+                    })
+                },
+                &mut |input| delivered.push(input),
+            );
+            assert_eq!(
+                outcome,
+                NotificationProcessOutcome::DeferredEmpty {
+                    attempts: expected_attempt,
+                    suppressed: false,
+                }
+            );
+            assert!(!seen.contains(303));
+        }
+
+        let capped = process_notification_read(
+            &mut seen,
+            303,
+            |id| {
+                Ok(RawWindowsNotification {
+                    notification_id: id,
+                    app_id: Some("ImageOnlyApp".into()),
+                    app_name: Some("ImageOnlyApp".into()),
+                    text_lines: vec![],
+                    created_at_ms: 1_735_000_050_000,
+                })
+            },
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(
+            capped,
+            NotificationProcessOutcome::DeferredEmpty {
+                attempts: MAX_EXTRACTION_ATTEMPTS,
+                suppressed: true,
+            }
+        );
+        assert!(seen.contains(303));
+        assert_eq!(seen.extraction_failure_count(303), 0);
+
+        let skipped = process_notification_read(
+            &mut seen,
+            303,
+            |_| panic!("suppressed empty notification must not re-query WinRT"),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(skipped, NotificationProcessOutcome::AlreadySeen);
+
+        // UniSync's own self-notifications are ignored and marked seen on attempt 1 without retries.
+        let self_outcome = process_notification_read(
+            &mut seen,
+            304,
+            |id| {
+                Ok(RawWindowsNotification {
+                    notification_id: id,
+                    app_id: Some("org.unisync.desktop".into()),
+                    app_name: Some("UniSync".into()),
+                    text_lines: vec![],
+                    created_at_ms: 1_735_000_055_000,
+                })
+            },
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(self_outcome, NotificationProcessOutcome::IgnoredSelf);
+        assert!(seen.contains(304));
+        assert_eq!(seen.extraction_failure_count(304), 0);
+        assert!(delivered.is_empty());
+
+        // Pending failure map remains strictly bounded even if failed toasts are dismissed before
+        // reaching MAX_EXTRACTION_ATTEMPTS.
+        for id in 1_000..(1_000 + MAX_SEEN_NOTIFICATION_IDS as u32 + 25) {
+            let _ = seen.record_extraction_failure(id);
+        }
+        assert!(seen.extraction_failures.len() <= MAX_SEEN_NOTIFICATION_IDS);
+        assert_eq!(seen.extraction_failures.len(), seen.failure_order.len());
     }
 
     #[test]

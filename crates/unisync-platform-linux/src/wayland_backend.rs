@@ -12,7 +12,8 @@ use crate::media::{
     LinuxSnapshotDisposition,
 };
 use crate::state::{
-    classify_backend_stderr, wayland_watch_proven_healthy, BackendFailureKind, WaylandWatchExitKind,
+    classify_backend_stderr, classify_wayland_watch_stderr, wayland_watch_proven_healthy,
+    BackendFailureKind, WaylandWatchExitKind,
 };
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -407,13 +408,7 @@ impl WaylandChangeWatcher {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let stderr = String::from_utf8_lossy(&raw);
-        match classify_backend_stderr(&stderr) {
-            BackendFailureKind::CompositorUnsupported => {
-                WaylandWatchExitKind::CompositorUnsupported
-            }
-            BackendFailureKind::DisplayOrBackendUnavailable
-            | BackendFailureKind::EmptyOrUnsupportedType => WaylandWatchExitKind::Transient,
-        }
+        classify_wayland_watch_stderr(&stderr)
     }
 
     /// Returns `Ok(true)` if `wl-paste --watch` reported a clipboard change, `Ok(false)` if idle,

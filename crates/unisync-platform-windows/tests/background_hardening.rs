@@ -46,6 +46,11 @@ fn power_throttling_public_api_constants_and_live_execution() {
         assert_eq!(report.status, PowerThrottlingStatus::Unsupported);
         assert_eq!(report.win32_error, None);
         assert!(!report.is_disabled());
+        let guard = ProcessPowerThrottlingGuard::opt_out();
+        assert_eq!(guard.report().status, PowerThrottlingStatus::Unsupported);
+        assert_eq!(guard.report().win32_error, None);
+        assert!(!guard.report().is_disabled());
+        drop(guard);
         let restored = restore_default_process_power_throttling();
         assert_eq!(restored.status, PowerThrottlingStatus::Unsupported);
     }

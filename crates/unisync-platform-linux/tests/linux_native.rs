@@ -170,7 +170,7 @@ where
                 ..Default::default()
             })
             .expect("search");
-        if let Some(found) = items.into_iter().find(|r| pred(r)) {
+        if let Some(found) = items.into_iter().find(&pred) {
             return found;
         }
         assert!(Instant::now() < deadline, "timed out waiting for expected clipboard item");

@@ -21,8 +21,9 @@ pub use activity::{
 };
 pub use clipboard_logic::{
     evaluate_remote_clipboard_policy, is_attachment_record, normalize_otp_pasteboard_code,
-    otp_pasteboard_matches, record_attachment_bytes, RemotePastePolicyDecision,
-    AUTO_GENERATED_PASTEBOARD_TYPE, TRANSIENT_PASTEBOARD_TYPE, UNISYNC_ORIGIN_PASTEBOARD_TYPE,
+    otp_pasteboard_matches, record_attachment_bytes, AvailabilityOutcome, PendingImageRetryState,
+    RemotePastePolicyDecision, AUTO_GENERATED_PASTEBOARD_TYPE, TRANSIENT_PASTEBOARD_TYPE,
+    UNISYNC_ORIGIN_PASTEBOARD_TYPE,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 

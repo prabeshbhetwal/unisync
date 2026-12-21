@@ -72,6 +72,7 @@ impl PowerThrottlingReport {
 
 /// Classifies a Win32 error code from `SetProcessInformation(ProcessPowerThrottling)` into a
 /// non-fatal structured [`PowerThrottlingReport`].
+#[cfg(any(windows, test))]
 pub(crate) fn classify_power_throttling_error(
     win32_error: u32,
     action: &str,
