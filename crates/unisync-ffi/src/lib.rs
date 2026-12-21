@@ -537,7 +537,7 @@ async fn ffi_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presence
 }
 
 enum CallbackDispatch {
-    RemotePaste { id: Uuid, json: String },
+    RemotePaste(Box<PasteRecord>),
     Changed(u8),
 }
 
@@ -546,7 +546,7 @@ fn forward_events(
     engine: &Arc<UniSyncEngine>,
     callbacks: Arc<Mutex<EventCallbacks>>,
 ) {
-    let eng_clone = engine.clone();
+    let callback_engine = Arc::downgrade(engine);
     let mut rx = engine.subscribe_reliable();
 
     // Dedicated OS callback thread keeps blocking foreign callbacks (Android JNI / iOS C)
@@ -565,8 +565,16 @@ fn forward_events(
                     )
                 };
                 let (kind, item_id, json) = match msg {
-                    CallbackDispatch::RemotePaste { id, json } => {
-                        (IOS_EVENT_REMOTE_PASTE, Some(id), Some(json))
+                    CallbackDispatch::RemotePaste(record) => {
+                        let Some(engine) = callback_engine.upgrade() else {
+                            continue;
+                        };
+                        // A queued clip can become hidden while the foreign callback is busy.
+                        if workspace::require_visible(&engine, record.id).is_err() {
+                            continue;
+                        }
+                        let json = record_to_json(&engine, &record).to_string();
+                        (IOS_EVENT_REMOTE_PASTE, Some(record.id), Some(json))
                     }
                     CallbackDispatch::Changed(kind) => (kind, None, None),
                 };
@@ -591,13 +599,7 @@ fn forward_events(
             let dispatch = match event {
                 ReliableEngineEvent::Event(event) => match *event {
                     EngineEvent::RemotePasteReceived(rec) => {
-                        if workspace::require_visible(&eng_clone, rec.id).is_err() {
-                            continue;
-                        }
-                        CallbackDispatch::RemotePaste {
-                            id: rec.id,
-                            json: record_to_json(&eng_clone, &rec).to_string(),
-                        }
+                        CallbackDispatch::RemotePaste(Box::new(rec))
                     }
                     EngineEvent::PairingCompleted { .. } => {
                         CallbackDispatch::Changed(IOS_EVENT_PAIRING_COMPLETED)
