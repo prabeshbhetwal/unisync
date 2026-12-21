@@ -5,6 +5,7 @@
   "description": "Capture, search, and pin encrypted clipboard history in your browser or sync through UniSync Desktop.",
   "permissions": [
     "activeTab",
+    "alarms",
     "clipboardRead",
     "clipboardWrite",
     "storage",
