@@ -16,15 +16,19 @@ use crate::media::{
     text_preempts_linux_image, trim_rtf_nul_padding, LinuxCaptureSelection,
     LinuxSnapshotDisposition,
 };
+use crate::state::{
+    clipboard_text_matches_expected, X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken,
+};
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::collections::{HashMap, VecDeque};
+use std::net::{Shutdown, TcpStream};
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
-
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 use tracing::{debug, warn};
 use unisync_core::{
     evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
@@ -34,7 +38,7 @@ use unisync_protocol::PlatformKind;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xfixes::{ConnectionExt as XFixesConnectionExt, SelectionEventMask};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt, CreateWindowAux,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux,
     EventMask, PropMode, Property, SelectionNotifyEvent, SelectionRequestEvent, Window,
     WindowClass, SELECTION_NOTIFY_EVENT,
 };
@@ -42,6 +46,10 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const TARGET_READ_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -58,7 +66,6 @@ struct X11Atoms {
     atom_pair: Atom,
     sel_prop: Atom,
     ts_prop: Atom,
-    wake: Atom,
     origin_marker: Atom,
     net_wm_pid: Atom,
 }
@@ -82,35 +89,204 @@ impl X11Atoms {
             atom_pair: intern("ATOM_PAIR")?,
             sel_prop: intern("_UNISYNC_SEL_PROP")?,
             ts_prop: intern("_UNISYNC_TS_PROP")?,
-            wake: intern("_UNISYNC_WAKE")?,
             origin_marker: intern(ORIGIN_MARKER_MIME)?,
             net_wm_pid: intern("_NET_WM_PID")?,
         })
     }
 }
 
-struct PendingWriteCommand {
+struct WritePayload {
     targets: Vec<(String, Vec<u8>)>,
     origin_value: Vec<u8>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct PendingWriteCommand {
+    payload: WritePayload,
     ack: mpsc::Sender<Result<(), LinuxPlatformError>>,
 }
 
+// Each successful OTP claim has a distinct identity, even for identical digits.
+struct Otp {
+    text: Option<String>,
+    revoked: AtomicBool,
+}
+
+struct PendingClearCommand {
+    otp: Arc<Otp>,
+    ack: mpsc::Sender<Result<bool, LinuxPlatformError>>,
+}
+
+impl PendingClearCommand {
+    fn matches(&self, current: Option<&ServedPayload>) -> bool {
+        current
+            .and_then(|payload| payload.otp.as_ref())
+            .is_some_and(|otp| Arc::ptr_eq(otp, &self.otp))
+    }
+}
+
+enum OwnerCommand {
+    Write(PendingWriteCommand),
+    Clear(PendingClearCommand),
+}
+
+impl OwnerCommand {
+    fn cancel_with_error(self) {
+        match self {
+            OwnerCommand::Write(cmd) => {
+                cmd.payload.cancelled.store(true, Ordering::Release);
+                let _ = cmd.ack.send(Err(LinuxPlatformError::BackendUnavailable(
+                    "X11 clipboard ownership write cancelled".into(),
+                )));
+            }
+            OwnerCommand::Clear(cmd) => {
+                let _ = cmd.ack.send(Err(LinuxPlatformError::BackendUnavailable(
+                    "X11 clipboard clear cancelled".into(),
+                )));
+            }
+        }
+    }
+}
+
+fn extract_plain_text_from_targets(targets: &[(String, Vec<u8>)]) -> Option<String> {
+    for wanted in [
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ] {
+        if let Some((_, bytes)) = targets
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+// One write per connection, including while waiting for a late X11 reply.
+// Never hold this lock across socket I/O or while waiting for an acknowledgment.
+enum CommandPhase {
+    Idle,
+    Preparing(Instant),
+    Submitted,
+}
+
 struct OwnerThreadShared {
-    pending: Mutex<VecDeque<PendingWriteCommand>>,
-    owner_window: Window,
+    queue: X11CommandQueue<OwnerCommand>,
+    phase: Mutex<CommandPhase>,
+    otp: Mutex<Weak<Otp>>,
+    owner_window: AtomicU32,
+    has_payload: AtomicBool,
+    socket: OnceLock<TcpStream>,
+    wake: Notify,
+}
+
+impl OwnerThreadShared {
+    fn attach_socket(&self, socket: TcpStream) -> Result<(), LinuxPlatformError> {
+        // Pair registration with the timeout decision. If cancellation won
+        // during connect, do not start waiting for the first atom reply.
+        let _phase = lock_unpoisoned(&self.phase);
+        if !self.token().can_claim_selection() {
+            return Err(LinuxPlatformError::BackendUnavailable(
+                "X11 connection cancelled during startup".into(),
+            ));
+        }
+        self.socket.set(socket).map_err(|_| {
+            LinuxPlatformError::BackendUnavailable("X11 socket already registered".into())
+        })
+    }
+
+    // Serialize cancellation with the last local decision to issue a mutation.
+    // From this point even a blocked x11rb call may have sent the request.
+    fn begin_submission(&self, cancelled: &AtomicBool) -> bool {
+        let mut phase = lock_unpoisoned(&self.phase);
+        if !matches!(*phase, CommandPhase::Preparing(deadline) if Instant::now() < deadline)
+            || !self.token().can_execute_write(cancelled)
+        {
+            return false;
+        }
+        *phase = CommandPhase::Submitted;
+        true
+    }
+
+    fn complete<T>(&self, ack: mpsc::Sender<T>, result: T) -> bool {
+        let mut phase = lock_unpoisoned(&self.phase);
+        let delivered = ack.send(result).is_ok();
+        *phase = CommandPhase::Idle;
+        delivered
+    }
+
+    fn token(&self) -> &Arc<X11OwnerToken> {
+        self.queue.token()
+    }
+
+    fn window(&self) -> Window {
+        self.owner_window.load(Ordering::Acquire)
+    }
+
+    /// Cancels this owner lock-free and drains any queued commands without blocking on the
+    /// queue mutex so timeout cancellation can NEVER deadlock against a stalled X11 worker.
+    fn cancel(&self) {
+        let drained = self.queue.cancel_and_drain();
+        for cmd in drained {
+            cmd.cancel_with_error();
+        }
+    }
 }
 
 struct X11OwnerHandle {
     display_key: String,
     shared: Arc<OwnerThreadShared>,
-    wake_conn: Mutex<RustConnection>,
-    wake_atom: Atom,
+}
+
+impl X11OwnerHandle {
+    fn cancel_and_wake(&self) {
+        self.shared.cancel();
+        // Notify wakes an idle task. shutdown also interrupts x11rb blocked
+        // on a reply, without waiting on any of the connection's locks.
+        if let Some(socket) = self.shared.socket.get() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        self.shared.wake.notify_one();
+    }
 }
 
 static X11_OWNER: OnceLock<Mutex<Option<Arc<X11OwnerHandle>>>> = OnceLock::new();
+static X11_OWNER_FENCE: OnceLock<Arc<X11OwnerGenerationFence>> = OnceLock::new();
 
 fn owner_slot() -> &'static Mutex<Option<Arc<X11OwnerHandle>>> {
     X11_OWNER.get_or_init(|| Mutex::new(None))
+}
+
+fn owner_fence() -> &'static Arc<X11OwnerGenerationFence> {
+    X11_OWNER_FENCE.get_or_init(X11OwnerGenerationFence::new)
+}
+
+fn invalidate_owner_if_matching(shared: &Arc<OwnerThreadShared>) {
+    let mut slot = lock_unpoisoned(owner_slot());
+    if slot
+        .as_ref()
+        .is_some_and(|h| Arc::ptr_eq(&h.shared, shared))
+    {
+        slot.take();
+    }
+}
+
+struct OwnerSlotGuard(Arc<X11OwnerHandle>);
+
+impl Drop for OwnerSlotGuard {
+    fn drop(&mut self) {
+        let handle = &self.0;
+        handle.shared.cancel();
+        invalidate_owner_if_matching(&handle.shared);
+    }
 }
 
 fn current_display_key() -> String {
@@ -123,8 +299,17 @@ pub fn our_owner_window_id() -> Option<Window> {
     let guard = owner_slot().lock().ok()?;
     guard
         .as_ref()
-        .filter(|h| h.display_key == key)
-        .map(|h| h.shared.owner_window)
+        .filter(|h| h.display_key == key && h.shared.token().can_claim_selection())
+        .map(|h| h.shared.window())
+        .filter(|&window| window != NONE)
+}
+
+fn active_owner_handle_for_display(key: &str) -> Option<Arc<X11OwnerHandle>> {
+    let guard = owner_slot().lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|h| h.display_key == key && h.shared.token().can_claim_selection())
+        .cloned()
 }
 
 fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
@@ -137,16 +322,104 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
 
     let mut guard = lock_unpoisoned(owner_slot());
     if let Some(existing) = guard.as_ref() {
-        if existing.display_key == key {
+        if existing.display_key == key && existing.shared.token().can_claim_selection() {
             return Ok(existing.clone());
         }
+        // Only the exiting thread vacates its slot. Repeated retries must not
+        // spawn replacements behind a stalled connection or interrupt a claim.
+        let phase = lock_unpoisoned(&existing.shared.phase);
+        if matches!(*phase, CommandPhase::Idle) {
+            existing.cancel_and_wake();
+        }
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "previous X11 selection owner is still active".into(),
+        ));
     }
 
-    let (owner_conn, screen_num) = RustConnection::connect(Some(&key)).map_err(|e| {
-        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 display {key}: {e}"))
-    })?;
+    let token = owner_fence().issue();
+    let shared = Arc::new(OwnerThreadShared {
+        queue: X11CommandQueue::new(token),
+        phase: Mutex::new(CommandPhase::Idle),
+        otp: Mutex::new(Weak::new()),
+        owner_window: AtomicU32::new(NONE),
+        has_payload: AtomicBool::new(false),
+        socket: OnceLock::new(),
+        wake: Notify::new(),
+    });
+    let handle = Arc::new(X11OwnerHandle {
+        display_key: key,
+        shared,
+    });
+    let thread_handle = handle.clone();
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("unisync-x11-selection".into())
+        .spawn(move || {
+            let guard = OwnerSlotGuard(thread_handle);
+            let key = &guard.0.display_key;
+            if let Err(err) = start_owner_thread(guard.0.shared.clone(), key) {
+                warn!(display = key, "could not start X11 owner: {err}");
+            }
+        })
+    {
+        handle.shared.cancel();
+        return Err(err.into());
+    }
+
+    *guard = Some(handle.clone());
+    Ok(handle)
+}
+
+// Use x11rb's display parsing, address order and Xauthority lookup, but
+// register the socket before waiting for even the initial setup reply.
+fn connect_owner(
+    shared: &OwnerThreadShared,
+    key: &str,
+) -> Result<(RustConnection, usize), LinuxPlatformError> {
+    use x11rb::reexports::x11rb_protocol::{parse_display::parse_display, xauth::get_auth};
+    use x11rb::rust_connection::DefaultStream;
+
+    let display = parse_display(Some(key))
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("invalid X11 display: {e}")))?;
+    let screen = usize::from(display.screen);
+    for addr in display.connect_instruction() {
+        let Ok((stream, (family, address))) = DefaultStream::connect(&addr) else {
+            continue;
+        };
+        // shutdown(2) works on both TCP and Unix-domain display sockets.
+        shared.attach_socket(TcpStream::from(stream.as_fd().try_clone_to_owned()?))?;
+        let (name, data) = get_auth(family, &address, display.display)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, name, data)
+            .map_err(|e| {
+                LinuxPlatformError::BackendUnavailable(format!("X11 setup failed: {e}"))
+            })?;
+        return Ok((conn, screen));
+    }
+    Err(LinuxPlatformError::BackendUnavailable(format!(
+        "cannot open X11 display {key}"
+    )))
+}
+
+// All potentially blocking X11 operations, including connection setup, belong
+// to the owner thread. Neither the slot mutex nor a caller is held up by X11.
+fn start_owner_thread(shared: Arc<OwnerThreadShared>, key: &str) -> Result<(), LinuxPlatformError> {
+    let (owner_conn, screen_num) = connect_owner(&shared, key)?;
     let atoms = X11Atoms::intern(&owner_conn)?;
     let screen = &owner_conn.setup().roots[screen_num];
+    let root = screen.root;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    runtime.block_on(run_x11_owner_loop(owner_conn, atoms, shared, root, key))
+}
+
+fn create_owner_window(
+    owner_conn: &RustConnection,
+    root: Window,
+) -> Result<Window, LinuxPlatformError> {
     let owner_window = owner_conn
         .generate_id()
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 generate_id: {e}")))?;
@@ -154,7 +427,7 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
         .create_window(
             COPY_DEPTH_FROM_PARENT,
             owner_window,
-            screen.root,
+            root,
             0,
             0,
             1,
@@ -168,35 +441,11 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
     owner_conn
         .flush()
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
-
-    let (wake_conn, _) = RustConnection::connect(Some(&key)).map_err(|e| {
-        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 wake conn {key}: {e}"))
-    })?;
-
-    let shared = Arc::new(OwnerThreadShared {
-        pending: Mutex::new(VecDeque::new()),
-        owner_window,
-    });
-    let thread_shared = shared.clone();
-    let thread_key = key.clone();
-
-    std::thread::Builder::new()
-        .name("unisync-x11-selection".into())
-        .spawn(move || {
-            run_x11_owner_loop(owner_conn, atoms, thread_shared, &thread_key);
-        })?;
-
-    let handle = Arc::new(X11OwnerHandle {
-        display_key: key,
-        shared,
-        wake_conn: Mutex::new(wake_conn),
-        wake_atom: atoms.wake,
-    });
-    *guard = Some(handle.clone());
-    Ok(handle)
+    Ok(owner_window)
 }
 
 struct ActiveIncrTransfer {
+    otp: Option<Arc<Otp>>,
     target: Atom,
     data: Arc<Vec<u8>>,
     offset: usize,
@@ -204,11 +453,20 @@ struct ActiveIncrTransfer {
 }
 
 struct ServedPayload {
+    otp: Option<Arc<Otp>>,
     /// Atom -> payload bytes (includes `application/x-unisync-origin`)
     by_atom: HashMap<Atom, Arc<Vec<u8>>>,
     /// Ordered TARGETS list (`TARGETS`, `TIMESTAMP`, `MULTIPLE`, origin marker, offered MIME atoms)
     targets_list: Vec<Atom>,
     ownership_time: u32,
+}
+
+impl ServedPayload {
+    fn revoked(&self) -> bool {
+        self.otp
+            .as_ref()
+            .is_some_and(|otp| otp.revoked.load(Ordering::Acquire))
+    }
 }
 
 fn unsubscribe_requestor(conn: &RustConnection, requestor: Window) {
@@ -225,8 +483,12 @@ fn obtain_server_timestamp(
     conn: &RustConnection,
     atoms: X11Atoms,
     owner_window: Window,
+    token: &X11OwnerToken,
     buffered_events: &mut VecDeque<Event>,
 ) -> u32 {
+    if !token.can_claim_selection() {
+        return CURRENT_TIME;
+    }
     if conn
         .change_property8(
             PropMode::APPEND,
@@ -242,6 +504,9 @@ fn obtain_server_timestamp(
     }
     let deadline = Instant::now() + Duration::from_millis(80);
     while Instant::now() < deadline {
+        if !token.can_claim_selection() {
+            return CURRENT_TIME;
+        }
         match conn.poll_for_event() {
             Ok(Some(Event::PropertyNotify(pn)))
                 if pn.window == owner_window && pn.atom == atoms.ts_prop =>
@@ -256,37 +521,67 @@ fn obtain_server_timestamp(
     CURRENT_TIME
 }
 
-fn run_x11_owner_loop(
+async fn run_x11_owner_loop(
     conn: RustConnection,
     atoms: X11Atoms,
     shared: Arc<OwnerThreadShared>,
+    root: Window,
     display_key: &str,
-) {
+) -> Result<(), LinuxPlatformError> {
+    let fd = conn.stream().as_fd().try_clone_to_owned()?;
+    // SAFETY: AsyncFd exclusively owns this duplicated OwnedFd. Its descriptor
+    // stays open and unchanged until Tokio deregisters it on drop.
+    let socket = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+        .map_err(std::io::Error::from)?;
     let mut atom_cache: HashMap<String, Atom> = HashMap::new();
     let mut current: Option<ServedPayload> = None;
     let mut incr_transfers: HashMap<(Window, Atom), ActiveIncrTransfer> = HashMap::new();
     let mut buffered_events: VecDeque<Event> = VecDeque::new();
     let max_chunk = (conn.maximum_request_bytes() / 2).clamp(4096, 128 * 1024);
 
-    loop {
-        let event = if let Some(ev) = buffered_events.pop_front() {
-            ev
-        } else {
-            match conn.wait_for_event() {
-                Ok(ev) => ev,
+    'owner_loop: loop {
+        if !shared.token().can_claim_selection() {
+            debug!(
+                display = display_key,
+                generation = shared.token().generation(),
+                "X11 selection owner cancelled or superseded; exiting cleanly"
+            );
+            break 'owner_loop;
+        }
+
+        // Drain x11rb's internal queue before waiting for fd readiness. Notify
+        // stores a permit even if the sender ran just before we started waiting.
+        let event = loop {
+            // A backlog of selection requests must not starve a revoked OTP's clear.
+            if current.as_ref().is_some_and(ServedPayload::revoked) {
+                shared.wake.notified().await;
+                break None;
+            }
+            if let Some(ev) = buffered_events.pop_front() {
+                break Some(ev);
+            }
+            match conn.poll_for_event() {
+                Ok(Some(ev)) => break Some(ev),
+                Ok(None) => {}
                 Err(err) => {
                     warn!(display = display_key, "X11 selection owner disconnected: {err}");
-                    let mut slot = lock_unpoisoned(owner_slot());
-                    if slot
-                        .as_ref()
-                        .is_some_and(|h| h.shared.owner_window == shared.owner_window)
-                    {
-                        *slot = None;
-                    }
-                    break;
+                    break 'owner_loop;
                 }
             }
+            tokio::select! {
+                _ = shared.wake.notified() => break None,
+                ready = socket.readable() => ready?.clear_ready(),
+            }
         };
+
+        if !shared.token().can_claim_selection() {
+            debug!(
+                display = display_key,
+                generation = shared.token().generation(),
+                "X11 selection owner cancelled while waiting; exiting cleanly"
+            );
+            break 'owner_loop;
+        }
 
         // Prune abandoned INCR transfers and release foreign-window event subscriptions
         if !incr_transfers.is_empty() {
@@ -304,37 +599,115 @@ fn run_x11_owner_loop(
             }
         }
 
-        match event {
-            Event::ClientMessage(msg) if msg.type_ == atoms.wake => {
-                while let Some(cmd) = lock_unpoisoned(&shared.pending).pop_front() {
-                    let ts = obtain_server_timestamp(
-                        &conn,
-                        atoms,
-                        shared.owner_window,
-                        &mut buffered_events,
-                    );
-                    let res = install_served_payload(
-                        &conn,
-                        atoms,
-                        shared.owner_window,
-                        ts,
-                        &mut atom_cache,
-                        cmd.targets,
-                        cmd.origin_value,
-                    );
-                    match res {
-                        Ok(served) => {
-                            // Keep active INCR transfers alive (they own Arc<Vec<u8>>) so an in-flight
-                            // large paste finishes cleanly even if another remote clip arrives.
-                            current = Some(served);
-                            let _ = cmd.ack.send(Ok(()));
+        let Some(event) = event else {
+            // `pop_next()` drops the queue MutexGuard BEFORE returning so blocking X11 I/O
+            // below NEVER holds the queue mutex (preventing timeout-cancellation deadlocks).
+            while let Some(cmd) = shared.queue.pop_next() {
+                if !shared.token().can_claim_selection() {
+                    cmd.cancel_with_error();
+                    break 'owner_loop;
+                }
+                match cmd {
+                    OwnerCommand::Write(cmd) => {
+                        let cancelled = || {
+                            Err(LinuxPlatformError::BackendUnavailable(
+                                "X11 clipboard ownership write cancelled".into(),
+                            ))
+                        };
+                        if cmd.payload.cancelled.load(Ordering::Acquire) {
+                            shared.complete(cmd.ack, cancelled());
+                            continue;
                         }
-                        Err(err) => {
-                            let _ = cmd.ack.send(Err(err));
+                        if shared.window() == NONE {
+                            let window = create_owner_window(&conn, root)?;
+                            shared.owner_window.store(window, Ordering::Release);
                         }
+                        let ts = obtain_server_timestamp(
+                            &conn,
+                            atoms,
+                            shared.window(),
+                            shared.token(),
+                            &mut buffered_events,
+                        );
+                        if !shared.token().can_execute_write(&cmd.payload.cancelled) {
+                            shared.complete(cmd.ack, cancelled());
+                            if !shared.token().can_claim_selection() {
+                                break 'owner_loop;
+                            }
+                            continue;
+                        }
+                        if ts == CURRENT_TIME {
+                            shared.complete(
+                                cmd.ack,
+                                Err(LinuxPlatformError::BackendUnavailable(
+                                    "missing X11 selection timestamp".into(),
+                                )),
+                            );
+                            continue;
+                        }
+                        match install_served_payload(
+                            &conn,
+                            atoms,
+                            &shared,
+                            ts,
+                            &mut atom_cache,
+                            cmd.payload,
+                        ) {
+                            InstallOutcome::Installed(served) => {
+                                // Keep active INCR transfers alive (they own Arc<Vec<u8>>) so an in-flight
+                                // large paste finishes cleanly even if another remote clip arrives.
+                                // Ordinary late claims must still serve their data. An
+                                // unacknowledged OTP has no expiry tracking in the desktop
+                                // worker and must never become readable after timeout.
+                                // Publish before the caller can observe a successful write.
+                                *lock_unpoisoned(&shared.otp) =
+                                    served.otp.as_ref().map(Arc::downgrade).unwrap_or_default();
+                                shared.has_payload.store(true, Ordering::Release);
+                                let acknowledged = shared.complete(cmd.ack, Ok(()));
+                                current = (acknowledged || served.otp.is_none()).then_some(served);
+                                if current.is_none() {
+                                    shared.has_payload.store(false, Ordering::Release);
+                                }
+                            }
+                            InstallOutcome::Cancelled => {
+                                shared.complete(cmd.ack, cancelled());
+                                if !shared.token().can_claim_selection() {
+                                    break 'owner_loop;
+                                }
+                            }
+                            InstallOutcome::Failed(err) => {
+                                shared.complete(cmd.ack, Err(err));
+                            }
+                        }
+                    }
+                    OwnerCommand::Clear(cmd) => {
+                        if !cmd.matches(current.as_ref()) {
+                            let _ = cmd.ack.send(Ok(false));
+                            continue;
+                        }
+                        // Retire the payload even if X11 fails or already changed owners.
+                        // Expiry never completes or cancels a concurrent write's phase.
+                        current = None;
+                        shared.has_payload.store(false, Ordering::Release);
+                        *lock_unpoisoned(&shared.otp) = Weak::new();
+                        let clear_res = release_matching_selection(&conn, atoms, &shared);
+                        if matches!(clear_res, Ok(true)) {
+                            let windows: Vec<Window> =
+                                incr_transfers.keys().map(|(w, _)| *w).collect();
+                            incr_transfers.clear();
+                            for w in windows {
+                                unsubscribe_requestor(&conn, w);
+                            }
+                            let _ = conn.flush();
+                        }
+                        let _ = cmd.ack.send(clear_res);
                     }
                 }
             }
+            continue;
+        };
+
+        match event {
             Event::SelectionRequest(req) => {
                 handle_selection_request(
                     &conn,
@@ -349,7 +722,12 @@ fn run_x11_owner_loop(
                 let key = (prop.window, prop.atom);
                 let mut finished = false;
                 if let Some(tr) = incr_transfers.get_mut(&key) {
-                    if tr.offset >= tr.data.len() {
+                    if tr.offset >= tr.data.len()
+                        || tr
+                            .otp
+                            .as_ref()
+                            .is_some_and(|otp| otp.revoked.load(Ordering::Acquire))
+                    {
                         let _ = conn.change_property8(
                             PropMode::REPLACE,
                             prop.window,
@@ -387,8 +765,27 @@ fn run_x11_owner_loop(
                     }
                 }
             }
-            Event::SelectionClear(clear) if clear.selection == atoms.clipboard => {
+            Event::SelectionClear(clear)
+                if clear.selection == atoms.clipboard
+                    && clear.owner == shared.window()
+                    // Timestamp acquisition buffers events. An older SelectionClear
+                    // must not discard a subsequent claim made on the same window.
+                    && current.as_ref().is_some_and(|payload| {
+                        if clear.time == payload.ownership_time {
+                            // X11 timestamps have millisecond precision. A buffered
+                            // loss and a confirmed reacquisition can have the same time.
+                            conn.get_selection_owner(atoms.clipboard)
+                                .ok()
+                                .and_then(|cookie| cookie.reply().ok())
+                                .is_some_and(|reply| reply.owner != shared.window())
+                        } else {
+                            clear.time.wrapping_sub(payload.ownership_time) < (1 << 31)
+                        }
+                    }) =>
+            {
                 current = None;
+                shared.has_payload.store(false, Ordering::Release);
+                *lock_unpoisoned(&shared.otp) = Weak::new();
                 let windows: Vec<Window> = incr_transfers.keys().map(|(w, _)| *w).collect();
                 incr_transfers.clear();
                 for w in windows {
@@ -400,6 +797,53 @@ fn run_x11_owner_loop(
             _ => {}
         }
     }
+
+    // Ensure any queued callers unblock immediately and destroy our unmapped owner window
+    // (safely relinquishing CLIPBOARD only if we still owned it, never disturbing a newer owner).
+    shared.cancel();
+    for ((win, _), _) in incr_transfers.drain() {
+        unsubscribe_requestor(&conn, win);
+    }
+    if shared.window() != NONE {
+        let _ = conn.destroy_window(shared.window());
+        let _ = conn.flush();
+    }
+    Ok(())
+}
+
+/// Release only our own window. If a different X11 client takes CLIPBOARD
+/// between the owner query and DestroyWindow, its selection remains untouched.
+fn release_matching_selection(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    shared: &OwnerThreadShared,
+) -> Result<bool, LinuxPlatformError> {
+    let window = shared.window();
+    let owner = conn
+        .get_selection_owner(atoms.clipboard)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_selection_owner: {e}")))?
+        .reply()
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("get_selection_owner reply: {e}"))
+        })?
+        .owner;
+    if window == NONE || owner != window {
+        return Ok(false);
+    }
+    conn.destroy_window(window)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("destroy_window: {e}")))?
+        .check()
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("destroy_window reply: {e}"))
+        })?;
+    shared.owner_window.store(NONE, Ordering::Release);
+    Ok(true)
+}
+
+enum InstallOutcome {
+    Installed(ServedPayload),
+    Cancelled,
+    Failed(LinuxPlatformError),
 }
 
 fn intern_cached(
@@ -423,44 +867,82 @@ fn intern_cached(
 fn install_served_payload(
     conn: &RustConnection,
     atoms: X11Atoms,
-    owner_window: Window,
+    shared: &OwnerThreadShared,
     ownership_time: u32,
     atom_cache: &mut HashMap<String, Atom>,
-    targets: Vec<(String, Vec<u8>)>,
-    origin_value: Vec<u8>,
-) -> Result<ServedPayload, LinuxPlatformError> {
-    let mut by_atom: HashMap<Atom, Arc<Vec<u8>>> = HashMap::new();
-    let mut targets_list = vec![atoms.targets, atoms.timestamp, atoms.multiple, atoms.origin_marker];
-    by_atom.insert(atoms.origin_marker, Arc::new(origin_value));
+    payload: WritePayload,
+) -> InstallOutcome {
+    if !shared.token().can_execute_write(&payload.cancelled) {
+        return InstallOutcome::Cancelled;
+    }
 
-    for (name, bytes) in targets {
-        let atom = intern_cached(conn, atom_cache, &name)?;
+    let otp = (payload.origin_value == b"unisync-otp").then(|| {
+        Arc::new(Otp {
+            text: extract_plain_text_from_targets(&payload.targets),
+            revoked: AtomicBool::new(false),
+        })
+    });
+    let mut by_atom: HashMap<Atom, Arc<Vec<u8>>> = HashMap::new();
+    let mut targets_list = vec![
+        atoms.targets,
+        atoms.timestamp,
+        atoms.multiple,
+        atoms.origin_marker,
+    ];
+    by_atom.insert(atoms.origin_marker, Arc::new(payload.origin_value));
+
+    for (name, bytes) in payload.targets {
+        let atom = match intern_cached(conn, atom_cache, &name) {
+            Ok(atom) => atom,
+            Err(err) => return InstallOutcome::Failed(err),
+        };
         if !targets_list.contains(&atom) {
             targets_list.push(atom);
         }
         by_atom.insert(atom, Arc::new(bytes));
     }
 
-    conn.set_selection_owner(owner_window, atoms.clipboard, ownership_time)
-        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("set_selection_owner: {e}")))?;
-    conn.flush()
-        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
+    if !shared.begin_submission(&payload.cancelled) {
+        return InstallOutcome::Cancelled;
+    }
 
-    let owner = conn
-        .get_selection_owner(atoms.clipboard)
-        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_selection_owner: {e}")))?
-        .reply()
-        .map_err(|e| {
-            LinuxPlatformError::BackendUnavailable(format!("get_selection_owner reply: {e}"))
-        })?
-        .owner;
-    if owner != owner_window {
-        return Err(LinuxPlatformError::BackendUnavailable(
+    if let Err(e) = conn.set_selection_owner(shared.window(), atoms.clipboard, ownership_time) {
+        return InstallOutcome::Failed(LinuxPlatformError::BackendUnavailable(format!(
+            "set_selection_owner: {e}"
+        )));
+    }
+    if let Err(e) = conn.flush() {
+        return InstallOutcome::Failed(LinuxPlatformError::BackendUnavailable(format!(
+            "x11 flush: {e}"
+        )));
+    }
+
+    let owner = match conn.get_selection_owner(atoms.clipboard) {
+        Ok(cookie) => match cookie.reply() {
+            Ok(reply) => reply.owner,
+            Err(e) => {
+                return InstallOutcome::Failed(LinuxPlatformError::BackendUnavailable(format!(
+                    "get_selection_owner reply: {e}"
+                )));
+            }
+        },
+        Err(e) => {
+            return InstallOutcome::Failed(LinuxPlatformError::BackendUnavailable(format!(
+                "get_selection_owner: {e}"
+            )));
+        }
+    };
+
+    // A late successful claim still needs its payload. Never try to undo it
+    // by destroying the window, reclaiming ownership or clearing CLIPBOARD.
+    if owner != shared.window() {
+        return InstallOutcome::Failed(LinuxPlatformError::BackendUnavailable(
             "failed to acquire X11 CLIPBOARD selection ownership".into(),
         ));
     }
 
-    Ok(ServedPayload {
+    InstallOutcome::Installed(ServedPayload {
+        otp,
         by_atom,
         targets_list,
         ownership_time,
@@ -499,6 +981,10 @@ fn fulfill_single_target(
     incr_transfers: &mut HashMap<(Window, Atom), ActiveIncrTransfer>,
     max_chunk: usize,
 ) -> bool {
+    // MULTIPLE can block on a property reply between the request and each target.
+    if served.revoked() {
+        return false;
+    }
     let TargetRequest {
         requestor,
         target,
@@ -556,6 +1042,7 @@ fn fulfill_single_target(
     incr_transfers.insert(
         (requestor, property),
         ActiveIncrTransfer {
+            otp: served.otp.clone(),
             target,
             data: data.clone(),
             offset: 0,
@@ -573,7 +1060,7 @@ fn handle_selection_request(
     incr_transfers: &mut HashMap<(Window, Atom), ActiveIncrTransfer>,
     max_chunk: usize,
 ) {
-    let Some(served) = current else {
+    let Some(served) = current.filter(|payload| !payload.revoked()) else {
         send_selection_notify(conn, req, NONE);
         return;
     };
@@ -651,46 +1138,141 @@ fn handle_selection_request(
     }
 }
 
-/// Writes multi-MIME targets to the X11 `CLIPBOARD` selection atomically and awaits ownership ack.
+fn dispatch_owner_command<T>(
+    handle: &Arc<X11OwnerHandle>,
+    cmd: OwnerCommand,
+    cmd_cancelled: &Arc<AtomicBool>,
+    ack_rx: mpsc::Receiver<Result<T, LinuxPlatformError>>,
+    timeout: Duration,
+    timeout_msg: &'static str,
+) -> Result<T, LinuxPlatformError> {
+    let deadline = Instant::now() + timeout;
+    {
+        let mut phase = lock_unpoisoned(&handle.shared.phase);
+        if !matches!(*phase, CommandPhase::Idle) {
+            return Err(LinuxPlatformError::BackendUnavailable(
+                "X11 selection owner is busy".into(),
+            ));
+        }
+        *phase = CommandPhase::Preparing(deadline);
+    }
+    let enqueued = handle
+        .shared
+        .queue
+        .enqueue_or_cancel(cmd, OwnerCommand::cancel_with_error);
+    if !enqueued {
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "X11 selection owner cancelled before command enqueue".into(),
+        ));
+    }
+
+    handle.shared.wake.notify_one();
+    wait_for_owner_ack(handle, cmd_cancelled, ack_rx, deadline, timeout_msg)
+}
+
+fn wait_for_owner_ack<T>(
+    handle: &X11OwnerHandle,
+    cmd_cancelled: &AtomicBool,
+    ack_rx: mpsc::Receiver<Result<T, LinuxPlatformError>>,
+    deadline: Instant,
+    timeout_msg: &'static str,
+) -> Result<T, LinuxPlatformError> {
+    match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(res) => res,
+        Err(_) => {
+            let phase = lock_unpoisoned(&handle.shared.phase);
+            // complete() publishes the result under this lock before admitting
+            // another command. A racing ack must not cancel that newer command.
+            if let Ok(result) = ack_rx.try_recv() {
+                return result;
+            }
+            if matches!(*phase, CommandPhase::Submitted) {
+                // Disconnect under the phase lock, so a late complete() cannot
+                // race with the caller's decision to abandon this write.
+                drop(ack_rx);
+                return Err(LinuxPlatformError::BackendUnavailable(format!(
+                    "{timeout_msg}; request may have been sent, outcome indeterminate"
+                )));
+            }
+            cmd_cancelled.store(true, Ordering::Release);
+            // A window exists before timestamp and target atom queries. Only
+            // a previously installed selection requires keeping the socket.
+            if !handle.shared.has_payload.load(Ordering::Acquire) {
+                handle.cancel_and_wake();
+            }
+            Err(LinuxPlatformError::BackendUnavailable(format!(
+                "{timeout_msg}; cancelled before submission"
+            )))
+        }
+    }
+}
+
+/// Waits for X11 ownership confirmation. A timeout after submission cannot revoke the claim.
 pub fn write_x11_targets(
     targets: Vec<(String, Vec<u8>)>,
     origin_value: Vec<u8>,
 ) -> Result<(), LinuxPlatformError> {
     let handle = get_or_start_owner()?;
     let (ack_tx, ack_rx) = mpsc::channel();
-    {
-        let mut pending = lock_unpoisoned(&handle.shared.pending);
-        pending.push_back(PendingWriteCommand {
+    let cmd_cancelled = Arc::new(AtomicBool::new(false));
+    let cmd = OwnerCommand::Write(PendingWriteCommand {
+        payload: WritePayload {
             targets,
             origin_value,
-            ack: ack_tx,
-        });
-    }
+            cancelled: cmd_cancelled.clone(),
+        },
+        ack: ack_tx,
+    });
+    dispatch_owner_command(
+        &handle,
+        cmd,
+        &cmd_cancelled,
+        ack_rx,
+        OWNER_ACK_TIMEOUT,
+        "timed out waiting for X11 clipboard ownership",
+    )
+}
 
-    let wake_msg = ClientMessageEvent::new(
-        32,
-        handle.shared.owner_window,
-        handle.wake_atom,
-        [1u32, 0, 0, 0, 0],
-    );
-    let wake_res = {
-        let wake_conn = lock_unpoisoned(&handle.wake_conn);
-        wake_conn
-            .send_event(false, handle.shared.owner_window, EventMask::NO_EVENT, wake_msg)
-            .and_then(|_| wake_conn.flush())
+/// Revoke immediately, then wait only for confirmation of the X11 release.
+pub fn clear_x11_if_matches(expected: &str) -> Result<bool, LinuxPlatformError> {
+    let Some(handle) = active_owner_handle_for_display(&current_display_key()) else {
+        return Ok(false);
     };
-    if let Err(err) = wake_res {
-        // Invalidate stale owner handle so the next attempt reconnects cleanly.
-        let mut slot = lock_unpoisoned(owner_slot());
-        *slot = None;
-        return Err(LinuxPlatformError::BackendUnavailable(format!(
-            "failed waking X11 selection owner: {err}"
-        )));
+    revoke_matching_otp(&handle.shared, expected, OWNER_ACK_TIMEOUT)
+}
+
+fn revoke_matching_otp(
+    shared: &OwnerThreadShared,
+    expected: &str,
+    timeout: Duration,
+) -> Result<bool, LinuxPlatformError> {
+    let deadline = Instant::now() + timeout;
+    let Some(otp) = lock_unpoisoned(&shared.otp).upgrade() else {
+        return Ok(false);
+    };
+    if !clipboard_text_matches_expected(otp.text.as_deref(), expected)
+        || otp.revoked.swap(true, Ordering::AcqRel)
+    {
+        return Ok(false);
     }
 
-    ack_rx
-        .recv_timeout(OWNER_ACK_TIMEOUT)
-        .map_err(|_| LinuxPlatformError::BackendUnavailable("timed out waiting for X11 clipboard ownership".into()))?
+    // Queue even behind a stalled write. Dropping the receiver on timeout must
+    // never cancel expiry, and the worker rechecks identity before any X11 I/O.
+    let (ack, rx) = mpsc::channel();
+    let cmd = OwnerCommand::Clear(PendingClearCommand { otp, ack });
+    if !shared
+        .queue
+        .enqueue_or_cancel(cmd, OwnerCommand::cancel_with_error)
+    {
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "X11 owner cancelled before clipboard clear".into(),
+        ));
+    }
+    shared.wake.notify_one();
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("X11 clipboard clear unconfirmed: {e}"))
+        })?
 }
 
 // -----------------------------------------------------------------------------
@@ -1255,5 +1837,288 @@ fn read_x11_snapshot_with_window(
             }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn test_owner(window: Window) -> Arc<X11OwnerHandle> {
+        Arc::new(X11OwnerHandle {
+            display_key: String::new(),
+            shared: Arc::new(OwnerThreadShared {
+                queue: X11CommandQueue::new(X11OwnerGenerationFence::new().issue()),
+                phase: Mutex::new(CommandPhase::Idle),
+                otp: Mutex::new(Weak::new()),
+                owner_window: AtomicU32::new(window),
+                has_payload: AtomicBool::new(window != NONE),
+                socket: OnceLock::new(),
+                wake: Notify::new(),
+            }),
+        })
+    }
+
+    fn dispatch_stalled_write(handle: &Arc<X11OwnerHandle>) -> LinuxPlatformError {
+        let (ack, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cmd = OwnerCommand::Write(PendingWriteCommand {
+            payload: WritePayload {
+                targets: vec![],
+                origin_value: vec![],
+                cancelled: cancelled.clone(),
+            },
+            ack,
+        });
+        dispatch_owner_command(handle, cmd, &cancelled, rx, Duration::ZERO, "timeout").unwrap_err()
+    }
+
+    #[test]
+    fn unsubmitted_timeout_interrupts_a_stalled_reply_even_after_window_creation() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let handle = test_owner(NONE);
+        let (mut worker, server) = UnixStream::pair().unwrap();
+        let socket = TcpStream::from(worker.as_fd().try_clone_to_owned().unwrap());
+        handle.shared.attach_socket(socket).unwrap();
+        handle.shared.owner_window.store(42, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(worker.read(&mut [0]));
+        });
+        assert!(dispatch_stalled_write(&handle)
+            .to_string()
+            .contains("before submission"));
+        let read = rx.recv_timeout(Duration::from_secs(2));
+        drop(server);
+        thread.join().unwrap();
+        assert_eq!(read.unwrap().unwrap(), 0);
+        assert!(!handle.shared.token().can_claim_selection());
+    }
+
+    #[test]
+    fn cancellation_interrupts_an_x11_setup_reply_before_atom_registration() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use x11rb::rust_connection::DefaultStream;
+
+        let handle = test_owner(NONE);
+        let (worker, mut server) = UnixStream::pair().unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(worker).unwrap();
+        let socket = TcpStream::from(stream.as_fd().try_clone_to_owned().unwrap());
+        handle.shared.attach_socket(socket).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(RustConnection::connect_to_stream(stream, 0).is_err());
+        });
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Receipt of the complete setup request synchronizes without sleeps.
+        server.read_exact(&mut [0; 12]).unwrap();
+        dispatch_stalled_write(&handle);
+        let failed = rx.recv_timeout(Duration::from_secs(2));
+        drop(server);
+        thread.join().unwrap();
+        assert!(failed.unwrap());
+    }
+
+    #[test]
+    fn timeout_before_socket_registration_prevents_startup_reads() {
+        let handle = test_owner(NONE);
+        dispatch_stalled_write(&handle);
+        let (worker, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = TcpStream::from(worker.as_fd().try_clone_to_owned().unwrap());
+        assert!(handle.shared.attach_socket(socket).is_err());
+    }
+
+    #[test]
+    fn expired_write_cannot_submit_or_discard_a_previous_selection() {
+        let handle = test_owner(42);
+        let shared = &handle.shared;
+        assert!(dispatch_stalled_write(&handle)
+            .to_string()
+            .contains("before submission"));
+        let Some(OwnerCommand::Write(cmd)) = shared.queue.pop_next() else {
+            panic!("expected the cancelled write");
+        };
+        assert!(cmd.payload.cancelled.load(Ordering::Acquire));
+        assert!(!shared.begin_submission(&cmd.payload.cancelled));
+        assert!(shared.token().can_claim_selection());
+        assert_eq!(shared.window(), 42);
+        // Even before the caller wakes up to cancel, the deadline applies.
+        assert!(!shared.begin_submission(&AtomicBool::new(false)));
+    }
+
+    #[test]
+    fn submitted_timeout_keeps_owner_alive_and_rejects_retries_until_late_ack() {
+        let handle = test_owner(NONE);
+        let shared = &handle.shared;
+        shared.owner_window.store(42, Ordering::Release);
+        let cancelled = AtomicBool::new(false);
+        let (ack, rx) = mpsc::channel();
+        *lock_unpoisoned(&shared.phase) =
+            CommandPhase::Preparing(Instant::now() + OWNER_ACK_TIMEOUT);
+        assert!(shared.begin_submission(&cancelled));
+        let err =
+            wait_for_owner_ack(&handle, &cancelled, rx, Instant::now(), "timeout").unwrap_err();
+        assert!(err.to_string().contains("indeterminate"));
+        assert!(!cancelled.load(Ordering::Acquire));
+        assert!(shared.token().can_claim_selection());
+        assert_eq!(shared.window(), 42);
+        for _ in 0..3 {
+            assert!(dispatch_stalled_write(&handle).to_string().contains("busy"));
+        }
+        assert!(shared.queue.pop_next().is_none());
+        // The worker can still commit its payload and accept another command
+        // after the original caller has dropped the receiver.
+        shared.has_payload.store(true, Ordering::Release);
+        assert!(!shared.complete(ack, Ok(())));
+        assert!(dispatch_stalled_write(&handle)
+            .to_string()
+            .contains("before submission"));
+    }
+
+    #[test]
+    fn stalled_owner_timeout_never_needs_a_writable_x11_connection() {
+        // No display socket and no worker draining wakes. Even a pending wake
+        // cannot block timeout, queue cancellation, or a later notification.
+        let handle = test_owner(NONE);
+        handle.shared.wake.notify_one();
+        let (ack, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cmd = OwnerCommand::Write(PendingWriteCommand {
+            payload: WritePayload {
+                targets: vec![],
+                origin_value: vec![],
+                cancelled: cancelled.clone(),
+            },
+            ack,
+        });
+        let started = Instant::now();
+        let result = dispatch_owner_command(
+            &handle,
+            cmd,
+            &cancelled,
+            rx,
+            Duration::from_millis(20),
+            "stalled owner",
+        );
+        assert!(matches!(
+            result,
+            Err(LinuxPlatformError::BackendUnavailable(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!handle.shared.token().can_claim_selection());
+        assert!(handle.shared.queue.pop_next().is_none());
+    }
+
+    fn test_otp(shared: &OwnerThreadShared) -> ServedPayload {
+        let otp = Arc::new(Otp {
+            text: Some("123456".into()),
+            revoked: AtomicBool::new(false),
+        });
+        *lock_unpoisoned(&shared.otp) = Arc::downgrade(&otp);
+        ServedPayload {
+            otp: Some(otp),
+            by_atom: HashMap::new(),
+            targets_list: vec![],
+            ownership_time: 42,
+        }
+    }
+
+    #[test]
+    fn stalled_clear_revokes_immediately_and_wakes_owner_after_timeout() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let handle = test_owner(42);
+        let shared = &handle.shared;
+        let current = test_otp(shared);
+        assert!(!revoke_matching_otp(shared, "654321", Duration::ZERO).unwrap());
+        assert!(!current.revoked());
+        assert!(shared.queue.pop_next().is_none());
+
+        assert!(revoke_matching_otp(shared, "123456", Duration::ZERO).is_err());
+        assert!(current.revoked());
+        assert!(shared.token().can_claim_selection());
+        let wake = std::pin::pin!(shared.wake.notified());
+        assert!(wake
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+        let Some(OwnerCommand::Clear(clear)) = shared.queue.pop_next() else {
+            panic!("expiry must survive caller timeout");
+        };
+        assert!(clear.matches(Some(&current)));
+        assert!(clear.ack.send(Ok(true)).is_err());
+    }
+
+    #[test]
+    fn busy_owner_keeps_expiry_scoped_to_the_original_otp() {
+        let handle = test_owner(42);
+        let shared = &handle.shared;
+        let original = test_otp(shared);
+        *lock_unpoisoned(&shared.phase) = CommandPhase::Submitted;
+        assert!(revoke_matching_otp(shared, "123456", Duration::ZERO).is_err());
+        assert!(original.revoked());
+        assert!(matches!(
+            *lock_unpoisoned(&shared.phase),
+            CommandPhase::Submitted
+        ));
+        let Some(OwnerCommand::Clear(clear)) = shared.queue.pop_next() else {
+            panic!("busy owner discarded expiry");
+        };
+        let mut replacement = test_otp(shared);
+        assert!(!clear.matches(Some(&replacement)));
+        assert!(!replacement.revoked());
+        replacement.otp = None;
+        assert!(!clear.matches(Some(&replacement)));
+        assert!(!clear.matches(None));
+    }
+
+    // Only run against an isolated display, e.g. xvfb-run, never a user's clipboard.
+    #[test]
+    #[ignore = "requires a disposable X11 display"]
+    fn matching_clear_releases_only_our_window_and_allows_reacquisition() {
+        let write = |value: &str| {
+            write_x11_targets(
+                vec![("UTF8_STRING".to_owned(), value.as_bytes().to_vec())],
+                b"unisync-otp".to_vec(),
+            )
+            .unwrap()
+        };
+        let (foreign, screen) = RustConnection::connect(None).unwrap();
+        let window = create_owner_window(&foreign, foreign.setup().roots[screen].root).unwrap();
+        let clipboard = X11Atoms::intern(&foreign).unwrap().clipboard;
+        let owner = || {
+            foreign
+                .get_selection_owner(clipboard)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner
+        };
+        write("123456");
+        write("newer content");
+        assert!(!clear_x11_if_matches("123456").unwrap());
+        assert_eq!(Some(owner()), our_owner_window_id());
+        assert!(clear_x11_if_matches("newer content").unwrap());
+        assert_eq!(owner(), NONE);
+        write_x11_targets(
+            vec![("UTF8_STRING".to_owned(), b"123456".to_vec())],
+            b"unisync-text".to_vec(),
+        ).unwrap();
+        assert!(!clear_x11_if_matches("123456").unwrap());
+        assert_eq!(Some(owner()), our_owner_window_id());
+        write("123456");
+        foreign
+            .set_selection_owner(window, clipboard, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!clear_x11_if_matches("123456").unwrap());
+        assert_eq!(owner(), window);
     }
 }

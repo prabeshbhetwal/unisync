@@ -12,9 +12,13 @@ pub mod state;
 pub mod window;
 
 pub use state::{
-    escape_xdg_desktop_exec, evaluate_remote_clipboard_policy, is_attachment_record,
-    record_attachment_bytes, resolve_xdg_autostart_dir, wayland_exclusion_blocks_capture,
-    LinuxRemoteRevisionGuard, RemotePastePolicyDecision,
+    classify_wayland_watch_stderr, clear_clipboard_if_matches_with,
+    clipboard_text_matches_expected, effective_clipboard_backend, escape_xdg_desktop_exec,
+    evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
+    render_xdg_autostart_desktop_entry, resolve_xdg_autostart_dir,
+    wayland_exclusion_blocks_capture, wayland_watch_proven_healthy, LinuxClipboardClearBackend,
+    LinuxRemoteRevisionGuard, RemotePastePolicyDecision, WaylandWatchExitKind, WaylandWatchPolicy,
+    X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 pub use window::{
@@ -74,16 +78,17 @@ mod platform {
     };
     use super::state::{
         abort_global_self_write, begin_global_self_write, begin_global_self_write_hashes,
-        detect_display_backend_from_env, global_self_write_tracker, is_attachment_record,
-        LinuxMonitorState, LinuxRemoteRevisionGuard, LinuxSnapshotPollDecision,
-        RemotePastePolicyDecision, NORMAL_POLL_INTERVAL,
+        detect_display_backend_from_env, effective_clipboard_backend, global_self_write_tracker,
+        is_attachment_record, LinuxMonitorState, LinuxRemoteRevisionGuard,
+        LinuxSnapshotPollDecision, RemotePastePolicyDecision, WaylandWatchExitKind,
+        WaylandWatchPolicy, NORMAL_POLL_INTERVAL,
     };
     use super::wayland_backend;
     use super::x11_backend;
     use super::{DisplayBackend, LinuxPlatformError};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
@@ -106,7 +111,7 @@ mod platform {
     use unisync_desktop_clipboard::{
         AutomaticClipboardSync, ClipboardSyncEvents, ClipboardSyncSession,
     };
-    use unisync_protocol::{PasteRecord, PasteType};
+    use unisync_protocol::{HlcTimestamp, PasteRecord, PasteType};
 
     const MAX_TORN_READ_RETRIES: usize = 3;
     const TORN_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -131,6 +136,14 @@ mod platform {
         engine: &UniSyncEngine,
         record: &PasteRecord,
     ) -> RemotePastePolicyDecision {
+        // Replicated OTP items are managed exclusively by the Desktop OTP worker's
+        // eligibility-checked path (`auto_copy`, `work_safe`, suppression, expiry, Paste Stack).
+        // Never write replicated OTP items from the generic passive `RemotePaste` applier.
+        if record.otp_info.is_some() {
+            return RemotePastePolicyDecision::HistoryOnly {
+                reason: "otp_managed_by_desktop_worker",
+            };
+        }
         if is_attachment_record(record) {
             if engine.can_auto_download_clipboard(record) {
                 RemotePastePolicyDecision::ApplyToClipboard
@@ -219,6 +232,39 @@ mod platform {
         }
     }
 
+    static WAYLAND_UNSUPPORTED_DISPLAY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+    fn current_wayland_display_name() -> Option<String> {
+        std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+
+    fn is_wayland_data_control_marked_unsupported() -> bool {
+        let Some(current) = current_wayland_display_name() else {
+            return false;
+        };
+        let slot = WAYLAND_UNSUPPORTED_DISPLAY.get_or_init(|| Mutex::new(None));
+        lock_unpoisoned(slot).as_deref() == Some(current.as_str())
+    }
+
+    fn mark_wayland_data_control_unsupported() {
+        let Some(current) = current_wayland_display_name() else {
+            return;
+        };
+        let slot = WAYLAND_UNSUPPORTED_DISPLAY.get_or_init(|| Mutex::new(None));
+        *lock_unpoisoned(slot) = Some(current);
+    }
+
+    fn effective_clipboard_backend_live() -> DisplayBackend {
+        effective_clipboard_backend(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+            is_wayland_data_control_marked_unsupported(),
+        )
+        .unwrap_or(DisplayBackend::X11)
+    }
+
     pub fn detect_display_backend() -> DisplayBackend {
         detect_display_backend_from_env(
             std::env::var_os("WAYLAND_DISPLAY").as_deref(),
@@ -236,13 +282,18 @@ mod platform {
     pub fn read_clipboard_snapshot(
         policy: &PrivacyPolicyConfig,
     ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
-        match detect_display_backend() {
+        match effective_clipboard_backend_live() {
             DisplayBackend::Wayland => match wayland_backend::read_wayland_snapshot(policy) {
                 Ok(snap) => Ok(snap),
-                Err(LinuxPlatformError::CompositorUnsupported(_))
-                | Err(LinuxPlatformError::NoClipboardBackend)
-                    if has_x11_display() =>
-                {
+                Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
+                    mark_wayland_data_control_unsupported();
+                    if has_x11_display() {
+                        x11_backend::read_x11_snapshot(policy)
+                    } else {
+                        Err(LinuxPlatformError::CompositorUnsupported(msg))
+                    }
+                }
+                Err(LinuxPlatformError::NoClipboardBackend) if has_x11_display() => {
                     x11_backend::read_x11_snapshot(policy)
                 }
                 Err(err) => Err(err),
@@ -255,6 +306,100 @@ mod platform {
     pub fn read_clipboard_text() -> Result<Option<String>, LinuxPlatformError> {
         let policy = PrivacyPolicyConfig::default_enabled();
         Ok(read_clipboard_snapshot(&policy)?.and_then(|snap| snap.text))
+    }
+
+    enum OtpSource {
+        Wayland(wayland_backend::OtpProvider),
+        X11,
+    }
+
+    // Keep the actual backend used at write time, including XWayland fallback.
+    // Never try a different backend after losing the original selection.
+    struct OtpOwner(Option<(Option<u128>, [u8; 32], OtpSource)>);
+
+    static OTP_OWNER: Mutex<OtpOwner> = Mutex::new(OtpOwner(None));
+
+    impl super::state::LinuxClipboardClearBackend for OtpOwner {
+        fn owned_otp_fingerprint(&self) -> Option<[u8; 32]> {
+            self.0.as_ref().map(|(_, hash, _)| *hash)
+        }
+
+        fn release_otp_source(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
+            match self.0.take() {
+                Some((_, _, OtpSource::Wayland(provider))) => provider.release(),
+                Some((_, _, OtpSource::X11)) => x11_backend::clear_x11_if_matches(expected),
+                None => Ok(false),
+            }
+        }
+    }
+
+    /// Release only the matching OTP source. Other clipboard writes are never probed.
+    pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError> {
+        release_otp(None, expected)
+    }
+
+    pub fn clear_otp_item_if_matches(id: u128, expected: &str) -> Result<bool, LinuxPlatformError> {
+        release_otp(Some(id), expected)
+    }
+
+    fn release_otp(id: Option<u128>, expected: &str) -> Result<bool, LinuxPlatformError> {
+        let mut backend = lock_unpoisoned(&OTP_OWNER);
+        if !matches!(backend.0.as_ref(), Some((owner_id, _, _)) if *owner_id == id) {
+            return Ok(false);
+        }
+        super::state::clear_clipboard_if_matches_with(expected, &mut *backend)
+    }
+
+    /// Publish only the normalized code supplied by the desktop OTP bridge.
+    pub fn write_otp_to_clipboard(code: &str) -> Result<(), LinuxPlatformError> {
+        publish_otp(None, code)
+    }
+
+    pub fn write_otp_item_to_clipboard(id: u128, code: &str) -> Result<(), LinuxPlatformError> {
+        publish_otp(Some(id), code)
+    }
+
+    fn publish_otp(id: Option<u128>, code: &str) -> Result<(), LinuxPlatformError> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(LinuxPlatformError::InvalidPayload("empty OTP".into()));
+        }
+        let mut owner = lock_unpoisoned(&OTP_OWNER);
+        let write_gen = begin_global_self_write(code);
+        let write_x11 = || {
+            let text = PreparedLinuxWrite::Text(PreparedLinuxTextWrite {
+                plain: Some(code.to_owned()),
+                html: None,
+                rtf: None,
+            });
+            write_x11_prepared(&text, "unisync-otp").map(|()| OtpSource::X11)
+        };
+        let result = match effective_clipboard_backend_live() {
+            DisplayBackend::X11 => write_x11(),
+            DisplayBackend::Wayland => match wayland_backend::OtpProvider::start(code) {
+                Ok(provider) => Ok(OtpSource::Wayland(provider)),
+                Err(err @ LinuxPlatformError::CompositorUnsupported(_)) => {
+                    mark_wayland_data_control_unsupported();
+                    if has_x11_display() {
+                        write_x11()
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(LinuxPlatformError::NoClipboardBackend) if has_x11_display() => write_x11(),
+                Err(err) => Err(err),
+            },
+        };
+        match result {
+            Ok(source) => {
+                owner.0 = Some((id, fingerprint_text(code), source));
+                Ok(())
+            }
+            Err(err) => {
+                abort_global_self_write(write_gen);
+                Err(err)
+            }
+        }
     }
 
     enum PreparedLinuxWrite {
@@ -384,13 +529,18 @@ mod platform {
         let hashes = fingerprints_for_prepared(prepared);
         let write_gen = begin_global_self_write_hashes(hashes);
 
-        let res = match detect_display_backend() {
+        let res = match effective_clipboard_backend_live() {
             DisplayBackend::Wayland => match write_wayland_prepared(prepared) {
                 Ok(()) => Ok(()),
-                Err(LinuxPlatformError::CompositorUnsupported(_))
-                | Err(LinuxPlatformError::NoClipboardBackend)
-                    if has_x11_display() =>
-                {
+                Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
+                    mark_wayland_data_control_unsupported();
+                    if has_x11_display() {
+                        write_x11_prepared(prepared, origin_tag)
+                    } else {
+                        Err(LinuxPlatformError::CompositorUnsupported(msg))
+                    }
+                }
+                Err(LinuxPlatformError::NoClipboardBackend) if has_x11_display() => {
                     write_x11_prepared(prepared, origin_tag)
                 }
                 Err(err) => Err(err),
@@ -412,13 +562,18 @@ mod platform {
             html: None,
             rtf: None,
         });
-        let res = match detect_display_backend() {
+        let res = match effective_clipboard_backend_live() {
             DisplayBackend::Wayland => match write_wayland_prepared(&prepared) {
                 Ok(()) => Ok(()),
-                Err(LinuxPlatformError::CompositorUnsupported(_))
-                | Err(LinuxPlatformError::NoClipboardBackend)
-                    if has_x11_display() =>
-                {
+                Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
+                    mark_wayland_data_control_unsupported();
+                    if has_x11_display() {
+                        write_x11_prepared(&prepared, "unisync-text")
+                    } else {
+                        Err(LinuxPlatformError::CompositorUnsupported(msg))
+                    }
+                }
+                Err(LinuxPlatformError::NoClipboardBackend) if has_x11_display() => {
                     write_x11_prepared(&prepared, "unisync-text")
                 }
                 Err(err) => Err(err),
@@ -664,7 +819,7 @@ mod platform {
         let mut monitor_state = LinuxMonitorState::new();
         let mut x11_watcher: Option<x11_backend::X11ChangeWatcher> = None;
         let mut wayland_watcher: Option<wayland_backend::WaylandChangeWatcher> = None;
-        let mut wayland_watch_unsupported = false;
+        let mut wayland_watch_policy = WaylandWatchPolicy::new();
         let mut baseline_needed = previous_session.is_none();
         // Dispatch captured snapshots via a FIFO worker so slow network broadcasts to offline
         // circle peers (e.g. ~2s QUIC dial timeouts) never stall clipboard event monitoring.
@@ -715,9 +870,10 @@ mod platform {
                 }
             }
 
-            // Use event-driven change watchers on BOTH X11 (XFixes) and Wayland (`wl-paste --watch`)
-            // so idle clipboards never spawn 4 Hz multi-format reads or re-decode images continuously.
-            match detect_display_backend() {
+            // Use event-driven change watchers on BOTH X11/XWayland (XFixes) and Wayland
+            // (`wl-paste --watch`) so idle clipboards never spawn 4 Hz multi-format reads or
+            // re-decode images continuously — including GNOME Wayland -> XWayland fallback.
+            match effective_clipboard_backend_live() {
                 DisplayBackend::X11 => {
                     wayland_watcher = None;
                     if x11_watcher.is_none() && monitor_state.is_available() {
@@ -740,30 +896,57 @@ mod platform {
                 }
                 DisplayBackend::Wayland => {
                     x11_watcher = None;
+                    let wayland_display = current_wayland_display_name();
                     if is_wayland_exclusion_limited(&policy) {
                         wayland_watcher = None;
-                    } else if !wayland_watch_unsupported
-                        && wayland_watcher.is_none()
+                    } else if wayland_watcher.is_none()
                         && monitor_state.is_available()
+                        && wayland_watch_policy.can_start(wayland_display.as_deref(), Instant::now())
                     {
-                        wayland_watcher = wayland_backend::WaylandChangeWatcher::try_start();
-                        if wayland_watcher.is_none() {
-                            wayland_watch_unsupported = true;
+                        match wayland_backend::WaylandChangeWatcher::try_start() {
+                            Ok(watcher) => {
+                                wayland_watcher = Some(watcher);
+                            }
+                            Err(exit_kind) => {
+                                wayland_watch_policy.record_exit(
+                                    wayland_display.as_deref(),
+                                    exit_kind,
+                                    Instant::now(),
+                                );
+                            }
                         }
                     }
                     if let Some(watcher) = wayland_watcher.as_mut() {
                         match watcher.poll_changed() {
                             Ok(false) if !baseline_needed => {
+                                if watcher.is_proven_healthy() {
+                                    wayland_watch_policy.record_healthy_event();
+                                }
                                 tokio::select! {
                                     _ = shutdown_rx.changed() => break,
                                     _ = session.while_active(tokio::time::sleep(EVENT_WATCH_POLL_INTERVAL)) => continue,
                                 }
                             }
-                            Ok(_) => {}
-                            Err(()) => {
-                                // `wl-paste --watch` exited (e.g. compositor lacks data-control -> XWayland fallback).
+                            Ok(_) => {
+                                if watcher.is_proven_healthy() {
+                                    wayland_watch_policy.record_healthy_event();
+                                }
+                            }
+                            Err(exit_kind) => {
                                 wayland_watcher = None;
-                                wayland_watch_unsupported = true;
+                                if exit_kind == WaylandWatchExitKind::CompositorUnsupported {
+                                    mark_wayland_data_control_unsupported();
+                                }
+                                let retry_in = wayland_watch_policy.record_exit(
+                                    wayland_display.as_deref(),
+                                    exit_kind,
+                                    Instant::now(),
+                                );
+                                debug!(
+                                    ?exit_kind,
+                                    retry_ms = retry_in.map(|d| d.as_millis() as u64),
+                                    "Wayland clipboard watcher exited; falling back"
+                                );
                             }
                         }
                     }
@@ -894,6 +1077,33 @@ mod platform {
         let _ = tokio::time::timeout(Duration::from_secs(2), capture_worker).await;
     }
 
+    /// Ensures an in-flight passive remote prepare/stage task is aborted immediately if superseded
+    /// by a newer remote paste or local clipboard copy, or when `run_remote_paste_applier` exits.
+    struct AbortOnDrop(Option<JoinHandle<()>>);
+
+    impl AbortOnDrop {
+        fn is_running(&self) -> bool {
+            self.0.as_ref().is_some_and(|handle| !handle.is_finished())
+        }
+
+        fn clear(&mut self) {
+            if let Some(prev) = self.0.take() {
+                prev.abort();
+            }
+        }
+
+        fn set(&mut self, handle: JoinHandle<()>) {
+            self.clear();
+            self.0 = Some(handle);
+        }
+    }
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
     async fn run_remote_paste_applier(
         engine: Arc<UniSyncEngine>,
         staging_root: PathBuf,
@@ -902,6 +1112,9 @@ mod platform {
         mut events: ClipboardSyncEvents,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
+        let mut active_prepare = AbortOnDrop(None);
+        let mut in_flight_hlc: Option<HlcTimestamp> = None;
+
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -911,29 +1124,29 @@ mod platform {
                         EngineEvent::LocalPasteCaptured(local_rec) => {
                             lock_unpoisoned(&revision_guard)
                                 .note_local_capture(local_rec.updated_hlc);
+                            if active_prepare.is_running()
+                                && in_flight_hlc.is_some_and(|pending_hlc| local_rec.updated_hlc > pending_hlc)
+                            {
+                                active_prepare.clear();
+                                in_flight_hlc = None;
+                            }
                         }
                         EngineEvent::RemotePasteReceived(record) => {
-                            // 1. Local clipboard revision check FIRST (before collecting text or
-                            //    pulling any remote image/file bytes) across Wayland & X11 fallback.
-                            let Some(live_hash_before) = session
-                                .while_active(probe_live_clipboard_fingerprint(&privacy_policy, session.clone()))
-                                .await else { continue };
-                            let baseline_gen = match lock_unpoisoned(&revision_guard)
-                                .can_accept_remote_paste(live_hash_before, record.updated_hlc)
+                            if !session.is_active() {
+                                continue;
+                            }
+                            if active_prepare.is_running()
+                                && in_flight_hlc.is_some_and(|pending_hlc| record.updated_hlc < pending_hlc)
                             {
-                                Ok(baseline) => baseline,
-                                Err(reason) => {
-                                    debug!(
-                                        item_id = %record.id,
-                                        reason,
-                                        "skipped automatic Linux remote paste due to newer local clipboard revision"
-                                    );
-                                    continue;
-                                }
-                            };
+                                debug!(
+                                    item_id = %record.id,
+                                    "skipped out-of-order older remote Linux paste while newer paste is preparing"
+                                );
+                                continue;
+                            }
 
-                            // 2. Receiving-device policy check BEFORE pulling remote images or
-                            //    staging/applying remote files.
+                            // 1. Receiving-device policy pre-check BEFORE spawning any probe or
+                            //    remote image/file download.
                             if let RemotePastePolicyDecision::HistoryOnly { reason } =
                                 evaluate_engine_remote_policy(&engine, &record)
                             {
@@ -946,60 +1159,135 @@ mod platform {
                                 continue;
                             }
 
-                            let Some(write) = session.while_active(prepare_record_write(
-                                &engine,
-                                &staging_root,
-                                &record,
-                                false,
-                                true,
-                            )).await else { continue };
-                            match write {
-                                Ok(Some(prepared)) => {
-                                    let written_hashes = fingerprints_for_prepared(&prepared);
-                                    let origin = record.id.to_string();
-                                    let commit_engine = engine.clone();
-                                    let commit_record = record.clone();
-                                    let privacy_policy = privacy_policy.clone();
-                                    let revision_guard = revision_guard.clone();
-                                    let write_res = tokio::task::spawn_blocking(move || {
-                                        if !session.is_active() {
-                                            return Ok(());
-                                        }
-                                        let live_hash_commit = read_live_clipboard_fingerprint(&privacy_policy);
-                                        session.commit(|| {
-                                            if !evaluate_engine_remote_policy(&commit_engine, &commit_record).should_apply() {
-                                                debug!(item_id = %commit_record.id, "aborted Linux remote paste after policy changed");
+                            // 2. Run fingerprint probe, remote blob/file preparation, and clipboard
+                            //    write in a single latest-wins cancellable child task so heavy
+                            //    downloads never stall `events.recv()`.
+                            let prep_engine = engine.clone();
+                            let prep_staging = staging_root.clone();
+                            let prep_policy = privacy_policy.clone();
+                            let prep_guard = revision_guard.clone();
+                            let prep_hlc = record.updated_hlc;
+                            let prep_task = tokio::spawn(async move {
+                                let Some(live_hash_before) = session
+                                    .while_active(probe_live_clipboard_fingerprint(
+                                        &prep_policy,
+                                        session.clone(),
+                                    ))
+                                    .await
+                                else {
+                                    return;
+                                };
+                                let baseline_gen = match lock_unpoisoned(&prep_guard)
+                                    .can_accept_remote_paste(live_hash_before, record.updated_hlc)
+                                {
+                                    Ok(baseline) => baseline,
+                                    Err(reason) => {
+                                        debug!(
+                                            item_id = %record.id,
+                                            reason,
+                                            "skipped automatic Linux remote paste due to newer local clipboard revision"
+                                        );
+                                        return;
+                                    }
+                                };
+
+                                let Some(write) = session
+                                    .while_active(prepare_record_write(
+                                        &prep_engine,
+                                        &prep_staging,
+                                        &record,
+                                        false,
+                                        true,
+                                    ))
+                                    .await
+                                else {
+                                    return;
+                                };
+                                match write {
+                                    Ok(Some(prepared)) => {
+                                        let written_hashes = fingerprints_for_prepared(&prepared);
+                                        let origin = record.id.to_string();
+                                        let commit_engine = prep_engine.clone();
+                                        let commit_record = record.clone();
+                                        let commit_policy = prep_policy.clone();
+                                        let commit_guard = prep_guard.clone();
+                                        let write_res = tokio::task::spawn_blocking(move || {
+                                            if !session.is_active() {
                                                 return Ok(());
                                             }
-                                            if let Err(reason) = lock_unpoisoned(&revision_guard)
-                                                .can_commit_remote_paste(baseline_gen, live_hash_commit, commit_record.updated_hlc)
-                                            {
-                                                debug!(item_id = %commit_record.id, reason, "aborted Linux remote paste due to newer local clipboard revision");
-                                                return Ok(());
+                                            let live_hash_commit =
+                                                read_live_clipboard_fingerprint(&commit_policy);
+                                            session
+                                                .commit(|| {
+                                                    if !evaluate_engine_remote_policy(
+                                                        &commit_engine,
+                                                        &commit_record,
+                                                    )
+                                                    .should_apply()
+                                                    {
+                                                        debug!(
+                                                            item_id = %commit_record.id,
+                                                            "aborted Linux remote paste after policy changed"
+                                                        );
+                                                        return Ok(());
+                                                    }
+                                                    if let Err(reason) = lock_unpoisoned(&commit_guard)
+                                                        .can_commit_remote_paste(
+                                                            baseline_gen,
+                                                            live_hash_commit,
+                                                            commit_record.updated_hlc,
+                                                        )
+                                                    {
+                                                        debug!(
+                                                            item_id = %commit_record.id,
+                                                            reason,
+                                                            "aborted Linux remote paste due to newer local clipboard revision"
+                                                        );
+                                                        return Ok(());
+                                                    }
+                                                    apply_prepared_write_blocking(&prepared, &origin)?;
+                                                    // Record materialization only AFTER the OS clipboard write succeeded.
+                                                    commit_engine
+                                                        .note_clipboard_materialized(&commit_record, false);
+                                                    lock_unpoisoned(&commit_guard).note_self_write(
+                                                        written_hashes,
+                                                        Some(commit_record.updated_hlc),
+                                                    );
+                                                    Ok::<_, LinuxPlatformError>(())
+                                                })
+                                                .unwrap_or(Ok(()))
+                                        })
+                                        .await;
+                                        match write_res {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(err)) => {
+                                                warn!(
+                                                    item_id = %record.id,
+                                                    error = %err,
+                                                    "failed applying remote paste to Linux clipboard"
+                                                );
                                             }
-                                            apply_prepared_write_blocking(&prepared, &origin)?;
-                                            // Record materialization only AFTER the OS clipboard write succeeded.
-                                            commit_engine.note_clipboard_materialized(&commit_record, false);
-                                            lock_unpoisoned(&revision_guard)
-                                                .note_self_write(written_hashes, Some(commit_record.updated_hlc));
-                                            Ok::<_, LinuxPlatformError>(())
-                                        }).unwrap_or(Ok(()))
-                                    }).await;
-                                    match write_res {
-                                        Ok(Ok(())) => {}
-                                        Ok(Err(err)) => {
-                                            warn!(item_id = %record.id, error = %err, "failed applying remote paste to Linux clipboard");
-                                        }
-                                        Err(join_err) => {
-                                            warn!(item_id = %record.id, error = %join_err, "Linux clipboard write task panicked");
+                                            Err(join_err) => {
+                                                warn!(
+                                                    item_id = %record.id,
+                                                    error = %join_err,
+                                                    "Linux clipboard write task panicked"
+                                                );
+                                            }
                                         }
                                     }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        warn!(
+                                            item_id = %record.id,
+                                            error = %err,
+                                            "failed preparing remote paste for Linux clipboard"
+                                        );
+                                    }
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    warn!(item_id = %record.id, error = %err, "failed preparing remote paste for Linux clipboard");
-                                }
-                            }
+                            });
+                            active_prepare.set(prep_task);
+                            in_flight_hlc = Some(prep_hlc);
                         }
                         _ => {}
                     }
@@ -1170,10 +1458,12 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 pub use platform::{
-    detect_display_backend, is_wayland_exclusion_limited, open_path_in_os, open_url_in_os,
-    read_clipboard_snapshot, read_clipboard_text, recognize_text_from_image_bytes, set_autostart,
-    simulate_paste_ctrl_v, spawn_linux_clipboard_monitor, write_clipboard_files,
-    write_clipboard_image, write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
+    clear_clipboard_if_matches, clear_otp_item_if_matches, detect_display_backend,
+    is_wayland_exclusion_limited, open_path_in_os, open_url_in_os, read_clipboard_snapshot,
+    read_clipboard_text, recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
+    spawn_linux_clipboard_monitor, write_clipboard_files, write_clipboard_image,
+    write_clipboard_text, write_otp_item_to_clipboard, write_otp_to_clipboard,
+    LinuxClipboardService, LinuxClipboardSnapshot,
 };
 
 #[cfg(target_os = "linux")]

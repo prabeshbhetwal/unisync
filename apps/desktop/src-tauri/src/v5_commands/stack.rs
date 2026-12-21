@@ -9,7 +9,6 @@ use crate::paste_stack::{
 };
 use crate::AppState;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::warn;
 use uuid::Uuid;
@@ -122,73 +121,95 @@ pub async fn paste_stack_next_inner(
     plain_text_only: bool,
 ) -> Result<PasteStackPopResultDto, String> {
     state.overlays.require_visible_content()?;
-    let _paste = state.paste_lock.lock().await;
+    let (item_id, result_dto, is_otp, burn, fallback_codes) = {
+        let _paste = state.paste_lock.lock().await;
+        state.overlays.require_visible_content()?;
 
-    let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
-    notify_stack_changed(app, state, &result_dto.state);
+        let (popped_id, result_dto) = overlay_windows::pop_next_from_paste_stack(&state.overlays)?;
+        notify_stack_changed(app, state, &result_dto.state);
 
-    let Some(item_id) = popped_id else {
-        return Ok(result_dto);
-    };
+        let Some(item_id) = popped_id else {
+            return Ok(result_dto);
+        };
 
-    let rec = match state.engine.storage().get_item(item_id) {
-        Ok(Some(record)) if !record.is_deleted => record,
-        Ok(_) => return Ok(result_dto),
-        Err(err) => return Err(err.to_string()),
-    };
+        let eng_lookup = Arc::clone(&state.engine);
+        let queued_as_otp = result_dto.popped.as_ref().is_some_and(|item| item.is_otp);
+        let Some(rec) = tokio::task::spawn_blocking(move || {
+            crate::load_stack_candidate(&eng_lookup, item_id, queued_as_otp)
+        })
+        .await
+        .map_err(|e| e.to_string())??
+        else {
+            return Ok(result_dto);
+        };
+        state.overlays.require_visible_content()?;
 
-    let is_otp = rec.otp_info.is_some();
-    let fallback_codes = rec
-        .otp_info
-        .as_ref()
-        .map(|o| vec![o.code.clone(), o.normalized_code.clone()])
-        .unwrap_or_default();
+        let is_otp = rec.otp_info.is_some();
+        let fallback_codes = rec
+            .otp_info
+            .as_ref()
+            .map(|o| vec![o.code.clone(), o.normalized_code.clone()])
+            .unwrap_or_default();
 
-    if is_otp {
-        let _ = crate::write_ephemeral_otp_clipboard(state, &rec).await?;
-    } else {
-        state.write_to_os_clipboard(rec, plain_text_only).await?;
-    }
-
-    // Dismiss quick-overlay if it was open when Paste Next was triggered.
-    overlay_windows::hide_quick_overlay(app, &state.overlays);
-    if let Some(main_win) = app.get_webview_window(overlay_windows::MAIN_WINDOW_LABEL) {
-        if main_win.is_focused().unwrap_or(false) {
-            let _ = main_win.hide();
+        if is_otp {
+            let _ = crate::write_ephemeral_otp_clipboard(state, &rec).await?;
+        } else {
+            state.write_to_os_clipboard(rec, plain_text_only).await?;
         }
-    }
 
-    // Prefer live external foreground window (zero-focus paste from ambient HUD or global hotkey),
-    // falling back to OverlayRuntimeState::last_target() / last_external_hwnd.
-    #[cfg(windows)]
-    {
-        let live_fg = unisync_platform_windows::get_foreground_hwnd().unwrap_or(0);
-        if live_fg != 0 && !overlay_windows::is_own_window_hwnd(app, live_fg) {
-            let mut target = state.overlays.last_target();
-            target.win_hwnd = live_fg;
-            state.overlays.set_last_target(target);
-        } else if state.overlays.last_target().win_hwnd == 0 {
-            let fallback_hwnd = state.last_external_hwnd.load(std::sync::atomic::Ordering::Relaxed);
-            if fallback_hwnd != 0 {
-                let mut target = state.overlays.last_target();
-                target.win_hwnd = fallback_hwnd;
-                state.overlays.set_last_target(target);
+        // Dismiss quick-overlay if it was open when Paste Next was triggered.
+        overlay_windows::hide_quick_overlay(app, &state.overlays);
+        if let Some(main_win) = app.get_webview_window(overlay_windows::MAIN_WINDOW_LABEL) {
+            if main_win.is_focused().unwrap_or(false) {
+                let _ = main_win.hide();
             }
         }
-    }
 
-    if let Err(err) = overlay_windows::restore_target_and_paste(&state.overlays).await {
-        warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
-    }
+        // Prefer live external foreground window (zero-focus paste from ambient HUD or global hotkey),
+        // falling back to OverlayRuntimeState::last_target() / last_external_hwnd.
+        #[cfg(windows)]
+        {
+            let live_fg = unisync_platform_windows::get_foreground_hwnd().unwrap_or(0);
+            if live_fg != 0 && !overlay_windows::is_own_window_hwnd(app, live_fg) {
+                let mut target = state.overlays.last_target();
+                target.win_hwnd = live_fg;
+                state.overlays.set_last_target(target);
+            } else if state.overlays.last_target().win_hwnd == 0 {
+                let fallback_hwnd = state.last_external_hwnd.load(std::sync::atomic::Ordering::Relaxed);
+                if fallback_hwnd != 0 {
+                    let mut target = state.overlays.last_target();
+                    target.win_hwnd = fallback_hwnd;
+                    state.overlays.set_last_target(target);
+                }
+            }
+        }
+
+        let paste = overlay_windows::restore_target_and_paste(&state.overlays);
+        let result = if is_otp {
+            crate::send_otp_paste_with_grace(
+                &_paste,
+                &state.otp_paste_grace_until,
+                crate::OTP_PASTE_GRACE_PERIOD,
+                item_id,
+                paste,
+            )
+            .await
+        } else {
+            paste.await
+        };
+        if let Err(err) = result {
+            warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
+        }
+
+        let burn = is_otp && crate::consume_pasted_otp(&state.engine, &_paste, item_id).await?;
+        (item_id, result_dto, is_otp, burn, fallback_codes)
+    };
 
     if is_otp {
-        let otp_cfg = state.engine.otp_config();
-        let _ = state.engine.consume_otp(item_id, false).await;
-        if otp_cfg.burn_after_paste {
+        if burn {
             let st_clear = state.clone();
             let app_clear = app.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
                 crate::clear_tracked_otp_clipboard(&st_clear, item_id, fallback_codes).await;
                 let _ = app_clear.emit(
                     "otp-expired",
@@ -198,8 +219,11 @@ pub async fn paste_stack_next_inner(
                     },
                 );
                 crate::sync_ambient_hud(&app_clear, &st_clear);
+                st_clear.request_tray_refresh();
             });
         }
+        crate::sync_ambient_hud(app, state);
+        state.request_tray_refresh();
         let _ = app.emit("unisync://changed", ());
     }
 

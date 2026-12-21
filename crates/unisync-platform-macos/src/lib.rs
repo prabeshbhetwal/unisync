@@ -12,12 +12,18 @@
 //! 5. Native Apple Vision OCR (`VNRecognizeTextRequest`).
 //! 6. `LaunchAgent` login autostart (`~/Library/LaunchAgents/com.unisync.desktop.plist`).
 
+pub mod activity;
 pub mod clipboard_logic;
 
+pub use activity::{
+    normalize_activity_reason, ActivityHandleTable, BackgroundActivityGuard,
+    DEFAULT_BACKGROUND_ACTIVITY_REASON, INVALID_ACTIVITY_HANDLE,
+};
 pub use clipboard_logic::{
     evaluate_remote_clipboard_policy, is_attachment_record, normalize_otp_pasteboard_code,
-    otp_pasteboard_matches, record_attachment_bytes, RemotePastePolicyDecision,
-    AUTO_GENERATED_PASTEBOARD_TYPE, TRANSIENT_PASTEBOARD_TYPE, UNISYNC_ORIGIN_PASTEBOARD_TYPE,
+    otp_pasteboard_matches, record_attachment_bytes, AvailabilityOutcome, PendingImageRetryState,
+    RemotePastePolicyDecision, AUTO_GENERATED_PASTEBOARD_TYPE, TRANSIENT_PASTEBOARD_TYPE,
+    UNISYNC_ORIGIN_PASTEBOARD_TYPE,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 
@@ -69,17 +75,21 @@ pub enum PlatformError {
 }
 
 #[cfg(target_os = "macos")]
+pub use activity::{
+    active_background_activity_count, begin_background_activity, end_background_activity,
+};
+#[cfg(target_os = "macos")]
 pub use autostart::{
     is_autostart_enabled, launch_agent_plist_path, set_autostart, set_autostart_in_dir,
     LAUNCH_AGENT_LABEL,
 };
 #[cfg(target_os = "macos")]
 pub use clipboard::{
-    clean_staging_item, clear_pasteboard_if_matches, current_change_count, default_staging_root,
-    fulfill_lazy_file_token, probe_pasteboard, read_pasteboard_snapshot,
-    register_lazy_remote_files, write_image_with_origin, write_otp_to_pasteboard,
-    write_record_plain_text_to_pasteboard, write_record_to_pasteboard,
-    write_record_to_pasteboard_with_staging, write_text_with_origin,
+    clean_staging_item, clear_otp_item_if_matches, clear_pasteboard_if_matches,
+    current_change_count, default_staging_root, fulfill_lazy_file_token, probe_pasteboard,
+    read_pasteboard_snapshot, register_lazy_remote_files, write_image_with_origin,
+    write_otp_item_to_pasteboard, write_otp_to_pasteboard, write_record_plain_text_to_pasteboard,
+    write_record_to_pasteboard, write_record_to_pasteboard_with_staging, write_text_with_origin,
     write_text_with_origin_and_url, CapturedImage, LazyFileRegistration, MacosClipboardService,
     PasteboardBackupGuard, PasteboardProbeResult, PasteboardSnapshot,
 };
