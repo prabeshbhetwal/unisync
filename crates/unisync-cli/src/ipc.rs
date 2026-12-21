@@ -23,22 +23,30 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use unisync_core::{
     classify_smart_lens, detect_entities, now_unix_ms, resolve_capture_space, CaptureContext,
-    ClipboardProbe, OtpCaptureInput, OtpConfig, SearchFilter, ShelfSearchFilter, TeamCircleRecord,
+    ClipboardProbe, OtpCaptureInput, OtpConfig, ShelfSearchFilter, TeamCircleRecord,
     TeamInboxItemRow, UniSyncEngine,
 };
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
 use unisync_protocol::{
-    DeviceId, DeviceProfile, HlcTimestamp, PairingMode, PasteMutation, PasteRecord, PasteType,
-    SmartLens, SpaceId, TeamCircleId, TeamRole,
+    DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, SmartLens, SpaceId, TeamCircleId,
+    TeamRole,
 };
 use uuid::Uuid;
 
 /// Hard cap on a single incoming IPC request line (8 MiB).
 const MAX_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// Hard cap on a single IPC response line read by clients (32 MiB).
+const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum time allowed for an IPC client to send its request line.
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed for the daemon to flush an IPC response to a local client.
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time a CLI client waits to connect to the local owner IPC port.
+const IPC_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time a CLI client waits for a response from the local owner IPC server.
+const IPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum concurrent local IPC connections served simultaneously.
 const MAX_IPC_CONNECTIONS: usize = 64;
 
@@ -80,7 +88,7 @@ impl OverlayTrigger {
 /// Callback registered by the desktop UI owner to handle sub-5ms local overlay IPC triggers.
 pub type OverlayHandler = Arc<dyn Fn(OverlayTrigger) -> Result<(), String> + Send + Sync>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     Status,
     History {
@@ -294,7 +302,19 @@ async fn write_ipc_resp(
 ) -> io::Result<()> {
     let mut json = serde_json::to_string(&resp).unwrap_or_default();
     json.push('\n');
-    w.write_all(json.as_bytes()).await
+    match tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        w.write_all(json.as_bytes()).await?;
+        w.flush().await?;
+        w.shutdown().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "IPC response write timed out",
+        )),
+    }
 }
 
 fn is_hydratable_text_rep(rep_type: PasteType) -> bool {
@@ -478,29 +498,6 @@ fn parse_space_filter(raw: Option<&str>) -> Result<Option<SpaceId>, String> {
     }
 }
 
-fn apply_space_assignment(
-    engine: &Arc<UniSyncEngine>,
-    item_id: Uuid,
-    updated_hlc: HlcTimestamp,
-    space_id: SpaceId,
-) -> Result<bool, String> {
-    let clock = engine
-        .storage()
-        .restored_clock(engine.device_id())
-        .map_err(|e| e.to_string())?;
-    let _ = clock.observe(updated_hlc);
-    let hlc = clock.tick();
-    let mutation = PasteMutation::SetSpace {
-        item_id,
-        space_id,
-        hlc,
-    };
-    engine
-        .storage()
-        .apply_mutation(&mutation, false)
-        .map_err(|e| e.to_string())
-}
-
 fn team_role_str(role: TeamRole) -> &'static str {
     match role {
         TeamRole::Host => "host",
@@ -624,9 +621,17 @@ async fn dispatch_ipc(
                 limit,
                 ..Default::default()
             };
-            match engine.storage().search_items_extended(&filter) {
-                Ok(items) => ok_json(serde_json::Value::Array(ipc_items_with_spaces(&engine, &items))),
-                Err(e) => err_resp(e.to_string()),
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.search_extended(&filter)
+                    .map(|items| ipc_items_with_spaces(&eng, &items))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(items)) => ok_json(serde_json::Value::Array(items)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal history task error: {e}")),
             }
         }
         IpcRequest::CopyText {
@@ -635,9 +640,15 @@ async fn dispatch_ipc(
             tab_domain,
             space,
         } => {
+            let spaces_state = engine.get_spaces_state();
+            let focus_lock = if spaces_state.enabled && spaces_state.work_safe {
+                Some(SpaceId::Work)
+            } else {
+                space
+            };
             let rules = engine.storage().list_space_routing_rules().unwrap_or_default();
             let capture_ctx = CaptureContext {
-                focus_lock: space,
+                focus_lock,
                 device_role: engine.local_profile().space_role(),
                 browser_profile: browser_profile_hint
                     .as_deref()
@@ -674,7 +685,7 @@ async fn dispatch_ipc(
                         .map(|(s, _)| s)
                         .unwrap_or_default();
                     let resolved_space = if current_space != decision.space {
-                        match apply_space_assignment(&engine, rec.id, rec.updated_hlc, decision.space) {
+                        match engine.set_clip_space(rec.id, decision.space).await {
                             Ok(_) => decision.space,
                             Err(e) => return err_resp(format!("failed assigning item space: {e}")),
                         }
@@ -807,24 +818,39 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::GetPaste { id } => {
-            let rec_opt = if let Some(id_str) = id {
-                match Uuid::parse_str(&id_str) {
-                    Ok(u) => engine
+            let parsed_id = match id {
+                Some(id_str) => match Uuid::parse_str(&id_str) {
+                    Ok(u) => Some(u),
+                    Err(e) => return err_resp(e.to_string()),
+                },
+                None => None,
+            };
+            let eng = engine.clone();
+            let rec_opt = match tokio::task::spawn_blocking(move || {
+                if let Some(u) = parsed_id {
+                    let rec = eng
                         .storage()
                         .get_item(u)
                         .ok()
                         .flatten()
-                        .filter(|r| !r.is_deleted),
-                    Err(e) => return err_resp(e.to_string()),
-                }
-            } else {
-                engine
-                    .search(&SearchFilter {
+                        .filter(|r| !r.is_deleted);
+                    match rec {
+                        Some(r) if eng.item_in_active_space(r.id).unwrap_or(false) => Some(r),
+                        _ => None,
+                    }
+                } else {
+                    eng.search_extended(&ShelfSearchFilter {
                         limit: 1,
                         ..Default::default()
                     })
                     .ok()
                     .and_then(|mut v| v.pop())
+                }
+            })
+            .await
+            {
+                Ok(opt) => opt,
+                Err(e) => return err_resp(format!("internal paste lookup error: {e}")),
             };
             match rec_opt {
                 Some(mut r) => {
@@ -951,10 +977,20 @@ async fn dispatch_ipc(
             },
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::ActiveOtps => match engine.list_active_otps() {
-            Ok(items) => ok_json(serde_json::Value::Array(ipc_items_with_spaces(&engine, &items))),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::ActiveOtps => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.list_active_otps()
+                    .map(|items| ipc_items_with_spaces(&eng, &items))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(items)) => ok_json(serde_json::Value::Array(items)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal otp list error: {e}")),
+            }
+        }
         IpcRequest::CaptureOtp { input } => match engine.capture_otp(input).await {
             Ok(Some(rec)) => {
                 let (space, is_bridged) = engine
@@ -993,10 +1029,18 @@ async fn dispatch_ipc(
             Ok(saved) => ok_json(serde_json::to_value(saved).unwrap_or_default()),
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::SmartLensCounts => match engine.smart_lens_counts() {
-            Ok(counts) => ok_json(serde_json::to_value(counts).unwrap_or_default()),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::SmartLensCounts => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.smart_lens_counts().map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(counts)) => ok_json(serde_json::to_value(counts).unwrap_or_default()),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal smart lens count error: {e}")),
+            }
+        }
         IpcRequest::PairShowPin { ttl } => {
             match engine.start_pairing_acceptor(PairingMode::Pin6, ttl) {
                 Ok(o) => ok_json(serde_json::json!({
@@ -1049,20 +1093,36 @@ async fn dispatch_ipc(
             },
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::ExportBackup { path, passphrase } => match engine.export_backup(&passphrase) {
-            Ok(bytes) => match std::fs::write(&path, &bytes) {
-                Ok(()) => ok_json(serde_json::json!({ "path": path, "bytes": bytes.len() })),
-                Err(e) => err_resp(e.to_string()),
-            },
-            Err(e) => err_resp(e.to_string()),
-        },
-        IpcRequest::ImportBackup { path, passphrase } => match std::fs::read(&path) {
-            Ok(bytes) => match engine.import_backup(&bytes, &passphrase) {
-                Ok(count) => ok_json(serde_json::json!({ "imported": count })),
-                Err(e) => err_resp(e.to_string()),
-            },
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::ExportBackup { path, passphrase } => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let bytes = eng.export_backup(&passphrase).map_err(|e| e.to_string())?;
+                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                Ok::<_, String>(serde_json::json!({ "path": path, "bytes": bytes.len() }))
+            })
+            .await
+            {
+                Ok(Ok(val)) => ok_json(val),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal backup export error: {e}")),
+            }
+        }
+        IpcRequest::ImportBackup { path, passphrase } => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let count = eng
+                    .import_backup(&bytes, &passphrase)
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(serde_json::json!({ "imported": count }))
+            })
+            .await
+            {
+                Ok(Ok(val)) => ok_json(val),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal backup import error: {e}")),
+            }
+        }
         IpcRequest::SendFiles { peer, paths, note } => {
             let target_id = DeviceId::from_hex(peer.trim()).ok().or_else(|| {
                 let want = peer.trim().to_ascii_lowercase();
@@ -1141,45 +1201,63 @@ async fn dispatch_ipc(
                 ),
             }
         }
-        IpcRequest::ListSpaceRules => match engine.storage().list_space_routing_rules() {
-            Ok(rules) => ok_json(serde_json::to_value(rules).unwrap_or_default()),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::ListSpaceRules => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.storage()
+                    .list_space_routing_rules()
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(rules)) => ok_json(serde_json::to_value(rules).unwrap_or_default()),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal space rules error: {e}")),
+            }
+        }
         IpcRequest::SetItemSpace { item_id, space } => match Uuid::parse_str(item_id.trim()) {
             Ok(id) => {
-                let rec = match engine.storage().get_item(id) {
-                    Ok(Some(rec)) if !rec.is_deleted => rec,
+                match engine.storage().get_item(id) {
+                    Ok(Some(rec)) if !rec.is_deleted => {}
                     Ok(_) => return err_resp("item not found"),
                     Err(e) => return err_resp(e.to_string()),
                 };
-                match apply_space_assignment(&engine, id, rec.updated_hlc, space) {
+                match engine.set_clip_space(id, space).await {
                     Ok(changed) => ok_json(serde_json::json!({
                         "item_id": id.to_string(),
                         "space": space.as_str(),
                         "changed": changed,
                     })),
-                    Err(e) => err_resp(e),
+                    Err(e) => err_resp(e.to_string()),
                 }
             }
             Err(e) => err_resp(format!("invalid item UUID: {e}")),
         },
         IpcRequest::TeamList { include_inactive } => {
-            match engine.storage().list_team_circles(!include_inactive) {
-                Ok(circles) => {
-                    let list: Vec<serde_json::Value> = circles
-                        .iter()
-                        .map(|circle| {
-                            let member_devices = engine
-                                .storage()
-                                .list_team_member_devices(circle.team_circle_id)
-                                .map(|rows| rows.len())
-                                .unwrap_or(0);
-                            team_circle_json(circle, member_devices)
-                        })
-                        .collect();
-                    ok_json(serde_json::Value::Array(list))
-                }
-                Err(e) => err_resp(e.to_string()),
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let circles = eng
+                    .storage()
+                    .list_team_circles(!include_inactive)
+                    .map_err(|e| e.to_string())?;
+                let list: Vec<serde_json::Value> = circles
+                    .iter()
+                    .map(|circle| {
+                        let member_devices = eng
+                            .storage()
+                            .list_team_member_devices(circle.team_circle_id)
+                            .map(|rows| rows.len())
+                            .unwrap_or(0);
+                        team_circle_json(circle, member_devices)
+                    })
+                    .collect();
+                Ok::<_, String>(list)
+            })
+            .await
+            {
+                Ok(Ok(list)) => ok_json(serde_json::Value::Array(list)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal team list error: {e}")),
             }
         }
         IpcRequest::TeamInbox {
@@ -1187,27 +1265,30 @@ async fn dispatch_ipc(
             limit,
             include_dismissed,
         } => {
-            let circle_id = match circle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => match resolve_team_circle_filter(&engine, raw) {
-                    Ok(id) => Some(id),
-                    Err(e) => return err_resp(e),
-                },
-                None => None,
-            };
-            let effective_limit = if limit == 0 { 50 } else { limit.min(500) };
-            match engine.storage().list_team_inbox_items(
-                circle_id,
-                include_dismissed,
-                now_unix_ms(),
-                effective_limit,
-                0,
-            ) {
-                Ok(items) => {
-                    let list: Vec<serde_json::Value> =
-                        items.iter().map(team_inbox_item_json).collect();
-                    ok_json(serde_json::Value::Array(list))
-                }
-                Err(e) => err_resp(e.to_string()),
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let circle_id = match circle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(resolve_team_circle_filter(&eng, raw)?),
+                    None => None,
+                };
+                let effective_limit = if limit == 0 { 50 } else { limit.min(500) };
+                let items = eng
+                    .storage()
+                    .list_team_inbox_items(
+                        circle_id,
+                        include_dismissed,
+                        now_unix_ms(),
+                        effective_limit,
+                        0,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(items.iter().map(team_inbox_item_json).collect::<Vec<_>>())
+            })
+            .await
+            {
+                Ok(Ok(list)) => ok_json(serde_json::Value::Array(list)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal team inbox error: {e}")),
             }
         }
     }
@@ -1557,6 +1638,12 @@ pub fn has_owner_endpoint(data_dir: &Path) -> bool {
     endpoint_file_path(data_dir).is_file()
 }
 
+/// Removes `<data_dir>/cli-endpoint.json` if present (ignoring NotFound).
+/// Callers must either hold the data-dir owner lock or have verified that no live owner holds it.
+pub fn remove_owner_endpoint_file(data_dir: &Path) {
+    let _ = std::fs::remove_file(endpoint_file_path(data_dir));
+}
+
 /// Reads `cli-endpoint.json` or prints why the CLI cannot reach the running owner.
 pub fn load_owner_endpoint(data_dir: &Path) -> Result<(), i32> {
     let ep_path = endpoint_file_path(data_dir);
@@ -1591,13 +1678,24 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
         eprintln!("corrupt cli-endpoint.json: {error}");
         1
     })?;
-    let mut stream = TcpStream::connect(&ep.addr).await.map_err(|error| {
-        eprintln!(
-            "Failed to connect to the UniSync owner at {}: {error}",
-            ep.addr
-        );
-        3
-    })?;
+    let mut stream =
+        match tokio::time::timeout(IPC_CLIENT_CONNECT_TIMEOUT, TcpStream::connect(&ep.addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "Failed to connect to the UniSync owner at {}: {error}",
+                    ep.addr
+                );
+                return Err(3);
+            }
+            Err(_) => {
+                eprintln!(
+                    "Timed out connecting to the UniSync owner at {}",
+                    ep.addr
+                );
+                return Err(3);
+            }
+        };
     let _ = stream.set_nodelay(true);
     let mut line = serde_json::to_string(&IpcEnvelope {
         token: ep.bearer_token,
@@ -1605,11 +1703,45 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
     })
     .unwrap_or_default();
     line.push('\n');
-    stream.write_all(line.as_bytes()).await.map_err(|_| 1)?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await.map_err(|_| 1)?;
-    serde_json::from_str(&resp_line).map_err(|error| {
+    match tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        stream.write_all(line.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            eprintln!("Failed sending IPC request: {error}");
+            return Err(1);
+        }
+        Err(_) => {
+            eprintln!("Timed out sending IPC request");
+            return Err(1);
+        }
+    }
+    let mut limited = BufReader::new(stream.take((MAX_IPC_RESPONSE_BYTES as u64).saturating_add(1)));
+    let mut buf = Vec::new();
+    match tokio::time::timeout(IPC_CLIENT_READ_TIMEOUT, limited.read_until(b'\n', &mut buf)).await {
+        Ok(Ok(0)) => {
+            eprintln!("UniSync owner closed IPC connection without responding");
+            return Err(1);
+        }
+        Ok(Ok(_)) => {
+            if buf.len() > MAX_IPC_RESPONSE_BYTES {
+                eprintln!("IPC response exceeded maximum allowed size");
+                return Err(1);
+            }
+        }
+        Ok(Err(error)) => {
+            eprintln!("Failed reading IPC response: {error}");
+            return Err(1);
+        }
+        Err(_) => {
+            eprintln!("Timed out waiting for IPC response");
+            return Err(1);
+        }
+    }
+    serde_json::from_slice(&buf).map_err(|error| {
         eprintln!("Invalid IPC response: {error}");
         1
     })
@@ -2288,6 +2420,236 @@ mod tests {
         .expect("history");
         assert!(personal_hist.ok);
         assert!(personal_hist.data.as_array().unwrap().is_empty());
+
+        drop(ipc);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_set_item_space_replicates_to_paired_peer_and_work_safe_isolates_history_and_paste() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let make_cfg = |dir: &Path, name: &str| {
+            let mut cfg = EngineConfig::default_for(
+                dir.to_path_buf(),
+                name.to_string(),
+                PlatformKind::Windows,
+            );
+            cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            cfg
+        };
+
+        let engine_a = UniSyncEngine::start(make_cfg(dir_a.path(), "SpacePeerA"))
+            .await
+            .unwrap();
+        let engine_b = UniSyncEngine::start(make_cfg(dir_b.path(), "SpacePeerB"))
+            .await
+            .unwrap();
+        engine_a.set_spaces_enabled(true).unwrap();
+        engine_b.set_spaces_enabled(true).unwrap();
+
+        let offer = engine_a
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap();
+        engine_b
+            .pair_with_pin(engine_a.local_quic_addr(), &offer.pin6.unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine_a.connected_peers().await.is_empty()
+                || engine_b.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("peers connected");
+
+        let ipc_a = serve_owner_ipc(engine_a.clone(), dir_a.path())
+            .await
+            .unwrap();
+
+        // 1. Copy personal item via IPC, then reassign to Work via SetItemSpace IPC ->
+        //    must wake background replication and converge to Work on paired peer B!
+        let copied = transact(
+            dir_a.path(),
+            IpcRequest::CopyText {
+                text: "secret-project-space-sync".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(copied.ok);
+        let item_id_str = copied.data["id"].as_str().unwrap().to_string();
+        let item_id = Uuid::parse_str(&item_id_str).unwrap();
+
+        let moved = transact(
+            dir_a.path(),
+            IpcRequest::SetItemSpace {
+                item_id: item_id_str.clone(),
+                space: SpaceId::Work,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(moved.ok, "{moved:?}");
+        assert_eq!(moved.data["space"], "work");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(Some((SpaceId::Work, _))) = engine_b.storage().get_item_space(item_id) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("IPC SetItemSpace must replicate to paired peer");
+
+        // 2. Capture a second Personal item, then enable Work-Safe mode on engine A:
+        //    IPC History, GetPaste(None), GetPaste(Some(personal)), and CopyText must all enforce Work-Safe!
+        let personal = transact(
+            dir_a.path(),
+            IpcRequest::CopyText {
+                text: "private-home-note".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(personal.ok);
+        let personal_id = personal.data["id"].as_str().unwrap().to_string();
+
+        engine_a.set_work_safe(true).unwrap();
+
+        let hist = transact(
+            dir_a.path(),
+            IpcRequest::History {
+                query: None,
+                smart_lens: None,
+                space: Some("personal".into()),
+                pinned_only: false,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(hist.ok);
+        let items = hist.data.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], item_id_str);
+        assert_eq!(items[0]["space"], "work");
+
+        // GetPaste by personal UUID is blocked while Work-Safe is active
+        let hidden = transact(
+            dir_a.path(),
+            IpcRequest::GetPaste {
+                id: Some(personal_id),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!hidden.ok);
+
+        // CopyText attempting to target Personal while Work-Safe is active is clamped to Work
+        let clamped = transact(
+            dir_a.path(),
+            IpcRequest::CopyText {
+                text: "work-safe-clamped-clip".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(clamped.ok);
+        assert_eq!(clamped.data["space"], "work");
+
+        drop(ipc_a);
+        engine_a.shutdown();
+        engine_b.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipc_remains_responsive_under_concurrent_load_and_backup_offload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "LoadTest".into(),
+            PlatformKind::Windows,
+        );
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let ipc = serve_owner_ipc(engine.clone(), dir.path()).await.unwrap();
+
+        // Seed an item so backup has real payload
+        let seed = transact(
+            dir.path(),
+            IpcRequest::CopyText {
+                text: "backup-load-seed".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(seed.ok);
+
+        let backup_path = dir.path().join("concurrent.unisync-backup");
+        let dir_backup = dir.path().to_path_buf();
+        let export_task = tokio::spawn(async move {
+            transact(
+                &dir_backup,
+                IpcRequest::ExportBackup {
+                    path: backup_path,
+                    passphrase: "concurrent-test-passphrase".into(),
+                },
+            )
+            .await
+        });
+
+        // Fire 24 concurrent IPC requests while Argon2id backup export runs in parallel
+        let mut tasks = Vec::new();
+        for idx in 0..24u32 {
+            let d = dir.path().to_path_buf();
+            tasks.push(tokio::spawn(async move {
+                if idx % 2 == 0 {
+                    transact(&d, IpcRequest::Status).await
+                } else {
+                    transact(
+                        &d,
+                        IpcRequest::History {
+                            query: None,
+                            smart_lens: None,
+                            space: None,
+                            pinned_only: false,
+                            limit: 10,
+                        },
+                    )
+                    .await
+                }
+            }));
+        }
+
+        let export_res = export_task.await.unwrap().expect("backup export ipc");
+        assert!(export_res.ok, "{export_res:?}");
+
+        for t in tasks {
+            let resp = t.await.unwrap().expect("concurrent ipc");
+            assert!(resp.ok, "{resp:?}");
+        }
 
         drop(ipc);
         engine.shutdown();

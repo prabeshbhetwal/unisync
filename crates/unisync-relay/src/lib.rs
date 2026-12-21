@@ -133,6 +133,7 @@ struct MailboxStore {
     storage_dir: Option<PathBuf>,
     legacy_global_floor: u64,
     tag_sequences: HashMap<[u8; 32], u64>,
+    state_dirty: bool,
     buckets: HashMap<[u8; 32], Vec<StoredEnvelope>>,
     total_ciphertext_bytes: usize,
 }
@@ -206,7 +207,6 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -225,11 +225,12 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
         .collect();
 
     // SAFETY: Both pointers are valid NUL-terminated UTF-16 paths for the call duration.
+    // Callers flush `src` with `sync_all()` prior to atomic rename.
     let ok = unsafe {
         MoveFileExW(
             src_wide.as_ptr(),
             dst_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_REPLACE_EXISTING,
         )
     };
     if ok != 0 {
@@ -457,6 +458,7 @@ impl MailboxStore {
             storage_dir: storage_dir.clone(),
             legacy_global_floor: 0,
             tag_sequences: HashMap::new(),
+            state_dirty: false,
             buckets: HashMap::new(),
             total_ciphertext_bytes: 0,
         };
@@ -490,6 +492,7 @@ impl MailboxStore {
         let mut seen_ids_by_tag: HashMap<[u8; 32], HashSet<Uuid>> = HashMap::new();
         let mut unsequenced_by_tag: HashMap<[u8; 32], Vec<DecodedDiskEnvelope>> = HashMap::new();
         let mut scanned_tags: Vec<[u8; 32]> = Vec::new();
+        let mut expired_to_remove: Vec<PathBuf> = Vec::new();
 
         for entry in fs::read_dir(&env_root)? {
             let Ok(entry) = entry else { continue };
@@ -542,7 +545,15 @@ impl MailboxStore {
                     continue;
                 };
                 if decoded.expires_at_ms <= now_ms {
-                    let _ = fs::remove_file(&file_path);
+                    // Preserve high-water sequence before deleting expired files after state.json sync.
+                    if let Some(seq) = decoded.sequence {
+                        let hw = tag_sequences.entry(tag).or_insert(legacy_floor);
+                        if seq > *hw {
+                            *hw = seq;
+                            state_dirty = true;
+                        }
+                    }
+                    expired_to_remove.push(file_path);
                     continue;
                 }
                 let seen_ids = seen_ids_by_tag.entry(tag).or_default();
@@ -608,6 +619,9 @@ impl MailboxStore {
         if state_dirty || (!state_file_path(&root).exists() && !store.tag_sequences.is_empty()) {
             persist_state_atomic(&root, store.legacy_global_floor, &store.tag_sequences)?;
         }
+        for expired_path in expired_to_remove {
+            let _ = fs::remove_file(&expired_path);
+        }
 
         for tag in scanned_tags {
             let Some(mut loaded) = sequenced_by_tag.remove(&tag) else {
@@ -634,6 +648,20 @@ impl MailboxStore {
         }
 
         Ok(store)
+    }
+
+    fn flush_state_before_deletions(&mut self) {
+        if !self.state_dirty {
+            return;
+        }
+        if let Some(ref root) = self.storage_dir {
+            match persist_state_atomic(root, self.legacy_global_floor, &self.tag_sequences) {
+                Ok(()) => self.state_dirty = false,
+                Err(err) => warn!("failed flushing relay state before file removal: {err}"),
+            }
+        } else {
+            self.state_dirty = false;
+        }
     }
 
     fn is_persistent(&self) -> bool {
@@ -672,23 +700,33 @@ impl MailboxStore {
         let tag = env.circle_routing_tag;
 
         // Evict expired entries in the target tag first.
+        let mut expired_in_tag: Vec<StoredEnvelope> = Vec::new();
+        let mut tag_emptied = false;
         if let Some(bucket) = self.buckets.get_mut(&tag) {
-            let root = self.storage_dir.clone();
             let mut freed = 0usize;
-            bucket.retain(|item| {
-                let alive = item.expires_at_ms > now_ms;
-                if !alive {
+            let mut kept = Vec::with_capacity(bucket.len());
+            for item in bucket.drain(..) {
+                if item.expires_at_ms > now_ms {
+                    kept.push(item);
+                } else {
                     freed = freed.saturating_add(item.envelope.ciphertext.len());
-                    if let Some(ref r) = root {
-                        remove_stored_file(r, item);
-                    }
+                    expired_in_tag.push(item);
                 }
-                alive
-            });
+            }
+            *bucket = kept;
             self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
             if bucket.is_empty() {
                 self.buckets.remove(&tag);
-                if let Some(ref r) = self.storage_dir {
+                tag_emptied = true;
+            }
+        }
+        if !expired_in_tag.is_empty() {
+            self.flush_state_before_deletions();
+            if let Some(ref r) = self.storage_dir {
+                for item in &expired_in_tag {
+                    remove_stored_file(r, item);
+                }
+                if tag_emptied {
                     cleanup_empty_tag_dir(r, &tag);
                 }
             }
@@ -744,12 +782,17 @@ impl MailboxStore {
         // Bound inactive `tag_sequences` entries so rotating short-TTL tags cannot grow RAM
         // or `state.json` unboundedly; preserve monotonicity via `legacy_global_floor`.
         let max_tracked_tags = max_total_tags.saturating_mul(4).max(1);
-        let mut next_legacy_floor = self.legacy_global_floor;
-        if !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags {
+        let needs_prune =
+            !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags;
+        if needs_prune {
             self.evict_expired(now_ms);
         }
-        let mut next_sequences = self.tag_sequences.clone();
-        if !next_sequences.contains_key(&tag) && next_sequences.len() >= max_tracked_tags {
+        let still_needs_prune =
+            !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags;
+        let mut pruned_state = None;
+        let current_tag_seq = if still_needs_prune {
+            let mut next_legacy_floor = self.legacy_global_floor;
+            let mut next_sequences = self.tag_sequences.clone();
             next_sequences.retain(|tracked_tag, seq| {
                 if self.buckets.contains_key(tracked_tag) {
                     true
@@ -758,12 +801,18 @@ impl MailboxStore {
                     false
                 }
             });
-        }
-
-        let current_tag_seq = next_sequences
-            .get(&tag)
-            .copied()
-            .unwrap_or(next_legacy_floor);
+            let cur = next_sequences
+                .get(&tag)
+                .copied()
+                .unwrap_or(next_legacy_floor);
+            pruned_state = Some((next_legacy_floor, next_sequences));
+            cur
+        } else {
+            self.tag_sequences
+                .get(&tag)
+                .copied()
+                .unwrap_or(self.legacy_global_floor)
+        };
         let next_seq = current_tag_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SEQUENCE)
@@ -776,35 +825,55 @@ impl MailboxStore {
             disk_path: None,
         };
 
-        // Durably commit state high-water + envelope to disk BEFORE mutating in-memory
-        // state or returning 202 Accepted.
-        next_sequences.insert(tag, next_seq);
-        if let Some(ref root) = self.storage_dir {
-            persist_state_atomic(root, next_legacy_floor, &next_sequences)
-                .map_err(|e| InsertError::Storage(format!("failed persisting state: {e}")))?;
-            self.legacy_global_floor = next_legacy_floor;
-            self.tag_sequences = next_sequences;
+        // Durably commit envelope (embedding `sequence`) BEFORE mutating in-memory state
+        // or returning 202 Accepted. `state.json` only needs synchronous flushing when pruning
+        // inactive tags or before deleting expired/evicted envelope files from disk.
+        if let Some((next_legacy_floor, mut next_sequences)) = pruned_state {
+            next_sequences.insert(tag, next_seq);
+            if let Some(ref root) = self.storage_dir {
+                persist_state_atomic(root, next_legacy_floor, &next_sequences)
+                    .map_err(|e| InsertError::Storage(format!("failed persisting state: {e}")))?;
+                self.legacy_global_floor = next_legacy_floor;
+                self.tag_sequences = next_sequences;
+                self.state_dirty = false;
+                let written_path = persist_envelope_atomic(root, &stored, now_ms).map_err(|e| {
+                    InsertError::Storage(format!("failed persisting envelope: {e}"))
+                })?;
+                stored.disk_path = Some(written_path);
+            } else {
+                self.legacy_global_floor = next_legacy_floor;
+                self.tag_sequences = next_sequences;
+            }
+        } else if let Some(ref root) = self.storage_dir {
             let written_path = persist_envelope_atomic(root, &stored, now_ms)
                 .map_err(|e| InsertError::Storage(format!("failed persisting envelope: {e}")))?;
             stored.disk_path = Some(written_path);
+            self.tag_sequences.insert(tag, next_seq);
+            self.state_dirty = true;
         } else {
-            self.legacy_global_floor = next_legacy_floor;
-            self.tag_sequences = next_sequences;
+            self.tag_sequences.insert(tag, next_seq);
         }
 
-        let root = self.storage_dir.clone();
         self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_add(incoming_bytes);
-        let bucket = self.buckets.entry(tag).or_default();
-        bucket.push(stored);
-
-        if bucket.len() > max_per_tag {
-            let overflow = bucket.len() - max_per_tag;
-            for dropped in bucket.drain(0..overflow) {
-                self.total_ciphertext_bytes = self
-                    .total_ciphertext_bytes
-                    .saturating_sub(dropped.envelope.ciphertext.len());
-                if let Some(ref r) = root {
-                    remove_stored_file(r, &dropped);
+        let mut dropped_overflow: Vec<StoredEnvelope> = Vec::new();
+        {
+            let bucket = self.buckets.entry(tag).or_default();
+            bucket.push(stored);
+            if bucket.len() > max_per_tag {
+                let overflow = bucket.len() - max_per_tag;
+                for dropped in bucket.drain(0..overflow) {
+                    self.total_ciphertext_bytes = self
+                        .total_ciphertext_bytes
+                        .saturating_sub(dropped.envelope.ciphertext.len());
+                    dropped_overflow.push(dropped);
+                }
+            }
+        }
+        if !dropped_overflow.is_empty() {
+            self.flush_state_before_deletions();
+            if let Some(ref r) = self.storage_dir {
+                for dropped in &dropped_overflow {
+                    remove_stored_file(r, dropped);
                 }
             }
         }
@@ -813,36 +882,51 @@ impl MailboxStore {
     }
 
     fn query_legacy(&mut self, tag: &[u8; 32], since_ms: u64, now_ms: u64) -> Vec<RelayEnvelope> {
-        let root = self.storage_dir.clone();
-        let Some(bucket) = self.buckets.get_mut(tag) else {
-            return Vec::new();
-        };
-        let mut freed = 0usize;
-        bucket.retain(|item| {
-            let alive = item.expires_at_ms > now_ms;
-            if !alive {
-                freed = freed.saturating_add(item.envelope.ciphertext.len());
-                if let Some(ref r) = root {
-                    remove_stored_file(r, item);
+        let mut expired: Vec<StoredEnvelope> = Vec::new();
+        let mut emptied = false;
+        let res = {
+            let Some(bucket) = self.buckets.get_mut(tag) else {
+                return Vec::new();
+            };
+            let mut freed = 0usize;
+            let mut kept = Vec::with_capacity(bucket.len());
+            for item in bucket.drain(..) {
+                if item.expires_at_ms > now_ms {
+                    kept.push(item);
+                } else {
+                    freed = freed.saturating_add(item.envelope.ciphertext.len());
+                    expired.push(item);
                 }
             }
-            alive
-        });
-        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
-        let mut res: Vec<RelayEnvelope> = bucket
-            .iter()
-            .filter(|e| e.envelope.created_at_ms >= since_ms)
-            .map(|e| e.envelope.clone())
-            .collect();
-        res.sort_by(|a, b| {
-            a.created_at_ms
-                .cmp(&b.created_at_ms)
-                .then_with(|| a.envelope_id.cmp(&b.envelope_id))
-        });
-        if bucket.is_empty() {
+            *bucket = kept;
+            self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
+            let mut res: Vec<RelayEnvelope> = bucket
+                .iter()
+                .filter(|e| e.envelope.created_at_ms >= since_ms)
+                .map(|e| e.envelope.clone())
+                .collect();
+            res.sort_by(|a, b| {
+                a.created_at_ms
+                    .cmp(&b.created_at_ms)
+                    .then_with(|| a.envelope_id.cmp(&b.envelope_id))
+            });
+            if bucket.is_empty() {
+                emptied = true;
+            }
+            res
+        };
+        if emptied {
             self.buckets.remove(tag);
-            if let Some(ref r) = root {
-                cleanup_empty_tag_dir(r, tag);
+        }
+        if !expired.is_empty() {
+            self.flush_state_before_deletions();
+            if let Some(ref r) = self.storage_dir {
+                for item in &expired {
+                    remove_stored_file(r, item);
+                }
+                if emptied {
+                    cleanup_empty_tag_dir(r, tag);
+                }
             }
         }
         res
@@ -855,67 +939,90 @@ impl MailboxStore {
         limit: usize,
         now_ms: u64,
     ) -> Vec<MailboxEntry> {
-        let root = self.storage_dir.clone();
-        let Some(bucket) = self.buckets.get_mut(tag) else {
-            return Vec::new();
-        };
-        let mut freed = 0usize;
-        bucket.retain(|item| {
-            let alive = item.expires_at_ms > now_ms;
-            if !alive {
-                freed = freed.saturating_add(item.envelope.ciphertext.len());
-                if let Some(ref r) = root {
-                    remove_stored_file(r, item);
+        let mut expired: Vec<StoredEnvelope> = Vec::new();
+        let mut emptied = false;
+        let res = {
+            let Some(bucket) = self.buckets.get_mut(tag) else {
+                return Vec::new();
+            };
+            let mut freed = 0usize;
+            let mut kept = Vec::with_capacity(bucket.len());
+            for item in bucket.drain(..) {
+                if item.expires_at_ms > now_ms {
+                    kept.push(item);
+                } else {
+                    freed = freed.saturating_add(item.envelope.ciphertext.len());
+                    expired.push(item);
                 }
             }
-            alive
-        });
-        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
-        let res: Vec<MailboxEntry> = bucket
-            .iter()
-            .filter(|item| item.sequence > after_seq)
-            .take(limit)
-            .map(|item| MailboxEntry {
-                sequence: item.sequence,
-                envelope: item.envelope.clone(),
-            })
-            .collect();
-        if bucket.is_empty() {
+            *bucket = kept;
+            self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
+            let res: Vec<MailboxEntry> = bucket
+                .iter()
+                .filter(|item| item.sequence > after_seq)
+                .take(limit)
+                .map(|item| MailboxEntry {
+                    sequence: item.sequence,
+                    envelope: item.envelope.clone(),
+                })
+                .collect();
+            if bucket.is_empty() {
+                emptied = true;
+            }
+            res
+        };
+        if emptied {
             self.buckets.remove(tag);
-            if let Some(ref r) = root {
-                cleanup_empty_tag_dir(r, tag);
+        }
+        if !expired.is_empty() {
+            self.flush_state_before_deletions();
+            if let Some(ref r) = self.storage_dir {
+                for item in &expired {
+                    remove_stored_file(r, item);
+                }
+                if emptied {
+                    cleanup_empty_tag_dir(r, tag);
+                }
             }
         }
         res
     }
 
     fn evict_expired(&mut self, now_ms: u64) -> usize {
-        let root = self.storage_dir.clone();
-        let mut removed = 0usize;
+        let mut expired: Vec<StoredEnvelope> = Vec::new();
+        let mut emptied_tags: Vec<[u8; 32]> = Vec::new();
         let mut freed = 0usize;
         self.buckets.retain(|tag, bucket| {
-            let before = bucket.len();
-            bucket.retain(|item| {
-                let alive = item.expires_at_ms > now_ms;
-                if !alive {
+            let mut kept = Vec::with_capacity(bucket.len());
+            for item in bucket.drain(..) {
+                if item.expires_at_ms > now_ms {
+                    kept.push(item);
+                } else {
                     freed = freed.saturating_add(item.envelope.ciphertext.len());
-                    if let Some(ref r) = root {
-                        remove_stored_file(r, item);
-                    }
+                    expired.push(item);
                 }
-                alive
-            });
-            removed += before - bucket.len();
+            }
+            *bucket = kept;
             if bucket.is_empty() {
-                if let Some(ref r) = root {
-                    cleanup_empty_tag_dir(r, tag);
-                }
+                emptied_tags.push(*tag);
                 false
             } else {
                 true
             }
         });
         self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
+        let removed = expired.len();
+        if removed > 0 {
+            self.flush_state_before_deletions();
+            if let Some(ref r) = self.storage_dir {
+                for item in &expired {
+                    remove_stored_file(r, item);
+                }
+                for tag in &emptied_tags {
+                    cleanup_empty_tag_dir(r, tag);
+                }
+            }
+        }
         removed
     }
 }

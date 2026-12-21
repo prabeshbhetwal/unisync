@@ -358,6 +358,7 @@ struct OutgoingDispatchState {
     consent_tx: Option<oneshot::Sender<TeamConsentDecision>>,
     complete_tx: Option<oneshot::Sender<TeamCompleteAckResult>>,
     cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 struct TeamCompleteAckResult {
@@ -400,6 +401,7 @@ pub(super) struct TeamRuntime {
     discovered_team_rooms: RwLock<HashMap<TeamCircleId, DiscoveredTeamRoom>>,
     pending_incoming_offers: Mutex<HashMap<DispatchId, PendingIncomingTeamOffer>>,
     outgoing_dispatches: Mutex<HashMap<DispatchId, OutgoingDispatchState>>,
+    inflight_outgoing_dispatches: Mutex<HashSet<DispatchId>>,
     batch_receipts: Mutex<HashMap<BatchId, TeamDispatchBatchReceipt>>,
     incoming_collectors: Mutex<HashMap<DispatchId, IncomingDispatchCollector>>,
     team_mdns: Mutex<Option<TeamMdnsDiscovery>>,
@@ -465,6 +467,7 @@ impl TeamRuntime {
             discovered_team_rooms: RwLock::new(HashMap::new()),
             pending_incoming_offers: Mutex::new(HashMap::new()),
             outgoing_dispatches: Mutex::new(HashMap::new()),
+            inflight_outgoing_dispatches: Mutex::new(HashSet::new()),
             batch_receipts: Mutex::new(HashMap::new()),
             incoming_collectors: Mutex::new(HashMap::new()),
             team_mdns: Mutex::new(None),
@@ -2370,15 +2373,11 @@ impl UniSyncEngine {
             }
         }
 
-        // Broadcast signed revocation epoch + hash-bound rotated key grant to remaining active members.
+        // Broadcast signed revocation epoch + hash-bound rotated key grant concurrently to remaining active members.
         let ep_msg = TeamWireMessage::TeamEpochUpdate(outcome.epoch);
         let grant_msg = TeamWireMessage::TeamKeyGrant(outcome.key_grant);
-        for peer_id in remaining_devices {
-            self.send_team_message_to_peer(peer_id, team_circle_id, &ep_msg)
-                .await;
-            self.send_team_message_to_peer(peer_id, team_circle_id, &grant_msg)
-                .await;
-        }
+        self.broadcast_team_messages(remaining_devices, team_circle_id, vec![ep_msg, grant_msg])
+            .await;
 
         self.refresh_team_mdns_advertisement();
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
@@ -2429,10 +2428,8 @@ impl UniSyncEngine {
 
         if let Some(ep) = signed_epoch {
             let msg = TeamWireMessage::TeamEpochUpdate(ep);
-            for peer_id in peers_to_notify {
-                self.send_team_message_to_peer(peer_id, team_circle_id, &msg)
-                    .await;
-            }
+            self.broadcast_team_messages(peers_to_notify, team_circle_id, vec![msg])
+                .await;
         }
 
         // Wipe local team secret key, active member roster, outbox & unpromoted Team Inbox items.
@@ -2802,6 +2799,7 @@ impl UniSyncEngine {
                             consent_tx: None,
                             complete_tx: None,
                             cancel_flag: Arc::new(AtomicBool::new(false)),
+                            cancel_notify: Arc::new(Notify::new()),
                         },
                     );
 
@@ -2869,6 +2867,7 @@ impl UniSyncEngine {
             .retain(|_, state| {
                 if state.team_circle_id == team {
                     state.cancel_flag.store(true, Ordering::Release);
+                    state.cancel_notify.notify_waiters();
                     return false;
                 }
                 true
@@ -2910,6 +2909,7 @@ impl UniSyncEngine {
         out.retain(|&id, st| {
             if self.outgoing_finished(id) {
                 st.cancel_flag.store(true, Ordering::Release);
+                st.cancel_notify.notify_waiters();
                 return false;
             }
             true
@@ -2917,6 +2917,26 @@ impl UniSyncEngine {
     }
 
     async fn run_outgoing_team_dispatch(self: &Arc<Self>, dispatch_id: DispatchId) {
+        {
+            let mut inflight = self
+                .team_runtime
+                .inflight_outgoing_dispatches
+                .lock()
+                .expect("inflight dispatches lock");
+            if !inflight.insert(dispatch_id) {
+                return;
+            }
+        }
+        struct InflightGuard<'a>(&'a TeamRuntime, DispatchId);
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut set) = self.0.inflight_outgoing_dispatches.lock() {
+                    set.remove(&self.1);
+                }
+            }
+        }
+        let _inflight = InflightGuard(&self.team_runtime, dispatch_id);
+
         self.try_outgoing_team_dispatch(dispatch_id).await;
         if self.outgoing_finished(dispatch_id) {
             let mut out = self
@@ -2926,6 +2946,7 @@ impl UniSyncEngine {
                 .expect("outgoing dispatches lock");
             if let Some(st) = out.remove(&dispatch_id) {
                 st.cancel_flag.store(true, Ordering::Release);
+                st.cancel_notify.notify_waiters();
             }
         }
     }
@@ -2967,7 +2988,7 @@ impl UniSyncEngine {
         }
 
         // Ensure /unisync/team/1 connection strictly keyed by (recipient_device_id, team_circle_id).
-        let conn = match self
+        let mut conn = match self
             .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
             .await
         {
@@ -2982,7 +3003,7 @@ impl UniSyncEngine {
 
         let (consent_tx, consent_rx) = oneshot::channel();
         let (complete_tx, complete_rx) = oneshot::channel();
-        let cancel_flag = {
+        let (cancel_flag, cancel_notify) = {
             let mut out = self
                 .team_runtime
                 .outgoing_dispatches
@@ -3003,7 +3024,7 @@ impl UniSyncEngine {
                 }
                 st.consent_tx = Some(consent_tx);
                 st.complete_tx = Some(complete_tx);
-                st.cancel_flag.clone()
+                (st.cancel_flag.clone(), st.cancel_notify.clone())
             } else {
                 // Rehydrate from storage if recovered from offline queue
                 let mut source_records = HashMap::new();
@@ -3038,6 +3059,7 @@ impl UniSyncEngine {
                     return;
                 }
                 let flag = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(Notify::new());
                 out.insert(
                     dispatch_id,
                     OutgoingDispatchState {
@@ -3051,9 +3073,10 @@ impl UniSyncEngine {
                         consent_tx: Some(consent_tx),
                         complete_tx: Some(complete_tx),
                         cancel_flag: flag.clone(),
+                        cancel_notify: notify.clone(),
                     },
                 );
-                flag
+                (flag, notify)
             }
         };
 
@@ -3062,6 +3085,7 @@ impl UniSyncEngine {
         }
 
         // Step 1 & 2: Send manifest-only TeamDispatchOffer and await TeamDispatchOfferAck.
+        // If a cached link went half-open right before dispatch, evict it and redial once.
         let offer = TeamWireMessage::TeamDispatchOffer {
             team_circle_id: row.team_circle_id,
             dispatch_id,
@@ -3076,43 +3100,69 @@ impl UniSyncEngine {
             created_at_ms: row.created_at_ms,
         };
 
-        let ack_res = timeout(TEAM_HANDSHAKE_TIMEOUT, async {
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string()))?;
-            write_team_wire_message(&mut send, &offer).await?;
-            let _ = send.finish();
-            read_team_wire_message(&mut recv).await
-        })
-        .await;
+        let mut offer_acked = false;
+        for attempt in 0..2 {
+            let ack_res = timeout(TEAM_HANDSHAKE_TIMEOUT, async {
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
+                let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+                write_team_wire_message(&mut send, &offer).await?;
+                let _ = send.finish();
+                read_team_wire_message(&mut recv).await
+            })
+            .await;
 
-        match ack_res {
-            Ok(Ok(Some(TeamWireMessage::TeamDispatchOfferAck { dispatch_id: id, .. })))
-                if id == dispatch_id =>
-            {
-                if cancel_flag.load(Ordering::Acquire) || !matches!(
-                    self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::AwaitingConsent, None),
-                    Ok(true)
-                ) {
+            match ack_res {
+                Ok(Ok(Some(TeamWireMessage::TeamDispatchOfferAck { dispatch_id: id, .. })))
+                    if id == dispatch_id =>
+                {
+                    if cancel_flag.load(Ordering::Acquire) || !matches!(
+                        self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::AwaitingConsent, None),
+                        Ok(true)
+                    ) {
+                        return;
+                    }
+                    offer_acked = true;
+                    break;
+                }
+                Ok(Ok(Some(TeamWireMessage::TeamDispatchCancel {
+                    dispatch_id: id, ..
+                }))) if id == dispatch_id => {
+                    self.fail_outgoing_dispatch(
+                        dispatch_id,
+                        "Peer could not resume this offer. Review and retry.",
+                    );
                     return;
                 }
+                _ => {
+                    self.evict_team_link(
+                        row.recipient_device_id,
+                        row.team_circle_id,
+                        conn.stable_id(),
+                    )
+                    .await;
+                    if attempt == 0 && !cancel_flag.load(Ordering::Acquire) {
+                        if let Ok(fresh) = self
+                            .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
+                            .await
+                        {
+                            conn = fresh;
+                            continue;
+                        }
+                    }
+                    break;
+                }
             }
-            Ok(Ok(Some(TeamWireMessage::TeamDispatchCancel {
-                dispatch_id: id, ..
-            }))) if id == dispatch_id => {
-                self.fail_outgoing_dispatch(
-                    dispatch_id,
-                    "Peer could not resume this offer. Review and retry.",
-                );
-                return;
-            }
-            _ => {
-                let _ = self.transition_team_dispatch(
-                    dispatch_id, TeamDispatchStatus::QueuedOffline, Some("peer did not acknowledge offer"),
-                );
-                return;
-            }
+        }
+        if !offer_acked {
+            let _ = self.transition_team_dispatch(
+                dispatch_id,
+                TeamDispatchStatus::QueuedOffline,
+                Some("peer did not acknowledge offer"),
+            );
+            return;
         }
 
         // Step 3: Await recipient's TeamDispatchResponse (AcceptAll / AcceptSubset / Declined).
@@ -3242,6 +3292,7 @@ impl UniSyncEngine {
                 .open_bi()
                 .await
                 .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
             write_team_wire_message(&mut send, &inline_msg).await?;
             let _ = send.finish();
             // Wait for recipient to consume inline batch before opening blob streams (zero race!).
@@ -3283,6 +3334,7 @@ impl UniSyncEngine {
                     item_index,
                     &slice,
                     &cancel_flag,
+                    &cancel_notify,
                 )
                 .await
             {
@@ -3353,10 +3405,12 @@ impl UniSyncEngine {
         item_index: u32,
         slice: &PlannedBlobSlice,
         cancel_flag: &AtomicBool,
+        cancel_notify: &Notify,
     ) -> Result<(), EngineError> {
-        let (mut send, mut recv) = conn
-            .open_bi()
+        const TEAM_BLOB_IO_TIMEOUT: Duration = Duration::from_secs(30);
+        let (mut send, mut recv) = timeout(TEAM_BLOB_IO_TIMEOUT, conn.open_bi())
             .await
+            .map_err(|_| NetworkError::Quic("team blob open_bi timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
 
         let open_msg = TeamWireMessage::TeamDispatchStreamOpen {
@@ -3367,7 +3421,11 @@ impl UniSyncEngine {
             start_offset: 0,
             expected_remaining_bytes: slice.size_bytes,
         };
-        write_team_wire_message(&mut send, &open_msg).await?;
+        timeout(TEAM_BLOB_IO_TIMEOUT, write_team_wire_message(&mut send, &open_msg))
+            .await
+            .map_err(|_| NetworkError::Quic("team blob header write timed out".into()))??;
+        // Deprioritize multi-MB bulk chunks below urgent Team offers/cancels/epochs.
+        let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_BULK);
 
         let store = self.blob_store.clone();
         let ref_paths = self.storage.local_ref_paths(&slice.blob_hash)?;
@@ -3400,31 +3458,46 @@ impl UniSyncEngine {
                 break;
             }
             hasher.update(&data);
-            send.write_all(&(data.len() as u32).to_be_bytes())
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string()))?;
-            send.write_all(&data)
-                .await
-                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            let write_fut = timeout(TEAM_BLOB_IO_TIMEOUT, async {
+                send.write_all(&(data.len() as u32).to_be_bytes())
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
+                send.write_all(&data)
+                    .await
+                    .map_err(|e| NetworkError::Quic(e.to_string()))
+            });
+            tokio::select! {
+                biased;
+                _ = crate::transfer::wait_cancelled(cancel_flag, Some(cancel_notify)) => {
+                    return Err(EngineError::State("dispatch cancelled".into()));
+                }
+                res = write_fut => {
+                    res.map_err(|_| NetworkError::Quic("team blob write timed out".into()))??;
+                }
+            }
             offset = offset.saturating_add(data.len() as u64);
         }
 
         // Terminator 0u32 followed by BLAKE3 verification frame.
-        send.write_all(&0u32.to_be_bytes())
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
         let computed = *hasher.finalize().as_bytes();
-        write_team_wire_message(
-            &mut send,
-            &TeamWireMessage::TeamDispatchStreamComplete {
-                dispatch_id,
-                item_index,
-                file_index: slice.file_index,
-                blake3_hash: computed,
-                full_blob_hash: true,
-            },
-        )
-        .await?;
+        timeout(TEAM_BLOB_IO_TIMEOUT, async {
+            send.write_all(&0u32.to_be_bytes())
+                .await
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            write_team_wire_message(
+                &mut send,
+                &TeamWireMessage::TeamDispatchStreamComplete {
+                    dispatch_id,
+                    item_index,
+                    file_index: slice.file_index,
+                    blake3_hash: computed,
+                    full_blob_hash: true,
+                },
+            )
+            .await
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("team blob finish timed out".into()))??;
         let _ = send.finish();
         let _ = timeout(Duration::from_secs(10), recv.read_to_end(64)).await;
         Ok(())
@@ -3489,6 +3562,7 @@ impl UniSyncEngine {
                 .expect("outgoing dispatches lock");
             if let Some(st) = out.remove(&dispatch_id) {
                 st.cancel_flag.store(true, Ordering::Release);
+                st.cancel_notify.notify_waiters();
                 Some((st.recipient_device_id, st.team_circle_id))
             } else {
                 None
@@ -4260,16 +4334,34 @@ impl UniSyncEngine {
         };
         {
             let mut links = self.team_runtime.team_links.write().await;
-            links.insert((peer_id, team_circle_id), link);
+            if let Some(prev) = links.insert((peer_id, team_circle_id), link) {
+                if prev.conn.stable_id() != conn.stable_id()
+                    && !prev.is_closed()
+                    && prev.established_at.elapsed() >= Duration::from_secs(2)
+                {
+                    prev.conn.close(0u32.into(), b"superseded team link");
+                }
+            }
         }
         let _ = self.touch_team_member_last_seen(team_circle_id, peer_id, now_unix_ms());
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
 
         // Spawn reader loop strictly bound to `(peer_id, team_circle_id)` and `TeamWireMessage` ONLY.
+        // Separate control and bulk blob slots so multi-MB Team blob transfers never starve
+        // incoming Team offers, responses, cancels, or epoch updates.
         let eng = self.clone();
         let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
+            let control_slots = Arc::new(tokio::sync::Semaphore::new(128));
+            let blob_slots = Arc::new(tokio::sync::Semaphore::new(16));
             loop {
+                let permit = tokio::select! {
+                    _ = stop.recv() => break,
+                    p = control_slots.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
                     _ = stop.recv() => break,
                     bi = conn.accept_bi() => {
@@ -4286,9 +4378,19 @@ impl UniSyncEngine {
                             break;
                         }
                         let eng2 = eng.clone();
+                        let blob_slots = blob_slots.clone();
+                        let stream_conn = conn.clone();
                         tokio::spawn(async move {
-                            eng2.handle_team_bidi_stream(peer_id, team_circle_id, send, recv)
-                                .await;
+                            eng2.handle_team_bidi_stream(
+                                peer_id,
+                                team_circle_id,
+                                stream_conn,
+                                send,
+                                recv,
+                                permit,
+                                blob_slots,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -4351,6 +4453,78 @@ impl UniSyncEngine {
         }
     }
 
+    /// Periodically retries all unexpired `QueuedOffline` outgoing Team dispatches so
+    /// transient link drops recover automatically even when mDNS is disabled.
+    pub(super) async fn flush_all_queued_team_dispatches(self: &Arc<Self>) {
+        if self.connectivity.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let now = now_unix_ms();
+        let Ok(queued) = self.storage.list_all_queued_offline_dispatches(now) else {
+            return;
+        };
+        if queued.is_empty() {
+            return;
+        }
+        let active_circles: HashSet<TeamCircleId> = self
+            .team_circles
+            .read()
+            .expect("team_circles lock")
+            .circle_ids()
+            .into_iter()
+            .collect();
+        for row in queued {
+            if !active_circles.contains(&row.team_circle_id) {
+                continue;
+            }
+            let eng = self.clone();
+            let did = row.dispatch_id;
+            tokio::spawn(async move {
+                eng.run_outgoing_team_dispatch(did).await;
+            });
+        }
+    }
+
+    async fn evict_team_link(
+        &self,
+        peer_id: DeviceId,
+        team_circle_id: TeamCircleId,
+        stable_id: usize,
+    ) {
+        let mut links = self.team_runtime.team_links.write().await;
+        if links
+            .get(&(peer_id, team_circle_id))
+            .is_some_and(|l| l.conn.stable_id() == stable_id)
+        {
+            if let Some(removed) = links.remove(&(peer_id, team_circle_id)) {
+                removed.conn.close(0u32.into(), b"stale team link evicted");
+            }
+        }
+    }
+
+    async fn broadcast_team_messages(
+        self: &Arc<Self>,
+        peers: Vec<DeviceId>,
+        team_circle_id: TeamCircleId,
+        msgs: Vec<TeamWireMessage>,
+    ) {
+        if peers.is_empty() || msgs.is_empty() {
+            return;
+        }
+        let mut fanout = tokio::task::JoinSet::new();
+        for peer_id in peers {
+            let eng = self.clone();
+            let msgs = msgs.clone();
+            fanout.spawn(async move {
+                for msg in &msgs {
+                    eng.send_team_message_to_peer(peer_id, team_circle_id, msg)
+                        .await;
+                }
+            });
+        }
+        while fanout.join_next().await.is_some() {}
+    }
+
     async fn send_team_message_to_peer(
         &self,
         peer_id: DeviceId,
@@ -4366,7 +4540,10 @@ impl UniSyncEngine {
             .filter(|l| !l.is_closed())
             .map(|l| l.conn.clone());
         if let Some(conn) = conn {
-            let _ = send_team_message_on_conn(&conn, msg).await;
+            if send_team_message_on_conn(&conn, msg).await.is_err() && conn.close_reason().is_some() {
+                self.evict_team_link(peer_id, team_circle_id, conn.stable_id())
+                    .await;
+            }
         }
     }
 
@@ -4374,6 +4551,16 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         peer_id: DeviceId,
         team_circle_id: TeamCircleId,
+    ) {
+        self.request_team_epoch_sync_on(peer_id, team_circle_id, None)
+            .await;
+    }
+
+    async fn request_team_epoch_sync_on(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        team_circle_id: TeamCircleId,
+        fallback_conn: Option<quinn::Connection>,
     ) {
         let req = {
             let reg = self.team_circles.read().expect("team_circles lock");
@@ -4390,7 +4577,7 @@ impl UniSyncEngine {
                 key_epoch_hash: mgr.snapshot().key_epoch_hash,
             }
         };
-        let conn = self
+        let cached = self
             .team_runtime
             .team_links
             .read()
@@ -4398,10 +4585,15 @@ impl UniSyncEngine {
             .get(&(peer_id, team_circle_id))
             .filter(|l| !l.is_closed())
             .map(|l| l.conn.clone());
-        let Some(conn) = conn else {
-            return;
+        let conn = match cached.or_else(|| fallback_conn.filter(|c| c.close_reason().is_none())) {
+            Some(c) => c,
+            None => match self.ensure_team_connected(peer_id, team_circle_id).await {
+                Ok(c) => c,
+                Err(_) => return,
+            },
         };
         if let Ok(Ok((mut send, mut recv))) = timeout(TEAM_HANDSHAKE_TIMEOUT, conn.open_bi()).await {
+            let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
             if write_team_wire_message(&mut send, &req).await.is_ok() {
                 let _ = send.finish();
                 if let Ok(Ok(Some(TeamWireMessage::TeamEpochSyncResponse {
@@ -4425,16 +4617,53 @@ impl UniSyncEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_team_bidi_stream(
         self: &Arc<Self>,
         from_peer: DeviceId,
         team_circle_id: TeamCircleId,
+        conn: quinn::Connection,
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
+        control_permit: tokio::sync::OwnedSemaphorePermit,
+        blob_slots: Arc<tokio::sync::Semaphore>,
     ) {
-        let Ok(Some(msg)) = read_team_wire_message(&mut recv).await else {
+        let Ok(Ok(Some(msg))) =
+            timeout(Duration::from_secs(20), read_team_wire_message(&mut recv)).await
+        else {
             return;
         };
+        if let TeamWireMessage::TeamDispatchStreamOpen {
+            dispatch_id,
+            item_index,
+            file_index,
+            blob_hash,
+            start_offset,
+            expected_remaining_bytes,
+        } = msg
+        {
+            // Release the control-plane slot immediately so multi-MB Team blob transfers
+            // never starve incoming Team offers, responses, cancels, or epoch updates.
+            drop(control_permit);
+            let Ok(_blob_permit) = blob_slots.acquire_owned().await else {
+                return;
+            };
+            self.handle_incoming_team_blob_stream(
+                from_peer,
+                team_circle_id,
+                dispatch_id,
+                item_index,
+                file_index,
+                blob_hash,
+                start_offset,
+                expected_remaining_bytes,
+                send,
+                recv,
+            )
+            .await;
+            return;
+        }
+        let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
         match msg {
             TeamWireMessage::TeamHeartbeat { .. } => {
                 let _ = self.touch_team_member_last_seen(team_circle_id, from_peer, now_unix_ms());
@@ -4487,13 +4716,26 @@ impl UniSyncEngine {
                             && (local_hash != announced_hash || !mgr.is_key_current())
                     });
                 if needs_sync {
-                    self.request_team_epoch_sync(from_peer, team_circle_id).await;
+                    self.request_team_epoch_sync_on(from_peer, team_circle_id, Some(conn))
+                        .await;
                 }
             }
             TeamWireMessage::TeamKeyGrant(grant) if grant.team_circle_id == team_circle_id => {
                 self.apply_remote_team_epochs(team_circle_id, false, Vec::new(), Some(grant))
                     .await;
                 let _ = send.finish();
+                // If a rotated key grant arrived before we observed the corresponding epoch,
+                // immediately request full epoch + key sync over this live connection.
+                let still_stale = self
+                    .team_circles
+                    .read()
+                    .expect("team_circles lock")
+                    .get(&team_circle_id)
+                    .is_some_and(|mgr| mgr.is_active_device(&from_peer) && !mgr.is_key_current());
+                if still_stale {
+                    self.request_team_epoch_sync_on(from_peer, team_circle_id, Some(conn))
+                        .await;
+                }
             }
             TeamWireMessage::TeamRevocationNotice {
                 team_circle_id: notice_tid,
@@ -4805,28 +5047,6 @@ impl UniSyncEngine {
                     self.finalize_incoming_team_dispatch(dispatch_id).await;
                 }
             }
-            TeamWireMessage::TeamDispatchStreamOpen {
-                dispatch_id,
-                item_index,
-                file_index,
-                blob_hash,
-                start_offset,
-                expected_remaining_bytes,
-            } => {
-                self.handle_incoming_team_blob_stream(
-                    from_peer,
-                    team_circle_id,
-                    dispatch_id,
-                    item_index,
-                    file_index,
-                    blob_hash,
-                    start_offset,
-                    expected_remaining_bytes,
-                    send,
-                    recv,
-                )
-                .await;
-            }
             TeamWireMessage::TeamDispatchCompleteAck {
                 dispatch_id,
                 verified_items,
@@ -4882,6 +5102,7 @@ impl UniSyncEngine {
                     .remove(&dispatch_id)
                 {
                     st.cancel_flag.store(true, Ordering::Release);
+                    st.cancel_notify.notify_waiters();
                 }
                 self.team_runtime
                     .pending_incoming_offers
@@ -4944,12 +5165,16 @@ impl UniSyncEngine {
             return;
         };
 
+        const TEAM_BLOB_READ_TIMEOUT: Duration = Duration::from_secs(30);
         let mut received = Vec::with_capacity(expected_remaining_bytes.min(1024 * 1024) as usize);
         let mut hasher = blake3::Hasher::new();
         let mut total_read = 0u64;
         loop {
             let mut len_buf = [0u8; 4];
-            if recv.read_exact(&mut len_buf).await.is_err() {
+            if !matches!(
+                timeout(TEAM_BLOB_READ_TIMEOUT, recv.read_exact(&mut len_buf)).await,
+                Ok(Ok(()))
+            ) {
                 let _ = send.finish();
                 return;
             }
@@ -4964,7 +5189,10 @@ impl UniSyncEngine {
                 return;
             }
             let mut chunk = vec![0u8; chunk_len];
-            if recv.read_exact(&mut chunk).await.is_err() {
+            if !matches!(
+                timeout(TEAM_BLOB_READ_TIMEOUT, recv.read_exact(&mut chunk)).await,
+                Ok(Ok(()))
+            ) {
                 let _ = send.finish();
                 return;
             }
@@ -4973,14 +5201,14 @@ impl UniSyncEngine {
             total_read = total_read.saturating_add(chunk_len as u64);
         }
 
-        let complete_msg = match read_team_wire_message(&mut recv).await {
-            Ok(Some(TeamWireMessage::TeamDispatchStreamComplete {
+        let complete_msg = match timeout(TEAM_BLOB_READ_TIMEOUT, read_team_wire_message(&mut recv)).await {
+            Ok(Ok(Some(TeamWireMessage::TeamDispatchStreamComplete {
                 dispatch_id: cid,
                 item_index: cidx,
                 file_index: cfidx,
                 blake3_hash,
                 ..
-            })) if cid == dispatch_id && cidx == item_index && cfidx == file_index => blake3_hash,
+            }))) if cid == dispatch_id && cidx == item_index && cfidx == file_index => blake3_hash,
             _ => {
                 let _ = send.finish();
                 return;
@@ -5427,10 +5655,8 @@ impl UniSyncEngine {
                 let _ = send.finish();
                 let _ = timeout(Duration::from_secs(2), send.stopped()).await;
                 let ep_msg = TeamWireMessage::TeamEpochUpdate(new_epoch);
-                for pid in other_peers {
-                    self.send_team_message_to_peer(pid, team_circle_id, &ep_msg)
-                        .await;
-                }
+                self.broadcast_team_messages(other_peers, team_circle_id, vec![ep_msg])
+                    .await;
                 self.refresh_team_mdns_advertisement();
                 let _ = self.events.send(EngineEvent::TeamCirclesChanged);
             }
@@ -5747,10 +5973,8 @@ impl UniSyncEngine {
                     for key in &keys { limiter.record_success(key); }
                 }
                 let ep_msg = TeamWireMessage::TeamEpochUpdate(new_epoch);
-                for pid in others {
-                    self.send_team_message_to_peer(pid, team_circle_id, &ep_msg)
-                        .await;
-                }
+                self.broadcast_team_messages(others, team_circle_id, vec![ep_msg])
+                    .await;
                 self.refresh_team_mdns_advertisement();
                 let _ = self.events.send(EngineEvent::TeamCirclesChanged);
             }
@@ -5788,13 +6012,23 @@ async fn send_team_message_on_conn(
     conn: &quinn::Connection,
     msg: &TeamWireMessage,
 ) -> Result<(), NetworkError> {
-    let (mut send, _recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| NetworkError::Quic(e.to_string()))?;
-    write_team_wire_message(&mut send, msg).await?;
-    let _ = send.finish();
-    Ok(())
+    const TEAM_CTRL_IO_TIMEOUT: Duration = Duration::from_secs(10);
+    timeout(TEAM_CTRL_IO_TIMEOUT, async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+        write_team_wire_message(&mut send, msg).await?;
+        let _ = send.finish();
+        // Await peer stream completion (`send.finish()` after processing) so:
+        // 1. Revocation / Leave / Dissolve notices are durably applied before `conn.close()`.
+        // 2. Sequential `TeamEpochUpdate` -> `TeamKeyGrant` sends never reorder across streams.
+        let _ = recv.read_to_end(64).await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| NetworkError::Quic("team control message timed out".into()))?
 }
 
 #[tokio::test]

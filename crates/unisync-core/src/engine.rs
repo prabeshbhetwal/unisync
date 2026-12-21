@@ -241,6 +241,88 @@ pub enum EngineEvent {
     SpacesChanged(SpacesState),
 }
 
+impl EngineEvent {
+    /// Returns `true` for high-priority user-facing arrival and lifecycle events that must
+    /// never be silently dropped by broadcast ring overflow during heavy background bursts.
+    pub fn is_urgent(&self) -> bool {
+        match self {
+            Self::OtpReceived { .. }
+            | Self::TeamOfferArrived(_)
+            | Self::RemotePasteReceived(_)
+            | Self::PairingCompleted { .. }
+            | Self::NearbyPairingChanged
+            | Self::TeamNearbyJoinChanged
+            | Self::TeamInboxChanged
+            | Self::TeamCirclesChanged
+            | Self::CircleUpdated { .. }
+            | Self::PeerConnected { .. }
+            | Self::PeerDisconnected { .. }
+            | Self::ItemExpired { is_otp: true, .. } => true,
+            Self::FileTransferUpdated(snap) => {
+                snap.status == TransferStatus::Offered || snap.is_terminal()
+            }
+            Self::TeamReceiptUpdated(batch) => batch.device_receipts.iter().any(|d| {
+                matches!(
+                    d.status,
+                    crate::team_storage::TeamDispatchStatus::AcceptedVerified
+                        | crate::team_storage::TeamDispatchStatus::Declined
+                        | crate::team_storage::TeamDispatchStatus::Cancelled
+                        | crate::team_storage::TeamDispatchStatus::Failed
+                        | crate::team_storage::TeamDispatchStatus::Expired
+                )
+            }),
+            Self::LocalPasteCaptured(_)
+            | Self::RemoteHistoryUpdated(_)
+            | Self::ClipboardDeliveryChanged(_)
+            | Self::ItemMutated(_)
+            | Self::PeerDiscovered(_)
+            | Self::PeerDiscoveryChanged
+            | Self::ClipboardDownloadPolicyChanged
+            | Self::ClipboardDownloadAvailabilityChanged(_)
+            | Self::ItemExpired { is_otp: false, .. }
+            | Self::SpacesChanged(_) => false,
+        }
+    }
+}
+
+/// Dual-lane event bus pairing a high-capacity broadcast channel for all subscribers with a
+/// lossless unbounded urgent-arrival lane so OTPs, Team offers, Direct File offers, and live
+/// Personal Clips can NEVER be lost to `RecvError::Lagged` under heavy background bursts.
+struct EngineEventBus {
+    broadcast: broadcast::Sender<EngineEvent>,
+    urgent: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<EngineEvent>>>,
+}
+
+impl EngineEventBus {
+    fn new(capacity: usize) -> Self {
+        let (broadcast, _) = broadcast::channel(capacity);
+        Self {
+            broadcast,
+            urgent: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.broadcast.subscribe()
+    }
+
+    fn subscribe_urgent(&self) -> tokio::sync::mpsc::UnboundedReceiver<EngineEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut subs = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|s| !s.is_closed());
+        subs.push(tx);
+        rx
+    }
+
+    fn send(&self, event: EngineEvent) -> usize {
+        if event.is_urgent() {
+            let mut subs = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|tx| tx.send(event.clone()).is_ok());
+        }
+        self.broadcast.send(event).unwrap_or(0)
+    }
+}
+
 /// Default rotating lifetime for an active 6-digit pairing PIN (seconds).
 pub const DEFAULT_PIN_PAIRING_TTL_SECS: u64 = 30;
 /// Default lifetime for an explicit QR pairing offer (seconds).
@@ -521,7 +603,7 @@ pub struct UniSyncEngine {
     materialized_clipboard: Mutex<MaterializedClipboardGuard>,
     otp_config: RwLock<OtpConfig>,
     imap_watcher: Mutex<Option<ImapOtpWatcherHandle>>,
-    events: broadcast::Sender<EngineEvent>,
+    events: EngineEventBus,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -701,7 +783,7 @@ impl UniSyncEngine {
             .as_ref()
             .map(|u| RelayClient::new(u.clone(), config.relay_token.clone()));
 
-        let (events, _) = broadcast::channel(2048);
+        let events = EngineEventBus::new(8192);
         let (shutdown_tx, _) = broadcast::channel(8);
 
         let journal = crate::storage::transfers::TransferJournal::new(
@@ -806,6 +888,7 @@ impl UniSyncEngine {
                         _ = stop.recv() => break,
                         _ = task_tick.tick() => {
                             let _ = eng.process_due_tasks().await;
+                            eng.flush_all_queued_team_dispatches().await;
                         }
                         _ = gc_tick.tick() => {
                             let gc_eng = eng.clone();
@@ -916,6 +999,13 @@ impl UniSyncEngine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events.subscribe()
+    }
+
+    /// Subscribes to a lossless, lag-free urgent arrival channel that guarantees delivery of
+    /// incoming OTPs, Team Offers, Direct File Offers/Completions, Personal Clips, Pairing,
+    /// Circle, and Peer lifecycle events even if a high-volume burst overflows the main broadcast ring.
+    pub fn subscribe_urgent(&self) -> tokio::sync::mpsc::UnboundedReceiver<EngineEvent> {
+        self.events.subscribe_urgent()
     }
 
     pub fn storage(&self) -> &Storage {
@@ -3125,7 +3215,12 @@ impl UniSyncEngine {
         expected_size: u64,
         preferred_peer: Option<DeviceId>,
     ) -> Result<Vec<u8>, EngineError> {
-        if let Some(bytes) = self.read_local_blob(blob_hash, expected_size)? {
+        let eng_local = Arc::clone(self);
+        if let Some(bytes) =
+            tokio::task::spawn_blocking(move || eng_local.read_local_blob(blob_hash, expected_size))
+                .await
+                .map_err(|e| EngineError::State(e.to_string()))??
+        {
             return Ok(bytes);
         }
 
@@ -3145,9 +3240,12 @@ impl UniSyncEngine {
                 .await
             {
                 Ok(bytes) => {
-                    // Cache encrypted locally if under ref_threshold
+                    // Cache encrypted locally if under ref_threshold (offloaded off async worker).
                     if (bytes.len() as u64) <= self.blob_store.ref_threshold() {
-                        let _ = self.blob_store.put_bytes(&bytes);
+                        let store = self.blob_store.clone();
+                        let bytes_for_cache = bytes.clone();
+                        let _ = tokio::task::spawn_blocking(move || store.put_bytes(&bytes_for_cache))
+                            .await;
                     }
                     return Ok(bytes);
                 }
@@ -3387,20 +3485,35 @@ impl UniSyncEngine {
         expected_size: u64,
         dest: &Path,
     ) -> Result<PathBuf, EngineError> {
-        let mut assembler = FileChunkAssembler::new(blob_hash, expected_size, dest)?;
+        let dest_owned = dest.to_path_buf();
+        let mut assembler = tokio::task::spawn_blocking(move || {
+            FileChunkAssembler::new(blob_hash, expected_size, &dest_owned)
+        })
+        .await
+        .map_err(|e| EngineError::State(e.to_string()))??;
         let mut offset = 0u64;
 
         loop {
             let (data, eof) = self
                 .read_blob_chunk(link, item_id, blob_hash, offset, expected_size)
                 .await?;
-            assembler.push_chunk(offset, &data)?;
-            offset += data.len() as u64;
+            let chunk_len = data.len() as u64;
+            let chunk_offset = offset;
+            assembler = tokio::task::spawn_blocking(move || -> Result<FileChunkAssembler, BlobError> {
+                assembler.push_chunk(chunk_offset, &data)?;
+                Ok(assembler)
+            })
+            .await
+            .map_err(|e| EngineError::State(e.to_string()))??;
+            offset += chunk_len;
             if eof {
                 break;
             }
         }
-        Ok(assembler.finalize_and_verify()?)
+        let path = tokio::task::spawn_blocking(move || assembler.finalize_and_verify())
+            .await
+            .map_err(|e| EngineError::State(e.to_string()))??;
+        Ok(path)
     }
 
     // -------------------------------------------------------------------------
@@ -3487,6 +3600,7 @@ impl UniSyncEngine {
                     .open_bi_on_link(&link)
                     .await
                     .map_err(|e| e.to_string())?;
+                send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
                 send.write_wire(&offer).await.map_err(|e| e.to_string())?;
                 send.finish().await;
                 if let Some(WireMessage::FileTransferResponse {
@@ -3973,7 +4087,9 @@ impl UniSyncEngine {
                 let delay_ms = (250u64 << attempt.min(5)).min(5_000);
                 tokio::select! {
                     biased;
-                    _ = cancel_notify.notified() => break Err("transfer cancelled".into()),
+                    _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
+                        break Err("transfer cancelled".into());
+                    }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                 }
             };
@@ -4049,35 +4165,43 @@ impl UniSyncEngine {
             .ok_or_else(|| EngineError::State("not an incoming offer".into()))?;
         let _guard = lock.lock().await;
         let save_dir = save_dir_override.unwrap_or_else(|| self.transfers.default_download_dir());
-        std::fs::create_dir_all(&save_dir)?;
-        let save_dir = std::fs::canonicalize(save_dir)?;
+        let (peer_id, updated) = {
+            let transfers = Arc::clone(&self.transfers);
+            tokio::task::spawn_blocking(move || -> Result<(DeviceId, TransferSnapshot), EngineError> {
+                std::fs::create_dir_all(&save_dir)?;
+                let save_dir = std::fs::canonicalize(save_dir)?;
 
-        let (peer_id, entries) = {
-            let snap = self
-                .transfers
-                .get_snapshot(transfer_id)
-                .ok_or_else(|| EngineError::State("transfer not found".into()))?;
-            if snap.direction != TransferDirection::Incoming {
-                return Err(EngineError::State("cannot accept an outgoing transfer".into()));
-            }
-            if snap.status != TransferStatus::Offered {
-                return Err(EngineError::State("offer already decided".into()));
-            }
-            (snap.peer_device_id, snap.entries)
+                let (peer_id, entries) = {
+                    let snap = transfers
+                        .get_snapshot(transfer_id)
+                        .ok_or_else(|| EngineError::State("transfer not found".into()))?;
+                    if snap.direction != TransferDirection::Incoming {
+                        return Err(EngineError::State(
+                            "cannot accept an outgoing transfer".into(),
+                        ));
+                    }
+                    if snap.status != TransferStatus::Offered {
+                        return Err(EngineError::State("offer already decided".into()));
+                    }
+                    (snap.peer_device_id, snap.entries)
+                };
+
+                // Pre-create any directory entries safely under `save_dir`
+                for entry in entries.iter().filter(|e| e.is_dir) {
+                    let dir = crate::transfer::checked_destination(&save_dir, &entry.relative_path)
+                        .map_err(EngineError::State)?;
+                    std::fs::create_dir_all(dir)?;
+                }
+
+                let decided = transfers
+                    .decide_incoming(transfer_id, Some(save_dir), None)
+                    .map_err(EngineError::State)?;
+                Ok((peer_id, decided))
+            })
+            .await
+            .map_err(|e| EngineError::State(e.to_string()))??
         };
-
-        // Pre-create any directory entries safely under `save_dir`
-        for entry in entries.iter().filter(|e| e.is_dir) {
-            let dir = crate::transfer::checked_destination(&save_dir, &entry.relative_path)
-                .map_err(EngineError::State)?;
-            std::fs::create_dir_all(dir)?;
-        }
-
-        let updated = self.resolve_transfer_snapshot(
-            self.transfers
-                .decide_incoming(transfer_id, Some(save_dir), None)
-                .map_err(EngineError::State)?,
-        );
+        let updated = self.resolve_transfer_snapshot(updated);
         self.emit_transfer_updated(updated.clone());
 
         self.send_to_peer(
@@ -4166,7 +4290,14 @@ impl UniSyncEngine {
             return;
         };
         let _guard = lock.lock().await;
-        if let Err(err) = self.transfers.reconcile_install(transfer_id) {
+        let reconcile_res = {
+            let transfers = Arc::clone(&self.transfers);
+            tokio::task::spawn_blocking(move || transfers.reconcile_install(transfer_id))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+        };
+        if let Err(err) = reconcile_res {
             nack_file(&mut send, transfer_id, file_index, err).await;
             return;
         }
@@ -4277,17 +4408,24 @@ impl UniSyncEngine {
         .await;
 
         let outcome = match recv_res {
-            Ok(digest) => match self
-                .transfers
-                .install_file(transfer_id, file_index, &part_path, digest)
-            {
-                Ok(updated) => Ok(updated),
-                Err(err) => {
-                    // `receive_file_part` succeeded, so the sender is awaiting our ACK/NACK!
-                    nack_file(&mut send, transfer_id, file_index, err.clone()).await;
-                    Err(err)
+            Ok(digest) => {
+                let transfers = Arc::clone(&self.transfers);
+                let part_owned = part_path.clone();
+                let installed = tokio::task::spawn_blocking(move || {
+                    transfers.install_file(transfer_id, file_index, &part_owned, digest)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                match installed {
+                    Ok(updated) => Ok(updated),
+                    Err(err) => {
+                        // `receive_file_part` succeeded, so the sender is awaiting our ACK/NACK!
+                        nack_file(&mut send, transfer_id, file_index, err.clone()).await;
+                        Err(err)
+                    }
                 }
-            },
+            }
             Err(err) => Err(err),
         };
 
@@ -4304,7 +4442,7 @@ impl UniSyncEngine {
                         .get_snapshot(transfer_id)
                         .is_some_and(|s| s.status == TransferStatus::Cancelled)
                 {
-                    let _ = std::fs::remove_file(&part_path);
+                    let _ = tokio::fs::remove_file(&part_path).await;
                 }
                 if let Some(updated) = self.transfers.update_state(transfer_id, |st| {
                     if !st.snapshot.is_terminal() {
@@ -4329,18 +4467,19 @@ impl UniSyncEngine {
         &self,
         link: &ActivePeerLink,
     ) -> Result<(PeerSendStream, PeerRecvStream), NetworkError> {
+        const OPEN_BI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
         if let Some(conn) = &link.quic {
-            let (s, r) = conn
-                .open_bi()
+            let (s, r) = tokio::time::timeout(OPEN_BI_TIMEOUT, conn.open_bi())
                 .await
+                .map_err(|_| NetworkError::Quic("open_bi timed out".into()))?
                 .map_err(|e| NetworkError::Quic(e.to_string()))?;
             return Ok((PeerSendStream::Quic(s), PeerRecvStream::Quic(r)));
         }
         #[cfg(feature = "iroh-transport")]
         if let Some(conn) = &link.iroh {
-            let (s, r) = conn
-                .open_bi()
+            let (s, r) = tokio::time::timeout(OPEN_BI_TIMEOUT, conn.open_bi())
                 .await
+                .map_err(|_| NetworkError::Quic("iroh open_bi timed out".into()))?
                 .map_err(|e| NetworkError::Quic(e.to_string()))?;
             return Ok((PeerSendStream::Iroh(s), PeerRecvStream::Iroh(r)));
         }
@@ -4367,7 +4506,10 @@ impl UniSyncEngine {
                 break;
             }
         }
-        Ok(assembler.finalize_and_verify()?)
+        let bytes = tokio::task::spawn_blocking(move || assembler.finalize_and_verify())
+            .await
+            .map_err(|e| EngineError::State(e.to_string()))??;
+        Ok(bytes)
     }
 
     async fn read_blob_chunk(
@@ -4380,6 +4522,7 @@ impl UniSyncEngine {
     ) -> Result<(Vec<u8>, bool), EngineError> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let (mut send, mut recv) = self.open_bi_on_link(link).await?;
+            send.set_priority(crate::transfer::STREAM_PRIORITY_BLOB);
             send.write_wire(&WireMessage::PullBlobRequest {
                 item_id,
                 blob_hash,
@@ -4920,10 +5063,19 @@ impl UniSyncEngine {
                 })
             }
             WireMessage::ReplicaPush { state, live, bridge_source } => {
-                match self.receive_replica(from_peer, *state, live, bridge_source) {
-                    Ok(reply) => reply,
-                    Err(error) => {
+                let eng = Arc::clone(self);
+                let res = tokio::task::spawn_blocking(move || {
+                    eng.receive_replica(from_peer, *state, live, bridge_source)
+                })
+                .await;
+                match res {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(error)) => {
                         warn!("rejected replica from {from_peer}: {error}");
+                        None
+                    }
+                    Err(error) => {
+                        warn!("replica worker aborted for {from_peer}: {error}");
                         None
                     }
                 }
@@ -4936,31 +5088,39 @@ impl UniSyncEngine {
                 ) {
                     return None;
                 }
-                match self.storage.insert_or_merge_paste(&rec, &[], false) {
-                    Ok(InsertOutcome::Inserted(saved) | InsertOutcome::PromotedExisting(saved)) => {
-                        self.clock.observe(saved.updated_hlc);
-                        if matches!(saved.primary_type, PasteType::File | PasteType::Image) {
-                            if let Err(error) = self.storage.queue_clipboard_download(saved.id) {
-                                warn!("could not queue clipboard download: {error}");
+                let eng = Arc::clone(self);
+                let _ = tokio::task::spawn_blocking(move || {
+                    match eng.storage.insert_or_merge_paste(&rec, &[], false) {
+                        Ok(InsertOutcome::Inserted(saved) | InsertOutcome::PromotedExisting(saved)) => {
+                            eng.clock.observe(saved.updated_hlc);
+                            if matches!(saved.primary_type, PasteType::File | PasteType::Image) {
+                                if let Err(error) = eng.storage.queue_clipboard_download(saved.id) {
+                                    warn!("could not queue clipboard download: {error}");
+                                }
                             }
+                            eng.maybe_emit_remote_otp_event(&saved);
+                            let _ = eng.events.send(EngineEvent::RemoteHistoryUpdated(saved));
                         }
-                        self.maybe_emit_remote_otp_event(&saved);
-                        let _ = self.events.send(EngineEvent::RemoteHistoryUpdated(saved));
+                        Ok(_) => {}
+                        Err(error) => warn!("rejected legacy paste from {from_peer}: {error}"),
                     }
-                    Ok(_) => {}
-                    Err(error) => warn!("rejected legacy paste from {from_peer}: {error}"),
-                }
+                })
+                .await;
                 None
             }
             WireMessage::StateMutation(mutation) => {
                 if let Some((_, peer)) = self.replica_peer(from_peer) {
-                    if let Ok(true) = self
-                        .storage
-                        .apply_legacy_remote_mutation(&mutation, peer.platform)
-                    {
-                        self.clock.observe(mutation.hlc());
-                        let _ = self.events.send(EngineEvent::ItemMutated(mutation));
-                    }
+                    let eng = Arc::clone(self);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(true) = eng
+                            .storage
+                            .apply_legacy_remote_mutation(&mutation, peer.platform)
+                        {
+                            eng.clock.observe(mutation.hlc());
+                            let _ = eng.events.send(EngineEvent::ItemMutated(mutation));
+                        }
+                    })
+                    .await;
                 }
                 None
             }
@@ -5056,39 +5216,42 @@ impl UniSyncEngine {
                     .await
                     .get(&from_peer)
                     .is_some_and(|link| link.supports_spaces);
-                let allowed = self.replica_peer(from_peer).is_some_and(|(circle, peer)| {
-                    self.can_replicate_item_to_peer(item_id, &peer, supports_spaces)
-                        .0
-                        && self
-                            .storage
-                            .may_serve_replica_blob(
-                                circle,
-                                from_peer,
-                                peer.platform,
-                                item_id,
-                                &blob_hash,
-                            )
-                            .unwrap_or(false)
-                });
-                if !allowed {
-                    return Some(WireMessage::BlobNotFound { item_id, blob_hash });
-                }
-                let store = self.blob_store.clone();
-                let paths = self.storage.local_ref_paths(&blob_hash).unwrap_or_default();
+                let eng = Arc::clone(self);
                 let chunk = tokio::task::spawn_blocking(move || {
-                    let mut chunk = store.read_chunk(&blob_hash, None, offset, length);
+                    let allowed = eng.replica_peer(from_peer).is_some_and(|(circle, peer)| {
+                        eng.can_replicate_item_to_peer(item_id, &peer, supports_spaces)
+                            .0
+                            && eng
+                                .storage
+                                .may_serve_replica_blob(
+                                    circle,
+                                    from_peer,
+                                    peer.platform,
+                                    item_id,
+                                    &blob_hash,
+                                )
+                                .unwrap_or(false)
+                    });
+                    if !allowed {
+                        return None;
+                    }
+                    let paths = eng.storage.local_ref_paths(&blob_hash).unwrap_or_default();
+                    let mut chunk = eng.blob_store.read_chunk(&blob_hash, None, offset, length);
                     for path in paths {
                         if chunk.is_ok() {
                             break;
                         }
-                        chunk = store.read_chunk(&blob_hash, Some(&path), offset, length);
+                        chunk = eng
+                            .blob_store
+                            .read_chunk(&blob_hash, Some(&path), offset, length);
                     }
-                    chunk
+                    chunk.ok()
                 })
                 .await
-                .ok()?;
+                .ok()
+                .flatten();
                 match chunk {
-                    Ok((data, total_size, eof)) => Some(WireMessage::PullBlobChunk {
+                    Some((data, total_size, eof)) => Some(WireMessage::PullBlobChunk {
                         item_id,
                         blob_hash,
                         offset,
@@ -5096,7 +5259,7 @@ impl UniSyncEngine {
                         data,
                         eof,
                     }),
-                    Err(_) => Some(WireMessage::BlobNotFound { item_id, blob_hash }),
+                    None => Some(WireMessage::BlobNotFound { item_id, blob_hash }),
                 }
             }
             WireMessage::FileTransferQuery {
@@ -5104,46 +5267,81 @@ impl UniSyncEngine {
                 file_index,
             } => {
                 let lock = self.transfers.receive_lock(transfer_id, from_peer)?;
-                let _guard = lock.lock().await;
-                self.transfers.reconcile_install(transfer_id).ok()?;
-                let snap = self.transfers.get_snapshot(transfer_id)?;
-                if snap.direction != TransferDirection::Incoming
-                    || snap.status == TransferStatus::Offered
-                {
-                    return None;
-                }
-                let accepted = matches!(
-                    snap.status,
-                    TransferStatus::Transferring
-                        | TransferStatus::Completed
-                        | TransferStatus::Failed
-                ) && snap.save_dir.is_some();
-                if let Some(index) = file_index.filter(|_| accepted) {
-                    let entry = snap
-                        .entries
-                        .iter()
-                        .find(|entry| entry.file_index == index && !entry.is_dir)?;
-                    let path = self.transfers.partial_path(transfer_id, index)?;
-                    let completed = self.transfers.file_finished(transfer_id, index);
-                    let offset = if completed {
-                        entry.size_bytes
-                    } else {
-                        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-                    };
-                    return Some(WireMessage::FileTransferCheckpoint {
+                // If the sender is only polling offer acceptance while a file stream already holds
+                // `receive_lock`, answer immediately from the committed snapshot instead of blocking
+                // behind an active multi-GB transfer.
+                let _guard = match lock.try_lock() {
+                    Ok(guard) => guard,
+                    Err(_) if file_index.is_none() => {
+                        let snap = self.transfers.get_snapshot(transfer_id)?;
+                        if snap.direction == TransferDirection::Incoming
+                            && matches!(
+                                snap.status,
+                                TransferStatus::Transferring
+                                    | TransferStatus::Completed
+                                    | TransferStatus::Failed
+                            )
+                            && snap.save_dir.is_some()
+                        {
+                            return Some(WireMessage::FileTransferResponse {
+                                transfer_id,
+                                accepted: true,
+                                reason: snap.error,
+                                resume_offsets: Vec::new(),
+                            });
+                        }
+                        tokio::time::timeout(std::time::Duration::from_secs(8), lock.lock())
+                            .await
+                            .ok()?
+                    }
+                    Err(_) => tokio::time::timeout(std::time::Duration::from_secs(8), lock.lock())
+                        .await
+                        .ok()?,
+                };
+                let transfers = Arc::clone(&self.transfers);
+                tokio::task::spawn_blocking(move || {
+                    transfers.reconcile_install(transfer_id).ok()?;
+                    let snap = transfers.get_snapshot(transfer_id)?;
+                    if snap.direction != TransferDirection::Incoming
+                        || snap.status == TransferStatus::Offered
+                    {
+                        return None;
+                    }
+                    let accepted = matches!(
+                        snap.status,
+                        TransferStatus::Transferring
+                            | TransferStatus::Completed
+                            | TransferStatus::Failed
+                    ) && snap.save_dir.is_some();
+                    if let Some(index) = file_index.filter(|_| accepted) {
+                        let entry = snap
+                            .entries
+                            .iter()
+                            .find(|entry| entry.file_index == index && !entry.is_dir)?;
+                        let path = transfers.partial_path(transfer_id, index)?;
+                        let completed = transfers.file_finished(transfer_id, index);
+                        let offset = if completed {
+                            entry.size_bytes
+                        } else {
+                            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+                        };
+                        return Some(WireMessage::FileTransferCheckpoint {
+                            transfer_id,
+                            file_index: index,
+                            offset,
+                            completed,
+                            resume_ready: true,
+                        });
+                    }
+                    Some(WireMessage::FileTransferResponse {
                         transfer_id,
-                        file_index: index,
-                        offset,
-                        completed,
-                        resume_ready: true,
-                    });
-                }
-                Some(WireMessage::FileTransferResponse {
-                    transfer_id,
-                    accepted,
-                    reason: snap.error,
-                    resume_offsets: Vec::new(),
+                        accepted,
+                        reason: snap.error,
+                        resume_offsets: Vec::new(),
+                    })
                 })
+                .await
+                .ok()?
             }
             WireMessage::FileTransferOffer {
                 transfer_id,
@@ -5217,7 +5415,15 @@ impl UniSyncEngine {
                     created_at_ms: if created_at_ms > 0 { created_at_ms } else { now },
                     updated_at_ms: now,
                 };
-                match self.transfers.insert_incoming(snapshot.clone()) {
+                let inserted = {
+                    let transfers = Arc::clone(&self.transfers);
+                    let snap_clone = snapshot.clone();
+                    tokio::task::spawn_blocking(move || transfers.insert_incoming(snap_clone))
+                        .await
+                        .map_err(|e| StorageError::Corrupt(e.to_string()))
+                        .and_then(|r| r)
+                };
+                match inserted {
                     Ok(true) => {}
                     Ok(false) => return None,
                     Err(error) => {
@@ -5557,7 +5763,7 @@ impl UniSyncEngine {
         }
         // 2. Revoke every live session not authorized by the adopted head.
         let sessions_closed = self.enforce_live_membership().await;
-        // 2b. Gossip fast-forwarded epochs to other connected circle peers (multi-hop mesh).
+        // 2b. Gossip fast-forwarded epochs concurrently to other connected circle peers (multi-hop mesh).
         if !gossip_epochs.is_empty() {
             let other_links: Vec<ActivePeerLink> = self
                 .peer_links
@@ -5567,11 +5773,18 @@ impl UniSyncEngine {
                 .filter(|link| link.device_id != from_peer && !link.is_closed())
                 .cloned()
                 .collect();
-            for ep in gossip_epochs {
-                let msg = WireMessage::CircleUpdate(ep);
-                for link in &other_links {
-                    let _ = self.send_via_link(link, &msg).await;
+            if !other_links.is_empty() {
+                let mut fanout = tokio::task::JoinSet::new();
+                for link in other_links {
+                    let eng = self.clone();
+                    let epochs = gossip_epochs.clone();
+                    fanout.spawn(async move {
+                        for ep in epochs {
+                            let _ = eng.send_via_link(&link, &WireMessage::CircleUpdate(ep)).await;
+                        }
+                    });
                 }
+                while fanout.join_next().await.is_some() {}
             }
         }
         // 3. A rotated key only goes to the remaining authorized sessions.
@@ -5645,9 +5858,9 @@ impl UniSyncEngine {
         res
     }
 
-    /// Sends the current key (hash-bound grant + legacy frame for v0.2.0 peers) directly to
-    /// every live session authorized by the current head. Never uploaded to the relay.
-    async fn send_current_key_to_live_members(&self) {
+    /// Sends the current key (hash-bound grant + legacy frame for v0.2.0 peers) directly and
+    /// concurrently to every live session authorized by the current head. Never uploaded to the relay.
+    async fn send_current_key_to_live_members(self: &Arc<Self>) {
         let grant = {
             let guard = self.circle.read().expect("circle lock");
             guard.as_ref().and_then(|c| c.key_grant().map(|g| (g, c.clone())))
@@ -5661,14 +5874,25 @@ impl UniSyncEngine {
             circle_secret_epoch_key: grant.circle_secret_epoch_key,
         };
         let msg = WireMessage::CircleKeyGrant(grant);
-        let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
+        let links: Vec<ActivePeerLink> = self
+            .peer_links
+            .read()
+            .await
+            .values()
+            .filter(|link| !link.is_closed() && circle.is_active_member(&link.device_id))
+            .cloned()
+            .collect();
+        let mut fanout = tokio::task::JoinSet::new();
         for link in links {
-            if !circle.is_active_member(&link.device_id) {
-                continue;
-            }
-            let _ = self.send_via_link(&link, &msg).await;
-            let _ = self.send_via_link(&link, &legacy).await;
+            let eng = self.clone();
+            let msg = msg.clone();
+            let legacy = legacy.clone();
+            fanout.spawn(async move {
+                let _ = eng.send_via_link(&link, &msg).await;
+                let _ = eng.send_via_link(&link, &legacy).await;
+            });
         }
+        while fanout.join_next().await.is_some() {}
     }
 
     /// Closes every live session whose device is not an active member of the current head
@@ -5734,13 +5958,32 @@ impl UniSyncEngine {
         .await;
     }
 
-    async fn broadcast_wire_message(&self, msg: &WireMessage, skip_apple_peers: bool) {
-        let links: Vec<ActivePeerLink> = self.peer_links.read().await.values().cloned().collect();
-        for link in links {
-            if self.replica_peer(link.device_id).is_some_and(|(_, peer)| !skip_apple_peers || !peer.platform.is_apple()) {
-                let _ = self.send_via_link(&link, msg).await;
-            }
+    async fn broadcast_wire_message(self: &Arc<Self>, msg: &WireMessage, skip_apple_peers: bool) {
+        let links: Vec<ActivePeerLink> = self
+            .peer_links
+            .read()
+            .await
+            .values()
+            .filter(|link| {
+                !link.is_closed()
+                    && self
+                        .replica_peer(link.device_id)
+                        .is_some_and(|(_, peer)| !skip_apple_peers || !peer.platform.is_apple())
+            })
+            .cloned()
+            .collect();
+        if links.is_empty() {
+            return;
         }
+        let mut fanout = tokio::task::JoinSet::new();
+        for link in links {
+            let eng = self.clone();
+            let msg = msg.clone();
+            fanout.spawn(async move {
+                let _ = eng.send_via_link(&link, &msg).await;
+            });
+        }
+        while fanout.join_next().await.is_some() {}
     }
 
     async fn send_to_peer(&self, peer_id: DeviceId, msg: &WireMessage) {
@@ -5775,13 +6018,19 @@ impl UniSyncEngine {
         conn: &iroh::endpoint::Connection,
         msg: &WireMessage,
     ) -> Result<(), NetworkError> {
-        let (mut send, _recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
-        write_iroh_message(&mut send, msg).await?;
-        let _ = send.finish();
-        Ok(())
+        const CTRL_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        tokio::time::timeout(CTRL_IO_TIMEOUT, async {
+            let (mut send, _recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+            write_iroh_message(&mut send, msg).await?;
+            let _ = send.finish();
+            Ok(())
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("iroh control send timed out".into()))?
     }
 
     async fn send_quic_message(
@@ -5789,13 +6038,19 @@ impl UniSyncEngine {
         conn: &quinn::Connection,
         msg: &WireMessage,
     ) -> Result<(), NetworkError> {
-        let (mut send, _recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
-        write_wire_message(&mut send, msg).await?;
-        let _ = send.finish();
-        Ok(())
+        const CTRL_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        tokio::time::timeout(CTRL_IO_TIMEOUT, async {
+            let (mut send, _recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+            write_wire_message(&mut send, msg).await?;
+            let _ = send.finish();
+            Ok(())
+        })
+        .await
+        .map_err(|_| NetworkError::Quic("QUIC control send timed out".into()))?
     }
 
     fn circle_id_and_epoch(&self) -> Result<(CircleId, u64), EngineError> {
@@ -5880,6 +6135,7 @@ async fn send_via_link_static(link: &ActivePeerLink, msg: &WireMessage) -> Resul
             .await
             .map_err(|_| NetworkError::Quic("open_bi timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
         tokio::time::timeout(wait, write_wire_message(&mut send, msg))
             .await
             .map_err(|_| NetworkError::Quic("write_wire_message timed out".into()))??;
@@ -5895,6 +6151,7 @@ async fn send_via_link_static(link: &ActivePeerLink, msg: &WireMessage) -> Resul
             .await
             .map_err(|_| NetworkError::Quic("iroh open_bi timed out".into()))?
             .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
         tokio::time::timeout(wait, write_iroh_message(&mut send, msg))
             .await
             .map_err(|_| NetworkError::Quic("write_iroh_message timed out".into()))??;

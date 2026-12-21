@@ -1522,6 +1522,33 @@ impl Storage {
         })
     }
 
+    pub fn list_all_queued_offline_dispatches(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE direction = 'outgoing'
+                   AND status = 'queued_offline'
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                 ORDER BY created_at_ms ASC
+                 LIMIT 64",
+            )?;
+            let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn list_dispatches_for_batch(
         &self,
         batch_id: BatchId,
