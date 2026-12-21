@@ -149,7 +149,7 @@ pub fn get_hotkey_prefs(state: State<'_, Arc<AppState>>) -> HotkeyPrefs {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_local_hotkey_prefs_transactional<F>(
     prefs_lock: &Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: &Arc<Mutex<()>>,
+    prefs_writer: &Arc<crate::operation_queue::WriteQueue>,
     data_dir: &Path,
     hotkey_registered: &Arc<AtomicBool>,
     effective_os: &Arc<Mutex<remote_host::EffectiveOsSettings>>,
@@ -165,7 +165,7 @@ where
     if shutting_down.load(Ordering::Acquire) {
         return Err("Desktop host is shutting down.".into());
     }
-    let _writer = lock_unpoisoned(prefs_writer);
+    let _writer = prefs_writer.enter();
     if shutting_down.load(Ordering::Acquire) {
         return Err("Desktop host is shutting down.".into());
     }
@@ -450,7 +450,7 @@ mod tests {
         write_desktop_prefs_to_dir(dir.path(), &initial_prefs).unwrap();
 
         let prefs_lock = Arc::new(RwLock::new(initial_prefs));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let hotkey_registered = Arc::new(AtomicBool::new(true));
         let effective_os = Arc::new(Mutex::new(remote_host::EffectiveOsSettings::new(
             Some(false),

@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
@@ -31,7 +31,7 @@ use unisync_core::{
     SearchFilter, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncSession};
-use unisync_protocol::{PasteRecord, PasteType, PlatformKind};
+use unisync_protocol::{HlcTimestamp, PasteRecord, PasteType, PlatformKind};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, SetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -56,7 +56,7 @@ use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowThreadProcessId, KillTimer, PostMessageW, PostQuitMessage, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, GWLP_WNDPROC, MSG, WM_APP, WM_CLIPBOARDUPDATE,
+    SetWindowLongPtrW, TranslateMessage, GWLP_WNDPROC, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
     WM_DESTROYCLIPBOARD, WM_POWERBROADCAST, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
     WM_WTSSESSION_CHANGE,
 };
@@ -68,6 +68,9 @@ const WM_UNISYNC_STOP: u32 = WM_APP + 2;
 
 const WATCHDOG_TIMER_ID: usize = 1;
 const WATCHDOG_INTERVAL_MS: u32 = 2000;
+/// Number of consecutive clipboard sequence changes caught only by the 2s watchdog (without an
+/// intervening `WM_CLIPBOARDUPDATE`) before proactively re-registering `AddClipboardFormatListener`.
+const WATCHDOG_RE_REGISTER_MISS_THRESHOLD: u32 = 3;
 const DELAYED_RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIPBOARD_READ_BYTES: usize = 64 * 1024 * 1024;
 
@@ -261,8 +264,52 @@ struct SharedHookState {
     remote_revision: Mutex<WindowsRemoteRevisionState>,
     observed_owner_app: Mutex<Option<(u32, Option<String>)>>,
     capture_wake: Arc<Notify>,
+    stop_notify: Arc<Notify>,
     stop_flag: AtomicBool,
+    listener_registered: AtomicBool,
+    wts_registered: AtomicBool,
+    watchdog_missed_updates: AtomicU32,
     staging_root: PathBuf,
+}
+
+/// Ensures an in-flight passive remote prepare task is aborted immediately if superseded or when
+/// `remote_task` shuts down, preventing task leaks and stale clipboard writes.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn is_running(&self) -> bool {
+        self.0.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
+
+    fn clear(&mut self) {
+        if let Some(prev) = self.0.take() {
+            prev.abort();
+        }
+    }
+
+    fn set(&mut self, handle: JoinHandle<()>) {
+        self.clear();
+        self.0 = Some(handle);
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn post_write_message(target_hwnd: isize, state: &SharedHookState) {
+    if target_hwnd == 0 {
+        return;
+    }
+    let ok = unsafe { PostMessageW(target_hwnd as HWND, WM_UNISYNC_WRITE, 0, 0) };
+    if ok == 0 && !state.stop_flag.load(Ordering::Acquire) {
+        warn!(
+            error = unsafe { GetLastError() },
+            "PostMessageW(WM_UNISYNC_WRITE) failed; watchdog timer will drain pending write queue"
+        );
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -432,7 +479,11 @@ impl WindowsClipboardService {
             remote_revision: Mutex::new(initial_rev),
             observed_owner_app: Mutex::new(None),
             capture_wake: Arc::new(Notify::new()),
+            stop_notify: Arc::new(Notify::new()),
             stop_flag: AtomicBool::new(false),
+            listener_registered: AtomicBool::new(false),
+            wts_registered: AtomicBool::new(false),
+            watchdog_missed_updates: AtomicU32::new(0),
             staging_root,
         });
 
@@ -457,33 +508,53 @@ impl WindowsClipboardService {
 
         // Subscribe to incoming remote pastes and forward eligible items onto the HWND thread
         // ONLY after local sequence/revision checks and receiving-device policy checks pass.
+        // Heavy async preparations (e.g. pulling multi-MB remote images) run in a single
+        // latest-wins cancellable child task so the broadcast event pump NEVER stalls behind
+        // slow transfers and newer OTPs/text/local captures immediately supersede stale downloads.
         let mut events = shared.automatic_sync.events();
         let sub_shared = shared.clone();
         let remote_task = runtime.spawn(async move {
+            let mut active_prepare = AbortOnDrop(None);
+            let mut in_flight_hlc: Option<HlcTimestamp> = None;
+
             while let Some((event, session)) = events.recv().await {
-                if sub_shared.stop_flag.load(Ordering::Relaxed) {
+                if sub_shared.stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 match event {
                     EngineEvent::LocalPasteCaptured(local_rec) => {
                         lock_unpoisoned(&sub_shared.remote_revision)
                             .note_local_capture(local_rec.updated_hlc);
+                        if active_prepare.is_running()
+                            && in_flight_hlc.is_some_and(|pending| local_rec.updated_hlc > pending)
+                        {
+                            active_prepare.clear();
+                            in_flight_hlc = None;
+                        }
                     }
                     EngineEvent::RemotePasteReceived(record) => {
                         if !session.is_active() {
                             continue;
                         }
-                        // Ephemeral OTP auto-copy is governed by `OtpConfig` (and handled with
-                        // non-history Windows clipboard markers). Respect `enabled`/`auto_copy_incoming`.
+                        // Automatic OTP clipboard writes are consolidated in the Desktop OTP
+                        // worker (which enforces `auto_copy`, `work_safe`, suppression, expiry,
+                        // and Paste Stack guards). Never write replicated OTP items from the
+                        // generic passive `RemotePasteReceived` handler.
                         if record.otp_info.is_some() {
-                            let otp_cfg = sub_shared.engine.otp_config();
-                            if !otp_cfg.enabled || !otp_cfg.auto_copy_incoming {
-                                debug!(
-                                    item_id = %record.id,
-                                    "kept remote OTP in history only under current OTP auto-copy setting"
-                                );
-                                continue;
-                            }
+                            debug!(
+                                item_id = %record.id,
+                                "skipped passive Windows remote OTP write; handled by dedicated OTP worker"
+                            );
+                            continue;
+                        }
+                        if active_prepare.is_running()
+                            && in_flight_hlc.is_some_and(|pending| record.updated_hlc < pending)
+                        {
+                            debug!(
+                                item_id = %record.id,
+                                "skipped out-of-order older remote Windows paste while newer paste is preparing"
+                            );
+                            continue;
                         }
                         // 1. Local sequence/revision check FIRST (before any size-gate text
                         //    collection, image blob pull, or delayed file preparation).
@@ -513,63 +584,71 @@ impl WindowsClipboardService {
                             continue;
                         }
 
-                        let Some(prepared) = session
-                            .while_active(prepare_clipboard_write_async(
-                                &sub_shared,
-                                &record,
-                                false,
-                                false,
-                                true,
-                            ))
-                            .await
-                        else {
-                            continue;
-                        };
-                        match prepared {
-                            Ok(prepared) => {
-                                if sub_shared.stop_flag.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                if !evaluate_engine_remote_policy(&sub_shared, &record)
-                                    .should_apply()
-                                {
-                                    debug!(
-                                        item_id = %record.id,
-                                        "dropped prepared remote Windows paste after policy changed"
-                                    );
-                                    continue;
-                                }
-                                if let Err(reason) =
-                                    check_passive_remote_commit(&sub_shared, baseline_seq, &record)
-                                {
-                                    debug!(
-                                        item_id = %record.id,
-                                        reason,
-                                        "dropped prepared remote Windows paste before queueing due to newer local revision"
-                                    );
-                                    continue;
-                                }
-                                lock_unpoisoned(&sub_shared.write_queue).push_back(QueuedWrite {
-                                    record,
-                                    plain_text_only: false,
-                                    prepared,
-                                    passive_remote: Some(PassiveRemoteGuard {
-                                        baseline_seq,
-                                        session,
-                                    }),
-                                    completion: None,
-                                });
-                                let target_hwnd = sub_shared.hwnd.load(Ordering::Acquire);
-                                if target_hwnd != 0 {
-                                    unsafe {
-                                        PostMessageW(target_hwnd as HWND, WM_UNISYNC_WRITE, 0, 0);
+                        // 3. Prepare asynchronously without blocking `events.recv()`, superseding
+                        //    any older in-flight passive remote prepare cleanly.
+                        let prep_shared = sub_shared.clone();
+                        let prep_hlc = record.updated_hlc;
+                        let prep_task = sub_shared.runtime.spawn(async move {
+                            let Some(prepared) = session
+                                .while_active(prepare_clipboard_write_async(
+                                    &prep_shared,
+                                    &record,
+                                    false,
+                                    false,
+                                    true,
+                                ))
+                                .await
+                            else {
+                                return;
+                            };
+                            match prepared {
+                                Ok(prepared) => {
+                                    if prep_shared.stop_flag.load(Ordering::Acquire) {
+                                        return;
                                     }
+                                    if !evaluate_engine_remote_policy(&prep_shared, &record)
+                                        .should_apply()
+                                    {
+                                        debug!(
+                                            item_id = %record.id,
+                                            "dropped prepared remote Windows paste after policy changed"
+                                        );
+                                        return;
+                                    }
+                                    if let Err(reason) = check_passive_remote_commit(
+                                        &prep_shared,
+                                        baseline_seq,
+                                        &record,
+                                    ) {
+                                        debug!(
+                                            item_id = %record.id,
+                                            reason,
+                                            "dropped prepared remote Windows paste before queueing due to newer local revision"
+                                        );
+                                        return;
+                                    }
+                                    lock_unpoisoned(&prep_shared.write_queue).push_back(
+                                        QueuedWrite {
+                                            record,
+                                            plain_text_only: false,
+                                            prepared,
+                                            passive_remote: Some(PassiveRemoteGuard {
+                                                baseline_seq,
+                                                session,
+                                            }),
+                                            completion: None,
+                                        },
+                                    );
+                                    let target_hwnd = prep_shared.hwnd.load(Ordering::Acquire);
+                                    post_write_message(target_hwnd, &prep_shared);
+                                }
+                                Err(e) => {
+                                    warn!("failed preparing remote item for Windows clipboard: {e}");
                                 }
                             }
-                            Err(e) => {
-                                warn!("failed preparing remote item for Windows clipboard: {e}");
-                            }
-                        }
+                        });
+                        active_prepare.set(prep_task);
+                        in_flight_hlc = Some(prep_hlc);
                     }
                     _ => {}
                 }
@@ -699,9 +778,7 @@ impl WindowsClipboardService {
                         passive_remote: None,
                         completion,
                     });
-                    unsafe {
-                        PostMessageW(target_hwnd as HWND, WM_UNISYNC_WRITE, 0, 0);
-                    }
+                    post_write_message(target_hwnd, &shared);
                 }
                 Err(err) => {
                     warn!("failed preparing item for Windows clipboard: {err}");
@@ -717,13 +794,18 @@ impl WindowsClipboardService {
         self.remote_task.abort();
         self.capture_task.abort();
         self.shared.stop_flag.store(true, Ordering::SeqCst);
+        self.shared.stop_notify.notify_waiters();
         self.shared.capture_wake.notify_waiters();
         // Only post WM_UNISYNC_STOP if the HWND thread is still alive (prevents double-posting
         // to a destroyed/recycled HWND when `stop(self)` is followed by `Drop`).
         if let Some(handle) = self.thread.take() {
             if self.hwnd != 0 {
-                unsafe {
-                    PostMessageW(self.hwnd as HWND, WM_UNISYNC_STOP, 0, 0);
+                let posted = unsafe { PostMessageW(self.hwnd as HWND, WM_UNISYNC_STOP, 0, 0) };
+                if posted == 0 {
+                    debug!(
+                        error = unsafe { GetLastError() },
+                        "PostMessageW(WM_UNISYNC_STOP) failed; watchdog timer/exit path will stop HWND thread"
+                    );
                 }
                 self.hwnd = 0;
             }
@@ -786,9 +868,26 @@ fn run_hwnd_loop(
         },
     );
 
-    // Subclass the hidden STATIC HWND so we receive WM_CLIPBOARDUPDATE, WTS/Power, and WM_RENDERFORMAT
+    // Subclass the hidden top-level STATIC HWND (not HWND_MESSAGE, so WM_POWERBROADCAST and
+    // WM_WTSSESSION_CHANGE broadcasts are delivered reliably alongside WM_CLIPBOARDUPDATE and
+    // WM_RENDERFORMAT even when Tauri's main window is hidden/closed to tray).
+    unsafe {
+        SetLastError(0);
+    }
     let orig =
         unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, clipboard_wndproc as *const () as isize) };
+    if orig == 0 {
+        let err = unsafe { GetLastError() };
+        if err != 0 {
+            lock_unpoisoned(hwnd_registry()).remove(&(hwnd as isize));
+            unsafe { DestroyWindow(hwnd) };
+            let _ = ready_tx.send(Err(PlatformError::Win32 {
+                api: "SetWindowLongPtrW",
+                code: err,
+            }));
+            return;
+        }
+    }
     if let Some(slot) = lock_unpoisoned(hwnd_registry()).get_mut(&(hwnd as isize)) {
         slot.orig_wndproc = orig;
     }
@@ -804,21 +903,37 @@ fn run_hwnd_loop(
         }));
         return;
     }
+    shared.listener_registered.store(true, Ordering::Release);
 
     // Best-effort session lock/unlock/RDP notifications + 2s sequence watchdog so missed
     // WM_CLIPBOARDUPDATE events across sleep, UAC, or RDP never wedge clipboard sync.
     let wts_registered = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
-    unsafe {
-        SetTimer(hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None);
+    shared
+        .wts_registered
+        .store(wts_registered, Ordering::Release);
+    let timer_id = unsafe { SetTimer(hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None) };
+    if timer_id == 0 {
+        warn!(
+            error = unsafe { GetLastError() },
+            "SetTimer failed for Windows clipboard watchdog"
+        );
     }
 
     shared.hwnd.store(hwnd as isize, Ordering::Release);
     let _ = ready_tx.send(Ok(hwnd as isize));
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    while !shared.stop_flag.load(Ordering::Relaxed) {
+    while !shared.stop_flag.load(Ordering::Acquire) {
         let rc = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-        if rc <= 0 {
+        if rc == 0 {
+            break;
+        }
+        if rc == -1 {
+            let err = unsafe { GetLastError() };
+            warn!(
+                error = err,
+                "GetMessageW returned -1 in Windows clipboard listener loop; exiting pump"
+            );
             break;
         }
         unsafe {
@@ -830,10 +945,12 @@ fn run_hwnd_loop(
     shared.hwnd.store(0, Ordering::Release);
     unsafe {
         KillTimer(hwnd, WATCHDOG_TIMER_ID);
-        if wts_registered {
+        if shared.wts_registered.swap(false, Ordering::AcqRel) {
             WTSUnRegisterSessionNotification(hwnd);
         }
-        RemoveClipboardFormatListener(hwnd);
+        if shared.listener_registered.swap(false, Ordering::AcqRel) {
+            RemoveClipboardFormatListener(hwnd);
+        }
         DestroyWindow(hwnd);
     }
     lock_unpoisoned(hwnd_registry()).remove(&(hwnd as isize));
@@ -850,17 +967,72 @@ fn run_hwnd_loop(
 
 unsafe fn recover_clipboard_listener(hwnd: HWND, state: &Arc<SharedHookState>, reason: &str) {
     let _ = RemoveClipboardFormatListener(hwnd);
-    let ok = AddClipboardFormatListener(hwnd);
-    debug!(reason, readded = (ok != 0), "refreshed Windows clipboard listener");
+    let ok = AddClipboardFormatListener(hwnd) != 0;
+    state.listener_registered.store(ok, Ordering::Release);
+    state.watchdog_missed_updates.store(0, Ordering::Relaxed);
+    if ok {
+        debug!(reason, readded = true, "refreshed Windows clipboard listener");
+    } else {
+        warn!(
+            reason,
+            error = GetLastError(),
+            "AddClipboardFormatListener re-registration failed; watchdog timer will retry"
+        );
+    }
     reconcile_clipboard_sequence(state);
 }
 
-fn reconcile_clipboard_sequence(state: &Arc<SharedHookState>) {
-    if state.stop_flag.load(Ordering::Relaxed) {
+unsafe fn run_watchdog_tick(hwnd: HWND, state: &Arc<SharedHookState>) {
+    if state.stop_flag.load(Ordering::Acquire) {
+        PostQuitMessage(0);
         return;
     }
+
+    // Retry clipboard format listener registration if a previous session/power recovery failed.
+    if !state.listener_registered.load(Ordering::Acquire) {
+        let _ = RemoveClipboardFormatListener(hwnd);
+        if AddClipboardFormatListener(hwnd) != 0 {
+            state.listener_registered.store(true, Ordering::Release);
+            state.watchdog_missed_updates.store(0, Ordering::Relaxed);
+            info!("restored Windows clipboard format listener via watchdog retry");
+        } else {
+            debug!(
+                error = GetLastError(),
+                "watchdog retry of AddClipboardFormatListener still pending"
+            );
+        }
+    }
+
+    // Retry WTS session notification registration if TermService was not ready at early boot.
+    if !state.wts_registered.load(Ordering::Acquire)
+        && WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0
+    {
+        state.wts_registered.store(true, Ordering::Release);
+        debug!("registered WTS session notifications via watchdog retry");
+    }
+
+    // Drain any queued clipboard writes in case a PostMessageW(WM_UNISYNC_WRITE) was dropped.
+    if !lock_unpoisoned(&state.write_queue).is_empty() {
+        drain_write_queue(hwnd, state);
+    }
+
+    if reconcile_clipboard_sequence(state) && state.listener_registered.load(Ordering::Acquire) {
+        let misses = state
+            .watchdog_missed_updates
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if misses >= WATCHDOG_RE_REGISTER_MISS_THRESHOLD {
+            recover_clipboard_listener(hwnd, state, "watchdog_missed_updates");
+        }
+    }
+}
+
+fn reconcile_clipboard_sequence(state: &Arc<SharedHookState>) -> bool {
+    if state.stop_flag.load(Ordering::Acquire) {
+        return false;
+    }
     let Some(session) = state.automatic_sync.session() else {
-        return;
+        return false;
     };
     let seq = unsafe { GetClipboardSequenceNumber() };
     let needs_check = {
@@ -868,8 +1040,9 @@ fn reconcile_clipboard_sequence(state: &Arc<SharedHookState>) {
         !tracker.has_pending_or_in_flight() && !tracker.is_settled(seq)
     };
     if needs_check {
-        session.commit(|| observe_clipboard_update(state));
+        return session.commit(|| observe_clipboard_update(state)).is_some();
     }
+    false
 }
 
 unsafe extern "system" fn clipboard_wndproc(
@@ -881,9 +1054,20 @@ unsafe extern "system" fn clipboard_wndproc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             if let Some(state) = lookup_hwnd_state(hwnd) {
+                state.watchdog_missed_updates.store(0, Ordering::Relaxed);
                 handle_clipboard_update(&state);
             }
             return 0;
+        }
+        WM_CLOSE => {
+            // Never allow external WM_CLOSE broadcasts to destroy our hidden background
+            // clipboard listener while the service is still active.
+            if let Some(state) = lookup_hwnd_state(hwnd) {
+                if !state.stop_flag.load(Ordering::Acquire) {
+                    debug!("ignored external WM_CLOSE on hidden Windows clipboard sink");
+                    return 0;
+                }
+            }
         }
         WM_DESTROYCLIPBOARD => {
             if let Some(state) = lookup_hwnd_state(hwnd) {
@@ -916,7 +1100,7 @@ unsafe extern "system" fn clipboard_wndproc(
         WM_TIMER => {
             if wparam == WATCHDOG_TIMER_ID {
                 if let Some(state) = lookup_hwnd_state(hwnd) {
-                    reconcile_clipboard_sequence(&state);
+                    run_watchdog_tick(hwnd, &state);
                 }
             }
             return 0;
@@ -939,11 +1123,11 @@ unsafe extern "system" fn clipboard_wndproc(
             if let Some(state) = lookup_hwnd_state(hwnd) {
                 // Never perform blocking remote downloads during Quit/DestroyWindow;
                 // only materialize locally cached blobs when not shutting down.
-                if !state.stop_flag.load(Ordering::Relaxed)
+                if !state.stop_flag.load(Ordering::Acquire)
                     && open_clipboard_with_retry_budget(hwnd, Duration::from_millis(250)).is_ok()
                 {
+                    let _guard = ClipboardCloseGuard;
                     fulfill_delayed_hdrop(&state, true);
-                    CloseClipboard();
                 }
             }
             return 0;
@@ -1181,6 +1365,17 @@ async fn run_capture_worker(state: Arc<SharedHookState>) {
                             attempt = next_attempt;
                             delay = d;
                         }
+                        NextRetryStep::FollowRevision { seq, delay: d } => {
+                            debug!(
+                                previous_seq = target_seq,
+                                next_seq = seq,
+                                "fast-forwarding contended Windows clipboard capture to newer pending revision"
+                            );
+                            target_seq = seq;
+                            attempt = 0;
+                            delay = d;
+                            source_app_name = take_observed_owner(&state, seq);
+                        }
                         NextRetryStep::Exhausted => {
                             if unsafe { IsClipboardFormatAvailable(fmts.origin) } == 0 {
                                 lock_unpoisoned(&state.remote_revision)
@@ -1193,7 +1388,7 @@ async fn run_capture_worker(state: Arc<SharedHookState>) {
                             );
                             break;
                         }
-                        _ => break,
+                        NextRetryStep::Done => break,
                     }
                 }
                 Ok(SnapshotReadResult::TornRead { observed_seq }) => {
@@ -1369,6 +1564,19 @@ fn read_clipboard_snapshot(
     let _guard = ClipboardCloseGuard;
     if !session.is_active() {
         return SnapshotReadResult::TransientContention;
+    }
+    // Re-check clipboard sequence immediately after acquiring OpenClipboard so a newer copy
+    // that landed during retry/scheduling never inherits stale `cached_owner_name` attribution.
+    let seq_at_open = unsafe { GetClipboardSequenceNumber() };
+    if seq_at_open != expected_seq {
+        debug!(
+            expected_seq,
+            seq_at_open,
+            "clipboard sequence changed before OpenClipboard; following newer revision"
+        );
+        return SnapshotReadResult::TornRead {
+            observed_seq: seq_at_open,
+        };
     }
     let owner_before = unsafe { GetClipboardOwner() };
     let source_app_name = resolve_owner_app_name(owner_before).or(cached_owner_name);
@@ -1970,6 +2178,14 @@ fn write_to_open_clipboard(
     prepared: PreparedClipboardWrite,
     is_passive_remote: bool,
 ) -> Result<(), PlatformError> {
+    if is_passive_remote && record.otp_info.is_some() {
+        debug!(
+            item_id = %record.id,
+            "skipped passive Windows clipboard OTP write before EmptyClipboard"
+        );
+        return Ok(());
+    }
+
     if unsafe { EmptyClipboard() } == 0 {
         return Err(PlatformError::Win32 {
             api: "EmptyClipboard",
@@ -2117,7 +2333,7 @@ fn fulfill_delayed_hdrop(state: &SharedHookState, cached_only: bool) {
     let paths = match state.runtime.block_on(async {
         let cancel = async {
             loop {
-                let notified = state.capture_wake.notified();
+                let notified = state.stop_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if state.stop_flag.load(Ordering::Acquire) {
@@ -2206,15 +2422,20 @@ fn set_global_bytes(fmt: u32, data: &[u8]) -> Result<(), PlatformError> {
 }
 
 fn set_hdrop_paths(paths: &[PathBuf]) -> Result<(), PlatformError> {
-    if paths.is_empty() {
+    let mut wide_list: Vec<u16> = Vec::new();
+    let mut non_empty_count = 0usize;
+    for p in paths {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        wide_list.extend(p.as_os_str().encode_wide());
+        wide_list.push(0);
+        non_empty_count += 1;
+    }
+    if non_empty_count == 0 {
         return Err(PlatformError::Other(
             "CF_HDROP path list must not be empty".into(),
         ));
-    }
-    let mut wide_list: Vec<u16> = Vec::new();
-    for p in paths {
-        wide_list.extend(p.as_os_str().encode_wide());
-        wide_list.push(0);
     }
     wide_list.push(0); // Double-NUL terminator
 
@@ -2269,7 +2490,11 @@ mod tests {
             remote_revision: Mutex::new(WindowsRemoteRevisionState::new()),
             observed_owner_app: Mutex::new(None),
             capture_wake: Arc::new(Notify::new()),
+            stop_notify: Arc::new(Notify::new()),
             stop_flag: AtomicBool::new(false),
+            listener_registered: AtomicBool::new(false),
+            wts_registered: AtomicBool::new(false),
+            watchdog_missed_updates: AtomicU32::new(0),
             staging_root,
         }
     }
@@ -3576,6 +3801,223 @@ mod tests {
     #[test]
     fn set_hdrop_paths_rejects_empty_slice() {
         assert!(set_hdrop_paths(&[]).is_err());
+        assert!(set_hdrop_paths(&[PathBuf::new()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_notify_is_isolated_from_capture_wake() {
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let state = make_test_state(engine.clone(), dir.path().join("staging"));
+        assert!(!Arc::ptr_eq(&state.capture_wake, &state.stop_notify));
+
+        let stop_wait = state.stop_notify.notified();
+        tokio::pin!(stop_wait);
+        stop_wait.as_mut().enable();
+
+        // Waking capture_wake must NEVER wake delayed CF_HDROP's stop_notify waiter.
+        state.capture_wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut stop_wait)
+                .await
+                .is_err(),
+            "capture_wake must not wake stop_notify"
+        );
+
+        state.stop_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(100), stop_wait)
+            .await
+            .expect("stop_notify must wake immediately on shutdown");
+        engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hidden_listener_survives_wm_close_power_resume_and_watchdog_recovery() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible, SendMessageW};
+
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            eprintln!("skipping native Win32 background survival test: clipboard unavailable");
+            return;
+        };
+
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let mut events = engine.subscribe();
+        let svc = WindowsClipboardService::start(engine.clone(), dir.path().join("staging"))
+            .expect("start WindowsClipboardService");
+
+        let hwnd = svc.hwnd as HWND;
+        assert!(!hwnd.is_null());
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0, "listener HWND must be valid");
+        assert_eq!(
+            unsafe { IsWindowVisible(hwnd) },
+            0,
+            "listener HWND must stay hidden"
+        );
+        assert!(svc.shared.listener_registered.load(Ordering::Acquire));
+
+        // 1. External WM_CLOSE must be ignored while the service is running (never destroys HWND).
+        unsafe {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        assert_ne!(
+            unsafe { IsWindow(hwnd) },
+            0,
+            "external WM_CLOSE must not destroy background clipboard sink HWND"
+        );
+
+        // 2. Simulate sleep/resume + workstation unlock broadcasts.
+        let power_res = unsafe { SendMessageW(hwnd, WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0) };
+        assert_eq!(power_res, 1, "WM_POWERBROADCAST should return TRUE (1)");
+        unsafe {
+            SendMessageW(hwnd, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+        }
+        assert!(svc.shared.listener_registered.load(Ordering::Acquire));
+
+        // 3. Simulate a failed/dropped listener registration and verify WM_TIMER watchdog restores it.
+        unsafe {
+            RemoveClipboardFormatListener(hwnd);
+        }
+        svc.shared
+            .listener_registered
+            .store(false, Ordering::Release);
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WATCHDOG_TIMER_ID, 0);
+        }
+        assert!(
+            svc.shared.listener_registered.load(Ordering::Acquire),
+            "watchdog timer must re-register AddClipboardFormatListener after failure"
+        );
+
+        // 4. Simulate a dropped PostMessageW(WM_UNISYNC_WRITE) by pushing directly to write_queue
+        //    and verifying WM_TIMER drains it and completes the oneshot cleanly.
+        let dev = engine.device_id();
+        let hlc = HlcTimestamp::new(now_unix_ms(), 0, dev);
+        let queued_text = "UniSync watchdog drained write";
+        let queued_rec = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x77; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(queued_text.as_bytes().to_vec()),
+                blob_ref: None,
+                size_bytes: queued_text.len() as u64,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: queued_text.len() as u64,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+            otp_info: None,
+        };
+        let prepared = prepare_text_write(&queued_rec, true).unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+        lock_unpoisoned(&svc.shared.write_queue).push_back(QueuedWrite {
+            record: queued_rec,
+            plain_text_only: true,
+            prepared: PreparedClipboardWrite::Text(prepared),
+            passive_remote: None,
+            completion: Some(done_tx),
+        });
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WATCHDOG_TIMER_ID, 0);
+        }
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("watchdog must drain queued write")
+            .expect("completion channel")
+            .expect("queued write must succeed");
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some(queued_text));
+
+        // 5. Verify live WM_CLIPBOARDUPDATE capture still works seamlessly after all recovery steps.
+        let after_recovery = "UniSync post-recovery background capture";
+        write_plain_text_without_origin(after_recovery).expect("write post-recovery text");
+        let captured = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::LocalPasteCaptured(rec)) = events.recv().await {
+                    if rec.plain_text_preview().as_deref() == Some(after_recovery) {
+                        return rec;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("clipboard listener must continue capturing after WM_CLOSE/power/watchdog recovery");
+        assert_eq!(captured.plain_text_preview().as_deref(), Some(after_recovery));
+
+        svc.stop();
+        engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clipboard_capture_survives_temporary_open_clipboard_lock_contention() {
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            eprintln!("skipping native Win32 contention test: clipboard unavailable");
+            return;
+        };
+
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let mut events = engine.subscribe();
+        let svc = WindowsClipboardService::start(engine.clone(), dir.path().join("staging"))
+            .expect("start WindowsClipboardService");
+
+        let contended_text = "UniSync contended background clipboard copy";
+        // Write the text and CloseClipboard so WM_CLIPBOARDUPDATE fires immediately, then
+        // immediately re-acquire OpenClipboard for 260ms (longer than 60ms coalesce + 120ms
+        // snapshot budget) so capture genuinely hits TransientContention and retries cleanly.
+        let holder = std::thread::spawn(move || {
+            {
+                open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(500))
+                    .expect("open clipboard for contention write");
+                let _guard = ClipboardCloseGuard;
+                unsafe {
+                    EmptyClipboard();
+                }
+                let wide: Vec<u16> = contended_text
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+                set_global_bytes(CF_UNICODETEXT as u32, &bytes).expect("set contended text");
+            }
+            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(500))
+                .expect("re-open clipboard to simulate transient lock contention");
+            let _hold_guard = ClipboardCloseGuard;
+            std::thread::sleep(Duration::from_millis(260));
+        });
+
+        let captured = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::LocalPasteCaptured(rec)) = events.recv().await {
+                    if rec.plain_text_preview().as_deref() == Some(contended_text) {
+                        return rec;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("clipboard watcher must recover and capture once lock contention ends");
+        holder.join().expect("lock holder thread");
+        assert_eq!(captured.plain_text_preview().as_deref(), Some(contended_text));
+
+        svc.stop();
+        engine.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3683,6 +4125,212 @@ mod tests {
             }
             _ => panic!("expected PreparedClipboardWrite::Text"),
         }
+        engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn passive_remote_writer_skips_replicated_otp_while_explicit_writes_and_normal_text_work()
+    {
+        use unisync_protocol::{OtpChannel, OtpInfo};
+
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        // Enable OTP auto-copy in engine config to prove the generic passive RemotePaste path
+        // STILL defers OTP items to the Desktop OTP worker instead of bypassing its eligibility
+        // checks (work_safe, suppression, expiry, Paste Stack armed, etc.).
+        let mut otp_cfg = engine.otp_config();
+        otp_cfg.enabled = true;
+        otp_cfg.auto_copy_incoming = true;
+        engine.set_otp_config(otp_cfg).expect("enable otp config");
+        let state = make_test_state(engine.clone(), dir.path().join("staging"));
+
+        let remote_dev = DeviceId::from_ed25519_pub(&[0x55; 32]);
+        let hlc = HlcTimestamp::new(now_unix_ms().saturating_add(5_000), 0, remote_dev);
+        let otp_record = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: remote_dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x42; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"482910".to_vec()),
+                blob_ref: None,
+                size_bytes: 6,
+            }],
+            source_app_id: None,
+            source_app_name: Some("Messages".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 6,
+            expires_at_ms: Some(now_unix_ms().saturating_add(600_000)),
+            relay_seen: Vec::new(),
+            otp_info: Some(OtpInfo {
+                code: "482910".into(),
+                normalized_code: "482910".into(),
+                service_name: Some("GitHub".into()),
+                domain_hint: Some("github.com".into()),
+                channel: OtpChannel::Notification,
+                sender_label: Some("GitHub".into()),
+                confidence: 95,
+                consumed_at_ms: None,
+            }),
+        };
+
+        // 1. Engine policy gate blocks replicated OTP items for passive remote delivery.
+        assert_eq!(
+            evaluate_engine_remote_policy(&state, &otp_record),
+            RemotePastePolicyDecision::HistoryOnly {
+                reason: "otp_handled_by_dedicated_worker"
+            }
+        );
+        // Pre-prepare passive gate rejects OTP BEFORE touching clipboard, whereas explicit write
+        // (`is_passive_remote == false`) prepares cleanly.
+        assert!(
+            prepare_clipboard_write_async(&state, &otp_record, false, false, true)
+                .await
+                .is_err(),
+            "passive remote prepare must reject replicated OTP items"
+        );
+        assert!(
+            prepare_clipboard_write_async(&state, &otp_record, false, false, false)
+                .await
+                .is_ok(),
+            "explicit manual prepare for OTP record must remain allowed"
+        );
+
+        // Normal non-OTP remote text still passes policy and passive prepare cleanly.
+        let mut normal_record = otp_record.clone();
+        normal_record.id = Uuid::now_v7();
+        normal_record.otp_info = None;
+        normal_record.representations[0].inline_data = Some(b"Normal remote text".to_vec());
+        normal_record.representations[0].size_bytes = 18;
+        normal_record.total_size_bytes = 18;
+        assert_eq!(
+            evaluate_engine_remote_policy(&state, &normal_record),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert!(
+            prepare_clipboard_write_async(&state, &normal_record, false, false, true)
+                .await
+                .is_ok()
+        );
+
+        // 2. End-to-end Win32 clipboard verification (when desktop clipboard is available):
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            engine.shutdown();
+            return;
+        };
+
+        let sentinel = "UniSync H2 OTP passive-guard sentinel";
+        let sentinel_seq = write_plain_text_without_origin(sentinel).expect("seed sentinel");
+
+        let svc = WindowsClipboardService::start(engine.clone(), dir.path().join("staging"))
+            .expect("start WindowsClipboardService");
+
+        // Post-prepare commit gate (`apply_prepared_write_now` with `Some(PassiveRemoteGuard)`)
+        // MUST skip OTP before OpenClipboard / EmptyClipboard and leave sentinel untouched.
+        let prepared_otp = prepare_text_write(&otp_record, false).expect("prepare otp text");
+        apply_prepared_write_now(
+            svc.hwnd as HWND,
+            &svc.shared,
+            &otp_record,
+            false,
+            PreparedClipboardWrite::Text(prepared_otp),
+            Some(PassiveRemoteGuard {
+                baseline_seq: sentinel_seq,
+                session: svc.shared.automatic_sync.session().unwrap(),
+            }),
+        )
+        .expect("guarded passive OTP write returns Ok without clobbering");
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(sentinel),
+            "passive remote commit gate must never overwrite OS clipboard with replicated OTP"
+        );
+
+        // Live paired replication: a replicated OTP item must NOT be written by the generic
+        // WindowsClipboardService RemotePaste handler even with otp_config.auto_copy_incoming=true.
+        let peer_dir = tempdir().unwrap();
+        let peer = start_isolated_engine(peer_dir.path()).await;
+        let mut rx_events = engine.subscribe();
+        let pin = peer
+            .start_pairing_acceptor(unisync_protocol::PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+        engine
+            .pair_with_pin(peer.local_quic_addr(), &pin)
+            .await
+            .expect("pair engines");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut peer_otp_cfg = peer.otp_config();
+        peer_otp_cfg.enabled = true;
+        peer.set_otp_config(peer_otp_cfg)
+            .expect("enable peer otp config");
+        let sent_otp = peer
+            .capture_otp(unisync_core::OtpCaptureInput {
+                raw_text: "Your GitHub verification code is 482910. Expires in 5 minutes.".into(),
+                title: Some("GitHub".into()),
+                sender: Some("GitHub".into()),
+                app_id: Some("com.apple.MobileSMS".into()),
+                app_name: Some("Messages".into()),
+                channel: OtpChannel::Notification,
+                received_at_ms: now_unix_ms(),
+            })
+            .await
+            .expect("capture peer otp")
+            .expect("saved peer otp");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::RemotePasteReceived(rec)) = rx_events.recv().await {
+                    if rec.id == sent_otp.id {
+                        assert!(rec.otp_info.is_some());
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("receiver received replicated OTP RemotePasteReceived event");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(sentinel),
+            "WindowsClipboardService must NOT auto-write replicated OTP via RemotePasteReceived"
+        );
+
+        // Explicit manual write (`write_record_and_wait`, passive_remote == None) AND direct
+        // `write_otp_to_clipboard` MUST still work with Windows ephemeral OTP privacy markers.
+        svc.write_record_and_wait(sent_otp.clone(), false)
+            .await
+            .expect("explicit manual OTP PasteRecord write must succeed");
+        {
+            open_clipboard_with_retry(ptr::null_mut()).expect("open clipboard");
+            let _guard = ClipboardCloseGuard;
+            let fmts = formats();
+            assert_eq!(read_unicode_text().as_deref(), Some("482910"));
+            assert_ne!(unsafe { IsClipboardFormatAvailable(fmts.origin) }, 0);
+            assert_eq!(read_dword_format(fmts.can_include_history), Some(0));
+            assert_eq!(read_dword_format(fmts.can_upload_cloud), Some(0));
+            assert_ne!(unsafe { IsClipboardFormatAvailable(fmts.exclude_monitor) }, 0);
+        }
+
+        write_otp_to_clipboard("739201").expect("direct write_otp_to_clipboard must succeed");
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some("739201"));
+
+        svc.stop();
+        peer.shutdown();
         engine.shutdown();
     }
 }

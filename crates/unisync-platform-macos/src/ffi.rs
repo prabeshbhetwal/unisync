@@ -90,8 +90,9 @@ extern "C" {
     pub fn unisync_macos_begin_background_activity(
         reason_ptr: *const u8,
         reason_len: usize,
-    ) -> *mut c_void;
-    pub fn unisync_macos_end_background_activity(handle: *mut c_void);
+    ) -> u64;
+    pub fn unisync_macos_end_background_activity(handle: u64) -> bool;
+    pub fn unisync_macos_background_activity_active_count() -> u64;
     pub fn unisync_macos_register_wake_observer(
         callback: WakeCallbackFn,
         context: *mut c_void,

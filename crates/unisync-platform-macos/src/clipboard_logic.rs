@@ -95,6 +95,11 @@ pub fn evaluate_remote_clipboard_policy(
     policy: ClipboardDownloadPolicy,
     record: &PasteRecord,
 ) -> RemotePastePolicyDecision {
+    if record.otp_info.is_some() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "otp_handled_by_dedicated_worker",
+        };
+    }
     if !policy.is_valid() {
         return RemotePastePolicyDecision::HistoryOnly {
             reason: "policy_invalid",
@@ -498,6 +503,327 @@ pub fn group_manifest_by_top_level_roots(
         .into_iter()
         .filter_map(|root| grouped.remove(&root).map(|items| (root, items)))
         .collect())
+}
+
+/// Outcome of delivering a `ClipboardDownloadAvailabilityChanged` notification to
+/// [`PendingImageRetryState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityOutcome<Meta> {
+    /// No matching live image is in flight or awaiting availability.
+    Ignored,
+    /// A matching live image preparation is currently in flight; availability has been latched
+    /// so if live preparation fails with a retryable engine error, it will immediately retry.
+    RecordedForInFlight,
+    /// A previously failed live image preparation was awaiting availability and has been consumed
+    /// once for retry.
+    ReadyToRetry(Meta),
+}
+
+#[derive(Debug)]
+enum PendingImagePhase<Id, Meta> {
+    Idle,
+    InFlight {
+        attempt_id: u64,
+        item: Id,
+        meta: Meta,
+        availability_observed: bool,
+    },
+    AwaitingAvailability {
+        attempt_id: u64,
+        item: Id,
+        meta: Meta,
+    },
+}
+
+/// Coordinates the single latest live remote image delivery across asynchronous preparation so
+/// availability notifications arriving before or during async prep are coalesced and retried
+/// immediately if live preparation fails with a retryable error.
+///
+/// Tracks a monotonic `generation` counter and `active_hlc` across ALL passive remote paste
+/// preparations so an older preparation finishing late (after a newer revision arrived or queued
+/// a pending retry) can never overwrite, clear, or invalidate the newer revision's state.
+#[derive(Debug)]
+pub struct PendingImageRetryState<Id, Meta> {
+    next_attempt_id: u64,
+    generation: u64,
+    active_hlc: Option<HlcTimestamp>,
+    phase: PendingImagePhase<Id, Meta>,
+}
+
+impl<Id, Meta> Default for PendingImageRetryState<Id, Meta> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Id, Meta> PendingImageRetryState<Id, Meta> {
+    pub fn new() -> Self {
+        Self {
+            next_attempt_id: 0,
+            generation: 0,
+            active_hlc: None,
+            phase: PendingImagePhase::Idle,
+        }
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        self.generation
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn active_hlc(&self) -> Option<HlcTimestamp> {
+        self.active_hlc
+    }
+
+    /// Returns `true` only when `generation` is still the active preparation generation and has
+    /// not been superseded by a newer revision or invalidated.
+    pub fn can_commit_generation(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    /// Returns `true` when an incoming remote paste is strictly older than either an active
+    /// in-flight preparation OR a newer queued pending image retry.
+    pub fn should_skip_older_remote(
+        &self,
+        incoming_hlc: HlcTimestamp,
+        has_running_prepare: bool,
+    ) -> bool {
+        (has_running_prepare || !self.is_idle())
+            && self
+                .active_hlc
+                .is_some_and(|active_hlc| incoming_hlc < active_hlc)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, PendingImagePhase::Idle)
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        matches!(self.phase, PendingImagePhase::InFlight { .. })
+    }
+
+    pub fn is_awaiting_availability(&self) -> bool {
+        matches!(self.phase, PendingImagePhase::AwaitingAvailability { .. })
+    }
+
+    /// Clears any in-flight or awaiting retry state and advances `generation` so any late
+    /// completion from a prior preparation is fenced off.
+    pub fn clear(&mut self) {
+        self.bump_generation();
+        self.active_hlc = None;
+        self.phase = PendingImagePhase::Idle;
+    }
+
+    /// Handles a `LocalPasteCaptured` notification: always clears pending image retry state
+    /// (since the local pasteboard changed), and returns `true` (while bumping `generation`)
+    /// when a running older remote preparation must also be aborted and fenced off.
+    pub fn on_local_capture(
+        &mut self,
+        local_hlc: HlcTimestamp,
+        has_running_prepare: bool,
+    ) -> bool {
+        self.phase = PendingImagePhase::Idle;
+        if has_running_prepare
+            && self
+                .active_hlc
+                .is_some_and(|pending_hlc| local_hlc > pending_hlc)
+        {
+            self.bump_generation();
+            self.active_hlc = None;
+            true
+        } else {
+            if !has_running_prepare {
+                self.active_hlc = None;
+            }
+            false
+        }
+    }
+
+    /// Starts a non-image (or image-retry) remote preparation for `hlc`, advancing `generation`
+    /// and superseding any older in-flight or pending retry state.
+    pub fn begin_prepare(&mut self, hlc: HlcTimestamp) -> u64 {
+        let generation = self.bump_generation();
+        self.active_hlc = Some(hlc);
+        self.phase = PendingImagePhase::Idle;
+        generation
+    }
+
+    /// Starts a live remote image preparation for `hlc`, returning `(generation, attempt_id)`
+    /// that fence both late completions and stale retry wakeups.
+    pub fn begin_image_prepare(&mut self, hlc: HlcTimestamp, item: Id, meta: Meta) -> (u64, u64) {
+        let attempt_id = self.begin_in_flight(item, meta);
+        self.active_hlc = Some(hlc);
+        (self.generation, attempt_id)
+    }
+
+    /// Registers a live remote image BEFORE spawning/awaiting async preparation and returns a
+    /// monotonic attempt identifier fencing stale completions or wakeups.
+    pub fn begin_in_flight(&mut self, item: Id, meta: Meta) -> u64 {
+        self.bump_generation();
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1);
+        if self.next_attempt_id == 0 {
+            self.next_attempt_id = 1;
+        }
+        let attempt_id = self.next_attempt_id;
+        self.phase = PendingImagePhase::InFlight {
+            attempt_id,
+            item,
+            meta,
+            availability_observed: false,
+        };
+        attempt_id
+    }
+
+    /// Completes a preparation for `generation` (on normal apply, non-retryable failure, or
+    /// session deactivation). Returns `false` without touching `phase` or `active_hlc` if a
+    /// newer revision has already superseded `generation`.
+    pub fn finish_prepare(&mut self, generation: u64, attempt_id: Option<u64>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        if let Some(id) = attempt_id {
+            self.clear_in_flight(id);
+        }
+        if self.is_idle() {
+            self.active_hlc = None;
+        }
+        true
+    }
+
+    /// Completes a failed live preparation with a retryable engine error only if `generation` is
+    /// still current. Never overwrites or invalidates a newer revision's state.
+    pub fn finish_prepare_retryable_err(
+        &mut self,
+        generation: u64,
+        attempt_id: Option<u64>,
+    ) -> Option<u64> {
+        if self.generation != generation {
+            return None;
+        }
+        match attempt_id {
+            Some(id) => self.finish_in_flight_retryable_err(id),
+            None => {
+                self.active_hlc = None;
+                None
+            }
+        }
+    }
+
+    /// Clears an in-flight entry if `attempt_id` is still active (e.g. when async prep succeeded,
+    /// failed with a non-retryable error, or the session/pasteboard changed).
+    pub fn clear_in_flight(&mut self, attempt_id: u64) {
+        if matches!(
+            self.phase,
+            PendingImagePhase::InFlight {
+                attempt_id: cur,
+                ..
+            } if cur == attempt_id
+        ) {
+            self.phase = PendingImagePhase::Idle;
+            self.active_hlc = None;
+        }
+    }
+
+    /// Transitions a matching in-flight attempt to `AwaitingAvailability` after a retryable engine
+    /// fetch error. Returns `Some(attempt_id)` when an availability notification already arrived
+    /// before/during async prep so the caller immediately dispatches the retry.
+    pub fn finish_in_flight_retryable_err(&mut self, attempt_id: u64) -> Option<u64> {
+        let matches_attempt = matches!(
+            self.phase,
+            PendingImagePhase::InFlight {
+                attempt_id: cur,
+                ..
+            } if cur == attempt_id
+        );
+        if !matches_attempt {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.phase, PendingImagePhase::Idle);
+        match prev {
+            PendingImagePhase::InFlight {
+                attempt_id,
+                item,
+                meta,
+                availability_observed,
+            } => {
+                self.phase = PendingImagePhase::AwaitingAvailability {
+                    attempt_id,
+                    item,
+                    meta,
+                };
+                availability_observed.then_some(attempt_id)
+            }
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+
+    /// Consumes a ready retry queued for `attempt_id` at most once without disturbing any newer
+    /// attempt (even for the same item ID).
+    pub fn take_awaiting_for_attempt(&mut self, attempt_id: u64) -> Option<(Id, Meta)> {
+        let matches_attempt = matches!(
+            self.phase,
+            PendingImagePhase::AwaitingAvailability {
+                attempt_id: cur,
+                ..
+            } if cur == attempt_id
+        );
+        if !matches_attempt {
+            return None;
+        }
+        match std::mem::replace(&mut self.phase, PendingImagePhase::Idle) {
+            PendingImagePhase::AwaitingAvailability { item, meta, .. } => {
+                self.active_hlc = None;
+                Some((item, meta))
+            }
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+}
+
+impl<Id: Copy + Eq, Meta> PendingImageRetryState<Id, Meta> {
+    /// Handles a `ClipboardDownloadAvailabilityChanged(id)` notification.
+    ///
+    /// - If `id` is currently `InFlight`, latches `availability_observed = true` so the event is
+    ///   never lost before async prep finishes.
+    /// - If `id` is `AwaitingAvailability`, consumes it once and returns `ReadyToRetry(meta)`.
+    pub fn on_availability_changed(&mut self, id: Id) -> AvailabilityOutcome<Meta> {
+        match &mut self.phase {
+            PendingImagePhase::InFlight {
+                item,
+                availability_observed,
+                ..
+            } if *item == id => {
+                *availability_observed = true;
+                AvailabilityOutcome::RecordedForInFlight
+            }
+            PendingImagePhase::AwaitingAvailability { item, .. } if *item == id => {
+                match std::mem::replace(&mut self.phase, PendingImagePhase::Idle) {
+                    PendingImagePhase::AwaitingAvailability { meta, .. } => {
+                        self.active_hlc = None;
+                        AvailabilityOutcome::ReadyToRetry(meta)
+                    }
+                    other => {
+                        self.phase = other;
+                        AvailabilityOutcome::Ignored
+                    }
+                }
+            }
+            _ => AvailabilityOutcome::Ignored,
+        }
+    }
 }
 
 /// Default bounded same-revision retry limit on transient pasteboard contention.
@@ -1367,5 +1693,288 @@ mod tests {
         assert!(!otp_pasteboard_matches(Some("999999"), "482910"));
         assert!(!otp_pasteboard_matches(None, "482910"));
         assert!(!otp_pasteboard_matches(Some("482910"), "   "));
+    }
+
+    #[test]
+    fn pending_image_retains_and_retries_availability_arriving_before_or_during_async_prep() {
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+        assert!(state.is_idle());
+
+        // 1. Register in-flight BEFORE async prep runs.
+        let attempt = state.begin_in_flight(101, "rev-1");
+        assert!(state.has_in_flight());
+
+        // Unrelated item availability is ignored without clearing in-flight state.
+        assert_eq!(
+            state.on_availability_changed(999),
+            AvailabilityOutcome::Ignored
+        );
+        assert!(state.has_in_flight());
+
+        // 2. Availability arrives early (before/during async prep finishes) -> MUST be retained!
+        assert_eq!(
+            state.on_availability_changed(101),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+        // Repeated early notifications stay coalesced cleanly.
+        assert_eq!(
+            state.on_availability_changed(101),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+
+        // 3. Async prep fails with a retryable engine error -> immediately signals ready retry!
+        assert_eq!(state.finish_in_flight_retryable_err(attempt), Some(attempt));
+        assert!(state.is_awaiting_availability());
+
+        // 4. Applier consumes the ready retry ONCE.
+        assert_eq!(state.take_awaiting_for_attempt(attempt), Some((101, "rev-1")));
+        assert!(state.is_idle());
+
+        // 5. Duplicate wakeups or extra availability events do NOT double-retry.
+        assert_eq!(state.take_awaiting_for_attempt(attempt), None);
+        assert_eq!(
+            state.on_availability_changed(101),
+            AvailabilityOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn pending_image_early_availability_does_not_double_apply_when_async_prep_succeeds() {
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+        let attempt = state.begin_in_flight(202, "rev-ok");
+        assert_eq!(
+            state.on_availability_changed(202),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+
+        // Async prep succeeds -> clears in-flight state cleanly with zero pending retry.
+        state.clear_in_flight(attempt);
+        assert!(state.is_idle());
+        assert_eq!(state.finish_in_flight_retryable_err(attempt), None);
+        assert_eq!(state.take_awaiting_for_attempt(attempt), None);
+        assert_eq!(
+            state.on_availability_changed(202),
+            AvailabilityOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn pending_image_invalidation_and_supersession_prevent_stale_retry_resurrection() {
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+
+        // Invalidation (local copy / policy / space / circle change) while in-flight prevents
+        // the old failed prep from resurrecting a retry, even if availability arrived earlier.
+        let a1 = state.begin_in_flight(303, "rev-1");
+        assert_eq!(
+            state.on_availability_changed(303),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+        state.clear();
+        assert!(state.is_idle());
+        assert_eq!(state.finish_in_flight_retryable_err(a1), None);
+        assert!(state.is_idle());
+
+        // Supersession by a newer remote paste (even for the SAME item ID!) fences off the old
+        // attempt's failure, clear, and stale retry wakeup.
+        let a2 = state.begin_in_flight(404, "rev-old");
+        assert_eq!(
+            state.on_availability_changed(404),
+            AvailabilityOutcome::RecordedForInFlight
+        );
+        let a3 = state.begin_in_flight(404, "rev-new");
+        assert_ne!(a2, a3);
+
+        // Old attempt finishing or clearing cannot disturb `a3`.
+        state.clear_in_flight(a2);
+        assert!(state.has_in_flight());
+        assert_eq!(state.finish_in_flight_retryable_err(a2), None);
+        assert_eq!(state.take_awaiting_for_attempt(a2), None);
+
+        // `a3` fails without having observed availability -> awaits future availability.
+        assert_eq!(state.finish_in_flight_retryable_err(a3), None);
+        assert!(state.is_awaiting_availability());
+        // Stale wakeup for `a2` cannot steal `a3` even though both share item ID `404`!
+        assert_eq!(state.take_awaiting_for_attempt(a2), None);
+        assert!(state.is_awaiting_availability());
+        // Matching availability event consumes `a3` once.
+        assert_eq!(
+            state.on_availability_changed(404),
+            AvailabilityOutcome::ReadyToRetry("rev-new")
+        );
+        assert!(state.is_idle());
+    }
+
+    #[test]
+    fn replicated_otp_items_are_skipped_by_macos_passive_remote_policy_while_text_passes() {
+        use unisync_protocol::{
+            DeviceId, OtpChannel, OtpInfo, PasteRepresentation, PasteType, PlatformKind,
+        };
+        use uuid::Uuid;
+
+        let dev = DeviceId::from_ed25519_pub(&[0x44; 32]);
+        let hlc = HlcTimestamp::new(9_000, 0, dev);
+        let normal_text = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: [1; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"ordinary clipboard text".to_vec()),
+                blob_ref: None,
+                size_bytes: 23,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 23,
+            expires_at_ms: None,
+            relay_seen: Vec::new(),
+            otp_info: None,
+        };
+        let otp_record = PasteRecord {
+            id: Uuid::now_v7(),
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"482910".to_vec()),
+                blob_ref: None,
+                size_bytes: 6,
+            }],
+            total_size_bytes: 6,
+            otp_info: Some(OtpInfo {
+                code: "482910".into(),
+                normalized_code: "482910".into(),
+                service_name: Some("GitHub".into()),
+                domain_hint: Some("github.com".into()),
+                channel: OtpChannel::Sms,
+                sender_label: Some("GitHub".into()),
+                confidence: 96,
+                consumed_at_ms: None,
+            }),
+            ..normal_text.clone()
+        };
+
+        let off = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::Off,
+            limit_bytes: 0,
+        };
+        let text_only = ClipboardDownloadPolicy {
+            mode: ClipboardDownloadMode::TextOnly,
+            limit_bytes: 0,
+        };
+        let mac_default = ClipboardDownloadPolicy::for_platform(PlatformKind::MacOs);
+
+        for policy in [off, text_only, mac_default] {
+            assert_eq!(
+                evaluate_remote_clipboard_policy(policy, &otp_record),
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "otp_handled_by_dedicated_worker"
+                },
+                "generic macOS passive remote policy must never auto-apply replicated OTP items"
+            );
+        }
+        assert_eq!(
+            evaluate_remote_clipboard_policy(text_only, &normal_text),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(mac_default, &normal_text),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        // Explicit OTP pasteboard normalization/match helpers remain intact.
+        assert_eq!(normalize_otp_pasteboard_code("482910").unwrap(), "482910");
+        assert!(otp_pasteboard_matches(Some("482910"), "482910"));
+    }
+
+    #[test]
+    fn late_finishing_rev1_never_overwrites_or_invalidates_rev2_pending_retry_and_normal_completion_clears()
+    {
+        use unisync_protocol::DeviceId;
+
+        let dev = DeviceId::from_ed25519_pub(&[0x77; 32]);
+        let hlc_rev1 = HlcTimestamp::new(1_000, 0, dev);
+        let hlc_rev2 = HlcTimestamp::new(2_000, 0, dev);
+        let hlc_older = HlcTimestamp::new(500, 0, dev);
+
+        // Scenario 1: rev 1 (image) starts -> rev 2 (image) arrives & queues retry ->
+        // rev 1 finishes late (ok, retryable err, or non-retryable err) -> rev 2 pending retry preserved!
+        let mut state: PendingImageRetryState<u64, &'static str> = PendingImageRetryState::new();
+        let (gen1, att1) = state.begin_image_prepare(hlc_rev1, 100, "rev-1");
+        assert!(state.can_commit_generation(gen1));
+        assert_eq!(state.active_hlc(), Some(hlc_rev1));
+
+        // rev 2 arrives while rev 1 is running -> not skipped, supersedes rev 1.
+        assert!(!state.should_skip_older_remote(hlc_rev2, true));
+        let (gen2, att2) = state.begin_image_prepare(hlc_rev2, 200, "rev-2");
+        assert!(gen2 > gen1);
+        assert_ne!(att2, att1);
+
+        // rev 2 live fetch fails with retryable error and queues in AwaitingAvailability.
+        assert_eq!(state.finish_prepare_retryable_err(gen2, Some(att2)), None);
+        assert!(state.is_awaiting_availability());
+        assert_eq!(state.active_hlc(), Some(hlc_rev2));
+
+        // rev 1 finishes late: MUST NOT be allowed to commit, MUST NOT clear or overwrite rev 2!
+        assert!(!state.can_commit_generation(gen1));
+        assert!(!state.finish_prepare(gen1, Some(att1)));
+        assert_eq!(state.finish_prepare_retryable_err(gen1, Some(att1)), None);
+        assert_eq!(state.take_awaiting_for_attempt(att1), None);
+        assert!(
+            state.is_awaiting_availability(),
+            "rev 2 pending retry must be preserved after late rev 1 completion"
+        );
+        assert_eq!(state.active_hlc(), Some(hlc_rev2));
+
+        // Out-of-order older remote paste arriving while rev 2 is queued (even with no running
+        // prepare task) MUST be skipped without invalidating rev 2's pending retry!
+        assert!(state.should_skip_older_remote(hlc_older, false));
+        assert!(state.is_awaiting_availability());
+
+        // Availability for rev 2 arrives -> rev 2 is consumed intact!
+        assert_eq!(
+            state.on_availability_changed(200),
+            AvailabilityOutcome::ReadyToRetry("rev-2")
+        );
+        assert!(state.is_idle());
+        assert_eq!(state.active_hlc(), None);
+
+        // Scenario 2: rev 1 (non-image text/file, attempt_id = None) starts -> rev 2 (image)
+        // arrives & queues retry -> rev 1 finishes late -> rev 1 cannot commit over rev 2!
+        let gen_text = state.begin_prepare(hlc_rev1);
+        let (gen_img, att_img) = state.begin_image_prepare(hlc_rev2, 300, "rev-2-img");
+        assert_eq!(
+            state.finish_prepare_retryable_err(gen_img, Some(att_img)),
+            None
+        );
+        assert!(!state.can_commit_generation(gen_text));
+        assert!(!state.finish_prepare(gen_text, None));
+        assert!(state.is_awaiting_availability());
+        assert_eq!(
+            state.on_availability_changed(300),
+            AvailabilityOutcome::ReadyToRetry("rev-2-img")
+        );
+        assert!(state.is_idle());
+
+        // Scenario 3: Normal completion when NO newer rev arrived clears state cleanly.
+        let (gen_ok, att_ok) = state.begin_image_prepare(hlc_rev2, 400, "rev-normal");
+        assert!(state.can_commit_generation(gen_ok));
+        assert!(state.finish_prepare(gen_ok, Some(att_ok)));
+        assert!(state.is_idle());
+        assert_eq!(state.active_hlc(), None);
+        assert_eq!(
+            state.on_availability_changed(400),
+            AvailabilityOutcome::Ignored
+        );
     }
 }

@@ -466,7 +466,7 @@ pub(crate) struct AutoSyncCoordinator {
     state: Mutex<AutoSyncCoordinatorState>,
     latest_seq: Arc<AtomicU64>,
     committed_desired: Arc<AtomicBool>,
-    apply_lock: Mutex<()>,
+    apply_queue: crate::operation_queue::WriteQueue,
     applier: Arc<dyn AutoSyncApplier>,
 }
 
@@ -485,7 +485,7 @@ impl AutoSyncCoordinator {
             }),
             latest_seq: Arc::new(AtomicU64::new(0)),
             committed_desired: Arc::new(AtomicBool::new(initial_effective.unwrap_or(false))),
-            apply_lock: Mutex::new(()),
+            apply_queue: crate::operation_queue::WriteQueue::default(),
             applier,
         }
     }
@@ -530,7 +530,7 @@ impl AutoSyncCoordinator {
             ticket.cancel();
             return Err(AutoSyncError::ShuttingDown);
         }
-        let _exec = lock_unpoisoned(&self.apply_lock);
+        let _exec = self.apply_queue.enter();
         if self.is_shutting_down() {
             ticket.cancel();
             return Err(AutoSyncError::ShuttingDown);
@@ -597,7 +597,7 @@ impl AutoSyncCoordinator {
 /// stale in-memory state on error.
 pub(crate) fn transition_auto_sync(
     prefs: &Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: &Arc<Mutex<()>>,
+    prefs_writer: &Arc<crate::operation_queue::WriteQueue>,
     data_dir: &Path,
     coordinator: &AutoSyncCoordinator,
     desired: bool,
@@ -606,7 +606,7 @@ pub(crate) fn transition_auto_sync(
         return Err(AutoSyncError::ShuttingDown);
     }
 
-    let _writer = lock_unpoisoned(prefs_writer);
+    let _writer = prefs_writer.enter();
     if coordinator.is_shutting_down() {
         return Err(AutoSyncError::ShuttingDown);
     }
@@ -794,7 +794,7 @@ impl RemoteHostBackend for TauriRemoteHostBackend {
 /// Structurally holds ZERO `UniSyncEngine` or `AppState` references.
 pub(crate) struct DesktopRemoteHostAdapter<B: RemoteHostBackend> {
     prefs: Arc<RwLock<DesktopPrefs>>,
-    prefs_writer: Arc<Mutex<()>>,
+    prefs_writer: Arc<crate::operation_queue::WriteQueue>,
     data_dir: PathBuf,
     hotkey_registered: Arc<AtomicBool>,
     effective_os: Arc<Mutex<EffectiveOsSettings>>,
@@ -807,7 +807,7 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         prefs: Arc<RwLock<DesktopPrefs>>,
-        prefs_writer: Arc<Mutex<()>>,
+        prefs_writer: Arc<crate::operation_queue::WriteQueue>,
         data_dir: PathBuf,
         hotkey_registered: Arc<AtomicBool>,
         effective_os: Arc<Mutex<EffectiveOsSettings>>,
@@ -836,7 +836,7 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
             return Err(RemoteHostError::UnsupportedOnPlatform);
         }
 
-        let _writer = lock_unpoisoned(&self.prefs_writer);
+        let _writer = self.prefs_writer.enter();
         if self.is_shutting_down() {
             return Err(RemoteHostError::UnsupportedOnPlatform);
         }
@@ -909,7 +909,7 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
             return Err(RemoteHostError::Declined);
         };
 
-        let _writer = lock_unpoisoned(&self.prefs_writer);
+        let _writer = self.prefs_writer.enter();
         if self.is_shutting_down() {
             return Err(RemoteHostError::UnsupportedOnPlatform);
         }
@@ -1264,7 +1264,7 @@ mod tests {
     struct AdapterHarness {
         adapter: DesktopRemoteHostAdapter<MockBackend>,
         prefs: Arc<RwLock<DesktopPrefs>>,
-        prefs_writer: Arc<Mutex<()>>,
+        prefs_writer: Arc<crate::operation_queue::WriteQueue>,
         hotkey_registered: Arc<AtomicBool>,
         effective_os: Arc<Mutex<EffectiveOsSettings>>,
         auto_sync: Arc<AutoSyncCoordinator>,
@@ -1281,7 +1281,7 @@ mod tests {
         lock_unpoisoned(&backend.state).os_autostart = initial_effective.launch_at_login;
         let initial_auto_sync = Some(prefs.automatic_clipboard_sync);
         let prefs_arc = Arc::new(RwLock::new(prefs));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let hotkey_registered = Arc::new(AtomicBool::new(initial_effective.hotkey_preset.is_some()));
         let effective_os = Arc::new(Mutex::new(initial_effective));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -2004,7 +2004,7 @@ mod tests {
         let main_dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let prefs = Arc::new(RwLock::new(DesktopPrefs::default()));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let hotkey_registered = Arc::new(AtomicBool::new(true));
         let effective_os = Arc::new(Mutex::new(EffectiveOsSettings::new(
             Some(false),
@@ -2213,7 +2213,7 @@ mod tests {
         write_desktop_prefs_to_dir(dir.path(), &initial_prefs).unwrap();
 
         let prefs = Arc::new(RwLock::new(initial_prefs));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let shutting_down2 = Arc::new(AtomicBool::new(false));
         let coord2 = Arc::new(AutoSyncCoordinator::new(
             Some(false),
@@ -2297,7 +2297,7 @@ mod tests {
             applier,
         ));
         let prefs = Arc::new(RwLock::new(initial_prefs.clone()));
-        let prefs_writer = Arc::new(Mutex::new(()));
+        let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let err = transition_auto_sync(&prefs, &prefs_writer, dir.path(), &coord, false)
             .expect_err("closed worker channel must never confirm disable");
         assert_eq!(err, AutoSyncError::ChannelClosed);
@@ -2411,7 +2411,7 @@ mod tests {
                 applier,
             ));
             let prefs = Arc::new(RwLock::new(initial_prefs));
-            let prefs_writer = Arc::new(Mutex::new(()));
+            let prefs_writer = Arc::new(crate::operation_queue::WriteQueue::default());
 
             // Step 1: Enable times out while worker is delayed.
             let enable_err = transition_auto_sync(&prefs, &prefs_writer, dir.path(), &coord, true)
@@ -2477,7 +2477,7 @@ mod tests {
         // Fail the next atomic write without disturbing the committed file.
         std::fs::create_dir(dir.path().join("desktop_prefs.json.tmp")).unwrap();
         let prefs = Arc::new(RwLock::new(initial));
-        let writer = Arc::new(Mutex::new(()));
+        let writer = Arc::new(crate::operation_queue::WriteQueue::default());
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut coord = AutoSyncCoordinator::new(

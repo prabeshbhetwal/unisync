@@ -28,8 +28,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const VK_V: u16 = 0x56;
@@ -39,10 +39,17 @@ const VK_WIN_MASK: u16 = 0xFF;
 /// Marks a floating quick-picker HWND as non-activating (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`)
 /// so summoning or clicking a clipboard card never steals focus from the user's active app.
 pub fn make_hwnd_non_activating(hwnd: isize) -> Result<(), PlatformError> {
+    if hwnd == 0 || unsafe { IsWindow(hwnd as HWND) } == 0 {
+        return Err(PlatformError::Win32 {
+            api: "IsWindow",
+            code: ERROR_INVALID_WINDOW_HANDLE,
+        });
+    }
     let hwnd = hwnd as HWND;
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let updated = ex_style | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize);
+        SetLastError(0);
         let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
         if prev == 0 {
             let err = GetLastError();
@@ -143,7 +150,7 @@ pub fn configure_instant_overlay_window(hwnd: isize) -> Result<(), PlatformError
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         if ok == 0 {
             return Err(PlatformError::Win32 {
@@ -368,11 +375,8 @@ pub fn get_app_info_for_hwnd(hwnd: isize) -> Option<ForegroundAppInfo> {
         false
     } else {
         match process_is_elevated(proc_handle) {
-            Some(elevated) => elevated,
-            None => {
-                let err = unsafe { GetLastError() };
-                err == ERROR_ACCESS_DENIED
-            }
+            Ok(elevated) => elevated,
+            Err(err) => err == ERROR_ACCESS_DENIED,
         }
     };
     unsafe {
@@ -459,10 +463,10 @@ pub fn restore_foreground_hwnd(hwnd_raw: isize, timeout: Duration) -> bool {
     }
 }
 
-fn process_is_elevated(process: *mut c_void) -> Option<bool> {
+fn process_is_elevated(process: *mut c_void) -> Result<bool, u32> {
     let mut token: *mut c_void = ptr::null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
-        return None;
+        return Err(unsafe { GetLastError() });
     }
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut ret_len = 0u32;
@@ -475,13 +479,18 @@ fn process_is_elevated(process: *mut c_void) -> Option<bool> {
             &mut ret_len,
         )
     };
+    let last_err = if ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
     unsafe {
         CloseHandle(token);
     }
     if ok == 0 {
-        None
+        Err(last_err)
     } else {
-        Some(elevation.TokenIsElevated != 0)
+        Ok(elevation.TokenIsElevated != 0)
     }
 }
 
@@ -508,11 +517,8 @@ pub fn is_foreground_window_elevated() -> bool {
         return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
     }
     let elevated = match process_is_elevated(proc_handle) {
-        Some(elevated) => elevated,
-        None => {
-            let err = unsafe { GetLastError() };
-            err == ERROR_ACCESS_DENIED
-        }
+        Ok(elevated) => elevated,
+        Err(err) => err == ERROR_ACCESS_DENIED,
     };
     unsafe {
         CloseHandle(proc_handle);

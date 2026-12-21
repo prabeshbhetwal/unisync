@@ -11,7 +11,10 @@ use crate::media::{
     text_preempts_linux_image, trim_rtf_nul_padding, CapturedLinuxImage, LinuxCaptureSelection,
     LinuxSnapshotDisposition,
 };
-use crate::state::{classify_backend_stderr, BackendFailureKind};
+use crate::state::{
+    classify_backend_stderr, classify_wayland_watch_stderr, wayland_watch_proven_healthy,
+    BackendFailureKind, WaylandWatchExitKind,
+};
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -153,16 +156,23 @@ fn run_wl_copy_command(
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
 
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(stderr_stdio);
+    if stdin_payload.is_empty() {
+        cmd.stdin(Stdio::null());
+    } else {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::null()).stderr(stderr_stdio);
 
     let mut child = cmd.spawn().map_err(map_spawn_err)?;
 
-    let write_handle = child.stdin.take().map(|mut stdin| {
-        let owned = stdin_payload.to_vec();
-        std::thread::spawn(move || stdin.write_all(&owned))
-    });
+    let write_handle = if stdin_payload.is_empty() {
+        None
+    } else {
+        child.stdin.take().map(|mut stdin| {
+            let owned = stdin_payload.to_vec();
+            std::thread::spawn(move || stdin.write_all(&owned))
+        })
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -288,28 +298,64 @@ fn decode_wayland_image_cached(bytes: &[u8]) -> Option<CapturedLinuxImage> {
 }
 
 /// Event-driven Wayland change watcher backed by `wl-paste --watch printf "1\n"`.
-/// Avoids 4 Hz subprocess polling on healthy wlroots/ext-data-control compositors.
+/// Avoids 4 Hz subprocess polling on healthy wlroots/ext-data-control compositors and
+/// classifies watcher exit stderr so transient reloads recover automatically while unsupported
+/// compositors switch cleanly to XWayland.
 pub struct WaylandChangeWatcher {
     child: Child,
     changed: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    observed_real_event: Arc<AtomicBool>,
+    started_at: Instant,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    stderr_handle: Option<std::thread::JoinHandle<()>>,
     initial_pending: bool,
 }
 
 impl WaylandChangeWatcher {
-    pub fn try_start() -> Option<Self> {
+    pub fn try_start() -> Result<Self, WaylandWatchExitKind> {
         let mut child = Command::new("wl-paste")
             .args(["--watch", "printf", "1\n"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
+            .map_err(|_| WaylandWatchExitKind::Transient)?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WaylandWatchExitKind::Transient);
+        };
+        let stderr_pipe = child.stderr.take();
         let changed = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let observed_real_event = Arc::new(AtomicBool::new(false));
+        let started_at = Instant::now();
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let stderr_handle = if let Some(stderr) = stderr_pipe {
+            let err_capture = stderr_buf.clone();
+            match std::thread::Builder::new()
+                .name("unisync-wl-watch-err".into())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr.take(4096).read_to_end(&mut buf);
+                    *err_capture.lock().unwrap_or_else(|e| e.into_inner()) = buf;
+                }) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WaylandWatchExitKind::Transient);
+                }
+            }
+        } else {
+            None
+        };
+
         let c_flag = changed.clone();
         let a_flag = alive.clone();
+        let e_flag = observed_real_event.clone();
         if std::thread::Builder::new()
             .name("unisync-wl-watch".into())
             .spawn(move || {
@@ -320,6 +366,7 @@ impl WaylandChangeWatcher {
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
+                            e_flag.store(true, Ordering::Release);
                             c_flag.store(true, Ordering::Release);
                         }
                     }
@@ -330,13 +377,20 @@ impl WaylandChangeWatcher {
         {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(WaylandWatchExitKind::Transient);
         }
 
-        Some(Self {
+        Ok(Self {
             child,
             changed,
             alive,
+            observed_real_event,
+            started_at,
+            stderr_buf,
+            stderr_handle,
             initial_pending: true,
         })
     }
@@ -345,14 +399,41 @@ impl WaylandChangeWatcher {
         self.changed.store(true, Ordering::Release);
     }
 
+    /// Returns `true` once `wl-paste --watch` has either delivered a real stdout change event
+    /// or stayed alive for at least `WAYLAND_WATCH_MIN_RETRY_BACKOFF`.
+    pub fn is_proven_healthy(&self) -> bool {
+        wayland_watch_proven_healthy(
+            self.observed_real_event.load(Ordering::Acquire),
+            self.started_at.elapsed(),
+        )
+    }
+
+    fn classify_exit(&self) -> WaylandWatchExitKind {
+        let raw = self
+            .stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let stderr = String::from_utf8_lossy(&raw);
+        classify_wayland_watch_stderr(&stderr)
+    }
+
     /// Returns `Ok(true)` if `wl-paste --watch` reported a clipboard change, `Ok(false)` if idle,
-    /// or `Err(())` if the watcher exited (e.g. compositor lacks data-control -> fall back).
-    pub fn poll_changed(&mut self) -> Result<bool, ()> {
-        if !self.alive.load(Ordering::Acquire) {
-            return Err(());
-        }
-        if let Ok(Some(_)) = self.child.try_wait() {
-            return Err(());
+    /// or `Err(WaylandWatchExitKind)` if the watcher exited.
+    pub fn poll_changed(&mut self) -> Result<bool, WaylandWatchExitKind> {
+        if !self.alive.load(Ordering::Acquire) || matches!(self.child.try_wait(), Ok(Some(_))) {
+            let wait_deadline = Instant::now() + Duration::from_millis(100);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            if let Some(h) = self.stderr_handle.take() {
+                let _ = h.join();
+            }
+            return Err(self.classify_exit());
         }
         if self.initial_pending {
             self.initial_pending = false;
@@ -366,6 +447,9 @@ impl Drop for WaylandChangeWatcher {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(h) = self.stderr_handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -535,6 +619,57 @@ pub fn read_wayland_snapshot(
         }
         _ => Ok(None),
     }
+}
+
+/// Reads current plain text from the Wayland clipboard via `wl-paste --no-newline` without
+/// invoking capture privacy policies, returning `Ok(None)` when the clipboard is empty or
+/// holds non-text content (such as an image).
+pub fn read_wayland_plain_text() -> Result<Option<String>, LinuxPlatformError> {
+    let Some(advertised_formats) = wl_list_types()? else {
+        return Ok(None);
+    };
+    for candidate in [
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "text",
+        "STRING",
+    ] {
+        if let Some(mime) = find_mime(&advertised_formats, &[candidate]) {
+            if let Some(bytes) = wl_read_type(mime, true)? {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if !text.is_empty() {
+                    return Ok(Some(text));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Clears the Wayland clipboard via `wl-copy --clear` (invoking `program` with `args`).
+pub fn clear_wayland_clipboard(program: &str, args: &[&str]) -> Result<(), LinuxPlatformError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let (status, raw_stderr) = run_wl_copy_command(cmd, &[], WL_SUBPROCESS_TIMEOUT)?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&raw_stderr).trim().to_string();
+        return match classify_backend_stderr(&stderr) {
+            BackendFailureKind::CompositorUnsupported => {
+                Err(LinuxPlatformError::CompositorUnsupported(stderr))
+            }
+            BackendFailureKind::DisplayOrBackendUnavailable
+            | BackendFailureKind::EmptyOrUnsupportedType => {
+                Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
+                    format!("{program} {} exited with status {status}", args.join(" "))
+                } else {
+                    stderr
+                }))
+            }
+        };
+    }
+    Ok(())
 }
 
 /// Writes exact bytes under a specific MIME type to the Wayland clipboard via `wl-copy`.

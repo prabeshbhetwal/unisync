@@ -407,6 +407,10 @@ impl TrackedClipboardOtps {
     pub(crate) fn take(&mut self, item_id: Uuid) -> Vec<String> {
         self.by_item.remove(&item_id).unwrap_or_default()
     }
+
+    pub(crate) fn tracked_ids(&self) -> Vec<Uuid> {
+        self.by_item.keys().copied().collect()
+    }
 }
 
 // -----------------------------------------------------------------------------
