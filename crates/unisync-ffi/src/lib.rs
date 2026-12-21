@@ -25,7 +25,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::runtime::{Builder, Runtime};
-use unisync_core::engine::{DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS};
+use unisync_core::engine::{
+    ReliableEngineEvent, DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS,
+};
 use unisync_core::DEFAULT_QUIC_PORT;
 use unisync_core::{
     check_sparkle_appcast, classify_smart_lens, detect_entities, download_and_verify_update,
@@ -535,9 +537,8 @@ async fn ffi_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presence
 }
 
 enum CallbackDispatch {
-    RemotePaste(String),
-    StateChanged,
-    IosEvent(u8, Option<String>),
+    RemotePaste { id: Uuid, json: String },
+    Changed(u8),
 }
 
 fn forward_events(
@@ -546,80 +547,71 @@ fn forward_events(
     callbacks: Arc<Mutex<EventCallbacks>>,
 ) {
     let eng_clone = engine.clone();
-    let mut rx = engine.subscribe();
+    let mut rx = engine.subscribe_reliable();
 
     // Dedicated OS callback thread keeps blocking foreign callbacks (Android JNI / iOS C)
     // completely off the Tokio async worker pool and preserves event ordering.
-    let (cb_tx, cb_rx) = std::sync::mpsc::sync_channel::<CallbackDispatch>(256);
-    let cb_state = callbacks.clone();
+    let (cb_tx, mut cb_rx) = tokio::sync::mpsc::channel::<CallbackDispatch>(256);
     let _ = std::thread::Builder::new()
         .name("unisync-ffi-cb".into())
         .spawn(move || {
-            while let Ok(msg) = cb_rx.recv() {
+            while let Some(msg) = cb_rx.blocking_recv() {
                 let (on_remote, on_change, on_ios) = {
-                    let guard = cb_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = callbacks.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         guard.on_remote_paste.clone(),
                         guard.on_state_change.clone(),
                         guard.on_ios_event,
                     )
                 };
-                match msg {
-                    CallbackDispatch::RemotePaste(json) => {
-                        if let Some(cb) = on_remote {
-                            let _ = catch_unwind(AssertUnwindSafe(|| cb(json)));
-                        }
+                let (kind, item_id, json) = match msg {
+                    CallbackDispatch::RemotePaste { id, json } => {
+                        (IOS_EVENT_REMOTE_PASTE, Some(id), Some(json))
                     }
-                    CallbackDispatch::StateChanged => {
-                        if let Some(cb) = on_change {
-                            let _ = catch_unwind(AssertUnwindSafe(|| cb()));
-                        }
-                    }
-                    CallbackDispatch::IosEvent(kind, item_id) => {
-                        if let Some(cb) = on_ios {
-                            let _ = catch_unwind(AssertUnwindSafe(|| match item_id {
-                                Some(id_str) => {
-                                    if let Ok(cstr) = CString::new(id_str) {
-                                        cb(kind, cstr.as_ptr());
-                                    }
-                                }
-                                None => cb(kind, std::ptr::null()),
-                            }));
-                        }
-                    }
+                    CallbackDispatch::Changed(kind) => (kind, None, None),
+                };
+                if let Some(cb) = on_ios {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let item_id = item_id.and_then(|id| CString::new(id.to_string()).ok());
+                        let ptr = item_id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr());
+                        cb(kind, ptr);
+                    }));
+                }
+                if let (Some(cb), Some(json)) = (on_remote, json) {
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb(json)));
+                }
+                if let Some(cb) = on_change {
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb()));
                 }
             }
         });
 
     rt.spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(EngineEvent::RemotePasteReceived(rec)) => {
-                    if workspace::require_visible(&eng_clone, rec.id).is_err() {
-                        continue;
+        while let Some(event) = rx.recv().await {
+            let dispatch = match event {
+                ReliableEngineEvent::Event(event) => match *event {
+                    EngineEvent::RemotePasteReceived(rec) => {
+                        if workspace::require_visible(&eng_clone, rec.id).is_err() {
+                            continue;
+                        }
+                        CallbackDispatch::RemotePaste {
+                            id: rec.id,
+                            json: record_to_json(&eng_clone, &rec).to_string(),
+                        }
                     }
-                    let _ = cb_tx.try_send(CallbackDispatch::IosEvent(
-                        IOS_EVENT_REMOTE_PASTE,
-                        Some(rec.id.to_string()),
-                    ));
-                    let json = record_to_json(&eng_clone, &rec).to_string();
-                    let _ = cb_tx.try_send(CallbackDispatch::RemotePaste(json));
-                    let _ = cb_tx.try_send(CallbackDispatch::StateChanged);
+                    EngineEvent::PairingCompleted { .. } => {
+                        CallbackDispatch::Changed(IOS_EVENT_PAIRING_COMPLETED)
+                    }
+                    _ => CallbackDispatch::Changed(IOS_EVENT_CHANGED),
+                },
+                ReliableEngineEvent::NonUrgentLagged { .. } => {
+                    CallbackDispatch::Changed(IOS_EVENT_CHANGED)
                 }
-                Ok(event) => {
-                    let kind = if matches!(event, EngineEvent::PairingCompleted { .. }) {
-                        IOS_EVENT_PAIRING_COMPLETED
-                    } else {
-                        IOS_EVENT_CHANGED
-                    };
-                    let _ = cb_tx.try_send(CallbackDispatch::IosEvent(kind, None));
-                    let _ = cb_tx.try_send(CallbackDispatch::StateChanged);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = cb_tx.try_send(CallbackDispatch::IosEvent(IOS_EVENT_CHANGED, None));
-                    let _ = cb_tx.try_send(CallbackDispatch::StateChanged);
-                }
+            };
+            // Yield while the foreign callback thread catches up. The engine's reliable lane
+            // retains arrivals during backpressure, and a lagged change event requests a refresh.
+            if cb_tx.send(dispatch).await.is_err() {
+                break;
             }
         }
     });
@@ -3934,10 +3926,72 @@ mod android_jni {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     type IosEventSender = std::sync::mpsc::Sender<(u8, Option<Uuid>)>;
     static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
     static IOS_EVENTS: Mutex<Option<IosEventSender>> = Mutex::new(None);
+
+    #[test]
+    fn slow_mobile_callback_retains_a_burst_larger_than_the_callback_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default_for(
+            dir.path().join("mobile"),
+            "Mobile callback fixture".into(),
+            PlatformKind::Android,
+        );
+        config.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.enable_mdns = false;
+        config.enable_iroh = false;
+        config.url_previews_enabled = false;
+
+        let runtime = Runtime::new().unwrap();
+        let engine = runtime.block_on(UniSyncEngine::start(config)).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (callback_tx, callback_rx) = std::sync::mpsc::channel();
+        let first = AtomicBool::new(true);
+        let resume_rx = Mutex::new(resume_rx);
+        let callbacks = EventCallbacks {
+            on_state_change: Some(Arc::new(move || {
+                if first.swap(false, Ordering::Relaxed) {
+                    let _ = entered_tx.send(());
+                    let _ = resume_rx.lock().unwrap().recv();
+                }
+                let _ = callback_tx.send(());
+            })),
+            ..Default::default()
+        };
+        forward_events(&runtime, &engine, Arc::new(Mutex::new(callbacks)));
+
+        const CAPTURES: usize = 320;
+        let capture = |index| {
+            runtime
+                .block_on(engine.capture_local_text(
+                    format!("Synthetic mobile callback {index}"),
+                    None,
+                    None,
+                    &ClipboardProbe::default(),
+                ))
+                .unwrap()
+                .expect("fixture capture should persist");
+        };
+        capture(0);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for index in 1..CAPTURES {
+            capture(index);
+        }
+        resume_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for index in 0..CAPTURES {
+            callback_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("missing callback {}: {error}", index + 1));
+        }
+        engine.shutdown();
+    }
 
     struct StopEngine;
     impl Drop for StopEngine {
