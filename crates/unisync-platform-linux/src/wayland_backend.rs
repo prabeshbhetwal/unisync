@@ -634,12 +634,21 @@ pub(super) struct OtpProvider {
 const SIGKILL: i32 = 9;
 const OTP_MIME: &str = "text/plain;charset=utf-8";
 
-// Read at most one byte beyond the expected code so a longer selection cannot
-// match by prefix. Nonblocking reads keep the deadline effective even if a
-// stalled clipboard source holds the output descriptor after wl-paste exits.
+// wl-copy advertises the supplied text MIME type alongside the standard text
+// aliases. A fresh parameter identifies this publication without exposing the
+// code in argv, or even reading data from the previous selection.
+fn otp_offer_mime() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!(
+        "{OTP_MIME};unisync={:032x}",
+        u128::from_ne_bytes(bytes)
+    ))
+}
+
 fn otp_selection_matches(
     paste: &mut Command,
-    expected: &[u8],
+    offered_mime: &str,
     deadline: Instant,
 ) -> Result<bool, LinuxPlatformError> {
     let (reader, writer) = UnixStream::pair()?;
@@ -648,20 +657,24 @@ fn otp_selection_matches(
     paste.stdout(Stdio::null()); // close our writer before checking for EOF
     let mut probe = spawned.map_err(map_spawn_err)?;
     let result = (|| {
-        let mut output = reader.take(expected.len() as u64 + 1);
-        let mut bytes = Vec::with_capacity(expected.len() + 1);
+        const MAX_TYPES: usize = 64 * 1024;
+        let mut output = reader.take(MAX_TYPES as u64 + 1);
+        let mut bytes = Vec::new();
         while Instant::now() < deadline {
             let eof = match output.read_to_end(&mut bytes) {
                 Ok(_) => true,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => false,
                 Err(e) => return Err(LinuxPlatformError::Io(e)),
             };
-            if !expected.starts_with(&bytes) {
+            if bytes.len() > MAX_TYPES {
                 return Ok(false);
             }
             if let Some(status) = probe.try_wait()? {
                 if !status.success() || eof {
-                    return Ok(status.success() && bytes == expected);
+                    let types = String::from_utf8_lossy(&bytes);
+                    return Ok(status.success()
+                        && types.lines().any(|t| t == offered_mime)
+                        && types.lines().any(|t| t == OTP_MIME || t == "text/plain"));
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -724,12 +737,13 @@ impl OtpProvider {
             .spawn(move || {
                 let (stderr, writer) = UnixStream::pair()?;
                 stderr.set_nonblocking(true)?;
-                cmd.args(["--foreground", "--type", OTP_MIME])
+                let offered_mime = otp_offer_mime()?;
+                cmd.args(["--foreground", "--type", &offered_mime])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(OwnedFd::from(writer));
                 paste
-                    .args(["--no-newline", "--type", OTP_MIME])
+                    .arg("--list-types")
                     .stdin(Stdio::null())
                     .stderr(Stdio::null());
                 bind_to_owner_thread(&mut cmd);
@@ -747,8 +761,9 @@ impl OtpProvider {
                         .take()
                         .expect("piped stdin")
                         .write_all(code.as_bytes());
-                    // Foreground wl-copy has no ready notification. A successful
-                    // exact readback is required before the caller may paste.
+                    drop(code);
+                    // Equal digits may be coming from an older provider. Wait for
+                    // our offer and a compatible plain-text alias before pasting.
                     loop {
                         check_otp_provider(&mut child, &stderr)?;
                         let now = Instant::now();
@@ -758,7 +773,7 @@ impl OtpProvider {
                             ));
                         }
                         let attempt = deadline.min(now + Duration::from_millis(250));
-                        let matched = otp_selection_matches(&mut paste, code.as_bytes(), attempt);
+                        let matched = otp_selection_matches(&mut paste, &offered_mime, attempt);
                         check_otp_provider(&mut child, &stderr)?;
                         if matched? && Instant::now() < deadline {
                             write?;
@@ -770,7 +785,6 @@ impl OtpProvider {
                                 .min(Duration::from_millis(25)),
                         );
                     }
-                    drop(code);
                     if ready.send(()).is_ok() {
                         // Reap promptly on external ownership loss, including
                         // when expiry cleanup is disabled. Sender drop replaces
@@ -885,24 +899,33 @@ mod otp_tests {
     }
 
     #[test]
-    fn waits_for_delayed_publication_and_exact_readback() {
+    fn identical_old_digits_do_not_confirm_a_delayed_publication() {
         let dir = tempfile::tempdir().unwrap();
         let published = dir.path().join("published");
-        let mut copy = fake(r#"cat >/dev/null; sleep 0.2; : > "$PUBLISHED"; exec sleep 15"#);
+        let mut copy = fake(
+            r#"[ "$(cat)" = 482910 ] || exit 1
+            while [ ! -e "$PUBLISHED.probed" ]; do sleep 0.01; done
+            echo "$3" > "$PUBLISHED"; exec sleep 15"#,
+        );
         copy.env("PUBLISHED", &published);
         let mut paste = fake(
-            r#"[ "$#" = 3 ] && [ "$1" = --no-newline ] && [ "$2" = --type ] &&
-               [ "$3" = 'text/plain;charset=utf-8' ] || exit 1
-               if [ -e "$PUBLISHED" ]; then printf 482910; else printf 4829100; fi"#,
+            r#"if [ "$1" != --list-types ]; then printf 482910; exit 0; fi
+               echo text/plain
+               if [ -e "$PUBLISHED" ]; then cat "$PUBLISHED"; else
+                   echo 'text/plain;charset=utf-8;unisync=old'; : > "$PUBLISHED.probed"
+               fi"#,
         );
         paste.env("PUBLISHED", &published);
         let source = start(copy, paste).unwrap();
-        assert!(published.exists(), "acknowledged a longer, stale selection");
+        assert!(
+            published.exists(),
+            "acknowledged a different provider serving identical digits"
+        );
         assert!(source.release().unwrap());
     }
 
     #[test]
-    fn stalled_or_unsuccessful_readback_fails_closed() {
+    fn stalled_or_unsuccessful_publication_probe_fails_closed() {
         for probe in ["exec sleep 15", "printf 482910; exit 1", "printf 4829100"] {
             let before = Instant::now();
             let result = OtpProvider::start_with(
@@ -931,19 +954,24 @@ mod otp_tests {
         ));
     }
 
+    fn published_provider() -> OtpProvider {
+        let dir = tempfile::tempdir().unwrap();
+        let published = dir.path().join("published");
+        let mut cmd = fake(
+            r#"[ "$#" = 3 ] && [ "$1" = --foreground ] && [ "$2" = --type ] &&
+               [ "$(cat)" = 482910 ] || exit 1
+               echo "$3" > "$PUBLISHED"; exec sleep 30"#,
+        );
+        cmd.env("PUBLISHED", &published);
+        let mut probe = fake(r#"echo text/plain; cat "$PUBLISHED""#);
+        probe.env("PUBLISHED", published);
+        start(cmd, probe).unwrap()
+    }
+
     #[test]
     fn release_targets_only_the_original_provider_even_for_identical_codes() {
-        let provider = || {
-            let cmd = fake(
-                r#"[ "$#" = 3 ] && [ "$1" = --foreground ] && [ "$2" = --type ] &&
-                   [ "$3" = 'text/plain;charset=utf-8' ] && [ "$(cat)" = 482910 ] ||
-                   exit 1
-                   exec sleep 15"#,
-            );
-            start(cmd, fake("printf 482910")).unwrap()
-        };
-        let original = provider();
-        let newer = provider();
+        let original = published_provider();
+        let newer = published_provider();
         assert!(original.release().unwrap());
         assert!(
             newer.release().unwrap(),
@@ -953,11 +981,18 @@ mod otp_tests {
 
     #[test]
     fn ownership_loss_reaps_the_provider_without_an_expiry_request() {
-        let source = start(
-            fake("cat >/dev/null; exec sleep 0.3"),
-            fake("printf 482910"),
-        )
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let published = dir.path().join("published");
+        let mut copy = fake(
+            r#"cat >/dev/null; echo "$3" > "$PUBLISHED"
+               while [ -e "$PUBLISHED" ]; do sleep 0.01; done"#,
+        );
+        copy.env("PUBLISHED", &published);
+        let mut probe = fake(r#"echo text/plain; cat "$PUBLISHED""#);
+        probe.env("PUBLISHED", &published);
+        let source = start(copy, probe).unwrap();
+        // Simulate losing the selection only after startup is acknowledged.
+        std::fs::remove_file(published).unwrap();
         let deadline = Instant::now() + WL_SUBPROCESS_TIMEOUT;
         while !source.worker.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
