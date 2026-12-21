@@ -343,6 +343,10 @@ async function refreshDesktopOtps(force = false) {
   try {
     const res = await sendRuntimeMessage({ type: "get_active_otps", force });
     if (res?.settings) otpSettings = { ...otpSettings, ...res.settings };
+    if (typeof res?.desktopActive === "boolean" && res.desktopActive !== linked) {
+      linked = res.desktopActive;
+      status();
+    }
     desktopOtps = Array.isArray(res?.items) ? res.items.filter((i) => i.fromDesktop) : [];
     rebuildAllItems();
     render();
@@ -479,24 +483,29 @@ async function copyRawValue(value, label, item, closeAfter = false) {
   if (closeAfter) setTimeout(() => window.close(), 180);
 }
 
-async function copy(item, plainOnly = false, forceBurn = false) {
+async function copy(item, plainOnly = false, forceBurn = undefined) {
   if (!plainOnly && item.kind === "file") {
     downloadItem(item);
     return;
   }
   if (item.otpInfo && !item.otpDismissed) {
     const code = item.otpInfo.normalizedCode || item.otpInfo.code;
-    const shouldBurn = forceBurn || Boolean(otpSettings.burnAfterPaste);
+    const shouldBurn =
+      typeof forceBurn === "boolean" ? forceBurn : Boolean(otpSettings.burnAfterPaste);
     await navigator.clipboard.writeText(code);
     cursor = item.id;
+    let burnFailed = false;
     try {
       const res = await sendRuntimeMessage({
         type: "consume_otp",
         item_id: item.id,
         burn: shouldBurn,
+        fromDesktop: Boolean(item.fromDesktop),
       });
       if (res?.items) localItems = res.items;
-      if (shouldBurn) {
+      if (res?.ok === false) {
+        burnFailed = shouldBurn;
+      } else if (shouldBurn) {
         desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
         desktopItems = desktopItems.filter((o) => o.id !== item.id);
         if (expandedId === item.id) expandedId = "";
@@ -504,9 +513,16 @@ async function copy(item, plainOnly = false, forceBurn = false) {
       rebuildAllItems();
       render();
     } catch {
+      burnFailed = shouldBurn;
       /* Clipboard write succeeded */
     }
-    toast(shouldBurn ? "Code copied & burned" : "Verification code copied");
+    toast(
+      burnFailed
+        ? "Code copied (desktop burn failed)"
+        : shouldBurn
+          ? "Code copied & burned"
+          : "Verification code copied",
+    );
     setTimeout(() => window.close(), 220);
     return;
   }
@@ -559,8 +575,14 @@ async function burnOtp(item) {
     type: "consume_otp",
     item_id: item.id,
     burn: true,
+    fromDesktop: Boolean(item.fromDesktop),
   });
   if (res?.items) localItems = res.items;
+  if (res?.ok === false) {
+    rebuildAllItems();
+    render();
+    throw Error(res.error || "Could not burn verification code on desktop.");
+  }
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
   desktopItems = desktopItems.filter((o) => o.id !== item.id);
   revealedOtpIds.delete(item.id);
@@ -576,9 +598,20 @@ async function dismissOtp(item) {
     type: "dismiss_otp",
     item_id: item.id,
     suppress_sender: false,
+    fromDesktop: Boolean(item.fromDesktop),
   });
   if (res?.items) localItems = res.items;
+  if (res?.ok === false) {
+    rebuildAllItems();
+    render();
+    throw Error(res.error || "Could not dismiss verification code on desktop.");
+  }
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+  desktopItems = desktopItems.map((entry) =>
+    entry.id === item.id
+      ? { ...entry, otpInfo: undefined, otp_info: undefined, expiresAtMs: undefined, expires_at_ms: undefined, otpDismissed: true }
+      : entry,
+  );
   revealedOtpIds.delete(item.id);
   rebuildAllItems();
   render();
@@ -1470,17 +1503,22 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     void guard(message)("TOGGLE_PIN", { id: item.id });
   }
-  if ((e.key === "Delete" || e.key === "Backspace") && !item.fromDesktop) {
-    e.preventDefault();
-    void guard(async () => {
-      if (item.otpInfo && !item.otpDismissed) {
+  if (e.key === "Delete" || e.key === "Backspace") {
+    if (item.otpInfo && !item.otpDismissed) {
+      e.preventDefault();
+      void guard(async () => {
         await burnOtp(item);
-      } else {
+      })();
+      return;
+    }
+    if (!item.fromDesktop) {
+      e.preventDefault();
+      void guard(async () => {
         if (expandedId === item.id) expandedId = "";
         await message("DELETE_ITEM", { id: item.id });
         announce("Clip removed. Undo available for 60 seconds.");
-      }
-    })();
+      })();
+    }
   }
 });
 

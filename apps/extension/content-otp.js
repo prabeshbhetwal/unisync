@@ -938,7 +938,7 @@
       currentSettings = settings || currentSettings;
       revealed = !currentSettings.maskByDefault;
 
-      if (!host) {
+      if (!host || !host.parentNode) {
         host = doc.createElement("div");
         host.setAttribute("data-unisync-otp-host", "true");
         shadow = host.attachShadow({ mode: "open" });
@@ -994,6 +994,10 @@
       countdownEl.className = "countdown";
 
       const updateCountdown = () => {
+        if (!host || !host.parentNode) {
+          hide();
+          return;
+        }
         if (!expiresAtMs) {
           countdownEl.style.display = "none";
           return;
@@ -1008,6 +1012,9 @@
         countdownEl.classList.toggle("urgent", remaining < 60_000);
       };
       updateCountdown();
+      if (!chipEl || !host || !host.parentNode) {
+        return;
+      }
       if (expiresAtMs) {
         countdownTimer = setInterval(updateCountdown, 1000);
       }
@@ -1088,6 +1095,7 @@
       isVisible: () => Boolean(chipEl && host && host.parentNode),
       getCurrentTarget: () => currentTarget,
       getShadowRoot: () => shadow,
+      getHostElement: () => host,
     };
   }
 
@@ -1203,8 +1211,9 @@
         if (!chip.isVisible()) return;
         const focusedNow = doc.activeElement;
         const curr = chip.getCurrentTarget();
+        const liveHost = chip.getHostElement();
         if (focusedNow && curr && curr.inputs.includes(focusedNow)) return;
-        if (focusedNow && hostEl && hostEl.contains(focusedNow)) return;
+        if (focusedNow && liveHost && liveHost.contains(focusedNow)) return;
         chip.hide();
       }, 120);
     };
