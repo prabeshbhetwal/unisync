@@ -1,11 +1,31 @@
 import SwiftUI
+#if DEBUG && targetEnvironment(simulator)
+import UIKit
+#endif
 
 @main struct UniSyncApp: App {
     @UIApplicationDelegateAdaptor(UniSyncAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
+    #if DEBUG && targetEnvironment(simulator)
+    private let skipTestAnimations = ProcessInfo.processInfo.environment["UNISYNC_UI_TEST_SKIP_ANIMATIONS"] == "1"
+
+    init() {
+        if skipTestAnimations { UIView.setAnimationsEnabled(false) }
+    }
+    #endif
+
     var body: some Scene {
-        WindowGroup { UniSyncScene(store: appDelegate.store) }
+        WindowGroup {
+            #if DEBUG && targetEnvironment(simulator)
+            UniSyncScene(store: appDelegate.store)
+                .transaction { transaction in
+                    if skipTestAnimations { transaction.disablesAnimations = true }
+                }
+            #else
+            UniSyncScene(store: appDelegate.store)
+            #endif
+        }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 appDelegate.store.handleScenePhase(phase)
             }

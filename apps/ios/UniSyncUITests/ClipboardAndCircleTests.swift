@@ -653,6 +653,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         }
         app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_TEXT"] = clipboardText
         app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_IMAGE_TEXT"] = clipboardImageText
+        app.launchEnvironment["UNISYNC_UI_TEST_SKIP_ANIMATIONS"] = "1"
         Self.launchedApps.append(app)
         app.launch()
         let startLocal = app.buttons["Start Local"]
