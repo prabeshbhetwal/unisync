@@ -308,7 +308,7 @@ struct ActiveTeamPeerLink {
     team_circle_id: TeamCircleId,
     peer_ed25519: [u8; 32],
     remote_addr: SocketAddr,
-    established_at: Instant,
+    superseded: Arc<tokio::sync::Notify>,
     latency_ms: Option<f64>,
 }
 
@@ -5057,23 +5057,21 @@ impl UniSyncEngine {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
         let remote_addr = conn.remote_address();
+        let superseded = Arc::new(tokio::sync::Notify::new());
         let link = ActiveTeamPeerLink {
             conn: conn.clone(),
             peer_id,
             team_circle_id,
             peer_ed25519,
             remote_addr,
-            established_at: Instant::now(),
+            superseded: superseded.clone(),
             latency_ms,
         };
         {
             let mut links = self.team_runtime.team_links.write().await;
             if let Some(prev) = links.insert((peer_id, team_circle_id), link) {
-                if prev.conn.stable_id() != conn.stable_id()
-                    && !prev.is_closed()
-                    && prev.established_at.elapsed() >= Duration::from_secs(2)
-                {
-                    prev.conn.close(0u32.into(), b"superseded team link");
+                if prev.conn.stable_id() != conn.stable_id() {
+                    prev.superseded.notify_one();
                 }
             }
         }
@@ -5088,9 +5086,29 @@ impl UniSyncEngine {
         tokio::spawn(async move {
             let control_slots = Arc::new(tokio::sync::Semaphore::new(128));
             let blob_slots = Arc::new(tokio::sync::Semaphore::new(16));
+            // A second dial redirects new work immediately. Keep servicing the old
+            // connection until a full idle interval without application data. QUIC
+            // keepalives don't count. Drop only the reader's handle so remaining
+            // streams can finish without an explicit connection-wide close.
+            let drained = async {
+                superseded.notified().await;
+                let traffic = || {
+                    let stats = conn.stats();
+                    (stats.frame_tx.stream, stats.frame_rx.stream)
+                };
+                loop {
+                    let before = traffic();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    if before == traffic() {
+                        break;
+                    }
+                }
+            };
+            tokio::pin!(drained);
             loop {
                 let permit = tokio::select! {
                     _ = stop.recv() => break,
+                    _ = &mut drained => break,
                     p = control_slots.clone().acquire_owned() => match p {
                         Ok(p) => p,
                         Err(_) => break,
@@ -5098,6 +5116,7 @@ impl UniSyncEngine {
                 };
                 tokio::select! {
                     _ = stop.recv() => break,
+                    _ = &mut drained => break,
                     bi = conn.accept_bi() => {
                         let Ok((send, recv)) = bi else { break; };
                         // Re-verify Team Circle membership on EVERY incoming stream!

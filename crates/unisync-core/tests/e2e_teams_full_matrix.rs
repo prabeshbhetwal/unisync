@@ -251,11 +251,36 @@ async fn send_team_governance_over_quic(
 
         // 2. Push signed TeamEpochUpdate and wait for receiver to finish processing the stream.
         let (mut ep_send, mut ep_recv) = conn.open_bi().await.unwrap();
-        write_team_wire_message(&mut ep_send, &TeamWireMessage::TeamEpochUpdate(epoch.clone()))
-            .await
-            .unwrap();
+        write_team_wire_message(
+            &mut ep_send,
+            &TeamWireMessage::TeamEpochUpdate(epoch.clone()),
+        )
+        .await
+        .unwrap();
         ep_send.finish().unwrap();
-        let _ = timeout(Duration::from_secs(5), ep_recv.read_to_end(64)).await;
+        let finished = timeout(Duration::from_secs(5), ep_recv.read_to_end(64))
+            .await
+            .expect("recipient stalled processing TeamEpochUpdate");
+        // A signed LeaveUser closes the departing member's connection during application.
+        // Require the specific close code and the exact committed epoch in this case.
+        if matches!(epoch.body.action, TeamAction::LeaveUser { .. }) && finished.is_err() {
+            assert!(matches!(
+                conn.close_reason(),
+                Some(quinn::ConnectionError::ApplicationClosed(ref close))
+                    if close.error_code.into_inner() == u64::from(QUIC_ERR_UNTRUSTED_TEAM_PEER)
+            ));
+            assert_eq!(
+                peer.engine
+                    .storage()
+                    .load_team_circle_snapshot(tid)
+                    .unwrap()
+                    .unwrap()
+                    .latest_epoch,
+                *epoch
+            );
+        } else {
+            assert!(finished.expect("TeamEpochUpdate stream failed").is_empty());
+        }
 
         // 3. Push optional hash-bound TeamKeyGrant.
         if let Some(grant) = key_grant {
@@ -264,38 +289,51 @@ async fn send_team_governance_over_quic(
                 .await
                 .unwrap();
             kg_send.finish().unwrap();
-            let _ = timeout(Duration::from_secs(5), kg_recv.read_to_end(64)).await;
+            assert!(timeout(Duration::from_secs(5), kg_recv.read_to_end(64))
+                .await
+                .expect("recipient stalled processing TeamKeyGrant")
+                .expect("TeamKeyGrant stream failed")
+                .is_empty());
         }
 
         conn.close(0u32.into(), b"governance delivered");
     }
 }
 
-/// Applies a governance mutation on `author`, persists to `author`'s SQLCipher DB,
-/// and broadcasts the signed epoch (+ optional key grant) to `peers` over `/unisync/team/1`.
+/// Sign on a detached manager and let the engines validate and persist the change over QUIC.
+/// An active peer forwards the signed change to the author, exercising both directions.
 async fn commit_and_broadcast_governance(
     author: &LiveNode,
     tid: TeamCircleId,
     peers: &[&LiveNode],
     mutate: impl FnOnce(&mut TeamCircleManager, &DeviceIdentity) -> (TeamEpoch, Option<TeamKeyGrant>),
 ) -> (TeamEpoch, Option<TeamKeyGrant>) {
-    let author_id = author.identity();
-    let (epoch, grant) = {
-        let reg = author.engine.team_circles_registry();
-        let mut guard = reg.write().unwrap();
-        let mgr = guard.get_mut(&tid).expect("author holds team circle");
-        let res = mutate(mgr, &author_id);
-        let role = mgr
-            .role_of_device(&author.engine.device_id())
-            .unwrap_or(TeamRole::Member);
-        author
+    let mut signer = author
+        .engine
+        .team_circles_registry()
+        .read()
+        .unwrap()
+        .get(&tid)
+        .expect("author holds team circle")
+        .clone();
+    let (epoch, grant) = mutate(&mut signer, &author.identity());
+    send_team_governance_over_quic(author, tid, &epoch, grant.as_ref(), peers).await;
+    let active = signer.is_active_device(&author.engine.device_id());
+    if active {
+        send_team_governance_over_quic(peers[0], tid, &epoch, grant.as_ref(), &[author]).await;
+    }
+    for node in peers.iter().copied().chain(active.then_some(author)) {
+        let saved = node
             .engine
             .storage()
-            .save_team_circle_snapshot(mgr.snapshot(), role)
-            .expect("persist updated team snapshot");
-        res
-    };
-    send_team_governance_over_quic(author, tid, &epoch, grant.as_ref(), peers).await;
+            .load_team_circle_snapshot(tid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.latest_epoch, epoch, "signed epoch was not committed");
+        if let Some(grant) = &grant {
+            assert_eq!(saved.key_epoch_hash, grant.rotation_epoch_hash);
+        }
+    }
     (epoch, grant)
 }
 
@@ -520,9 +558,8 @@ async fn team_ttl_mode_full_matrix_ephemeral_extension_expiry_today_persistent()
         "extended EphemeralSession must NOT expire at original deadline"
     );
 
-    // EXPIRY: Shorten EphemeralSession expires_at_ms to `now + 500ms` so live wall-clock
-    // expiry + the engine's real 5-second background sweep (`purge_expired_team_state`) fire!
-    let soon_exp = now_unix_ms() + 500;
+    // Leave time for the two authenticated round trips before the real expiry sweep.
+    let soon_exp = now_unix_ms() + 5_000;
     commit_and_broadcast_governance(&host, eph_id, &[&member], |mgr, id| {
         let mut policy = mgr.policy().clone();
         policy.expires_at_ms = Some(soon_exp);
@@ -1506,7 +1543,16 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
         forged.signature = c1_id.sign(&sig_bytes).to_vec();
 
         send_team_governance_over_quic(&carol1, tid, &forged, None, &[&alice]).await;
-        sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            alice
+                .engine
+                .storage()
+                .load_team_circle_snapshot(tid)
+                .unwrap()
+                .unwrap()
+                .latest_epoch,
+            prev
+        );
         let alice_mgr = alice.engine.team_circles_registry().read().unwrap().get(&tid).unwrap().clone();
         assert_eq!(
             alice_mgr.current_epoch(),
@@ -2323,7 +2369,21 @@ async fn concurrent_teams_a_and_b_plus_personal_circle_zero_cross_leakage_and_in
     );
 
     // Personal clips NEVER leaked to Team A peer or Team B peer!
-    sleep(Duration::from_millis(250)).await;
+    eventually(
+        "both personal deliveries acknowledged by the intended device",
+        || async {
+            hub.engine
+                .clipboard_delivery_acks(personal_from_hub.id)
+                .unwrap()
+                == vec![personal_peer.engine.device_id()]
+                && personal_peer
+                    .engine
+                    .clipboard_delivery_acks(personal_from_peer.id)
+                    .unwrap()
+                    == vec![hub.engine.device_id()]
+        },
+    )
+    .await;
     for peer in [&team_a_peer, &team_b_peer] {
         assert!(peer
             .engine
@@ -2958,16 +3018,11 @@ fn build_offer_wire_from_host_db(host: &LiveNode, dispatch_id: DispatchId) -> Te
     }
 }
 
-/// Sends a real `/unisync/team/1` `TeamDispatchOffer` from `sender`'s real `DeviceIdentity`
-/// directly to `recipient`. When `read_reply` is false, drops the stream immediately after
-/// writing so the sender never receives `TeamDispatchOfferAck` (simulating a lost ACK).
-async fn send_raw_team_offer_over_quic(
+async fn connect_team_wire_peer(
     sender: &LiveNode,
     recipient: &LiveNode,
     tid: TeamCircleId,
-    offer: &TeamWireMessage,
-    read_reply: bool,
-) -> Option<TeamWireMessage> {
+) -> (QuicTransport, quinn::Connection) {
     let transport = QuicTransport::bind_with_teams(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         sender.identity(),
@@ -3007,10 +3062,142 @@ async fn send_raw_team_offer_over_quic(
     .await
     .unwrap();
     hs_s.finish().unwrap();
-    let _ = timeout(Duration::from_secs(5), read_team_wire_message(&mut hs_r))
+    let hello = timeout(Duration::from_secs(5), read_team_wire_message(&mut hs_r))
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        matches!(hello, Some(TeamWireMessage::TeamHello { team_circle_id, .. }) if team_circle_id == tid)
+    );
+    (transport, conn)
+}
+
+// The hello reply precedes registration. A heartbeat FIN proves the reader is active.
+async fn confirm_team_reader(conn: &quinn::Connection, tid: TeamCircleId) {
+    let (mut ping, mut pong) = conn.open_bi().await.unwrap();
+    write_team_wire_message(
+        &mut ping,
+        &TeamWireMessage::TeamHeartbeat {
+            team_circle_id: tid,
+            timestamp_ms: now_unix_ms(),
+        },
+    )
+    .await
+    .unwrap();
+    ping.finish().unwrap();
+    assert!(pong.read_to_end(64).await.unwrap().is_empty());
+}
+
+/// Hold the receiver's flow-control window after the first chunk. A successful cancellation
+/// must reach the peer on a separate stream before the receiver drains any more blob data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn team_cancel_reaches_peer_during_a_backpressured_blob() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let circle = host
+        .engine
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Cancellation".into(),
+            ttl_mode: TeamTtlMode::Persistent,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = circle.team_circle_id;
+    guest
+        .engine
+        .join_team_circle_room_code(
+            tid,
+            host.engine.local_quic_addr(),
+            &circle.room_code.unwrap(),
+        )
+        .await
+        .unwrap();
+    let path = host_dir.path().join("backpressure.bin");
+    const SIZE: usize = 16 * 1024 * 1024;
+    std::fs::write(&path, vec![0x5a; SIZE]).unwrap();
+    let item = host.engine.stage_team_file(path).await.unwrap().unwrap();
+    guest.shutdown();
+    let (_transport, conn) = connect_team_wire_peer(&guest, &host, tid).await;
+    timeout(Duration::from_secs(20), async {
+        confirm_team_reader(&conn, tid).await;
+        let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest.engine.user_identity().user_id,
+                recipient_device_ids: vec![guest.engine.device_id()],
+                item_ids: vec![item.id],
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        }).await.unwrap();
+        let id = batch.device_receipts[0].dispatch_id;
+        let (mut ack, mut offer) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_team_wire_message(&mut offer).await.unwrap(),
+            Some(TeamWireMessage::TeamDispatchOffer { dispatch_id, .. }) if dispatch_id == id));
+        write_team_wire_message(&mut ack, &TeamWireMessage::TeamDispatchOfferAck {
+            dispatch_id: id,
+            received_at_ms: now_unix_ms(),
+        }).await.unwrap();
+        ack.finish().unwrap();
+        let (mut response, mut accepted) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut response, &TeamWireMessage::TeamDispatchResponse {
+            dispatch_id: id,
+            decision: unisync_protocol::TeamConsentDecision::AcceptAll,
+            resume_offsets: Vec::new(),
+        }).await.unwrap();
+        response.finish().unwrap();
+        assert!(accepted.read_to_end(64).await.unwrap().is_empty());
+        let (mut inline_ack, mut inline) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_team_wire_message(&mut inline).await.unwrap(),
+            Some(TeamWireMessage::TeamDispatchInlineBatch { dispatch_id, .. }) if dispatch_id == id));
+        inline_ack.finish().unwrap();
+        let (_blob_ack, mut blob) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_team_wire_message(&mut blob).await.unwrap(),
+            Some(TeamWireMessage::TeamDispatchStreamOpen { dispatch_id, expected_remaining_bytes, .. })
+                if dispatch_id == id && expected_remaining_bytes == SIZE as u64));
+        let mut len = [0; 4];
+        blob.read_exact(&mut len).await.unwrap();
+        let n = u32::from_be_bytes(len) as usize;
+        assert!((1..SIZE).contains(&n));
+        let mut first = vec![0; n];
+        blob.read_exact(&mut first).await.unwrap();
+        assert!(first.iter().all(|b| *b == 0x5a));
+        let status = || host.engine.storage().get_team_dispatch(id).unwrap().unwrap().status;
+        assert_eq!(status(), TeamDispatchStatus::Streaming);
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(async { host.engine.cancel_team_dispatch(id).await.unwrap() }, async {
+                let (mut ack, mut cancel) = conn.accept_bi().await.unwrap();
+                assert!(matches!(read_team_wire_message(&mut cancel).await.unwrap(),
+                    Some(TeamWireMessage::TeamDispatchCancel { dispatch_id, .. }) if dispatch_id == id));
+                ack.finish().unwrap();
+            });
+        }).await.expect("cancellation blocked behind the blob");
+        // Register a replacement before draining the old stream. A redial must
+        // not reset an unrelated reader still holding the old connection.
+        let (_new_transport, replacement) = connect_team_wire_peer(&guest, &host, tid).await;
+        confirm_team_reader(&replacement, tid).await;
+        let remaining = blob.read_to_end(SIZE).await.unwrap();
+        assert!(remaining.len() + n < SIZE, "sender continued through EOF");
+        assert_eq!(status(), TeamDispatchStatus::Cancelled);
+        assert!(conn.close_reason().is_none());
+    }).await.expect("backpressured dispatch stalled");
+    conn.close(0u32.into(), b"cancel verified");
+    host.shutdown();
+}
+
+/// Drop the stream without reading its ACK when simulating a lost reply.
+async fn send_raw_team_offer_over_quic(
+    sender: &LiveNode,
+    recipient: &LiveNode,
+    tid: TeamCircleId,
+    offer: &TeamWireMessage,
+    read_reply: bool,
+) -> Option<TeamWireMessage> {
+    let (transport, conn) = connect_team_wire_peer(sender, recipient, tid).await;
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_team_wire_message(&mut send, offer).await.unwrap();
