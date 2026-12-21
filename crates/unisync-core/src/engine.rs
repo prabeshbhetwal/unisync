@@ -287,169 +287,9 @@ impl EngineEvent {
     }
 }
 
-/// Event yielded by [`ReliableEventStream`], guaranteeing lossless urgent delivery alongside
-/// the high-capacity broadcast stream.
-#[derive(Debug, Clone)]
-pub enum ReliableEngineEvent {
-    /// A live [`EngineEvent`]. Urgent events (`EngineEvent::is_urgent() == true`) are delivered
-    /// exclusively from the lossless urgent lane (zero drops, zero duplicates) even if a high-rate
-    /// background burst overflows the main broadcast ring.
-    Event(Box<EngineEvent>),
-    /// The non-urgent broadcast ring overflowed by `skipped` events. Urgent arrivals were NOT
-    /// dropped; consumers should reconcile non-urgent snapshot state (e.g. discovery/history).
-    NonUrgentLagged { skipped: u64 },
-}
-
-/// Error returned by [`ReliableEventStream::try_recv`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReliableTryRecvError {
-    Empty,
-    Closed,
-}
-
-/// Overflow-safe production event stream pairing `UniSyncEngine`'s broadcast channel with its
-/// lossless urgent arrival lane (`OtpReceived`, `TeamOfferArrived`, `RemotePasteReceived`,
-/// `FileTransferUpdated(Offered | terminal)`, `PairingCompleted`, `CircleUpdated`, `PeerConnected`,
-/// `PeerDisconnected`, `TeamInboxChanged`, `TeamCirclesChanged`, etc.).
-///
-/// Urgent events are strictly prioritized ahead of non-urgent events, delivered exactly once
-/// (filtered out on the broadcast branch), and NEVER lost to `RecvError::Lagged`.
-pub struct ReliableEventStream {
-    broadcast_rx: broadcast::Receiver<EngineEvent>,
-    urgent_rx: tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
-    broadcast_closed: bool,
-    urgent_closed: bool,
-}
-
-impl ReliableEventStream {
-    /// Receives the next event, strictly prioritizing lossless urgent arrivals ahead of
-    /// non-urgent broadcast traffic. Returns `None` once the engine event bus has closed and all
-    /// queued urgent events have been drained.
-    pub async fn recv(&mut self) -> Option<ReliableEngineEvent> {
-        loop {
-            if !self.urgent_closed {
-                match self.urgent_rx.try_recv() {
-                    Ok(ev) => return Some(ReliableEngineEvent::Event(Box::new(ev))),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        self.urgent_closed = true;
-                    }
-                }
-            }
-            if self.urgent_closed && self.broadcast_closed {
-                return None;
-            }
-            tokio::select! {
-                biased;
-                res = self.urgent_rx.recv(), if !self.urgent_closed => {
-                    match res {
-                        Some(ev) => return Some(ReliableEngineEvent::Event(Box::new(ev))),
-                        None => self.urgent_closed = true,
-                    }
-                }
-                res = self.broadcast_rx.recv(), if !self.broadcast_closed => {
-                    match res {
-                        Ok(ev) if ev.is_urgent() => continue,
-                        Ok(ev) => return Some(ReliableEngineEvent::Event(Box::new(ev))),
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            return Some(ReliableEngineEvent::NonUrgentLagged { skipped });
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            self.broadcast_closed = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Non-blocking variant of [`Self::recv`], draining urgent arrivals first.
-    pub fn try_recv(&mut self) -> Result<ReliableEngineEvent, ReliableTryRecvError> {
-        loop {
-            if !self.urgent_closed {
-                match self.urgent_rx.try_recv() {
-                    Ok(ev) => return Ok(ReliableEngineEvent::Event(Box::new(ev))),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        self.urgent_closed = true;
-                    }
-                }
-            }
-            if !self.broadcast_closed {
-                match self.broadcast_rx.try_recv() {
-                    Ok(ev) if ev.is_urgent() => continue,
-                    Ok(ev) => return Ok(ReliableEngineEvent::Event(Box::new(ev))),
-                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        return Ok(ReliableEngineEvent::NonUrgentLagged { skipped });
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => {
-                        return Err(ReliableTryRecvError::Empty);
-                    }
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        self.broadcast_closed = true;
-                    }
-                }
-            }
-            if self.urgent_closed && self.broadcast_closed {
-                return Err(ReliableTryRecvError::Closed);
-            }
-            return Err(ReliableTryRecvError::Empty);
-        }
-    }
-}
-
-/// Dual-lane event bus pairing a high-capacity broadcast channel for all subscribers with a
-/// lossless unbounded urgent-arrival lane so OTPs, Team offers, Direct File offers, and live
-/// Personal Clips can NEVER be lost to `RecvError::Lagged` under heavy background bursts.
-struct EngineEventBus {
-    broadcast: broadcast::Sender<EngineEvent>,
-    urgent: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<EngineEvent>>>,
-}
-
-impl EngineEventBus {
-    fn new(capacity: usize) -> Self {
-        let (broadcast, _) = broadcast::channel(capacity);
-        Self {
-            broadcast,
-            urgent: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
-        self.broadcast.subscribe()
-    }
-
-    fn subscribe_urgent(&self) -> tokio::sync::mpsc::UnboundedReceiver<EngineEvent> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut subs = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|s| !s.is_closed());
-        subs.push(tx);
-        rx
-    }
-
-    fn subscribe_reliable(&self) -> ReliableEventStream {
-        let (tx, urgent_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut subs = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|s| !s.is_closed());
-        subs.push(tx);
-        let broadcast_rx = self.broadcast.subscribe();
-        drop(subs);
-        ReliableEventStream {
-            broadcast_rx,
-            urgent_rx,
-            broadcast_closed: false,
-            urgent_closed: false,
-        }
-    }
-
-    fn send(&self, event: EngineEvent) -> usize {
-        if event.is_urgent() {
-            let mut subs = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
-            subs.retain(|tx| tx.send(event.clone()).is_ok());
-        }
-        self.broadcast.send(event).unwrap_or(0)
-    }
-}
+mod events;
+use events::EngineEventBus;
+pub use events::{ReliableEngineEvent, ReliableEventStream, ReliableTryRecvError, UrgentEventStream};
 
 /// Default rotating lifetime for an active 6-digit pairing PIN (seconds).
 pub const DEFAULT_PIN_PAIRING_TTL_SECS: u64 = 30;
@@ -1129,19 +969,16 @@ impl UniSyncEngine {
         self.events.subscribe()
     }
 
-    /// Subscribes to a lossless, lag-free urgent arrival channel that guarantees delivery of
-    /// incoming OTPs, Team Offers, Direct File Offers/Completions, Personal Clips, Pairing,
-    /// Circle, and Peer lifecycle events even if a high-volume burst overflows the main broadcast ring.
-    pub fn subscribe_urgent(&self) -> tokio::sync::mpsc::UnboundedReceiver<EngineEvent> {
-        self.events.subscribe_urgent()
+    /// Starts at the next urgent arrival. A paused receiver replays retained arrivals in
+    /// order and reports a gap as `broadcast::error::RecvError::Lagged`.
+    pub fn subscribe_urgent(&self) -> UrgentEventStream {
+        self.events.subscribe_urgent(&self.storage, &self.runtime)
     }
 
-    /// Subscribes to an overflow-safe production [`ReliableEventStream`] combining the main
-    /// broadcast channel with the lossless urgent arrival lane. Urgent arrivals are prioritized,
-    /// delivered exactly once, and never dropped on broadcast ring overflow, while non-urgent lag
-    /// is surfaced explicitly as [`ReliableEngineEvent::NonUrgentLagged`] for snapshot recovery.
+    /// Prioritizes urgent arrivals over background updates. Each lane reports its own
+    /// retention gaps so consumers can reconcile snapshots without replaying history as live.
     pub fn subscribe_reliable(&self) -> ReliableEventStream {
-        self.events.subscribe_reliable()
+        self.events.subscribe_reliable(&self.storage, &self.runtime)
     }
 
     pub fn storage(&self) -> &Storage {
@@ -1914,7 +1751,28 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_text_inner(plain_text, html, rtf, probe, false, None)
+        self.capture_text_inner(plain_text, html, rtf, probe, false, Default::default())
+            .await
+            .map(|saved| saved.map(|(rec, _)| rec))
+    }
+
+    /// Routes a CLI or browser copy using the classified record and its capture timestamp.
+    pub async fn capture_local_text_with_hints(
+        self: &Arc<Self>,
+        plain_text: String,
+        probe: &ClipboardProbe,
+        browser_profile: Option<String>,
+        tab_domain: Option<String>,
+        space: Option<unisync_protocol::SpaceId>,
+    ) -> Result<Option<(PasteRecord, crate::spaces::SpaceRoutingDecision)>, EngineError> {
+        let hints = spaces::TextRoutingHints {
+            space,
+            browser_profile,
+            tab_domain,
+            // Native hosts can configure rules directly in storage.
+            persisted_rules: Some(self.storage.list_space_routing_rules()?),
+        };
+        self.capture_text_inner(plain_text, None, None, probe, false, hints)
             .await
     }
 
@@ -1931,8 +1789,13 @@ impl UniSyncEngine {
         probe: &ClipboardProbe,
         target_space: unisync_protocol::SpaceId,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_text_inner(plain_text, html, rtf, probe, false, Some(target_space))
+        let hints = spaces::TextRoutingHints {
+            space: Some(target_space),
+            ..Default::default()
+        };
+        self.capture_text_inner(plain_text, html, rtf, probe, false, hints)
             .await
+            .map(|saved| saved.map(|(rec, _)| rec))
     }
 
     /// Explicitly captures a user-initiated text/HTML/RTF paste even when automatic clipboard
@@ -1945,8 +1808,9 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_text_inner(plain_text, html, rtf, probe, true, None)
+        self.capture_text_inner(plain_text, html, rtf, probe, true, Default::default())
             .await
+            .map(|saved| saved.map(|(rec, _)| rec))
     }
 
     async fn capture_text_inner(
@@ -1956,8 +1820,8 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
         manual: bool,
-        explicit_space: Option<unisync_protocol::SpaceId>,
-    ) -> Result<Option<PasteRecord>, EngineError> {
+        hints: spaces::TextRoutingHints,
+    ) -> Result<Option<(PasteRecord, crate::spaces::SpaceRoutingDecision)>, EngineError> {
         let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
@@ -2206,8 +2070,9 @@ impl UniSyncEngine {
             otp_info: detected_otp_info,
         };
 
+        let routing = self.resolve_space_with_hints(&rec, hints);
         let saved_opt = self
-            .commit_and_broadcast_local(rec, &[], decision, explicit_space)
+            .commit_and_broadcast_local(rec, &[], decision, Some(routing.space))
             .await?;
         // Opt-in async URL <title> preview fetch (disabled by default for privacy)
         if let Some(ref saved) = saved_opt {
@@ -2226,7 +2091,7 @@ impl UniSyncEngine {
                 }
             }
         }
-        Ok(saved_opt)
+        Ok(saved_opt.map(|saved| (saved, routing)))
     }
 
     /// Loads the full bytes of a `PasteRepresentation` (resolving spilled `BlobRef`s from local
@@ -3026,9 +2891,11 @@ impl UniSyncEngine {
         self.otp_config.read().expect("otp cfg lock").clone()
     }
 
-    /// Validates every custom regex rule, sanitizes bounds, and atomically persists the OTP
+    /// Bounds the rule list, validates every retained regex, and atomically persists the OTP
     /// engine configuration to `<data_dir>/otp_config.json`.
     pub fn set_otp_config(&self, config: OtpConfig) -> Result<OtpConfig, EngineError> {
+        // Sanitization truncates the list but leaves raw patterns (including padding) intact.
+        let config = config.sanitized();
         for (idx, rule) in config.custom_rules.iter().enumerate() {
             if let Err(err) = validate_otp_regex(&rule.pattern) {
                 let label = if !rule.name.trim().is_empty() {
@@ -3043,11 +2910,10 @@ impl UniSyncEngine {
                 )));
             }
         }
-        self.persist_otp_config(config)
+        self.persist_sanitized_otp_config(config)
     }
 
-    fn persist_otp_config(&self, config: OtpConfig) -> Result<OtpConfig, EngineError> {
-        let sanitized = config.sanitized();
+    fn persist_sanitized_otp_config(&self, sanitized: OtpConfig) -> Result<OtpConfig, EngineError> {
         let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
         save_otp_config_file(&data_dir, &sanitized)?;
         *self.otp_config.write().expect("otp cfg lock") = sanitized.clone();
@@ -3209,7 +3075,7 @@ impl UniSyncEngine {
                 if let Some(ref app_id) = existing.source_app_id {
                     cfg.add_suppressed_app(app_id);
                 }
-                let _ = self.persist_otp_config(cfg);
+                let _ = self.persist_sanitized_otp_config(cfg.sanitized());
             }
         }
         let mutation = PasteMutation::DismissOtp {
@@ -7378,6 +7244,38 @@ mod pairing_rotation_tests {
         drop(transport);
         drop(engine);
         rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn otp_settings_validate_only_retained_rules_including_disabled_patterns() {
+        let dir = tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "OtpRuleBounds"))
+            .await
+            .unwrap();
+        let mut cfg = engine.otp_config();
+        cfg.custom_rules = (0..65)
+            .map(|i| crate::otp::CustomOtpRule {
+                id: i.to_string(),
+                name: format!("rule-{i}"),
+                pattern: if i == 64 { "[".into() } else { "a".into() },
+                service_hint: None,
+                enabled: i != 63,
+            })
+            .collect();
+        cfg.custom_rules[63].pattern = format!("{}a", " ".repeat(511));
+        let saved = engine
+            .set_otp_config(cfg)
+            .expect("ignore invalid 65th rule");
+        assert_eq!(saved.custom_rules.len(), 64);
+        assert_eq!(saved.custom_rules[63].pattern.len(), 512);
+
+        let mut invalid = saved.clone();
+        invalid.custom_rules[63].pattern.push(' ');
+        assert!(engine.set_otp_config(invalid).is_err());
+        assert_eq!(engine.otp_config(), saved);
+        let raw = std::fs::read(dir.path().join(OTP_CONFIG_FILENAME)).unwrap();
+        assert_eq!(serde_json::from_slice::<OtpConfig>(&raw).unwrap(), saved);
+        engine.shutdown();
     }
 
     #[tokio::test]

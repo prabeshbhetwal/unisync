@@ -1729,6 +1729,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_endpoint_recovers_only_after_owner_releases_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cli-endpoint.json");
+        let truncated = br#"{"pid":123,"addr":"127.0.0.1:"#;
+        {
+            let _owner = unisync_presence::try_acquire_data_dir(dir.path(), "desktop").unwrap();
+            std::fs::write(&path, truncated).unwrap();
+            assert_eq!(
+                execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules).await,
+                Err(3)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), truncated.as_slice());
+        }
+
+        let rules = execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules)
+            .await
+            .expect("an unlocked malformed endpoint must allow offline recovery");
+        assert!(rules.as_array().unwrap().is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn stale_endpoint_cleanup_requires_instance_lock_and_never_unlinks_locked_owner() {
         let dir = tempfile::tempdir().unwrap();
         let ep_path = dir.path().join("cli-endpoint.json");

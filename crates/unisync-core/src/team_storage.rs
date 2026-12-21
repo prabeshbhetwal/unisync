@@ -1051,6 +1051,22 @@ impl Storage {
                 }
             }
 
+            // Replacing the roster and invalidating capabilities are one commit.
+            // This covers signed departures and a competing admission chain, too.
+            tx.execute(
+                "UPDATE team_dispatches AS d
+                 SET status='cancelled', error_reason='device_revoked', updated_at_ms=?2
+                 WHERE d.team_circle_id=?1
+                   AND d.status IN ('queued_offline','offering','awaiting_consent','streaming')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM team_member_devices m WHERE m.team_circle_id=d.team_circle_id
+                         AND m.device_id=CASE d.direction WHEN 'outgoing' THEN d.recipient_device_id
+                                              ELSE d.sender_device_id END
+                         AND m.user_id=CASE d.direction WHEN 'outgoing' THEN d.recipient_user_id
+                                            ELSE d.sender_user_id END
+                   )",
+                params![&tid_hex, updated_at_ms as i64],
+            )?;
             tx.commit()?;
             Ok(())
         })
@@ -1591,16 +1607,36 @@ impl Storage {
     }
 
     /// A crash after acknowledging a response can leave no live consent waiter.
-    /// Only restart may put these rows back on the existing fair retry queue.
-    pub(crate) fn recover_team_consents(&self) -> Result<(), StorageError> {
+    /// Interrupted streams also need to reconcile with the receiver before resending.
+    pub(crate) fn recover_team_consents(
+        &self,
+        sender: DeviceId,
+        now: u64,
+    ) -> Result<(), StorageError> {
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE team_dispatches SET status='queued_offline'
-                 WHERE direction='outgoing' AND status='awaiting_consent'
+                 WHERE direction='outgoing' AND sender_device_id=?1
+                   AND status IN ('awaiting_consent','streaming')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
                    AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
-                [],
+                params![sender.to_hex(), now as i64],
             )?;
             Ok(())
+        })
+    }
+
+    /// A lost FIN or completion ACK is ambiguous. Only the streaming owner can
+    /// requeue it, preserving the exact grants and never reviving a terminal row.
+    pub(crate) fn retry_team_stream(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE team_dispatches SET status='queued_offline', updated_at_ms=?2
+                 WHERE dispatch_id=?1 AND direction='outgoing' AND status='streaming'
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                   AND EXISTS (SELECT 1 FROM team_dispatch_consents WHERE dispatch_id=?1)",
+                params![id.0.to_string(), now as i64],
+            )? == 1)
         })
     }
 
@@ -1611,7 +1647,8 @@ impl Storage {
                  JOIN team_dispatches d ON d.dispatch_id=c.dispatch_id
                  WHERE c.delivered=0 AND d.direction='incoming'
                    AND d.status IN ('streaming','declined')
-                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)",
+                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)
+                 ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64",
             )?;
             let rows = stmt.query_map([now as i64], |r| r.get::<_, String>(0))?;
             rows.map(|s| Ok(DispatchId(parse_uuid(&s?, "dispatch_id")?)))
@@ -1733,9 +1770,10 @@ impl Storage {
                 let mut stmt = tx.prepare(
                     "UPDATE team_dispatches
                      SET last_attempt_ms = ?2
-                     WHERE dispatch_id = ?1
-                       AND direction = 'outgoing'
-                       AND status IN ('queued_offline', 'offering')",
+                     WHERE dispatch_id = ?1 AND (
+                         (direction = 'outgoing' AND status IN ('queued_offline', 'offering'))
+                         OR (direction = 'incoming' AND status IN ('streaming', 'declined'))
+                     )",
                 )?;
                 for id in dispatch_ids {
                     let changed = stmt.execute(params![id.0.to_string(), next_ts])?;
@@ -1854,7 +1892,7 @@ impl Storage {
                    AND status IN ('queued_offline', 'offering')
                    AND recipient_device_id = ?1
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC",
+                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC LIMIT 64",
             )?;
             let rows = stmt.query_map(
                 params![recipient_device_id.to_hex(), now_ms as i64],
@@ -3022,6 +3060,7 @@ mod tests {
             .unwrap();
 
         let mut ordered_ids = Vec::with_capacity(70);
+        let mut replies = Vec::with_capacity(70);
         for i in 0u64..70 {
             let did = DispatchId(Uuid::now_v7());
             ordered_ids.push(did);
@@ -3053,6 +3092,28 @@ mod tests {
                 })
                 .unwrap();
         }
+
+        // Exercise the independent response queue, including declined offers.
+        for (idx, &outgoing) in ordered_ids.iter().enumerate() {
+            let mut row = storage.get_team_dispatch(outgoing).unwrap().unwrap();
+            row.direction = TeamDispatchDirection::Incoming;
+            row.status = TeamDispatchStatus::AwaitingConsent;
+            row.dispatch_id = DispatchId(Uuid::now_v7());
+            std::mem::swap(&mut row.sender_device_id, &mut row.recipient_device_id);
+            std::mem::swap(&mut row.sender_user_id, &mut row.recipient_user_id);
+            storage.insert_team_dispatch(&row).unwrap();
+            let decision = if idx % 2 == 0 {
+                TeamConsentDecision::AcceptAll
+            } else {
+                TeamConsentDecision::Declined { reason: None }
+            };
+            assert!(storage.decide_team_offer(row.dispatch_id, &decision, false, 4_000).unwrap());
+            replies.push(row.dispatch_id);
+        }
+        assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
+        assert_eq!(storage.mark_team_dispatches_attempted(&replies[..16], 5_000).unwrap(), 16);
+        replies.rotate_left(16);
+        assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
 
         // Cycle 1: first 64 oldest offers are selected.
         let cycle1 = storage.list_all_queued_offline_dispatches(5_000).unwrap();
@@ -3311,7 +3372,7 @@ mod tests {
             record(peer_dev, &TeamConsentDecision::AcceptAll),
             PeerConsentOutcome::Rejected
         );
-        storage.recover_team_consents().unwrap();
+        storage.recover_team_consents(host_dev, 3_003).unwrap();
         assert_eq!(
             storage.team_consent(out_did).unwrap(),
             Some((choice, false))
