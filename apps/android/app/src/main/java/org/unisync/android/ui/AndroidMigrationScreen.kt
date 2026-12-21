@@ -1,5 +1,6 @@
 package org.unisync.android.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -65,6 +66,10 @@ internal class AndroidMigrationModel : ViewModel() {
 
     fun clearError() {
         error = null
+    }
+
+    fun reportError(message: String) {
+        error = message
     }
 
     fun startFresh(context: Context): Boolean {
@@ -170,7 +175,13 @@ internal fun AndroidMigrationScreen(
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
-                        onClick = { picker.launch(arrayOf("*/*")) },
+                        onClick = {
+                            try {
+                                picker.launch(arrayOf("*/*"))
+                            } catch (_: ActivityNotFoundException) {
+                                model.reportError("No file picker is available on this device.")
+                            }
+                        },
                         enabled = !model.restoring,
                         shape = CircleShape,
                         modifier = Modifier

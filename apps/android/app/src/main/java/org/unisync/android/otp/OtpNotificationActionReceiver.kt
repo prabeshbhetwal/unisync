@@ -50,7 +50,7 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
                     Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
                 }
             } finally {
-                OtpNotificationManager.cancel(appContext, notifId)
+                OtpNotificationManager.cancel(appContext, itemId, notifId)
                 pending?.finish()
             }
         }

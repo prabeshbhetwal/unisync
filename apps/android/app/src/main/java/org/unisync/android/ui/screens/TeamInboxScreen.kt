@@ -100,7 +100,7 @@ private fun JSONObject.rows(key: String): List<JSONObject> {
 private fun JSONObject.optional(key: String): String? =
     if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
 
-private class InboxItem(json: JSONObject) {
+internal class InboxItem(json: JSONObject) {
     val id = json.getString("id")
     val kind = json.getString("kind")
     val size = formatBytes(json.getLong("bytes"))
@@ -110,7 +110,7 @@ private class InboxItem(json: JSONObject) {
     val saved = json.optBoolean("saved")
 }
 
-private class Delivery(json: JSONObject) {
+internal class Delivery(json: JSONObject) {
     val id = json.getString("id")
     val teamId = json.getString("teamId")
     val team = json.getString("team")
@@ -138,12 +138,32 @@ private class Delivery(json: JSONObject) {
     fun matches(other: Delivery) = id == other.id && teamId == other.teamId && time == other.time
 }
 
-private data class InboxSnapshot(
+internal data class InboxSnapshot(
     val offers: List<Delivery> = emptyList(),
     val bundles: List<Delivery> = emptyList(),
     val history: List<Delivery> = emptyList(),
     val canPromote: Boolean = false
 )
+
+internal object TeamInboxWire {
+    fun parseSnapshot(data: JSONObject): InboxSnapshot = InboxSnapshot(
+        offers = data.rows("offers").map(::Delivery),
+        bundles = data.rows("bundles").map(::Delivery),
+        history = data.rows("history").map(::Delivery),
+        canPromote = data.optBoolean("canPromote")
+    )
+
+    fun respondArgs(delivery: Delivery, acceptedItemIds: Set<String>?): JSONObject =
+        delivery.args()
+            .put("action", if (acceptedItemIds == null) "decline" else "accept")
+            .put("itemIds", JSONArray(acceptedItemIds.orEmpty().toList()))
+
+    fun promoteArgs(delivery: Delivery, item: InboxItem): JSONObject =
+        delivery.args(item).put("consent", true).put("reveal", item.sensitive)
+
+    fun dismissArgs(delivery: Delivery, item: InboxItem): JSONObject =
+        delivery.args(item)
+}
 
 private data class InboxDetail(val delivery: Delivery, val item: InboxItem, val body: JSONObject, val image: ImageBitmap?)
 private data class InboxPrompt(val title: String, val message: String, val confirm: String, val run: () -> Unit)
@@ -281,12 +301,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             while (true) {
                 try {
                     val data = inboxRequest(if (tab == InboxTab.INBOX) "list" else "history")
-                    snapshot = InboxSnapshot(
-                        data.rows("offers").map(::Delivery),
-                        data.rows("bundles").map(::Delivery),
-                        data.rows("history").map(::Delivery),
-                        data.optBoolean("canPromote")
-                    )
+                    snapshot = TeamInboxWire.parseSnapshot(data)
                     inspected = inspected?.takeIf { shown -> snapshot.offers.any { it.matches(shown) } }
                     detail = detail?.let { shown ->
                         val bundle = snapshot.bundles.firstOrNull { it.matches(shown.delivery) } ?: return@let null
@@ -342,7 +357,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             perform {
                 var missing = false
                 for (item in selected) {
-                    val result = inboxRequest("promote", delivery.args(item).put("consent", true).put("reveal", item.sensitive))
+                    val result = inboxRequest("promote", TeamInboxWire.promoteArgs(delivery, item))
                     if (!result.optBoolean("attachmentAvailable", true)) missing = true
                 }
                 detail = null
@@ -354,8 +369,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
 
     fun respond(delivery: Delivery, ids: Set<String>?) {
         perform {
-            inboxRequest("respond", delivery.args().put("action", if (ids == null) "decline" else "accept")
-                .put("itemIds", JSONArray(ids.orEmpty().toList())))
+            inboxRequest("respond", TeamInboxWire.respondArgs(delivery, ids))
             inspected = null
             actions.confirmFeedback()
             actions.message(if (ids == null) "Offer declined" else "Accepted. Items appear here after verification.")
@@ -580,7 +594,7 @@ private fun DeliveryHeader(delivery: Delivery) {
 }
 
 @Composable
-private fun OfferCard(
+internal fun OfferCard(
     offer: Delivery, revealed: Boolean, busy: Boolean, onInspect: () -> Unit,
     onAccept: (Set<String>) -> Unit, onDecline: () -> Unit
 ) {

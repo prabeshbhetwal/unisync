@@ -4,12 +4,11 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
-import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import org.unisync.android.service.BatteryOptimizationHelper
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
 
@@ -73,10 +72,7 @@ object OtpHealthChecker {
             NotificationManagerCompat.getEnabledListenerPackages(appContext).contains(appContext.packageName)
         }.getOrDefault(false)
 
-        val batteryUnrestricted = runCatching {
-            val pm = appContext.getSystemService(PowerManager::class.java)
-            pm?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false
-        }.getOrDefault(false)
+        val batteryUnrestricted = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(appContext)
 
         val foregroundActive = foregroundActiveOverride
             ?: (UniSyncForegroundService.engineState.value == UniSyncForegroundService.EngineState.READY)
@@ -102,20 +98,4 @@ object OtpHealthChecker {
     fun notificationAccessIntent(): Intent =
         Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-    fun batteryOptimizationIntent(context: Context): Intent {
-        val appDetails = appDetailsIntent(context)
-        val ignoreList = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val pm = context.packageManager
-        return when {
-            ignoreList.resolveActivity(pm) != null -> ignoreList
-            else -> appDetails
-        }
-    }
-
-    fun appDetailsIntent(context: Context): Intent =
-        Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.fromParts("package", context.packageName, null)
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 }
