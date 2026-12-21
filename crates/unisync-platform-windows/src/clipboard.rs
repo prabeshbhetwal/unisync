@@ -170,9 +170,16 @@ pub fn write_otp_to_clipboard(code: &str) -> Result<(), String> {
     write_tracked_otp(None, code)
 }
 
-// Keep only the latest OTP write. The revision is captured while we still
-// hold OpenClipboard and does not expose the code or item ID to other apps.
-static OTP_WRITE: Mutex<Option<(Option<u128>, u32)>> = Mutex::new(None);
+// CloseClipboard can synthesize formats and advance the sequence. Bind the
+// post-close revision to an independent marker placed under OpenClipboard.
+#[derive(Clone, Copy)]
+struct OtpWrite {
+    id: Option<u128>,
+    marker: uuid::Uuid,
+    sequence: u32,
+}
+
+static OTP_WRITE: Mutex<Option<OtpWrite>> = Mutex::new(None);
 
 pub fn write_otp_item_to_clipboard(id: u128, code: &str) -> Result<(), String> {
     write_tracked_otp(Some(id), code)
@@ -195,13 +202,23 @@ fn write_tracked_otp(id: Option<u128>, code: &str) -> Result<(), String> {
     }
 
     let fmts = formats();
-    set_global_bytes(fmts.origin, b"unisync").map_err(|e| e.to_string())?;
+    let marker = uuid::Uuid::now_v7();
+    set_global_bytes(fmts.origin, marker.as_bytes()).map_err(|e| e.to_string())?;
     write_ephemeral_otp_markers(fmts).map_err(|e| e.to_string())?;
     let bytes = encode_utf16_nul(clean);
     set_global_bytes(CF_UNICODETEXT as u32, &bytes).map_err(|e| e.to_string())?;
+    *lock_unpoisoned(&OTP_WRITE) = Some(OtpWrite {
+        id,
+        marker,
+        sequence: 0,
+    });
+    drop(_guard);
     let sequence = unsafe { GetClipboardSequenceNumber() };
-    *OTP_WRITE.lock().unwrap_or_else(|e| e.into_inner()) =
-        (sequence != 0).then_some((id, sequence));
+    if let Some(saved) = lock_unpoisoned(&OTP_WRITE).as_mut() {
+        if saved.marker == marker {
+            saved.sequence = sequence;
+        }
+    }
     Ok(())
 }
 
@@ -223,8 +240,16 @@ fn clear_tracked_otp(id: Option<u128>, code: &str) -> Result<bool, String> {
     open_clipboard_with_retry(ptr::null_mut()).map_err(|e| e.to_string())?;
     let _guard = ClipboardCloseGuard;
 
+    let Some(saved) = *lock_unpoisoned(&OTP_WRITE) else {
+        return Ok(false);
+    };
     let sequence = unsafe { GetClipboardSequenceNumber() };
-    if *OTP_WRITE.lock().unwrap_or_else(|e| e.into_inner()) != Some((id, sequence)) {
+    if saved.id != id
+        || saved.sequence == 0
+        || saved.sequence != sequence
+        || !read_raw_format(formats().origin)
+            .is_some_and(|bytes| bytes.starts_with(saved.marker.as_bytes()))
+    {
         return Ok(false);
     }
     let current = match read_raw_format_outcome(CF_UNICODETEXT as u32) {
@@ -243,7 +268,7 @@ fn clear_tracked_otp(id: Option<u128>, code: &str) -> Result<bool, String> {
         }
         .to_string());
     }
-    *OTP_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lock_unpoisoned(&OTP_WRITE) = None;
     Ok(true)
 }
 
