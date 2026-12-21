@@ -199,6 +199,14 @@ for (const satellite of ["stack", "offer"] as const) {
     expect(document.querySelector(".otp-pill-hud")).toBeNull();
     expect(document.querySelector(satellite === "stack" ? ".fifo-hud" : ".edge-blade")).not.toBeNull();
 
+    // The native dismissal emits expiry before a delayed, stale HUD snapshot.
+    await act(async () => { await emit("otp-expired", { item_id: "otp" }); });
+    await act(async () => {
+      await emit("unisync://ambient-hud", {
+        active_otps: [], paste_stack: stack, pending_team_offers: [],
+        privacy_veil: false, work_safe: false, mask_otp_by_default: true,
+      });
+    });
     await act(async () => {
       await emit("unisync://ambient-hud", {
         active_otps: [live],

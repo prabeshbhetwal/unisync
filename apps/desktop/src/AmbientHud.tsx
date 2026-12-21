@@ -496,6 +496,7 @@ export function AmbientHudWindow() {
   const copyTimer = useRef(0);
   const doneTimer = useRef(0);
   const closedOtpIdsRef = useRef<Set<string>>(new Set());
+  const otpRevisionRef = useRef(0);
   const pasteStackRef = useRef<PasteStackStateDto>(EMPTY_STACK);
   const prevStackJustDoneRef = useRef(false);
 
@@ -514,12 +515,6 @@ export function AmbientHudWindow() {
 
   const applyBackendOtps = useCallback((rawOtps: PasteItemDto[]) => {
     const valid = rawOtps.filter((item) => Boolean(item.otp_info));
-    const liveIds = new Set(valid.map((item) => item.id));
-    for (const closedId of Array.from(closedOtpIdsRef.current)) {
-      if (!liveIds.has(closedId)) {
-        closedOtpIdsRef.current.delete(closedId);
-      }
-    }
     setActiveOtps(valid.filter((item) => !closedOtpIdsRef.current.has(item.id)));
   }, []);
 
@@ -530,12 +525,13 @@ export function AmbientHudWindow() {
   }, []);
 
   const refreshState = useCallback(async () => {
+    const revision = ++otpRevisionRef.current;
     try {
       const [otps, stack] = await Promise.all([
         api.listActiveOtps().catch(() => [] as PasteItemDto[]),
         api.getPasteStackState().catch(() => EMPTY_STACK),
       ]);
-      applyBackendOtps(otps);
+      if (revision === otpRevisionRef.current) applyBackendOtps(otps);
       pasteStackRef.current = stack;
       setPasteStack(stack);
     } catch {
@@ -551,6 +547,7 @@ export function AmbientHudWindow() {
   useEffect(() => {
     const stops = [
       api.onAmbientHudUpdated((hud: AmbientHudStateDto) => {
+        ++otpRevisionRef.current;
         applyBackendOtps(hud.active_otps);
         pasteStackRef.current = hud.paste_stack;
         setPasteStack(hud.paste_stack);
@@ -559,6 +556,7 @@ export function AmbientHudWindow() {
         setOtpConfig((prev) => ({ ...prev, mask_by_default: hud.mask_otp_by_default }));
       }),
       api.onOtpArrival((arrival) => {
+        ++otpRevisionRef.current;
         closedOtpIdsRef.current.delete(arrival.item.id);
         setOtpConfig((prev) => ({ ...prev, mask_by_default: arrival.mask_by_default }));
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);
@@ -566,7 +564,8 @@ export function AmbientHudWindow() {
         setNowMs(Date.now());
       }),
       api.onOtpExpired((expired) => {
-        closedOtpIdsRef.current.delete(expired.item_id);
+        ++otpRevisionRef.current;
+        closedOtpIdsRef.current.add(expired.item_id);
         setActiveOtps((prev) => prev.filter((i) => i.id !== expired.item_id));
       }),
       api.onOtpConfigChanged(setOtpConfig),
@@ -713,6 +712,7 @@ export function AmbientHudWindow() {
   const handleOtpClose = () => {
     if (!currentOtp) return;
     const closedId = currentOtp.id;
+    ++otpRevisionRef.current;
     closedOtpIdsRef.current.add(closedId);
     const remainingCount = activeOtps.filter((i) => i.id !== closedId).length;
     setActiveOtps((prev) => prev.filter((i) => i.id !== closedId));
