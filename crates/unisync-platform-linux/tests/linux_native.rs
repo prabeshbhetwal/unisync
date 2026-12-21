@@ -393,7 +393,10 @@ async fn native_linux_capture_dedup_write_and_two_peer_sync() {
 #[test]
 #[ignore = "requires isolated Xvfb or headless Wayland display"]
 fn native_otp_expiry_preserves_replacement_selection() {
-    use unisync_platform_linux::{clear_clipboard_if_matches, write_otp_to_clipboard};
+    use unisync_platform_linux::{
+        clear_clipboard_if_matches, clear_otp_item_if_matches, write_otp_item_to_clipboard,
+        write_otp_to_clipboard,
+    };
 
     let mime = match detect_display_backend() {
         DisplayBackend::X11 => "UTF8_STRING",
@@ -404,6 +407,13 @@ fn native_otp_expiry_preserves_replacement_selection() {
     assert!(!clear_clipboard_if_matches("654320").unwrap());
     assert!(clear_clipboard_if_matches("654321").unwrap());
     assert!(!clear_clipboard_if_matches("654321").unwrap());
+
+    write_otp_item_to_clipboard(1, "654321").unwrap();
+    write_otp_item_to_clipboard(2, "654321").unwrap();
+    assert!(!clear_otp_item_if_matches(1, "654321").unwrap());
+    assert!(!clear_clipboard_if_matches("654321").unwrap());
+    assert_eq!(read_external(mime, true), b"654321");
+    assert!(clear_otp_item_if_matches(2, "654321").unwrap());
 
     // Identical text is insufficient evidence that UniSync still owns it.
     write_otp_to_clipboard("654321").unwrap();

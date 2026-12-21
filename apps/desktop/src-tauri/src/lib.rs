@@ -1727,10 +1727,13 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
     #[cfg(target_os = "linux")]
     {
         let code = paste_code.clone();
-        tokio::task::spawn_blocking(move || unisync_platform_linux::write_otp_to_clipboard(&code))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        let id = record.id.as_u128();
+        tokio::task::spawn_blocking(move || {
+            unisync_platform_linux::write_otp_item_to_clipboard(id, &code)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -1830,8 +1833,11 @@ pub(crate) async fn clear_tracked_otp_clipboard(
             {
                 let _ = tokio::task::spawn_blocking(move || {
                     for code in codes {
-                        if unisync_platform_linux::clear_clipboard_if_matches(&code)
-                            .unwrap_or(false)
+                        if unisync_platform_linux::clear_otp_item_if_matches(
+                            item_id.as_u128(),
+                            &code,
+                        )
+                        .unwrap_or(false)
                         {
                             break;
                         }
@@ -6704,6 +6710,14 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
         let _ = self.app.emit("unisync://transfer", dto);
     }
 
+    fn is_team_offer_pending(&self, id: Uuid) -> bool {
+        self.state
+            .engine
+            .list_pending_team_offers()
+            .iter()
+            .any(|offer| offer.dispatch_id.0 == id)
+    }
+
     fn on_team_offer_arrived(&self, offer: unisync_core::TeamArrivalOfferSnapshot) {
         let dto = v5_commands::team::team_arrival_offer_to_dto(offer);
         let _ = self.app.emit(v5_commands::dtos::EVENT_TEAM_OFFER, &dto);
@@ -10623,6 +10637,19 @@ mod tests {
             snapshot.inactive_otp_ids.is_empty(),
             "a tracked code on row 101 is still active"
         );
+        assert_eq!(snapshot.active_otps.len(), 101);
+        // The HUD omitted the first record. Simulate its dropped incoming
+        // broadcast and verify the 100 newer local captures cannot hide it.
+        let mut snapshot = snapshot;
+        let (remote, _) = snapshot
+            .active_otps
+            .iter_mut()
+            .find(|(r, _)| r.id == first.id)
+            .unwrap();
+        remote.origin_device_id = unisync_protocol::DeviceId([77; 16]);
+        let replay = event_pump::EventPumpTracker::new().reconcile_from_snapshot(1, snapshot);
+        assert_eq!(replay.auto_copy_otp_id, Some(first.id));
+        assert_eq!(replay.newly_arrived_otps.len(), 1);
         reconcile_hud_dismissed_otps_after_config_update(&engine, &dismissed, &engine.otp_config());
         assert_eq!(
             dismiss_otp_from_hud(&engine, &dismissed, Some(newer.id)),

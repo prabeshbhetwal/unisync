@@ -315,19 +315,19 @@ mod platform {
 
     // Keep the actual backend used at write time, including XWayland fallback.
     // Never try a different backend after losing the original selection.
-    struct OtpOwner(Option<([u8; 32], OtpSource)>);
+    struct OtpOwner(Option<(Option<u128>, [u8; 32], OtpSource)>);
 
     static OTP_OWNER: Mutex<OtpOwner> = Mutex::new(OtpOwner(None));
 
     impl super::state::LinuxClipboardClearBackend for OtpOwner {
         fn owned_otp_fingerprint(&self) -> Option<[u8; 32]> {
-            self.0.as_ref().map(|(hash, _)| *hash)
+            self.0.as_ref().map(|(_, hash, _)| *hash)
         }
 
         fn release_otp_source(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
             match self.0.take() {
-                Some((_, OtpSource::Wayland(provider))) => provider.release(),
-                Some((_, OtpSource::X11)) => x11_backend::clear_x11_if_matches(expected),
+                Some((_, _, OtpSource::Wayland(provider))) => provider.release(),
+                Some((_, _, OtpSource::X11)) => x11_backend::clear_x11_if_matches(expected),
                 None => Ok(false),
             }
         }
@@ -335,12 +335,31 @@ mod platform {
 
     /// Release only the matching OTP source. Other clipboard writes are never probed.
     pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError> {
+        release_otp(None, expected)
+    }
+
+    pub fn clear_otp_item_if_matches(id: u128, expected: &str) -> Result<bool, LinuxPlatformError> {
+        release_otp(Some(id), expected)
+    }
+
+    fn release_otp(id: Option<u128>, expected: &str) -> Result<bool, LinuxPlatformError> {
         let mut backend = lock_unpoisoned(&OTP_OWNER);
+        if !matches!(backend.0.as_ref(), Some((owner_id, _, _)) if *owner_id == id) {
+            return Ok(false);
+        }
         super::state::clear_clipboard_if_matches_with(expected, &mut *backend)
     }
 
     /// Publish only the normalized code supplied by the desktop OTP bridge.
     pub fn write_otp_to_clipboard(code: &str) -> Result<(), LinuxPlatformError> {
+        publish_otp(None, code)
+    }
+
+    pub fn write_otp_item_to_clipboard(id: u128, code: &str) -> Result<(), LinuxPlatformError> {
+        publish_otp(Some(id), code)
+    }
+
+    fn publish_otp(id: Option<u128>, code: &str) -> Result<(), LinuxPlatformError> {
         let code = code.trim();
         if code.is_empty() {
             return Err(LinuxPlatformError::InvalidPayload("empty OTP".into()));
@@ -373,7 +392,7 @@ mod platform {
         };
         match result {
             Ok(source) => {
-                owner.0 = Some((fingerprint_text(code), source));
+                owner.0 = Some((id, fingerprint_text(code), source));
                 Ok(())
             }
             Err(err) => {
@@ -1439,11 +1458,12 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 pub use platform::{
-    clear_clipboard_if_matches, detect_display_backend, is_wayland_exclusion_limited,
-    open_path_in_os, open_url_in_os, read_clipboard_snapshot, read_clipboard_text,
-    recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
+    clear_clipboard_if_matches, clear_otp_item_if_matches, detect_display_backend,
+    is_wayland_exclusion_limited, open_path_in_os, open_url_in_os, read_clipboard_snapshot,
+    read_clipboard_text, recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
     spawn_linux_clipboard_monitor, write_clipboard_files, write_clipboard_image,
-    write_clipboard_text, write_otp_to_clipboard, LinuxClipboardService, LinuxClipboardSnapshot,
+    write_clipboard_text, write_otp_item_to_clipboard, write_otp_to_clipboard,
+    LinuxClipboardService, LinuxClipboardSnapshot,
 };
 
 #[cfg(target_os = "linux")]

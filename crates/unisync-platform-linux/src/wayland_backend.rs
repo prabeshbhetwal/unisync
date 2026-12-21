@@ -17,7 +17,9 @@ use crate::state::{
 };
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -630,13 +632,82 @@ pub(super) struct OtpProvider {
 }
 
 const SIGKILL: i32 = 9;
+const OTP_MIME: &str = "text/plain;charset=utf-8";
+
+// Read at most one byte beyond the expected code so a longer selection cannot
+// match by prefix. Nonblocking reads keep the deadline effective even if a
+// stalled clipboard source holds the output descriptor after wl-paste exits.
+fn otp_selection_matches(
+    paste: &mut Command,
+    expected: &[u8],
+    deadline: Instant,
+) -> Result<bool, LinuxPlatformError> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let spawned = paste.stdout(OwnedFd::from(writer)).spawn();
+    paste.stdout(Stdio::null()); // close our writer before checking for EOF
+    let mut probe = spawned.map_err(map_spawn_err)?;
+    let result = (|| {
+        let mut output = reader.take(expected.len() as u64 + 1);
+        let mut bytes = Vec::with_capacity(expected.len() + 1);
+        while Instant::now() < deadline {
+            let eof = match output.read_to_end(&mut bytes) {
+                Ok(_) => true,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+                Err(e) => return Err(LinuxPlatformError::Io(e)),
+            };
+            if !expected.starts_with(&bytes) {
+                return Ok(false);
+            }
+            if let Some(status) = probe.try_wait()? {
+                if !status.success() || eof {
+                    return Ok(status.success() && bytes == expected);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(false)
+    })();
+    let _ = probe.kill();
+    let _ = probe.wait();
+    result
+}
+
+fn check_otp_provider(child: &mut Child, stderr: &UnixStream) -> Result<(), LinuxPlatformError> {
+    let Some(status) = child.try_wait()? else {
+        return Ok(());
+    };
+    // Classify locally. Never include utility output or clipboard data in errors.
+    let mut raw = Vec::new();
+    let _ = stderr.take(64 * 1024).read_to_end(&mut raw);
+    if classify_backend_stderr(&String::from_utf8_lossy(&raw))
+        == BackendFailureKind::CompositorUnsupported
+    {
+        return Err(LinuxPlatformError::CompositorUnsupported(
+            "wl-copy does not support data-control on this compositor".into(),
+        ));
+    }
+    Err(LinuxPlatformError::BackendUnavailable(format!(
+        "wl-copy exited during startup: {status}"
+    )))
+}
 
 impl OtpProvider {
     pub(super) fn start(code: &str) -> Result<Self, LinuxPlatformError> {
-        Self::start_with(Command::new("wl-copy"), code)
+        Self::start_with(
+            Command::new("wl-copy"),
+            Command::new("wl-paste"),
+            code,
+            WL_SUBPROCESS_TIMEOUT,
+        )
     }
 
-    fn start_with(mut cmd: Command, code: &str) -> Result<Self, LinuxPlatformError> {
+    fn start_with(
+        mut cmd: Command,
+        mut paste: Command,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<Self, LinuxPlatformError> {
         // A single write to a fresh Linux pipe must fit within PIPE_BUF, even
         // when a broken utility never reads stdin. Never put the code in argv.
         if code.is_empty() || code.len() > 4096 {
@@ -646,37 +717,60 @@ impl OtpProvider {
         }
         let (ready, started) = std::sync::mpsc::sync_channel(0);
         let (stop, requests) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + timeout;
         let code = code.to_owned();
         let worker = std::thread::Builder::new()
             .name("unisync-wl-otp".into())
             .spawn(move || {
-                let stderr = open_unlinked_stderr_file()?;
-                cmd.args(["--foreground", "--type", "text/plain;charset=utf-8"])
+                let (stderr, writer) = UnixStream::pair()?;
+                stderr.set_nonblocking(true)?;
+                cmd.args(["--foreground", "--type", OTP_MIME])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
-                    .stderr(stderr.try_clone()?);
+                    .stderr(OwnedFd::from(writer));
+                paste
+                    .args(["--no-newline", "--type", OTP_MIME])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null());
                 bind_to_owner_thread(&mut cmd);
+                bind_to_owner_thread(&mut paste);
                 let mut child = cmd.spawn().map_err(map_spawn_err)?;
-                let write = child
-                    .stdin
-                    .take()
-                    .expect("piped stdin")
-                    .write_all(code.as_bytes());
-                drop(code);
-
-                // Foreground wl-copy has no ready notification. Give early
-                // failures time to report the compositor diagnostic before
-                // acknowledging a write, without reading anyone's clipboard.
-                std::thread::sleep(Duration::from_millis(75));
+                drop(cmd);
                 let result = (|| {
-                    if let Some(status) = child.try_wait()? {
-                        let mut stderr = stderr;
-                        stderr.rewind()?;
-                        let mut raw = Vec::new();
-                        stderr.take(64 * 1024).read_to_end(&mut raw)?;
-                        return Err(copy_failure("text/plain;charset=utf-8", status, &raw));
+                    if Instant::now() >= deadline {
+                        return Err(LinuxPlatformError::BackendUnavailable(
+                            "wl-copy startup timed out".into(),
+                        ));
                     }
-                    write?;
+                    let write = child
+                        .stdin
+                        .take()
+                        .expect("piped stdin")
+                        .write_all(code.as_bytes());
+                    // Foreground wl-copy has no ready notification. A successful
+                    // exact readback is required before the caller may paste.
+                    loop {
+                        check_otp_provider(&mut child, &stderr)?;
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(LinuxPlatformError::BackendUnavailable(
+                                "wl-copy selection confirmation timed out".into(),
+                            ));
+                        }
+                        let attempt = deadline.min(now + Duration::from_millis(250));
+                        let matched = otp_selection_matches(&mut paste, code.as_bytes(), attempt);
+                        check_otp_provider(&mut child, &stderr)?;
+                        if matched? && Instant::now() < deadline {
+                            write?;
+                            break;
+                        }
+                        std::thread::sleep(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(25)),
+                        );
+                    }
+                    drop(code);
                     if ready.send(()).is_ok() {
                         // Reap promptly on external ownership loss, including
                         // when expiry cleanup is disabled. Sender drop replaces
@@ -702,7 +796,8 @@ impl OtpProvider {
                 result
             })?;
         let provider = Self { stop, worker };
-        match started.recv_timeout(WL_SUBPROCESS_TIMEOUT) {
+        // Give the worker time to reap the probe and provider on deadline.
+        match started.recv_timeout(timeout + Duration::from_millis(500)) {
             Ok(()) => Ok(provider),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 provider.release()?;
@@ -781,8 +876,59 @@ mod otp_tests {
     // Fake providers never connect to a display or read a real clipboard.
     fn fake(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script, "fake-wl-copy"]);
+        cmd.args(["-c", script, "fake-wl-clipboard"]);
         cmd
+    }
+
+    fn start(copy: Command, paste: Command) -> Result<OtpProvider, LinuxPlatformError> {
+        OtpProvider::start_with(copy, paste, "482910", WL_SUBPROCESS_TIMEOUT)
+    }
+
+    #[test]
+    fn waits_for_delayed_publication_and_exact_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let published = dir.path().join("published");
+        let mut copy = fake(r#"cat >/dev/null; sleep 0.2; : > "$PUBLISHED"; exec sleep 15"#);
+        copy.env("PUBLISHED", &published);
+        let mut paste = fake(
+            r#"[ "$#" = 3 ] && [ "$1" = --no-newline ] && [ "$2" = --type ] &&
+               [ "$3" = 'text/plain;charset=utf-8' ] || exit 1
+               if [ -e "$PUBLISHED" ]; then printf 482910; else printf 4829100; fi"#,
+        );
+        paste.env("PUBLISHED", &published);
+        let source = start(copy, paste).unwrap();
+        assert!(published.exists(), "acknowledged a longer, stale selection");
+        assert!(source.release().unwrap());
+    }
+
+    #[test]
+    fn stalled_or_unsuccessful_readback_fails_closed() {
+        for probe in ["exec sleep 15", "printf 482910; exit 1", "printf 4829100"] {
+            let before = Instant::now();
+            let result = OtpProvider::start_with(
+                fake("cat >/dev/null; exec sleep 15"),
+                fake(probe),
+                "482910",
+                Duration::from_millis(300),
+            );
+            assert!(matches!(
+                result,
+                Err(LinuxPlatformError::BackendUnavailable(_))
+            ));
+            assert!(before.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn delayed_rejection_during_a_probe_preserves_capability_without_utility_output() {
+        let copy = fake(
+            "cat >/dev/null; sleep 0.15; echo 'Compositor does not support data-control 482910' >&2; exit 1",
+        );
+        let result = start(copy, fake("sleep 0.2; printf 482910"));
+        assert!(matches!(
+            result,
+            Err(LinuxPlatformError::CompositorUnsupported(msg)) if !msg.contains("482910")
+        ));
     }
 
     #[test]
@@ -794,7 +940,7 @@ mod otp_tests {
                    exit 1
                    exec sleep 15"#,
             );
-            OtpProvider::start_with(cmd, "482910").unwrap()
+            start(cmd, fake("printf 482910")).unwrap()
         };
         let original = provider();
         let newer = provider();
@@ -807,8 +953,11 @@ mod otp_tests {
 
     #[test]
     fn ownership_loss_reaps_the_provider_without_an_expiry_request() {
-        let source =
-            OtpProvider::start_with(fake("cat >/dev/null; exec sleep 0.3"), "482910").unwrap();
+        let source = start(
+            fake("cat >/dev/null; exec sleep 0.3"),
+            fake("printf 482910"),
+        )
+        .unwrap();
         let deadline = Instant::now() + WL_SUBPROCESS_TIMEOUT;
         while !source.worker.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -821,18 +970,18 @@ mod otp_tests {
     fn failed_provider_startup_preserves_fallback_errors() {
         let unsupported = fake("echo 'Compositor does not support data-control' >&2; exit 1");
         assert!(matches!(
-            OtpProvider::start_with(unsupported, "482910"),
+            start(unsupported, fake("exit 1")),
             Err(LinuxPlatformError::CompositorUnsupported(_))
         ));
         assert!(matches!(
-            OtpProvider::start_with(
+            start(
                 Command::new("/dev/does-not-exist-unisync-wl-copy"),
-                "482910"
+                fake("exit 1")
             ),
             Err(LinuxPlatformError::NoClipboardBackend)
         ));
         assert!(matches!(
-            OtpProvider::start_with(fake("exit 0"), "482910"),
+            start(fake("exit 0"), fake("exit 1")),
             Err(LinuxPlatformError::BackendUnavailable(_))
         ));
     }
