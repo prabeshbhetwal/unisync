@@ -983,6 +983,11 @@ fn evaluate_engine_remote_policy(
     engine: &UniSyncEngine,
     record: &PasteRecord,
 ) -> RemotePastePolicyDecision {
+    if record.otp_info.is_some() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "otp_handled_by_dedicated_worker",
+        };
+    }
     if is_attachment_record(record) {
         if engine.can_auto_download_clipboard(record) {
             RemotePastePolicyDecision::ApplyToClipboard
@@ -1514,6 +1519,11 @@ async fn prepare_passive_macos_remote_write(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
 ) -> Result<PreparedMacosRemoteWrite, PlatformError> {
+    if record.otp_info.is_some() {
+        return Err(PlatformError::InvalidArgument(
+            "passive remote OTP writes are handled by the dedicated OTP worker".into(),
+        ));
+    }
     match record.primary_type {
         PasteType::File => {
             record
@@ -1589,6 +1599,12 @@ impl PendingImage {
     ) -> Option<(PasteRecord, Option<Self>)> {
         match event {
             EngineEvent::RemotePasteReceived(record) => {
+                if record.otp_info.is_some() {
+                    return None;
+                }
+                if pending.should_skip_older_remote(record.updated_hlc, false) {
+                    return None;
+                }
                 pending.clear();
                 Some((record, None))
             }
@@ -1670,7 +1686,6 @@ async fn run_remote_paste_applier(
     let pending: Arc<Mutex<PendingImageSlot>> = Arc::new(Mutex::new(PendingImageRetryState::new()));
     let (retry_tx, mut retry_rx) = mpsc::unbounded_channel::<u64>();
     let mut active_prepare = AbortOnDrop(None);
-    let mut in_flight_hlc: Option<HlcTimestamp> = None;
 
     loop {
         let next_work: Option<(PasteRecord, Option<PendingImage>, Arc<ClipboardSyncSession>)> =
@@ -1690,33 +1705,42 @@ async fn run_remote_paste_applier(
                     let Some((event, session)) = ev else { break };
                     match event {
                         EngineEvent::LocalPasteCaptured(local_rec) => {
-                            lock_unpoisoned(&pending).clear();
+                            let should_abort = lock_unpoisoned(&pending)
+                                .on_local_capture(local_rec.updated_hlc, active_prepare.is_running());
                             lock_unpoisoned(&poller_state)
                                 .record_local_hlc(local_rec.updated_hlc);
-                            if active_prepare.is_running()
-                                && in_flight_hlc
-                                    .is_some_and(|pending_hlc| local_rec.updated_hlc > pending_hlc)
-                            {
+                            if should_abort {
                                 active_prepare.clear();
-                                in_flight_hlc = None;
                             }
                             None
                         }
                         EngineEvent::RemotePasteReceived(record) => {
                             if !session.is_active() {
                                 None
-                            } else if active_prepare.is_running()
-                                && in_flight_hlc
-                                    .is_some_and(|pending_hlc| record.updated_hlc < pending_hlc)
-                            {
+                            } else if record.otp_info.is_some() {
+                                // Automatic OTP clipboard writes are consolidated in the Desktop
+                                // OTP worker (which enforces auto_copy, work_safe, suppression,
+                                // expiry, and Paste Stack guards).
                                 debug!(
                                     item_id = %record.id,
-                                    "skipped out-of-order older remote macOS paste while newer paste is preparing"
+                                    "skipped passive macOS remote OTP write; handled by dedicated OTP worker"
                                 );
                                 None
                             } else {
-                                lock_unpoisoned(&pending).clear();
-                                Some((record, None, session))
+                                let mut pending_guard = lock_unpoisoned(&pending);
+                                if pending_guard.should_skip_older_remote(
+                                    record.updated_hlc,
+                                    active_prepare.is_running(),
+                                ) {
+                                    debug!(
+                                        item_id = %record.id,
+                                        "skipped out-of-order older remote macOS paste while newer paste or retry is active"
+                                    );
+                                    None
+                                } else {
+                                    pending_guard.clear();
+                                    Some((record, None, session))
+                                }
                             }
                         }
                         event => {
@@ -1736,12 +1760,19 @@ async fn run_remote_paste_applier(
         if !session.is_active() {
             continue;
         }
-        if active_prepare.is_running()
-            && in_flight_hlc.is_some_and(|pending_hlc| record.updated_hlc < pending_hlc)
+        if record.otp_info.is_some() {
+            debug!(
+                item_id = %record.id,
+                "skipped passive macOS remote OTP write; handled by dedicated OTP worker"
+            );
+            continue;
+        }
+        if lock_unpoisoned(&pending)
+            .should_skip_older_remote(record.updated_hlc, active_prepare.is_running())
         {
             debug!(
                 item_id = %record.id,
-                "skipped out-of-order older remote macOS paste while newer paste is preparing"
+                "skipped out-of-order older remote macOS paste while newer paste or retry is active"
             );
             continue;
         }
@@ -1781,26 +1812,32 @@ async fn run_remote_paste_applier(
             continue;
         }
 
-        // 3. Register live image in-flight state BEFORE spawning async prep so any
-        //    `ClipboardDownloadAvailabilityChanged` arriving before or during prep is
-        //    retained and immediately retried if live preparation fails.
+        // 3. Register monotonic preparation generation and live image in-flight state BEFORE
+        //    spawning async prep so any `ClipboardDownloadAvailabilityChanged` arriving before
+        //    or during prep is retained and any late completion from an older superseded
+        //    preparation can never overwrite or invalidate a newer pending retry.
         let file_image = UniSyncEngine::large_image_file(&record);
         let started = Instant::now();
-        let attempt_id = (retry.is_none()
+        let (prep_gen, attempt_id) = if retry.is_none()
             && file_image.is_none()
-            && record.primary_type == PasteType::Image)
-            .then(|| {
-                lock_unpoisoned(&pending).begin_in_flight(
-                    record.id,
-                    PendingImage {
-                        item: record.id,
-                        revision: record.updated_hlc,
-                        change_count: baseline_cc,
-                        session: Arc::downgrade(&session),
-                        deadline: started + Duration::from_secs(15),
-                    },
-                )
-            });
+            && record.primary_type == PasteType::Image
+        {
+            let (generation, id) = lock_unpoisoned(&pending).begin_image_prepare(
+                record.updated_hlc,
+                record.id,
+                PendingImage {
+                    item: record.id,
+                    revision: record.updated_hlc,
+                    change_count: baseline_cc,
+                    session: Arc::downgrade(&session),
+                    deadline: started + Duration::from_secs(15),
+                },
+            );
+            (generation, Some(id))
+        } else {
+            let generation = lock_unpoisoned(&pending).begin_prepare(record.updated_hlc);
+            (generation, None)
+        };
 
         // 4. Prepare and apply asynchronously in a single latest-wins cancellable
         //    task so multi-MB remote image pulls never stall `events.recv()`.
@@ -1809,7 +1846,6 @@ async fn run_remote_paste_applier(
         let prep_poller = poller_state.clone();
         let prep_pending = pending.clone();
         let prep_retry_tx = retry_tx.clone();
-        let prep_hlc = record.updated_hlc;
         let prep_task = tokio::spawn(async move {
             let native_record = file_image.as_ref().unwrap_or(&record);
             let Some(prepared) = session
@@ -1819,30 +1855,31 @@ async fn run_remote_paste_applier(
                 ))
                 .await
             else {
-                if let Some(id) = attempt_id {
-                    lock_unpoisoned(&prep_pending).clear_in_flight(id);
-                }
+                lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                 return;
             };
             let prepared = match prepared {
                 Ok(prepared) => {
-                    if let Some(id) = attempt_id {
-                        lock_unpoisoned(&prep_pending).clear_in_flight(id);
+                    if !lock_unpoisoned(&prep_pending).can_commit_generation(prep_gen) {
+                        debug!(
+                            item_id = %record.id,
+                            "dropped stale prepared macOS remote paste superseded by newer revision"
+                        );
+                        return;
                     }
                     prepared
                 }
                 Err(err) => {
-                    let ready_retry_id = attempt_id.and_then(|id| {
-                        if matches!(err, PlatformError::Engine(_))
-                            && session.is_active()
-                            && current_change_count() == baseline_cc
-                        {
-                            lock_unpoisoned(&prep_pending).finish_in_flight_retryable_err(id)
-                        } else {
-                            lock_unpoisoned(&prep_pending).clear_in_flight(id);
-                            None
-                        }
-                    });
+                    let ready_retry_id = if matches!(err, PlatformError::Engine(_))
+                        && session.is_active()
+                        && current_change_count() == baseline_cc
+                    {
+                        lock_unpoisoned(&prep_pending)
+                            .finish_prepare_retryable_err(prep_gen, attempt_id)
+                    } else {
+                        lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
+                        None
+                    };
                     warn!(
                         item_id = %record.id,
                         error = %err,
@@ -1855,9 +1892,17 @@ async fn run_remote_paste_applier(
                 }
             };
 
-            session.commit(|| {
+            let committed = session.commit(|| {
                 // 5. Final guard right BEFORE destructive NSPasteboard.clearContents() write.
+                if !lock_unpoisoned(&prep_pending).can_commit_generation(prep_gen) {
+                    debug!(
+                        item_id = %record.id,
+                        "aborted stale macOS remote paste before write after supersession"
+                    );
+                    return;
+                }
                 if !evaluate_engine_remote_policy(&prep_engine, &record).should_apply() {
+                    lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                     debug!(
                         item_id = %record.id,
                         "aborted macOS remote paste before write after policy changed"
@@ -1869,6 +1914,7 @@ async fn run_remote_paste_applier(
                         .downloaded_clipboard_image(image.item, image.revision)
                         .is_none()
                 }) {
+                    lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                     return;
                 }
                 let current_cc = current_change_count();
@@ -1876,6 +1922,7 @@ async fn run_remote_paste_applier(
                     .as_ref()
                     .is_some_and(|p| !p.can_retry(&session, current_cc))
                 {
+                    lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                     return;
                 }
                 if let Err(reason) = lock_unpoisoned(&prep_poller).can_commit_remote_paste(
@@ -1883,6 +1930,7 @@ async fn run_remote_paste_applier(
                     current_cc,
                     record.updated_hlc,
                 ) {
+                    lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                     debug!(
                         item_id = %record.id,
                         reason,
@@ -1908,20 +1956,13 @@ async fn run_remote_paste_applier(
                         url,
                         html,
                         rtf,
-                    } => {
-                        if let Some(otp) = &record.otp_info {
-                            write_otp_to_pasteboard_with_origin(&origin_tag, &otp.normalized_code)
-                                .map_err(PlatformError::Pasteboard)
-                        } else {
-                            write_text_with_origin_and_url(
-                                &origin_tag,
-                                plain.as_deref(),
-                                url.as_deref(),
-                                html.as_deref(),
-                                rtf.as_deref(),
-                            )
-                        }
-                    }
+                    } => write_text_with_origin_and_url(
+                        &origin_tag,
+                        plain.as_deref(),
+                        url.as_deref(),
+                        html.as_deref(),
+                        rtf.as_deref(),
+                    ),
                 };
 
                 match write_res {
@@ -1938,10 +1979,13 @@ async fn run_remote_paste_applier(
                         );
                     }
                 }
+                lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
             });
+            if committed.is_none() {
+                lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
+            }
         });
         active_prepare.set(prep_task);
-        in_flight_hlc = Some(prep_hlc);
     }
 }
 

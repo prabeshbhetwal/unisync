@@ -4,12 +4,12 @@
 //! Compiled across all platforms so feedback-loop, multi-type self-write suppression,
 //! and recovery regressions run in unit tests without requiring X11/Wayland utilities.
 
-use crate::DisplayBackend;
+use crate::{DisplayBackend, LinuxPlatformError};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 use unisync_protocol::{
     ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
@@ -71,10 +71,19 @@ pub fn record_attachment_bytes(record: &PasteRecord) -> Option<u64> {
 
 /// Evaluates whether `record` may be automatically downloaded and applied to the Linux X11 or
 /// Wayland clipboard under `policy` on this receiving device.
+///
+/// Replicated OTP items (`record.otp_info.is_some()`) are ALWAYS kept in history only here so
+/// the generic native `RemotePaste` writer never bypasses the Desktop OTP worker's single
+/// eligibility-checked path (`auto_copy`, `work_safe`, suppression, expiry, Paste Stack armed).
 pub fn evaluate_remote_clipboard_policy(
     policy: ClipboardDownloadPolicy,
     record: &PasteRecord,
 ) -> RemotePastePolicyDecision {
+    if record.otp_info.is_some() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "otp_managed_by_desktop_worker",
+        };
+    }
     if !policy.is_valid() {
         return RemotePastePolicyDecision::HistoryOnly {
             reason: "policy_invalid",
@@ -888,8 +897,194 @@ impl X11OwnerToken {
     }
 }
 
-/// Classifies non-zero stderr output from `wl-paste` / `xclip` / `xsel` into either
-/// an empty/non-matching clipboard or a display-server / backend unavailability error.
+/// Lock-free-cancellable command queue coordinating X11 selection-owner commands and timeouts.
+///
+/// Prevents timeout-cancellation deadlocks by ensuring:
+/// 1. [`Self::pop_next`] acquires the queue mutex ONLY to pop the front item and drops the
+///    `MutexGuard` BEFORE returning, so the worker loop NEVER holds the queue mutex across
+///    blocking X11 I/O.
+/// 2. [`Self::cancel_and_drain`] marks cancellation lock-free (`SeqCst` atomic +
+///    [`X11OwnerToken::cancel`]) FIRST and drains opportunistically via `try_lock`, so timeout
+///    cancellation can NEVER block on a stalled worker or contended queue mutex.
+/// 3. [`Self::enqueue_or_cancel`] re-checks cancellation after dropping the queue lock so a
+///    concurrent `cancel_and_drain` that saw `WouldBlock` never strands a queued command.
+#[derive(Debug)]
+pub struct X11CommandQueue<T> {
+    pending: Mutex<VecDeque<T>>,
+    token: Arc<X11OwnerToken>,
+    cancelled: AtomicBool,
+}
+
+impl<T> X11CommandQueue<T> {
+    pub fn new(token: Arc<X11OwnerToken>) -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            token,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn token(&self) -> &Arc<X11OwnerToken> {
+        &self.token
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || !self.token.can_claim_selection()
+    }
+
+    /// Enqueues `item` if the queue is still active, otherwise passes it to `on_cancelled`
+    /// and returns `false`.
+    pub fn enqueue_or_cancel(&self, item: T, mut on_cancelled: impl FnMut(T)) -> bool {
+        if self.is_cancelled() {
+            on_cancelled(item);
+            return false;
+        }
+        {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_cancelled() {
+                drop(guard);
+                on_cancelled(item);
+                return false;
+            }
+            guard.push_back(item);
+        }
+        // Close the race window where `cancel_and_drain` ran while `guard` was held and saw
+        // `WouldBlock`: our `SeqCst` load is guaranteed to observe the `SeqCst` cancel store.
+        if self.is_cancelled() {
+            for drained in self.try_drain() {
+                on_cancelled(drained);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Pops the next queued command inside a tight lock scope so the `MutexGuard` is ALWAYS
+    /// dropped BEFORE the worker executes any blocking X11 I/O.
+    pub fn pop_next(&self) -> Option<T> {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop_front()
+    }
+
+    /// Signals cancellation lock-free and opportunistically drains any queued items without
+    /// blocking on the queue mutex.
+    pub fn cancel_and_drain(&self) -> Vec<T> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.token.cancel();
+        self.try_drain()
+    }
+
+    /// Drains any currently queued items without blocking if the queue mutex is momentarily held.
+    pub fn try_drain(&self) -> Vec<T> {
+        match self.pending.try_lock() {
+            Ok(mut guard) => guard.drain(..).collect(),
+            Err(TryLockError::Poisoned(err)) => err.into_inner().drain(..).collect(),
+            Err(TryLockError::WouldBlock) => Vec::new(),
+        }
+    }
+}
+
+/// Program invoked to clear the Wayland clipboard (`wl-copy --clear`).
+pub const WAYLAND_CLEAR_PROGRAM: &str = "wl-copy";
+/// Arguments passed to `wl-copy` to clear the Wayland clipboard.
+pub const WAYLAND_CLEAR_ARGS: &[&str] = &["--clear"];
+
+/// Pure matching helper mirroring Windows/macOS OTP clipboard-clear semantics:
+/// trims surrounding whitespace and never matches an empty expected value or empty clipboard.
+pub fn clipboard_text_matches_expected(current: Option<&str>, expected: &str) -> bool {
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    current.is_some_and(|text| {
+        let trimmed = text.trim();
+        !trimmed.is_empty() && trimmed == expected
+    })
+}
+
+/// Injectable backend seam for verifying and clearing the active Linux clipboard (`Wayland` or
+/// `X11`), enabling deterministic cross-platform unit tests on Windows, macOS, and Linux.
+pub trait LinuxClipboardClearBackend {
+    fn active_backend(&self) -> DisplayBackend;
+    fn has_x11_fallback(&self) -> bool;
+    fn read_wayland_text(&mut self) -> Result<Option<String>, LinuxPlatformError>;
+    fn clear_wayland_clipboard(
+        &mut self,
+        program: &str,
+        args: &[&str],
+    ) -> Result<(), LinuxPlatformError>;
+    fn mark_wayland_unsupported(&mut self);
+    fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError>;
+    fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError>;
+}
+
+fn clear_x11_if_matches<B: LinuxClipboardClearBackend>(
+    expected: &str,
+    backend: &mut B,
+) -> Result<bool, LinuxPlatformError> {
+    let current = backend.read_x11_text()?;
+    if !clipboard_text_matches_expected(current.as_deref(), expected) {
+        return Ok(false);
+    }
+    backend.clear_x11_clipboard()?;
+    Ok(true)
+}
+
+/// Reads the active Linux clipboard (Wayland with automatic XWayland fallback, or X11) and
+/// clears it ONLY when its trimmed plain-text content matches `expected.trim()`.
+///
+/// Returns `Ok(true)` if the clipboard matched and was cleared, or `Ok(false)` if `expected`
+/// was empty, the clipboard was empty/non-text, or the clipboard held different text.
+pub fn clear_clipboard_if_matches_with<B: LinuxClipboardClearBackend>(
+    expected: &str,
+    backend: &mut B,
+) -> Result<bool, LinuxPlatformError> {
+    if expected.trim().is_empty() {
+        return Ok(false);
+    }
+
+    match backend.active_backend() {
+        DisplayBackend::Wayland => match backend.read_wayland_text() {
+            Ok(current) => {
+                if !clipboard_text_matches_expected(current.as_deref(), expected) {
+                    return Ok(false);
+                }
+                match backend.clear_wayland_clipboard(WAYLAND_CLEAR_PROGRAM, WAYLAND_CLEAR_ARGS) {
+                    Ok(()) => Ok(true),
+                    Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
+                        backend.mark_wayland_unsupported();
+                        if backend.has_x11_fallback() {
+                            clear_x11_if_matches(expected, backend)
+                        } else {
+                            Err(LinuxPlatformError::CompositorUnsupported(msg))
+                        }
+                    }
+                    Err(LinuxPlatformError::NoClipboardBackend) if backend.has_x11_fallback() => {
+                        clear_x11_if_matches(expected, backend)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
+                backend.mark_wayland_unsupported();
+                if backend.has_x11_fallback() {
+                    clear_x11_if_matches(expected, backend)
+                } else {
+                    Err(LinuxPlatformError::CompositorUnsupported(msg))
+                }
+            }
+            Err(LinuxPlatformError::NoClipboardBackend) if backend.has_x11_fallback() => {
+                clear_x11_if_matches(expected, backend)
+            }
+            Err(err) => Err(err),
+        },
+        DisplayBackend::X11 => clear_x11_if_matches(expected, backend),
+    }
+}
+
+/// Classifies non-zero stderr output from `wl-paste` / `wl-copy` / `xclip` / `xsel` into
+/// empty/non-matching clipboard, unsupported Wayland data-control protocol, or display-server /
+/// backend unavailability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendFailureKind {
     EmptyOrUnsupportedType,
@@ -898,8 +1093,10 @@ pub enum BackendFailureKind {
 }
 
 fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
-    // Normalize curly apostrophes and ASCII case so upstream `wl-clipboard` diagnostics
-    // (e.g. "Compositor doesn't support the wlr-data-control protocol") match reliably.
+    // Normalize curly apostrophes and ASCII case so upstream `wl-clipboard` 2.2.1 & 2.3.0
+    // diagnostics (e.g. "Compositor doesn't support the wlr-data-control protocol",
+    // "The compositor does not seem to support the data-control protocol", and
+    // "ext-data-control" variants) match reliably.
     let normalized = stderr.replace('\u{2019}', "'").to_ascii_lowercase();
 
     let mentions_data_control = normalized.contains("data-control")
@@ -908,6 +1105,8 @@ fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
 
     let indicates_unsupported = normalized.contains("doesn't support")
         || normalized.contains("does not support")
+        || normalized.contains("doesn't seem to support")
+        || normalized.contains("does not seem to support")
         || normalized.contains("not supported")
         || normalized.contains("unsupported")
         || normalized.contains("no data control")
@@ -922,8 +1121,13 @@ fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
         return true;
     }
 
-    (normalized.contains("compositor doesn't support")
-        || normalized.contains("compositor does not support"))
+    let mentions_primary_only =
+        normalized.contains("primary-selection") || normalized.contains("primary selection");
+    !mentions_primary_only
+        && (normalized.contains("compositor doesn't support")
+            || normalized.contains("compositor does not support")
+            || normalized.contains("compositor doesn't seem to support")
+            || normalized.contains("compositor does not seem to support"))
         && normalized.contains("protocol")
 }
 
@@ -932,16 +1136,22 @@ pub fn classify_backend_stderr(stderr: &str) -> BackendFailureKind {
         return BackendFailureKind::CompositorUnsupported;
     }
 
-    let lower = stderr.to_ascii_lowercase();
+    let lower = stderr.replace('\u{2019}', "'").to_ascii_lowercase();
     if lower.contains("can't open display")
         || lower.contains("cannot open display")
         || lower.contains("failed to connect to a wayland display")
+        || lower.contains("failed to connect to a wayland server")
+        || lower.contains("wayland display connection lost")
+        || lower.contains("wayland connection broke")
+        || lower.contains("wayland connection experienced a fatal error")
         || lower.contains("wayland_display")
         || lower.contains("xdg_runtime_dir")
         || lower.contains("no protocol specified")
         || lower.contains("authorization required")
         || lower.contains("unable to connect")
         || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset by peer")
     {
         BackendFailureKind::DisplayOrBackendUnavailable
     } else {
@@ -1572,5 +1782,434 @@ mod tests {
         assert!(owner3.can_claim_selection());
         owner2.cancel();
         assert!(owner3.can_claim_selection());
+    }
+
+    #[test]
+    fn evaluate_remote_clipboard_policy_always_skips_replicated_otp_records() {
+        use unisync_protocol::{
+            DeviceId, OtpChannel, OtpInfo, PasteRepresentation, PasteType, PlatformKind,
+        };
+        use uuid::Uuid;
+
+        let dev = DeviceId::from_ed25519_pub(&[9u8; 32]);
+        let hlc = HlcTimestamp::new(10_000, 0, dev);
+        let base_record = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x11; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"482910".to_vec()),
+                blob_ref: None,
+                size_bytes: 6,
+            }],
+            source_app_id: None,
+            source_app_name: None,
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 6,
+            expires_at_ms: Some(10_000 + 180_000),
+            relay_seen: Vec::new(),
+            otp_info: None,
+        };
+
+        let mut otp_record = base_record.clone();
+        otp_record.otp_info = Some(OtpInfo {
+            code: "482910".into(),
+            normalized_code: "482910".into(),
+            service_name: Some("GitHub".into()),
+            domain_hint: Some("github.com".into()),
+            channel: OtpChannel::Notification,
+            sender_label: Some("GitHub".into()),
+            confidence: 95,
+            consumed_at_ms: None,
+        });
+
+        let policies = [
+            ClipboardDownloadPolicy {
+                mode: ClipboardDownloadMode::Off,
+                limit_bytes: 0,
+            },
+            ClipboardDownloadPolicy {
+                mode: ClipboardDownloadMode::TextOnly,
+                limit_bytes: 0,
+            },
+            ClipboardDownloadPolicy::for_platform(PlatformKind::Linux),
+        ];
+
+        for policy in policies {
+            let decision = evaluate_remote_clipboard_policy(policy, &otp_record);
+            assert_eq!(
+                decision,
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "otp_managed_by_desktop_worker"
+                },
+                "replicated OTP must NEVER be auto-applied by generic RemotePaste under {policy:?}"
+            );
+            assert!(!decision.should_apply());
+        }
+
+        // Ordinary non-OTP text still applies normally under TextOnly and SizeLimit.
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::TextOnly,
+                    limit_bytes: 0,
+                },
+                &base_record
+            ),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(
+                ClipboardDownloadPolicy::for_platform(PlatformKind::Linux),
+                &base_record
+            ),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+    }
+
+    #[test]
+    fn x11_command_queue_timeout_cancellation_never_deadlocks_while_worker_is_blocked() {
+        use std::sync::mpsc;
+
+        struct TestCmd {
+            id: u32,
+            cancelled: Arc<AtomicBool>,
+            ack: mpsc::Sender<Result<(), &'static str>>,
+        }
+
+        let fence = X11OwnerGenerationFence::new();
+        let token = fence.issue();
+        let queue = Arc::new(X11CommandQueue::<TestCmd>::new(token));
+
+        let (entered_io_tx, entered_io_rx) = mpsc::channel::<u32>();
+        let (release_io_tx, release_io_rx) = mpsc::channel::<()>();
+
+        let worker_queue = Arc::clone(&queue);
+        let worker = std::thread::spawn(move || {
+            let mut claimed_ids = Vec::new();
+            while let Some(cmd) = worker_queue.pop_next() {
+                if !worker_queue.token().can_execute_write(&cmd.cancelled) {
+                    let _ = cmd.ack.send(Err("cancelled_before_io"));
+                    break;
+                }
+                // Simulate blocking X11 I/O (e.g. wedged `obtain_server_timestamp` /
+                // `get_selection_owner`). Because `pop_next` dropped the queue MutexGuard
+                // BEFORE returning, timeout cancellation MUST NOT deadlock here!
+                let _ = entered_io_tx.send(cmd.id);
+                let _ = release_io_rx.recv();
+
+                if !worker_queue.token().can_execute_write(&cmd.cancelled) {
+                    let _ = cmd.ack.send(Err("cancelled_after_io"));
+                    break;
+                }
+                claimed_ids.push(cmd.id);
+                let _ = cmd.ack.send(Ok(()));
+            }
+            claimed_ids
+        });
+
+        // Enqueue cmd #1 (will block in simulated X11 I/O) and cmd #2 (queued behind #1).
+        let (ack1_tx, ack1_rx) = mpsc::channel();
+        let cmd1_cancelled = Arc::new(AtomicBool::new(false));
+        assert!(queue.enqueue_or_cancel(
+            TestCmd {
+                id: 1,
+                cancelled: Arc::clone(&cmd1_cancelled),
+                ack: ack1_tx,
+            },
+            |_| panic!("active queue must accept cmd #1"),
+        ));
+
+        // Wait until worker is actively blocked INSIDE simulated X11 I/O.
+        assert_eq!(
+            entered_io_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker must enter simulated blocking X11 I/O"),
+            1
+        );
+
+        let (ack2_tx, ack2_rx) = mpsc::channel();
+        let cmd2_cancelled = Arc::new(AtomicBool::new(false));
+        assert!(queue.enqueue_or_cancel(
+            TestCmd {
+                id: 2,
+                cancelled: Arc::clone(&cmd2_cancelled),
+                ack: ack2_tx,
+            },
+            |_| panic!("active queue must accept cmd #2 while worker is in I/O"),
+        ));
+
+        // Timeout waiting on cmd #1 -> cancel while worker is STILL blocked in X11 I/O!
+        let start = Instant::now();
+        assert!(ack1_rx.recv_timeout(Duration::from_millis(40)).is_err());
+        cmd1_cancelled.store(true, Ordering::Release);
+        let drained = queue.cancel_and_drain();
+        for cmd in drained {
+            cmd.cancelled.store(true, Ordering::Release);
+            let _ = cmd.ack.send(Err("cancelled_by_timeout"));
+        }
+        let cancel_elapsed = start.elapsed();
+
+        assert!(
+            cancel_elapsed < Duration::from_millis(500),
+            "timeout cancellation must return promptly without deadlocking on stalled worker (took {cancel_elapsed:?})"
+        );
+        assert!(queue.is_cancelled());
+        assert!(!queue.token().can_claim_selection());
+        assert!(cmd2_cancelled.load(Ordering::Acquire));
+        assert_eq!(
+            ack2_rx.recv_timeout(Duration::from_millis(100)),
+            Ok(Err("cancelled_by_timeout"))
+        );
+
+        // Subsequent enqueues into the cancelled queue must fail immediately without blocking.
+        let (ack3_tx, _ack3_rx) = mpsc::channel();
+        let mut rejected_id = None;
+        assert!(!queue.enqueue_or_cancel(
+            TestCmd {
+                id: 3,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                ack: ack3_tx,
+            },
+            |cmd| rejected_id = Some(cmd.id),
+        ));
+        assert_eq!(rejected_id, Some(3));
+
+        // Unblock worker and verify it exits cleanly without claiming ownership.
+        let _ = release_io_tx.send(());
+        let claimed = worker.join().expect("worker must exit cleanly");
+        assert!(
+            claimed.is_empty(),
+            "stalled worker must NOT claim selection after timeout cancellation"
+        );
+    }
+
+    #[test]
+    fn classifies_wl_clipboard_2_2_1_and_2_3_0_verbatim_diagnostics() {
+        // 1. Verbatim upstream wl-clipboard 2.2.1 & 2.3.0 unsupported data-control diagnostics.
+        let unsupported = [
+            "The compositor does not seem to support the data-control protocol",
+            "The compositor does not seem to support the data-control protocol\n",
+            "The compositor does not seem to support the wlr-data-control protocol",
+            "The compositor does not seem to support the ext-data-control protocol",
+            "Compositor doesn't support the wlr-data-control protocol",
+            "Compositor doesn't support the ext-data-control protocol",
+        ];
+        for stderr in unsupported {
+            assert_eq!(
+                classify_backend_stderr(stderr),
+                BackendFailureKind::CompositorUnsupported,
+                "expected CompositorUnsupported for {stderr:?}"
+            );
+            assert_eq!(
+                classify_wayland_watch_stderr(stderr),
+                WaylandWatchExitKind::CompositorUnsupported,
+                "expected watch CompositorUnsupported for {stderr:?}"
+            );
+        }
+
+        // 2. Verbatim upstream wl-clipboard 2.2.1 & 2.3.0 connection/display failures
+        //    (must classify as DisplayOrBackendUnavailable, and watch-mode Transient so retry runs).
+        let unavailable = [
+            "Failed to connect to a Wayland server: No such file or directory",
+            "Failed to connect to a Wayland server: Permission denied\n",
+            "Failed to connect to a Wayland server: No such file or directory\nNote: WAYLAND_DISPLAY is unset (falling back to wayland-0)\n",
+            "Wayland display connection lost",
+            "The Wayland connection broke. Did the Wayland compositor die?",
+            "Broken pipe",
+            "wl-paste: write error: Broken pipe",
+            "Connection reset by peer",
+        ];
+        for stderr in unavailable {
+            assert_eq!(
+                classify_backend_stderr(stderr),
+                BackendFailureKind::DisplayOrBackendUnavailable,
+                "expected DisplayOrBackendUnavailable for {stderr:?}"
+            );
+            assert_eq!(
+                classify_wayland_watch_stderr(stderr),
+                WaylandWatchExitKind::Transient,
+                "expected watch Transient for {stderr:?}"
+            );
+        }
+
+        // 3. Verbatim empty-selection / missing-type diagnostics (normal non-error empty state).
+        let empty = [
+            "Nothing is copied",
+            "Nothing is copied\n",
+            "No selection",
+            "No suitable type of content copied",
+            "",
+        ];
+        for stderr in empty {
+            assert_eq!(
+                classify_backend_stderr(stderr),
+                BackendFailureKind::EmptyOrUnsupportedType,
+                "expected EmptyOrUnsupportedType for {stderr:?}"
+            );
+            assert_eq!(
+                classify_wayland_watch_stderr(stderr),
+                WaylandWatchExitKind::Transient,
+                "expected watch Transient for {stderr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_clipboard_if_matches_handles_wayland_x11_fallback_and_edge_cases() {
+        #[derive(Default)]
+        struct MockClearBackend {
+            backend: Option<DisplayBackend>,
+            x11_fallback: bool,
+            wayland_text: Option<Result<Option<String>, LinuxPlatformError>>,
+            wayland_clear_err: Option<LinuxPlatformError>,
+            x11_text: Option<Result<Option<String>, LinuxPlatformError>>,
+            wayland_clear_calls: Vec<(String, Vec<String>)>,
+            x11_clear_calls: usize,
+            marked_wayland_unsupported: bool,
+            wayland_read_calls: usize,
+            x11_read_calls: usize,
+        }
+
+        impl LinuxClipboardClearBackend for MockClearBackend {
+            fn active_backend(&self) -> DisplayBackend {
+                self.backend.unwrap_or(DisplayBackend::Wayland)
+            }
+
+            fn has_x11_fallback(&self) -> bool {
+                self.x11_fallback
+            }
+
+            fn read_wayland_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
+                self.wayland_read_calls += 1;
+                self.wayland_text.take().unwrap_or(Ok(None))
+            }
+
+            fn clear_wayland_clipboard(
+                &mut self,
+                program: &str,
+                args: &[&str],
+            ) -> Result<(), LinuxPlatformError> {
+                self.wayland_clear_calls.push((
+                    program.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
+                if let Some(err) = self.wayland_clear_err.take() {
+                    return Err(err);
+                }
+                Ok(())
+            }
+
+            fn mark_wayland_unsupported(&mut self) {
+                self.marked_wayland_unsupported = true;
+            }
+
+            fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
+                self.x11_read_calls += 1;
+                self.x11_text.take().unwrap_or(Ok(None))
+            }
+
+            fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError> {
+                self.x11_clear_calls += 1;
+                Ok(())
+            }
+        }
+
+        // 1. Wayland matching (including surrounding whitespace) -> invokes `wl-copy --clear` and returns Ok(true).
+        let mut wl_match = MockClearBackend {
+            backend: Some(DisplayBackend::Wayland),
+            wayland_text: Some(Ok(Some(" 482910\n".into()))),
+            ..Default::default()
+        };
+        assert!(clear_clipboard_if_matches_with("482910", &mut wl_match).unwrap());
+        assert_eq!(
+            wl_match.wayland_clear_calls,
+            vec![("wl-copy".to_string(), vec!["--clear".to_string()])]
+        );
+        assert_eq!(wl_match.x11_clear_calls, 0);
+
+        // 2. Wayland non-matching -> does NOT clear, returns Ok(false).
+        let mut wl_mismatch = MockClearBackend {
+            backend: Some(DisplayBackend::Wayland),
+            wayland_text: Some(Ok(Some("user copied something else".into()))),
+            ..Default::default()
+        };
+        assert!(!clear_clipboard_if_matches_with("482910", &mut wl_mismatch).unwrap());
+        assert!(wl_mismatch.wayland_clear_calls.is_empty());
+
+        // 3. Wayland empty clipboard -> does NOT clear, returns Ok(false).
+        let mut wl_empty = MockClearBackend {
+            backend: Some(DisplayBackend::Wayland),
+            wayland_text: Some(Ok(None)),
+            ..Default::default()
+        };
+        assert!(!clear_clipboard_if_matches_with("482910", &mut wl_empty).unwrap());
+        assert!(wl_empty.wayland_clear_calls.is_empty());
+
+        // 4. Empty / whitespace expected -> short-circuits WITHOUT reading or clearing!
+        let mut empty_expected = MockClearBackend {
+            backend: Some(DisplayBackend::Wayland),
+            wayland_text: Some(Ok(Some("   ".into()))),
+            ..Default::default()
+        };
+        assert!(!clear_clipboard_if_matches_with("", &mut empty_expected).unwrap());
+        assert!(!clear_clipboard_if_matches_with("   \t\n", &mut empty_expected).unwrap());
+        assert_eq!(empty_expected.wayland_read_calls, 0);
+        assert!(empty_expected.wayland_clear_calls.is_empty());
+
+        // 5. X11 matching -> clears X11 clipboard and returns Ok(true).
+        let mut x11_match = MockClearBackend {
+            backend: Some(DisplayBackend::X11),
+            x11_text: Some(Ok(Some("991204".into()))),
+            ..Default::default()
+        };
+        assert!(clear_clipboard_if_matches_with(" 991204 ", &mut x11_match).unwrap());
+        assert_eq!(x11_match.x11_clear_calls, 1);
+        assert!(x11_match.wayland_clear_calls.is_empty());
+
+        // 6. X11 non-matching and empty clipboard -> does NOT clear, returns Ok(false).
+        let mut x11_mismatch = MockClearBackend {
+            backend: Some(DisplayBackend::X11),
+            x11_text: Some(Ok(Some("different".into()))),
+            ..Default::default()
+        };
+        assert!(!clear_clipboard_if_matches_with("991204", &mut x11_mismatch).unwrap());
+        assert_eq!(x11_mismatch.x11_clear_calls, 0);
+
+        let mut x11_empty = MockClearBackend {
+            backend: Some(DisplayBackend::X11),
+            x11_text: Some(Ok(None)),
+            ..Default::default()
+        };
+        assert!(!clear_clipboard_if_matches_with("991204", &mut x11_empty).unwrap());
+        assert_eq!(x11_empty.x11_clear_calls, 0);
+
+        // 7. Wayland compositor lacking data-control with XWayland DISPLAY -> marks unsupported
+        //    and falls back to X11 read + clear cleanly!
+        let mut wl_fallback = MockClearBackend {
+            backend: Some(DisplayBackend::Wayland),
+            x11_fallback: true,
+            wayland_text: Some(Err(LinuxPlatformError::CompositorUnsupported(
+                "The compositor does not seem to support the data-control protocol".into(),
+            ))),
+            x11_text: Some(Ok(Some("731842".into()))),
+            ..Default::default()
+        };
+        assert!(clear_clipboard_if_matches_with("731842", &mut wl_fallback).unwrap());
+        assert!(wl_fallback.marked_wayland_unsupported);
+        assert_eq!(wl_fallback.x11_read_calls, 1);
+        assert_eq!(wl_fallback.x11_clear_calls, 1);
     }
 }

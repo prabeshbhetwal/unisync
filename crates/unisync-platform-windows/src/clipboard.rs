@@ -536,17 +536,16 @@ impl WindowsClipboardService {
                         if !session.is_active() {
                             continue;
                         }
-                        // Ephemeral OTP auto-copy is governed by `OtpConfig` (and handled with
-                        // non-history Windows clipboard markers). Respect `enabled`/`auto_copy_incoming`.
+                        // Automatic OTP clipboard writes are consolidated in the Desktop OTP
+                        // worker (which enforces `auto_copy`, `work_safe`, suppression, expiry,
+                        // and Paste Stack guards). Never write replicated OTP items from the
+                        // generic passive `RemotePasteReceived` handler.
                         if record.otp_info.is_some() {
-                            let otp_cfg = sub_shared.engine.otp_config();
-                            if !otp_cfg.enabled || !otp_cfg.auto_copy_incoming {
-                                debug!(
-                                    item_id = %record.id,
-                                    "kept remote OTP in history only under current OTP auto-copy setting"
-                                );
-                                continue;
-                            }
+                            debug!(
+                                item_id = %record.id,
+                                "skipped passive Windows remote OTP write; handled by dedicated OTP worker"
+                            );
+                            continue;
                         }
                         if active_prepare.is_running()
                             && in_flight_hlc.is_some_and(|pending| record.updated_hlc < pending)
@@ -2179,6 +2178,14 @@ fn write_to_open_clipboard(
     prepared: PreparedClipboardWrite,
     is_passive_remote: bool,
 ) -> Result<(), PlatformError> {
+    if is_passive_remote && record.otp_info.is_some() {
+        debug!(
+            item_id = %record.id,
+            "skipped passive Windows clipboard OTP write before EmptyClipboard"
+        );
+        return Ok(());
+    }
+
     if unsafe { EmptyClipboard() } == 0 {
         return Err(PlatformError::Win32 {
             api: "EmptyClipboard",
@@ -4118,6 +4125,212 @@ mod tests {
             }
             _ => panic!("expected PreparedClipboardWrite::Text"),
         }
+        engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn passive_remote_writer_skips_replicated_otp_while_explicit_writes_and_normal_text_work()
+    {
+        use unisync_protocol::{OtpChannel, OtpInfo};
+
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        // Enable OTP auto-copy in engine config to prove the generic passive RemotePaste path
+        // STILL defers OTP items to the Desktop OTP worker instead of bypassing its eligibility
+        // checks (work_safe, suppression, expiry, Paste Stack armed, etc.).
+        let mut otp_cfg = engine.otp_config();
+        otp_cfg.enabled = true;
+        otp_cfg.auto_copy_incoming = true;
+        engine.set_otp_config(otp_cfg).expect("enable otp config");
+        let state = make_test_state(engine.clone(), dir.path().join("staging"));
+
+        let remote_dev = DeviceId::from_ed25519_pub(&[0x55; 32]);
+        let hlc = HlcTimestamp::new(now_unix_ms().saturating_add(5_000), 0, remote_dev);
+        let otp_record = PasteRecord {
+            id: Uuid::now_v7(),
+            origin_device_id: remote_dev,
+            created_hlc: hlc,
+            updated_hlc: hlc,
+            primary_type: PasteType::Text,
+            content_hash: [0x42; 32],
+            representations: vec![PasteRepresentation {
+                rep_type: PasteType::Text,
+                mime_type: "text/plain; charset=utf-8".into(),
+                inline_data: Some(b"482910".to_vec()),
+                blob_ref: None,
+                size_bytes: 6,
+            }],
+            source_app_id: None,
+            source_app_name: Some("Messages".into()),
+            is_code_snippet: false,
+            code_language: None,
+            color_info: None,
+            is_pinned: false,
+            is_deleted: false,
+            tags: Vec::new(),
+            ocr_text: None,
+            url_title: None,
+            total_size_bytes: 6,
+            expires_at_ms: Some(now_unix_ms().saturating_add(600_000)),
+            relay_seen: Vec::new(),
+            otp_info: Some(OtpInfo {
+                code: "482910".into(),
+                normalized_code: "482910".into(),
+                service_name: Some("GitHub".into()),
+                domain_hint: Some("github.com".into()),
+                channel: OtpChannel::Notification,
+                sender_label: Some("GitHub".into()),
+                confidence: 95,
+                consumed_at_ms: None,
+            }),
+        };
+
+        // 1. Engine policy gate blocks replicated OTP items for passive remote delivery.
+        assert_eq!(
+            evaluate_engine_remote_policy(&state, &otp_record),
+            RemotePastePolicyDecision::HistoryOnly {
+                reason: "otp_handled_by_dedicated_worker"
+            }
+        );
+        // Pre-prepare passive gate rejects OTP BEFORE touching clipboard, whereas explicit write
+        // (`is_passive_remote == false`) prepares cleanly.
+        assert!(
+            prepare_clipboard_write_async(&state, &otp_record, false, false, true)
+                .await
+                .is_err(),
+            "passive remote prepare must reject replicated OTP items"
+        );
+        assert!(
+            prepare_clipboard_write_async(&state, &otp_record, false, false, false)
+                .await
+                .is_ok(),
+            "explicit manual prepare for OTP record must remain allowed"
+        );
+
+        // Normal non-OTP remote text still passes policy and passive prepare cleanly.
+        let mut normal_record = otp_record.clone();
+        normal_record.id = Uuid::now_v7();
+        normal_record.otp_info = None;
+        normal_record.representations[0].inline_data = Some(b"Normal remote text".to_vec());
+        normal_record.representations[0].size_bytes = 18;
+        normal_record.total_size_bytes = 18;
+        assert_eq!(
+            evaluate_engine_remote_policy(&state, &normal_record),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert!(
+            prepare_clipboard_write_async(&state, &normal_record, false, false, true)
+                .await
+                .is_ok()
+        );
+
+        // 2. End-to-end Win32 clipboard verification (when desktop clipboard is available):
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            engine.shutdown();
+            return;
+        };
+
+        let sentinel = "UniSync H2 OTP passive-guard sentinel";
+        let sentinel_seq = write_plain_text_without_origin(sentinel).expect("seed sentinel");
+
+        let svc = WindowsClipboardService::start(engine.clone(), dir.path().join("staging"))
+            .expect("start WindowsClipboardService");
+
+        // Post-prepare commit gate (`apply_prepared_write_now` with `Some(PassiveRemoteGuard)`)
+        // MUST skip OTP before OpenClipboard / EmptyClipboard and leave sentinel untouched.
+        let prepared_otp = prepare_text_write(&otp_record, false).expect("prepare otp text");
+        apply_prepared_write_now(
+            svc.hwnd as HWND,
+            &svc.shared,
+            &otp_record,
+            false,
+            PreparedClipboardWrite::Text(prepared_otp),
+            Some(PassiveRemoteGuard {
+                baseline_seq: sentinel_seq,
+                session: svc.shared.automatic_sync.session().unwrap(),
+            }),
+        )
+        .expect("guarded passive OTP write returns Ok without clobbering");
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(sentinel),
+            "passive remote commit gate must never overwrite OS clipboard with replicated OTP"
+        );
+
+        // Live paired replication: a replicated OTP item must NOT be written by the generic
+        // WindowsClipboardService RemotePaste handler even with otp_config.auto_copy_incoming=true.
+        let peer_dir = tempdir().unwrap();
+        let peer = start_isolated_engine(peer_dir.path()).await;
+        let mut rx_events = engine.subscribe();
+        let pin = peer
+            .start_pairing_acceptor(unisync_protocol::PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap();
+        engine
+            .pair_with_pin(peer.local_quic_addr(), &pin)
+            .await
+            .expect("pair engines");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut peer_otp_cfg = peer.otp_config();
+        peer_otp_cfg.enabled = true;
+        peer.set_otp_config(peer_otp_cfg)
+            .expect("enable peer otp config");
+        let sent_otp = peer
+            .capture_otp(unisync_core::OtpCaptureInput {
+                raw_text: "Your GitHub verification code is 482910. Expires in 5 minutes.".into(),
+                title: Some("GitHub".into()),
+                sender: Some("GitHub".into()),
+                app_id: Some("com.apple.MobileSMS".into()),
+                app_name: Some("Messages".into()),
+                channel: OtpChannel::Notification,
+                received_at_ms: now_unix_ms(),
+            })
+            .await
+            .expect("capture peer otp")
+            .expect("saved peer otp");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::RemotePasteReceived(rec)) = rx_events.recv().await {
+                    if rec.id == sent_otp.id {
+                        assert!(rec.otp_info.is_some());
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("receiver received replicated OTP RemotePasteReceived event");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            read_plain_text_now().unwrap().as_deref(),
+            Some(sentinel),
+            "WindowsClipboardService must NOT auto-write replicated OTP via RemotePasteReceived"
+        );
+
+        // Explicit manual write (`write_record_and_wait`, passive_remote == None) AND direct
+        // `write_otp_to_clipboard` MUST still work with Windows ephemeral OTP privacy markers.
+        svc.write_record_and_wait(sent_otp.clone(), false)
+            .await
+            .expect("explicit manual OTP PasteRecord write must succeed");
+        {
+            open_clipboard_with_retry(ptr::null_mut()).expect("open clipboard");
+            let _guard = ClipboardCloseGuard;
+            let fmts = formats();
+            assert_eq!(read_unicode_text().as_deref(), Some("482910"));
+            assert_ne!(unsafe { IsClipboardFormatAvailable(fmts.origin) }, 0);
+            assert_eq!(read_dword_format(fmts.can_include_history), Some(0));
+            assert_eq!(read_dword_format(fmts.can_upload_cloud), Some(0));
+            assert_ne!(unsafe { IsClipboardFormatAvailable(fmts.exclude_monitor) }, 0);
+        }
+
+        write_otp_to_clipboard("739201").expect("direct write_otp_to_clipboard must succeed");
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some("739201"));
+
+        svc.stop();
+        peer.shutdown();
         engine.shutdown();
     }
 }

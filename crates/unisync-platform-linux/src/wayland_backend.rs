@@ -156,16 +156,23 @@ fn run_wl_copy_command(
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
 
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(stderr_stdio);
+    if stdin_payload.is_empty() {
+        cmd.stdin(Stdio::null());
+    } else {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::null()).stderr(stderr_stdio);
 
     let mut child = cmd.spawn().map_err(map_spawn_err)?;
 
-    let write_handle = child.stdin.take().map(|mut stdin| {
-        let owned = stdin_payload.to_vec();
-        std::thread::spawn(move || stdin.write_all(&owned))
-    });
+    let write_handle = if stdin_payload.is_empty() {
+        None
+    } else {
+        child.stdin.take().map(|mut stdin| {
+            let owned = stdin_payload.to_vec();
+            std::thread::spawn(move || stdin.write_all(&owned))
+        })
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -612,6 +619,57 @@ pub fn read_wayland_snapshot(
         }
         _ => Ok(None),
     }
+}
+
+/// Reads current plain text from the Wayland clipboard via `wl-paste --no-newline` without
+/// invoking capture privacy policies, returning `Ok(None)` when the clipboard is empty or
+/// holds non-text content (such as an image).
+pub fn read_wayland_plain_text() -> Result<Option<String>, LinuxPlatformError> {
+    let Some(advertised_formats) = wl_list_types()? else {
+        return Ok(None);
+    };
+    for candidate in [
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "text",
+        "STRING",
+    ] {
+        if let Some(mime) = find_mime(&advertised_formats, &[candidate]) {
+            if let Some(bytes) = wl_read_type(mime, true)? {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if !text.is_empty() {
+                    return Ok(Some(text));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Clears the Wayland clipboard via `wl-copy --clear` (invoking `program` with `args`).
+pub fn clear_wayland_clipboard(program: &str, args: &[&str]) -> Result<(), LinuxPlatformError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let (status, raw_stderr) = run_wl_copy_command(cmd, &[], WL_SUBPROCESS_TIMEOUT)?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&raw_stderr).trim().to_string();
+        return match classify_backend_stderr(&stderr) {
+            BackendFailureKind::CompositorUnsupported => {
+                Err(LinuxPlatformError::CompositorUnsupported(stderr))
+            }
+            BackendFailureKind::DisplayOrBackendUnavailable
+            | BackendFailureKind::EmptyOrUnsupportedType => {
+                Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
+                    format!("{program} {} exited with status {status}", args.join(" "))
+                } else {
+                    stderr
+                }))
+            }
+        };
+    }
+    Ok(())
 }
 
 /// Writes exact bytes under a specific MIME type to the Wayland clipboard via `wl-copy`.

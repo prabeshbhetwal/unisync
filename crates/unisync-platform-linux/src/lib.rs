@@ -12,12 +12,14 @@ pub mod state;
 pub mod window;
 
 pub use state::{
-    classify_wayland_watch_stderr, effective_clipboard_backend, escape_xdg_desktop_exec,
+    classify_wayland_watch_stderr, clear_clipboard_if_matches_with,
+    clipboard_text_matches_expected, effective_clipboard_backend, escape_xdg_desktop_exec,
     evaluate_remote_clipboard_policy, is_attachment_record, record_attachment_bytes,
     render_xdg_autostart_desktop_entry, resolve_xdg_autostart_dir,
-    wayland_exclusion_blocks_capture, wayland_watch_proven_healthy, LinuxRemoteRevisionGuard,
-    RemotePastePolicyDecision, WaylandWatchExitKind, WaylandWatchPolicy, X11OwnerGenerationFence,
-    X11OwnerToken,
+    wayland_exclusion_blocks_capture, wayland_watch_proven_healthy, LinuxClipboardClearBackend,
+    LinuxRemoteRevisionGuard, RemotePastePolicyDecision, WaylandWatchExitKind, WaylandWatchPolicy,
+    X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken, WAYLAND_CLEAR_ARGS,
+    WAYLAND_CLEAR_PROGRAM,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 pub use window::{
@@ -135,6 +137,14 @@ mod platform {
         engine: &UniSyncEngine,
         record: &PasteRecord,
     ) -> RemotePastePolicyDecision {
+        // Replicated OTP items are managed exclusively by the Desktop OTP worker's
+        // eligibility-checked path (`auto_copy`, `work_safe`, suppression, expiry, Paste Stack).
+        // Never write replicated OTP items from the generic passive `RemotePaste` applier.
+        if record.otp_info.is_some() {
+            return RemotePastePolicyDecision::HistoryOnly {
+                reason: "otp_managed_by_desktop_worker",
+            };
+        }
         if is_attachment_record(record) {
             if engine.can_auto_download_clipboard(record) {
                 RemotePastePolicyDecision::ApplyToClipboard
@@ -297,6 +307,53 @@ mod platform {
     pub fn read_clipboard_text() -> Result<Option<String>, LinuxPlatformError> {
         let policy = PrivacyPolicyConfig::default_enabled();
         Ok(read_clipboard_snapshot(&policy)?.and_then(|snap| snap.text))
+    }
+
+    struct LiveLinuxClipboardClearBackend;
+
+    impl super::state::LinuxClipboardClearBackend for LiveLinuxClipboardClearBackend {
+        fn active_backend(&self) -> DisplayBackend {
+            effective_clipboard_backend_live()
+        }
+
+        fn has_x11_fallback(&self) -> bool {
+            has_x11_display()
+        }
+
+        fn read_wayland_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
+            wayland_backend::read_wayland_plain_text()
+        }
+
+        fn clear_wayland_clipboard(
+            &mut self,
+            program: &str,
+            args: &[&str],
+        ) -> Result<(), LinuxPlatformError> {
+            wayland_backend::clear_wayland_clipboard(program, args)
+        }
+
+        fn mark_wayland_unsupported(&mut self) {
+            mark_wayland_data_control_unsupported();
+        }
+
+        fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
+            x11_backend::read_x11_plain_text()
+        }
+
+        fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError> {
+            x11_backend::clear_x11_clipboard()
+        }
+    }
+
+    /// Clears the Linux clipboard (Wayland via `wl-copy --clear` with automatic XWayland
+    /// fallback, or X11 via clearing `CLIPBOARD` selection ownership) ONLY when its current
+    /// plain-text content matches `expected` (trimmed).
+    ///
+    /// Returns `Ok(true)` if cleared, or `Ok(false)` if `expected` was empty, the clipboard was
+    /// empty/non-text, or the user copied something else in the meantime.
+    pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError> {
+        let mut backend = LiveLinuxClipboardClearBackend;
+        super::state::clear_clipboard_if_matches_with(expected, &mut backend)
     }
 
     enum PreparedLinuxWrite {
@@ -1355,10 +1412,11 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 pub use platform::{
-    detect_display_backend, is_wayland_exclusion_limited, open_path_in_os, open_url_in_os,
-    read_clipboard_snapshot, read_clipboard_text, recognize_text_from_image_bytes, set_autostart,
-    simulate_paste_ctrl_v, spawn_linux_clipboard_monitor, write_clipboard_files,
-    write_clipboard_image, write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
+    clear_clipboard_if_matches, detect_display_backend, is_wayland_exclusion_limited,
+    open_path_in_os, open_url_in_os, read_clipboard_snapshot, read_clipboard_text,
+    recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
+    spawn_linux_clipboard_monitor, write_clipboard_files, write_clipboard_image,
+    write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
 };
 
 #[cfg(target_os = "linux")]

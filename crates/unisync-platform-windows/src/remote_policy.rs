@@ -68,6 +68,11 @@ pub fn evaluate_remote_clipboard_policy(
     policy: ClipboardDownloadPolicy,
     record: &PasteRecord,
 ) -> RemotePastePolicyDecision {
+    if record.otp_info.is_some() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "otp_handled_by_dedicated_worker",
+        };
+    }
     if !policy.is_valid() {
         return RemotePastePolicyDecision::HistoryOnly {
             reason: "policy_invalid",
@@ -110,6 +115,11 @@ pub fn evaluate_engine_remote_clipboard_policy(
     engine: &UniSyncEngine,
     record: &PasteRecord,
 ) -> RemotePastePolicyDecision {
+    if record.otp_info.is_some() {
+        return RemotePastePolicyDecision::HistoryOnly {
+            reason: "otp_handled_by_dedicated_worker",
+        };
+    }
     if is_attachment_record(record) {
         if engine.can_auto_download_clipboard(record) {
             RemotePastePolicyDecision::ApplyToClipboard
@@ -576,6 +586,46 @@ mod tests {
             RemotePastePolicyDecision::HistoryOnly {
                 reason: "policy_off"
             }
+        );
+    }
+
+    #[test]
+    fn replicated_otp_items_are_skipped_by_passive_remote_policy_while_normal_text_passes() {
+        use unisync_protocol::{OtpChannel, OtpInfo};
+
+        let normal_text = make_text_record(2_000, PasteType::Text);
+        let mut otp_record = make_text_record(2_001, PasteType::Text);
+        otp_record.representations[0].inline_data = Some(b"482910".to_vec());
+        otp_record.representations[0].size_bytes = 6;
+        otp_record.total_size_bytes = 6;
+        otp_record.otp_info = Some(OtpInfo {
+            code: "482910".into(),
+            normalized_code: "482910".into(),
+            service_name: Some("GitHub".into()),
+            domain_hint: Some("github.com".into()),
+            channel: OtpChannel::Notification,
+            sender_label: Some("GitHub".into()),
+            confidence: 95,
+            consumed_at_ms: None,
+        });
+
+        let win_default = ClipboardDownloadPolicy::for_platform(PlatformKind::Windows);
+        for policy in [OFF, TEXT_ONLY, win_default] {
+            assert_eq!(
+                evaluate_remote_clipboard_policy(policy, &otp_record),
+                RemotePastePolicyDecision::HistoryOnly {
+                    reason: "otp_handled_by_dedicated_worker"
+                },
+                "passive remote policy must always defer replicated OTP items to the Desktop OTP worker"
+            );
+        }
+        assert_eq!(
+            evaluate_remote_clipboard_policy(TEXT_ONLY, &normal_text),
+            RemotePastePolicyDecision::ApplyToClipboard
+        );
+        assert_eq!(
+            evaluate_remote_clipboard_policy(win_default, &normal_text),
+            RemotePastePolicyDecision::ApplyToClipboard
         );
     }
 }

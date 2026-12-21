@@ -198,12 +198,21 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(x11_src.contains("struct OwnerSlotGuard"));
     assert!(x11_src.contains("invalidate_owner_if_matching(handle.shared.owner_window)"));
     assert!(x11_src.contains("X11OwnerGenerationFence"));
+    assert!(x11_src.contains("X11CommandQueue"));
+    assert!(x11_src.contains("shared.queue.pop_next()"));
+    assert!(x11_src.contains("self.queue.cancel_and_drain()"));
+    assert!(
+        !x11_src.contains("while let Some(cmd) = lock_unpoisoned(&shared.pending).pop_front()"),
+        "X11 owner loop must NEVER hold queue MutexGuard across blocking X11 I/O"
+    );
     assert!(x11_src.contains("handle.cancel_and_wake()"));
     assert!(x11_src.contains("can_claim_selection()"));
     assert!(x11_src.contains("can_execute_write("));
     assert!(x11_src.contains("destroy_window(shared.owner_window)"));
     assert!(x11_src.contains("screen.root"));
     assert!(x11_src.contains("xfixes_select_selection_input"));
+    assert!(x11_src.contains("pub fn clear_x11_clipboard()"));
+    assert!(x11_src.contains("pub fn read_x11_plain_text()"));
 
     // Wayland watcher classifies stderr on exit via shared classifier, proves real health before
     // resetting backoff, and reaps child + reader thread cleanly on Drop.
@@ -213,6 +222,8 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(wayland_src.contains("pub fn is_proven_healthy(&self) -> bool"));
     assert!(wayland_src.contains("wayland_watch_proven_healthy("));
     assert!(wayland_src.contains("stderr_handle.take()"));
+    assert!(wayland_src.contains("pub fn clear_wayland_clipboard("));
+    assert!(wayland_src.contains("pub fn read_wayland_plain_text()"));
 
     // Desktop autostart uses atomic temp-file + rename write via validated renderer.
     assert!(desktop_src.contains("render_xdg_autostart_desktop_entry"));
@@ -228,6 +239,12 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(lib_src.contains("if watcher.is_proven_healthy()"));
     assert!(lib_src.contains("struct AbortOnDrop"));
     assert!(lib_src.contains("let mut active_prepare = AbortOnDrop(None);"));
+    // H2: passive RemotePaste policy skips replicated OTP items before prepare and commit.
+    assert!(lib_src.contains("if record.otp_info.is_some()"));
+    assert!(lib_src.contains("otp_managed_by_desktop_worker"));
+    // M4: crate root exports real Linux clipboard clear_clipboard_if_matches.
+    assert!(lib_src.contains("pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError>"));
+    assert!(lib_src.contains("clear_clipboard_if_matches_with(expected, &mut backend)"));
 }
 
 #[test]
