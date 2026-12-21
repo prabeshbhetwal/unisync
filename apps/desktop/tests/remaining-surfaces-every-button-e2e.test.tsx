@@ -679,6 +679,42 @@ describe("QuickOverlayHost & OtpPillWindow every-button E2E", () => {
     expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "pill-otp-1", suppressSender: false } });
     expect(calls.map((c) => c.command)).toContain("hide_otp_pill");
   });
+
+  test("OtpPillWindow closing one card passes its itemId to hide_otp_pill and keeps the second active OTP visible", async () => {
+    const calls: Array<{ command: string; args: unknown }> = [];
+    const now = Date.now();
+    const otp1 = makeClip({
+      id: "pill-close-1",
+      preview_text: "111222",
+      otp_info: { code: "111222", service_name: "Linear", channel: "sms", expires_at_ms: now + 180_000, source_device_name: "Phone", sender: "Linear" },
+      expires_at_ms: now + 180_000,
+    });
+    const otp2 = makeClip({
+      id: "pill-close-2",
+      preview_text: "333444",
+      otp_info: { code: "333444", service_name: "Stripe", channel: "email", expires_at_ms: now + 240_000, source_device_name: "Mac", sender: "Stripe" },
+      expires_at_ms: now + 240_000,
+    });
+    mockWindows("otp-pill");
+    mockIPC((command, args) => {
+      calls.push({ command, args });
+      if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+      if (command === "list_active_otps") return [otp1, otp2];
+      return null;
+    }, { shouldMockEvents: true });
+
+    await renderView(<OtpPillWindow />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(document.body.textContent).toContain("Linear");
+
+    const closeBtn = document.querySelector<HTMLButtonElement>('[aria-label="Close code pill"]')!;
+    expect(closeBtn).not.toBeNull();
+    await act(async () => { closeBtn.click(); });
+
+    expect(calls).toContainEqual({ command: "hide_otp_pill", args: { itemId: "pill-close-1" } });
+    expect(document.body.textContent).toContain("Stripe");
+    expect(document.body.textContent).not.toContain("Linear");
+  });
 });
 
 describe("SettingsModal (ALL 8 tabs) + Pairing & Confirm Modals every-button E2E", () => {

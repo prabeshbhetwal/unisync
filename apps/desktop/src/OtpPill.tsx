@@ -449,7 +449,11 @@ export function OtpPillWindow() {
         onCopy={() => void handleCopy()}
         onBurn={() => void handleBurn()}
         onDismiss={() => void handleDismiss()}
-        onClose={() => void api.hideOtpPill().catch(() => {})}
+        onClose={() => {
+          const closedId = current.item.id;
+          setEntries((prev) => prev.filter((e) => e.item.id !== closedId));
+          void api.hideOtpPill(closedId).catch(() => {});
+        }}
         onPrev={() => setActiveIndex((idx) => (idx - 1 + entries.length) % entries.length)}
         onNext={() => setActiveIndex((idx) => (idx + 1) % entries.length)}
       />

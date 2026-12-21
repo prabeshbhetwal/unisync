@@ -738,7 +738,7 @@ export function AmbientHudWindow() {
     setActiveOtps((prev) => prev.filter((i) => i.id !== closedId));
     void api.dismissOtp(closedId, false).catch(() => {});
     if (!showStack && pendingOffers.length === 0 && remainingCount === 0) {
-      void api.hideOtpPill().catch(() => {});
+      void api.hideOtpPill(closedId).catch(() => {});
     }
   };
 

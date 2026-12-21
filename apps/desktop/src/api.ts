@@ -885,7 +885,8 @@ export const api = {
     invoke<NativeHostRegistrationDto>("register_browser_native_host", {
       chromeExtensionIds: chromeExtensionIds ?? null,
     }),
-  hideOtpPill: () => invoke<void>("hide_otp_pill"),
+  hideOtpPill: (itemId?: string | null) =>
+    invoke<void>("hide_otp_pill", itemId ? { itemId } : undefined),
   copyValue: (value: string, promoteItemId?: string | null) =>
     invoke<PasteItemDto | null>("copy_value", {
       value,
