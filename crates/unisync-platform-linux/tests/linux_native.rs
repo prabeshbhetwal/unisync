@@ -391,6 +391,29 @@ async fn native_linux_capture_dedup_write_and_two_peer_sync() {
 }
 
 #[test]
+#[ignore = "requires isolated Xvfb or headless Wayland display"]
+fn native_otp_expiry_preserves_replacement_selection() {
+    use unisync_platform_linux::{clear_clipboard_if_matches, write_otp_to_clipboard};
+
+    let mime = match detect_display_backend() {
+        DisplayBackend::X11 => "UTF8_STRING",
+        DisplayBackend::Wayland => "text/plain;charset=utf-8",
+    };
+    write_otp_to_clipboard("654321").unwrap();
+    assert_eq!(read_external(mime, true), b"654321");
+    assert!(!clear_clipboard_if_matches("654320").unwrap());
+    assert!(clear_clipboard_if_matches("654321").unwrap());
+    assert!(!clear_clipboard_if_matches("654321").unwrap());
+
+    // Identical text is insufficient evidence that UniSync still owns it.
+    write_otp_to_clipboard("654321").unwrap();
+    copy_external(mime, b"654321");
+    assert_eq!(read_external(mime, true), b"654321");
+    clear_clipboard_if_matches("654321").unwrap();
+    assert_eq!(read_external(mime, true), b"654321");
+}
+
+#[test]
 #[ignore = "requires tesseract-ocr, xdg-utils, and isolated display"]
 fn native_linux_ocr_open_autostart_and_direct_helpers() {
     let backend = detect_display_backend();

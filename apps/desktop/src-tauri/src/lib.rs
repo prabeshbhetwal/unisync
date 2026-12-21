@@ -648,7 +648,15 @@ enum OtpClipboardWork {
 pub(crate) struct LiveOtpDeliveryDecision {
     pub record: PasteRecord,
     pub auto_copy: bool,
-    pub mask_by_default: bool,
+}
+
+fn current_otp_settings(
+    engine: &UniSyncEngine,
+    dismissed: &Mutex<HashSet<Uuid>>,
+    id: Uuid,
+) -> Option<OtpConfig> {
+    let config = engine.otp_config();
+    (config.enabled && !lock_unpoisoned(dismissed).contains(&id)).then_some(config)
 }
 
 /// Evaluates whether `item_id` is still eligible to be announced (and optionally auto-copied)
@@ -659,21 +667,12 @@ pub(crate) fn evaluate_live_otp_delivery(
     item_id: Uuid,
     allow_auto_copy: bool,
 ) -> Option<LiveOtpDeliveryDecision> {
-    let cfg = engine.otp_config();
-    if !cfg.enabled {
-        return None;
-    }
-    if lock_unpoisoned(hud_dismissed_otp_ids).contains(&item_id) {
-        return None;
-    }
     let live_record = load_live_manual_otp_record(engine, item_id).ok()?;
-    if lock_unpoisoned(hud_dismissed_otp_ids).contains(&item_id) {
-        return None;
-    }
+    // A database read can block long enough for settings or HUD visibility to change.
+    let cfg = current_otp_settings(engine, hud_dismissed_otp_ids, item_id)?;
     Some(LiveOtpDeliveryDecision {
         record: live_record,
         auto_copy: allow_auto_copy && cfg.auto_copy_incoming,
-        mask_by_default: cfg.mask_by_default,
     })
 }
 
@@ -740,7 +739,10 @@ where
             Ok(Some(decision)) => decision,
             _ => return IncomingOtpWorkOutcome::SkippedIneligible,
         };
-        if rechecked.auto_copy {
+        let Some(cfg) = current_otp_settings(engine, hud_dismissed_otp_ids, item_id) else {
+            return IncomingOtpWorkOutcome::SkippedIneligible;
+        };
+        if rechecked.auto_copy && cfg.auto_copy_incoming && !shutting_down.load(Ordering::Acquire) {
             match copy_to_clipboard(rechecked.record).await {
                 Ok(()) => true,
                 Err(err) => {
@@ -767,20 +769,30 @@ where
     // false) never emit a stale arrival payload or stale `mask_by_default`.
     let eng_dto = Arc::clone(engine);
     let dismissed_dto = Arc::clone(hud_dismissed_otp_ids);
-    let (dto, mask_by_default) = match tokio::task::spawn_blocking(move || {
+    let dto = match tokio::task::spawn_blocking(move || {
         let fresh = evaluate_live_otp_delivery(&eng_dto, &dismissed_dto, item_id, allow_auto_copy)?;
         let space_info = eng_dto
             .get_item_space_info(fresh.record.id)
             .unwrap_or_default();
-        let dto = record_to_dto_for_engine(&eng_dto, &fresh.record, space_info);
-        Some((dto, fresh.mask_by_default))
+        Some(record_to_dto_for_engine(
+            &eng_dto,
+            &fresh.record,
+            space_info,
+        ))
     })
     .await
     {
-        Ok(Some(pair)) => pair,
+        Ok(Some(dto)) => dto,
         _ => return IncomingOtpWorkOutcome::SkippedIneligible,
     };
 
+    let Some(cfg) = current_otp_settings(engine, hud_dismissed_otp_ids, item_id) else {
+        return IncomingOtpWorkOutcome::SkippedIneligible;
+    };
+    if shutting_down.load(Ordering::Acquire) {
+        return IncomingOtpWorkOutcome::SkippedIneligible;
+    }
+    let mask_by_default = cfg.mask_by_default;
     emit_arrival(OtpArrivalEventDto {
         item: dto,
         origin_device_name,
@@ -1365,6 +1377,16 @@ fn load_paste_candidate(engine: &UniSyncEngine, id: Uuid) -> Result<Option<Paste
     Ok(Some(record))
 }
 
+fn load_stack_candidate(
+    engine: &UniSyncEngine,
+    id: Uuid,
+    queued_as_otp: bool,
+) -> Result<Option<PasteRecord>, String> {
+    // DismissOtp removes the classification but leaves the original message.
+    // A queued code must never fall through to the ordinary full-record writer.
+    Ok(load_paste_candidate(engine, id)?.filter(|rec| !queued_as_otp || rec.otp_info.is_some()))
+}
+
 /// A missing row on the first page is not evidence of expiry. Only discard
 /// confirmed inactive IDs, and never hold the dismissal lock during SQLite I/O.
 fn prune_dismissed_otps(engine: &UniSyncEngine, dismissed: &Mutex<HashSet<Uuid>>) {
@@ -1538,6 +1560,21 @@ async fn send_otp_paste_with_grace(
     Ok(())
 }
 
+/// Keep the paste lock until the consumed state is visible to the next paste.
+/// Clipboard cleanup runs after releasing the lock and honors the grace deadline.
+async fn consume_pasted_otp(
+    engine: &Arc<UniSyncEngine>,
+    _guard: &tokio::sync::MutexGuard<'_, ()>,
+    id: Uuid,
+) -> Result<bool, String> {
+    let burn = engine.otp_config().burn_after_paste;
+    engine
+        .consume_otp(id, burn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(burn)
+}
+
 /// Executes the `paste_lock`-serialized critical section of `paste_otp_item`: acquires
 /// `paste_lock` FIRST, re-validates privacy veil and loads the live OTP record INSIDE
 /// `paste_lock`, writes it ephemerally to the clipboard, sends the paste keystroke, and records
@@ -1553,7 +1590,7 @@ pub(crate) async fn execute_paste_otp_critical_section<WriteFn, WriteFut, PasteF
     item_id: Uuid,
     write_clipboard: WriteFn,
     send_paste: PasteFn,
-) -> Result<Vec<String>, String>
+) -> Result<(Vec<String>, bool), String>
 where
     WriteFn: FnOnce(PasteRecord) -> WriteFut,
     WriteFut: std::future::Future<Output = Result<String, String>>,
@@ -1582,7 +1619,8 @@ where
         send_paste(),
     )
     .await?;
-    Ok(fallback_codes)
+    let burn = consume_pasted_otp(engine, &_paste, item_id).await?;
+    Ok((fallback_codes, burn))
 }
 
 /// Pure/testable builder for [`overlay_windows::AmbientHudStateDto`] shared by production HUD
@@ -1686,7 +1724,15 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
             .await
             .map_err(|e| e.to_string())??;
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let code = paste_code.clone();
+        tokio::task::spawn_blocking(move || unisync_platform_linux::write_otp_to_clipboard(&code))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         // A clipboard capture may contain the entire message, including other
         // representations. Send only the same normalized code we track for cleanup.
@@ -3592,7 +3638,7 @@ async fn paste_otp_item(
     // ephemerally to the OS clipboard, simulate paste, and record the 350ms paste grace window
     // BEFORE releasing `paste_lock` (and before calling `consume_otp` which may trigger immediate
     // `Delete` when `burn_after_paste` is enabled).
-    let fallback_codes = execute_paste_otp_critical_section(
+    let (fallback_codes, burn) = execute_paste_otp_critical_section(
         &state.engine,
         &state.overlays,
         &state.paste_lock,
@@ -3628,10 +3674,7 @@ async fn paste_otp_item(
     )
     .await?;
 
-    let otp_cfg = state.engine.otp_config();
-    let _ = state.engine.consume_otp(rec_id, false).await;
-
-    if otp_cfg.burn_after_paste {
+    if burn {
         let st_clear = state.inner().clone();
         let app_clear = app.clone();
         // Give the target app the full 350ms grace window to finish reading the clipboard after
@@ -6522,19 +6565,22 @@ struct TauriEventPumpSink {
 }
 
 impl event_pump::EventPumpSink for TauriEventPumpSink {
-    async fn capture_reconciliation_snapshot(&self) -> event_pump::LiveReconciliationSnapshot {
+    async fn capture_reconciliation_snapshot(
+        &self,
+        mut seen_otp_ids: HashSet<Uuid>,
+    ) -> event_pump::LiveReconciliationSnapshot {
         let engine = Arc::clone(&self.state.engine);
-        let tracked_ids = lock_unpoisoned(&self.state.tracked_clipboard_otps).tracked_ids();
+        seen_otp_ids.extend(lock_unpoisoned(&self.state.tracked_clipboard_otps).tracked_ids());
         let dismissed_ids = lock_unpoisoned(&self.state.hud_dismissed_otp_ids).clone();
         let dismissed_fallback = dismissed_ids.clone();
         tokio::task::spawn_blocking(move || {
-            event_pump::LiveReconciliationSnapshot::capture(&engine, tracked_ids, dismissed_ids)
+            event_pump::LiveReconciliationSnapshot::capture(&engine, seen_otp_ids, dismissed_ids)
         })
         .await
         .unwrap_or_else(|_| {
             event_pump::LiveReconciliationSnapshot::capture(
                 &self.state.engine,
-                Vec::new(),
+                HashSet::new(),
                 dismissed_fallback,
             )
         })
@@ -9669,7 +9715,11 @@ mod tests {
         let ok = evaluate_live_otp_delivery(&engine, &hud_dismissed, otp_disabled.id, true)
             .expect("active unconsumed OTP must be eligible");
         assert!(ok.auto_copy);
-        assert!(!ok.mask_by_default);
+        assert!(
+            !current_otp_settings(&engine, &hud_dismissed, otp_disabled.id)
+                .unwrap()
+                .mask_by_default
+        );
 
         // 2. Respects `allow_auto_copy = false` even when `auto_copy_incoming` is true.
         let no_copy = evaluate_live_otp_delivery(&engine, &hud_dismissed, otp_disabled.id, false)
@@ -9699,7 +9749,11 @@ mod tests {
         let updated = evaluate_live_otp_delivery(&engine, &hud_dismissed, otp_disabled.id, true)
             .expect("re-enabled OTP must use fresh config");
         assert!(!updated.auto_copy);
-        assert!(updated.mask_by_default);
+        assert!(
+            current_otp_settings(&engine, &hud_dismissed, otp_disabled.id)
+                .unwrap()
+                .mask_by_default
+        );
 
         // 4. Consuming (without burn), burning, dismissing, and HUD-dismissing each invalidate live eligibility.
         assert!(engine.consume_otp(otp_consumed.id, false).await.expect("consume"));
@@ -10560,6 +10614,15 @@ mod tests {
         assert_eq!(page.len(), 100);
         let newer = &page[0];
         assert!(page.iter().all(|rec| rec.id != first.id));
+        let snapshot = event_pump::LiveReconciliationSnapshot::capture(
+            &engine,
+            HashSet::from([first.id]),
+            HashSet::new(),
+        );
+        assert!(
+            snapshot.inactive_otp_ids.is_empty(),
+            "a tracked code on row 101 is still active"
+        );
         reconcile_hud_dismissed_otps_after_config_update(&engine, &dismissed, &engine.otp_config());
         assert_eq!(
             dismiss_otp_from_hud(&engine, &dismissed, Some(newer.id)),
@@ -10724,6 +10787,15 @@ mod tests {
         for id in [otp_burned.id, otp_consumed.id] {
             assert!(load_paste_candidate(&engine, id).unwrap().is_none());
         }
+        assert!(load_stack_candidate(&engine, otp_dismissed.id, true)
+            .unwrap()
+            .is_none());
+        assert!(load_stack_candidate(&engine, otp_dismissed.id, false)
+            .unwrap()
+            .is_some());
+        assert!(load_stack_candidate(&engine, otp_still_live.id, true)
+            .unwrap()
+            .is_some());
 
         // Positive control: a still-active unconsumed OTP copies cleanly under `paste_lock`.
         let wr_ok = Arc::clone(&written_ids);
@@ -10790,7 +10862,9 @@ mod tests {
         let tr_write = Arc::clone(&tracked);
         let fallback_codes = if paste_next {
             let guard = paste_lock.lock().await;
-            let mut rec = load_paste_candidate(&engine, otp.id).unwrap().unwrap();
+            let mut rec = load_stack_candidate(&engine, otp.id, true)
+                .unwrap()
+                .unwrap();
             // Clipboard captures can contain surrounding text, unlike Messages captures.
             rec.representations = plain_clipboard_record(
                 engine.device_id(),
@@ -10812,6 +10886,7 @@ mod tests {
             )
             .await
             .unwrap();
+            assert!(consume_pasted_otp(&engine, &guard, rec.id).await.unwrap());
             vec![display, normalized]
         } else {
             execute_paste_otp_critical_section(
@@ -10829,13 +10904,16 @@ mod tests {
             )
             .await
             .expect("paste critical section succeeded")
+            .0
         };
         let paste_finished_at = Instant::now();
 
-        // 2. Immediately burn/delete the OTP (as `paste_otp_item` does via `engine.consume_otp`)
-        //    and immediately fire a deletion-triggered `clear_tracked_otp_clipboard_with`
-        //    (replicating `on_otp_mutated(Delete)` -> `OtpClipboardWork::ClearExpired` at T+0ms).
-        assert!(engine.consume_otp(otp.id, false).await.expect("consume & burn"));
+        // The next manual paste must already see the burn when the lock is released.
+        {
+            let _next = paste_lock.lock().await;
+            assert!(load_live_manual_otp_record(&engine, otp.id).is_err());
+        }
+        // Simulate the immediate Delete event queued by consume_otp.
 
         let cleared_at = Arc::new(Mutex::new(Option::<(Instant, Vec<String>)>::None));
         let clear_task = {

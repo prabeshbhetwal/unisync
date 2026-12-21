@@ -121,7 +121,7 @@ pub async fn paste_stack_next_inner(
     plain_text_only: bool,
 ) -> Result<PasteStackPopResultDto, String> {
     state.overlays.require_visible_content()?;
-    let (item_id, result_dto, is_otp, fallback_codes) = {
+    let (item_id, result_dto, is_otp, burn, fallback_codes) = {
         let _paste = state.paste_lock.lock().await;
         state.overlays.require_visible_content()?;
 
@@ -133,10 +133,12 @@ pub async fn paste_stack_next_inner(
         };
 
         let eng_lookup = Arc::clone(&state.engine);
-        let Some(rec) =
-            tokio::task::spawn_blocking(move || crate::load_paste_candidate(&eng_lookup, item_id))
-                .await
-                .map_err(|e| e.to_string())??
+        let queued_as_otp = result_dto.popped.as_ref().is_some_and(|item| item.is_otp);
+        let Some(rec) = tokio::task::spawn_blocking(move || {
+            crate::load_stack_candidate(&eng_lookup, item_id, queued_as_otp)
+        })
+        .await
+        .map_err(|e| e.to_string())??
         else {
             return Ok(result_dto);
         };
@@ -199,13 +201,12 @@ pub async fn paste_stack_next_inner(
             warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
         }
 
-        (item_id, result_dto, is_otp, fallback_codes)
+        let burn = is_otp && crate::consume_pasted_otp(&state.engine, &_paste, item_id).await?;
+        (item_id, result_dto, is_otp, burn, fallback_codes)
     };
 
     if is_otp {
-        let otp_cfg = state.engine.otp_config();
-        let _ = state.engine.consume_otp(item_id, false).await;
-        if otp_cfg.burn_after_paste {
+        if burn {
             let st_clear = state.clone();
             let app_clear = app.clone();
             tauri::async_runtime::spawn(async move {
