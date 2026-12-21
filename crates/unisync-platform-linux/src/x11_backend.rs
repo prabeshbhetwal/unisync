@@ -21,6 +21,7 @@ use crate::state::{
 };
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::collections::{HashMap, VecDeque};
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -182,10 +183,26 @@ struct OwnerThreadShared {
     phase: Mutex<CommandPhase>,
     otp: Mutex<Weak<Otp>>,
     owner_window: AtomicU32,
+    has_payload: AtomicBool,
+    socket: OnceLock<TcpStream>,
     wake: Notify,
 }
 
 impl OwnerThreadShared {
+    fn attach_socket(&self, socket: TcpStream) -> Result<(), LinuxPlatformError> {
+        // Pair registration with the timeout decision. If cancellation won
+        // during connect, do not start waiting for the first atom reply.
+        let _phase = lock_unpoisoned(&self.phase);
+        if !self.token().can_claim_selection() {
+            return Err(LinuxPlatformError::BackendUnavailable(
+                "X11 connection cancelled during startup".into(),
+            ));
+        }
+        self.socket.set(socket).map_err(|_| {
+            LinuxPlatformError::BackendUnavailable("X11 socket already registered".into())
+        })
+    }
+
     // Serialize cancellation with the last local decision to issue a mutation.
     // From this point even a blocked x11rb call may have sent the request.
     fn begin_submission(&self, cancelled: &AtomicBool) -> bool {
@@ -232,7 +249,11 @@ struct X11OwnerHandle {
 impl X11OwnerHandle {
     fn cancel_and_wake(&self) {
         self.shared.cancel();
-        // No X11 socket I/O here, even when cancellation interrupts a stalled flush.
+        // Notify wakes an idle task. shutdown also interrupts x11rb blocked
+        // on a reply, without waiting on any of the connection's locks.
+        if let Some(socket) = self.shared.socket.get() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
         self.shared.wake.notify_one();
     }
 }
@@ -321,6 +342,8 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
         phase: Mutex::new(CommandPhase::Idle),
         otp: Mutex::new(Weak::new()),
         owner_window: AtomicU32::new(NONE),
+        has_payload: AtomicBool::new(false),
+        socket: OnceLock::new(),
         wake: Notify::new(),
     });
     let handle = Arc::new(X11OwnerHandle {
@@ -347,12 +370,43 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
     Ok(handle)
 }
 
+// Use x11rb's display parsing, address order and Xauthority lookup, but
+// register the socket before waiting for even the initial setup reply.
+fn connect_owner(
+    shared: &OwnerThreadShared,
+    key: &str,
+) -> Result<(RustConnection, usize), LinuxPlatformError> {
+    use x11rb::reexports::x11rb_protocol::{parse_display::parse_display, xauth::get_auth};
+    use x11rb::rust_connection::DefaultStream;
+
+    let display = parse_display(Some(key))
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("invalid X11 display: {e}")))?;
+    let screen = usize::from(display.screen);
+    for addr in display.connect_instruction() {
+        let Ok((stream, (family, address))) = DefaultStream::connect(&addr) else {
+            continue;
+        };
+        // shutdown(2) works on both TCP and Unix-domain display sockets.
+        shared.attach_socket(TcpStream::from(stream.as_fd().try_clone_to_owned()?))?;
+        let (name, data) = get_auth(family, &address, display.display)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, name, data)
+            .map_err(|e| {
+                LinuxPlatformError::BackendUnavailable(format!("X11 setup failed: {e}"))
+            })?;
+        return Ok((conn, screen));
+    }
+    Err(LinuxPlatformError::BackendUnavailable(format!(
+        "cannot open X11 display {key}"
+    )))
+}
+
 // All potentially blocking X11 operations, including connection setup, belong
 // to the owner thread. Neither the slot mutex nor a caller is held up by X11.
 fn start_owner_thread(shared: Arc<OwnerThreadShared>, key: &str) -> Result<(), LinuxPlatformError> {
-    let (owner_conn, screen_num) = RustConnection::connect(Some(key)).map_err(|e| {
-        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 display {key}: {e}"))
-    })?;
+    let (owner_conn, screen_num) = connect_owner(&shared, key)?;
     let atoms = X11Atoms::intern(&owner_conn)?;
     let screen = &owner_conn.setup().roots[screen_num];
     let root = screen.root;
@@ -608,8 +662,12 @@ async fn run_x11_owner_loop(
                                 // Publish before the caller can observe a successful write.
                                 *lock_unpoisoned(&shared.otp) =
                                     served.otp.as_ref().map(Arc::downgrade).unwrap_or_default();
+                                shared.has_payload.store(true, Ordering::Release);
                                 let acknowledged = shared.complete(cmd.ack, Ok(()));
                                 current = (acknowledged || served.otp.is_none()).then_some(served);
+                                if current.is_none() {
+                                    shared.has_payload.store(false, Ordering::Release);
+                                }
                             }
                             InstallOutcome::Cancelled => {
                                 shared.complete(cmd.ack, cancelled());
@@ -630,6 +688,7 @@ async fn run_x11_owner_loop(
                         // Retire the payload even if X11 fails or already changed owners.
                         // Expiry never completes or cancels a concurrent write's phase.
                         current = None;
+                        shared.has_payload.store(false, Ordering::Release);
                         *lock_unpoisoned(&shared.otp) = Weak::new();
                         let clear_res = release_matching_selection(&conn, atoms, &shared);
                         if matches!(clear_res, Ok(true)) {
@@ -725,6 +784,7 @@ async fn run_x11_owner_loop(
                     }) =>
             {
                 current = None;
+                shared.has_payload.store(false, Ordering::Release);
                 *lock_unpoisoned(&shared.otp) = Weak::new();
                 let windows: Vec<Window> = incr_transfers.keys().map(|(w, _)| *w).collect();
                 incr_transfers.clear();
@@ -1135,9 +1195,9 @@ fn wait_for_owner_ack<T>(
                 )));
             }
             cmd_cancelled.store(true, Ordering::Release);
-            // A stalled startup has no selection to preserve. Otherwise leave
-            // the existing window and payload alive until the worker recovers.
-            if handle.shared.window() == NONE {
+            // A window exists before timestamp and target atom queries. Only
+            // a previously installed selection requires keeping the socket.
+            if !handle.shared.has_payload.load(Ordering::Acquire) {
                 handle.cancel_and_wake();
             }
             Err(LinuxPlatformError::BackendUnavailable(format!(
@@ -1792,6 +1852,8 @@ mod owner_tests {
                 phase: Mutex::new(CommandPhase::Idle),
                 otp: Mutex::new(Weak::new()),
                 owner_window: AtomicU32::new(window),
+                has_payload: AtomicBool::new(window != NONE),
+                socket: OnceLock::new(),
                 wake: Notify::new(),
             }),
         })
@@ -1809,6 +1871,66 @@ mod owner_tests {
             ack,
         });
         dispatch_owner_command(handle, cmd, &cancelled, rx, Duration::ZERO, "timeout").unwrap_err()
+    }
+
+    #[test]
+    fn unsubmitted_timeout_interrupts_a_stalled_reply_even_after_window_creation() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let handle = test_owner(NONE);
+        let (mut worker, server) = UnixStream::pair().unwrap();
+        let socket = TcpStream::from(worker.as_fd().try_clone_to_owned().unwrap());
+        handle.shared.attach_socket(socket).unwrap();
+        handle.shared.owner_window.store(42, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(worker.read(&mut [0]));
+        });
+        assert!(dispatch_stalled_write(&handle)
+            .to_string()
+            .contains("before submission"));
+        let read = rx.recv_timeout(Duration::from_secs(2));
+        drop(server);
+        thread.join().unwrap();
+        assert_eq!(read.unwrap().unwrap(), 0);
+        assert!(!handle.shared.token().can_claim_selection());
+    }
+
+    #[test]
+    fn cancellation_interrupts_an_x11_setup_reply_before_atom_registration() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use x11rb::rust_connection::DefaultStream;
+
+        let handle = test_owner(NONE);
+        let (worker, mut server) = UnixStream::pair().unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(worker).unwrap();
+        let socket = TcpStream::from(stream.as_fd().try_clone_to_owned().unwrap());
+        handle.shared.attach_socket(socket).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(RustConnection::connect_to_stream(stream, 0).is_err());
+        });
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Receipt of the complete setup request synchronizes without sleeps.
+        server.read_exact(&mut [0; 12]).unwrap();
+        dispatch_stalled_write(&handle);
+        let failed = rx.recv_timeout(Duration::from_secs(2));
+        drop(server);
+        thread.join().unwrap();
+        assert!(failed.unwrap());
+    }
+
+    #[test]
+    fn timeout_before_socket_registration_prevents_startup_reads() {
+        let handle = test_owner(NONE);
+        dispatch_stalled_write(&handle);
+        let (worker, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = TcpStream::from(worker.as_fd().try_clone_to_owned().unwrap());
+        assert!(handle.shared.attach_socket(socket).is_err());
     }
 
     #[test]
@@ -1831,8 +1953,9 @@ mod owner_tests {
 
     #[test]
     fn submitted_timeout_keeps_owner_alive_and_rejects_retries_until_late_ack() {
-        let handle = test_owner(42);
+        let handle = test_owner(NONE);
         let shared = &handle.shared;
+        shared.owner_window.store(42, Ordering::Release);
         let cancelled = AtomicBool::new(false);
         let (ack, rx) = mpsc::channel();
         *lock_unpoisoned(&shared.phase) =
@@ -1850,6 +1973,7 @@ mod owner_tests {
         assert!(shared.queue.pop_next().is_none());
         // The worker can still commit its payload and accept another command
         // after the original caller has dropped the receiver.
+        shared.has_payload.store(true, Ordering::Release);
         assert!(!shared.complete(ack, Ok(())));
         assert!(dispatch_stalled_write(&handle)
             .to_string()

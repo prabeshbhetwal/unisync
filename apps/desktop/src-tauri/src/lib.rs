@@ -1415,20 +1415,20 @@ pub(crate) fn collect_visible_active_otps(
     if !engine.otp_config().enabled {
         return Vec::new();
     }
-    let live = engine.list_active_otps().unwrap_or_default();
-    if let Some(dismissed_lock) = hud_dismissed_otp_ids {
-        prune_dismissed_otps(engine, dismissed_lock);
-        let dismissed = lock_unpoisoned(dismissed_lock);
-        live.into_iter()
-            .filter(|rec| {
-                event_pump::is_unconsumed_active_otp(rec) && !dismissed.contains(&rec.id)
-            })
-            .collect()
-    } else {
-        live.into_iter()
-            .filter(event_pump::is_unconsumed_active_otp)
-            .collect()
-    }
+    let mut seen = hud_dismissed_otp_ids
+        .map(|dismissed| {
+            prune_dismissed_otps(engine, dismissed);
+            lock_unpoisoned(dismissed).clone()
+        })
+        .unwrap_or_default();
+    let mut visible = Vec::new();
+    event_pump::scan_active_otp_pages(engine, |rec| {
+        if event_pump::is_unconsumed_active_otp(&rec) && seen.insert(rec.id) {
+            visible.push(rec);
+        }
+        visible.len() < 100
+    });
+    visible
 }
 
 /// Dismisses a single active OTP from the Ambient HUD satellite without touching Paste Stack,
@@ -1443,18 +1443,15 @@ pub(crate) fn dismiss_otp_from_hud(
     hud_dismissed_otp_ids: &Mutex<HashSet<Uuid>>,
     item_id: Option<Uuid>,
 ) -> Option<Uuid> {
-    prune_dismissed_otps(engine, hud_dismissed_otp_ids);
     if let Some(id) = item_id {
+        prune_dismissed_otps(engine, hud_dismissed_otp_ids);
         load_live_manual_otp_record(engine, id).ok()?;
         lock_unpoisoned(hud_dismissed_otp_ids).insert(id);
         return Some(id);
     }
-    let live = engine.list_active_otps().ok()?;
+    let live = collect_visible_active_otps(engine, Some(hud_dismissed_otp_ids));
     let mut dismissed = lock_unpoisoned(hud_dismissed_otp_ids);
-    let id = live
-        .iter()
-        .find(|rec| event_pump::is_unconsumed_active_otp(rec) && !dismissed.contains(&rec.id))?
-        .id;
+    let id = live.iter().find(|rec| !dismissed.contains(&rec.id))?.id;
     dismissed.insert(id);
     Some(id)
 }
@@ -6710,12 +6707,8 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
         let _ = self.app.emit("unisync://transfer", dto);
     }
 
-    fn is_team_offer_pending(&self, id: Uuid) -> bool {
-        self.state
-            .engine
-            .list_pending_team_offers()
-            .iter()
-            .any(|offer| offer.dispatch_id.0 == id)
+    fn pending_team_offers(&self) -> Vec<unisync_core::TeamArrivalOfferSnapshot> {
+        self.state.engine.list_pending_team_offers()
     }
 
     fn on_team_offer_arrived(&self, offer: unisync_core::TeamArrivalOfferSnapshot) {
@@ -10628,6 +10621,18 @@ mod tests {
         assert_eq!(page.len(), 100);
         let newer = &page[0];
         assert!(page.iter().all(|rec| rec.id != first.id));
+        // Make the first page entirely ineligible. The oldest active OTP
+        // must still be visible and be the default dismissal target.
+        let hidden_page = Mutex::new(page.iter().map(|r| r.id).collect::<HashSet<_>>());
+        let remaining = collect_visible_active_otps(&engine, Some(&hidden_page));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, first.id);
+        assert_eq!(
+            dismiss_otp_from_hud(&engine, &hidden_page, None),
+            Some(first.id)
+        );
+        assert!(collect_visible_active_otps(&engine, Some(&hidden_page)).is_empty());
+        assert_eq!(collect_visible_active_otps(&engine, None).len(), 100);
         let snapshot = event_pump::LiveReconciliationSnapshot::capture(
             &engine,
             HashSet::from([first.id]),

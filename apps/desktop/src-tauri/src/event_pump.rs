@@ -320,6 +320,36 @@ pub(crate) struct LiveReconciliationSnapshot {
     pub tray_attention: TrayAttentionSnapshot,
 }
 
+/// Walk active rows newest first. Callers apply their own eligibility rules
+/// before deciding whether they have enough records to stop paging.
+pub(crate) fn scan_active_otp_pages(
+    engine: &UniSyncEngine,
+    mut visit: impl FnMut(PasteRecord) -> bool,
+) {
+    let filter = unisync_core::ShelfSearchFilter::default()
+        .with_active_otp_only(true)
+        .with_limit(100);
+    let mut cursor = None;
+    loop {
+        let Ok(page) = engine
+            .storage()
+            .search_items_page(&filter, cursor.as_ref(), false)
+        else {
+            warn!("active OTP page unavailable");
+            break;
+        };
+        for record in page.items {
+            if record.otp_info.is_some() && !visit(record) {
+                return;
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+}
+
 impl LiveReconciliationSnapshot {
     /// Captures all live state from `engine` required to recover cleanly from a lagged event
     /// broadcast without missing any OTP, Team offer, file transfer, Spaces, Ambient HUD, or
@@ -333,28 +363,15 @@ impl LiveReconciliationSnapshot {
         // The HUD's first 100 rows can all be local or consumed. Scan the
         // active index by cursor, then let reconciliation order all candidates.
         let storage = engine.storage();
-        let filter = unisync_core::ShelfSearchFilter::default()
-            .with_active_otp_only(true)
-            .with_limit(100);
-        let mut cursor = None;
         let mut active_otps = Vec::new();
         let mut active_ids = HashSet::new();
-        loop {
-            let Ok(page) = storage.search_items_page(&filter, cursor.as_ref(), false) else {
-                warn!("active OTP reconciliation page unavailable");
-                break;
-            };
-            for record in page.items {
-                if record.otp_info.is_some() && active_ids.insert(record.id) {
-                    let origin = peer_name_for_engine(engine, record.origin_device_id);
-                    active_otps.push((record, origin));
-                }
+        scan_active_otp_pages(engine, |record| {
+            if active_ids.insert(record.id) {
+                let origin = peer_name_for_engine(engine, record.origin_device_id);
+                active_otps.push((record, origin));
             }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
+            true
+        });
         // Even an interrupted scan cannot authorize clearing an unseen row.
         let inactive_otp_ids = confirmed_inactive_otps(known_otp_ids, &active_ids, |id| {
             let Some(record) = storage.get_item(id).ok()? else {
@@ -792,7 +809,7 @@ pub(crate) trait EventPumpSink: Send + Sync {
     fn on_remote_paste_received(&self, record: PasteRecord);
     fn on_local_paste_captured(&self, record: PasteRecord);
     fn on_transfer_updated(&self, snap: TransferSnapshot);
-    fn is_team_offer_pending(&self, dispatch_id: Uuid) -> bool;
+    fn pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot>;
     fn on_team_offer_arrived(&self, offer: TeamArrivalOfferSnapshot);
     fn on_team_receipt_updated(&self, receipt: TeamDispatchBatchReceipt);
     fn on_spaces_changed(&self, spaces_state: SpacesState);
@@ -826,8 +843,20 @@ pub(crate) fn apply_lag_reconciliation<S: EventPumpSink>(plan: LagReconciliation
         }
     }
 
-    for offer in plan.newly_arrived_team_offers {
-        sink.on_team_offer_arrived(offer);
+    if !plan.newly_arrived_team_offers.is_empty() {
+        // Consent can change while the rest of the snapshot is reconciled.
+        // Read the current queue once for the whole batch. Leave newer offers
+        // outside the plan to their own broadcast or the next recovery.
+        let mut planned: HashSet<_> = plan
+            .newly_arrived_team_offers
+            .into_iter()
+            .map(|offer| offer.dispatch_id.0)
+            .collect();
+        for offer in sink.pending_team_offers() {
+            if planned.remove(&offer.dispatch_id.0) {
+                sink.on_team_offer_arrived(offer);
+            }
+        }
     }
 
     for snap in plan.transfers_to_emit {
@@ -989,7 +1018,10 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
                 let id = offer.dispatch_id.0;
                 if !covered_by_snapshot
                     && tracker.note_team_offer_arrived(id)
-                    && sink.is_team_offer_pending(id)
+                    && sink
+                        .pending_team_offers()
+                        .iter()
+                        .any(|pending| pending.dispatch_id.0 == id)
                 {
                     sink.on_team_offer_arrived(offer);
                     if tracker.live_team_arrivals_since_snapshot >= MAX_DELIVERED_DEDUP_IDS {
@@ -1353,19 +1385,15 @@ mod tests {
             ));
         }
 
-        fn is_team_offer_pending(&self, id: Uuid) -> bool {
+        fn pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot> {
             if let Some(engine) = &self.engine_for_live_capture {
-                return engine
-                    .list_pending_team_offers()
-                    .iter()
-                    .any(|o| o.dispatch_id.0 == id);
+                return engine.list_pending_team_offers();
             }
             lock_unpoisoned(&self.next_snapshot)
                 .as_ref()
                 .unwrap()
                 .pending_team_offers
-                .iter()
-                .any(|o| o.dispatch_id.0 == id)
+                .clone()
         }
 
         fn on_team_offer_arrived(&self, offer: TeamArrivalOfferSnapshot) {
@@ -2172,6 +2200,37 @@ mod tests {
         // Tray refreshed on entering Transferring, on Completed, and on NearbyPairingChanged.
         assert_eq!(rec.tray_refreshes, 3);
         assert_eq!(rec.changed_debounced, 1);
+    }
+
+    #[test]
+    fn lag_replay_skips_offers_declined_after_capture_and_leaves_new_arrivals_live() {
+        let declined = sample_team_offer(Uuid::now_v7(), "Declined");
+        let pending = sample_team_offer(Uuid::now_v7(), "Still pending");
+        let newer = sample_team_offer(Uuid::now_v7(), "New");
+        let mut snapshot = LiveReconciliationSnapshot {
+            local_device_id: DeviceId([0; 16]),
+            otp_config: OtpConfig::default(),
+            active_otps: Vec::new(),
+            inactive_otp_ids: Vec::new(),
+            hud_dismissed_otp_ids: HashSet::new(),
+            pending_team_offers: vec![declined.clone(), pending.clone()],
+            transfers: Vec::new(),
+            spaces_state: SpacesState::default(),
+            tray_attention: TrayAttentionSnapshot::default(),
+        };
+        let mut tracker = EventPumpTracker::new();
+        let plan = tracker.reconcile_from_snapshot(1, snapshot.clone());
+        assert_eq!(plan.newly_arrived_team_offers.len(), 2);
+        snapshot.pending_team_offers = vec![newer.clone(), pending.clone()];
+        let (sink, recorded) = RecordingPumpSink::with_static_snapshot(snapshot);
+        apply_lag_reconciliation(plan, &sink);
+        assert_eq!(
+            lock_unpoisoned(&recorded).team_offers,
+            [pending.dispatch_id.0]
+        );
+        assert!(!tracker.note_team_offer_arrived(declined.dispatch_id.0));
+        assert!(!tracker.note_team_offer_arrived(pending.dispatch_id.0));
+        assert!(tracker.note_team_offer_arrived(newer.dispatch_id.0));
     }
 
     #[tokio::test]
