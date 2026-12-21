@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use unisync_protocol::{
     BatchId, DeviceId, DispatchId, HlcTimestamp, PasteRecord, PasteType, PlatformKind, SpaceId,
-    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamItemPayload, TeamJoinPolicy,
+    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamConsentDecision, TeamItemPayload, TeamJoinPolicy,
     TeamOfferItemSummary, TeamRole, TeamTtlMode, UserId,
 };
 use uuid::Uuid;
@@ -125,6 +125,18 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             WHERE direction = 'outgoing' AND status IN ('queued_offline', 'offering');
         CREATE INDEX IF NOT EXISTS idx_team_dispatches_team_recent
             ON team_dispatches (team_circle_id, created_at_ms DESC);
+
+        -- One immutable decision per dispatch. For incoming offers delivered=0
+        -- is a durable response outbox. For outgoing offers this is the peer's
+        -- decision, recorded before acknowledging its response stream.
+        CREATE TABLE IF NOT EXISTS team_dispatch_consents (
+            dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            decision TEXT NOT NULL,
+            automatic INTEGER NOT NULL,
+            delivered INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_unsent_consents
+            ON team_dispatch_consents(dispatch_id) WHERE delivered = 0;
 
         -- 6. Per-Item Dispatch Manifest, Scoped Blob Capability Grant & BLAKE3 Receipt
         CREATE TABLE IF NOT EXISTS team_dispatch_items (
@@ -320,6 +332,13 @@ pub enum TeamDispatchDirection {
     Incoming,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerConsentOutcome {
+    Recorded,
+    Duplicate,
+    Rejected,
+}
+
 impl TeamDispatchDirection {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -484,14 +503,7 @@ impl TeamDispatchRow {
         self.status == TeamDispatchStatus::AwaitingConsent && self.matches_offer_metadata(offer)
     }
 
-    /// True if a duplicate incoming offer matches a live (`Streaming`) or already
-    /// completed (`AcceptedVerified`) dispatch with identical immutable wire metadata.
-    pub(crate) fn matches_active_or_completed_offer(&self, offer: &Self) -> bool {
-        matches!(
-            self.status,
-            TeamDispatchStatus::Streaming | TeamDispatchStatus::AcceptedVerified
-        ) && self.matches_offer_metadata(offer)
-    }
+
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1437,6 +1449,186 @@ impl Storage {
         })
     }
 
+    /// Persist the automatic choice with the offer itself. A crash cannot
+    /// leave an acknowledged automatic offer without a response to retry.
+    pub(crate) fn insert_auto_accepted_offer(
+        &self,
+        dispatch: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+    ) -> Result<(), StorageError> {
+        if dispatch.direction != TeamDispatchDirection::Incoming
+            || items.is_empty()
+            || items.iter().any(|i| i.summary.marked_sensitive)
+        {
+            return Err(StorageError::Corrupt("invalid automatic Team offer".into()));
+        }
+        let mut row = dispatch.clone();
+        row.status = TeamDispatchStatus::Streaming;
+        let encoded = serde_json::to_string(&TeamConsentDecision::AcceptAll)
+            .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            Self::insert_team_dispatch_in(&tx, &row)?;
+            Self::insert_dispatch_manifest_in(&tx, items, None)?;
+            tx.execute(
+                "INSERT INTO team_dispatch_consents(dispatch_id,decision,automatic,delivered)
+                 VALUES (?1,?2,1,0)",
+                params![row.dispatch_id.0.to_string(), encoded],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Claim a pending offer exactly once, including its original selection and
+    /// optional future trust setting. No network I/O occurs inside the transaction.
+    pub(crate) fn decide_team_offer(
+        &self,
+        id: DispatchId,
+        decision: &TeamConsentDecision,
+        trust_sender: bool,
+        now: u64,
+    ) -> Result<bool, StorageError> {
+        let encoded =
+            serde_json::to_string(decision).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        let (status, reason) = match decision {
+            TeamConsentDecision::Declined { reason } => ("declined", reason.as_deref()),
+            _ => ("streaming", None),
+        };
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let key = id.0.to_string();
+            if tx.execute(
+                "UPDATE team_dispatches SET status = ?2, error_reason = ?3, updated_at_ms = ?4
+                 WHERE dispatch_id = ?1 AND direction = 'incoming' AND status = 'awaiting_consent'
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?4)",
+                params![key, status, reason, now as i64],
+            )? != 1 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO team_dispatch_consents(dispatch_id,decision,automatic,delivered)
+                 VALUES (?1,?2,0,0)",
+                params![key, encoded],
+            )?;
+            if trust_sender && status == "streaming" {
+                tx.execute(
+                    "UPDATE team_member_devices SET auto_accept_sender=1
+                     WHERE (team_circle_id,user_id) IN
+                        (SELECT team_circle_id,sender_user_id FROM team_dispatches WHERE dispatch_id=?1)",
+                    [&key],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn team_consent(
+        &self,
+        id: DispatchId,
+    ) -> Result<Option<(TeamConsentDecision, bool)>, StorageError> {
+        self.with_conn(|conn| {
+            let row: Option<(String, bool)> = conn
+                .query_row(
+                    "SELECT decision, automatic FROM team_dispatch_consents WHERE dispatch_id=?1",
+                    [id.0.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(encoded, automatic)| {
+                let decision = serde_json::from_str(&encoded)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                Ok((decision, automatic))
+            })
+            .transpose()
+        })
+    }
+
+    pub(crate) fn record_peer_consent(
+        &self,
+        id: DispatchId,
+        team: TeamCircleId,
+        peer: DeviceId,
+        decision: &TeamConsentDecision,
+        now: u64,
+    ) -> Result<PeerConsentOutcome, StorageError> {
+        let encoded =
+            serde_json::to_string(decision).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "INSERT INTO team_dispatch_consents(dispatch_id,decision,automatic,delivered)
+                 SELECT dispatch_id,?4,0,1 FROM team_dispatches
+                 WHERE dispatch_id=?1 AND team_circle_id=?2 AND recipient_device_id=?3
+                   AND direction='outgoing' AND status IN ('offering','queued_offline','awaiting_consent')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?5)
+                 ON CONFLICT(dispatch_id) DO NOTHING",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), encoded, now as i64],
+            )?;
+            if changed == 1 {
+                return Ok(PeerConsentOutcome::Recorded);
+            }
+            // Only an identical, already durable decision can safely receive
+            // a duplicate FIN. A wrong peer, conflict or stale row must not
+            // cause the receiver to clear its pending response.
+            let same: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM team_dispatch_consents c
+                    JOIN team_dispatches d ON d.dispatch_id = c.dispatch_id
+                    WHERE d.dispatch_id = ?1 AND d.team_circle_id = ?2
+                      AND d.recipient_device_id = ?3 AND d.direction = 'outgoing'
+                      AND c.decision = ?4
+                )",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), encoded],
+                |r| r.get(0),
+            )?;
+            Ok(if same {
+                PeerConsentOutcome::Duplicate
+            } else {
+                PeerConsentOutcome::Rejected
+            })
+        })
+    }
+
+    /// A crash after acknowledging a response can leave no live consent waiter.
+    /// Only restart may put these rows back on the existing fair retry queue.
+    pub(crate) fn recover_team_consents(&self) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE team_dispatches SET status='queued_offline'
+                 WHERE direction='outgoing' AND status='awaiting_consent'
+                   AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_team_responses(&self, now: u64) -> Result<Vec<DispatchId>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.dispatch_id FROM team_dispatch_consents c
+                 JOIN team_dispatches d ON d.dispatch_id=c.dispatch_id
+                 WHERE c.delivered=0 AND d.direction='incoming'
+                   AND d.status IN ('streaming','declined')
+                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)",
+            )?;
+            let rows = stmt.query_map([now as i64], |r| r.get::<_, String>(0))?;
+            rows.map(|s| Ok(DispatchId(parse_uuid(&s?, "dispatch_id")?)))
+                .collect()
+        })
+    }
+
+    pub(crate) fn mark_team_response_delivered(&self, id: DispatchId) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE team_dispatch_consents SET delivered=1 WHERE dispatch_id=?1",
+                [id.0.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Source and destination as reviewed, keyed by the immutable manifest index.
     pub fn dispatch_review_spaces(
         &self,
@@ -1709,6 +1901,14 @@ impl Storage {
         &self,
         now_ms: u64,
     ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.list_incoming_dispatches_for_recovery(now_ms, false)
+    }
+
+    pub(crate) fn list_incoming_dispatches_for_recovery(
+        &self,
+        now_ms: u64,
+        include_streaming: bool,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dispatch_id, batch_id, team_circle_id, direction,
@@ -1718,11 +1918,11 @@ impl Storage {
                         aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
                  FROM team_dispatches
                  WHERE direction = 'incoming'
-                   AND status = 'awaiting_consent'
+                   AND (status = 'awaiting_consent' OR (?2 AND status = 'streaming'))
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
                  ORDER BY created_at_ms ASC, dispatch_id ASC",
             )?;
-            let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
+            let rows = stmt.query_map(params![now_ms as i64, include_streaming], row_to_team_dispatch)?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row??);
@@ -3042,6 +3242,32 @@ mod tests {
         assert_eq!(pending_inc.len(), 1);
         assert_eq!(pending_inc[0].dispatch_id, inc_did);
 
+        // A stale map entry can never overwrite a decision that already won.
+        let choice = TeamConsentDecision::AcceptSubset {
+            accepted_indices: vec![0],
+        };
+        assert!(storage
+            .decide_team_offer(inc_did, &choice, true, 3_000)
+            .unwrap());
+        assert!(!storage
+            .decide_team_offer(inc_did, &TeamConsentDecision::AcceptAll, false, 3_001)
+            .unwrap());
+        assert_eq!(
+            storage.team_consent(inc_did).unwrap(),
+            Some((choice.clone(), false))
+        );
+        assert_eq!(
+            storage.pending_team_responses(3_001).unwrap(),
+            vec![inc_did]
+        );
+        assert!(storage
+            .list_pending_incoming_dispatches(3_001)
+            .unwrap()
+            .is_empty());
+        assert!(storage.pending_team_responses(50_000).unwrap().is_empty());
+        storage.mark_team_response_delivered(inc_did).unwrap();
+        assert!(storage.pending_team_responses(3_001).unwrap().is_empty());
+
         let out_did = DispatchId(Uuid::now_v7());
         let mut out_row = inc_row.clone();
         out_row.dispatch_id = out_did;
@@ -3067,6 +3293,33 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.dispatch_id == out_did));
+
+        // Simulate a crash between response FIN and the consent waiter waking.
+        storage
+            .update_team_dispatch_status(out_did, TeamDispatchStatus::AwaitingConsent, None, 3_001)
+            .unwrap();
+        let record = |peer, decision: &TeamConsentDecision| {
+            storage
+                .record_peer_consent(out_did, team_id, peer, decision, 3_002)
+                .unwrap()
+        };
+        assert_eq!(record(host_dev, &choice), PeerConsentOutcome::Rejected);
+        assert_eq!(record(peer_dev, &choice), PeerConsentOutcome::Recorded);
+        assert_eq!(record(peer_dev, &choice), PeerConsentOutcome::Duplicate);
+        assert_eq!(record(host_dev, &choice), PeerConsentOutcome::Rejected);
+        assert_eq!(
+            record(peer_dev, &TeamConsentDecision::AcceptAll),
+            PeerConsentOutcome::Rejected
+        );
+        storage.recover_team_consents().unwrap();
+        assert_eq!(
+            storage.team_consent(out_did).unwrap(),
+            Some((choice, false))
+        );
+        assert_eq!(
+            storage.list_all_queued_offline_dispatches(3_004).unwrap()[0].dispatch_id,
+            out_did
+        );
     }
 
     #[test]

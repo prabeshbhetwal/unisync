@@ -19,11 +19,7 @@ use unisync_core::{
     EngineConfig, EngineEvent, OtpCaptureInput, SearchFilter, ShelfSearchFilter, SpaceRoutingRule,
     SpaceRuleMatchKind, SpaceScope, TransferDirection, TransferStatus, UniSyncEngine,
 };
-use unisync_protocol::{
-    HlcTimestamp, OtpChannel, OtpInfo, PairingMode, PasteRecord, PasteRepresentation, PasteType,
-    PlatformKind, SharingScope, SpaceId,
-};
-use uuid::Uuid;
+use unisync_protocol::{OtpChannel, PairingMode, PasteType, PlatformKind, SpaceId};
 
 fn test_config(dir: &Path, name: &str, platform: PlatformKind) -> EngineConfig {
     let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), platform);
@@ -895,67 +891,54 @@ async fn e2e_ephemeral_otp_across_three_live_nodes_dedup_burn_dismiss_and_ttl_ex
         .iter()
         .any(|s| s == "Stripe"));
 
-    // 5. TTL auto-expiry sweep across all 3 live nodes:
-    //    insert a short-TTL OTP expiring in 900ms into all 3 nodes (simulating synced TTL),
-    //    verify it's active before expiry, then wait past TTL and purge -> gone on all 3 nodes!
-    let short_ttl_id = Uuid::now_v7();
-    let short_now = now_unix_ms();
-    let short_exp = short_now + 900;
-    let short_hlc = HlcTimestamp::new(short_now, 1, node_a.device_id());
-    let short_otp = PasteRecord {
-        id: short_ttl_id,
-        origin_device_id: node_a.device_id(),
-        created_hlc: short_hlc,
-        updated_hlc: short_hlc,
-        primary_type: PasteType::Text,
-        content_hash: *blake3::hash(b"246810").as_bytes(),
-        representations: vec![PasteRepresentation {
-            rep_type: PasteType::Text,
-            mime_type: "text/plain; charset=utf-8".into(),
-            inline_data: Some(b"246810".to_vec()),
-            blob_ref: None,
-            size_bytes: 6,
-        }],
-        source_app_id: None,
-        source_app_name: Some("AuthApp".into()),
-        is_code_snippet: false,
-        code_language: None,
-        color_info: None,
-        is_pinned: false,
-        is_deleted: false,
-        tags: vec![],
-        ocr_text: None,
-        url_title: None,
-        total_size_bytes: 6,
-        expires_at_ms: Some(short_exp),
-        relay_seen: vec![node_a.device_id()],
-        otp_info: Some(OtpInfo {
-            code: "246810".into(),
-            normalized_code: "246810".into(),
-            service_name: Some("GitLab".into()),
-            domain_hint: Some("gitlab.com".into()),
+    // Simulate delayed notification delivery. Only the origin captures the OTP.
+    let expiry = now_unix_ms() + 10_000;
+    let otp = node_a
+        .capture_otp(OtpCaptureInput {
+            raw_text: "Your GitLab verification code is 246810".into(),
+            title: None,
+            sender: Some("GitLab".into()),
+            app_id: None,
+            app_name: Some("AuthApp".into()),
             channel: OtpChannel::Notification,
-            sender_label: Some("GitLab".into()),
-            confidence: 96,
-            consumed_at_ms: None,
-        }),
-    };
-    for node in [&node_a, &node_b, &node_c] {
-        node.storage()
-            .insert_scoped_paste(&short_otp, &[], true, SharingScope::Circle)
-            .unwrap();
-        assert_eq!(node.list_active_otps().unwrap().len(), 1);
-    }
+            received_at_ms: expiry - node_a.otp_config().default_ttl_secs * 1_000,
+        })
+        .await
+        .unwrap()
+        .expect("delayed OTP captured before expiry");
+    assert_eq!(otp.expires_at_ms, Some(expiry));
+    let nodes = [&node_a, &node_b, &node_c];
+    wait_for(
+        "all replicas retain the original OTP deadline",
+        Duration::from_secs(9),
+        || {
+            nodes.iter().all(|node| {
+                node.list_active_otps()
+                    .unwrap()
+                    .iter()
+                    .any(|record| record.id == otp.id && record.expires_at_ms == Some(expiry))
+            })
+        },
+    )
+    .await;
 
-    sleep(Duration::from_millis(1_100)).await;
-    for node in [&node_a, &node_b, &node_c] {
-        // Hidden immediately once past TTL, and purged cleanly by expiry sweep
-        assert!(node.list_active_otps().unwrap().is_empty());
-        let _ = node.purge_expired_items().unwrap();
-        assert!(
-            node.storage().get_item(short_ttl_id).unwrap().is_none(),
-            "expired OTP must be purged on every node"
-        );
+    wait_for(
+        "OTP disappears at its deadline",
+        Duration::from_secs(12),
+        || {
+            now_unix_ms() >= expiry
+                && nodes.iter().all(|node| {
+                    node.list_active_otps()
+                        .unwrap()
+                        .iter()
+                        .all(|record| record.id != otp.id)
+                })
+        },
+    )
+    .await;
+    for node in nodes {
+        node.purge_expired_items().unwrap();
+        assert!(node.storage().get_item(otp.id).unwrap().is_none());
     }
 
     node_a.shutdown();

@@ -106,9 +106,7 @@ struct MailboxStateV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MailboxStateV2 {
     schema_version: u32,
-    #[serde(default)]
     legacy_global_floor: u64,
-    #[serde(default)]
     tag_sequences: HashMap<String, u64>,
 }
 
@@ -207,6 +205,7 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -230,7 +229,7 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
         MoveFileExW(
             src_wide.as_ptr(),
             dst_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     };
     if ok != 0 {
@@ -285,13 +284,21 @@ fn write_atomic_file(
         return Err(err);
     }
 
-    #[cfg(unix)]
-    {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
+    sync_directory(dir)
+}
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_directory(_dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected directory sync failure"));
+    }
+    #[cfg(unix)]
+    fs::File::open(_dir)?.sync_all()?;
     Ok(())
 }
 
@@ -313,39 +320,36 @@ fn persist_state_atomic(
     write_atomic_file(storage_dir, "state", &state_file_path(storage_dir), &payload)
 }
 
-fn load_persisted_state(storage_dir: &Path) -> (u64, HashMap<[u8; 32], u64>) {
-    let path = state_file_path(storage_dir);
-    let Ok(bytes) = fs::read(&path) else {
-        return (0, HashMap::new());
+type SequenceFloors = (u64, HashMap<[u8; 32], u64>);
+
+fn load_persisted_state(storage_dir: &Path) -> std::io::Result<SequenceFloors> {
+    use std::io::{Error, ErrorKind};
+    let bytes = match fs::read(state_file_path(storage_dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, HashMap::new())),
+        Err(e) => return Err(e),
     };
-    if let Ok(v2) = serde_json::from_slice::<MailboxStateV2>(&bytes) {
-        if v2.schema_version == STATE_SCHEMA_VERSION_V2 && v2.legacy_global_floor <= MAX_SEQUENCE {
-            let mut map = HashMap::new();
-            for (tag_hex, seq) in v2.tag_sequences {
-                if seq <= MAX_SEQUENCE {
-                    if let Some(tag) = parse_routing_tag_hex(&tag_hex) {
-                        map.insert(tag, seq);
-                    }
-                }
-            }
-            return (v2.legacy_global_floor, map);
-        }
-    }
-    match serde_json::from_slice::<MailboxStateV1>(&bytes) {
-        Ok(state)
-            if state.schema_version == DISK_SCHEMA_VERSION && state.last_sequence <= MAX_SEQUENCE =>
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid relay sequence state");
+    if let Ok(state) = serde_json::from_slice::<MailboxStateV2>(&bytes) {
+        if state.schema_version != STATE_SCHEMA_VERSION_V2
+            || state.legacy_global_floor > MAX_SEQUENCE
         {
-            (state.last_sequence, HashMap::new())
+            return Err(invalid());
         }
-        Ok(_) => {
-            warn!("ignoring out-of-range relay state file {}", path.display());
-            (0, HashMap::new())
+        let mut sequences = HashMap::new();
+        for (key, seq) in state.tag_sequences {
+            let tag = parse_routing_tag_hex(&key).ok_or_else(invalid)?;
+            if seq > MAX_SEQUENCE || sequences.insert(tag, seq).is_some() {
+                return Err(invalid());
+            }
         }
-        Err(err) => {
-            warn!("ignoring corrupt relay state file {}: {err}", path.display());
-            (0, HashMap::new())
-        }
+        return Ok((state.legacy_global_floor, sequences));
     }
+    let legacy = serde_json::from_slice::<MailboxStateV1>(&bytes).map_err(|_| invalid())?;
+    if legacy.schema_version != DISK_SCHEMA_VERSION || legacy.last_sequence > MAX_SEQUENCE {
+        return Err(invalid());
+    }
+    Ok((legacy.last_sequence, HashMap::new()))
 }
 
 fn remove_stored_file(storage_dir: &Path, stored: &StoredEnvelope) {
@@ -392,6 +396,10 @@ fn persist_envelope_atomic(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     write_atomic_file(&dir, &prefix, &final_path, &payload)?;
+    // A tag directory may itself be new. Sync its entry in the parent
+    // before reporting success for the first durable copy of a sequence.
+    #[cfg(unix)]
+    sync_directory(&envelopes_root(storage_dir))?;
     Ok(final_path)
 }
 
@@ -484,7 +492,10 @@ impl MailboxStore {
             }
         }
 
-        let (legacy_floor, mut tag_sequences) = load_persisted_state(&root);
+        let (legacy_floor, mut tag_sequences) = load_persisted_state(&root)?;
+        // A preceding process may have seen a successful rename followed by
+        // a failed directory sync. Confirm it before discarding any evidence.
+        sync_directory(&root)?;
         store.legacy_global_floor = legacy_floor;
         let mut state_dirty = false;
         let mut sequenced_by_tag: HashMap<[u8; 32], Vec<StoredEnvelope>> = HashMap::new();
@@ -495,9 +506,9 @@ impl MailboxStore {
         let mut expired_to_remove: Vec<PathBuf> = Vec::new();
 
         for entry in fs::read_dir(&env_root)? {
-            let Ok(entry) = entry else { continue };
+            let entry = entry?;
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -508,13 +519,10 @@ impl MailboxStore {
             };
             scanned_tags.push(tag);
 
-            let Ok(files) = fs::read_dir(&path) else {
-                continue;
-            };
-            for file_entry in files {
-                let Ok(file_entry) = file_entry else { continue };
+            for file_entry in fs::read_dir(&path)? {
+                let file_entry = file_entry?;
                 let file_path = file_entry.path();
-                if !file_path.is_file() {
+                if !file_entry.file_type()?.is_file() {
                     continue;
                 }
                 let file_name = file_path
@@ -528,16 +536,17 @@ impl MailboxStore {
                 if !file_name.ends_with(".json") {
                     continue;
                 }
-                let Ok(raw) = fs::read(&file_path) else {
-                    warn!(
-                        "failed reading persisted relay envelope {}",
-                        file_path.display()
-                    );
-                    continue;
-                };
+                // An envelope can be the only durable copy of a sequence.
+                let raw = fs::read(&file_path)?;
                 let Some(decoded) =
                     decode_persisted_file(&raw, &tag, &file_path, now_ms, max_ttl_secs)
                 else {
+                    if Uuid::parse_str(file_name.trim_end_matches(".json")).is_ok() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "corrupt persisted relay envelope",
+                        ));
+                    }
                     warn!(
                         "skipping unreadable/corrupt relay file {}",
                         file_path.display()
@@ -605,12 +614,11 @@ impl MailboxStore {
                     expires_at_ms: item.expires_at_ms,
                     disk_path: Some(old_path.clone()),
                 };
-                if let Ok(new_path) = persist_envelope_atomic(&root, &stored, now_ms) {
-                    if new_path != old_path {
-                        let _ = fs::remove_file(&old_path);
-                    }
-                    stored.disk_path = Some(new_path);
+                let new_path = persist_envelope_atomic(&root, &stored, now_ms)?;
+                if new_path != old_path {
+                    let _ = fs::remove_file(&old_path);
                 }
+                stored.disk_path = Some(new_path);
                 sequenced_by_tag.entry(tag).or_default().push(stored);
             }
         }
@@ -880,12 +888,15 @@ impl MailboxStore {
                 })?;
                 stored.disk_path = Some(written_path);
             } else {
+                // A failed directory sync can leave a visible renamed file.
+                // Reserve this sequence even on error so a later insert cannot
+                // reuse it while the earlier envelope might survive restart.
+                self.tag_sequences.insert(tag, next_seq);
+                self.state_dirty = true;
                 let written_path = persist_envelope_atomic(root, &stored, now_ms).map_err(|e| {
                     InsertError::Storage(format!("failed persisting envelope: {e}"))
                 })?;
                 stored.disk_path = Some(written_path);
-                self.tag_sequences.insert(tag, next_seq);
-                self.state_dirty = true;
             }
         } else {
             self.tag_sequences.insert(tag, next_seq);
@@ -2572,6 +2583,48 @@ mod tests {
     }
 
     #[test]
+    fn persisted_sequence_state_fails_closed_except_when_absent() {
+        let dir = tempdir().unwrap();
+        let path = state_file_path(dir.path());
+        assert_eq!(
+            load_persisted_state(dir.path()).unwrap(),
+            (0, HashMap::new())
+        );
+        for bad in [
+            "broken",
+            r#"{"schema_version":2}"#,
+            r#"{"schema_version":2,"legacy_global_floor":0,"tag_sequences":{"bad":12}}"#,
+            r#"{"schema_version":1,"last_sequence":18446744073709551615}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(
+                load_persisted_state(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+        fs::write(&path, r#"{"schema_version":1,"last_sequence":42}"#).unwrap();
+        assert_eq!(load_persisted_state(dir.path()).unwrap().0, 42);
+    }
+
+    #[test]
+    fn uncertain_envelope_rename_never_reuses_its_sequence() {
+        let dir = tempdir().unwrap();
+        let mut store = MailboxStore::open(Some(dir.path().to_owned()), 1000, 8, 60).unwrap();
+        let envelope = |name| seal_relay_envelope(
+            CircleId([0x19; 16]), 2, &[0x39; 32],
+            &WireMessage::PushPaste(sample_record(name)), 1000, 60,
+        ).unwrap();
+        FAIL_NEXT_SYNC.set(true);
+        assert!(matches!(store.insert(envelope("first"), 1000, 8, 4, 1 << 20, 60),
+                         Err(InsertError::Storage(_))));
+        assert!(store.buckets.is_empty());
+        assert_eq!(store.insert(envelope("second"), 1000, 8, 4, 1 << 20, 60).unwrap(), 2);
+        drop(store);
+        let mut store = MailboxStore::open(Some(dir.path().to_owned()), 1000, 8, 60).unwrap();
+        assert_eq!(store.insert(envelope("third"), 1000, 8, 4, 1 << 20, 60).unwrap(), 3);
+    }
+
+    #[test]
     fn state_flush_failure_aborts_envelope_deletion_and_prevents_sequence_regression() {
         let dir = tempdir().unwrap();
         let storage_dir = dir.path().join("relay-state-flush-fail");
@@ -2611,6 +2664,14 @@ mod tests {
         assert!(store.state_dirty);
         assert!(path1.is_file());
         assert!(path2.is_file());
+
+        // Fail after rename, when a missing directory sync would be easy to
+        // mistake for a successful commit. Keep both high-water witnesses.
+        FAIL_NEXT_SYNC.set(true);
+        assert!(store.evict_expired(t0 + 20_000).is_err());
+        assert!(store.state_dirty);
+        assert_eq!(store.buckets[&tag].len(), 2);
+        assert!(path1.is_file() && path2.is_file());
 
         // Obstruct atomic replacement of `state.json` with a directory so `persist_state_atomic`
         // deterministically fails with an OS I/O error on both Windows and Unix.
@@ -2671,6 +2732,8 @@ mod tests {
         //    reopen from disk. Because env1 & env2 were preserved, recovery restores sequence
         //    floor = 2 into `state.json`, cleans up expired files safely, and next seq MUST be 3!
         drop(store);
+        assert!(MailboxStore::open(Some(storage_dir.clone()), expired_now, 2, 60).is_err());
+        assert!(path1.is_file() && path2.is_file());
         fs::remove_dir(&state_path).unwrap();
 
         let mut reopened =

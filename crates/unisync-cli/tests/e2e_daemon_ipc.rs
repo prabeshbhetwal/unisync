@@ -28,8 +28,8 @@ impl DaemonGuard {
                 "--no-iroh",
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
         #[cfg(windows)]
         {
@@ -65,34 +65,33 @@ impl DaemonGuard {
         );
     }
 
-    /// Attempts a graceful OS shutdown signal (`SIGTERM` on Unix, `CTRL_BREAK_EVENT` on Windows
-    /// when a console is attached). Returns `true` if the process exited cleanly on its own via
-    /// the signal handler (and cleaned up `cli-endpoint.json`).
-    fn shutdown_gracefully(mut self) -> bool {
-        let Some(mut child) = self.child.take() else {
-            return true;
-        };
-        let pid = child.id();
-
-        let signal_sent = send_graceful_signal(pid);
-        if signal_sent {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if let Ok(Some(status)) = child.try_wait() {
-                    assert!(
-                        status.success(),
-                        "expected clean exit after graceful signal, got {status:?}"
-                    );
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
+    fn shutdown_gracefully(mut self) {
+        // Keep the child in the guard until reaped, including on a failed assertion.
+        let child = self.child.as_mut().expect("daemon child");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "daemon exited before signal"
+        );
+        if !send_graceful_signal(child.id()) {
+            // Windows CI services can run without a console. Drop still kills and reaps.
+            eprintln!("no attached console, skipping OS signal assertions");
+            return;
         }
-
-        // Fallback if the CI runner has no attached Windows console for CTRL_BREAK_EVENT.
-        let _ = child.kill();
-        let _ = child.wait();
-        false
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for daemon shutdown") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "daemon ignored shutdown signal");
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        self.child.take();
+        assert!(
+            status.success(),
+            "unclean shutdown after signal: {status:?}"
+        );
+        assert!(!self.data_dir.join("cli-endpoint.json").exists());
+        assert!(unisync_presence::read_live_owner(&self.data_dir).is_none());
     }
 
     fn kill_abruptly(mut self) {
@@ -119,7 +118,8 @@ fn send_graceful_signal(pid: u32) -> bool {
     }
     const SIGTERM: i32 = 15;
     // SAFETY: Sending SIGTERM to the child daemon PID we spawned.
-    unsafe { kill(pid as i32, SIGTERM) == 0 }
+    assert_eq!(unsafe { kill(pid as i32, SIGTERM) }, 0, "SIGTERM failed");
+    true
 }
 
 #[cfg(windows)]
@@ -128,9 +128,20 @@ fn send_graceful_signal(pid: u32) -> bool {
     #[link(name = "kernel32")]
     extern "system" {
         fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+    }
+    // SAFETY: the buffer holds one DWORD. A larger result still means a console is attached.
+    if unsafe { GetConsoleProcessList(&mut 0u32, 1) } == 0 {
+        return false;
     }
     // SAFETY: Child was spawned with CREATE_NEW_PROCESS_GROUP so its PID is its process group ID.
-    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
+    assert_ne!(
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) },
+        0,
+        "CTRL_BREAK_EVENT failed: {}",
+        std::io::Error::last_os_error()
+    );
+    true
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -328,13 +339,7 @@ fn e2e_real_daemon_binary_ipc_commands_concurrent_load_and_clean_shutdown() {
     assert!(!ghost.status.success());
 
     // 9. Clean shutdown removes cli-endpoint.json & releases data dir lock
-    let clean = daemon.shutdown_gracefully();
-    if clean {
-        assert!(
-            !data_dir.join("cli-endpoint.json").exists(),
-            "clean daemon shutdown must remove cli-endpoint.json"
-        );
-    }
+    daemon.shutdown_gracefully();
     assert!(
         unisync_presence::read_live_owner(&data_dir).is_none(),
         "data dir lock must be released after daemon exits"
@@ -419,6 +424,6 @@ fn e2e_two_real_daemon_binaries_pair_sync_live_and_recover_from_stale_endpoint()
         "Cross-daemon live background sync works!"
     );
 
-    let _ = daemon_b_restarted.shutdown_gracefully();
-    let _ = daemon_a.shutdown_gracefully();
+    daemon_b_restarted.shutdown_gracefully();
+    daemon_a.shutdown_gracefully();
 }
