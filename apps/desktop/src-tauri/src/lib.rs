@@ -10887,6 +10887,11 @@ mod tests {
         // 1. Execute paste critical section: writes + tracks OTP, simulates Ctrl+V, and records
         //    the 350ms paste grace deadline BEFORE releasing `paste_lock`.
         let tr_write = Arc::clone(&tracked);
+        let sent_at = std::sync::OnceLock::new();
+        let simulate_paste = || async {
+            sent_at.set(Instant::now()).unwrap();
+            Ok(())
+        };
         let fallback_codes = if paste_next {
             let guard = paste_lock.lock().await;
             let mut rec = load_stack_candidate(&engine, otp.id, true)
@@ -10909,7 +10914,7 @@ mod tests {
                 &paste_grace,
                 OTP_PASTE_GRACE_PERIOD,
                 rec.id,
-                async { Ok(()) },
+                simulate_paste(),
             )
             .await
             .unwrap();
@@ -10927,75 +10932,54 @@ mod tests {
                     lock_unpoisoned(&tr_write).track(rec.id, "778899", "778899");
                     Ok("778899".to_string())
                 },
-                || async { Ok(()) },
+                simulate_paste,
             )
             .await
             .expect("paste critical section succeeded")
             .0
         };
-        let paste_finished_at = Instant::now();
+        // The clock starts at the keystroke. Consuming the OTP under the lock
+        // can take an arbitrary part of that interval on a slow storage device.
+        let deadline = lock_unpoisoned(&paste_grace)[&otp.id];
+        assert!(deadline >= sent_at.into_inner().unwrap() + Duration::from_millis(350));
 
         // The next manual paste must already see the burn when the lock is released.
         {
             let _next = paste_lock.lock().await;
             assert!(load_live_manual_otp_record(&engine, otp.id).is_err());
         }
-        // Simulate the immediate Delete event queued by consume_otp.
-
-        let cleared_at = Arc::new(Mutex::new(Option::<(Instant, Vec<String>)>::None));
-        let clear_task = {
-            let eng = Arc::clone(&engine);
-            let pl = Arc::clone(&paste_lock);
-            let tr = Arc::clone(&tracked);
-            let pg = Arc::clone(&paste_grace);
-            let ca = Arc::clone(&cleared_at);
-            let id = otp.id;
-            tokio::spawn(async move {
-                clear_tracked_otp_clipboard_with(
-                    &eng,
-                    &pl,
-                    &tr,
-                    &pg,
-                    id,
-                    fallback_codes,
-                    move |codes| async move {
-                        *lock_unpoisoned(&ca) = Some((Instant::now(), codes));
-                    },
-                )
-                .await;
-            })
-        };
-
-        // Mid-grace check (~100ms in): clipboard MUST NOT be cleared yet AND `paste_lock` must
-        // remain free (not held across the sleep!).
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            lock_unpoisoned(&cleared_at).is_none(),
-            "immediate deletion/burn must NOT clear clipboard during active 350ms paste grace window"
+        // Poll the deletion once before checking the lock. If consumption
+        // already outlasted the deadline, an immediate clear is valid too.
+        let cleared_at = std::sync::OnceLock::new();
+        let clear = clear_tracked_otp_clipboard_with(
+            &engine,
+            &paste_lock,
+            &tracked,
+            &paste_grace,
+            otp.id,
+            fallback_codes,
+            |codes| async { cleared_at.set((Instant::now(), codes)).unwrap() },
         );
-        assert!(
-            !lock_unpoisoned(&tracked).tracked_ids().is_empty(),
-            "tracked OTP codes must remain intact until grace period elapses"
-        );
-        assert!(
-            paste_lock.try_lock().is_ok(),
-            "paste_lock must NOT be held while waiting out the paste grace window"
-        );
+        tokio::pin!(clear);
+        tokio::select! {
+            biased;
+            () = &mut clear => {}
+            () = std::future::ready(()) => {
+                assert!(cleared_at.get().is_none());
+                assert!(lock_unpoisoned(&tracked).tracked_ids().contains(&otp.id));
+                assert!(paste_lock.try_lock().is_ok(), "grace wait held paste_lock");
+                tokio::time::timeout(Duration::from_secs(3), clear)
+                    .await
+                    .expect("deferred clear completed cleanly");
+            }
+        }
 
-        // Wait for the deferred clear to complete after the 350ms grace window elapses.
-        tokio::time::timeout(Duration::from_secs(3), clear_task)
-            .await
-            .expect("deferred clear completed cleanly")
-            .expect("clear task joined");
-
-        let (clear_instant, cleared_codes) = lock_unpoisoned(&cleared_at)
-            .clone()
-            .expect("clipboard must be cleared once paste grace period elapses");
-        let elapsed = clear_instant.duration_since(paste_finished_at);
+        let (clear_instant, cleared_codes) = cleared_at.get().expect("clipboard cleared");
         assert!(
-            elapsed >= Duration::from_millis(300),
-            "clipboard clear must wait for the 350ms paste grace window (actual: {elapsed:?})"
+            *clear_instant >= deadline,
+            "clipboard cleared before grace deadline"
         );
+        let cleared_codes = cleared_codes.as_slice();
         if paste_next {
             assert_eq!(cleared_codes, ["778-899", "778899"]);
         } else {
