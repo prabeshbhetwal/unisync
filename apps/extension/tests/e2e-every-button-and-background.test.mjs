@@ -325,6 +325,13 @@ function createBackgroundHarness({
     async waitIdle(ms = 30) {
       await new Promise((r) => setTimeout(r, ms));
     },
+    async waitFor(condition, description) {
+      const deadline = Date.now() + 5000;
+      while (!condition()) {
+        assert.ok(Date.now() < deadline, `Timed out waiting for ${description}`);
+        await this.waitIdle(1);
+      }
+    },
   };
 }
 
@@ -850,7 +857,7 @@ test("delayed storage.session.set racing with consume_otp invalidation never lea
 
   // Fetch #1 fetches [burned-set-race-1] and stalls inside storage.session.set
   const fetch1Promise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
-  await harness.waitIdle(15);
+  await harness.waitFor(() => setCallNum === 1, "the pre-burn write to start");
 
   // Burn the OTP while Fetch #1's set is still stalled -> queues invalidateOtpCache removes behind setGate1
   const burnRes = await harness.invoke({ type: "consume_otp", item_id: "burned-set-race-1", burn: true });
@@ -859,15 +866,17 @@ test("delayed storage.session.set racing with consume_otp invalidation never lea
 
   // Concurrent non-forced reader starts while otpSessionPending > 0 (waits for queue drain)
   const concurrentReaderPromise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: false });
-  await harness.waitIdle(15);
 
   // Fetch #2 (forced) finishes native with [], updates in-memory otpCache = [], and queues delayed set([]) behind removes
   const fetch2Promise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
-  await harness.waitIdle(15);
+  await harness.waitFor(
+    () => vm.runInNewContext("otpCache.fetchSeq === 2 && otpCache.items?.length === 0", harness.sandbox),
+    "the post-burn snapshot to queue behind the first write",
+  );
 
   // Release Fetch #1's stale set([burned-1]): queued removes MUST execute (never skip!) and wipe [burned-1] from storage.session
   releaseSet1();
-  await harness.waitIdle(20);
+  await harness.waitFor(() => setCallNum === 2, "the post-burn write to reach its gate");
   assert.equal(
     harness.sessionStore.unisync_active_otps_cache,
     undefined,
@@ -1602,10 +1611,10 @@ test("failed storage.session.remove and delayed session writes cannot restore ob
     await firstSetStarted;
     const p2 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
     // Wait for the second in-memory publication, independent of machine speed.
-    const deadline = Date.now() + 2000;
-    while (vm.runInNewContext("otpCache.fetchSeq", harness.sandbox) < 2 && Date.now() < deadline) {
-      await harness.waitIdle(1);
-    }
+    await harness.waitFor(
+      () => vm.runInNewContext("otpCache.fetchSeq >= 2", harness.sandbox),
+      "the newer in-memory OTP snapshot",
+    );
     const visible = await harness.invoke({ type: "get_active_otps" });
     releaseSet1();
     assert.equal(visible.items[0].id, "otp-newer-2");
