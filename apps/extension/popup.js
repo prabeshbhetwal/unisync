@@ -343,6 +343,10 @@ async function refreshDesktopOtps(force = false) {
   try {
     const res = await sendRuntimeMessage({ type: "get_active_otps", force });
     if (res?.settings) otpSettings = { ...otpSettings, ...res.settings };
+    if (typeof res?.desktopActive === "boolean" && res.desktopActive !== linked) {
+      linked = res.desktopActive;
+      status();
+    }
     desktopOtps = Array.isArray(res?.items) ? res.items.filter((i) => i.fromDesktop) : [];
     rebuildAllItems();
     render();
@@ -479,14 +483,15 @@ async function copyRawValue(value, label, item, closeAfter = false) {
   if (closeAfter) setTimeout(() => window.close(), 180);
 }
 
-async function copy(item, plainOnly = false, forceBurn = false) {
+async function copy(item, plainOnly = false, forceBurn = undefined) {
   if (!plainOnly && item.kind === "file") {
     downloadItem(item);
     return;
   }
   if (item.otpInfo && !item.otpDismissed) {
     const code = item.otpInfo.normalizedCode || item.otpInfo.code;
-    const shouldBurn = forceBurn || Boolean(otpSettings.burnAfterPaste);
+    const shouldBurn =
+      typeof forceBurn === "boolean" ? forceBurn : Boolean(otpSettings.burnAfterPaste);
     await navigator.clipboard.writeText(code);
     cursor = item.id;
     try {
@@ -579,6 +584,11 @@ async function dismissOtp(item) {
   });
   if (res?.items) localItems = res.items;
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
+  desktopItems = desktopItems.map((entry) =>
+    entry.id === item.id
+      ? { ...entry, otpInfo: undefined, otp_info: undefined, expiresAtMs: undefined, expires_at_ms: undefined, otpDismissed: true }
+      : entry,
+  );
   revealedOtpIds.delete(item.id);
   rebuildAllItems();
   render();
@@ -1470,17 +1480,22 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     void guard(message)("TOGGLE_PIN", { id: item.id });
   }
-  if ((e.key === "Delete" || e.key === "Backspace") && !item.fromDesktop) {
-    e.preventDefault();
-    void guard(async () => {
-      if (item.otpInfo && !item.otpDismissed) {
+  if (e.key === "Delete" || e.key === "Backspace") {
+    if (item.otpInfo && !item.otpDismissed) {
+      e.preventDefault();
+      void guard(async () => {
         await burnOtp(item);
-      } else {
+      })();
+      return;
+    }
+    if (!item.fromDesktop) {
+      e.preventDefault();
+      void guard(async () => {
         if (expandedId === item.id) expandedId = "";
         await message("DELETE_ITEM", { id: item.id });
         announce("Clip removed. Undo available for 60 seconds.");
-      }
-    })();
+      })();
+    }
   }
 });
 

@@ -76,7 +76,7 @@ export function RelayPanel({
               <dt>Key fingerprint</dt>
               <dd className="mono">{session.fingerprint}</dd>
               <dt>Sync state</dt>
-              <dd>{session.afterSeq > 0 ? "Synced" : "Ready"}</dd>
+              <dd>{session.afterSeq > 0 ? `Synced · seq ${session.afterSeq}` : "Ready"}</dd>
               <dt>Session</dt>
               <dd>This tab only · Auto-locks after 15 min idle</dd>
             </dl>

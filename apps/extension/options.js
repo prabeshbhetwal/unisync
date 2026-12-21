@@ -80,10 +80,14 @@ function renderOtpSettings(settings) {
     btn.type = "button";
     btn.textContent = "Unmute";
     btn.onclick = async () => {
-      const res = await sendRuntimeMessage({ type: "unmute_otp_domain", domain });
-      if (res?.settings) {
-        renderOtpSettings(res.settings);
-        setOtpStatus(`Unmuted ${domain}`);
+      try {
+        const res = await sendRuntimeMessage({ type: "unmute_otp_domain", domain });
+        if (res?.settings) {
+          renderOtpSettings(res.settings);
+          setOtpStatus(`Unmuted ${domain}`);
+        }
+      } catch (err) {
+        setOtpStatus(err?.message || `Could not unmute ${domain}.`);
       }
     };
     li.append(span, btn);

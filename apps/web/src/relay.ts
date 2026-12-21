@@ -486,10 +486,31 @@ export async function openClip(
   return { ...item, ...common };
 }
 
-export async function receive(session: Session) {
+export function sameRelaySession(
+  a: Session | undefined,
+  b: Session | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.base === b.base &&
+    a.tag === b.tag &&
+    a.epoch === b.epoch &&
+    a.fingerprint === b.fingerprint
+  );
+}
+
+export interface ReceiveResult {
+  clips: Clip[];
+  skipped: number;
+  nextSeq: number;
+  hasMore: boolean;
+}
+
+export async function receive(session: Session): Promise<ReceiveResult> {
   const clips: Clip[] = [];
   let skipped = 0;
   let nextSeq = session.afterSeq ?? 0;
+  let hasMore = false;
 
   // Prefer sequenced mailbox polling so refreshes only fetch newly arrived envelopes.
   const firstPath = `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`;
@@ -509,7 +530,7 @@ export async function receive(session: Session) {
         skipped++;
       }
     }
-    return { clips, skipped, nextSeq };
+    return { clips, skipped, nextSeq, hasMore: false };
   }
 
   if (!firstResp.ok) throw Error("Mailbox returned HTTP " + firstResp.status);
@@ -533,14 +554,201 @@ export async function receive(session: Session) {
       }
     }
     if (page.length < 100 || !progressed) break;
+    if (round === 9) {
+      hasMore = true;
+      break;
+    }
     const more = await request(
       session,
       `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`,
     );
-    if (!more.ok) break;
+    if (!more.ok) {
+      hasMore = true;
+      break;
+    }
     page = await parseJsonSafe(more, "Mailbox fetch");
   }
-  return { clips, skipped, nextSeq };
+  return { clips, skipped, nextSeq, hasMore };
+}
+
+export interface RelaySyncControllerOptions {
+  session: Session;
+  onReceive: (result: ReceiveResult, cursorBefore: number) => Promise<void> | void;
+  onError?: (error: unknown) => void;
+  onSyncingChange?: (syncing: boolean) => void;
+  visibleIntervalMs?: number;
+  hiddenIntervalMs?: number;
+  receiveImpl?: (session: Session) => Promise<ReceiveResult>;
+  isHidden?: () => boolean;
+}
+
+/**
+ * Background-surviving sequenced relay sync coordinator.
+ * - Polls on both visible and hidden tabs (relaxed cadence while hidden).
+ * - Coalesces concurrent receive triggers while busy uploading/receiving so missed sequences
+ *   are immediately reconciled as soon as the in-flight operation settles.
+ * - Keeps a strictly monotonic `afterSeq` cursor immune to stale UI closures.
+ */
+export function createRelaySyncController(options: RelaySyncControllerOptions) {
+  const {
+    session,
+    onReceive,
+    onError,
+    onSyncingChange,
+    visibleIntervalMs = 5_000,
+    hiddenIntervalMs = 15_000,
+    receiveImpl = receive,
+    isHidden = () =>
+      typeof document !== "undefined" && document.visibilityState === "hidden",
+  } = options;
+
+  let afterSeq = session.afterSeq ?? 0;
+  let stopped = false;
+  let inFlight = false;
+  let catchUpPending = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let syncing = false;
+
+  const setSyncing = (next: boolean) => {
+    if (syncing === next) return;
+    syncing = next;
+    onSyncingChange?.(next);
+  };
+
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const scheduleNext = (delayOverride?: number) => {
+    clearTimer();
+    if (stopped) return;
+    const delay =
+      delayOverride !== undefined
+        ? delayOverride
+        : isHidden()
+          ? hiddenIntervalMs
+          : visibleIntervalMs;
+    timer = setTimeout(() => {
+      void triggerReceive();
+    }, delay);
+  };
+
+  const drainPendingCatchUp = async () => {
+    let extraRounds = 0;
+    while (!stopped && catchUpPending && extraRounds < 10) {
+      catchUpPending = false;
+      extraRounds += 1;
+      await executeReceive();
+    }
+  };
+
+  const executeReceive = async () => {
+    const cursorBefore = afterSeq;
+    const result = await receiveImpl({ ...session, afterSeq: cursorBefore });
+    if (stopped) return result;
+    if (result.nextSeq > afterSeq) {
+      afterSeq = result.nextSeq;
+    }
+    await onReceive(result, cursorBefore);
+    if (result.hasMore) {
+      catchUpPending = true;
+    }
+    return result;
+  };
+
+  async function triggerReceive(): Promise<ReceiveResult | undefined> {
+    if (stopped) return undefined;
+    if (inFlight) {
+      catchUpPending = true;
+      return undefined;
+    }
+    clearTimer();
+    inFlight = true;
+    setSyncing(true);
+    let lastResult: ReceiveResult | undefined;
+    try {
+      lastResult = await executeReceive();
+      await drainPendingCatchUp();
+    } catch (err) {
+      if (!stopped) onError?.(err);
+    } finally {
+      inFlight = false;
+      setSyncing(false);
+      scheduleNext();
+    }
+    return lastResult;
+  }
+
+  async function runExclusive<T>(task: (current: Session) => Promise<T>): Promise<T | undefined> {
+    if (stopped) return undefined;
+    if (inFlight) {
+      catchUpPending = true;
+      return undefined;
+    }
+    clearTimer();
+    inFlight = true;
+    setSyncing(true);
+    try {
+      const value = await task({ ...session, afterSeq });
+      // Drain any catch-up requested while the upload/action was in flight.
+      await drainPendingCatchUp();
+      return value;
+    } finally {
+      inFlight = false;
+      setSyncing(false);
+      scheduleNext();
+    }
+  }
+
+  const onVisibilityChange = () => {
+    if (stopped) return;
+    if (!isHidden()) {
+      void triggerReceive();
+    } else {
+      scheduleNext(hiddenIntervalMs);
+    }
+  };
+
+  const onWake = () => {
+    if (!stopped) void triggerReceive();
+  };
+
+  const start = (runImmediately = true) => {
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onWake);
+      window.addEventListener("focus", onWake);
+    }
+    if (runImmediately) void triggerReceive();
+    else scheduleNext();
+  };
+
+  const stop = () => {
+    stopped = true;
+    clearTimer();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", onWake);
+      window.removeEventListener("focus", onWake);
+    }
+  };
+
+  return {
+    start,
+    stop,
+    triggerReceive,
+    runExclusive,
+    getAfterSeq: () => afterSeq,
+    isSyncing: () => inFlight,
+    hasPendingCatchUp: () => catchUpPending,
+  };
 }
 
 export function inspectUri(value: string) {
