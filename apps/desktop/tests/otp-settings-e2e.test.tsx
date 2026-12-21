@@ -3,7 +3,7 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
 import { act, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
-import { OtpSettingsSection, validateRustOtpRegex } from "../src/OtpSettingsSection";
+import { OtpSettingsSection } from "../src/OtpSettingsSection";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
 import type { OtpConfigDto } from "../src/types";
 
@@ -90,212 +90,55 @@ async function flushMicrotasks() {
   });
 }
 
-describe("validateRustOtpRegex — Rust regex::RegexBuilder parity", () => {
-  const REJECT_CASES: readonly [string, string][] = [
-    // Empty scoped flag groups & empty / flag-only / comment-only patterns
-    ["(?i:)", "empty scoped (?i:)"],
-    ["(?-i:)", "empty negated scoped (?-i:)"],
-    ["(?x:)", "empty extended scoped (?x:)"],
-    ["(?i-m:)", "empty mixed scoped (?i-m:)"],
-    ["(?x:   # comment\n )", "extended scoped with only whitespace/comment"],
-    ["(?i:)code(\\d{6})", "empty scoped flag group before body"],
-    ["(?i)", "flag-only pattern"],
-    ["(?i)(?m)", "chained flag-only pattern"],
-    ["(?x)   # only comment", "extended comment-only pattern"],
-    ["   ", "whitespace-only pattern"],
-    // Lookarounds (not supported by Rust regex)
-    ["(?<=code:\\s)(\\d{6})", "positive lookbehind"],
-    ["(?<!bar)(\\d{6})", "negative lookbehind"],
-    ["(?=code)(\\d{6})", "positive lookahead"],
-    ["(?!000000)(\\d{6})", "negative lookahead"],
-    // Backreferences (not supported by Rust regex)
-    ["(\\d)\\1{5}", "numeric backreference \\1"],
-    ["(a)(b)\\2", "numeric backreference \\2"],
-    ["(?P<d>\\d)\\k<d>", "named backreference with (?P<name>)"],
-    ["(?<d>\\d)\\k<d>", "named backreference with (?<name>)"],
-    // Invalid flag syntax, duplicates, unsupported flags, unclosed groups/classes
-    ["(?g)code(\\d{6})", "unsupported JS flag g"],
-    ["(?y)code(\\d{6})", "unsupported JS flag y"],
-    ["(?-)code(\\d{6})", "bare negation (?-"],
-    ["(?-:code)", "bare negation in scoped group"],
-    ["(?i-)code(\\d{6})", "dangling negation (?i-)"],
-    ["(?i-m-s)code(\\d{6})", "repeated negation operator"],
-    ["(?)code(\\d{6})", "empty flag directive (?)"],
-    ["(?ii)code(\\d{6})", "duplicate positive flag"],
-    ["(?-ii)code(\\d{6})", "duplicate negated flag"],
-    ["(?i-i)code(\\d{6})", "flag both enabled and negated in same group"],
-    ["(?i", "unclosed flag directive"],
-    ["(?i:code(\\d{6})", "unclosed scoped flag group"],
-    ["code(\\d{6}", "unclosed capture group"],
-    ["code(\\d{6}))", "unmatched closing parenthesis"],
-    ["[abc", "unclosed character class"],
-    ["[]", "unclosed class with leading ]"],
-    ["[^]", "unclosed negated class with leading ]"],
-    ["[[:space:]", "unclosed outer class around POSIX class"],
-    ["[[:bogus:]](\\d{6})", "unknown POSIX character class"],
-    ["(?x: code # swallows closing paren)", "unclosed extended group due to comment"],
-    // Rust regex (?x) ignores whitespace & # comments inside [...] character classes
-    ["(?x)[ ]", "extended mode strips space inside [ ] leaving leading ] unclosed"],
-    ["(?x)[ ](\\d{6})", "extended mode strips space inside [ ] before capture"],
-    ["(?x)[^ ]", "extended mode strips space inside [^ ] leaving leading ] unclosed"],
-    ["(?x)[a#b]", "extended mode treats #b] inside class as comment swallowing ]"],
-    ["(?x)[a#b]\\s*(\\d{6})", "extended mode treats #b]... inside class as comment"],
-    ["(?x)[ # comment\n ]", "extended mode comment before ] leaves class unclosed"],
-    ["(?x)[a\\]#b](\\d{6})", "extended mode # after escaped \\] swallows closing ]"],
-    // Invalid named captures & flag quantifier errors
-    ["(?P<>\\d{6})", "empty (?P<>) name"],
-    ["(?P<1bad>\\d{6})", "invalid (?P<name>) starting with digit"],
-    ["(?P=code)", "Python named backreference (?P=name)"],
-    ["(?P<d>\\d)(?P<d>\\d)", "duplicate capture group name"],
-    ["(?i)+", "quantifier directly following flag directive"],
-    ["a(?i)+", "quantifier separated by flag directive"],
-    ["code\\", "trailing backslash escape"],
-    ["é".repeat(257), "exceeds 512-byte Rust backend limit"],
-  ];
-
-  for (const [pattern, label] of REJECT_CASES) {
-    test(`rejects ${label}: ${JSON.stringify(pattern)}`, () => {
-      const error = validateRustOtpRegex(pattern);
-      expect(error).not.toBeNull();
-    });
-  }
-
-  const ACCEPT_CASES: readonly [string, string][] = [
-    // Negated flags
-    ["(?-i)CODE(\\d{6})", "negated case-insensitive flag"],
-    ["(?i-m)code(\\d{6})", "mixed positive/negated flags"],
-    // Swap-greed flag U and combinations
-    ["(?U)code\\s+(\\d{6})", "swap-greed flag (?U)"],
-    ["(?-U)code\\s+(\\d{6})", "negated swap-greed flag (?-U)"],
-    ["(?iU)code\\s+(\\d{6})", "combined (?iU)"],
-    ["(?U:code\\s+(\\d{6}))", "scoped swap-greed (?U:...)"],
-    // Chained flag groups
-    ["(?i)(?m)^code:\\s*(\\d{6})", "chained (?i)(?m) flag groups"],
-    ["(?i)(?-i)CODE(\\d{6})", "chained flag toggle (?i)(?-i)"],
-    // Scoped flags & extended-mode scoping
-    ["(?i:code)(\\d{6})", "scoped (?i:...)"],
-    ["(?-i:CODE)(\\d{6})", "scoped (?-i:...)"],
-    ["(?i-m:^code:\\s*(\\d{6}))", "scoped (?i-m:...)"],
-    ["(?x:code\\s+(\\d{6}))", "scoped extended (?x:...)"],
-    ["(?x: code # comment\n \\s+ (\\d{6}) )", "scoped (?x:...) with comment and newline"],
-    ["(?x)(?-x: )(\\d{6})", "negated extended scope preserves literal space"],
-    ["(?x) code (?-x) #literal (\\d{6})", "inline (?-x) restores literal whitespace and #"],
-    // Rust / Python named capture groups
-    ["(?P<code>\\d{6})", "Rust/Python named capture (?P<name>...)"],
-    ["(?P<bank_code>[A-Z0-9]{6})", "Rust/Python named capture with underscore"],
-    ["(?<code>\\d{6})", "named capture (?<name>...)"],
-    // Character classes under (?x) and non-extended mode (matching regex-syntax 0.8)
-    ["(?x)[\\ ](\\d{6})", "extended mode accepts escaped space inside character class"],
-    ["(?x)[a\\#b]\\s*(\\d{6})", "extended mode accepts escaped # inside character class"],
-    ["(?x)[a # comment\n b](\\d{6})", "extended mode accepts # comment ending at newline inside class"],
-    ["(?x)[ a b ](\\d{6})", "extended mode ignores spaces around items in class"],
-    ["(?x)[ ^ a ](\\d{6})", "extended mode ignores spaces around ^ in negated class"],
-    ["(?x)[ - ](\\d{6})", "extended mode accepts leading literal - with spaces"],
-    ["(?x)[ ] a ](\\d{6})", "extended mode accepts leading literal ] followed by item and closing ]"],
-    ["(?x)[a\\] b](\\d{6})", "extended mode accepts escaped \\] inside class"],
-    ["(?x)[a\\\\] # comment\n (\\d{6})", "escaped \\\\ before ] closes class so # starts comment"],
-    ["(?x)[[:space:]](\\d{6})", "nested POSIX character class under (?x)"],
-    ["(?x)[ [:space:] ](\\d{6})", "nested POSIX character class with surrounding spaces under (?x)"],
-    ["(?x)[[:space:](](\\d{6})", "nested POSIX class followed by literal ("],
-    ["[a#b](\\d{6})", "non-extended mode keeps # literal inside class"],
-    ["[ ](\\d{6})", "non-extended mode keeps space literal inside class"],
-    ["(?x)(?-x:[a#b])(\\d{6})", "negated extended scope keeps # literal inside class"],
-    ["(?x)(?-x:[ ])(\\d{6})", "negated extended scope keeps space literal inside class"],
-    ["[]# ](\\d{6})", "non-extended leading ] is literal inside character class"],
-    ["[^]# ](\\d{6})", "non-extended leading ] after ^ is literal inside negated class"],
-    ["[a\\]#b](\\d{6})", "non-extended escaped \\] does not close character class"],
-    ["(?i)netcode[:\\s]+(\\d{6})", "top-level character class beginning with :"],
-    // Literal / escaped constructs that must NOT falsely trip lookaround or backreference guards
-    ["[(?=code)](\\d{6})", "lookahead tokens inside character class are literal"],
-    ["\\(?=code\\)(\\d{6})", "escaped parenthesis before ?= is not a lookaround"],
-    ["\\\\1(\\d{6})", "escaped backslash before 1 is not a backreference"],
-    // Additional valid Rust regex flags R and u
-    ["(?mR)^code:\\s*(\\d{6})$", "CRLF flag R"],
-    ["(?u)\\d{6}", "Unicode flag u"],
-  ];
-
-  for (const [pattern, label] of ACCEPT_CASES) {
-    test(`accepts ${label}: ${JSON.stringify(pattern)}`, () => {
-      const error = validateRustOtpRegex(pattern);
-      expect(error).toBeNull();
-    });
-  }
-});
-
 describe("OtpSettingsSection UI validation, saving disable, and recovery sequencing", () => {
-  test("UI rejects Rust-invalid patterns and accepts valid Rust regex constructs via Add rule form", async () => {
-    const savedConfigs: OtpConfigDto[] = [];
+  test("uses native validation and keeps invalid drafts without saving", async () => {
+    const validations: string[] = [];
+    const saved: OtpConfigDto[] = [];
     mockIPC((command, args) => {
-      if (command === "set_otp_config") {
-        const cfg = (args as { config: OtpConfigDto }).config;
-        savedConfigs.push(cfg);
-        return cfg;
+      if (command === "validate_otp_regex") {
+        const pattern = (args as { pattern: string }).pattern;
+        validations.push(pattern);
+        if (pattern === "OTP\\q(\\d{6})") throw new Error("invalid escape");
+        return null;
       }
-      if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+      if (command === "set_otp_config") { const config = (args as { config: OtpConfigDto }).config; saved.push(config); return config; }
       if (command === "get_otp_capture_status") throw new Error("unavailable");
       return null;
     }, { shouldMockEvents: true });
-
-    await mount(
-      <OtpSettingsSection
-        initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }}
-        run={async task => {
-          await task();
-          return true;
-        }}
-        notify={mock()}
-      />,
-    );
-
-    const nameInput = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
-    const patternInput = inputByLabel("Custom OTP regex pattern");
-
-    for (const invalid of [
-      "(?i:)",
-      "(?-i:)",
-      "(?<=code:\\s)(\\d{6})",
-      "(?!000000)(\\d{6})",
-      "(?=code)(\\d{6})",
-      "(?<!bar)(\\d{6})",
-      "(\\d)\\1{5}",
-      "(?P<d>\\d)\\k<d>",
-      "(?ii)code(\\d{6})",
-      "(?-)code(\\d{6})",
-      "(?x)[ ]",
-      "(?x)[ ](\\d{6})",
-      "(?x)[^ ]",
-      "(?x)[a#b]",
-      "(?x)[a#b]\\s*(\\d{6})",
-    ]) {
-      await changeInput(nameInput, "BadRule");
-      await changeInput(patternInput, invalid);
+    await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }} run={async task => { await task(); return true; }} notify={mock()} />);
+    const name = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
+    const pattern = inputByLabel("Custom OTP regex pattern");
+    await changeInput(name, "Bank");
+    await changeInput(pattern, "OTP\\q(\\d{6})");
+    await act(async () => button("Add rule").click());
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("invalid escape");
+    expect(saved).toHaveLength(0);
+    for (const valid of ["(?P<otp.code>\\d{6})", "[a--b]"]) {
+      await changeInput(name, "Bank"); await changeInput(pattern, valid);
       await act(async () => button("Add rule").click());
-      expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
     }
-    expect(savedConfigs).toHaveLength(0);
+    expect(validations).toEqual(["OTP\\q(\\d{6})", "(?P<otp.code>\\d{6})", "[a--b]"]);
+    expect(saved.at(-1)!.custom_rules.map(rule => rule.pattern)).toEqual(["(?P<otp.code>\\d{6})", "[a--b]"]);
+  });
 
-    const validPatterns = [
-      "(?-i)CODE(\\d{6})",
-      "(?U)code\\s+(\\d{6})",
-      "(?i)(?m)^code:\\s*(\\d{6})",
-      "(?x:code\\s+(\\d{6}))",
-      "(?P<code>\\d{6})",
-      "(?x)[\\ ](\\d{6})",
-      "(?x)[a\\#b]\\s*(\\d{6})",
-      "(?x)[ a b ](\\d{6})",
-      "(?x)[ ^ a ](\\d{6})",
-      "(?x)(?-x:[a#b])(\\d{6})",
-    ];
-
-    for (const [idx, valid] of validPatterns.entries()) {
-      await changeInput(nameInput, `Rule ${idx + 1}`);
-      await changeInput(patternInput, valid);
-      await act(async () => button("Add rule").click());
-      expect(document.querySelector('[role="alert"]')?.textContent ?? null).toBeNull();
-    }
-
-    expect(savedConfigs).toHaveLength(validPatterns.length);
-    expect(savedConfigs.at(-1)!.custom_rules.map(r => r.pattern)).toEqual(validPatterns);
+  test("ignores stale validation when the rule draft changes", async () => {
+    const pending = deferred<void>();
+    const commands: string[] = [];
+    mockIPC((command) => {
+      commands.push(command);
+      if (command === "validate_otp_regex") return pending.promise;
+      if (command === "get_otp_capture_status") throw new Error("unavailable");
+      return null;
+    }, { shouldMockEvents: true });
+    await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true }} run={async task => { await task(); return true; }} notify={mock()} />);
+    await changeInput(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
+    const pattern = inputByLabel("Custom OTP regex pattern");
+    await changeInput(pattern, "old");
+    await act(async () => button("Add rule").click());
+    await changeInput(pattern, "new");
+    await act(async () => pending.resolve());
+    expect(commands).not.toContain("set_otp_config");
+    expect(pattern.value).toBe("new");
   });
 
   test("disables custom rule toggle/remove and unsuppress sender/app buttons while savingConfig is true, then re-enables", async () => {

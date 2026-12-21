@@ -46,6 +46,10 @@ beforeEach(async () => {
     if (command === rejected) throw new Error("offline");
     if (command === "create_team_circle" || command === "join_team_circle_code") return circle;
     if (command === "respond_team_nearby_join") return "circle";
+    if (command === "validate_otp_regex") {
+      if ((args as { pattern: string }).pattern === "[") throw new Error("invalid pattern");
+      return null;
+    }
     if (command === "set_otp_config") return (args as { config: unknown }).config;
     if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
     if (command === "get_otp_capture_status") {
@@ -243,12 +247,12 @@ test("OTP rules accept the advertised Rust case-insensitive syntax, reject malfo
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules).toEqual([]);
 });
 
-test("OTP rules reject an empty flag-only pattern and keep the draft after a failed save", async () => {
+test("OTP rules retain a draft after validation or save failure", async () => {
   await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true }} run={async task => { await task(); return true; }} notify={mock()} />);
   const name = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
   const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
-  await change(name, "Bank"); await change(pattern, "(?i)"); await click("Add rule");
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("empty");
+  await change(name, "Bank"); await change(pattern, "["); await click("Add rule");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
   await change(pattern, "(?im)code[0-9]+");
   rejected = "set_otp_config";

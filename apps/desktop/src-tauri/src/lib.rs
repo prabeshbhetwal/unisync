@@ -3106,6 +3106,11 @@ fn get_otp_config(state: State<'_, Arc<AppState>>) -> OtpConfig {
 }
 
 #[tauri::command]
+fn validate_otp_regex(pattern: String) -> Result<(), String> {
+    unisync_core::validate_otp_regex(&pattern)
+}
+
+#[tauri::command]
 async fn set_otp_config(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -6909,6 +6914,7 @@ pub fn run() {
             dismiss_otp,
             paste_otp_item,
             get_otp_config,
+            validate_otp_regex,
             set_otp_config,
             test_imap_otp,
             configure_imap_otp,

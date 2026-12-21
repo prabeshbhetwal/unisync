@@ -188,8 +188,8 @@ for (const satellite of ["stack", "offer"] as const) {
     await act(async () => { await Bun.sleep(20); });
     if (satellite === "offer") await act(async () => { await emit("unisync://team-offer", { dispatch_id: "offer", team_circle_name: "Team", sender_display_name: "Alex", sender_initials: "A", sender_device_name: "Phone", total_bytes: 0, has_sensitive_items: false, items: [] }); });
     await click('[aria-label="Close code pill"]');
-    expect(calls.map((c) => c.command)).not.toContain("hide_otp_pill");
-    expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
+    expect(calls).toContainEqual({ command: "hide_otp_pill", args: { itemId: "otp" } });
+    expect(calls.map((c) => c.command)).not.toContain("dismiss_otp");
     expect(document.querySelector(".otp-pill-hud")).toBeNull();
     expect(document.querySelector(satellite === "stack" ? ".fifo-hud" : ".edge-blade")).not.toBeNull();
 
@@ -228,6 +228,30 @@ for (const satellite of ["stack", "offer"] as const) {
     expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
   });
 }
+
+test("a refresh started before OTP dismissal cannot restore stale codes", async () => {
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  const stack = { armed: true, mode: "fifo", items: [], can_undo_last_pop: false, auto_pop_experimental: false };
+  let finish!: (items: unknown[]) => void;
+  const delayed = new Promise<unknown[]>(resolve => { finish = resolve; });
+  let reads = 0;
+  mockWindows("ambient-hud");
+  mockIPC(command => {
+    if (command === "list_active_otps") return ++reads === 1 ? [live] : delayed;
+    if (command === "get_paste_stack_state") return stack;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+  await render(<AmbientHudWindow />);
+  await act(async () => { await emit("unisync://changed"); });
+  expect(reads).toBeGreaterThan(1);
+  await click('[aria-label="Close code pill"]');
+  await act(async () => finish([live]));
+  expect(document.querySelector(".otp-pill-hud")).toBeNull();
+  expect(document.querySelector(".fifo-hud")).not.toBeNull();
+});
 
 test("closing OTP during stackJustDone hides the HUD window once the toast expires", async () => {
   const calls: { command: string; args: unknown }[] = [];
@@ -281,8 +305,7 @@ test("closing OTP during stackJustDone hides the HUD window once the toast expir
 
   // Closing the OTP while stackJustDone is visible dismisses the OTP but keeps the toast alive.
   await click('[aria-label="Close code pill"]');
-  expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
-  expect(calls.map((c) => c.command)).not.toContain("hide_otp_pill");
+  expect(calls).toContainEqual({ command: "hide_otp_pill", args: { itemId: "otp" } });
   expect(document.querySelector(".fifo-hud")).not.toBeNull();
 
   // Once the 1.2s stackJustDone toast expires with zero satellites remaining, hide_otp_pill runs immediately.

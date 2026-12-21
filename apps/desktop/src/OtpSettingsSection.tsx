@@ -33,374 +33,6 @@ let fallbackRuleId = 0;
 
 const MAX_CUSTOM_OTP_RULES = 64;
 const MAX_CUSTOM_OTP_PATTERN_BYTES = 512;
-const RUST_REGEX_FLAGS = new Set(["i", "m", "s", "U", "u", "x", "R"]);
-const RUST_POSIX_CLASSES = new Set([
-  "alnum",
-  "alpha",
-  "ascii",
-  "blank",
-  "cntrl",
-  "digit",
-  "graph",
-  "lower",
-  "print",
-  "punct",
-  "space",
-  "upper",
-  "word",
-  "xdigit",
-]);
-
-interface RegexGroupScope {
-  kind: "root" | "capture" | "named_capture" | "non_capture" | "scoped_flags";
-  extended: boolean;
-  hasContent: boolean;
-}
-
-function skipExtendedSpace(pattern: string, pos: number, extended: boolean): number {
-  if (!extended) return pos;
-  while (pos < pattern.length) {
-    const ch = pattern[pos];
-    if (ch === "#") {
-      const nl = pattern.indexOf("\n", pos + 1);
-      pos = nl === -1 ? pattern.length : nl + 1;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      pos++;
-      continue;
-    }
-    break;
-  }
-  return pos;
-}
-
-function parseRustCharClass(
-  pattern: string,
-  start: number,
-  extended: boolean,
-): { end: number; jsClass: string } | { error: string } {
-  // Mirrors regex-syntax `parse_set_class_open` + `parse_set_class`:
-  // in `(?x)` mode, unescaped whitespace and `#...\n` comments are ignored
-  // after `[`, after `^`, after leading `-`/leading `]`, and before each item
-  // (never inside `[:posix:]` or immediately after `\`).
-  let pos = skipExtendedSpace(pattern, start + 1, extended);
-  if (pos >= pattern.length) {
-    return { error: "Unclosed character class" };
-  }
-
-  let jsClass = "[";
-  if (pattern[pos] === "^") {
-    jsClass += "^";
-    pos = skipExtendedSpace(pattern, pos + 1, extended);
-    if (pos >= pattern.length) {
-      return { error: "Unclosed character class" };
-    }
-  }
-
-  let hasLeadingItems = false;
-  while (pos < pattern.length && pattern[pos] === "-") {
-    jsClass += "\\-";
-    hasLeadingItems = true;
-    pos = skipExtendedSpace(pattern, pos + 1, extended);
-    if (pos >= pattern.length) {
-      return { error: "Unclosed character class" };
-    }
-  }
-
-  if (!hasLeadingItems && pattern[pos] === "]") {
-    // Leading `]` right after `[` or `[^` (after extended space) is literal in Rust regex.
-    jsClass += "\\]";
-    hasLeadingItems = true;
-    pos = skipExtendedSpace(pattern, pos + 1, extended);
-    if (pos >= pattern.length) {
-      return { error: "Unclosed character class" };
-    }
-  }
-
-  while (pos < pattern.length) {
-    pos = skipExtendedSpace(pattern, pos, extended);
-    if (pos >= pattern.length) {
-      return { error: "Unclosed character class" };
-    }
-    const ch = pattern[pos];
-    if (ch === "]") {
-      return { end: pos + 1, jsClass: `${jsClass}]` };
-    }
-    if (ch === "\\") {
-      if (pos + 1 >= pattern.length) {
-        return { error: "Unclosed character class" };
-      }
-      jsClass += `\\${pattern[pos + 1]}`;
-      pos += 2;
-      continue;
-    }
-    if (ch === "[") {
-      if (pattern[pos + 1] === ":") {
-        const posixMatch = pattern.slice(pos).match(/^\[:([^[\]]*):\]/);
-        if (posixMatch) {
-          const rawName = posixMatch[1];
-          const name = rawName.startsWith("^") ? rawName.slice(1) : rawName;
-          if (!RUST_POSIX_CLASSES.has(name)) {
-            return { error: `Invalid POSIX character class [:${rawName}:]` };
-          }
-          jsClass += "\\s";
-          pos += posixMatch[0].length;
-          continue;
-        }
-      }
-      const nested = parseRustCharClass(pattern, pos, extended);
-      if ("error" in nested) return nested;
-      try {
-        new RegExp(nested.jsClass);
-      } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err) };
-      }
-      jsClass += "\\w";
-      pos = nested.end;
-      continue;
-    }
-    jsClass += ch;
-    pos++;
-  }
-  return { error: "Unclosed character class" };
-}
-
-/**
- * Validates a custom OTP regex pattern against Rust `regex::RegexBuilder`
- * syntax (`crates/unisync-core/src/otp.rs`). Returns `null` when valid, or an
- * error message describing why the pattern would fail or be rejected.
- */
-export function validateRustOtpRegex(rawPattern: string): string | null {
-  const pattern = rawPattern.trim();
-  if (!pattern) return "Pattern cannot be empty";
-  if (new TextEncoder().encode(pattern).length > MAX_CUSTOM_OTP_PATTERN_BYTES) {
-    return `Pattern exceeds ${MAX_CUSTOM_OTP_PATTERN_BYTES} bytes`;
-  }
-
-  const scopes: RegexGroupScope[] = [{ kind: "root", extended: false, hasContent: false }];
-  const captureNames = new Set<string>();
-  let jsOutput = "";
-  let pos = 0;
-  let lastWasFlagDirective = false;
-
-  while (pos < pattern.length) {
-    const scope = scopes[scopes.length - 1];
-    const ch = pattern[pos];
-
-    if (scope.extended) {
-      const nextPos = skipExtendedSpace(pattern, pos, true);
-      if (nextPos !== pos) {
-        pos = nextPos;
-        continue;
-      }
-    }
-
-    if (ch === "\\") {
-      if (pos + 1 >= pattern.length) {
-        return "Trailing backslash escape";
-      }
-      const next = pattern[pos + 1];
-      if (next >= "1" && next <= "9") {
-        return "Backreferences are not supported by Rust regex";
-      }
-      if (next === "k") {
-        return "Named backreferences are not supported by Rust regex";
-      }
-      jsOutput += `\\${next}`;
-      scope.hasContent = true;
-      lastWasFlagDirective = false;
-      pos += 2;
-      continue;
-    }
-
-    if (ch === "[") {
-      const parsedClass = parseRustCharClass(pattern, pos, scope.extended);
-      if ("error" in parsedClass) return parsedClass.error;
-      jsOutput += parsedClass.jsClass;
-      scope.hasContent = true;
-      lastWasFlagDirective = false;
-      pos = parsedClass.end;
-      continue;
-    }
-
-    if (ch === "(") {
-      if (pattern[pos + 1] !== "?") {
-        scopes.push({ kind: "capture", extended: scope.extended, hasContent: false });
-        jsOutput += "(";
-        lastWasFlagDirective = false;
-        pos++;
-        continue;
-      }
-
-      if (pos + 2 >= pattern.length) {
-        return "Unclosed group";
-      }
-      const marker = pattern[pos + 2];
-
-      if (marker === ":") {
-        scopes.push({ kind: "non_capture", extended: scope.extended, hasContent: false });
-        jsOutput += "(?:";
-        lastWasFlagDirective = false;
-        pos += 3;
-        continue;
-      }
-
-      if (marker === "=" || marker === "!") {
-        return "Lookarounds are not supported by Rust regex";
-      }
-
-      if (marker === "<") {
-        const next = pattern[pos + 3];
-        if (next === "=" || next === "!") {
-          return "Lookarounds are not supported by Rust regex";
-        }
-        const closeAngle = pattern.indexOf(">", pos + 3);
-        if (closeAngle === -1) return "Unclosed named capture group";
-        const name = pattern.slice(pos + 3, closeAngle);
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-          return `Invalid named capture group "${name}"`;
-        }
-        if (captureNames.has(name)) {
-          return `Duplicate capture group name "${name}"`;
-        }
-        captureNames.add(name);
-        scopes.push({ kind: "named_capture", extended: scope.extended, hasContent: false });
-        jsOutput += `(?<${name}>`;
-        lastWasFlagDirective = false;
-        pos = closeAngle + 1;
-        continue;
-      }
-
-      if (marker === "P") {
-        if (pattern[pos + 3] !== "<") {
-          return "Unsupported (?P...) syntax; use (?P<name>...) for named captures";
-        }
-        const closeAngle = pattern.indexOf(">", pos + 4);
-        if (closeAngle === -1) return "Unclosed named capture group";
-        const name = pattern.slice(pos + 4, closeAngle);
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-          return `Invalid named capture group "${name}"`;
-        }
-        if (captureNames.has(name)) {
-          return `Duplicate capture group name "${name}"`;
-        }
-        captureNames.add(name);
-        scopes.push({ kind: "named_capture", extended: scope.extended, hasContent: false });
-        jsOutput += `(?<${name}>`;
-        lastWasFlagDirective = false;
-        pos = closeAngle + 1;
-        continue;
-      }
-
-      // Inline flag directive `(?flags)` or scoped flag group `(?flags:...)`.
-      let fPos = pos + 2;
-      const seen = new Set<string>();
-      let negated = false;
-      let positiveCount = 0;
-      let negativeCount = 0;
-      let nextExtended = scope.extended;
-
-      while (fPos < pattern.length) {
-        const fCh = pattern[fPos];
-        if (fCh === ")" || fCh === ":") break;
-        if (fCh === "-") {
-          if (negated) return "Repeated negation in flag group";
-          negated = true;
-          fPos++;
-          continue;
-        }
-        if (!RUST_REGEX_FLAGS.has(fCh)) {
-          return `Unsupported regex flag "${fCh}"`;
-        }
-        if (seen.has(fCh)) {
-          return `Duplicate flag "${fCh}" in flag group`;
-        }
-        seen.add(fCh);
-        if (negated) {
-          negativeCount++;
-          if (fCh === "x") nextExtended = false;
-        } else {
-          positiveCount++;
-          if (fCh === "x") nextExtended = true;
-        }
-        fPos++;
-      }
-
-      if (fPos >= pattern.length) {
-        return "Unclosed flag group";
-      }
-      if (negated && negativeCount === 0) {
-        return "Flag negation requires at least one flag";
-      }
-      if (positiveCount === 0 && negativeCount === 0) {
-        return "Empty flag group";
-      }
-
-      if (pattern[fPos] === ")") {
-        scope.extended = nextExtended;
-        lastWasFlagDirective = true;
-        pos = fPos + 1;
-        continue;
-      }
-
-      scopes.push({ kind: "scoped_flags", extended: nextExtended, hasContent: false });
-      jsOutput += "(?:";
-      lastWasFlagDirective = false;
-      pos = fPos + 1;
-      continue;
-    }
-
-    if (ch === ")") {
-      if (scopes.length === 1) {
-        return "Unmatched closing parenthesis";
-      }
-      const closed = scopes.pop()!;
-      if (closed.kind === "scoped_flags" && !closed.hasContent) {
-        return "Scoped flag group cannot be empty";
-      }
-      if (closed.hasContent) {
-        scopes[scopes.length - 1].hasContent = true;
-      }
-      jsOutput += ")";
-      lastWasFlagDirective = false;
-      pos++;
-      continue;
-    }
-
-    if (
-      lastWasFlagDirective &&
-      (ch === "*" ||
-        ch === "+" ||
-        ch === "?" ||
-        (ch === "{" && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(pos))))
-    ) {
-      return "Quantifier cannot follow a flag directive";
-    }
-
-    jsOutput += ch;
-    if (ch !== "|") {
-      scope.hasContent = true;
-    }
-    lastWasFlagDirective = false;
-    pos++;
-  }
-
-  if (scopes.length > 1) {
-    return "Unclosed group";
-  }
-  if (!scopes[0].hasContent) {
-    return "Pattern cannot be empty";
-  }
-
-  try {
-    new RegExp(jsOutput);
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
-  }
-  return null;
-}
-
 export interface OtpSettingsSectionProps {
   initialConfig?: OtpConfigDto;
   initialStatus?: OtpCaptureStatusDto | null;
@@ -418,6 +50,9 @@ export function OtpSettingsSection({
   const [captureStatus, setCaptureStatus] = useState<OtpCaptureStatusDto | null>(initialStatus);
   const [savingConfig, setSavingConfig] = useState(false);
   const savingConfigRef = useRef(false);
+  const validatingRuleRef = useRef(false);
+  const ruleRevisionRef = useRef(0);
+  const [validatingRule, setValidatingRule] = useState(false);
   const configRequestGenRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -546,7 +181,7 @@ export function OtpSettingsSection({
   }
 
   async function addCustomRule() {
-    if (savingConfigRef.current) return;
+    if (savingConfigRef.current || validatingRuleRef.current) return;
     const name = ruleName.trim();
     const pattern = rulePattern.trim();
     const hint = ruleServiceHint.trim();
@@ -563,11 +198,22 @@ export function OtpSettingsSection({
       );
       return;
     }
-    const validationError = validateRustOtpRegex(pattern);
-    if (validationError) {
-      setRuleError(`Invalid regex pattern: ${validationError}`);
+    const revision = ruleRevisionRef.current;
+    const configRevision = configRequestGenRef.current;
+    validatingRuleRef.current = true;
+    setValidatingRule(true);
+    try {
+      await api.validateOtpRegex(pattern);
+    } catch (error) {
+      if (mountedRef.current && revision === ruleRevisionRef.current && configRevision === configRequestGenRef.current) {
+        setRuleError(`Invalid regex pattern: ${String(error)}`);
+      }
       return;
+    } finally {
+      validatingRuleRef.current = false;
+      if (mountedRef.current) setValidatingRule(false);
     }
+    if (!mountedRef.current || revision !== ruleRevisionRef.current || configRevision !== configRequestGenRef.current || savingConfigRef.current) return;
     setRuleError("");
     let id = `rule-${globalThis.crypto?.randomUUID?.() ?? `local-${++fallbackRuleId}`}`;
     while (config.custom_rules.some(existing => existing.id === id)) id = `rule-local-${++fallbackRuleId}`;
@@ -1006,7 +652,7 @@ export function OtpSettingsSection({
               <input
                 style={{ width: "100%" }}
                 value={ruleName}
-                onChange={e => setRuleName(e.target.value)}
+                onChange={e => { ++ruleRevisionRef.current; setRuleName(e.target.value); }}
                 placeholder="e.g. Regional Bank"
               />
             </label>
@@ -1015,7 +661,7 @@ export function OtpSettingsSection({
               <input
                 style={{ width: "100%" }}
                 value={ruleServiceHint}
-                onChange={e => setRuleServiceHint(e.target.value)}
+                onChange={e => { ++ruleRevisionRef.current; setRuleServiceHint(e.target.value); }}
                 placeholder="e.g. CommBank"
               />
             </label>
@@ -1025,6 +671,7 @@ export function OtpSettingsSection({
               className="mono" style={{ flex: 1, minWidth: 0 }}
               value={rulePattern}
               onChange={e => {
+                ++ruleRevisionRef.current;
                 setRulePattern(e.target.value);
                 if (ruleError) setRuleError("");
               }}
@@ -1034,7 +681,7 @@ export function OtpSettingsSection({
             <button
               type="submit"
               className="btn sm"
-              disabled={savingConfig || !ruleName.trim() || !rulePattern.trim()}
+              disabled={savingConfig || validatingRule || !ruleName.trim() || !rulePattern.trim()}
             >
               <PlusIcon size={13} aria-hidden="true" />
               Add rule
