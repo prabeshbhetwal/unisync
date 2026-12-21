@@ -474,7 +474,8 @@ pub(crate) struct EventPumpTracker {
     delivered_team_offer_ids: BoundedIdSet,
     // A snapshot can be larger than the broadcast ring. Keep only IDs from the
     // latest pending set, separate from the bounded recent live-event history.
-    pending_at_last_lag: HashSet<Uuid>,
+    delivered_pending_team_ids: HashSet<Uuid>,
+    live_team_arrivals_since_snapshot: usize,
     seen_transfer_states: HashMap<Uuid, (TransferStatus, u64, u32)>,
     transfer_last_emit: HashMap<Uuid, Instant>,
 }
@@ -532,8 +533,28 @@ impl EventPumpTracker {
     /// Records an incoming `EngineEvent::TeamOfferArrived` and returns `true` iff this dispatch
     /// has NOT already been delivered (e.g. by lag recovery before a still-buffered event).
     pub(crate) fn note_team_offer_arrived(&mut self, dispatch_id: Uuid) -> bool {
-        !self.pending_at_last_lag.contains(&dispatch_id)
-            && self.delivered_team_offer_ids.insert(dispatch_id)
+        if self.delivered_pending_team_ids.contains(&dispatch_id)
+            || !self.delivered_team_offer_ids.insert(dispatch_id)
+        {
+            return false;
+        }
+        self.live_team_arrivals_since_snapshot += 1;
+        true
+    }
+
+    /// Before live deliveries can roll out of the FIFO, keep just those IDs
+    /// that are still pending. New offers may already be in storage while
+    /// their broadcasts are queued, so intersect with known deliveries.
+    fn checkpoint_team_deliveries(&mut self, pending: &[TeamArrivalOfferSnapshot]) {
+        self.delivered_pending_team_ids = pending
+            .iter()
+            .map(|offer| offer.dispatch_id.0)
+            .filter(|id| {
+                self.delivered_pending_team_ids.contains(id)
+                    || self.delivered_team_offer_ids.contains(id)
+            })
+            .collect();
+        self.live_team_arrivals_since_snapshot = 0;
     }
 
     pub(crate) fn note_transfer_updated(
@@ -682,13 +703,14 @@ impl EventPumpTracker {
         for offer in snapshot.pending_team_offers {
             let id = offer.dispatch_id.0;
             if pending.insert(id)
-                && !self.pending_at_last_lag.contains(&id)
+                && !self.delivered_pending_team_ids.contains(&id)
                 && !self.delivered_team_offer_ids.contains(&id)
             {
                 newly_arrived_team_offers.push(offer);
             }
         }
-        self.pending_at_last_lag = pending;
+        self.delivered_pending_team_ids = pending;
+        self.live_team_arrivals_since_snapshot = 0;
 
         // 3. Active & state-changed file transfers: always emit all active transfers plus any
         //    transfer whose status/bytes/completed_files changed during the lag window.
@@ -931,6 +953,10 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
             Ok(EngineEvent::TeamOfferArrived(offer)) => {
                 if tracker.note_team_offer_arrived(offer.dispatch_id.0) {
                     sink.on_team_offer_arrived(offer);
+                    if tracker.live_team_arrivals_since_snapshot >= MAX_DELIVERED_DEDUP_IDS {
+                        let snapshot = sink.capture_reconciliation_snapshot().await;
+                        tracker.checkpoint_team_deliveries(&snapshot.pending_team_offers);
+                    }
                     sink.on_sync_ambient_hud();
                     sink.on_refresh_tray();
                 }
@@ -2703,6 +2729,21 @@ mod tests {
             spaces_state: SpacesState::default(),
             tray_attention: TrayAttentionSnapshot::default(),
         };
+        // Also exercise the inverse sequence: a full FIFO of normal events
+        // followed by more normal events, then a lag. Future pending offers
+        // must not be marked delivered until their event actually arrives.
+        let mut live = EventPumpTracker::new();
+        for offer in snapshot.pending_team_offers.iter().rev() {
+            assert!(live.note_team_offer_arrived(offer.dispatch_id.0));
+            if live.live_team_arrivals_since_snapshot >= MAX_DELIVERED_DEDUP_IDS {
+                live.checkpoint_team_deliveries(&snapshot.pending_team_offers);
+            }
+        }
+        assert!(live
+            .reconcile_from_snapshot(1, snapshot.clone())
+            .newly_arrived_team_offers
+            .is_empty());
+
         let mut replay = EventPumpTracker::new();
         assert_eq!(
             replay

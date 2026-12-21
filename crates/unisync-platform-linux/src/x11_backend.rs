@@ -414,7 +414,11 @@ async fn run_x11_owner_loop(
     root: Window,
     display_key: &str,
 ) -> Result<(), LinuxPlatformError> {
-    let socket = AsyncFd::new(conn.stream().as_fd().try_clone_to_owned()?)?;
+    let fd = conn.stream().as_fd().try_clone_to_owned()?;
+    // SAFETY: AsyncFd exclusively owns this duplicated OwnedFd. Its descriptor
+    // stays open and unchanged until Tokio deregisters it on drop.
+    let socket = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+        .map_err(std::io::Error::from)?;
     let mut atom_cache: HashMap<String, Atom> = HashMap::new();
     let mut current: Option<ServedPayload> = None;
     let mut incr_transfers: HashMap<(Window, Atom), ActiveIncrTransfer> = HashMap::new();

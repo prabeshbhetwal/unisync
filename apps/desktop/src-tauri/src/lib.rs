@@ -10536,9 +10536,10 @@ mod tests {
     async fn dismissed_otp_survives_a_full_hud_page_and_settings_save() {
         let (_dir, engine) = test_engine("OTP-H4-Page", PlatformKind::Windows).await;
         let dismissed = Mutex::new(HashSet::new());
-        let first = engine
-            .capture_otp(OtpCaptureInput {
-                raw_text: "Your GitHub verification code is 120456".into(),
+        // Use distinct codes so cross-source OTP deduplication cannot merge the rows.
+        let capture = |code: u32| {
+            engine.capture_otp(OtpCaptureInput {
+                raw_text: format!("Your GitHub verification code is {code}"),
                 title: Some("GitHub".into()),
                 sender: Some("GitHub".into()),
                 app_id: None,
@@ -10546,25 +10547,18 @@ mod tests {
                 channel: unisync_protocol::OtpChannel::Sms,
                 received_at_ms: 0,
             })
-            .await
-            .unwrap()
-            .unwrap();
+        };
+        let first = capture(120456).await.unwrap().unwrap();
         assert_eq!(
             dismiss_otp_from_hud(&engine, &dismissed, None),
             Some(first.id)
         );
-        let mut newer = first.clone();
         for i in 1..=100 {
-            newer.id = Uuid::now_v7();
-            newer.updated_hlc.logical = first.updated_hlc.logical + i;
-            newer.content_hash = [i as u8; 32];
-            engine
-                .storage()
-                .insert_or_merge_paste(&newer, &[], true)
-                .unwrap();
+            capture(120456 + i).await.unwrap().unwrap();
         }
         let page = collect_visible_active_otps(&engine, Some(&dismissed));
         assert_eq!(page.len(), 100);
+        let newer = &page[0];
         assert!(page.iter().all(|rec| rec.id != first.id));
         reconcile_hud_dismissed_otps_after_config_update(&engine, &dismissed, &engine.otp_config());
         assert_eq!(
