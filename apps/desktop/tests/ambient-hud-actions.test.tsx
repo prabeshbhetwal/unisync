@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { Window } from "happy-dom";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
@@ -144,12 +146,12 @@ test("ambient OTP actions send the selected item to their dedicated IPC commands
 
 for (const satellite of ["stack", "offer"] as const) {
   test(`closing the OTP preserves the active ${satellite}`, async () => {
-    const calls: string[] = [];
+    const calls: { command: string; args: unknown }[] = [];
     const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
     const stack = { armed: satellite === "stack", mode: "fifo", items: [], can_undo_last_pop: false, auto_pop_experimental: false };
     mockWindows("ambient-hud");
-    mockIPC((command) => {
-      calls.push(command);
+    mockIPC((command, args) => {
+      calls.push({ command, args });
       if (command === "list_active_otps") return [live];
       if (command === "get_paste_stack_state") return stack;
       if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
@@ -158,9 +160,230 @@ for (const satellite of ["stack", "offer"] as const) {
       return null;
     }, { shouldMockEvents: true });
     await render(<AmbientHudWindow />);
+    await act(async () => { await Bun.sleep(20); });
     if (satellite === "offer") await act(async () => { await emit("unisync://team-offer", { dispatch_id: "offer", team_circle_name: "Team", sender_display_name: "Alex", sender_initials: "A", sender_device_name: "Phone", total_bytes: 0, has_sensitive_items: false, items: [] }); });
     await click('[aria-label="Close code pill"]');
-    expect(calls).not.toContain("hide_otp_pill");
+    expect(calls.map((c) => c.command)).not.toContain("hide_otp_pill");
+    expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
+    expect(document.querySelector(".otp-pill-hud")).toBeNull();
     expect(document.querySelector(satellite === "stack" ? ".fifo-hud" : ".edge-blade")).not.toBeNull();
+
+    // A subsequent backend refresh (unisync://changed or unisync://ambient-hud) must NOT resurrect the closed OTP.
+    await act(async () => { await emit("unisync://changed"); });
+    await act(async () => { await Bun.sleep(20); });
+    expect(document.querySelector(".otp-pill-hud")).toBeNull();
+    expect(document.querySelector(satellite === "stack" ? ".fifo-hud" : ".edge-blade")).not.toBeNull();
+
+    await act(async () => {
+      await emit("unisync://ambient-hud", {
+        active_otps: [live],
+        paste_stack: stack,
+        pending_team_offers: satellite === "offer"
+          ? [{ dispatch_id: "offer", team_circle_name: "Team", sender_display_name: "Alex", sender_initials: "A", sender_device_name: "Phone", total_bytes: 0, has_sensitive_items: false, items: [] }]
+          : [],
+        privacy_veil: false,
+        work_safe: false,
+        mask_otp_by_default: true,
+      });
+    });
+    expect(document.querySelector(".otp-pill-hud")).toBeNull();
+
+    // An explicit fresh otp-arrival clears the local closed latch and shows the code again.
+    await act(async () => {
+      await emit("otp-arrival", { item: live, origin_device_name: "Phone", auto_copied: false, mask_by_default: true });
+    });
+    expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
   });
 }
+
+test("closing OTP during stackJustDone hides the HUD window once the toast expires", async () => {
+  const calls: { command: string; args: unknown }[] = [];
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  const activeStack = {
+    armed: true,
+    mode: "fifo" as const,
+    items: [{ item_id: "a", preview_text: "first" }],
+    can_undo_last_pop: false,
+    auto_pop_experimental: false,
+  };
+  const emptyStack = {
+    armed: false,
+    mode: "fifo" as const,
+    items: [],
+    can_undo_last_pop: true,
+    auto_pop_experimental: false,
+  };
+  let currentStack: PasteStackStateDto = activeStack as PasteStackStateDto;
+
+  const doneCallbacks: (() => void)[] = [];
+  const origSetTimeout = win.setTimeout.bind(win);
+  win.setTimeout = ((fn: TimerHandler, delay?: number, ...rest: unknown[]) => {
+    if (delay === 1200 && typeof fn === "function") {
+      doneCallbacks.push(fn as () => void);
+      return doneCallbacks.length;
+    }
+    return origSetTimeout(fn, delay, ...rest);
+  }) as typeof win.setTimeout;
+
+  mockWindows("ambient-hud");
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command === "list_active_otps") return [live];
+    if (command === "get_paste_stack_state") return currentStack;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+
+  await render(<AmbientHudWindow />);
+  await act(async () => { await Bun.sleep(20); });
+  expect(calls.map((c) => c.command)).not.toContain("hide_otp_pill");
+
+  // Completing the last queued item starts the 1.2s stackJustDone toast.
+  currentStack = emptyStack as PasteStackStateDto;
+  await act(async () => { await emit("unisync://paste-stack-changed", emptyStack); });
+  expect(document.body.textContent).toContain("Queue complete");
+  expect(doneCallbacks).toHaveLength(1);
+
+  // Closing the OTP while stackJustDone is visible dismisses the OTP but keeps the toast alive.
+  await click('[aria-label="Close code pill"]');
+  expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
+  expect(calls.map((c) => c.command)).not.toContain("hide_otp_pill");
+  expect(document.querySelector(".fifo-hud")).not.toBeNull();
+
+  // Once the 1.2s stackJustDone toast expires with zero satellites remaining, hide_otp_pill runs immediately.
+  await act(async () => { doneCallbacks[0]!(); });
+  expect(calls.map((c) => c.command)).toContain("hide_otp_pill");
+  expect(document.querySelector(".fifo-hud")).toBeNull();
+  expect(document.querySelector(".otp-pill-hud")).toBeNull();
+});
+
+test("OTP header CSS and DOM keep channel pill contained without colliding with pager", async () => {
+  const styles = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
+  expect(styles).toMatch(/\.otp-pill-title\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/);
+  expect(styles).toMatch(/\.otp-pill-title\s+strong\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*0\s+1\s+auto;/);
+  expect(styles).not.toMatch(/\.otp-pill-title\s+strong\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
+  expect(styles).toMatch(/\.otp-pill-origin\s*\{[^}]*flex:\s*0\s+10\s+auto;/);
+  expect(styles).toMatch(/\.otp-pill-hud\s+\.otp-channel-pill\s*\{\s*flex:\s*none;\s*\}/);
+
+  // Light-theme hover border fix covers all Ambient HUD satellites (.fifo-hud, .edge-blade) and standalone OTP pill.
+  expect(styles).toMatch(
+    /\.ambient-hud-stack\s+\.btn:not\(\.pri\):hover:not\(:disabled\),\s*\.otp-pill-hud\s+\.btn:not\(\.pri\):hover:not\(:disabled\)/,
+  );
+
+  for (const [channel, expectedLabel] of [
+    ["shortcut", "Shortcut"],
+    ["clipboard", "Clipboard"],
+    ["notification", "Notification"],
+  ] as const) {
+    const longDefaultItem = {
+      ...item,
+      otp_info: { code: "654321", normalized_code: "654321", service_name: null, channel, confidence: 1 },
+    } as unknown as PasteItemDto;
+    const callbacks = { onToggleMask: mock(), onPaste: mock(), onCopy: mock(), onBurn: mock(), onDismiss: mock(), onClose: mock(), onPrev: mock(), onNext: mock() };
+    await render(
+      <OtpPillCard
+        item={longDefaultItem}
+        originDeviceName="Prabesh's MacBook Pro"
+        autoCopied={false}
+        masked={false}
+        nowMs={now}
+        index={0}
+        total={2}
+        {...callbacks}
+      />,
+    );
+    const title = document.querySelector(".otp-pill-head .otp-pill-title");
+    const headRight = document.querySelector(".otp-pill-head .otp-pill-head-right");
+    expect(title).not.toBeNull();
+    expect(headRight).not.toBeNull();
+    expect(title!.querySelector(".otp-pill-badge")).not.toBeNull();
+    expect(title!.querySelector("strong.trunc")?.textContent).toBe("Verification Code");
+    expect(title!.querySelector(".otp-channel-pill")?.textContent).toBe(expectedLabel);
+    expect(title!.querySelector(".otp-pill-origin.trunc")?.textContent).toBe("Prabesh's MacBook Pro");
+    expect(headRight!.querySelector(".otp-pill-pager")).not.toBeNull();
+    expect(headRight!.querySelector(".otp-countdown-pill")).not.toBeNull();
+    expect(headRight!.querySelector('[aria-label="Close code pill"]')).not.toBeNull();
+  }
+});
+
+test("Paste Stack menu opens downward above Team Arrival Blades when no OTP is shown, upward with OTP, and pluralizes extra offers", async () => {
+  const twoItemStack: PasteStackStateDto = {
+    armed: true,
+    mode: "fifo",
+    can_undo_last_pop: false,
+    auto_pop_experimental: false,
+    items: [
+      { item_id: "a", preview_text: "first" },
+      { item_id: "b", preview_text: "second" },
+    ],
+  } as PasteStackStateDto;
+  const makeOffer = (id: string): TeamArrivalOfferDto => ({
+    dispatch_id: id,
+    team_circle_name: "Team",
+    sender_display_name: "Alex",
+    sender_initials: "A",
+    sender_device_name: "Phone",
+    total_bytes: 12,
+    has_sensitive_items: false,
+    items: [],
+  }) as unknown as TeamArrivalOfferDto;
+
+  mockWindows("ambient-hud");
+  mockIPC((command) => {
+    if (command === "list_active_otps") return [];
+    if (command === "get_paste_stack_state") return twoItemStack;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+
+  await render(<AmbientHudWindow />);
+  await act(async () => { await Bun.sleep(20); });
+
+  // No OTP + 3 pending offers -> 2 blades visible + "+1 more offer" (singular) and downward menu with elevated z-index.
+  await act(async () => {
+    await emit("unisync://ambient-hud", {
+      active_otps: [],
+      paste_stack: twoItemStack,
+      pending_team_offers: [makeOffer("o1"), makeOffer("o2"), makeOffer("o3")],
+      privacy_veil: false,
+      work_safe: false,
+      mask_otp_by_default: true,
+    });
+  });
+  expect(document.body.textContent).toContain("+1 more offer");
+  expect(document.body.textContent).not.toContain("+1 more offers");
+
+  await click('[aria-label="More queue actions"]');
+  const downMenu = document.querySelector<HTMLElement>(".fifo-hud .dropdown-menu");
+  const fifoHud = document.querySelector<HTMLElement>(".fifo-hud");
+  expect(downMenu).not.toBeNull();
+  expect(downMenu!.dataset.placement).toBe("down");
+  expect(downMenu!.style.top).toBe("calc(100% + 6px)");
+  expect(downMenu!.style.bottom).toBe("auto");
+  expect(Number(downMenu!.style.zIndex)).toBeGreaterThanOrEqual(60);
+  expect(fifoHud!.classList.contains("is-menu-open")).toBe(true);
+  expect(Number(fifoHud!.style.zIndex)).toBeGreaterThanOrEqual(60);
+
+  // 4 pending offers -> "+2 more offers" (plural); adding an active OTP switches dropdown placement upward.
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  await act(async () => {
+    await emit("unisync://ambient-hud", {
+      active_otps: [live],
+      paste_stack: twoItemStack,
+      pending_team_offers: [makeOffer("o1"), makeOffer("o2"), makeOffer("o3"), makeOffer("o4")],
+      privacy_veil: false,
+      work_safe: false,
+      mask_otp_by_default: true,
+    });
+  });
+  expect(document.body.textContent).toContain("+2 more offers");
+  const upMenu = document.querySelector<HTMLElement>(".fifo-hud .dropdown-menu");
+  expect(upMenu).not.toBeNull();
+  expect(upMenu!.dataset.placement).toBe("up");
+  expect(upMenu!.style.bottom).toBe("calc(100% + 6px)");
+  expect(upMenu!.style.top).toBe("auto");
+});

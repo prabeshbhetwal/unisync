@@ -57,6 +57,30 @@ pub const ALL_WINDOW_LABELS: [&str; 4] = [
     SHELF_POPOVER_LABEL,
 ];
 
+/// Transparent overlay routes that must mark `<html>` transparent before render-blocking CSS paints.
+#[allow(dead_code)]
+pub const TRANSPARENT_OVERLAY_WINDOW_ROUTES: [&str; 4] = [
+    QUICK_OVERLAY_LABEL,
+    AMBIENT_HUD_LABEL,
+    SHELF_POPOVER_LABEL,
+    "otp-pill",
+];
+
+/// Builds a document-start initialization script attached via
+/// `WebviewWindowBuilder::initialization_script` for all transparent overlay windows.
+///
+/// Sets `document.documentElement.dataset.window` and
+/// `document.documentElement.dataset.surface = "transparent"` before render-blocking production
+/// stylesheets (`body { background: var(--void); }`) can paint an opaque rectangle on WKWebView /
+/// WebView2 while deferred ES modules are still loading.
+pub fn transparent_window_init_script(window_route: &str) -> String {
+    let route_json =
+        serde_json::to_string(window_route).expect("window route serializes to JSON string");
+    format!(
+        "(function(){{var route={route_json};var apply=function(){{var root=document.documentElement;if(!root)return false;root.dataset.window=route;root.dataset.surface=\"transparent\";return true;}};if(!apply()){{var mo=typeof MutationObserver===\"function\"?new MutationObserver(function(){{if(apply())mo.disconnect();}}):null;if(mo)mo.observe(document,{{childList:true}});document.addEventListener(\"DOMContentLoaded\",function(){{apply();if(mo)mo.disconnect();}},{{once:true}});}}}})();"
+    )
+}
+
 pub const EVENT_OVERLAY_OPEN: &str = "unisync://overlay-open";
 pub const EVENT_AMBIENT_HUD: &str = "unisync://ambient-hud";
 pub const EVENT_SHELF_POPOVER: &str = "unisync://shelf-popover";
@@ -933,6 +957,7 @@ fn build_quick_overlay_window(
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
+    .initialization_script(transparent_window_init_script(QUICK_OVERLAY_LABEL))
     .build()
     .map_err(|e| format!("failed creating {QUICK_OVERLAY_LABEL} window: {e}"))?;
 
@@ -1346,6 +1371,7 @@ fn build_ambient_hud_window(
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
+    .initialization_script(transparent_window_init_script(AMBIENT_HUD_LABEL))
     .build()
     .map_err(|e| format!("failed creating {AMBIENT_HUD_LABEL} window: {e}"))?;
 
@@ -1484,6 +1510,7 @@ fn build_shelf_popover_window(
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
+    .initialization_script(transparent_window_init_script(SHELF_POPOVER_LABEL))
     .build()
     .map_err(|e| format!("failed creating {SHELF_POPOVER_LABEL} window: {e}"))?;
 
@@ -2215,6 +2242,52 @@ mod tests {
         };
         let ql_json = serde_json::to_string(&ql).expect("serialize quick-look popover");
         assert!(ql_json.contains("\"kind\":\"quick-look\""));
+    }
+
+    #[test]
+    fn transparent_window_init_script_covers_all_overlay_routes_before_css_paints() {
+        // Every non-main overlay window label in ALL_WINDOW_LABELS plus legacy otp-pill must be covered.
+        for label in ALL_WINDOW_LABELS
+            .iter()
+            .copied()
+            .filter(|label| *label != MAIN_WINDOW_LABEL)
+        {
+            assert!(
+                TRANSPARENT_OVERLAY_WINDOW_ROUTES.contains(&label),
+                "missing transparent overlay route for label {label}"
+            );
+        }
+        assert!(TRANSPARENT_OVERLAY_WINDOW_ROUTES.contains(&"otp-pill"));
+
+        for route in TRANSPARENT_OVERLAY_WINDOW_ROUTES {
+            let script = transparent_window_init_script(route);
+            assert!(script.starts_with("(function(){"));
+            assert!(script.ends_with("})();"));
+            assert!(
+                script.contains(&format!("var route=\"{route}\";")),
+                "script for {route} must embed JSON-escaped route"
+            );
+            assert!(
+                script.contains("root.dataset.window=route;"),
+                "script for {route} must set documentElement.dataset.window"
+            );
+            assert!(
+                script.contains("root.dataset.surface=\"transparent\";"),
+                "script for {route} must set documentElement.dataset.surface=\"transparent\""
+            );
+            assert!(
+                script.contains("if(!apply())"),
+                "script for {route} must apply synchronously at document start"
+            );
+            assert!(
+                script.contains("DOMContentLoaded"),
+                "script for {route} must keep a fallback when documentElement is not yet attached"
+            );
+        }
+
+        // Verify special characters are safely JSON-escaped instead of breaking JS syntax.
+        let escaped = transparent_window_init_script("custom\"route\\test");
+        assert!(escaped.contains("var route=\"custom\\\"route\\\\test\";"));
     }
 
     #[tokio::test]

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
@@ -598,4 +600,21 @@ test("private incoming items require confirmation, and remain hidden until revea
     delete replies.list_team_circles;
     delete replies.list_team_inbox;
   }
+});
+
+test("transparent overlay windows mark data-surface=transparent and styles.css binds transparent html/body background", async () => {
+  const styles = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
+  expect(styles).toMatch(
+    /html\[data-surface="transparent"\],\s*html\[data-surface="transparent"\]\s+body[\s\S]*?background:\s*transparent\s*!important;/,
+  );
+  const mainEntry = readFileSync(resolve(import.meta.dir, "../src/main.tsx"), "utf8");
+  expect(mainEntry).toContain('document.documentElement.dataset.surface = "transparent"');
+
+  await mount(<AmbientHudWindow />);
+  expect(document.documentElement.dataset.window).toBe("ambient-hud");
+  expect(document.documentElement.dataset.surface).toBe("transparent");
+
+  await mount(<OtpPillWindow />);
+  expect(document.documentElement.dataset.window).toBe("otp-pill");
+  expect(document.documentElement.dataset.surface).toBe("transparent");
 });

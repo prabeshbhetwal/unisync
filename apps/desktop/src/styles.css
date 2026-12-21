@@ -617,6 +617,8 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+html[data-surface="transparent"],
+html[data-surface="transparent"] body,
 html[data-window="quick-overlay"],
 html[data-window="quick-overlay"] body,
 html[data-window="ambient-hud"],
@@ -3199,14 +3201,14 @@ kbd {
   align-items: center;
   justify-content: space-between;
 }
-.otp-pill-head { gap: 8px; }
+.otp-pill-head { gap: 8px; min-width: 0; }
 .otp-pill-title, .otp-pill-head-right, .otp-pill-pager, .otp-pill-code-meta {
   display: flex;
   align-items: center;
   gap: 4px;
 }
-.otp-pill-title { min-width: 0; flex: 1; color: var(--ink-1); font-size: 12px; }
-.otp-pill-title strong { min-width: 0; flex: 0 0 auto; max-width: 55%; }
+.otp-pill-title { min-width: 0; flex: 1; overflow: hidden; color: var(--ink-1); font-size: 12px; }
+.otp-pill-title strong { min-width: 0; flex: 0 1 auto; }
 .otp-pill-badge { display: inline-flex; flex: none; }
 .otp-pill-origin { min-width: 0; flex: 0 10 auto; color: var(--ink-3); font-size: 10px; }
 .otp-pill-head-right, .otp-pill-pager, .otp-pill-code-meta { flex: none; }
@@ -3230,7 +3232,10 @@ kbd {
 .otp-pill-actions { display: grid; grid-template-columns: 1fr 1fr 1fr 1.15fr; gap: 6px; }
 .otp-pill-hud .otp-pill-btn { min-width: 0; padding: 0 3px; gap: 3px; white-space: nowrap; }
 .otp-pill-hud .otp-pill-not-otp { background: transparent; }
-.otp-pill-hud .btn:not(.pri):hover:not(:disabled) { border-color: color-mix(in srgb, var(--ink-1) 28%, transparent); }
+.ambient-hud-stack .btn:not(.pri):hover:not(:disabled),
+.otp-pill-hud .btn:not(.pri):hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--ink-1) 28%, transparent);
+}
 .otp-pill-progress-track { position: absolute; left: 12px; right: 12px; bottom: 5px; height: 2.5px; border-radius: 99px; background: var(--surface-well); overflow: hidden; }
 .otp-pill-progress-fill { height: 100%; border-radius: inherit; background: var(--sig-amber); transition: width 500ms linear; }
 
@@ -3248,6 +3253,9 @@ kbd {
   display: flex;
   align-items: center;
   gap: 7px;
+}
+.fifo-hud.is-menu-open {
+  z-index: 60;
 }
 
 .edge-blade {

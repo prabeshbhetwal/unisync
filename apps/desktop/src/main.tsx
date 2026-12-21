@@ -17,7 +17,7 @@ const params = new URLSearchParams(window.location.search);
 const windowRoute = params.get("window");
 if (windowRoute && ["quick-overlay", "ambient-hud", "shelf-popover", "otp-pill"].includes(windowRoute)) {
   document.documentElement.dataset.window = windowRoute;
-  document.documentElement.dataset.surface = windowRoute;
+  document.documentElement.dataset.surface = "transparent";
 }
 
 function renderWindowRoot() {
