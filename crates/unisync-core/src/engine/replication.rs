@@ -302,6 +302,7 @@ impl UniSyncEngine {
     ) -> Option<WireMessage> {
         tokio::time::timeout(timeout, async {
             let (mut send, mut recv) = self.open_bi_on_link(link).await.ok()?;
+            send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
             send.write_wire(msg).await.ok()?;
             let response = recv.read_wire().await.ok().flatten();
             send.finish().await;
@@ -312,32 +313,35 @@ impl UniSyncEngine {
         .flatten()
     }
 
-    async fn send_history_replica(&self, link: &ActivePeerLink, circle: CircleId, id: Uuid) {
+    async fn send_history_replica(&self, link: &ActivePeerLink, circle: CircleId, id: Uuid) -> bool {
+        if link.is_closed() {
+            return false;
+        }
         let Some((current_circle, peer)) = self.replica_peer(link.device_id) else {
-            return;
+            return false;
         };
         let Ok(Some(mut state)) =
             self.storage
                 .direct_history_replica(circle, peer.device_id, id, now_unix_ms() as i64)
         else {
-            return;
+            return false;
         };
         if current_circle != circle {
-            return;
+            return false;
         }
         let original = state.clone();
         let Ok(bridge_source) = self.prepare_replica(&mut state, &peer, link.supports_spaces)
         else {
-            return;
+            return false;
         };
         let Some(wire_digest) = replica_state_digest(&state) else {
-            return;
+            return false;
         };
         let local_digest = if original == state {
             wire_digest
         } else {
             let Some(digest) = replica_state_digest(&original) else {
-                return;
+                return false;
             };
             digest
         };
@@ -357,8 +361,10 @@ impl UniSyncEngine {
                     .is_ok()
             {
                 let _ = self.events.send(EngineEvent::ClipboardDeliveryChanged(id));
+                return true;
             }
         }
+        false
     }
 
     async fn send_live_offer(
@@ -367,12 +373,15 @@ impl UniSyncEngine {
         circle: CircleId,
         id: Uuid,
         legacy: bool,
-    ) {
+    ) -> bool {
+        if link.is_closed() {
+            return false;
+        }
         let Some((current_circle, peer)) = self.replica_peer(link.device_id) else {
-            return;
+            return false;
         };
         if current_circle != circle {
-            return;
+            return false;
         }
         let Ok(Some(mut offer)) = self.storage.claim_live_offer(
             circle,
@@ -381,12 +390,12 @@ impl UniSyncEngine {
             id,
             now_unix_ms() as i64,
         ) else {
-            return;
+            return false;
         };
         let Ok(bridge_source) =
             self.prepare_replica(&mut offer.state, &peer, link.supports_spaces && !legacy)
         else {
-            return;
+            return false;
         };
         if legacy {
             // Legacy peers may relay a PushPaste without an audience or a live ACK.
@@ -399,10 +408,10 @@ impl UniSyncEngine {
                 )
                 .await;
             }
-            return;
+            return true;
         }
         let Some(expected_ack_digest) = replica_state_digest(&offer.state) else {
-            return;
+            return false;
         };
         let msg = WireMessage::ReplicaPush {
             bridge_source,
@@ -420,8 +429,10 @@ impl UniSyncEngine {
                     .is_ok()
             {
                 let _ = self.events.send(EngineEvent::ClipboardDeliveryChanged(id));
+                return true;
             }
         }
+        false
     }
 
     pub(super) async fn live_replica_recipients_for_space(
@@ -490,22 +501,45 @@ impl UniSyncEngine {
         while fanout.join_next().await.is_some() {}
     }
 
-    pub(super) async fn deliver_replica_pages(&self) {
-        let peers: Vec<_> = self.peer_links.read().await.keys().copied().collect();
-        for peer in peers {
-            let link = self.peer_links.read().await.get(&peer).cloned();
-            if let (Some(link), Some((circle, _))) = (link, self.replica_peer(peer)) {
-                self.exchange_clipboard_rule(&link, circle).await;
-            }
-            self.deliver_replica_page(peer).await;
+    pub(super) async fn deliver_replica_pages(self: &Arc<Self>) {
+        let links: Vec<(DeviceId, ActivePeerLink)> = self
+            .peer_links
+            .read()
+            .await
+            .iter()
+            .filter(|(_, link)| !link.is_closed())
+            .map(|(peer, link)| (*peer, link.clone()))
+            .collect();
+        if links.is_empty() {
+            return;
         }
+        // Fan out replication concurrently per peer so a single slow or half-open peer
+        // never head-of-line blocks clip/OTP delivery to healthy peers.
+        let mut fanout = JoinSet::new();
+        for (peer, link) in links {
+            let engine = self.clone();
+            fanout.spawn(async move {
+                if let Some((circle, _)) = engine.replica_peer(peer) {
+                    engine.exchange_clipboard_rule(&link, circle).await;
+                }
+                engine.deliver_replica_page(peer).await;
+            });
+        }
+        while fanout.join_next().await.is_some() {}
     }
 
     async fn deliver_replica_page(&self, peer_id: DeviceId) {
         let Some((circle, peer)) = self.replica_peer(peer_id) else {
             return;
         };
-        let Some(link) = self.peer_links.read().await.get(&peer_id).cloned() else {
+        let Some(link) = self
+            .peer_links
+            .read()
+            .await
+            .get(&peer_id)
+            .filter(|link| !link.is_closed())
+            .cloned()
+        else {
             return;
         };
         let audience = self.replica_audience(&peer, link.supports_spaces);
@@ -517,6 +551,7 @@ impl UniSyncEngine {
             .cloned()
             .unwrap_or_default();
         let mut negotiated = false;
+        let mut made_progress = false;
         let started = Instant::now();
         if let Ok(due) =
             self.storage
@@ -528,13 +563,22 @@ impl UniSyncEngine {
                 }
                 negotiated = true;
                 for item in due {
-                    self.send_live_offer(&link, circle, item, false).await;
+                    if self.send_live_offer(&link, circle, item, false).await {
+                        made_progress = true;
+                    }
+                    if link.is_closed() {
+                        return;
+                    }
                     if started.elapsed() >= std::time::Duration::from_secs(2) {
+                        if made_progress {
+                            self.replica_wake.notify_one();
+                        }
                         return;
                     }
                 }
             }
         }
+        let mut slice_capped = false;
         loop {
             let Ok(page) =
                 self.storage
@@ -555,13 +599,18 @@ impl UniSyncEngine {
             let has_more = page.len() == DIRECT_PAGE as usize;
             for (_, state) in page {
                 after = state.base.id.to_string();
-                self.send_history_replica(&link, circle, state.base.id)
-                    .await;
+                if self.send_history_replica(&link, circle, state.base.id).await {
+                    made_progress = true;
+                }
+                if link.is_closed() {
+                    break;
+                }
                 if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    slice_capped = true;
                     break;
                 }
             }
-            if started.elapsed() >= std::time::Duration::from_secs(2) {
+            if link.is_closed() || slice_capped {
                 break;
             }
             if !has_more {
@@ -573,6 +622,9 @@ impl UniSyncEngine {
             .lock()
             .expect("replication pages")
             .insert(peer_id, after);
+        if slice_capped && made_progress && !link.is_closed() {
+            self.replica_wake.notify_one();
+        }
     }
 
     pub(super) fn receive_replica(

@@ -106,9 +106,7 @@ struct MailboxStateV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MailboxStateV2 {
     schema_version: u32,
-    #[serde(default)]
     legacy_global_floor: u64,
-    #[serde(default)]
     tag_sequences: HashMap<String, u64>,
 }
 
@@ -133,6 +131,7 @@ struct MailboxStore {
     storage_dir: Option<PathBuf>,
     legacy_global_floor: u64,
     tag_sequences: HashMap<[u8; 32], u64>,
+    state_dirty: bool,
     buckets: HashMap<[u8; 32], Vec<StoredEnvelope>>,
     total_ciphertext_bytes: usize,
 }
@@ -225,6 +224,7 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
         .collect();
 
     // SAFETY: Both pointers are valid NUL-terminated UTF-16 paths for the call duration.
+    // Callers flush `src` with `sync_all()` prior to atomic rename.
     let ok = unsafe {
         MoveFileExW(
             src_wide.as_ptr(),
@@ -284,13 +284,21 @@ fn write_atomic_file(
         return Err(err);
     }
 
-    #[cfg(unix)]
-    {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
+    sync_directory(dir)
+}
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_directory(_dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected directory sync failure"));
+    }
+    #[cfg(unix)]
+    fs::File::open(_dir)?.sync_all()?;
     Ok(())
 }
 
@@ -312,39 +320,36 @@ fn persist_state_atomic(
     write_atomic_file(storage_dir, "state", &state_file_path(storage_dir), &payload)
 }
 
-fn load_persisted_state(storage_dir: &Path) -> (u64, HashMap<[u8; 32], u64>) {
-    let path = state_file_path(storage_dir);
-    let Ok(bytes) = fs::read(&path) else {
-        return (0, HashMap::new());
+type SequenceFloors = (u64, HashMap<[u8; 32], u64>);
+
+fn load_persisted_state(storage_dir: &Path) -> std::io::Result<SequenceFloors> {
+    use std::io::{Error, ErrorKind};
+    let bytes = match fs::read(state_file_path(storage_dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, HashMap::new())),
+        Err(e) => return Err(e),
     };
-    if let Ok(v2) = serde_json::from_slice::<MailboxStateV2>(&bytes) {
-        if v2.schema_version == STATE_SCHEMA_VERSION_V2 && v2.legacy_global_floor <= MAX_SEQUENCE {
-            let mut map = HashMap::new();
-            for (tag_hex, seq) in v2.tag_sequences {
-                if seq <= MAX_SEQUENCE {
-                    if let Some(tag) = parse_routing_tag_hex(&tag_hex) {
-                        map.insert(tag, seq);
-                    }
-                }
-            }
-            return (v2.legacy_global_floor, map);
-        }
-    }
-    match serde_json::from_slice::<MailboxStateV1>(&bytes) {
-        Ok(state)
-            if state.schema_version == DISK_SCHEMA_VERSION && state.last_sequence <= MAX_SEQUENCE =>
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid relay sequence state");
+    if let Ok(state) = serde_json::from_slice::<MailboxStateV2>(&bytes) {
+        if state.schema_version != STATE_SCHEMA_VERSION_V2
+            || state.legacy_global_floor > MAX_SEQUENCE
         {
-            (state.last_sequence, HashMap::new())
+            return Err(invalid());
         }
-        Ok(_) => {
-            warn!("ignoring out-of-range relay state file {}", path.display());
-            (0, HashMap::new())
+        let mut sequences = HashMap::new();
+        for (key, seq) in state.tag_sequences {
+            let tag = parse_routing_tag_hex(&key).ok_or_else(invalid)?;
+            if seq > MAX_SEQUENCE || sequences.insert(tag, seq).is_some() {
+                return Err(invalid());
+            }
         }
-        Err(err) => {
-            warn!("ignoring corrupt relay state file {}: {err}", path.display());
-            (0, HashMap::new())
-        }
+        return Ok((state.legacy_global_floor, sequences));
     }
+    let legacy = serde_json::from_slice::<MailboxStateV1>(&bytes).map_err(|_| invalid())?;
+    if legacy.schema_version != DISK_SCHEMA_VERSION || legacy.last_sequence > MAX_SEQUENCE {
+        return Err(invalid());
+    }
+    Ok((legacy.last_sequence, HashMap::new()))
 }
 
 fn remove_stored_file(storage_dir: &Path, stored: &StoredEnvelope) {
@@ -391,6 +396,10 @@ fn persist_envelope_atomic(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     write_atomic_file(&dir, &prefix, &final_path, &payload)?;
+    // A tag directory may itself be new. Sync its entry in the parent
+    // before reporting success for the first durable copy of a sequence.
+    #[cfg(unix)]
+    sync_directory(&envelopes_root(storage_dir))?;
     Ok(final_path)
 }
 
@@ -457,6 +466,7 @@ impl MailboxStore {
             storage_dir: storage_dir.clone(),
             legacy_global_floor: 0,
             tag_sequences: HashMap::new(),
+            state_dirty: false,
             buckets: HashMap::new(),
             total_ciphertext_bytes: 0,
         };
@@ -482,7 +492,10 @@ impl MailboxStore {
             }
         }
 
-        let (legacy_floor, mut tag_sequences) = load_persisted_state(&root);
+        let (legacy_floor, mut tag_sequences) = load_persisted_state(&root)?;
+        // A preceding process may have seen a successful rename followed by
+        // a failed directory sync. Confirm it before discarding any evidence.
+        sync_directory(&root)?;
         store.legacy_global_floor = legacy_floor;
         let mut state_dirty = false;
         let mut sequenced_by_tag: HashMap<[u8; 32], Vec<StoredEnvelope>> = HashMap::new();
@@ -490,11 +503,12 @@ impl MailboxStore {
         let mut seen_ids_by_tag: HashMap<[u8; 32], HashSet<Uuid>> = HashMap::new();
         let mut unsequenced_by_tag: HashMap<[u8; 32], Vec<DecodedDiskEnvelope>> = HashMap::new();
         let mut scanned_tags: Vec<[u8; 32]> = Vec::new();
+        let mut expired_to_remove: Vec<PathBuf> = Vec::new();
 
         for entry in fs::read_dir(&env_root)? {
-            let Ok(entry) = entry else { continue };
+            let entry = entry?;
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -505,13 +519,10 @@ impl MailboxStore {
             };
             scanned_tags.push(tag);
 
-            let Ok(files) = fs::read_dir(&path) else {
-                continue;
-            };
-            for file_entry in files {
-                let Ok(file_entry) = file_entry else { continue };
+            for file_entry in fs::read_dir(&path)? {
+                let file_entry = file_entry?;
                 let file_path = file_entry.path();
-                if !file_path.is_file() {
+                if !file_entry.file_type()?.is_file() {
                     continue;
                 }
                 let file_name = file_path
@@ -525,16 +536,17 @@ impl MailboxStore {
                 if !file_name.ends_with(".json") {
                     continue;
                 }
-                let Ok(raw) = fs::read(&file_path) else {
-                    warn!(
-                        "failed reading persisted relay envelope {}",
-                        file_path.display()
-                    );
-                    continue;
-                };
+                // An envelope can be the only durable copy of a sequence.
+                let raw = fs::read(&file_path)?;
                 let Some(decoded) =
                     decode_persisted_file(&raw, &tag, &file_path, now_ms, max_ttl_secs)
                 else {
+                    if Uuid::parse_str(file_name.trim_end_matches(".json")).is_ok() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "corrupt persisted relay envelope",
+                        ));
+                    }
                     warn!(
                         "skipping unreadable/corrupt relay file {}",
                         file_path.display()
@@ -542,7 +554,15 @@ impl MailboxStore {
                     continue;
                 };
                 if decoded.expires_at_ms <= now_ms {
-                    let _ = fs::remove_file(&file_path);
+                    // Preserve high-water sequence before deleting expired files after state.json sync.
+                    if let Some(seq) = decoded.sequence {
+                        let hw = tag_sequences.entry(tag).or_insert(legacy_floor);
+                        if seq > *hw {
+                            *hw = seq;
+                            state_dirty = true;
+                        }
+                    }
+                    expired_to_remove.push(file_path);
                     continue;
                 }
                 let seen_ids = seen_ids_by_tag.entry(tag).or_default();
@@ -594,12 +614,11 @@ impl MailboxStore {
                     expires_at_ms: item.expires_at_ms,
                     disk_path: Some(old_path.clone()),
                 };
-                if let Ok(new_path) = persist_envelope_atomic(&root, &stored, now_ms) {
-                    if new_path != old_path {
-                        let _ = fs::remove_file(&old_path);
-                    }
-                    stored.disk_path = Some(new_path);
+                let new_path = persist_envelope_atomic(&root, &stored, now_ms)?;
+                if new_path != old_path {
+                    let _ = fs::remove_file(&old_path);
                 }
+                stored.disk_path = Some(new_path);
                 sequenced_by_tag.entry(tag).or_default().push(stored);
             }
         }
@@ -607,6 +626,9 @@ impl MailboxStore {
         store.tag_sequences = tag_sequences;
         if state_dirty || (!state_file_path(&root).exists() && !store.tag_sequences.is_empty()) {
             persist_state_atomic(&root, store.legacy_global_floor, &store.tag_sequences)?;
+        }
+        for expired_path in expired_to_remove {
+            let _ = fs::remove_file(&expired_path);
         }
 
         for tag in scanned_tags {
@@ -634,6 +656,17 @@ impl MailboxStore {
         }
 
         Ok(store)
+    }
+
+    fn flush_state_before_deletions(&mut self) -> std::io::Result<()> {
+        if !self.state_dirty {
+            return Ok(());
+        }
+        if let Some(ref root) = self.storage_dir {
+            persist_state_atomic(root, self.legacy_global_floor, &self.tag_sequences)?;
+        }
+        self.state_dirty = false;
+        Ok(())
     }
 
     fn is_persistent(&self) -> bool {
@@ -671,24 +704,43 @@ impl MailboxStore {
 
         let tag = env.circle_routing_tag;
 
-        // Evict expired entries in the target tag first.
-        if let Some(bucket) = self.buckets.get_mut(&tag) {
-            let root = self.storage_dir.clone();
-            let mut freed = 0usize;
-            bucket.retain(|item| {
-                let alive = item.expires_at_ms > now_ms;
-                if !alive {
-                    freed = freed.saturating_add(item.envelope.ciphertext.len());
-                    if let Some(ref r) = root {
-                        remove_stored_file(r, item);
+        // Evict expired entries in the target tag first — require durable state.json flush
+        // BEFORE removing any envelope files so sequence floors can never regress on restart.
+        let has_expired_in_tag = self
+            .buckets
+            .get(&tag)
+            .is_some_and(|bucket| bucket.iter().any(|item| item.expires_at_ms <= now_ms));
+        if has_expired_in_tag {
+            self.flush_state_before_deletions().map_err(|e| {
+                InsertError::Storage(format!(
+                    "failed persisting state before expiration cleanup: {e}"
+                ))
+            })?;
+            let mut expired_in_tag: Vec<StoredEnvelope> = Vec::new();
+            let mut tag_emptied = false;
+            if let Some(bucket) = self.buckets.get_mut(&tag) {
+                let mut freed = 0usize;
+                let mut kept = Vec::with_capacity(bucket.len());
+                for item in bucket.drain(..) {
+                    if item.expires_at_ms > now_ms {
+                        kept.push(item);
+                    } else {
+                        freed = freed.saturating_add(item.envelope.ciphertext.len());
+                        expired_in_tag.push(item);
                     }
                 }
-                alive
-            });
-            self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
-            if bucket.is_empty() {
-                self.buckets.remove(&tag);
-                if let Some(ref r) = self.storage_dir {
+                *bucket = kept;
+                self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
+                if bucket.is_empty() {
+                    self.buckets.remove(&tag);
+                    tag_emptied = true;
+                }
+            }
+            if let Some(ref r) = self.storage_dir {
+                for item in &expired_in_tag {
+                    remove_stored_file(r, item);
+                }
+                if tag_emptied {
                     cleanup_empty_tag_dir(r, &tag);
                 }
             }
@@ -703,7 +755,11 @@ impl MailboxStore {
         }
 
         if !self.buckets.contains_key(&tag) && self.buckets.len() >= max_total_tags {
-            self.evict_expired(now_ms);
+            self.evict_expired(now_ms).map_err(|e| {
+                InsertError::Storage(format!(
+                    "failed persisting state before expiration cleanup: {e}"
+                ))
+            })?;
             if self.buckets.len() >= max_total_tags {
                 return Err(InsertError::Capacity("relay capacity reached"));
             }
@@ -723,7 +779,11 @@ impl MailboxStore {
             .saturating_add(incoming_bytes)
             > max_total_bytes
         {
-            self.evict_expired(now_ms);
+            self.evict_expired(now_ms).map_err(|e| {
+                InsertError::Storage(format!(
+                    "failed persisting state before expiration cleanup: {e}"
+                ))
+            })?;
             let evicted_by_fifo_bytes = self
                 .buckets
                 .get(&tag)
@@ -744,12 +804,21 @@ impl MailboxStore {
         // Bound inactive `tag_sequences` entries so rotating short-TTL tags cannot grow RAM
         // or `state.json` unboundedly; preserve monotonicity via `legacy_global_floor`.
         let max_tracked_tags = max_total_tags.saturating_mul(4).max(1);
-        let mut next_legacy_floor = self.legacy_global_floor;
-        if !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags {
-            self.evict_expired(now_ms);
+        let needs_prune =
+            !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags;
+        if needs_prune {
+            self.evict_expired(now_ms).map_err(|e| {
+                InsertError::Storage(format!(
+                    "failed persisting state before expiration cleanup: {e}"
+                ))
+            })?;
         }
-        let mut next_sequences = self.tag_sequences.clone();
-        if !next_sequences.contains_key(&tag) && next_sequences.len() >= max_tracked_tags {
+        let still_needs_prune =
+            !self.tag_sequences.contains_key(&tag) && self.tag_sequences.len() >= max_tracked_tags;
+        let mut pruned_state = None;
+        let current_tag_seq = if still_needs_prune {
+            let mut next_legacy_floor = self.legacy_global_floor;
+            let mut next_sequences = self.tag_sequences.clone();
             next_sequences.retain(|tracked_tag, seq| {
                 if self.buckets.contains_key(tracked_tag) {
                     true
@@ -758,12 +827,18 @@ impl MailboxStore {
                     false
                 }
             });
-        }
-
-        let current_tag_seq = next_sequences
-            .get(&tag)
-            .copied()
-            .unwrap_or(next_legacy_floor);
+            let cur = next_sequences
+                .get(&tag)
+                .copied()
+                .unwrap_or(next_legacy_floor);
+            pruned_state = Some((next_legacy_floor, next_sequences));
+            cur
+        } else {
+            self.tag_sequences
+                .get(&tag)
+                .copied()
+                .unwrap_or(self.legacy_global_floor)
+        };
         let next_seq = current_tag_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SEQUENCE)
@@ -776,35 +851,85 @@ impl MailboxStore {
             disk_path: None,
         };
 
-        // Durably commit state high-water + envelope to disk BEFORE mutating in-memory
-        // state or returning 202 Accepted.
-        next_sequences.insert(tag, next_seq);
-        if let Some(ref root) = self.storage_dir {
-            persist_state_atomic(root, next_legacy_floor, &next_sequences)
-                .map_err(|e| InsertError::Storage(format!("failed persisting state: {e}")))?;
-            self.legacy_global_floor = next_legacy_floor;
-            self.tag_sequences = next_sequences;
-            let written_path = persist_envelope_atomic(root, &stored, now_ms)
-                .map_err(|e| InsertError::Storage(format!("failed persisting envelope: {e}")))?;
-            stored.disk_path = Some(written_path);
+        // Durably commit envelope (embedding `sequence`) BEFORE mutating in-memory state
+        // or returning 202 Accepted. Whenever this insert will prune inactive tags or evict
+        // an existing FIFO envelope from disk, flush `state.json` atomically FIRST and abort
+        // cleanly on failure so sequence numbers can never regress or repeat after restart.
+        let will_evict_fifo = self
+            .buckets
+            .get(&tag)
+            .is_some_and(|b| b.len() >= max_per_tag);
+        if let Some((next_legacy_floor, mut next_sequences)) = pruned_state {
+            next_sequences.insert(tag, next_seq);
+            if let Some(ref root) = self.storage_dir {
+                persist_state_atomic(root, next_legacy_floor, &next_sequences)
+                    .map_err(|e| InsertError::Storage(format!("failed persisting state: {e}")))?;
+                self.legacy_global_floor = next_legacy_floor;
+                self.tag_sequences = next_sequences;
+                self.state_dirty = false;
+                let written_path = persist_envelope_atomic(root, &stored, now_ms).map_err(|e| {
+                    InsertError::Storage(format!("failed persisting envelope: {e}"))
+                })?;
+                stored.disk_path = Some(written_path);
+            } else {
+                self.legacy_global_floor = next_legacy_floor;
+                self.tag_sequences = next_sequences;
+            }
+        } else if let Some(ref root) = self.storage_dir {
+            if will_evict_fifo {
+                let mut next_sequences = self.tag_sequences.clone();
+                next_sequences.insert(tag, next_seq);
+                persist_state_atomic(root, self.legacy_global_floor, &next_sequences)
+                    .map_err(|e| InsertError::Storage(format!("failed persisting state: {e}")))?;
+                self.tag_sequences = next_sequences;
+                self.state_dirty = false;
+                let written_path = persist_envelope_atomic(root, &stored, now_ms).map_err(|e| {
+                    InsertError::Storage(format!("failed persisting envelope: {e}"))
+                })?;
+                stored.disk_path = Some(written_path);
+            } else {
+                // A failed directory sync can leave a visible renamed file.
+                // Reserve this sequence even on error so a later insert cannot
+                // reuse it while the earlier envelope might survive restart.
+                self.tag_sequences.insert(tag, next_seq);
+                self.state_dirty = true;
+                let written_path = persist_envelope_atomic(root, &stored, now_ms).map_err(|e| {
+                    InsertError::Storage(format!("failed persisting envelope: {e}"))
+                })?;
+                stored.disk_path = Some(written_path);
+            }
         } else {
-            self.legacy_global_floor = next_legacy_floor;
-            self.tag_sequences = next_sequences;
+            self.tag_sequences.insert(tag, next_seq);
         }
 
-        let root = self.storage_dir.clone();
         self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_add(incoming_bytes);
-        let bucket = self.buckets.entry(tag).or_default();
-        bucket.push(stored);
-
-        if bucket.len() > max_per_tag {
-            let overflow = bucket.len() - max_per_tag;
-            for dropped in bucket.drain(0..overflow) {
-                self.total_ciphertext_bytes = self
-                    .total_ciphertext_bytes
-                    .saturating_sub(dropped.envelope.ciphertext.len());
-                if let Some(ref r) = root {
-                    remove_stored_file(r, &dropped);
+        let mut dropped_overflow: Vec<StoredEnvelope> = Vec::new();
+        {
+            let bucket = self.buckets.entry(tag).or_default();
+            bucket.push(stored);
+            if bucket.len() > max_per_tag {
+                let overflow = bucket.len() - max_per_tag;
+                for dropped in bucket.drain(0..overflow) {
+                    self.total_ciphertext_bytes = self
+                        .total_ciphertext_bytes
+                        .saturating_sub(dropped.envelope.ciphertext.len());
+                    dropped_overflow.push(dropped);
+                }
+            }
+        }
+        if !dropped_overflow.is_empty() {
+            match self.flush_state_before_deletions() {
+                Ok(()) => {
+                    if let Some(ref r) = self.storage_dir {
+                        for dropped in &dropped_overflow {
+                            remove_stored_file(r, dropped);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "aborting overflow relay file deletion after state flush failure: {err}"
+                    );
                 }
             }
         }
@@ -813,36 +938,68 @@ impl MailboxStore {
     }
 
     fn query_legacy(&mut self, tag: &[u8; 32], since_ms: u64, now_ms: u64) -> Vec<RelayEnvelope> {
-        let root = self.storage_dir.clone();
-        let Some(bucket) = self.buckets.get_mut(tag) else {
-            return Vec::new();
-        };
-        let mut freed = 0usize;
-        bucket.retain(|item| {
-            let alive = item.expires_at_ms > now_ms;
-            if !alive {
-                freed = freed.saturating_add(item.envelope.ciphertext.len());
-                if let Some(ref r) = root {
-                    remove_stored_file(r, item);
+        let (res, has_expired) = {
+            let Some(bucket) = self.buckets.get(tag) else {
+                return Vec::new();
+            };
+            let mut has_expired = false;
+            let mut res = Vec::new();
+            for item in bucket {
+                if item.expires_at_ms > now_ms {
+                    if item.envelope.created_at_ms >= since_ms {
+                        res.push(item.envelope.clone());
+                    }
+                } else {
+                    has_expired = true;
                 }
             }
-            alive
-        });
-        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
-        let mut res: Vec<RelayEnvelope> = bucket
-            .iter()
-            .filter(|e| e.envelope.created_at_ms >= since_ms)
-            .map(|e| e.envelope.clone())
-            .collect();
-        res.sort_by(|a, b| {
-            a.created_at_ms
-                .cmp(&b.created_at_ms)
-                .then_with(|| a.envelope_id.cmp(&b.envelope_id))
-        });
-        if bucket.is_empty() {
-            self.buckets.remove(tag);
-            if let Some(ref r) = root {
-                cleanup_empty_tag_dir(r, tag);
+            res.sort_by(|a, b| {
+                a.created_at_ms
+                    .cmp(&b.created_at_ms)
+                    .then_with(|| a.envelope_id.cmp(&b.envelope_id))
+            });
+            (res, has_expired)
+        };
+        if has_expired {
+            match self.flush_state_before_deletions() {
+                Ok(()) => {
+                    let mut expired: Vec<StoredEnvelope> = Vec::new();
+                    let mut emptied = false;
+                    if let Some(bucket) = self.buckets.get_mut(tag) {
+                        let mut freed = 0usize;
+                        let mut kept = Vec::with_capacity(bucket.len());
+                        for item in bucket.drain(..) {
+                            if item.expires_at_ms > now_ms {
+                                kept.push(item);
+                            } else {
+                                freed = freed.saturating_add(item.envelope.ciphertext.len());
+                                expired.push(item);
+                            }
+                        }
+                        *bucket = kept;
+                        self.total_ciphertext_bytes =
+                            self.total_ciphertext_bytes.saturating_sub(freed);
+                        if bucket.is_empty() {
+                            emptied = true;
+                        }
+                    }
+                    if emptied {
+                        self.buckets.remove(tag);
+                    }
+                    if let Some(ref r) = self.storage_dir {
+                        for item in &expired {
+                            remove_stored_file(r, item);
+                        }
+                        if emptied {
+                            cleanup_empty_tag_dir(r, tag);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "aborting expired relay file deletion during legacy query after state flush failure: {err}"
+                    );
+                }
             }
         }
         res
@@ -855,68 +1012,115 @@ impl MailboxStore {
         limit: usize,
         now_ms: u64,
     ) -> Vec<MailboxEntry> {
-        let root = self.storage_dir.clone();
-        let Some(bucket) = self.buckets.get_mut(tag) else {
-            return Vec::new();
-        };
-        let mut freed = 0usize;
-        bucket.retain(|item| {
-            let alive = item.expires_at_ms > now_ms;
-            if !alive {
-                freed = freed.saturating_add(item.envelope.ciphertext.len());
-                if let Some(ref r) = root {
-                    remove_stored_file(r, item);
+        let (res, has_expired) = {
+            let Some(bucket) = self.buckets.get(tag) else {
+                return Vec::new();
+            };
+            let mut has_expired = false;
+            let mut res = Vec::new();
+            for item in bucket {
+                if item.expires_at_ms > now_ms {
+                    if item.sequence > after_seq && res.len() < limit {
+                        res.push(MailboxEntry {
+                            sequence: item.sequence,
+                            envelope: item.envelope.clone(),
+                        });
+                    }
+                } else {
+                    has_expired = true;
                 }
             }
-            alive
-        });
-        self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
-        let res: Vec<MailboxEntry> = bucket
-            .iter()
-            .filter(|item| item.sequence > after_seq)
-            .take(limit)
-            .map(|item| MailboxEntry {
-                sequence: item.sequence,
-                envelope: item.envelope.clone(),
-            })
-            .collect();
-        if bucket.is_empty() {
-            self.buckets.remove(tag);
-            if let Some(ref r) = root {
-                cleanup_empty_tag_dir(r, tag);
+            (res, has_expired)
+        };
+        if has_expired {
+            match self.flush_state_before_deletions() {
+                Ok(()) => {
+                    let mut expired: Vec<StoredEnvelope> = Vec::new();
+                    let mut emptied = false;
+                    if let Some(bucket) = self.buckets.get_mut(tag) {
+                        let mut freed = 0usize;
+                        let mut kept = Vec::with_capacity(bucket.len());
+                        for item in bucket.drain(..) {
+                            if item.expires_at_ms > now_ms {
+                                kept.push(item);
+                            } else {
+                                freed = freed.saturating_add(item.envelope.ciphertext.len());
+                                expired.push(item);
+                            }
+                        }
+                        *bucket = kept;
+                        self.total_ciphertext_bytes =
+                            self.total_ciphertext_bytes.saturating_sub(freed);
+                        if bucket.is_empty() {
+                            emptied = true;
+                        }
+                    }
+                    if emptied {
+                        self.buckets.remove(tag);
+                    }
+                    if let Some(ref r) = self.storage_dir {
+                        for item in &expired {
+                            remove_stored_file(r, item);
+                        }
+                        if emptied {
+                            cleanup_empty_tag_dir(r, tag);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "aborting expired relay file deletion during mailbox query after state flush failure: {err}"
+                    );
+                }
             }
         }
         res
     }
 
-    fn evict_expired(&mut self, now_ms: u64) -> usize {
-        let root = self.storage_dir.clone();
-        let mut removed = 0usize;
+    fn evict_expired(&mut self, now_ms: u64) -> std::io::Result<usize> {
+        let has_expired = self
+            .buckets
+            .values()
+            .any(|bucket| bucket.iter().any(|item| item.expires_at_ms <= now_ms));
+        if !has_expired {
+            return Ok(0);
+        }
+        self.flush_state_before_deletions()?;
+
+        let mut expired: Vec<StoredEnvelope> = Vec::new();
+        let mut emptied_tags: Vec<[u8; 32]> = Vec::new();
         let mut freed = 0usize;
         self.buckets.retain(|tag, bucket| {
-            let before = bucket.len();
-            bucket.retain(|item| {
-                let alive = item.expires_at_ms > now_ms;
-                if !alive {
+            let mut kept = Vec::with_capacity(bucket.len());
+            for item in bucket.drain(..) {
+                if item.expires_at_ms > now_ms {
+                    kept.push(item);
+                } else {
                     freed = freed.saturating_add(item.envelope.ciphertext.len());
-                    if let Some(ref r) = root {
-                        remove_stored_file(r, item);
-                    }
+                    expired.push(item);
                 }
-                alive
-            });
-            removed += before - bucket.len();
+            }
+            *bucket = kept;
             if bucket.is_empty() {
-                if let Some(ref r) = root {
-                    cleanup_empty_tag_dir(r, tag);
-                }
+                emptied_tags.push(*tag);
                 false
             } else {
                 true
             }
         });
         self.total_ciphertext_bytes = self.total_ciphertext_bytes.saturating_sub(freed);
-        removed
+        let removed = expired.len();
+        if removed > 0 {
+            if let Some(ref r) = self.storage_dir {
+                for item in &expired {
+                    remove_stored_file(r, item);
+                }
+                for tag in &emptied_tags {
+                    cleanup_empty_tag_dir(r, tag);
+                }
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -971,13 +1175,20 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
                     _ = stop.recv() => break,
                     _ = tick.tick() => {
                         let s = store_gc.clone();
-                        let removed = tokio::task::spawn_blocking(move || {
-                            s.lock().unwrap_or_else(|e| e.into_inner()).evict_expired(now_ms())
+                        let res = tokio::task::spawn_blocking(move || {
+                            s.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .evict_expired(now_ms())
                         })
-                        .await
-                        .unwrap_or(0);
-                        if removed > 0 {
-                            debug!("relay GC evicted {removed} expired envelopes");
+                        .await;
+                        match res {
+                            Ok(Ok(removed)) if removed > 0 => {
+                                debug!("relay GC evicted {removed} expired envelopes");
+                            }
+                            Ok(Err(err)) => {
+                                warn!("relay GC aborted expired-envelope deletion after state flush failure: {err}");
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2352,7 +2563,7 @@ mod tests {
             assert!(seq >= 1);
             // Expire all active buckets before the next rotating tag
             t += 5_000;
-            store.evict_expired(t);
+            store.evict_expired(t).unwrap();
         }
         // Cap is max_total_tags * 4 = 8; inactive tags were evicted into legacy_global_floor
         assert!(store.tag_sequences.len() <= 8, "len={}", store.tag_sequences.len());
@@ -2369,5 +2580,175 @@ mod tests {
         .unwrap();
         let next_seq = store.insert(reuse, t, 8, 2, 1024 * 1024, 60).unwrap();
         assert!(next_seq > store.legacy_global_floor);
+    }
+
+    #[test]
+    fn persisted_sequence_state_fails_closed_except_when_absent() {
+        let dir = tempdir().unwrap();
+        let path = state_file_path(dir.path());
+        assert_eq!(
+            load_persisted_state(dir.path()).unwrap(),
+            (0, HashMap::new())
+        );
+        for bad in [
+            "broken",
+            r#"{"schema_version":2}"#,
+            r#"{"schema_version":2,"legacy_global_floor":0,"tag_sequences":{"bad":12}}"#,
+            r#"{"schema_version":1,"last_sequence":18446744073709551615}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(
+                load_persisted_state(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+        fs::write(&path, r#"{"schema_version":1,"last_sequence":42}"#).unwrap();
+        assert_eq!(load_persisted_state(dir.path()).unwrap().0, 42);
+    }
+
+    #[test]
+    fn uncertain_envelope_rename_never_reuses_its_sequence() {
+        let dir = tempdir().unwrap();
+        let mut store = MailboxStore::open(Some(dir.path().to_owned()), 1000, 8, 60).unwrap();
+        let envelope = |name| seal_relay_envelope(
+            CircleId([0x19; 16]), 2, &[0x39; 32],
+            &WireMessage::PushPaste(sample_record(name)), 1000, 60,
+        ).unwrap();
+        FAIL_NEXT_SYNC.set(true);
+        assert!(matches!(store.insert(envelope("first"), 1000, 8, 4, 1 << 20, 60),
+                         Err(InsertError::Storage(_))));
+        assert!(store.buckets.is_empty());
+        assert_eq!(store.insert(envelope("second"), 1000, 8, 4, 1 << 20, 60).unwrap(), 2);
+        drop(store);
+        let mut store = MailboxStore::open(Some(dir.path().to_owned()), 1000, 8, 60).unwrap();
+        assert_eq!(store.insert(envelope("third"), 1000, 8, 4, 1 << 20, 60).unwrap(), 3);
+    }
+
+    #[test]
+    fn state_flush_failure_aborts_envelope_deletion_and_prevents_sequence_regression() {
+        let dir = tempdir().unwrap();
+        let storage_dir = dir.path().join("relay-state-flush-fail");
+        let circle_id = CircleId([0x7E; 16]);
+        let epoch = 2u64;
+        let epoch_key = [0x91; 32];
+        let tag = compute_relay_routing_tag(circle_id, epoch);
+        let t0 = 10_000u64;
+
+        let mut store = MailboxStore::open(Some(storage_dir.clone()), t0, 2, 60).unwrap();
+        let env1 = seal_relay_envelope(
+            circle_id,
+            epoch,
+            &epoch_key,
+            &WireMessage::PushPaste(sample_record("flush-guard-1")),
+            t0,
+            10, // expires at t0 + 10_000
+        )
+        .unwrap();
+        let env2 = seal_relay_envelope(
+            circle_id,
+            epoch,
+            &epoch_key,
+            &WireMessage::PushPaste(sample_record("flush-guard-2")),
+            t0 + 100,
+            10, // expires at t0 + 10_100
+        )
+        .unwrap();
+        let path1 = envelope_file_path(&storage_dir, &tag, env1.envelope_id);
+        let path2 = envelope_file_path(&storage_dir, &tag, env2.envelope_id);
+
+        assert_eq!(store.insert(env1, t0, 2, 8, 1024 * 1024, 60).unwrap(), 1);
+        assert_eq!(
+            store.insert(env2, t0 + 100, 2, 8, 1024 * 1024, 60).unwrap(),
+            2
+        );
+        assert!(store.state_dirty);
+        assert!(path1.is_file());
+        assert!(path2.is_file());
+
+        // Fail after rename, when a missing directory sync would be easy to
+        // mistake for a successful commit. Keep both high-water witnesses.
+        FAIL_NEXT_SYNC.set(true);
+        assert!(store.evict_expired(t0 + 20_000).is_err());
+        assert!(store.state_dirty);
+        assert_eq!(store.buckets[&tag].len(), 2);
+        assert!(path1.is_file() && path2.is_file());
+
+        // Obstruct atomic replacement of `state.json` with a directory so `persist_state_atomic`
+        // deterministically fails with an OS I/O error on both Windows and Unix.
+        let state_path = state_file_path(&storage_dir);
+        let _ = fs::remove_file(&state_path);
+        fs::create_dir(&state_path).unwrap();
+
+        // 1. FIFO overflow insert (max_per_tag = 2) must fail and NOT delete env1 or env2.
+        let env_fifo = seal_relay_envelope(
+            circle_id,
+            epoch,
+            &epoch_key,
+            &WireMessage::PushPaste(sample_record("flush-guard-fifo")),
+            t0 + 200,
+            60,
+        )
+        .unwrap();
+        let fifo_err = store
+            .insert(env_fifo, t0 + 200, 2, 8, 1024 * 1024, 60)
+            .unwrap_err();
+        assert!(matches!(fifo_err, InsertError::Storage(_)));
+        assert!(path1.is_file(), "FIFO flush failure must not delete env1");
+        assert!(path2.is_file(), "FIFO flush failure must not delete env2");
+
+        // 2. Expiration cleanup via `evict_expired` must fail and NOT delete expired files.
+        let expired_now = t0 + 20_000;
+        assert!(store.evict_expired(expired_now).is_err());
+        assert!(store.state_dirty);
+        assert!(path1.is_file(), "evict_expired flush failure must not delete env1");
+        assert!(path2.is_file(), "evict_expired flush failure must not delete env2");
+
+        // 3. `query_mailbox` and `query_legacy` filter expired items from results but MUST NOT
+        //    delete envelope files on disk when `state.json` flush fails.
+        assert!(store.query_mailbox(&tag, 0, 10, expired_now).is_empty());
+        assert!(store.query_legacy(&tag, 0, expired_now).is_empty());
+        assert!(path1.is_file(), "query flush failure must not delete env1");
+        assert!(path2.is_file(), "query flush failure must not delete env2");
+
+        // 4. `insert` encountering expired envelopes in the tag must abort with Storage error
+        //    before deleting any expired envelope files.
+        let env_after_exp = seal_relay_envelope(
+            circle_id,
+            epoch,
+            &epoch_key,
+            &WireMessage::PushPaste(sample_record("flush-guard-after-exp")),
+            expired_now,
+            60,
+        )
+        .unwrap();
+        let exp_insert_err = store
+            .insert(env_after_exp.clone(), expired_now, 2, 8, 1024 * 1024, 60)
+            .unwrap_err();
+        assert!(matches!(exp_insert_err, InsertError::Storage(_)));
+        assert!(path1.is_file(), "insert expiry flush failure must not delete env1");
+        assert!(path2.is_file(), "insert expiry flush failure must not delete env2");
+
+        // 5. Simulate process crash + storage recovery: remove the `state.json` obstruction and
+        //    reopen from disk. Because env1 & env2 were preserved, recovery restores sequence
+        //    floor = 2 into `state.json`, cleans up expired files safely, and next seq MUST be 3!
+        drop(store);
+        assert!(MailboxStore::open(Some(storage_dir.clone()), expired_now, 2, 60).is_err());
+        assert!(path1.is_file() && path2.is_file());
+        fs::remove_dir(&state_path).unwrap();
+
+        let mut reopened =
+            MailboxStore::open(Some(storage_dir.clone()), expired_now, 2, 60).unwrap();
+        assert!(state_path.is_file(), "reopen must durably flush state.json");
+        assert!(
+            !path1.exists() && !path2.exists(),
+            "expired envelopes may be cleaned up only after state.json is persisted"
+        );
+        let next_seq = reopened
+            .insert(env_after_exp, expired_now, 2, 8, 1024 * 1024, 60)
+            .unwrap();
+        assert_eq!(
+            next_seq, 3,
+            "sequence floor must never regress or repeat after failed state flush + restart"
+        );
     }
 }
