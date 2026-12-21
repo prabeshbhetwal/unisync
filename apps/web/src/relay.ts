@@ -571,28 +571,54 @@ export async function receive(session: Session): Promise<ReceiveResult> {
   return { clips, skipped, nextSeq, hasMore };
 }
 
+export interface RelayReceiveSweepMeta {
+  sweepId: number;
+  manual: boolean;
+  round: number;
+}
+
+export interface RelayReceiveSweepSummary {
+  sweepId: number;
+  result: ReceiveResult | undefined;
+  rounds: number;
+  manual: boolean;
+  error?: unknown;
+}
+
 export interface RelaySyncControllerOptions {
   session: Session;
-  onReceive: (result: ReceiveResult, cursorBefore: number) => Promise<void> | void;
+  onReceive: (
+    result: ReceiveResult,
+    cursorBefore: number,
+    meta?: RelayReceiveSweepMeta,
+  ) => Promise<void> | void;
+  onReceiveSweepComplete?: (
+    summary: RelayReceiveSweepSummary,
+  ) => Promise<void> | void;
   onError?: (error: unknown) => void;
   onSyncingChange?: (syncing: boolean) => void;
   visibleIntervalMs?: number;
   hiddenIntervalMs?: number;
   receiveImpl?: (session: Session) => Promise<ReceiveResult>;
   isHidden?: () => boolean;
+  now?: () => number;
 }
 
 /**
  * Background-surviving sequenced relay sync coordinator.
  * - Polls on both visible and hidden tabs (relaxed cadence while hidden).
- * - Coalesces concurrent receive triggers while busy uploading/receiving so missed sequences
- *   are immediately reconciled as soon as the in-flight operation settles.
+ * - Coalesces concurrent background receive triggers while busy uploading/receiving, while
+ *   letting explicit manual callers (`throwOnError: true`) await the actual follow-up sweep
+ *   and receive its aggregated result or auth/server error.
+ * - Serializes exclusive operations (uploads) reliably across repeated errors and yields
+ *   fair catch-up polls whenever the active poll interval elapses during consecutive uploads.
  * - Keeps a strictly monotonic `afterSeq` cursor immune to stale UI closures.
  */
 export function createRelaySyncController(options: RelaySyncControllerOptions) {
   const {
     session,
     onReceive,
+    onReceiveSweepComplete,
     onError,
     onSyncingChange,
     visibleIntervalMs = 5_000,
@@ -600,7 +626,21 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     receiveImpl = receive,
     isHidden = () =>
       typeof document !== "undefined" && document.visibilityState === "hidden",
+    now = () => Date.now(),
   } = options;
+
+  interface ExclusiveTaskEntry {
+    run: () => Promise<boolean>;
+    finalize: () => void;
+    cancel: () => void;
+  }
+
+  interface ReceiveWaiter {
+    manual: boolean;
+    throwOnError: boolean;
+    resolve: (result: ReceiveResult | undefined) => void;
+    reject: (error: unknown) => void;
+  }
 
   let afterSeq = session.afterSeq ?? 0;
   let stopped = false;
@@ -608,7 +648,13 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
   let catchUpPending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let syncing = false;
-  const exclusiveQueue: Array<() => Promise<void>> = [];
+  let sweepSeq = 0;
+  let activePumpId = 0;
+  let lastPollAtMs = now();
+  let activeTaskFinalize: (() => void) | null = null;
+  const exclusiveQueue: ExclusiveTaskEntry[] = [];
+  const receiveWaiters: ReceiveWaiter[] = [];
+  const activeWaiters = new Set<ReceiveWaiter>();
 
   const setSyncing = (next: boolean) => {
     if (syncing === next) return;
@@ -623,21 +669,30 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     }
   };
 
+  const activeIntervalMs = () =>
+    isHidden() ? hiddenIntervalMs : visibleIntervalMs;
+
+  const isPollOverdue = () => now() - lastPollAtMs >= activeIntervalMs();
+
+  const needsReceivePass = () =>
+    receiveWaiters.length > 0 || catchUpPending || isPollOverdue();
+
   const scheduleNext = (delayOverride?: number) => {
     clearTimer();
     if (stopped) return;
     const delay =
       delayOverride !== undefined
         ? delayOverride
-        : isHidden()
-          ? hiddenIntervalMs
-          : visibleIntervalMs;
+        : Math.max(0, activeIntervalMs() - (now() - lastPollAtMs));
     timer = setTimeout(() => {
       void triggerReceive();
     }, delay);
   };
 
-  const mergeReceiveResults = (acc: ReceiveResult | undefined, next: ReceiveResult): ReceiveResult => {
+  const mergeReceiveResults = (
+    acc: ReceiveResult | undefined,
+    next: ReceiveResult,
+  ): ReceiveResult => {
     if (!acc) return { ...next, clips: [...next.clips] };
     return {
       clips: [...acc.clips, ...next.clips],
@@ -647,135 +702,337 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     };
   };
 
-  const executeReceive = async (): Promise<ReceiveResult> => {
+  const executeReceive = async (
+    meta: RelayReceiveSweepMeta,
+  ): Promise<ReceiveResult> => {
     const cursorBefore = afterSeq;
-    const result = await receiveImpl({ ...session, afterSeq: cursorBefore });
-    if (stopped) return result;
-    // Persist/process first; only advance afterSeq after onReceive resolves cleanly.
-    await onReceive(result, cursorBefore);
-    if (stopped) return result;
-    if (result.nextSeq > afterSeq) {
-      afterSeq = result.nextSeq;
+    try {
+      const result = await receiveImpl({ ...session, afterSeq: cursorBefore });
+      if (stopped) return result;
+      // Persist/process first; only advance afterSeq after onReceive resolves cleanly.
+      await onReceive(result, cursorBefore, meta);
+      if (stopped) return result;
+      if (result.nextSeq > afterSeq) {
+        afterSeq = result.nextSeq;
+      }
+      if (result.hasMore) {
+        catchUpPending = true;
+      }
+      return result;
+    } finally {
+      lastPollAtMs = now();
     }
-    if (result.hasMore) {
-      catchUpPending = true;
-    }
-    return result;
   };
 
-  const drainPendingCatchUp = async (
-    initial?: ReceiveResult,
+  const runReceiveSweep = async (
+    waiters: ReceiveWaiter[],
     maxRounds = 10,
-  ): Promise<ReceiveResult | undefined> => {
-    let aggregate = initial;
-    let extraRounds = 0;
-    while (!stopped && catchUpPending && extraRounds < maxRounds) {
-      catchUpPending = false;
-      extraRounds += 1;
-      const nextRes = await executeReceive();
-      aggregate = mergeReceiveResults(aggregate, nextRes);
+  ): Promise<{ hitRoundLimit: boolean; settle: () => void }> => {
+    const resolveAllUndefined = () => {
+      for (const w of waiters) w.resolve(undefined);
+    };
+    if (stopped) {
+      return { hitRoundLimit: false, settle: resolveAllUndefined };
     }
-    return aggregate;
-  };
+    const manual = waiters.some((w) => w.manual);
+    const sweepId = ++sweepSeq;
+    let aggregate: ReceiveResult | undefined;
+    let rounds = 0;
+    let sweepError: unknown;
+    let hasError = false;
 
-  const drainExclusiveQueue = async () => {
-    while (!stopped && exclusiveQueue.length > 0) {
-      const runNext = exclusiveQueue.shift()!;
-      await runNext();
-      // Give pending background catch-up one fair pass between queued uploads so continuous uploads cannot starve polling.
-      if (!stopped && catchUpPending) {
-        try {
-          await drainPendingCatchUp(undefined, 1);
-        } catch (err) {
-          if (!stopped) onError?.(err);
+    try {
+      catchUpPending = false;
+      while (!stopped && rounds < maxRounds && (rounds === 0 || catchUpPending)) {
+        catchUpPending = false;
+        rounds += 1;
+        const roundResult = await executeReceive({
+          sweepId,
+          manual,
+          round: rounds,
+        });
+        if (stopped) break;
+        aggregate = mergeReceiveResults(aggregate, roundResult);
+      }
+    } catch (err) {
+      hasError = true;
+      sweepError = err;
+    }
+
+    const hitRoundLimit = !stopped && !hasError && rounds >= maxRounds && catchUpPending;
+
+    if (stopped) {
+      return { hitRoundLimit: false, settle: resolveAllUndefined };
+    }
+
+    if (onReceiveSweepComplete) {
+      try {
+        await onReceiveSweepComplete({
+          sweepId,
+          result: aggregate,
+          rounds,
+          manual,
+          ...(hasError ? { error: sweepError } : {}),
+        });
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          sweepError = err;
         }
       }
     }
+
+    if (stopped) {
+      return { hitRoundLimit: false, settle: resolveAllUndefined };
+    }
+
+    if (hasError) {
+      try {
+        onError?.(sweepError);
+      } catch {
+        // Never allow an error callback to wedge the queue pump.
+      }
+      return {
+        hitRoundLimit,
+        settle: () => {
+          for (const w of waiters) {
+            if (w.throwOnError) w.reject(sweepError);
+            else w.resolve(undefined);
+          }
+        },
+      };
+    }
+
+    return {
+      hitRoundLimit,
+      settle: () => {
+        for (const w of waiters) {
+          w.resolve(aggregate);
+        }
+      },
+    };
   };
 
-  async function triggerReceive(opts?: {
-    throwOnError?: boolean;
-  }): Promise<ReceiveResult | undefined> {
-    if (stopped) return undefined;
-    if (inFlight) {
-      catchUpPending = true;
-      return undefined;
-    }
-    clearTimer();
-    inFlight = true;
-    setSyncing(true);
-    let aggregate: ReceiveResult | undefined;
-    try {
-      const first = await executeReceive();
-      aggregate = await drainPendingCatchUp(mergeReceiveResults(undefined, first));
-      await drainExclusiveQueue();
-    } catch (err) {
-      if (!stopped) {
-        onError?.(err);
-        if (opts?.throwOnError) throw err;
-      }
-    } finally {
-      inFlight = false;
-      if (!stopped) {
-        setSyncing(false);
+  const hasMorePumpWork = (hitRoundLimit: boolean, ranIdlePoll: boolean) =>
+    !stopped &&
+    (receiveWaiters.length > 0 ||
+      exclusiveQueue.length > 0 ||
+      (catchUpPending && !hitRoundLimit) ||
+      (isPollOverdue() && !ranIdlePoll && !hitRoundLimit));
+
+  const finishPumpIfIdle = (
+    myPumpId: number,
+    hitRoundLimit: boolean,
+    ranIdlePoll: boolean,
+  ) => {
+    if (hasMorePumpWork(hitRoundLimit, ranIdlePoll)) return false;
+    if (activePumpId !== myPumpId) return true;
+    activeTaskFinalize = null;
+    inFlight = false;
+    if (!stopped) {
+      setSyncing(false);
+      if (!stopped && !inFlight && activePumpId === myPumpId) {
         scheduleNext();
       }
     }
-    return aggregate;
-  }
+    return true;
+  };
 
-  function runExclusive<T>(task: (current: Session) => Promise<T>): Promise<T | undefined> {
-    if (stopped) return Promise.resolve(undefined);
+  const runPump = async (myPumpId: number) => {
+    let hitRoundLimit = false;
+    let ranIdlePoll = false;
+    try {
+      while (!stopped) {
+        if (receiveWaiters.length > 0) {
+          const waiters = receiveWaiters.splice(0);
+          const outcome = await runReceiveSweep(waiters, 10);
+          hitRoundLimit = outcome.hitRoundLimit;
+          if (finishPumpIfIdle(myPumpId, hitRoundLimit, ranIdlePoll)) {
+            outcome.settle();
+            return;
+          }
+          outcome.settle();
+          continue;
+        }
 
-    const runBody = async (): Promise<T | undefined> => {
-      if (stopped) return undefined;
-      const value = await task({ ...session, afterSeq });
-      // Never let a transient catch-up error fail an already-succeeded upload/exclusive action.
-      if (!stopped && catchUpPending) {
-        try {
-          await drainPendingCatchUp(undefined, 1);
-        } catch (err) {
-          if (!stopped) onError?.(err);
+        if (exclusiveQueue.length > 0) {
+          hitRoundLimit = false;
+          ranIdlePoll = false;
+          const nextTask = exclusiveQueue.shift()!;
+          let succeeded = false;
+          try {
+            succeeded = await nextTask.run();
+          } catch {
+            // nextTask.run() routes task errors directly to its caller; never stall the queue.
+          }
+
+          // After each exclusive task (whether it succeeded OR failed), yield a fair
+          // receive sweep if a manual receive is waiting, catch-up is pending, or the
+          // active poll interval has elapsed during consecutive queued uploads.
+          let settleReceive: (() => void) | null = null;
+          if (!stopped && needsReceivePass()) {
+            if (!succeeded) nextTask.finalize();
+            activeTaskFinalize = succeeded ? nextTask.finalize : null;
+            try {
+              const waiters = receiveWaiters.splice(0);
+              const outcome = await runReceiveSweep(waiters, 10);
+              hitRoundLimit = outcome.hitRoundLimit;
+              settleReceive = outcome.settle;
+            } finally {
+              activeTaskFinalize = null;
+            }
+          }
+
+          if (finishPumpIfIdle(myPumpId, hitRoundLimit, ranIdlePoll)) {
+            settleReceive?.();
+            nextTask.finalize();
+            return;
+          }
+          settleReceive?.();
+          nextTask.finalize();
+          continue;
+        }
+
+        if (catchUpPending && !hitRoundLimit) {
+          const waiters = receiveWaiters.splice(0);
+          const outcome = await runReceiveSweep(waiters, 10);
+          hitRoundLimit = outcome.hitRoundLimit;
+          if (finishPumpIfIdle(myPumpId, hitRoundLimit, ranIdlePoll)) {
+            outcome.settle();
+            return;
+          }
+          outcome.settle();
+          continue;
+        }
+
+        if (isPollOverdue() && !ranIdlePoll && !hitRoundLimit) {
+          ranIdlePoll = true;
+          const waiters = receiveWaiters.splice(0);
+          const outcome = await runReceiveSweep(waiters, 10);
+          hitRoundLimit = outcome.hitRoundLimit;
+          if (finishPumpIfIdle(myPumpId, hitRoundLimit, ranIdlePoll)) {
+            outcome.settle();
+            return;
+          }
+          outcome.settle();
+          continue;
+        }
+
+        break;
+      }
+    } finally {
+      if (activePumpId === myPumpId) {
+        activeTaskFinalize = null;
+        if (inFlight) {
+          inFlight = false;
+          if (!stopped) {
+            setSyncing(false);
+            if (!stopped && !inFlight && activePumpId === myPumpId) {
+              scheduleNext();
+            }
+          }
         }
       }
-      return value;
-    };
-
-    if (inFlight) {
-      return new Promise<T | undefined>((resolve, reject) => {
-        exclusiveQueue.push(async () => {
-          try {
-            resolve(await runBody());
-          } catch (err) {
-            reject(err);
-          }
-        });
-      });
     }
+  };
 
+  const startPump = () => {
+    if (stopped || inFlight) return;
     clearTimer();
     inFlight = true;
+    const myPumpId = ++activePumpId;
     setSyncing(true);
-    return (async () => {
-      try {
-        const value = await runBody();
-        await drainExclusiveQueue();
-        if (!stopped && catchUpPending) {
-          try {
-            await drainPendingCatchUp();
-          } catch (err) {
-            if (!stopped) onError?.(err);
+    void runPump(myPumpId);
+  };
+
+  function triggerReceive(opts?: {
+    throwOnError?: boolean;
+  }): Promise<ReceiveResult | undefined> {
+    if (stopped) return Promise.resolve(undefined);
+    const throwOnError = Boolean(opts?.throwOnError);
+
+    if (inFlight && !throwOnError) {
+      catchUpPending = true;
+      return Promise.resolve(undefined);
+    }
+
+    return new Promise<ReceiveResult | undefined>((resolve, reject) => {
+      let settled = false;
+      const waiter: ReceiveWaiter = {
+        manual: throwOnError,
+        throwOnError,
+        resolve: (value) => {
+          if (settled) return;
+          settled = true;
+          activeWaiters.delete(waiter);
+          resolve(value);
+        },
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          activeWaiters.delete(waiter);
+          reject(err);
+        },
+      };
+      activeWaiters.add(waiter);
+      receiveWaiters.push(waiter);
+      startPump();
+    });
+  }
+
+  function runExclusive<T>(
+    task: (current: Session) => Promise<T>,
+  ): Promise<T | undefined> {
+    if (stopped) return Promise.resolve(undefined);
+
+    return new Promise<T | undefined>((resolve, reject) => {
+      let settled = false;
+      let resultValue: T | undefined;
+      let hasTaskError = false;
+      let taskError: unknown;
+      const finishResolve = (value: T | undefined) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      exclusiveQueue.push({
+        run: async () => {
+          if (stopped) {
+            finishResolve(undefined);
+            return false;
           }
-        }
-        return value;
-      } finally {
-        inFlight = false;
-        if (!stopped) {
-          setSyncing(false);
-          scheduleNext();
-        }
-      }
-    })();
+          try {
+            resultValue = await task({ ...session, afterSeq });
+            if (stopped) {
+              finishResolve(undefined);
+              return false;
+            }
+            return true;
+          } catch (err) {
+            hasTaskError = true;
+            taskError = err;
+            if (stopped) {
+              finishResolve(undefined);
+            }
+            return false;
+          }
+        },
+        finalize: () => {
+          if (stopped) finishResolve(undefined);
+          else if (hasTaskError) finishReject(taskError);
+          else finishResolve(resultValue);
+        },
+        cancel: () => finishResolve(undefined),
+      });
+
+      startPump();
+    });
   }
 
   const onVisibilityChange = () => {
@@ -799,8 +1056,12 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       window.addEventListener("online", onWake);
       window.addEventListener("focus", onWake);
     }
-    if (runImmediately) void triggerReceive();
-    else scheduleNext();
+    if (runImmediately) {
+      void triggerReceive();
+    } else {
+      lastPollAtMs = now();
+      scheduleNext();
+    }
   };
 
   const stop = () => {
@@ -814,11 +1075,17 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       window.removeEventListener("online", onWake);
       window.removeEventListener("focus", onWake);
     }
-    // Resolve any queued tasks silently so callers never hang after disconnect/lock.
+    // Resolve any queued uploads and pending receive callers silently so nothing hangs after disconnect/lock.
     while (exclusiveQueue.length > 0) {
       const pending = exclusiveQueue.shift()!;
-      void pending();
+      pending.cancel();
     }
+    receiveWaiters.length = 0;
+    for (const waiter of Array.from(activeWaiters)) {
+      waiter.resolve(undefined);
+    }
+    activeTaskFinalize?.();
+    activeTaskFinalize = null;
     setSyncing(false);
   };
 
@@ -828,8 +1095,8 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     triggerReceive,
     runExclusive,
     getAfterSeq: () => afterSeq,
-    isSyncing: () => inFlight,
-    hasPendingCatchUp: () => catchUpPending,
+    isSyncing: () => syncing,
+    hasPendingCatchUp: () => catchUpPending || receiveWaiters.length > 0,
   };
 }
 

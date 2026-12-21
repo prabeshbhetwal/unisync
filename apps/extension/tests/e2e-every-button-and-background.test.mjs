@@ -121,7 +121,14 @@ function createFakeIndexedDB() {
 }
 
 /** Create a complete mocked MV3 background.js runtime environment. */
-function createBackgroundHarness({ nativeHandler, initialLocal = {}, initialSession = {}, activeTabUrl = "https://github.com/settings/security" } = {}) {
+function createBackgroundHarness({
+  nativeHandler,
+  sessionGetHook,
+  sessionSetHook,
+  initialLocal = {},
+  initialSession = {},
+  activeTabUrl = "https://github.com/settings/security",
+} = {}) {
   const localStore = { ...initialLocal };
   const sessionStore = { ...initialSession };
   // Alarm mock supporting get() + tracking create() calls
@@ -217,13 +224,25 @@ function createBackgroundHarness({ nativeHandler, initialLocal = {}, initialSess
       },
       session: {
         async get(keys) {
-          if (typeof keys === "string") return { [keys]: sessionStore[keys] };
-          const out = {};
-          for (const k of keys || []) out[k] = sessionStore[k];
-          return out;
+          const readNow = () => {
+            if (typeof keys === "string") return { [keys]: sessionStore[keys] };
+            const out = {};
+            for (const k of keys || []) out[k] = sessionStore[k];
+            return out;
+          };
+          if (typeof sessionGetHook === "function") {
+            return sessionGetHook(keys, readNow);
+          }
+          return readNow();
         },
         async set(obj) {
-          Object.assign(sessionStore, obj);
+          const writeNow = () => {
+            Object.assign(sessionStore, obj);
+          };
+          if (typeof sessionSetHook === "function") {
+            return sessionSetHook(obj, writeNow);
+          }
+          writeNow();
         },
         async remove(keys) {
           for (const k of Array.isArray(keys) ? keys : [keys]) delete sessionStore[k];
@@ -466,11 +485,557 @@ test("in-flight get_active_otps cannot re-cache a burned desktop OTP after concu
   await harness.waitIdle(10);
   await harness.invoke({ type: "consume_otp", item_id: "race-otp-1", burn: true });
   releaseGetOtp();
-  await staleReadPromise;
+  const staleRes = await staleReadPromise;
+  assert.equal(staleRes.items.length, 0, "invalidated in-flight fetch must not return burned OTP");
 
   // Next non-forced read MUST NOT return the burned OTP from cache!
   const freshRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
   assert.equal(freshRes.items.length, 0);
+});
+
+test("delayed storage.session.get resolving after consume_otp burn does not restore burned OTP into cache", async () => {
+  let releaseSessionGet;
+  const sessionGate = new Promise((resolve) => {
+    releaseSessionGet = resolve;
+  });
+  let delayedOnce = false;
+  const now = Date.now();
+  const burnedOtp = {
+    id: "sess-burned-1",
+    preview_text: "731942",
+    origin_device_name: "Pixel 9",
+    created_ms: now - 1_000,
+    updated_ms: now - 1_000,
+    expires_at_ms: now + 240_000,
+    fromDesktop: true,
+    otp_info: {
+      code: "731942",
+      normalized_code: "731942",
+      domain_hint: "github.com",
+      service_name: "GitHub",
+      channel: "sms",
+      confidence: 96,
+    },
+  };
+  let desktopOtps = [burnedOtp];
+
+  const harness = createBackgroundHarness({
+    initialSession: {
+      unisync_active_otps_cache: {
+        items: [burnedOtp],
+        fetchedAt: now,
+        desktopActive: true,
+      },
+    },
+    async sessionGetHook(keys, readNow) {
+      if (keys === "unisync_active_otps_cache" && !delayedOnce) {
+        delayedOnce = true;
+        // Snapshot pre-burn session payload before burn deletes it, then stall until burn completes
+        const staleSnapshot = readNow();
+        await sessionGate;
+        return staleSnapshot;
+      }
+      return readNow();
+    },
+    nativeHandler(host, msg) {
+      if (host !== "org.unisync.host") return null;
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "active_otps") return { ok: true, data: [...desktopOtps] };
+      if (msg.op === "consume_otp") {
+        desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
+        return { ok: true, data: { consumed: true, burned: true } };
+      }
+      return { ok: false };
+    },
+  });
+
+  await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+
+  // Kick off non-forced get_active_otps; its storage.session.get stalls with the pre-burn cached OTP
+  const pendingRead = harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+  await harness.waitIdle(15);
+
+  // Burn the OTP while storage.session.get is still in flight
+  const burnRes = await harness.invoke({ type: "consume_otp", item_id: "sess-burned-1", burn: true });
+  assert.equal(burnRes.ok, true);
+  assert.equal(burnRes.burned, true);
+
+  // Now let the delayed pre-burn storage.session.get resolve
+  releaseSessionGet();
+  const pendingRes = await pendingRead;
+  assert.equal(pendingRes.items.length, 0, "delayed session read must be discarded and return fresh post-burn state");
+
+  // Subsequent non-forced read must NEVER observe the burned OTP restored into in-memory otpCache
+  const afterRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+  assert.equal(afterRes.items.length, 0);
+  const cachedSessionItems = harness.sessionStore.unisync_active_otps_cache?.items || [];
+  assert.equal(cachedSessionItems.length, 0);
+});
+
+test("overlapping get_active_otps fetches never let an older snapshot overwrite or shadow a newer snapshot", async () => {
+  const makeOtp = (id, code, tsOffset = 0) => ({
+    id,
+    preview_text: code,
+    origin_device_name: "Pixel 9",
+    created_ms: Date.now() + tsOffset,
+    expires_at_ms: Date.now() + 240_000,
+    otp_info: {
+      code,
+      normalized_code: code,
+      domain_hint: "github.com",
+      service_name: "GitHub",
+    },
+  });
+
+  // Order A: older fetch starts first, newer fetch finishes first, older fetch finishes second
+  {
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let callNum = 0;
+    const harness = createBackgroundHarness({
+      async nativeHandler(host, msg) {
+        if (host !== "org.unisync.host") return null;
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "active_otps") {
+          callNum += 1;
+          if (callNum === 1) {
+            await firstGate;
+            return { ok: true, data: [makeOtp("otp-older", "111111")] };
+          }
+          return { ok: true, data: [makeOtp("otp-newer", "222222", 100)] };
+        }
+        return { ok: false };
+      },
+    });
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+
+    const pOlder = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    await harness.waitIdle(10);
+    const newerRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    assert.equal(newerRes.items[0].id, "otp-newer");
+
+    releaseFirst();
+    const olderRes = await pOlder;
+    assert.equal(olderRes.items[0].id, "otp-newer", "stale older fetch should not shadow already-committed newer snapshot");
+
+    const cachedRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+    assert.equal(cachedRes.cached, true);
+    assert.equal(cachedRes.items[0].id, "otp-newer");
+    assert.equal(harness.sessionStore.unisync_active_otps_cache.items[0].id, "otp-newer");
+  }
+
+  // Order B: older fetch starts first and finishes first, newer overlapping fetch finishes second
+  {
+    let releaseFirst;
+    let releaseSecond;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const secondGate = new Promise((resolve) => {
+      releaseSecond = resolve;
+    });
+    let callNum = 0;
+    const harness = createBackgroundHarness({
+      async nativeHandler(host, msg) {
+        if (host !== "org.unisync.host") return null;
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "active_otps") {
+          callNum += 1;
+          if (callNum === 1) {
+            await firstGate;
+            return { ok: true, data: [makeOtp("otp-older-b", "333333")] };
+          }
+          await secondGate;
+          return { ok: true, data: [makeOtp("otp-newer-b", "444444", 100)] };
+        }
+        return { ok: false };
+      },
+    });
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+
+    const pOlder = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    await harness.waitIdle(10);
+    const pNewer = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    await harness.waitIdle(10);
+
+    // Older fetch finishes first, then newer fetch finishes second — cache MUST retain the newer snapshot!
+    releaseFirst();
+    const olderRes = await pOlder;
+    assert.equal(olderRes.items[0].id, "otp-older-b");
+
+    releaseSecond();
+    const newerRes = await pNewer;
+    assert.equal(newerRes.items[0].id, "otp-newer-b");
+
+    const cachedRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+    assert.equal(cachedRes.cached, true);
+    assert.equal(cachedRes.items[0].id, "otp-newer-b");
+    assert.equal(harness.sessionStore.unisync_active_otps_cache.items[0].id, "otp-newer-b");
+  }
+});
+
+test("delayed storage.session.get cannot clobber otpCache committed by an already-in-flight live fetch", async () => {
+  let releaseNative;
+  let releaseSessionGet;
+  const nativeGate = new Promise((resolve) => {
+    releaseNative = resolve;
+  });
+  const sessionGetGate = new Promise((resolve) => {
+    releaseSessionGet = resolve;
+  });
+  const now = Date.now();
+  const staleOtp = {
+    id: "stale-1",
+    preview_text: "101010",
+    origin_device_name: "Pixel 9",
+    created_ms: now - 2_000,
+    updated_ms: now - 2_000,
+    expires_at_ms: now + 240_000,
+    fromDesktop: true,
+    otp_info: {
+      code: "101010",
+      normalized_code: "101010",
+      domain_hint: "github.com",
+      service_name: "GitHub",
+      channel: "sms",
+      confidence: 95,
+    },
+  };
+  const freshOtp = {
+    id: "fresh-2",
+    preview_text: "202020",
+    origin_device_name: "Pixel 9",
+    created_ms: now,
+    updated_ms: now,
+    expires_at_ms: now + 240_000,
+    fromDesktop: true,
+    otp_info: {
+      code: "202020",
+      normalized_code: "202020",
+      domain_hint: "github.com",
+      service_name: "GitHub",
+      channel: "sms",
+      confidence: 97,
+    },
+  };
+  let delayedGetOnce = false;
+
+  const harness = createBackgroundHarness({
+    initialSession: {
+      unisync_active_otps_cache: {
+        items: [staleOtp],
+        fetchedAt: now,
+        desktopActive: true,
+      },
+    },
+    async sessionGetHook(keys, readNow) {
+      if (keys === "unisync_active_otps_cache" && !delayedGetOnce) {
+        delayedGetOnce = true;
+        const staleSnapshot = readNow();
+        await sessionGetGate;
+        return staleSnapshot;
+      }
+      return readNow();
+    },
+    async nativeHandler(host, msg) {
+      if (host !== "org.unisync.host") return null;
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "active_otps") {
+        await nativeGate;
+        return { ok: true, data: [freshOtp] };
+      }
+      return { ok: false };
+    },
+  });
+
+  await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+
+  // Caller A starts a forced live fetch first (increments otpFetchSeq to 1) and waits on nativeGate
+  const callerAPromise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+  await harness.waitIdle(15);
+
+  // Caller B starts non-forced get_active_otps while Caller A is in flight (sees same otpFetchSeq = 1)
+  // and stalls on storage.session.get holding [stale-1]
+  const callerBPromise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: false });
+  await harness.waitIdle(15);
+
+  // Caller A finishes first and commits [fresh-2] to otpCache & storage.session
+  releaseNative();
+  const callerARes = await callerAPromise;
+  assert.deepEqual(Array.from(callerARes.items, (i) => i.id), ["fresh-2"]);
+
+  // Now Caller B's stale storage.session.get resolves — it MUST NOT clobber otpCache with [stale-1]
+  releaseSessionGet();
+  const callerBRes = await callerBPromise;
+  assert.deepEqual(Array.from(callerBRes.items, (i) => i.id), ["fresh-2"]);
+
+  // Subsequent non-forced read MUST still see [fresh-2], never [stale-1]
+  const followupRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+  assert.equal(followupRes.cached, true);
+  assert.deepEqual(Array.from(followupRes.items, (i) => i.id), ["fresh-2"]);
+});
+
+test("delayed storage.session.set racing with consume_otp invalidation never leaves burned OTP readable in storage.session", async () => {
+  let releaseSet1;
+  let releaseSet2;
+  const setGate1 = new Promise((resolve) => {
+    releaseSet1 = resolve;
+  });
+  const setGate2 = new Promise((resolve) => {
+    releaseSet2 = resolve;
+  });
+  let setCallNum = 0;
+  const now = Date.now();
+  const burnedOtp = {
+    id: "burned-set-race-1",
+    preview_text: "909090",
+    origin_device_name: "Pixel 9",
+    created_ms: now,
+    updated_ms: now,
+    expires_at_ms: now + 240_000,
+    fromDesktop: true,
+    otp_info: {
+      code: "909090",
+      normalized_code: "909090",
+      domain_hint: "github.com",
+      service_name: "GitHub",
+      channel: "sms",
+      confidence: 96,
+    },
+  };
+  let desktopOtps = [burnedOtp];
+
+  const harness = createBackgroundHarness({
+    async sessionSetHook(obj, writeNow) {
+      if ("unisync_active_otps_cache" in obj) {
+        setCallNum += 1;
+        if (setCallNum === 1) {
+          // Stall Fetch #1's storage.session.set([burned-1]) until after burn + Fetch #2 queue up
+          await setGate1;
+          writeNow();
+          return;
+        }
+        if (setCallNum === 2) {
+          // Stall Fetch #2's storage.session.set([]) behind invalidateOtpCache()'s removes
+          await setGate2;
+          writeNow();
+          return;
+        }
+      }
+      writeNow();
+    },
+    nativeHandler(host, msg) {
+      if (host !== "org.unisync.host") return null;
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "active_otps") return { ok: true, data: [...desktopOtps] };
+      if (msg.op === "consume_otp") {
+        desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
+        return { ok: true, data: { consumed: true, burned: true } };
+      }
+      return { ok: false };
+    },
+  });
+
+  await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+
+  // Fetch #1 fetches [burned-set-race-1] and stalls inside storage.session.set
+  const fetch1Promise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+  await harness.waitIdle(15);
+
+  // Burn the OTP while Fetch #1's set is still stalled -> queues invalidateOtpCache removes behind setGate1
+  const burnRes = await harness.invoke({ type: "consume_otp", item_id: "burned-set-race-1", burn: true });
+  assert.equal(burnRes.ok, true);
+  assert.equal(burnRes.burned, true);
+
+  // Concurrent non-forced reader starts while otpSessionPending > 0 (waits for queue drain)
+  const concurrentReaderPromise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: false });
+  await harness.waitIdle(15);
+
+  // Fetch #2 (forced) finishes native with [], updates in-memory otpCache = [], and queues delayed set([]) behind removes
+  const fetch2Promise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+  await harness.waitIdle(15);
+
+  // Release Fetch #1's stale set([burned-1]): queued removes MUST execute (never skip!) and wipe [burned-1] from storage.session
+  releaseSet1();
+  await harness.waitIdle(20);
+  assert.equal(
+    harness.sessionStore.unisync_active_otps_cache,
+    undefined,
+    "queued invalidateOtpCache remove must wipe delayed stale set([burned-1]) before set([]) runs",
+  );
+
+  // Release Fetch #2's set([]) and verify every caller & cache sees empty post-burn state
+  releaseSet2();
+  const [fetch1Res, fetch2Res, readerRes] = await Promise.all([
+    fetch1Promise,
+    fetch2Promise,
+    concurrentReaderPromise,
+  ]);
+  assert.equal(fetch1Res.items.length, 0);
+  assert.equal(fetch2Res.items.length, 0);
+  assert.equal(readerRes.items.length, 0);
+
+  const afterRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+  assert.equal(afterRes.items.length, 0);
+  assert.deepEqual(Array.from(harness.sessionStore.unisync_active_otps_cache?.items || []), []);
+});
+
+test("nativeWithFailover excludes failing host even when both hosts answer ping, and consume_otp/dismiss_otp surface desktop failures honestly", async () => {
+  // Case 1: Both hosts answer ping { ok: true }, primary drops consume_otp with null -> must fail over to org.unisync.desktop (never retry primary)
+  {
+    let desktopOtps = [
+      {
+        id: "desk-failover-1",
+        preview_text: "616161",
+        origin_device_name: "MacBook",
+        created_ms: Date.now(),
+        expires_at_ms: Date.now() + 240_000,
+        otp_info: { code: "616161", normalized_code: "616161", domain_hint: "github.com", service_name: "GitHub" },
+      },
+    ];
+    const harness = createBackgroundHarness({
+      nativeHandler(host, msg) {
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "consume_otp") {
+          if (host === "org.unisync.host") return null;
+          desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
+          return { ok: true, data: { consumed: true, burned: Boolean(msg.burn) } };
+        }
+        if (msg.op === "active_otps") {
+          return { ok: true, data: desktopOtps };
+        }
+        return { ok: false };
+      },
+    });
+
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    const beforeLen = harness.nativeCalls.length;
+    const res = await harness.invoke({ type: "consume_otp", item_id: "desk-failover-1", burn: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.consumed, true);
+    assert.equal(res.burned, true);
+    assert.equal(res.desktop?.ok, true);
+    assert.equal(desktopOtps.length, 0);
+
+    const calls = harness.nativeCalls.slice(beforeLen);
+    const primaryConsumeCalls = calls.filter((c) => c.host === "org.unisync.host" && c.msg.op === "consume_otp");
+    const altConsumeCalls = calls.filter((c) => c.host === "org.unisync.desktop" && c.msg.op === "consume_otp");
+    assert.equal(primaryConsumeCalls.length, 1, "failing primary host must NOT be retried on failover");
+    assert.equal(altConsumeCalls.length, 1, "alternate healthy host must receive failover retry");
+
+    // Subsequent call uses the updated cached alternate host directly
+    const beforeFollowup = harness.nativeCalls.length;
+    await harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    const followup = harness.nativeCalls.slice(beforeFollowup);
+    assert.equal(followup[0].host, "org.unisync.desktop");
+  }
+
+  // Case 2: Both hosts answer ping { ok: true }, primary returns { ok: false, error: "transport disconnected" } -> fails over to alternate host (and reverse works too!)
+  {
+    let hostFailMode = "primary";
+    const harness = createBackgroundHarness({
+      nativeHandler(host, msg) {
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "consume_otp" || msg.op === "dismiss_otp") {
+          if (hostFailMode === "primary" && host === "org.unisync.host") {
+            return { ok: false, error: "transport disconnected" };
+          }
+          if (hostFailMode === "desktop" && host === "org.unisync.desktop") {
+            return { ok: false, error: "ipc pipe closed" };
+          }
+          return { ok: true, data: { consumed: true, burned: Boolean(msg.burn), dismissed: true } };
+        }
+        return { ok: true, data: [] };
+      },
+    });
+
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    const cons = await harness.invoke({ type: "consume_otp", item_id: "desk-failover-2", burn: true });
+    assert.equal(cons.ok, true);
+    assert.equal(cons.burned, true);
+    assert.equal(cons.desktop?.ok, true);
+
+    // Reverse failover: org.unisync.desktop (now cached active host) fails dismiss_otp -> fails over back to org.unisync.host
+    hostFailMode = "desktop";
+    const beforeReverse = harness.nativeCalls.length;
+    const dism = await harness.invoke({ type: "dismiss_otp", item_id: "desk-failover-2" });
+    assert.equal(dism.ok, true);
+    assert.equal(dism.dismissed, true);
+    const reverseCalls = harness.nativeCalls.slice(beforeReverse);
+    assert.ok(
+      reverseCalls.some((c) => c.host === "org.unisync.host" && c.msg.op === "dismiss_otp"),
+      "expected reverse failover from org.unisync.desktop back to org.unisync.host",
+    );
+  }
+
+  // Case 3: Both hosts answer ping { ok: true }, BOTH fail consume_otp / dismiss_otp for a desktop OTP -> MUST NOT fabricate ok:true / burned:true / dismissed:true
+  {
+    const harness = createBackgroundHarness({
+      nativeHandler(host, msg) {
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "consume_otp") {
+          return host === "org.unisync.host"
+            ? null
+            : { ok: false, error: "desktop daemon disconnected" };
+        }
+        if (msg.op === "dismiss_otp") {
+          return null;
+        }
+        return { ok: false };
+      },
+    });
+
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    const burnFail = await harness.invoke({ type: "consume_otp", item_id: "desk-only-otp-99", burn: true });
+    assert.equal(burnFail.ok, false);
+    assert.equal(burnFail.consumed, false);
+    assert.equal(burnFail.burned, false);
+    assert.equal(burnFail.desktop?.ok, false);
+    assert.match(burnFail.error, /desktop daemon disconnected/i);
+
+    const dismissFail = await harness.invoke({ type: "dismiss_otp", item_id: "desk-only-otp-99" });
+    assert.equal(dismissFail.ok, false);
+    assert.equal(dismissFail.dismissed, false);
+    assert.equal(dismissFail.desktop, null);
+    assert.ok(typeof dismissFail.error === "string" && dismissFail.error.length > 0);
+  }
+
+  // Case 4: Local-only OTPs still burn and dismiss cleanly with ok:true when no desktop host is available
+  {
+    const harness = createBackgroundHarness({
+      nativeHandler() {
+        return null;
+      },
+    });
+    const cap1 = await harness.invoke({
+      type: "capture_otp",
+      raw_text: "Your verification code is: 824610",
+      sender: "GitHub",
+    });
+    const cap2 = await harness.invoke({
+      type: "capture_otp",
+      raw_text: "Your login code is #519204",
+      sender: "Stripe",
+    });
+    assert.ok(cap1.data?.id);
+    assert.ok(cap2.data?.id);
+
+    const localBurn = await harness.invoke({ type: "consume_otp", item_id: cap1.data.id, burn: true });
+    assert.equal(localBurn.ok, true);
+    assert.equal(localBurn.consumed, true);
+    assert.equal(localBurn.burned, true);
+    assert.equal(localBurn.desktop, null);
+
+    const localDismiss = await harness.invoke({ type: "dismiss_otp", item_id: cap2.data.id });
+    assert.equal(localDismiss.ok, true);
+    assert.equal(localDismiss.dismissed, true);
+    assert.equal(localDismiss.desktop, null);
+
+    const remaining = await harness.invoke({ type: "get_active_otps", force: true });
+    assert.equal(remaining.items.length, 0);
+  }
 });
 
 test("encrypted IndexedDB vault handles heavy incoming bursts without dropping OTPs and purges expired items on BACKGROUND_SYNC", async () => {
@@ -538,14 +1103,53 @@ test("encrypted IndexedDB vault handles heavy incoming bursts without dropping O
   assert.equal(afterPurge.items[0].id, pinTarget.id);
   assert.equal(afterPurge.items[0].pinned, true);
 
-  // False-positive rejection: text containing OTP keyword + order/currency numbers must hit prefixCtx guard and return null
-  const falsePos1 = await harness.invoke({
-    type: "capture_otp",
-    raw_text: "Your verification code note: order #998877 shipped, total $123456 in 2026.",
-    sender: "Shop",
-  });
-  assert.equal(falsePos1.ok, true);
-  assert.equal(falsePos1.data, null);
+  // Authentic prefixCtx false-positive rejections (no calendar year crutch — candidates actually hit prefixCtx guard)
+  for (const falsePosText of [
+    "verification code note: order: 998877",
+    "verification code note: order #998877",
+    "verification code note: total $123456",
+    "Your verification code note: order: 998877",
+    "Your verification code note: order #998877",
+    "Your verification code note: order: #998877",
+    "Your verification code note: total $123456",
+    "Your verification code note: total €123456",
+    "Your verification code note: invoice: 445566",
+    "Your verification code note: receipt #445566",
+    "Your verification code note: ref: 778899",
+    "Your verification code note: call +123456",
+  ]) {
+    const falsePos = await harness.invoke({
+      type: "capture_otp",
+      raw_text: falsePosText,
+      sender: "Shop",
+    });
+    assert.equal(falsePos.ok, true);
+    assert.equal(falsePos.data, null, `expected prefixCtx guard to reject: ${falsePosText}`);
+  }
+
+  // Authentic positive controls must still extract real OTPs accurately
+  const positiveCases = [
+    { raw: "Your verification code is: 998877", expected: "998877" },
+    { raw: "OTP: 482910", expected: "482910" },
+    { raw: "Your login code is #100001", expected: "100001" },
+    { raw: "G-123456", expected: "123456" },
+    { raw: "123-456", expected: "123456" },
+    { raw: "@domain.com #123456", expected: "123456", expectedDomain: "domain.com" },
+    { raw: "Your verification code note: order: 998877, code: 654321", expected: "654321" },
+  ];
+  for (const tc of positiveCases) {
+    const pos = await harness.invoke({
+      type: "capture_otp",
+      raw_text: tc.raw,
+      sender: "Auth",
+    });
+    assert.equal(pos.ok, true);
+    assert.ok(pos.data?.otp_info, `expected OTP extraction for: ${tc.raw}`);
+    assert.equal(pos.data.otp_info.normalizedCode, tc.expected, `wrong code for: ${tc.raw}`);
+    if (tc.expectedDomain) {
+      assert.equal(pos.data.otp_info.domainHint, tc.expectedDomain);
+    }
+  }
 });
 
 test("every button/control ID in popup.html and options.html is wired to a handler in JS", () => {
@@ -612,9 +1216,10 @@ test("every button/control ID in popup.html and options.html is wired to a handl
   assert.match(popupJs, /"Copy & Burn", \(\) => copy\(item, false, true\)/);
   assert.match(popupJs, /"Copy Only", \(\) => copy\(item, false, false\)/);
 
-  // Verify dismissOtp clears otpInfo from desktopItems too
+  // Verify dismissOtp clears otpInfo from desktopItems too and surfaces desktop failures honestly
   assert.match(popupJs, /desktopItems = desktopItems\.map\(/);
   assert.match(popupJs, /otpDismissed: true/);
+  assert.match(popupJs, /if \(res\?\.ok === false\)/);
 
   // Verify options.js wraps unmute_otp_domain in try/catch AND checks res?.ok === false
   assert.match(optionsJs, /try \{\s*const res = await sendRuntimeMessage\(\{ type: "unmute_otp_domain", domain \}\);/);

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { clip, fileClip } from "../src/clips";
+import { clip, fileClip, type Clip } from "../src/clips";
+import {
+  createRelaySessionRuntime,
+  formatRelayReceiveNotice,
+} from "../src/App";
 import {
   createRelaySyncController,
   openClip,
@@ -249,6 +253,920 @@ describe("RelaySyncController background tab survival & concurrency", () => {
     controller.stop();
     expect(delivered).toContain("Timer poll clip");
   });
+
+  test("Defect 4a: repeated HTTP 500s on leading/queued runExclusive uploads and failed receives NEVER strand subsequent uploads", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    const executed: string[] = [];
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async (s) => ({
+        clips: [],
+        skipped: 0,
+        nextSeq: s.afterSeq,
+        hasMore: false,
+      }),
+      onReceive: () => {},
+    });
+
+    // Enqueue 5 uploads while the leading upload is in-flight; #1, #2, #4 throw HTTP 500 while #3 and #5 succeed.
+    const u1 = controller.runExclusive(async () => {
+      executed.push("u1");
+      await firstGate;
+      throw new Error("Relay rejected the clip (HTTP 500).");
+    });
+    const u2 = controller.runExclusive(async () => {
+      executed.push("u2");
+      throw new Error("Relay rejected the clip (HTTP 500).");
+    });
+    const u3 = controller.runExclusive(async () => {
+      executed.push("u3");
+      return "ok-3";
+    });
+    const u4 = controller.runExclusive(async () => {
+      executed.push("u4");
+      throw new Error("Relay rejected the clip (HTTP 500).");
+    });
+    const u5 = controller.runExclusive(async () => {
+      executed.push("u5");
+      return "ok-5";
+    });
+
+    releaseFirst();
+
+    const settled = await Promise.allSettled([u1, u2, u3, u4, u5]);
+    expect(executed).toEqual(["u1", "u2", "u3", "u4", "u5"]);
+    expect(settled[0].status).toBe("rejected");
+    expect((settled[0] as PromiseRejectedResult).reason).toMatchObject({
+      message: expect.stringContaining("HTTP 500"),
+    });
+    expect(settled[1].status).toBe("rejected");
+    expect(settled[2]).toEqual({ status: "fulfilled", value: "ok-3" });
+    expect(settled[3].status).toBe("rejected");
+    expect(settled[4]).toEqual({ status: "fulfilled", value: "ok-5" });
+    expect(controller.isSyncing()).toBe(false);
+
+    // Also verify a leading failed receive (HTTP 500) NEVER strands queued uploads behind it.
+    let releaseFailReceive!: () => void;
+    const failReceiveGate = new Promise<void>((resolve) => {
+      releaseFailReceive = resolve;
+    });
+    const afterReceiveErrors: unknown[] = [];
+    const controller2 = createRelaySyncController({
+      session,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async () => {
+        await failReceiveGate;
+        throw new Error("Mailbox returned HTTP 500");
+      },
+      onReceive: () => {},
+      onError: (e) => afterReceiveErrors.push(e),
+    });
+
+    const failingReceive = controller2.triggerReceive({ throwOnError: true });
+    const queuedUpload = controller2.runExclusive(async () => "after-receive-500");
+    releaseFailReceive();
+
+    await expect(failingReceive).rejects.toThrow(/HTTP 500/);
+    expect(await queuedUpload).toBe("after-receive-500");
+    expect(afterReceiveErrors).toHaveLength(1);
+    expect(controller2.isSyncing()).toBe(false);
+
+    controller.stop();
+    controller2.stop();
+  });
+
+  test("Defect 4b: 8 consecutive queued uploads while hidden fairly interleave hidden-tab polling (bounded starvation)", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    const timeline: string[] = [];
+    let pollCount = 0;
+
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 500,
+      hiddenIntervalMs: 40,
+      isHidden: () => true,
+      receiveImpl: async (s) => {
+        pollCount += 1;
+        timeline.push(`poll-${pollCount}`);
+        return {
+          clips: [clip(`Hidden poll ${pollCount}`, "text", "Circle", false, "personal")],
+          skipped: 0,
+          nextSeq: s.afterSeq + 1,
+          hasMore: false,
+        };
+      },
+      onReceive: () => {},
+    });
+
+    controller.start(false);
+
+    // Enqueue 8 consecutive uploads (20ms each = ~160ms total > hiddenIntervalMs=40ms),
+    // including an HTTP 500 failure mid-burst, WITHOUT calling triggerReceive() manually.
+    const uploads = Array.from({ length: 8 }, (_, idx) => {
+      const n = idx + 1;
+      return controller.runExclusive(async () => {
+        await new Promise((r) => setTimeout(r, 22));
+        timeline.push(`upload-${n}`);
+        if (n === 3) {
+          throw new Error("Relay rejected the clip (HTTP 500).");
+        }
+        return `done-${n}`;
+      });
+    });
+
+    const results = await Promise.allSettled(uploads);
+    controller.stop();
+
+    // Every upload except #3 succeeded; #3 rejected without stranding #4..#8.
+    expect(results[2].status).toBe("rejected");
+    for (let i = 0; i < 8; i++) {
+      if (i === 2) continue;
+      expect(results[i]).toEqual({ status: "fulfilled", value: `done-${i + 1}` });
+    }
+
+    // Hidden polling MUST have interleaved multiple times BEFORE the 8th upload finished!
+    const lastUploadIdx = timeline.indexOf("upload-8");
+    const pollsBeforeLastUpload = timeline
+      .slice(0, lastUploadIdx)
+      .filter((entry) => entry.startsWith("poll-"));
+    expect(pollsBeforeLastUpload.length).toBeGreaterThanOrEqual(2);
+    expect(controller.getAfterSeq()).toBeGreaterThanOrEqual(2);
+  });
+
+  test("Defect 5: manual triggerReceive({ throwOnError: true }) during an in-flight upload awaits real ReceiveResult and surfaces HTTP 401", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    let mode: "multi-round" | "http-401" = "multi-round";
+    let round = 0;
+    const receivedIds: string[] = [];
+
+    const makeIncoming = (n: number) => ({
+      ...clip(`Manual clip ${n}`, "text", "Circle · Peer", false, "personal"),
+      id: `00000000-0000-4000-9000-${String(n).padStart(12, "0")}`,
+    });
+
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async () => {
+        if (mode === "http-401") {
+          throw new Error("Mailbox returned HTTP 401");
+        }
+        round += 1;
+        if (round === 1) {
+          return {
+            clips: [makeIncoming(1), makeIncoming(2)],
+            skipped: 0,
+            nextSeq: 2,
+            hasMore: true,
+          };
+        }
+        return {
+          clips: [makeIncoming(3)],
+          skipped: 1,
+          nextSeq: 3,
+          hasMore: false,
+        };
+      },
+      onReceive: (res) => {
+        for (const c of res.clips) receivedIds.push(c.id);
+      },
+    });
+
+    // 1. Success path: manual receive called during in-flight upload awaits and returns aggregated ReceiveResult (never undefined)
+    let releaseUpload1!: () => void;
+    const upload1 = controller.runExclusive(async () => {
+      await new Promise<void>((r) => {
+        releaseUpload1 = r;
+      });
+      return "u1-sent";
+    });
+
+    let manualSettledEarly = false;
+    const manualSuccess = controller
+      .triggerReceive({ throwOnError: true })
+      .then((res) => {
+        manualSettledEarly = true;
+        return res;
+      });
+
+    // Give microtasks a turn while upload1 is still in flight: manualSuccess MUST still be pending!
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(manualSettledEarly).toBe(false);
+    expect(controller.hasPendingCatchUp()).toBe(true);
+
+    releaseUpload1();
+    const [u1Res, recvRes] = await Promise.all([upload1, manualSuccess]);
+    expect(u1Res).toBe("u1-sent");
+    expect(recvRes).toBeDefined();
+    expect(recvRes?.clips).toHaveLength(3);
+    expect(recvRes?.skipped).toBe(1);
+    expect(recvRes?.nextSeq).toBe(3);
+    expect(recvRes?.hasMore).toBe(false);
+    expect(receivedIds).toHaveLength(3);
+
+    // 2. Auth failure path: manual receive called during in-flight upload MUST reject with HTTP 401,
+    //    while NOT failing the already-succeeded upload and NOT stranding subsequent queued uploads!
+    mode = "http-401";
+    let releaseUpload2!: () => void;
+    const upload2 = controller.runExclusive(async () => {
+      await new Promise<void>((r) => {
+        releaseUpload2 = r;
+      });
+      return "u2-sent";
+    });
+    const manual401 = controller.triggerReceive({ throwOnError: true });
+    const upload3 = controller.runExclusive(async () => "u3-sent");
+
+    releaseUpload2();
+    const [u2Res, manual401Settled, u3Res] = await Promise.all([
+      upload2,
+      manual401.then(
+        (v) => ({ ok: true as const, v }),
+        (err) => ({ ok: false as const, err }),
+      ),
+      upload3,
+    ]);
+
+    expect(u2Res).toBe("u2-sent");
+    expect(u3Res).toBe("u3-sent");
+    expect(manual401Settled.ok).toBe(false);
+    if (!manual401Settled.ok) {
+      expect(String(manual401Settled.err)).toContain("HTTP 401");
+    }
+
+    // 3. stop() cleanly unblocks any pending manual receive and queued upload with undefined (never hangs)
+    let releaseUpload4!: () => void;
+    const upload4 = controller.runExclusive(async () => {
+      await new Promise<void>((r) => {
+        releaseUpload4 = r;
+      });
+      return "u4-sent";
+    });
+    const pendingManualOnStop = controller.triggerReceive({ throwOnError: true });
+    const pendingUploadOnStop = controller.runExclusive(async () => "u5-never");
+
+    controller.stop();
+    expect(await pendingManualOnStop).toBeUndefined();
+    expect(await pendingUploadOnStop).toBeUndefined();
+    releaseUpload4();
+    await upload4;
+  });
+
+  test("Defect 5b: manual triggerReceive({ throwOnError: true }) during an in-flight background receive awaits follow-up ReceiveResult and surfaces HTTP 401", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    let call = 0;
+    let releaseBg1!: () => void;
+    let releaseBg2!: () => void;
+    const makeIncoming = (n: number) => ({
+      ...clip(`Receive clip ${n}`, "text", "Circle · Peer", false, "personal"),
+      id: `00000000-0000-4000-b000-${String(n).padStart(12, "0")}`,
+    });
+
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async (s): Promise<ReceiveResult> => {
+        call += 1;
+        if (call === 1) {
+          // Background receive #1 (gated)
+          await new Promise<void>((r) => {
+            releaseBg1 = r;
+          });
+          return {
+            clips: [makeIncoming(1)],
+            skipped: 0,
+            nextSeq: 1,
+            hasMore: false,
+          };
+        }
+        if (call === 2) {
+          // Follow-up manual sweep round 1 (2 clips, hasMore: true)
+          return {
+            clips: [makeIncoming(2), makeIncoming(3)],
+            skipped: 0,
+            nextSeq: 3,
+            hasMore: true,
+          };
+        }
+        if (call === 3) {
+          // Follow-up manual sweep round 2 (1 clip, hasMore: false -> 3 total!)
+          return {
+            clips: [makeIncoming(4)],
+            skipped: 0,
+            nextSeq: 4,
+            hasMore: false,
+          };
+        }
+        if (call === 4) {
+          // Background receive #2 (gated)
+          await new Promise<void>((r) => {
+            releaseBg2 = r;
+          });
+          return {
+            clips: [],
+            skipped: 0,
+            nextSeq: s.afterSeq,
+            hasMore: false,
+          };
+        }
+        // Follow-up manual sweep hits HTTP 401
+        throw new Error("Mailbox returned HTTP 401");
+      },
+      onReceive: () => {},
+    });
+
+    // 1. Success path: manual receive invoked while background receive is in-flight
+    const bg1 = controller.triggerReceive();
+    let settledEarly = false;
+    const manual1 = controller
+      .triggerReceive({ throwOnError: true })
+      .then((res) => {
+        settledEarly = true;
+        return res;
+      });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settledEarly).toBe(false);
+
+    releaseBg1();
+    const [bg1Res, manual1Res] = await Promise.all([bg1, manual1]);
+    expect(bg1Res?.clips).toHaveLength(1);
+    expect(bg1Res?.nextSeq).toBe(1);
+    expect(manual1Res).toBeDefined();
+    expect(manual1Res?.clips).toHaveLength(3);
+    expect(manual1Res?.nextSeq).toBe(4);
+    expect(manual1Res?.hasMore).toBe(false);
+    expect(controller.getAfterSeq()).toBe(4);
+
+    // 2. Auth failure path: manual receive invoked while background receive is in-flight surfaces HTTP 401
+    const bg2 = controller.triggerReceive();
+    const manual401 = controller.triggerReceive({ throwOnError: true });
+    releaseBg2();
+
+    const [bg2Res, manual401Settled] = await Promise.all([
+      bg2,
+      manual401.then(
+        (v) => ({ ok: true as const, v }),
+        (err) => ({ ok: false as const, err }),
+      ),
+    ]);
+    expect(bg2Res?.nextSeq).toBe(4);
+    expect(manual401Settled.ok).toBe(false);
+    if (!manual401Settled.ok) {
+      expect(String(manual401Settled.err)).toContain("HTTP 401");
+    }
+
+    controller.stop();
+  });
+
+  test("onSyncingChange(false) re-entrant runExclusive does not clobber inFlight or schedule a redundant poll timer", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    let pollCalls = 0;
+    let releaseReentrant!: () => void;
+    let reentrantPromise: Promise<string | undefined> | undefined;
+    let triggeredOnce = false;
+
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 25,
+      hiddenIntervalMs: 25,
+      receiveImpl: async (s) => {
+        pollCalls += 1;
+        return { clips: [], skipped: 0, nextSeq: s.afterSeq, hasMore: false };
+      },
+      onReceive: () => {},
+      onSyncingChange: (next) => {
+        if (!next && !triggeredOnce) {
+          triggeredOnce = true;
+          reentrantPromise = controller.runExclusive(async () => {
+            await new Promise<void>((r) => {
+              releaseReentrant = r;
+            });
+            return "reentrant-ok";
+          });
+        }
+      },
+    });
+
+    await controller.triggerReceive();
+    expect(pollCalls).toBe(1);
+    expect(controller.isSyncing()).toBe(true);
+    // Wait longer than visibleIntervalMs while re-entrant upload is in-flight: no stray timer should fire concurrently
+    await new Promise((r) => setTimeout(r, 45));
+    expect(pollCalls).toBe(1);
+    releaseReentrant();
+    expect(await reentrantPromise).toBe("reentrant-ok");
+    controller.stop();
+  });
+});
+
+describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-transfer guard", () => {
+  function createMockWorkspace(initialClips: Clip[] = []) {
+    let vaultClips = [...initialClips];
+    let txQueue = Promise.resolve();
+    let sessionState: Session | undefined;
+    let syncingState = false;
+    const notices: string[] = [];
+    const savedBatches: Clip[][] = [];
+    const updatedCalls: Array<{ id: string; fields: Partial<Clip> }> = [];
+    const clockBumps: number[] = [];
+
+    const transaction = (work: (latest: Clip[]) => Promise<Clip[] | void>) => {
+      const next = txQueue.then(async () => {
+        const result = await work([...vaultClips]);
+        if (result) vaultClips = result;
+      });
+      txQueue = next.catch(() => {});
+      return next;
+    };
+
+    const saveClips = async (items: Clip[]) => {
+      savedBatches.push(items);
+    };
+
+    const updateClip = (item: Clip, fields: Partial<Clip>) => {
+      updatedCalls.push({ id: item.id, fields });
+      vaultClips = vaultClips.map((c) =>
+        c.id === item.id ? { ...c, ...fields } : c,
+      );
+    };
+
+    return {
+      getVaultClips: () => vaultClips,
+      getSession: () => sessionState,
+      getSyncing: () => syncingState,
+      notices,
+      savedBatches,
+      updatedCalls,
+      clockBumps,
+      deps: {
+        transaction,
+        saveClips,
+        updateClip,
+        notify: (msg: string) => notices.push(msg),
+        onSessionChange: (
+          next:
+            | Session
+            | undefined
+            | ((prev: Session | undefined) => Session | undefined),
+        ) => {
+          sessionState =
+            typeof next === "function" ? next(sessionState) : next;
+        },
+        onSyncingChange: (next: boolean) => {
+          syncingState = next;
+        },
+        onClockBump: (nowMs: number) => {
+          clockBumps.push(nowMs);
+        },
+      },
+    };
+  }
+
+  test("aggregates multi-round catch-up (2 + 1 = 3 clips) into a single toast across background sweeps and manual transfers", async () => {
+    expect(formatRelayReceiveNotice({ added: 3, updated: 0, skipped: 0 })).toBe(
+      "3 new clips received",
+    );
+    expect(formatRelayReceiveNotice({ added: 0, updated: 0, skipped: 0 })).toBe(
+      "0 new clips received",
+    );
+    expect(formatRelayReceiveNotice({ added: 2, updated: 1, skipped: 2 })).toBe(
+      "2 new clips received · 1 updated · 2 unreadable or unsupported envelopes",
+    );
+
+    const session = await makeSession({ afterSeq: 0 });
+    const existing = {
+      ...clip("Existing clip", "text", "Circle", false, "personal"),
+      id: "00000000-0000-4000-8000-000000000099",
+      created: 1_000,
+      updated: 1_000,
+    };
+    const ws = createMockWorkspace([existing]);
+
+    let call = 0;
+    const makeClip = (n: number) => ({
+      ...clip(`Clip ${n}`, "text", "Circle · Peer", false, "personal"),
+      id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+    });
+
+    const runtime = createRelaySessionRuntime({
+      ...ws.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async (s): Promise<ReceiveResult> => {
+        call += 1;
+        if (call === 1) {
+          // Background sweep round 1: 2 new clips, hasMore: true
+          return {
+            clips: [makeClip(1), makeClip(2)],
+            skipped: 0,
+            nextSeq: 2,
+            hasMore: true,
+          };
+        }
+        if (call === 2) {
+          // Background sweep round 2: 1 new clip, hasMore: false -> total 3!
+          return {
+            clips: [makeClip(3)],
+            skipped: 0,
+            nextSeq: 3,
+            hasMore: false,
+          };
+        }
+        if (call === 3) {
+          // Quiet background poll: 0 clips, 0 skipped -> must NOT notify
+          return { clips: [], skipped: 0, nextSeq: s.afterSeq, hasMore: false };
+        }
+        if (call === 4) {
+          // Manual receive: 0 clips -> must notify "0 new clips received"
+          return { clips: [], skipped: 0, nextSeq: s.afterSeq, hasMore: false };
+        }
+        if (call === 5) {
+          // Manual multi-round receive round 1: 2 new + 1 skipped, hasMore: true
+          return {
+            clips: [makeClip(4), makeClip(5)],
+            skipped: 1,
+            nextSeq: 5,
+            hasMore: true,
+          };
+        }
+        // Manual multi-round receive round 2: 1 updated existing + 1 skipped, hasMore: false
+        return {
+          clips: [{ ...existing, updated: 5_000, pinned: true }],
+          skipped: 1,
+          nextSeq: 6,
+          hasMore: false,
+        };
+      },
+    });
+
+    runtime.connect(session);
+    const cleanup = runtime.startSync(false);
+    const controller = runtime.getController()!;
+
+    // 1. Background 2-round catch-up (2 + 1 = 3 clips) emits ONE toast: "3 new clips received" (NOT "1 new clip received")
+    await controller.triggerReceive();
+    expect(ws.notices).toEqual(["3 new clips received"]);
+    expect(ws.getVaultClips()).toHaveLength(4);
+    expect(ws.getSession()?.afterSeq).toBe(3);
+
+    // 2. Quiet background empty poll stays silent
+    await controller.triggerReceive();
+    expect(ws.notices).toEqual(["3 new clips received"]);
+
+    // 3. Manual receive with 0 new clips emits "0 new clips received"
+    await runtime.transfer();
+    expect(ws.notices).toEqual(["3 new clips received", "0 new clips received"]);
+
+    // 4. Manual 2-round catch-up aggregates added + updated + skipped across rounds with NO duplicate toast
+    await runtime.transfer();
+    expect(ws.notices).toEqual([
+      "3 new clips received",
+      "0 new clips received",
+      "2 new clips received · 1 updated · 2 unreadable or unsupported envelopes",
+    ]);
+    expect(ws.getSession()?.afterSeq).toBe(6);
+
+    cleanup();
+  });
+
+  test("partial failure mid-sweep persists Round 1 clips, advances afterSeq, reports background partial count, and surfaces manual HTTP 500", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    const ws = createMockWorkspace([]);
+    let call = 0;
+    const makeClip = (n: number) => ({
+      ...clip(`Partial clip ${n}`, "text", "Circle · Peer", false, "personal"),
+      id: `00000000-0000-4000-c000-${String(n).padStart(12, "0")}`,
+    });
+
+    const runtime = createRelaySessionRuntime({
+      ...ws.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async (): Promise<ReceiveResult> => {
+        call += 1;
+        if (call === 1) {
+          // Background sweep Round 1: 2 clips, hasMore: true
+          return {
+            clips: [makeClip(1), makeClip(2)],
+            skipped: 0,
+            nextSeq: 2,
+            hasMore: true,
+          };
+        }
+        if (call === 2) {
+          // Background sweep Round 2: HTTP 500
+          throw new Error("Mailbox returned HTTP 500");
+        }
+        if (call === 3) {
+          // Manual transfer() Round 1: 2 clips, hasMore: true
+          return {
+            clips: [makeClip(3), makeClip(4)],
+            skipped: 0,
+            nextSeq: 4,
+            hasMore: true,
+          };
+        }
+        // Manual transfer() Round 2: HTTP 500
+        throw new Error("Mailbox returned HTTP 500");
+      },
+    });
+
+    runtime.connect(session);
+    const cleanup = runtime.startSync(false);
+    const controller = runtime.getController()!;
+
+    // 1. Background catch-up partial failure: Round 1 persisted, afterSeq advanced to 2, toast reports "2 new clips received"
+    await controller.triggerReceive();
+    expect(ws.getVaultClips()).toHaveLength(2);
+    expect(ws.getSession()?.afterSeq).toBe(2);
+    expect(controller.getAfterSeq()).toBe(2);
+    expect(ws.notices).toEqual(["2 new clips received"]);
+
+    // 2. Manual transfer() partial failure: Round 1 persisted, afterSeq advanced to 4, surfaces HTTP 500 error toast (no competing success toast)
+    await runtime.transfer();
+    expect(ws.getVaultClips()).toHaveLength(4);
+    expect(ws.getSession()?.afterSeq).toBe(4);
+    expect(controller.getAfterSeq()).toBe(4);
+    expect(ws.notices).toEqual([
+      "2 new clips received",
+      "Error: Mailbox returned HTTP 500",
+    ]);
+
+    cleanup();
+  });
+
+  test("late-settling upload & receive completions (success OR rejection) after relay inactivity lock NEVER overwrite lock toast or mutate state", async () => {
+    const lockMsg = "Relay locked after 15 minutes of inactivity.";
+    const session = await makeSession({ afterSeq: 0 });
+    const itemA = clip("Upload A", "text", "Web", false, "personal");
+    const itemB = clip("Upload B", "text", "Web", false, "personal");
+
+    // 1. Late-settling upload SUCCESS after inactivity lock
+    let resolveUploadA!: () => void;
+    const ws1 = createMockWorkspace([itemA]);
+    const rt1 = createRelaySessionRuntime({
+      ...ws1.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      sendImpl: async () => {
+        await new Promise<void>((r) => {
+          resolveUploadA = r;
+        });
+      },
+      receiveImpl: async (s) => ({
+        clips: [],
+        skipped: 0,
+        nextSeq: s.afterSeq,
+        hasMore: false,
+      }),
+    });
+    rt1.connect(session);
+    const stop1 = rt1.startSync(false);
+
+    const uploadAPromise = rt1.transfer(itemA);
+    // Lock due to 15-min inactivity while send() is still in flight
+    rt1.lock(lockMsg);
+    expect(ws1.notices).toEqual([lockMsg]);
+    expect(rt1.getSession()).toBeUndefined();
+    expect(ws1.getSession()).toBeUndefined();
+
+    // Late upload resolves AFTER lock -> MUST NOT overwrite lock toast or mark clip synced!
+    resolveUploadA();
+    await uploadAPromise;
+    expect(ws1.notices).toEqual([lockMsg]);
+    expect(ws1.updatedCalls).toHaveLength(0);
+    stop1();
+
+    // 2. Late-settling upload REJECTION (HTTP 500) after inactivity lock
+    let rejectUploadB!: (err: unknown) => void;
+    const ws2 = createMockWorkspace([itemB]);
+    const rt2 = createRelaySessionRuntime({
+      ...ws2.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      sendImpl: async () => {
+        await new Promise<void>((_r, reject) => {
+          rejectUploadB = reject;
+        });
+      },
+      receiveImpl: async (s) => ({
+        clips: [],
+        skipped: 0,
+        nextSeq: s.afterSeq,
+        hasMore: false,
+      }),
+    });
+    rt2.connect(session);
+    const stop2 = rt2.startSync(false);
+
+    const uploadBPromise = rt2.transfer(itemB);
+    rt2.lock(lockMsg);
+    rejectUploadB(new Error("Relay rejected the clip (HTTP 500)."));
+    await uploadBPromise;
+    expect(ws2.notices).toEqual([lockMsg]);
+    expect(ws2.updatedCalls).toHaveLength(0);
+    stop2();
+
+    // 3. Late-settling receive SUCCESS and REJECTION (HTTP 401) after inactivity lock
+    let resolveReceive!: (res: ReceiveResult) => void;
+    let rejectReceive!: (err: unknown) => void;
+    let receiveMode: "resolve" | "reject" = "resolve";
+    const ws3 = createMockWorkspace([]);
+    const rt3 = createRelaySessionRuntime({
+      ...ws3.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async () => {
+        if (receiveMode === "resolve") {
+          return new Promise<ReceiveResult>((r) => {
+            resolveReceive = r;
+          });
+        }
+        return new Promise<ReceiveResult>((_r, reject) => {
+          rejectReceive = reject;
+        });
+      },
+    });
+    rt3.connect(session);
+    const stop3a = rt3.startSync(false);
+
+    const recvOkPromise = rt3.transfer();
+    rt3.lock(lockMsg);
+    resolveReceive({
+      clips: [clip("Late incoming clip", "text", "Circle", false, "personal")],
+      skipped: 0,
+      nextSeq: 10,
+      hasMore: false,
+    });
+    await recvOkPromise;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws3.notices).toEqual([lockMsg]);
+    expect(ws3.getVaultClips()).toHaveLength(0);
+    expect(ws3.savedBatches).toHaveLength(0);
+    expect(ws3.getSession()).toBeUndefined();
+    stop3a();
+
+    // Now test late receive REJECTION after lock
+    receiveMode = "reject";
+    ws3.notices.length = 0;
+    rt3.connect(session);
+    const stop3b = rt3.startSync(false);
+    const recvErrPromise = rt3.transfer();
+    rt3.lock(lockMsg);
+    rejectReceive(new Error("Mailbox returned HTTP 401"));
+    await recvErrPromise;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws3.notices).toEqual([lockMsg]);
+    stop3b();
+
+    // 4. Lock + reconnect to the SAME relay while a pre-lock upload settles late (generation guard)
+    let resolveStaleUpload!: () => void;
+    const ws4 = createMockWorkspace([itemA]);
+    const rt4 = createRelaySessionRuntime({
+      ...ws4.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      sendImpl: async () => {
+        await new Promise<void>((r) => {
+          resolveStaleUpload = r;
+        });
+      },
+      receiveImpl: async (s) => ({
+        clips: [],
+        skipped: 0,
+        nextSeq: s.afterSeq,
+        hasMore: false,
+      }),
+    });
+    rt4.connect(session);
+    const stop4a = rt4.startSync(false);
+    const staleUpload = rt4.transfer(itemA);
+    rt4.lock(lockMsg);
+    rt4.connect(session);
+    const stop4b = rt4.startSync(false);
+    resolveStaleUpload();
+    await staleUpload;
+    expect(ws4.notices).toEqual([lockMsg]);
+    expect(ws4.updatedCalls).toHaveLength(0);
+    stop4a();
+    stop4b();
+
+    // 5. Lock occurring MID-transaction during receive ingestion MUST abort saveClips & toast
+    let releaseTxGate!: () => void;
+    const txGate = new Promise<void>((r) => {
+      releaseTxGate = r;
+    });
+    const ws5 = createMockWorkspace([]);
+    const rt5 = createRelaySessionRuntime({
+      ...ws5.deps,
+      transaction: async (work) => {
+        await txGate;
+        await ws5.deps.transaction(work);
+      },
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async () => ({
+        clips: [clip("Mid-tx clip", "text", "Circle", false, "personal")],
+        skipped: 0,
+        nextSeq: 20,
+        hasMore: false,
+      }),
+    });
+    rt5.connect(session);
+    const stop5 = rt5.startSync(false);
+    const midTxRecv = rt5.transfer();
+    await new Promise((r) => setTimeout(r, 10));
+    rt5.lock(lockMsg);
+    releaseTxGate();
+    await midTxRecv;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws5.notices).toEqual([lockMsg]);
+    expect(ws5.savedBatches).toHaveLength(0);
+    expect(ws5.getVaultClips()).toHaveLength(0);
+    stop5();
+  });
+
+  test("integrated Defect 5 + 6: manual transfer() receive during in-flight upload aggregates 2+1=3 clips AND surfaces HTTP 401 toast", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    const uploadItem = clip("Outgoing clip", "text", "Web", false, "personal");
+    const ws = createMockWorkspace([uploadItem]);
+
+    let releaseUpload!: () => void;
+    let mode: "multi-round" | "http-401" = "multi-round";
+    let round = 0;
+    const makeIncoming = (n: number) => ({
+      ...clip(`Peer clip ${n}`, "text", "Circle · Peer", false, "personal"),
+      id: `00000000-0000-4000-a000-${String(n).padStart(12, "0")}`,
+    });
+
+    const rt = createRelaySessionRuntime({
+      ...ws.deps,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      sendImpl: async () => {
+        await new Promise<void>((r) => {
+          releaseUpload = r;
+        });
+      },
+      receiveImpl: async () => {
+        if (mode === "http-401") {
+          throw new Error("Mailbox returned HTTP 401");
+        }
+        round += 1;
+        if (round === 1) {
+          return {
+            clips: [makeIncoming(1), makeIncoming(2)],
+            skipped: 0,
+            nextSeq: 2,
+            hasMore: true,
+          };
+        }
+        return {
+          clips: [makeIncoming(3)],
+          skipped: 0,
+          nextSeq: 3,
+          hasMore: false,
+        };
+      },
+    });
+
+    rt.connect(session);
+    const stop = rt.startSync(false);
+
+    // Trigger manual receive while upload is in-flight -> upload succeeds, then 2+1=3 clips toast ONCE
+    const pUp1 = rt.transfer(uploadItem);
+    const pRecv1 = rt.transfer();
+    releaseUpload();
+    await Promise.all([pUp1, pRecv1]);
+    expect(ws.notices).toEqual(["Sent · Encrypted", "3 new clips received"]);
+
+    // Trigger manual receive while upload is in-flight when receive hits HTTP 401 -> real 401 toast surfaced!
+    mode = "http-401";
+    ws.notices.length = 0;
+    const pUp2 = rt.transfer(uploadItem);
+    const pRecv2 = rt.transfer();
+    releaseUpload();
+    await Promise.all([pUp2, pRecv2]);
+    expect(ws.notices).toEqual([
+      "Sent · Encrypted",
+      "Error: Mailbox returned HTTP 401",
+    ]);
+
+    stop();
+  });
 });
 
 describe("Binary attachment encrypted round-trip", () => {
@@ -350,6 +1268,8 @@ describe("Web Companion button & action audit", () => {
     expect(appSrc).toContain("createRelaySyncController");
     expect(appSrc).toContain("sameRelaySession");
     expect(appSrc).toContain("runExclusive");
+    expect(appSrc).toContain('lockRelay("Relay locked after 15 minutes of inactivity.")');
+    expect(appSrc).toContain("onReceiveSweepComplete");
     expect(relayPanelSrc).toContain("session.afterSeq");
   });
 });

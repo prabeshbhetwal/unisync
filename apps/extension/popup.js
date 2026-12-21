@@ -494,14 +494,18 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
       typeof forceBurn === "boolean" ? forceBurn : Boolean(otpSettings.burnAfterPaste);
     await navigator.clipboard.writeText(code);
     cursor = item.id;
+    let burnFailed = false;
     try {
       const res = await sendRuntimeMessage({
         type: "consume_otp",
         item_id: item.id,
         burn: shouldBurn,
+        fromDesktop: Boolean(item.fromDesktop),
       });
       if (res?.items) localItems = res.items;
-      if (shouldBurn) {
+      if (res?.ok === false) {
+        burnFailed = shouldBurn;
+      } else if (shouldBurn) {
         desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
         desktopItems = desktopItems.filter((o) => o.id !== item.id);
         if (expandedId === item.id) expandedId = "";
@@ -509,9 +513,16 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
       rebuildAllItems();
       render();
     } catch {
+      burnFailed = shouldBurn;
       /* Clipboard write succeeded */
     }
-    toast(shouldBurn ? "Code copied & burned" : "Verification code copied");
+    toast(
+      burnFailed
+        ? "Code copied (desktop burn failed)"
+        : shouldBurn
+          ? "Code copied & burned"
+          : "Verification code copied",
+    );
     setTimeout(() => window.close(), 220);
     return;
   }
@@ -564,8 +575,14 @@ async function burnOtp(item) {
     type: "consume_otp",
     item_id: item.id,
     burn: true,
+    fromDesktop: Boolean(item.fromDesktop),
   });
   if (res?.items) localItems = res.items;
+  if (res?.ok === false) {
+    rebuildAllItems();
+    render();
+    throw Error(res.error || "Could not burn verification code on desktop.");
+  }
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
   desktopItems = desktopItems.filter((o) => o.id !== item.id);
   revealedOtpIds.delete(item.id);
@@ -581,8 +598,14 @@ async function dismissOtp(item) {
     type: "dismiss_otp",
     item_id: item.id,
     suppress_sender: false,
+    fromDesktop: Boolean(item.fromDesktop),
   });
   if (res?.items) localItems = res.items;
+  if (res?.ok === false) {
+    rebuildAllItems();
+    render();
+    throw Error(res.error || "Could not dismiss verification code on desktop.");
+  }
   desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
   desktopItems = desktopItems.map((entry) =>
     entry.id === item.id
