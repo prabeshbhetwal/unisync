@@ -20,25 +20,34 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{info, warn};
 use unisync_core::{
     classify_smart_lens, detect_entities, now_unix_ms, resolve_capture_space, CaptureContext,
-    ClipboardProbe, OtpCaptureInput, OtpConfig, SearchFilter, ShelfSearchFilter, TeamCircleRecord,
-    TeamInboxItemRow, UniSyncEngine,
+    ClipboardProbe, EngineEvent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
+    ReliableEventStream, ShelfSearchFilter, TeamCircleRecord, TeamInboxItemRow, TransferStatus,
+    UniSyncEngine,
 };
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
 };
 use unisync_protocol::{
-    DeviceId, DeviceProfile, HlcTimestamp, PairingMode, PasteMutation, PasteRecord, PasteType,
-    SmartLens, SpaceId, TeamCircleId, TeamRole,
+    DeviceId, DeviceProfile, PairingMode, PasteRecord, PasteType, SmartLens, SpaceId, TeamCircleId,
+    TeamRole,
 };
 use uuid::Uuid;
 
 /// Hard cap on a single incoming IPC request line (8 MiB).
 const MAX_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// Hard cap on a single IPC response line read by clients (32 MiB).
+const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum time allowed for an IPC client to send its request line.
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed for the daemon to flush an IPC response to a local client.
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time a CLI client waits to connect to the local owner IPC port.
+const IPC_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time a CLI client waits for a response from the local owner IPC server.
+const IPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum concurrent local IPC connections served simultaneously.
 const MAX_IPC_CONNECTIONS: usize = 64;
 
@@ -80,7 +89,7 @@ impl OverlayTrigger {
 /// Callback registered by the desktop UI owner to handle sub-5ms local overlay IPC triggers.
 pub type OverlayHandler = Arc<dyn Fn(OverlayTrigger) -> Result<(), String> + Send + Sync>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     Status,
     History {
@@ -294,7 +303,19 @@ async fn write_ipc_resp(
 ) -> io::Result<()> {
     let mut json = serde_json::to_string(&resp).unwrap_or_default();
     json.push('\n');
-    w.write_all(json.as_bytes()).await
+    match tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        w.write_all(json.as_bytes()).await?;
+        w.flush().await?;
+        w.shutdown().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "IPC response write timed out",
+        )),
+    }
 }
 
 fn is_hydratable_text_rep(rep_type: PasteType) -> bool {
@@ -478,29 +499,6 @@ fn parse_space_filter(raw: Option<&str>) -> Result<Option<SpaceId>, String> {
     }
 }
 
-fn apply_space_assignment(
-    engine: &Arc<UniSyncEngine>,
-    item_id: Uuid,
-    updated_hlc: HlcTimestamp,
-    space_id: SpaceId,
-) -> Result<bool, String> {
-    let clock = engine
-        .storage()
-        .restored_clock(engine.device_id())
-        .map_err(|e| e.to_string())?;
-    let _ = clock.observe(updated_hlc);
-    let hlc = clock.tick();
-    let mutation = PasteMutation::SetSpace {
-        item_id,
-        space_id,
-        hlc,
-    };
-    engine
-        .storage()
-        .apply_mutation(&mutation, false)
-        .map_err(|e| e.to_string())
-}
-
 fn team_role_str(role: TeamRole) -> &'static str {
     match role {
         TeamRole::Host => "host",
@@ -624,9 +622,17 @@ async fn dispatch_ipc(
                 limit,
                 ..Default::default()
             };
-            match engine.storage().search_items_extended(&filter) {
-                Ok(items) => ok_json(serde_json::Value::Array(ipc_items_with_spaces(&engine, &items))),
-                Err(e) => err_resp(e.to_string()),
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.search_extended(&filter)
+                    .map(|items| ipc_items_with_spaces(&eng, &items))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(items)) => ok_json(serde_json::Value::Array(items)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal history task error: {e}")),
             }
         }
         IpcRequest::CopyText {
@@ -635,9 +641,15 @@ async fn dispatch_ipc(
             tab_domain,
             space,
         } => {
+            let spaces_state = engine.get_spaces_state();
+            let focus_lock = if spaces_state.enabled && spaces_state.work_safe {
+                Some(SpaceId::Work)
+            } else {
+                space
+            };
             let rules = engine.storage().list_space_routing_rules().unwrap_or_default();
             let capture_ctx = CaptureContext {
-                focus_lock: space,
+                focus_lock,
                 device_role: engine.local_profile().space_role(),
                 browser_profile: browser_profile_hint
                     .as_deref()
@@ -654,7 +666,7 @@ async fn dispatch_ipc(
             };
             let decision = resolve_capture_space(&capture_ctx, &rules);
             match engine
-                .capture_local_text(
+                .capture_local_text_in_space(
                     text,
                     None,
                     None,
@@ -662,25 +674,18 @@ async fn dispatch_ipc(
                         source_app_name: Some("unisync-cli".into()),
                         ..Default::default()
                     },
+                    decision.space,
                 )
                 .await
             {
                 Ok(Some(rec)) => {
-                    let current_space = engine
+                    let resolved_space = engine
                         .storage()
                         .get_item_space(rec.id)
                         .ok()
                         .flatten()
                         .map(|(s, _)| s)
-                        .unwrap_or_default();
-                    let resolved_space = if current_space != decision.space {
-                        match apply_space_assignment(&engine, rec.id, rec.updated_hlc, decision.space) {
-                            Ok(_) => decision.space,
-                            Err(e) => return err_resp(format!("failed assigning item space: {e}")),
-                        }
-                    } else {
-                        current_space
-                    };
+                        .unwrap_or(decision.space);
                     ok_json(serde_json::json!({
                         "id": rec.id.to_string(),
                         "type": format!("{:?}", rec.primary_type),
@@ -807,24 +812,39 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::GetPaste { id } => {
-            let rec_opt = if let Some(id_str) = id {
-                match Uuid::parse_str(&id_str) {
-                    Ok(u) => engine
+            let parsed_id = match id {
+                Some(id_str) => match Uuid::parse_str(&id_str) {
+                    Ok(u) => Some(u),
+                    Err(e) => return err_resp(e.to_string()),
+                },
+                None => None,
+            };
+            let eng = engine.clone();
+            let rec_opt = match tokio::task::spawn_blocking(move || {
+                if let Some(u) = parsed_id {
+                    let rec = eng
                         .storage()
                         .get_item(u)
                         .ok()
                         .flatten()
-                        .filter(|r| !r.is_deleted),
-                    Err(e) => return err_resp(e.to_string()),
-                }
-            } else {
-                engine
-                    .search(&SearchFilter {
+                        .filter(|r| !r.is_deleted);
+                    match rec {
+                        Some(r) if eng.item_in_active_space(r.id).unwrap_or(false) => Some(r),
+                        _ => None,
+                    }
+                } else {
+                    eng.search_extended(&ShelfSearchFilter {
                         limit: 1,
                         ..Default::default()
                     })
                     .ok()
                     .and_then(|mut v| v.pop())
+                }
+            })
+            .await
+            {
+                Ok(opt) => opt,
+                Err(e) => return err_resp(format!("internal paste lookup error: {e}")),
             };
             match rec_opt {
                 Some(mut r) => {
@@ -951,10 +971,20 @@ async fn dispatch_ipc(
             },
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::ActiveOtps => match engine.list_active_otps() {
-            Ok(items) => ok_json(serde_json::Value::Array(ipc_items_with_spaces(&engine, &items))),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::ActiveOtps => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.list_active_otps()
+                    .map(|items| ipc_items_with_spaces(&eng, &items))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(items)) => ok_json(serde_json::Value::Array(items)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal otp list error: {e}")),
+            }
+        }
         IpcRequest::CaptureOtp { input } => match engine.capture_otp(input).await {
             Ok(Some(rec)) => {
                 let (space, is_bridged) = engine
@@ -993,10 +1023,18 @@ async fn dispatch_ipc(
             Ok(saved) => ok_json(serde_json::to_value(saved).unwrap_or_default()),
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::SmartLensCounts => match engine.smart_lens_counts() {
-            Ok(counts) => ok_json(serde_json::to_value(counts).unwrap_or_default()),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::SmartLensCounts => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.smart_lens_counts().map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(counts)) => ok_json(serde_json::to_value(counts).unwrap_or_default()),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal smart lens count error: {e}")),
+            }
+        }
         IpcRequest::PairShowPin { ttl } => {
             match engine.start_pairing_acceptor(PairingMode::Pin6, ttl) {
                 Ok(o) => ok_json(serde_json::json!({
@@ -1049,20 +1087,36 @@ async fn dispatch_ipc(
             },
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::ExportBackup { path, passphrase } => match engine.export_backup(&passphrase) {
-            Ok(bytes) => match std::fs::write(&path, &bytes) {
-                Ok(()) => ok_json(serde_json::json!({ "path": path, "bytes": bytes.len() })),
-                Err(e) => err_resp(e.to_string()),
-            },
-            Err(e) => err_resp(e.to_string()),
-        },
-        IpcRequest::ImportBackup { path, passphrase } => match std::fs::read(&path) {
-            Ok(bytes) => match engine.import_backup(&bytes, &passphrase) {
-                Ok(count) => ok_json(serde_json::json!({ "imported": count })),
-                Err(e) => err_resp(e.to_string()),
-            },
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::ExportBackup { path, passphrase } => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let bytes = eng.export_backup(&passphrase).map_err(|e| e.to_string())?;
+                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                Ok::<_, String>(serde_json::json!({ "path": path, "bytes": bytes.len() }))
+            })
+            .await
+            {
+                Ok(Ok(val)) => ok_json(val),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal backup export error: {e}")),
+            }
+        }
+        IpcRequest::ImportBackup { path, passphrase } => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let count = eng
+                    .import_backup(&bytes, &passphrase)
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(serde_json::json!({ "imported": count }))
+            })
+            .await
+            {
+                Ok(Ok(val)) => ok_json(val),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal backup import error: {e}")),
+            }
+        }
         IpcRequest::SendFiles { peer, paths, note } => {
             let target_id = DeviceId::from_hex(peer.trim()).ok().or_else(|| {
                 let want = peer.trim().to_ascii_lowercase();
@@ -1141,45 +1195,63 @@ async fn dispatch_ipc(
                 ),
             }
         }
-        IpcRequest::ListSpaceRules => match engine.storage().list_space_routing_rules() {
-            Ok(rules) => ok_json(serde_json::to_value(rules).unwrap_or_default()),
-            Err(e) => err_resp(e.to_string()),
-        },
+        IpcRequest::ListSpaceRules => {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                eng.storage()
+                    .list_space_routing_rules()
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(rules)) => ok_json(serde_json::to_value(rules).unwrap_or_default()),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal space rules error: {e}")),
+            }
+        }
         IpcRequest::SetItemSpace { item_id, space } => match Uuid::parse_str(item_id.trim()) {
             Ok(id) => {
-                let rec = match engine.storage().get_item(id) {
-                    Ok(Some(rec)) if !rec.is_deleted => rec,
+                match engine.storage().get_item(id) {
+                    Ok(Some(rec)) if !rec.is_deleted => {}
                     Ok(_) => return err_resp("item not found"),
                     Err(e) => return err_resp(e.to_string()),
                 };
-                match apply_space_assignment(&engine, id, rec.updated_hlc, space) {
+                match engine.set_clip_space(id, space).await {
                     Ok(changed) => ok_json(serde_json::json!({
                         "item_id": id.to_string(),
                         "space": space.as_str(),
                         "changed": changed,
                     })),
-                    Err(e) => err_resp(e),
+                    Err(e) => err_resp(e.to_string()),
                 }
             }
             Err(e) => err_resp(format!("invalid item UUID: {e}")),
         },
         IpcRequest::TeamList { include_inactive } => {
-            match engine.storage().list_team_circles(!include_inactive) {
-                Ok(circles) => {
-                    let list: Vec<serde_json::Value> = circles
-                        .iter()
-                        .map(|circle| {
-                            let member_devices = engine
-                                .storage()
-                                .list_team_member_devices(circle.team_circle_id)
-                                .map(|rows| rows.len())
-                                .unwrap_or(0);
-                            team_circle_json(circle, member_devices)
-                        })
-                        .collect();
-                    ok_json(serde_json::Value::Array(list))
-                }
-                Err(e) => err_resp(e.to_string()),
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let circles = eng
+                    .storage()
+                    .list_team_circles(!include_inactive)
+                    .map_err(|e| e.to_string())?;
+                let list: Vec<serde_json::Value> = circles
+                    .iter()
+                    .map(|circle| {
+                        let member_devices = eng
+                            .storage()
+                            .list_team_member_devices(circle.team_circle_id)
+                            .map(|rows| rows.len())
+                            .unwrap_or(0);
+                        team_circle_json(circle, member_devices)
+                    })
+                    .collect();
+                Ok::<_, String>(list)
+            })
+            .await
+            {
+                Ok(Ok(list)) => ok_json(serde_json::Value::Array(list)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal team list error: {e}")),
             }
         }
         IpcRequest::TeamInbox {
@@ -1187,27 +1259,30 @@ async fn dispatch_ipc(
             limit,
             include_dismissed,
         } => {
-            let circle_id = match circle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => match resolve_team_circle_filter(&engine, raw) {
-                    Ok(id) => Some(id),
-                    Err(e) => return err_resp(e),
-                },
-                None => None,
-            };
-            let effective_limit = if limit == 0 { 50 } else { limit.min(500) };
-            match engine.storage().list_team_inbox_items(
-                circle_id,
-                include_dismissed,
-                now_unix_ms(),
-                effective_limit,
-                0,
-            ) {
-                Ok(items) => {
-                    let list: Vec<serde_json::Value> =
-                        items.iter().map(team_inbox_item_json).collect();
-                    ok_json(serde_json::Value::Array(list))
-                }
-                Err(e) => err_resp(e.to_string()),
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || {
+                let circle_id = match circle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(resolve_team_circle_filter(&eng, raw)?),
+                    None => None,
+                };
+                let effective_limit = if limit == 0 { 50 } else { limit.min(500) };
+                let items = eng
+                    .storage()
+                    .list_team_inbox_items(
+                        circle_id,
+                        include_dismissed,
+                        now_unix_ms(),
+                        effective_limit,
+                        0,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(items.iter().map(team_inbox_item_json).collect::<Vec<_>>())
+            })
+            .await
+            {
+                Ok(Ok(list)) => ok_json(serde_json::Value::Array(list)),
+                Ok(Err(e)) => err_resp(e),
+                Err(e) => err_resp(format!("internal team inbox error: {e}")),
             }
         }
     }
@@ -1557,6 +1632,187 @@ pub fn has_owner_endpoint(data_dir: &Path) -> bool {
     endpoint_file_path(data_dir).is_file()
 }
 
+/// Removes `<data_dir>/cli-endpoint.json` if present (ignoring NotFound).
+/// Callers must already hold the exclusive data-dir owner lock (`instance.lock`).
+pub fn remove_owner_endpoint_file(data_dir: &Path) {
+    let _ = std::fs::remove_file(endpoint_file_path(data_dir));
+}
+
+/// Acquires the exclusive `instance.lock` for `data_dir` BEFORE unlinking any stale
+/// `cli-endpoint.json`. If another live or starting process holds `instance.lock`, returns
+/// `Err(AcquireError::Busy { .. })` and leaves `cli-endpoint.json` completely untouched.
+pub fn acquire_and_cleanup_stale_owner_endpoint(
+    data_dir: &Path,
+    role: &str,
+) -> Result<unisync_presence::DataDirGuard, unisync_presence::AcquireError> {
+    let owner = unisync_presence::try_acquire_data_dir(data_dir, role)?;
+    remove_owner_endpoint_file(data_dir);
+    Ok(owner)
+}
+
+/// Live counters recorded by [`DaemonEventMonitor`] while draining `UniSyncEngine::subscribe_reliable`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DaemonEventStats {
+    pub remote_pastes_received: u64,
+    pub otps_received: u64,
+    pub team_offers_received: u64,
+    pub direct_offers_received: u64,
+    pub transfers_completed: u64,
+    pub non_urgent_lag_recoveries: u64,
+    pub non_urgent_skipped: u64,
+    pub last_reconciled_connected_peers: usize,
+    pub last_reconciled_active_otps: usize,
+    pub last_reconciled_pending_team_offers: usize,
+}
+
+/// Production background event consumer used by `unisync daemon`.
+///
+/// Consumes [`UniSyncEngine::subscribe_reliable`] so urgent OTP, Team Offer, Direct File Offer,
+/// Personal Clip, and Peer lifecycle arrivals are never dropped even if a burst overflows the
+/// non-urgent broadcast ring, and reconciles live snapshots whenever non-urgent lag occurs.
+pub struct DaemonEventMonitor {
+    stats: Arc<Mutex<DaemonEventStats>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DaemonEventMonitor {
+    /// Spawns the production daemon event monitor on a fresh [`ReliableEventStream`].
+    pub fn spawn(engine: Arc<UniSyncEngine>) -> Self {
+        let stream = engine.subscribe_reliable();
+        Self::from_stream(engine, stream)
+    }
+
+    /// Spawns the production daemon event monitor over an existing [`ReliableEventStream`].
+    pub fn from_stream(engine: Arc<UniSyncEngine>, mut stream: ReliableEventStream) -> Self {
+        let stats = Arc::new(Mutex::new(DaemonEventStats::default()));
+        let stats_task = Arc::clone(&stats);
+        let task = tokio::spawn(async move {
+            while let Some(item) = stream.recv().await {
+                match item {
+                    ReliableEngineEvent::Event(ev) => match *ev {
+                        EngineEvent::RemotePasteReceived(rec) => {
+                            stats_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remote_pastes_received += 1;
+                            info!(
+                                "REMOTE PASTE received id={} type={:?} size_bytes={}",
+                                rec.id, rec.primary_type, rec.total_size_bytes
+                            );
+                        }
+                        EngineEvent::OtpReceived {
+                            record,
+                            origin_device_name,
+                        } => {
+                            stats_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .otps_received += 1;
+                            let service = record
+                                .otp_info
+                                .as_ref()
+                                .and_then(|o| o.service_name.as_deref())
+                                .unwrap_or("unknown");
+                            info!(
+                                "URGENT OTP received id={} from={} service={}",
+                                record.id, origin_device_name, service
+                            );
+                        }
+                        EngineEvent::TeamOfferArrived(offer) => {
+                            stats_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .team_offers_received += 1;
+                            info!(
+                                "URGENT TEAM OFFER arrived dispatch_id={} circle={} items={}",
+                                offer.dispatch_id.0,
+                                offer.team_circle_id.to_hex(),
+                                offer.items.len()
+                            );
+                        }
+                        EngineEvent::FileTransferUpdated(snap) => {
+                            if snap.status == TransferStatus::Offered {
+                                stats_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .direct_offers_received += 1;
+                                info!(
+                                    "URGENT DIRECT TRANSFER OFFER id={} entries={} bytes={}",
+                                    snap.transfer_id,
+                                    snap.entries.len(),
+                                    snap.total_bytes
+                                );
+                            } else if snap.status == TransferStatus::Completed {
+                                stats_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .transfers_completed += 1;
+                                info!(
+                                    "DIRECT TRANSFER completed id={} bytes={}",
+                                    snap.transfer_id, snap.total_bytes
+                                );
+                            }
+                        }
+                        EngineEvent::PeerConnected {
+                            device_name, tier, ..
+                        } => {
+                            info!("PEER CONNECTED {} via {:?}", device_name, tier);
+                        }
+                        EngineEvent::PeerDisconnected { device_id } => {
+                            info!("PEER DISCONNECTED {}", device_id.to_hex());
+                        }
+                        EngineEvent::PeerDiscoveryChanged => {
+                            info!("peer discovery snapshot changed");
+                        }
+                        _ => {}
+                    },
+                    ReliableEngineEvent::NonUrgentLagged { skipped } => {
+                        let connected_peers = engine.connected_peers().await.len();
+                        let active_otps = engine.list_active_otps().map(|v| v.len()).unwrap_or(0);
+                        let pending_team_offers = engine.list_pending_team_offers().len();
+                        {
+                            let mut st = stats_task.lock().unwrap_or_else(|e| e.into_inner());
+                            st.non_urgent_lag_recoveries += 1;
+                            st.non_urgent_skipped = st.non_urgent_skipped.saturating_add(skipped);
+                            st.last_reconciled_connected_peers = connected_peers;
+                            st.last_reconciled_active_otps = active_otps;
+                            st.last_reconciled_pending_team_offers = pending_team_offers;
+                        }
+                        info!(
+                            "non-urgent broadcast stream lagged by {skipped}; urgent lane lossless (reconciled peers={connected_peers} active_otps={active_otps} pending_team_offers={pending_team_offers})"
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            stats,
+            task: Mutex::new(Some(task)),
+        }
+    }
+
+    /// Returns a consistent snapshot of observed urgent arrivals and lag-recovery counts.
+    pub fn stats(&self) -> DaemonEventStats {
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for DaemonEventMonitor {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
 /// Reads `cli-endpoint.json` or prints why the CLI cannot reach the running owner.
 pub fn load_owner_endpoint(data_dir: &Path) -> Result<(), i32> {
     let ep_path = endpoint_file_path(data_dir);
@@ -1591,13 +1847,24 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
         eprintln!("corrupt cli-endpoint.json: {error}");
         1
     })?;
-    let mut stream = TcpStream::connect(&ep.addr).await.map_err(|error| {
-        eprintln!(
-            "Failed to connect to the UniSync owner at {}: {error}",
-            ep.addr
-        );
-        3
-    })?;
+    let mut stream =
+        match tokio::time::timeout(IPC_CLIENT_CONNECT_TIMEOUT, TcpStream::connect(&ep.addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "Failed to connect to the UniSync owner at {}: {error}",
+                    ep.addr
+                );
+                return Err(3);
+            }
+            Err(_) => {
+                eprintln!(
+                    "Timed out connecting to the UniSync owner at {}",
+                    ep.addr
+                );
+                return Err(3);
+            }
+        };
     let _ = stream.set_nodelay(true);
     let mut line = serde_json::to_string(&IpcEnvelope {
         token: ep.bearer_token,
@@ -1605,11 +1872,45 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
     })
     .unwrap_or_default();
     line.push('\n');
-    stream.write_all(line.as_bytes()).await.map_err(|_| 1)?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await.map_err(|_| 1)?;
-    serde_json::from_str(&resp_line).map_err(|error| {
+    match tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        stream.write_all(line.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            eprintln!("Failed sending IPC request: {error}");
+            return Err(1);
+        }
+        Err(_) => {
+            eprintln!("Timed out sending IPC request");
+            return Err(1);
+        }
+    }
+    let mut limited = BufReader::new(stream.take((MAX_IPC_RESPONSE_BYTES as u64).saturating_add(1)));
+    let mut buf = Vec::new();
+    match tokio::time::timeout(IPC_CLIENT_READ_TIMEOUT, limited.read_until(b'\n', &mut buf)).await {
+        Ok(Ok(0)) => {
+            eprintln!("UniSync owner closed IPC connection without responding");
+            return Err(1);
+        }
+        Ok(Ok(_)) => {
+            if buf.len() > MAX_IPC_RESPONSE_BYTES {
+                eprintln!("IPC response exceeded maximum allowed size");
+                return Err(1);
+            }
+        }
+        Ok(Err(error)) => {
+            eprintln!("Failed reading IPC response: {error}");
+            return Err(1);
+        }
+        Err(_) => {
+            eprintln!("Timed out waiting for IPC response");
+            return Err(1);
+        }
+    }
+    serde_json::from_slice(&buf).map_err(|error| {
         eprintln!("Invalid IPC response: {error}");
         1
     })
@@ -2291,5 +2592,656 @@ mod tests {
 
         drop(ipc);
         engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_set_item_space_replicates_to_paired_peer_and_work_safe_isolates_history_and_paste() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let make_cfg = |dir: &Path, name: &str| {
+            let mut cfg = EngineConfig::default_for(
+                dir.to_path_buf(),
+                name.to_string(),
+                PlatformKind::Windows,
+            );
+            cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            cfg
+        };
+
+        let engine_a = UniSyncEngine::start(make_cfg(dir_a.path(), "SpacePeerA"))
+            .await
+            .unwrap();
+        let engine_b = UniSyncEngine::start(make_cfg(dir_b.path(), "SpacePeerB"))
+            .await
+            .unwrap();
+        engine_a.set_spaces_enabled(true).unwrap();
+        engine_b.set_spaces_enabled(true).unwrap();
+
+        let offer = engine_a
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap();
+        engine_b
+            .pair_with_pin(engine_a.local_quic_addr(), &offer.pin6.unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine_a.connected_peers().await.is_empty()
+                || engine_b.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("peers connected");
+
+        let ipc_a = serve_owner_ipc(engine_a.clone(), dir_a.path())
+            .await
+            .unwrap();
+
+        // 1. Copy personal item via IPC, then reassign to Work via SetItemSpace IPC ->
+        //    must wake background replication and converge to Work on paired peer B!
+        let copied = transact(
+            dir_a.path(),
+            IpcRequest::CopyText {
+                text: "secret-project-space-sync".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(copied.ok);
+        let item_id_str = copied.data["id"].as_str().unwrap().to_string();
+        let item_id = Uuid::parse_str(&item_id_str).unwrap();
+
+        let moved = transact(
+            dir_a.path(),
+            IpcRequest::SetItemSpace {
+                item_id: item_id_str.clone(),
+                space: SpaceId::Work,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(moved.ok, "{moved:?}");
+        assert_eq!(moved.data["space"], "work");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(Some((SpaceId::Work, _))) = engine_b.storage().get_item_space(item_id) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("IPC SetItemSpace must replicate to paired peer");
+
+        // 2. Capture a second Personal item, then enable Work-Safe mode on engine A:
+        //    IPC History, GetPaste(None), GetPaste(Some(personal)), and CopyText must all enforce Work-Safe!
+        let personal = transact(
+            dir_a.path(),
+            IpcRequest::CopyText {
+                text: "private-home-note".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(personal.ok);
+        let personal_id = personal.data["id"].as_str().unwrap().to_string();
+
+        engine_a.set_work_safe(true).unwrap();
+
+        let hist = transact(
+            dir_a.path(),
+            IpcRequest::History {
+                query: None,
+                smart_lens: None,
+                space: Some("personal".into()),
+                pinned_only: false,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(hist.ok);
+        let items = hist.data.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], item_id_str);
+        assert_eq!(items[0]["space"], "work");
+
+        // GetPaste by personal UUID is blocked while Work-Safe is active
+        let hidden = transact(
+            dir_a.path(),
+            IpcRequest::GetPaste {
+                id: Some(personal_id),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!hidden.ok);
+
+        // CopyText attempting to target Personal while Work-Safe is active is clamped to Work
+        let clamped = transact(
+            dir_a.path(),
+            IpcRequest::CopyText {
+                text: "work-safe-clamped-clip".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(clamped.ok);
+        assert_eq!(clamped.data["space"], "work");
+
+        drop(ipc_a);
+        engine_a.shutdown();
+        engine_b.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipc_remains_responsive_under_concurrent_load_and_backup_offload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "LoadTest".into(),
+            PlatformKind::Windows,
+        );
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let ipc = serve_owner_ipc(engine.clone(), dir.path()).await.unwrap();
+
+        // Seed an item so backup has real payload
+        let seed = transact(
+            dir.path(),
+            IpcRequest::CopyText {
+                text: "backup-load-seed".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(seed.ok);
+
+        let backup_path = dir.path().join("concurrent.unisync-backup");
+        let dir_backup = dir.path().to_path_buf();
+        let export_task = tokio::spawn(async move {
+            transact(
+                &dir_backup,
+                IpcRequest::ExportBackup {
+                    path: backup_path,
+                    passphrase: "concurrent-test-passphrase".into(),
+                },
+            )
+            .await
+        });
+
+        // Fire 24 concurrent IPC requests while Argon2id backup export runs in parallel
+        let mut tasks = Vec::new();
+        for idx in 0..24u32 {
+            let d = dir.path().to_path_buf();
+            tasks.push(tokio::spawn(async move {
+                if idx % 2 == 0 {
+                    transact(&d, IpcRequest::Status).await
+                } else {
+                    transact(
+                        &d,
+                        IpcRequest::History {
+                            query: None,
+                            smart_lens: None,
+                            space: None,
+                            pinned_only: false,
+                            limit: 10,
+                        },
+                    )
+                    .await
+                }
+            }));
+        }
+
+        let export_res = export_task.await.unwrap().expect("backup export ipc");
+        assert!(export_res.ok, "{export_res:?}");
+
+        for t in tasks {
+            let resp = t.await.unwrap().expect("concurrent ipc");
+            assert!(resp.ok, "{resp:?}");
+        }
+
+        drop(ipc);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_work_routed_copy_text_never_leaks_to_personal_peer() {
+        let dual_dir = tempfile::tempdir().unwrap();
+        let personal_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+
+        let make_cfg = |dir: &Path, name: &str| {
+            let mut cfg = EngineConfig::default_for(
+                dir.to_path_buf(),
+                name.to_string(),
+                PlatformKind::Windows,
+            );
+            cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            cfg
+        };
+
+        let dual = UniSyncEngine::start(make_cfg(dual_dir.path(), "DualHost"))
+            .await
+            .unwrap();
+        let personal_only = UniSyncEngine::start(make_cfg(personal_dir.path(), "PersonalPhone"))
+            .await
+            .unwrap();
+        let work_only = UniSyncEngine::start(make_cfg(work_dir.path(), "WorkLaptop"))
+            .await
+            .unwrap();
+
+        dual.set_spaces_enabled(true).unwrap();
+        personal_only.set_spaces_enabled(true).unwrap();
+        work_only.set_spaces_enabled(true).unwrap();
+        personal_only
+            .set_device_space_role(
+                personal_only.device_id(),
+                unisync_core::DeviceSpaceRole::Personal,
+            )
+            .await
+            .unwrap();
+        work_only
+            .set_device_space_role(work_only.device_id(), unisync_core::DeviceSpaceRole::Work)
+            .await
+            .unwrap();
+
+        // Pair both PersonalOnly and WorkOnly peers to DualHost.
+        for peer in [&personal_only, &work_only] {
+            let offer = dual
+                .start_pairing_acceptor(PairingMode::Pin6, 120)
+                .unwrap();
+            peer.pair_with_pin(dual.local_quic_addr(), &offer.pin6.unwrap())
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while dual.connected_peers().await.len() < 2
+                || personal_only.connected_peers().await.is_empty()
+                || work_only.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all peers connected");
+
+        let ipc = serve_owner_ipc(dual.clone(), dual_dir.path())
+            .await
+            .unwrap();
+
+        // Observe EVERY event on `personal_only` and `dual` while Work-routed CopyText runs!
+        let mut personal_events = personal_only.subscribe_reliable();
+        let mut dual_events = dual.subscribe();
+
+        let personal_seen_ids = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let personal_seen_c = Arc::clone(&personal_seen_ids);
+        let personal_watcher = tokio::spawn(async move {
+            while let Some(item) = personal_events.recv().await {
+                if let ReliableEngineEvent::Event(ev) = item {
+                    match *ev {
+                        EngineEvent::RemotePasteReceived(r)
+                        | EngineEvent::RemoteHistoryUpdated(r) => {
+                            personal_seen_c.lock().unwrap().push(r.id);
+                        }
+                        EngineEvent::ItemMutated(m) => {
+                            personal_seen_c.lock().unwrap().push(m.item_id());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let dual_set_space_ids = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let dual_set_space_c = Arc::clone(&dual_set_space_ids);
+        let dual_watcher = tokio::spawn(async move {
+            while let Ok(ev) = dual_events.recv().await {
+                if let EngineEvent::ItemMutated(unisync_protocol::PasteMutation::SetSpace {
+                    item_id,
+                    ..
+                }) = ev
+                {
+                    dual_set_space_c.lock().unwrap().push(item_id);
+                }
+            }
+        });
+
+        // 1. Explicit space=Work, browser_profile_hint=Work, and tab_domain=linear.app
+        let work_reqs = [
+            IpcRequest::CopyText {
+                text: "CONFIDENTIAL-WORK-EXPLICIT-PAYLOAD".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Work),
+            },
+            IpcRequest::CopyText {
+                text: "CONFIDENTIAL-WORK-PROFILE-PAYLOAD".into(),
+                browser_profile_hint: Some("Work Profile".into()),
+                tab_domain: None,
+                space: None,
+            },
+            IpcRequest::CopyText {
+                text: "CONFIDENTIAL-WORK-DOMAIN-PAYLOAD".into(),
+                browser_profile_hint: None,
+                tab_domain: Some("linear.app".into()),
+                space: None,
+            },
+        ];
+
+        let mut work_ids = Vec::new();
+        for req in work_reqs {
+            let resp = transact(dual_dir.path(), req).await.unwrap();
+            assert!(resp.ok, "{resp:?}");
+            assert_eq!(resp.data["space"], "work");
+            let id = Uuid::parse_str(resp.data["id"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                dual.storage().get_item_space(id).unwrap(),
+                Some((SpaceId::Work, false))
+            );
+            work_ids.push(id);
+        }
+
+        // 2. Follow up with a Personal control clip so we prove replication to `personal_only`
+        //    is live and fully flushed past the preceding Work captures.
+        let control_resp = transact(
+            dual_dir.path(),
+            IpcRequest::CopyText {
+                text: "PERSONAL-CONTROL-MARKER".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(control_resp.ok);
+        let control_id = Uuid::parse_str(control_resp.data["id"].as_str().unwrap()).unwrap();
+
+        // Wait for WorkOnly peer to receive all 3 Work clips AND PersonalOnly peer to receive control.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let work_ok = work_ids
+                    .iter()
+                    .all(|id| work_only.storage().get_item(*id).ok().flatten().is_some());
+                let personal_ok = personal_only
+                    .storage()
+                    .get_item(control_id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if work_ok && personal_ok {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("work clips must reach work_only and control clip must reach personal_only");
+
+        // Give event watcher a brief tick to settle any in-flight frames.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Assert ZERO Work clips ever leaked to PersonalOnly (neither DB nor live events)!
+        let leaked_events = personal_seen_ids.lock().unwrap().clone();
+        for id in &work_ids {
+            assert!(
+                !leaked_events.contains(id),
+                "Work-routed CopyText {id} transiently leaked into Personal peer events!"
+            );
+            assert!(
+                personal_only.storage().get_item(*id).unwrap().is_none(),
+                "Work-routed CopyText {id} must NEVER be persisted on PersonalOnly peer!"
+            );
+            assert_eq!(
+                work_only.storage().get_item_space(*id).unwrap(),
+                Some((SpaceId::Work, false))
+            );
+        }
+        // WorkOnly peer must NOT receive the Personal control clip either.
+        assert!(work_only.storage().get_item(control_id).unwrap().is_none());
+        // DualHost must NEVER have published as Personal and then mutated via SetSpace!
+        let set_space_mutations = dual_set_space_ids.lock().unwrap().clone();
+        for id in &work_ids {
+            assert!(
+                !set_space_mutations.contains(id),
+                "Work-routed CopyText {id} must be stored atomically in Work Space without post-hoc SetSpace"
+            );
+        }
+
+        personal_watcher.abort();
+        dual_watcher.abort();
+        drop(ipc);
+        dual.shutdown();
+        personal_only.shutdown();
+        work_only.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_event_monitor_recovers_all_urgent_arrivals_under_broadcast_ring_flood() {
+        let rx_dir = tempfile::tempdir().unwrap();
+        let tx_dir = tempfile::tempdir().unwrap();
+
+        let mut rx_cfg = EngineConfig::default_for(
+            rx_dir.path().to_path_buf(),
+            "DaemonRx".into(),
+            PlatformKind::Windows,
+        );
+        rx_cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        rx_cfg.enable_mdns = false;
+        rx_cfg.enable_iroh = false;
+        rx_cfg.auto_accept_file_transfers = false;
+
+        let mut tx_cfg = EngineConfig::default_for(
+            tx_dir.path().to_path_buf(),
+            "DaemonTx".into(),
+            PlatformKind::Linux,
+        );
+        tx_cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        tx_cfg.enable_mdns = false;
+        tx_cfg.enable_iroh = false;
+
+        let receiver = UniSyncEngine::start(rx_cfg).await.unwrap();
+        let sender = UniSyncEngine::start(tx_cfg).await.unwrap();
+
+        // Pair Personal Circle
+        let offer = receiver
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap();
+        sender
+            .pair_with_pin(receiver.local_quic_addr(), &offer.pin6.unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while receiver.connected_peers().await.is_empty()
+                || sender.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("peers connected");
+
+        // Pair Team Circle with manual consent so TeamOfferArrived fires
+        let team = receiver
+            .create_team_circle(unisync_core::CreateTeamCircleParams {
+                name: "DaemonFloodOps".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let team_id = team.team_circle_id;
+        receiver
+            .set_team_auto_accept_policy(team_id, unisync_protocol::TeamAutoAcceptPolicy::AskEveryTime)
+            .unwrap();
+        sender
+            .join_team_circle_room_code(
+                team_id,
+                receiver.local_quic_addr(),
+                &team.room_code.unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let direct_file = tx_dir.path().join("daemon_urgent_offer.txt");
+        std::fs::write(&direct_file, b"urgent-daemon-offer").unwrap();
+        let team_clip = sender
+            .capture_local_text(
+                "daemon-team-offer-clip".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Subscribe BEFORE urgent arrivals and intentional broadcast flood, then attach the
+        // production DaemonEventMonitor to prove it recovers 100% of urgent arrivals even after
+        // the 8,192-slot broadcast ring has overflowed (`NonUrgentLagged`).
+        let stream = receiver.subscribe_reliable();
+
+        let otp = sender
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Your DaemonBank security code is 731942".into(),
+                title: None,
+                sender: Some("DaemonBank".into()),
+                app_id: None,
+                app_name: Some("Messages".into()),
+                channel: unisync_protocol::OtpChannel::Sms,
+                received_at_ms: now_unix_ms(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let clip = sender
+            .capture_local_text(
+                "daemon-urgent-clip-after-flood".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let file_offer = sender
+            .send_files_to_peer(
+                receiver.device_id(),
+                vec![direct_file],
+                Some("daemon-flood-offer".into()),
+            )
+            .await
+            .unwrap();
+        let team_batch = sender
+            .dispatch_team_batch(unisync_core::TeamDispatchPlan {
+                team_circle_id: team_id,
+                ttl_secs: 300,
+                routes: vec![unisync_core::TeamDispatchRoute {
+                    recipient_user_id: receiver.user_identity().user_id,
+                    recipient_device_ids: vec![receiver.device_id()],
+                    item_ids: vec![team_clip.id],
+                    note: Some("daemon-flood-team".into()),
+                    overridden_secret_item_ids: Vec::new(),
+                }],
+            })
+            .await
+            .unwrap();
+        let team_dispatch = team_batch.device_receipts[0].dispatch_id;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let has_otp = receiver.storage().get_item(otp.id).unwrap().is_some();
+                let has_clip = receiver.storage().get_item(clip.id).unwrap().is_some();
+                let has_file = receiver.get_transfer(file_offer.transfer_id).is_some();
+                let has_team = receiver
+                    .list_pending_team_offers()
+                    .iter()
+                    .any(|o| o.dispatch_id == team_dispatch);
+                if has_otp && has_clip && has_file && has_team {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 4 urgent items landed on receiver");
+
+        // Flood 9,000 non-urgent `SpacesChanged` events to guarantee broadcast ring overflow
+        let rx_flood = Arc::clone(&receiver);
+        tokio::task::spawn_blocking(move || {
+            for i in 0..9_000usize {
+                rx_flood
+                    .update_spaces_preferences(Some(i % 2 == 0), None)
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Start the actual production DaemonEventMonitor on the flooded ReliableEventStream.
+        let monitor = DaemonEventMonitor::from_stream(Arc::clone(&receiver), stream);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = monitor.stats();
+                if st.otps_received >= 1
+                    && st.remote_pastes_received >= 1
+                    && st.direct_offers_received >= 1
+                    && st.team_offers_received >= 1
+                    && st.non_urgent_lag_recoveries >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("production DaemonEventMonitor must receive all urgent arrivals and reconcile on lag");
+
+        let st = monitor.stats();
+        assert_eq!(st.otps_received, 1, "OTP delivered exactly once: {st:?}");
+        assert!(
+            st.remote_pastes_received >= 1,
+            "RemotePasteReceived delivered reliably: {st:?}"
+        );
+        assert_eq!(
+            st.direct_offers_received, 1,
+            "Direct file offer delivered exactly once: {st:?}"
+        );
+        assert_eq!(
+            st.team_offers_received, 1,
+            "Team offer delivered exactly once: {st:?}"
+        );
+        assert!(
+            st.non_urgent_lag_recoveries >= 1 && st.non_urgent_skipped > 0,
+            "NonUrgentLagged recovery must fire after 9,000-event flood: {st:?}"
+        );
+        assert_eq!(st.last_reconciled_connected_peers, 1);
+        assert_eq!(st.last_reconciled_active_otps, 1);
+        assert_eq!(st.last_reconciled_pending_team_offers, 1);
+
+        drop(monitor);
+        sender.shutdown();
+        receiver.shutdown();
     }
 }

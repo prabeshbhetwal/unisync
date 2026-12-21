@@ -1,8 +1,8 @@
 //! Lifetime of automatic clipboard work in native desktop services.
 
 use std::{future::Future, sync::Arc};
-use tokio::sync::{broadcast, watch, Mutex};
-use unisync_core::{EngineEvent, UniSyncEngine};
+use tokio::sync::{watch, Mutex};
+use unisync_core::{EngineEvent, ReliableEngineEvent, ReliableEventStream, UniSyncEngine};
 
 pub struct AutomaticClipboardSync {
     engine: Arc<UniSyncEngine>,
@@ -11,7 +11,7 @@ pub struct AutomaticClipboardSync {
 
 pub struct ClipboardSyncSession {
     active: watch::Sender<bool>,
-    events: Mutex<broadcast::Receiver<EngineEvent>>,
+    events: Mutex<ReliableEventStream>,
 }
 
 impl AutomaticClipboardSync {
@@ -54,7 +54,7 @@ impl ClipboardSyncSession {
     fn new(engine: &UniSyncEngine) -> Arc<Self> {
         Arc::new(Self {
             active: watch::channel(true).0,
-            events: Mutex::new(engine.subscribe()),
+            events: Mutex::new(engine.subscribe_reliable()),
         })
     }
 
@@ -92,9 +92,9 @@ impl ClipboardSyncEvents {
                     .while_active(async { session.events.lock().await.recv().await })
                     .await;
                 match event {
-                    Some(Ok(event)) => return Some((event, session)),
-                    Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Some(Err(broadcast::error::RecvError::Closed)) => return None,
+                    Some(Some(ReliableEngineEvent::Event(event))) => return Some((*event, session)),
+                    Some(Some(ReliableEngineEvent::NonUrgentLagged { .. })) => continue,
+                    Some(None) => return None,
                     None => continue,
                 }
             }
@@ -256,5 +256,204 @@ mod tests {
         assert_eq!(res, None);
 
         engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reliable_stream_delivers_urgent_arrivals_under_broadcast_ring_flood_and_respects_disable()
+    {
+        let (_rx_dir, receiver) = test_engine().await;
+        let (_tx_dir, sender) = test_engine().await;
+
+        let offer = receiver
+            .start_pairing_acceptor(unisync_protocol::PairingMode::Pin6, 120)
+            .unwrap();
+        sender
+            .pair_with_pin(receiver.local_quic_addr(), &offer.pin6.unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while receiver.connected_peers().await.is_empty()
+                || sender.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("paired peers connected");
+
+        let sync = AutomaticClipboardSync::new(receiver.clone(), true);
+        let first_session = sync.session().expect("initial enabled session");
+        let mut events = sync.events();
+
+        // Send urgent Personal Clip and urgent OTP from paired peer before flooding the broadcast ring.
+        let urgent_clip = sender
+            .capture_local_text(
+                "desktop-clip-survives-flood".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let urgent_otp = sender
+            .capture_otp(unisync_core::OtpCaptureInput {
+                raw_text: "Your DesktopBank verification code is 583921".into(),
+                title: None,
+                sender: Some("DesktopBank".into()),
+                app_id: None,
+                app_name: Some("Messages".into()),
+                channel: unisync_protocol::OtpChannel::Sms,
+                received_at_ms: unisync_core::now_unix_ms(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let has_clip = receiver.storage().get_item(urgent_clip.id).unwrap().is_some();
+                let has_otp = receiver.storage().get_item(urgent_otp.id).unwrap().is_some();
+                if has_clip && has_otp {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("urgent arrivals landed on receiver");
+
+        // Intentionally overflow the 8,192-slot broadcast ring with 9,000 non-urgent events
+        // without draining `events` first.
+        let rx_flood = Arc::clone(&receiver);
+        tokio::task::spawn_blocking(move || {
+            for i in 0..9_000usize {
+                rx_flood
+                    .update_spaces_preferences(Some(i % 2 == 0), None)
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Both urgent arrivals MUST still be delivered cleanly through ClipboardSyncEvents::recv()
+        // with zero drops (and each delivered once, never duplicated by the broadcast lane).
+        let mut clip_hits = 0usize;
+        let mut otp_hits = 0usize;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while clip_hits == 0 || otp_hits == 0 {
+                let (ev, sess) = events.recv().await.expect("stream open");
+                assert!(Arc::ptr_eq(&sess, &first_session));
+                match ev {
+                    EngineEvent::RemotePasteReceived(rec) if rec.id == urgent_clip.id => {
+                        clip_hits += 1;
+                    }
+                    EngineEvent::OtpReceived { record, .. } if record.id == urgent_otp.id => {
+                        otp_hits += 1;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("both urgent clip and urgent OTP must survive >8,192-event broadcast flood");
+
+        // Briefly drain any trailing queued events to verify neither urgent arrival was duplicated.
+        while let Ok(Some((ev, _))) =
+            tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+        {
+            match ev {
+                EngineEvent::RemotePasteReceived(rec) if rec.id == urgent_clip.id => clip_hits += 1,
+                EngineEvent::OtpReceived { record, .. } if record.id == urgent_otp.id => {
+                    otp_hits += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(clip_hits, 1, "urgent RemotePasteReceived delivered once");
+        assert_eq!(otp_hits, 1, "urgent OtpReceived delivered once");
+
+        // Disable sync: urgent arrivals during the disabled interval must NOT leak after re-enable.
+        sync.set_enabled(false, || {});
+        let suppressed_clip = sender
+            .capture_local_text(
+                "suppressed-while-disabled".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let suppressed_otp = sender
+            .capture_otp(unisync_core::OtpCaptureInput {
+                raw_text: "Your SuppressedSvc verification code is 774219".into(),
+                title: None,
+                sender: Some("SuppressedSvc".into()),
+                app_id: None,
+                app_name: Some("Messages".into()),
+                channel: unisync_protocol::OtpChannel::Sms,
+                received_at_ms: unisync_core::now_unix_ms(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let has_clip = receiver
+                    .storage()
+                    .get_item(suppressed_clip.id)
+                    .unwrap()
+                    .is_some();
+                let has_otp = receiver
+                    .storage()
+                    .get_item(suppressed_otp.id)
+                    .unwrap()
+                    .is_some();
+                if has_clip && has_otp {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("suppressed arrivals landed on receiver storage");
+
+        sync.set_enabled(true, || {});
+        let second_session = sync.session().expect("re-enabled session");
+        assert!(!Arc::ptr_eq(&first_session, &second_session));
+
+        let resumed_clip = sender
+            .capture_local_text(
+                "resumed-after-reenable".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (ev, sess) = events.recv().await.expect("stream open");
+                assert!(Arc::ptr_eq(&sess, &second_session));
+                match ev {
+                    EngineEvent::RemotePasteReceived(rec) if rec.id == suppressed_clip.id => {
+                        panic!("disabled-interval urgent clip leaked after re-enable");
+                    }
+                    EngineEvent::OtpReceived { record, .. } if record.id == suppressed_otp.id => {
+                        panic!("disabled-interval urgent OTP leaked after re-enable");
+                    }
+                    EngineEvent::RemotePasteReceived(rec) if rec.id == resumed_clip.id => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("post-re-enable urgent clip must arrive on new session");
+
+        sender.shutdown();
+        receiver.shutdown();
     }
 }

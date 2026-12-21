@@ -555,8 +555,13 @@ impl UniSyncEngine {
         let dir = self.clipboard_cache_root().join(record.id.to_string());
         self.register_staging_root(&dir);
         if record.primary_type == PasteType::File {
-            std::fs::create_dir_all(&dir)?;
-            let attempt = tempfile::tempdir_in(&dir)?;
+            let dir_for_fs = dir.clone();
+            let attempt = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::TempDir> {
+                std::fs::create_dir_all(&dir_for_fs)?;
+                tempfile::tempdir_in(&dir_for_fs)
+            })
+            .await
+            .map_err(|e| EngineError::State(e.to_string()))??;
             self.stage_file_bundle(record, attempt.path()).await?;
             let _ = attempt.keep();
         } else if !self.blob_store.has_blob(&blob.blob_hash) {
@@ -569,10 +574,18 @@ impl UniSyncEngine {
                         Some(record.origin_device_id),
                     )
                     .await?;
-                self.blob_store.put_bytes(&bytes)?;
+                let store = self.blob_store.clone();
+                tokio::task::spawn_blocking(move || store.put_bytes(&bytes))
+                    .await
+                    .map_err(|e| EngineError::State(e.to_string()))??;
             } else {
-                std::fs::create_dir_all(&dir)?;
-                let attempt = tempfile::tempdir_in(&dir)?;
+                let dir_for_fs = dir.clone();
+                let attempt = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::TempDir> {
+                    std::fs::create_dir_all(&dir_for_fs)?;
+                    tempfile::tempdir_in(&dir_for_fs)
+                })
+                .await
+                .map_err(|e| EngineError::State(e.to_string()))??;
                 let path = attempt.path().join("image");
                 let path = self
                     .pull_remote_blob_to_path(

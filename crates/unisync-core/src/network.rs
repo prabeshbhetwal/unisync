@@ -594,8 +594,9 @@ pub struct QuicTransport {
 
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
-    config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-    config.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(45_000))));
+    config.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+    config.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))));
+    config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(256));
     Arc::new(config)
 }
 
@@ -968,12 +969,70 @@ impl QuicTransport {
     }
 }
 
+/// Frames at or above this byte threshold offload CBOR encode/decode to Tokio's blocking pool
+/// so large `PullBlobChunk` (up to 1 MiB) or inline-media frames never monopolize async worker
+/// threads and starve urgent OTPs, clips, heartbeats, or QUIC stream acceptance.
+pub(crate) const CBOR_BLOCKING_OFFLOAD_BYTES: usize = 32 * 1024;
+
+pub(crate) fn is_heavy_wire_message(msg: &WireMessage) -> bool {
+    match msg {
+        WireMessage::PullBlobChunk { data, .. } => data.len() >= CBOR_BLOCKING_OFFLOAD_BYTES,
+        WireMessage::PushPaste(rec) => {
+            rec.representations
+                .iter()
+                .filter_map(|r| r.inline_data.as_ref().map(Vec::len))
+                .sum::<usize>()
+                >= CBOR_BLOCKING_OFFLOAD_BYTES
+        }
+        WireMessage::ReplicaPush { state, .. } => {
+            state
+                .base
+                .representations
+                .iter()
+                .filter_map(|r| r.inline_data.as_ref().map(Vec::len))
+                .sum::<usize>()
+                >= CBOR_BLOCKING_OFFLOAD_BYTES
+        }
+        WireMessage::CircleSyncResponse { epochs, .. } => epochs.len() >= 16,
+        _ => false,
+    }
+}
+
+fn is_heavy_team_wire_message(msg: &TeamWireMessage) -> bool {
+    match msg {
+        TeamWireMessage::TeamDispatchInlineBatch { payloads, .. } => {
+            payloads
+                .iter()
+                .flat_map(|p| p.representations.iter())
+                .filter_map(|r| r.inline_data.as_ref().map(Vec::len))
+                .sum::<usize>()
+                >= CBOR_BLOCKING_OFFLOAD_BYTES
+        }
+        TeamWireMessage::TeamDispatchOffer { items, .. } => {
+            items
+                .iter()
+                .filter_map(|i| i.thumbnail_bytes.as_ref().map(Vec::len))
+                .sum::<usize>()
+                >= CBOR_BLOCKING_OFFLOAD_BYTES
+        }
+        TeamWireMessage::TeamEpochSyncResponse { epochs, .. } => epochs.len() >= 16,
+        _ => false,
+    }
+}
+
 /// Writes a length-prefixed CBOR `WireMessage` onto a QUIC `SendStream`.
 pub async fn write_wire_message(
     send: &mut SendStream,
     msg: &WireMessage,
 ) -> Result<(), NetworkError> {
-    let framed = encode_frame(msg)?;
+    let framed = if is_heavy_wire_message(msg) {
+        let owned = msg.clone();
+        tokio::task::spawn_blocking(move || encode_frame(&owned))
+            .await
+            .map_err(|e| NetworkError::Quic(format!("wire encode worker failed: {e}")))??
+    } else {
+        encode_frame(msg)?
+    };
     send.write_all(&framed)
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
@@ -1001,7 +1060,14 @@ pub async fn read_wire_message(recv: &mut RecvStream) -> Result<Option<WireMessa
     recv.read_exact(&mut payload)
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
-    Ok(Some(decode_payload(&payload)?))
+    let decoded = if payload.len() >= CBOR_BLOCKING_OFFLOAD_BYTES {
+        tokio::task::spawn_blocking(move || decode_payload(&payload))
+            .await
+            .map_err(|e| NetworkError::Quic(format!("wire decode worker failed: {e}")))??
+    } else {
+        decode_payload(&payload)?
+    };
+    Ok(Some(decoded))
 }
 
 /// Writes a length-prefixed CBOR [`TeamWireMessage`] onto a `/unisync/team/*` QUIC `SendStream`.
@@ -1009,7 +1075,14 @@ pub async fn write_team_wire_message(
     send: &mut SendStream,
     msg: &TeamWireMessage,
 ) -> Result<(), NetworkError> {
-    let framed = encode_team_frame(msg)?;
+    let framed = if is_heavy_team_wire_message(msg) {
+        let owned = msg.clone();
+        tokio::task::spawn_blocking(move || encode_team_frame(&owned))
+            .await
+            .map_err(|e| NetworkError::Quic(format!("team wire encode worker failed: {e}")))??
+    } else {
+        encode_team_frame(msg)?
+    };
     send.write_all(&framed)
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
@@ -1039,7 +1112,14 @@ pub async fn read_team_wire_message(
     recv.read_exact(&mut payload)
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
-    Ok(Some(decode_team_payload(&payload)?))
+    let decoded = if payload.len() >= CBOR_BLOCKING_OFFLOAD_BYTES {
+        tokio::task::spawn_blocking(move || decode_team_payload(&payload))
+            .await
+            .map_err(|e| NetworkError::Quic(format!("team wire decode worker failed: {e}")))??
+    } else {
+        decode_team_payload(&payload)?
+    };
+    Ok(Some(decoded))
 }
 
 /// Tier 1 LAN / mDNS advertiser and browser (`_unisync._tcp.local.`).
