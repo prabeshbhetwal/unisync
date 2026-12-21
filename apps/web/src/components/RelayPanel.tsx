@@ -40,7 +40,7 @@ export function RelayPanel({
         onConnect(s);
         auth("");
         key("");
-        setStatus("Connected to your Circle mailbox.");
+        setStatus("");
       } else setStatus("Healthy · " + (await health(base)));
     } catch (e) {
       setStatus(
@@ -186,9 +186,9 @@ export function RelayPanel({
             </div>
           </form>
         )}
-        {status && (
+        {(session || status) && (
           <p role="status" className="muted" style={{ marginTop: 10 }}>
-            {status}
+            {session ? "Connected to your Circle mailbox." : status}
           </p>
         )}
       </div>
