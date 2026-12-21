@@ -483,7 +483,7 @@ export function PairDeviceModal({
   if (!isOpen) return null;
 
   const expirySecs = offer ? Math.max(0, Math.ceil((offer.expires_at_ms - now) / 1000)) : 0;
-  const selfEndpoint = offer?.listen_addr || status.peers.find(p => p.is_self)?.endpoints[0] || status.quic_addr;
+  const selfEndpoint = offer?.listen_addr || status.peers.find(p => p.is_self)?.endpoints?.[0] || status.quic_addr;
 
   async function handleJoinSubmit() {
     setJoining(true);
@@ -2097,7 +2097,7 @@ export function SettingsModal({
                       <div className="dev-list" style={{ maxHeight: 165 }}>
                         {transfers.map(t => {
                           const pct = t.total_bytes > 0 ? Math.min(100, Math.round((t.transferred_bytes / t.total_bytes) * 100)) : t.status === "completed" ? 100 : 0;
-                          const firstSaved = t.saved_paths[0] ?? t.save_dir;
+                          const firstSaved = t.saved_paths?.[0] ?? t.save_dir;
                           return (
                             <div className="dev-row" key={t.transfer_id} style={{ flexDirection: "column", alignItems: "stretch", gap: 5 }}>
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
