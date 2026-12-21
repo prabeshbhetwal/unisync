@@ -29,7 +29,7 @@ use crate::team_shield::{
     DEFAULT_OVERRIDDEN_SECRET_TTL_MS,
 };
 use crate::team_storage::{
-    StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
+    PeerConsentOutcome, StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
     TeamDispatchItemDecision, TeamDispatchItemRow, TeamDispatchRow, TeamDispatchStatus,
     TeamInboxItemRow,
 };
@@ -5949,9 +5949,13 @@ impl UniSyncEngine {
                     &decision,
                     now_unix_ms(),
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(PeerConsentOutcome::Recorded) => {}
+                    Ok(PeerConsentOutcome::Duplicate) => {
                         let _ = send.finish();
+                        return;
+                    }
+                    Ok(PeerConsentOutcome::Rejected) => {
+                        let _ = send.reset(1u32.into());
                         return;
                     }
                     Err(err) => {

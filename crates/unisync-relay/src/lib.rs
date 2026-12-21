@@ -396,6 +396,10 @@ fn persist_envelope_atomic(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     write_atomic_file(&dir, &prefix, &final_path, &payload)?;
+    // A tag directory may itself be new. Sync its entry in the parent
+    // before reporting success for the first durable copy of a sequence.
+    #[cfg(unix)]
+    sync_directory(&envelopes_root(storage_dir))?;
     Ok(final_path)
 }
 
