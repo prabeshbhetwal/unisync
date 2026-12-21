@@ -387,3 +387,76 @@ test("Paste Stack menu opens downward above Team Arrival Blades when no OTP is s
   expect(upMenu!.style.bottom).toBe("calc(100% + 6px)");
   expect(upMenu!.style.top).toBe("auto");
 });
+
+test("Wave 2 polish: dismissed OTP stays suppressed across backend otp-expired AND stale HUD snapshot / refresh", async () => {
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  const armedStack: PasteStackStateDto = {
+    armed: true,
+    mode: "fifo",
+    can_undo_last_pop: false,
+    auto_pop_experimental: false,
+    items: [{ item_id: "stack-1", preview_text: "queued item" }],
+  } as PasteStackStateDto;
+  let resolveStaleList!: (items: PasteItemDto[]) => void;
+  let listCalls = 0;
+
+  mockWindows("ambient-hud");
+  mockIPC((command) => {
+    if (command === "list_active_otps") {
+      listCalls += 1;
+      if (listCalls === 1) return [live];
+      return new Promise<PasteItemDto[]>((resolve) => {
+        resolveStaleList = resolve;
+      });
+    }
+    if (command === "get_paste_stack_state") return armedStack;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    if (command === "dismiss_otp") return null;
+    return null;
+  }, { shouldMockEvents: true });
+
+  await render(<AmbientHudWindow />);
+  await act(async () => { await Bun.sleep(20); });
+  expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
+
+  // Trigger a refresh BEFORE clicking × so its response settles AFTER dismissal
+  await act(async () => {
+    await emit("unisync://changed", {});
+  });
+
+  // User clicks × close -> backend emits otp-expired (exact real backend sequence)
+  await click('[aria-label="Close code pill"]');
+  expect(document.querySelector(".otp-pill-hud")).toBeNull();
+
+  await act(async () => {
+    await emit("otp-expired", { item_id: live.id });
+  });
+
+  // Stale HUD snapshot AND pre-close list_active_otps response arrive afterwards -> dismissed code MUST NOT return!
+  await act(async () => {
+    await emit("unisync://ambient-hud", {
+      active_otps: [live],
+      paste_stack: armedStack,
+      pending_team_offers: [],
+      privacy_veil: false,
+      work_safe: false,
+      mask_otp_by_default: true,
+    });
+    resolveStaleList([live]);
+    await Bun.sleep(20);
+  });
+  expect(document.querySelector(".otp-pill-hud")).toBeNull();
+
+  // A genuinely fresh otp-arrival still renders cleanly
+  await act(async () => {
+    await emit("otp-arrival", {
+      item: { ...live, id: "otp-fresh-after-close" },
+      origin_device_name: "Phone",
+      auto_copied: false,
+      mask_by_default: false,
+    });
+  });
+  expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
+});

@@ -496,8 +496,20 @@ export function AmbientHudWindow() {
   const copyTimer = useRef(0);
   const doneTimer = useRef(0);
   const closedOtpIdsRef = useRef<Set<string>>(new Set());
+  const refreshGenRef = useRef(0);
   const pasteStackRef = useRef<PasteStackStateDto>(EMPTY_STACK);
   const prevStackJustDoneRef = useRef(false);
+
+  const rememberClosedOtpId = useCallback((id: string) => {
+    const closed = closedOtpIdsRef.current;
+    closed.delete(id);
+    closed.add(id);
+    while (closed.size > 64) {
+      const oldest = closed.values().next().value;
+      if (oldest === undefined) break;
+      closed.delete(oldest);
+    }
+  }, []);
 
   useSyncedAppearance();
 
@@ -514,12 +526,8 @@ export function AmbientHudWindow() {
 
   const applyBackendOtps = useCallback((rawOtps: PasteItemDto[]) => {
     const valid = rawOtps.filter((item) => Boolean(item.otp_info));
-    const liveIds = new Set(valid.map((item) => item.id));
-    for (const closedId of Array.from(closedOtpIdsRef.current)) {
-      if (!liveIds.has(closedId)) {
-        closedOtpIdsRef.current.delete(closedId);
-      }
-    }
+    // Keep dismissed/closed/burned OTP IDs suppressed across otp-expired and stale HUD snapshots;
+    // only a genuinely fresh `otp-arrival` removes an ID from `closedOtpIdsRef`.
     setActiveOtps(valid.filter((item) => !closedOtpIdsRef.current.has(item.id)));
   }, []);
 
@@ -530,12 +538,15 @@ export function AmbientHudWindow() {
   }, []);
 
   const refreshState = useCallback(async () => {
+    const genAtStart = refreshGenRef.current;
     try {
       const [otps, stack] = await Promise.all([
         api.listActiveOtps().catch(() => [] as PasteItemDto[]),
         api.getPasteStackState().catch(() => EMPTY_STACK),
       ]);
-      applyBackendOtps(otps);
+      if (refreshGenRef.current === genAtStart) {
+        applyBackendOtps(otps);
+      }
       pasteStackRef.current = stack;
       setPasteStack(stack);
     } catch {
@@ -559,6 +570,7 @@ export function AmbientHudWindow() {
         setOtpConfig((prev) => ({ ...prev, mask_by_default: hud.mask_otp_by_default }));
       }),
       api.onOtpArrival((arrival) => {
+        refreshGenRef.current += 1;
         closedOtpIdsRef.current.delete(arrival.item.id);
         setOtpConfig((prev) => ({ ...prev, mask_by_default: arrival.mask_by_default }));
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);
@@ -566,7 +578,8 @@ export function AmbientHudWindow() {
         setNowMs(Date.now());
       }),
       api.onOtpExpired((expired) => {
-        closedOtpIdsRef.current.delete(expired.item_id);
+        refreshGenRef.current += 1;
+        rememberClosedOtpId(expired.item_id);
         setActiveOtps((prev) => prev.filter((i) => i.id !== expired.item_id));
       }),
       api.onOtpConfigChanged(setOtpConfig),
@@ -592,7 +605,7 @@ export function AmbientHudWindow() {
     return () => {
       for (const s of stops) void s.then((u) => u(), () => {});
     };
-  }, [applyBackendOtps, refreshState, triggerStackJustDone]);
+  }, [applyBackendOtps, refreshState, rememberClosedOtpId, triggerStackJustDone]);
 
   // Hide the HUD window immediately if stackJustDone finishes with no remaining satellites.
   useEffect(() => {
@@ -674,10 +687,13 @@ export function AmbientHudWindow() {
 
   const handleOtpBurn = async () => {
     if (otpBusy || !currentOtp) return;
+    const targetId = currentOtp.id;
+    refreshGenRef.current += 1;
+    rememberClosedOtpId(targetId);
     setOtpBusy("burn");
     try {
-      await api.consumeOtp(currentOtp.id, true);
-      setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
+      await api.consumeOtp(targetId, true);
+      setActiveOtps((prev) => prev.filter((i) => i.id !== targetId));
     } finally {
       setOtpBusy(null);
     }
@@ -685,10 +701,13 @@ export function AmbientHudWindow() {
 
   const handleOtpDismiss = async () => {
     if (otpBusy || !currentOtp) return;
+    const targetId = currentOtp.id;
+    refreshGenRef.current += 1;
+    rememberClosedOtpId(targetId);
     setOtpBusy("dismiss");
     try {
-      await api.dismissOtp(currentOtp.id, false);
-      setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
+      await api.dismissOtp(targetId, false);
+      setActiveOtps((prev) => prev.filter((i) => i.id !== targetId));
     } finally {
       setOtpBusy(null);
     }
@@ -713,7 +732,8 @@ export function AmbientHudWindow() {
   const handleOtpClose = () => {
     if (!currentOtp) return;
     const closedId = currentOtp.id;
-    closedOtpIdsRef.current.add(closedId);
+    refreshGenRef.current += 1;
+    rememberClosedOtpId(closedId);
     const remainingCount = activeOtps.filter((i) => i.id !== closedId).length;
     setActiveOtps((prev) => prev.filter((i) => i.id !== closedId));
     void api.dismissOtp(closedId, false).catch(() => {});

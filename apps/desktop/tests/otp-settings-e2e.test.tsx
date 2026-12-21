@@ -549,4 +549,21 @@ describe("OtpSettingsSection UI validation, saving disable, and recovery sequenc
     expect(maskSwitch.checked).toBe(false);
     expect(button("10m").getAttribute("aria-pressed")).toBe("true");
   });
+
+  test("Wave 2 polish: validateRustOtpRegex matches Rust regex-syntax on unrecognized escapes, dotted capture names, and class set operators", () => {
+    // Rejected by Rust regex-syntax (JS RegExp wrongly accepts these as identity escapes)
+    expect(validateRustOtpRegex("OTP\\q(\\d{6})")).not.toBeNull();
+    expect(validateRustOtpRegex("code\\e(\\d{6})")).not.toBeNull();
+    expect(validateRustOtpRegex("code\\0(\\d{6})")).not.toBeNull();
+    expect(validateRustOtpRegex("[\\q]")).not.toBeNull();
+    expect(validateRustOtpRegex("[a--]")).not.toBeNull();
+
+    // Accepted by Rust regex-syntax (JS RegExp wrongly rejects these)
+    expect(validateRustOtpRegex("(?P<otp.code>\\d{6})")).toBeNull();
+    expect(validateRustOtpRegex("(?<otp.code>\\d{6})")).toBeNull();
+    expect(validateRustOtpRegex("[a--b](\\d{6})")).toBeNull();
+    expect(validateRustOtpRegex("[a-z&&[^m-n]](\\d{6})")).toBeNull();
+    expect(validateRustOtpRegex("[a~~b](\\d{6})")).toBeNull();
+    expect(validateRustOtpRegex("\\AOTP[:\\s]+(\\d{6})\\z")).toBeNull();
+  });
 });

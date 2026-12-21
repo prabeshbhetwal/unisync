@@ -34,6 +34,87 @@ let fallbackRuleId = 0;
 const MAX_CUSTOM_OTP_RULES = 64;
 const MAX_CUSTOM_OTP_PATTERN_BYTES = 512;
 const RUST_REGEX_FLAGS = new Set(["i", "m", "s", "U", "u", "x", "R"]);
+const RUST_ESCAPE_LETTERS = new Set([
+  "a", "f", "t", "n", "r", "v",
+  "d", "D", "s", "S", "w", "W",
+  "A", "z", "b", "B",
+  "x", "u", "U", "p", "P",
+]);
+const RUST_CLASS_ESCAPE_LETTERS = new Set([
+  "a", "f", "t", "n", "r", "v",
+  "d", "D", "s", "S", "w", "W",
+  "x", "u", "U", "p", "P",
+]);
+const RUST_ASCII_PUNCTUATION = new Set(Array.from("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"));
+const RUST_CAPTURE_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.[\]]*$/u;
+
+function parseRustEscape(
+  pattern: string,
+  pos: number,
+  inCharClass: boolean,
+  extended: boolean,
+): { end: number; jsFragment: string } | { error: string } {
+  if (pos + 1 >= pattern.length) {
+    return { error: inCharClass ? "Unclosed character class" : "Trailing backslash escape" };
+  }
+  const next = pattern[pos + 1];
+  if (extended && /\s/.test(next)) {
+    return { end: pos + 2, jsFragment: " " };
+  }
+  if (!inCharClass && next >= "1" && next <= "9") {
+    return { error: "Backreferences are not supported by Rust regex" };
+  }
+  if (!inCharClass && next === "k") {
+    return { error: "Named backreferences are not supported by Rust regex" };
+  }
+  if (next >= "0" && next <= "7") {
+    return { error: "Octal escapes are not supported by Rust regex" };
+  }
+  if (next === "8" || next === "9") {
+    return { error: `Unrecognized escape sequence "\\${next}"` };
+  }
+  if (RUST_ASCII_PUNCTUATION.has(next)) {
+    return { end: pos + 2, jsFragment: `\\${next}` };
+  }
+  const allowedLetters = inCharClass ? RUST_CLASS_ESCAPE_LETTERS : RUST_ESCAPE_LETTERS;
+  if (!allowedLetters.has(next)) {
+    return { error: `Unrecognized escape sequence "\\${next}"` };
+  }
+  if (next === "x" || next === "u" || next === "U") {
+    if (pattern[pos + 2] === "{") {
+      const closeBrace = pattern.indexOf("}", pos + 3);
+      if (closeBrace === -1) return { error: `Unclosed hex escape "\\${next}{...}"` };
+      const hex = pattern.slice(pos + 3, closeBrace);
+      if (!/^[0-9A-Fa-f]{1,6}$/.test(hex) || Number.parseInt(hex, 16) > 0x10ffff) {
+        return { error: `Invalid Unicode scalar in "\\${next}{${hex}}"` };
+      }
+      return { end: closeBrace + 1, jsFragment: "a" };
+    }
+    const need = next === "x" ? 2 : next === "u" ? 4 : 8;
+    const hex = pattern.slice(pos + 2, pos + 2 + need);
+    if (hex.length !== need || !/^[0-9A-Fa-f]+$/.test(hex) || Number.parseInt(hex, 16) > 0x10ffff) {
+      return { error: `Invalid hex escape "\\${next}"` };
+    }
+    return { end: pos + 2 + need, jsFragment: "a" };
+  }
+  if (next === "p" || next === "P") {
+    if (pattern[pos + 2] === "{") {
+      const closeBrace = pattern.indexOf("}", pos + 3);
+      if (closeBrace === -1 || closeBrace === pos + 3) {
+        return { error: `Invalid Unicode property escape "\\${next}"` };
+      }
+      return { end: closeBrace + 1, jsFragment: "\\w" };
+    }
+    if (pos + 2 < pattern.length && /[A-Za-z]/.test(pattern[pos + 2])) {
+      return { end: pos + 3, jsFragment: "\\w" };
+    }
+    return { error: `Invalid Unicode property escape "\\${next}"` };
+  }
+  if (next === "a") return { end: pos + 2, jsFragment: "\\x07" };
+  if (next === "A") return { end: pos + 2, jsFragment: "^" };
+  if (next === "z") return { end: pos + 2, jsFragment: "$" };
+  return { end: pos + 2, jsFragment: `\\${next}` };
+}
 const RUST_POSIX_CLASSES = new Set([
   "alnum",
   "alpha",
@@ -118,6 +199,7 @@ function parseRustCharClass(
     }
   }
 
+  let pendingSetOp = false;
   while (pos < pattern.length) {
     pos = skipExtendedSpace(pattern, pos, extended);
     if (pos >= pattern.length) {
@@ -125,14 +207,30 @@ function parseRustCharClass(
     }
     const ch = pattern[pos];
     if (ch === "]") {
+      if (pendingSetOp) {
+        return { error: "Character class set operator missing right-hand side" };
+      }
       return { end: pos + 1, jsClass: `${jsClass}]` };
     }
-    if (ch === "\\") {
-      if (pos + 1 >= pattern.length) {
-        return { error: "Unclosed character class" };
+    // Rust regex-syntax class set binary operators: `--` (difference), `&&` (intersection), `~~` (symmetric difference).
+    if (
+      (ch === "-" && pattern[pos + 1] === "-") ||
+      (ch === "&" && pattern[pos + 1] === "&") ||
+      (ch === "~" && pattern[pos + 1] === "~")
+    ) {
+      if (pendingSetOp) {
+        return { error: `Unexpected repeated class set operator "${ch}${ch}"` };
       }
-      jsClass += `\\${pattern[pos + 1]}`;
+      pendingSetOp = true;
       pos += 2;
+      continue;
+    }
+    if (ch === "\\") {
+      const esc = parseRustEscape(pattern, pos, true, extended);
+      if ("error" in esc) return esc;
+      jsClass += esc.jsFragment;
+      pendingSetOp = false;
+      pos = esc.end;
       continue;
     }
     if (ch === "[") {
@@ -145,6 +243,7 @@ function parseRustCharClass(
             return { error: `Invalid POSIX character class [:${rawName}:]` };
           }
           jsClass += "\\s";
+          pendingSetOp = false;
           pos += posixMatch[0].length;
           continue;
         }
@@ -157,10 +256,12 @@ function parseRustCharClass(
         return { error: err instanceof Error ? err.message : String(err) };
       }
       jsClass += "\\w";
+      pendingSetOp = false;
       pos = nested.end;
       continue;
     }
     jsClass += ch;
+    pendingSetOp = false;
     pos++;
   }
   return { error: "Unclosed character class" };
@@ -197,20 +298,12 @@ export function validateRustOtpRegex(rawPattern: string): string | null {
     }
 
     if (ch === "\\") {
-      if (pos + 1 >= pattern.length) {
-        return "Trailing backslash escape";
-      }
-      const next = pattern[pos + 1];
-      if (next >= "1" && next <= "9") {
-        return "Backreferences are not supported by Rust regex";
-      }
-      if (next === "k") {
-        return "Named backreferences are not supported by Rust regex";
-      }
-      jsOutput += `\\${next}`;
+      const esc = parseRustEscape(pattern, pos, false, scope.extended);
+      if ("error" in esc) return esc.error;
+      jsOutput += esc.jsFragment;
       scope.hasContent = true;
       lastWasFlagDirective = false;
-      pos += 2;
+      pos = esc.end;
       continue;
     }
 
@@ -258,7 +351,7 @@ export function validateRustOtpRegex(rawPattern: string): string | null {
         const closeAngle = pattern.indexOf(">", pos + 3);
         if (closeAngle === -1) return "Unclosed named capture group";
         const name = pattern.slice(pos + 3, closeAngle);
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        if (!RUST_CAPTURE_NAME_RE.test(name)) {
           return `Invalid named capture group "${name}"`;
         }
         if (captureNames.has(name)) {
@@ -266,7 +359,7 @@ export function validateRustOtpRegex(rawPattern: string): string | null {
         }
         captureNames.add(name);
         scopes.push({ kind: "named_capture", extended: scope.extended, hasContent: false });
-        jsOutput += `(?<${name}>`;
+        jsOutput += "(";
         lastWasFlagDirective = false;
         pos = closeAngle + 1;
         continue;
@@ -279,7 +372,7 @@ export function validateRustOtpRegex(rawPattern: string): string | null {
         const closeAngle = pattern.indexOf(">", pos + 4);
         if (closeAngle === -1) return "Unclosed named capture group";
         const name = pattern.slice(pos + 4, closeAngle);
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        if (!RUST_CAPTURE_NAME_RE.test(name)) {
           return `Invalid named capture group "${name}"`;
         }
         if (captureNames.has(name)) {
@@ -287,7 +380,7 @@ export function validateRustOtpRegex(rawPattern: string): string | null {
         }
         captureNames.add(name);
         scopes.push({ kind: "named_capture", extended: scope.extended, hasContent: false });
-        jsOutput += `(?<${name}>`;
+        jsOutput += "(";
         lastWasFlagDirective = false;
         pos = closeAngle + 1;
         continue;
