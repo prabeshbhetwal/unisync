@@ -487,6 +487,7 @@ const TEAM_RETRIES_PER_KIND: usize = 16;
 enum TeamRetryKind {
     Offer,
     Response,
+    Closure,
 }
 
 struct TeamRetryClaim {
@@ -641,6 +642,7 @@ impl TeamRuntime {
         let mut incoming_collectors = HashMap::new();
         let mut batch_receipts = HashMap::new();
         let self_device_id = identity.device_id();
+        storage.retire_unbound_team_offers(self_device_id, now)?;
         storage.recover_team_consents(self_device_id, now)?;
         {
             let reg = team_circles.read().expect("team_circles lock");
@@ -3435,6 +3437,10 @@ impl UniSyncEngine {
         tokio::spawn(async move {
             match kind {
                 TeamRetryKind::Offer => engine.run_outgoing_team_dispatch(id, claim).await,
+                TeamRetryKind::Closure => {
+                    let _claim = claim;
+                    engine.deliver_team_closure(id, peer).await;
+                }
                 TeamRetryKind::Response => {
                     let _claim = claim;
                     if let Err(err) = engine.deliver_team_response(id).await {
@@ -3444,6 +3450,38 @@ impl UniSyncEngine {
             }
         });
         true
+    }
+
+    fn flush_team_closures(self: &Arc<Self>, target: Option<(DeviceId, TeamCircleId)>) {
+        if let Ok(closures) = self.storage.pending_team_closures(target, now_unix_ms()) {
+            for (id, peer) in closures {
+                self.schedule_team_retry(id, TeamRetryKind::Closure, peer);
+            }
+        }
+    }
+
+    async fn deliver_team_closure(self: &Arc<Self>, id: DispatchId, peer: DeviceId) {
+        if !matches!(self.storage.record_team_closure_attempt(id, now_unix_ms()), Ok(true)) {
+            return;
+        }
+        let Ok(Some(row)) = self.load_team_dispatch(id) else { return };
+        if row.status != TeamDispatchStatus::Failed || row.direction != TeamDispatchDirection::Outgoing
+            || row.sender_device_id != self.device_id() || row.recipient_device_id != peer
+            || !self.dispatch_recipient_current(&row)
+        {
+            return;
+        }
+        let Ok(conn) = self.ensure_team_connected(peer, row.team_circle_id).await else { return };
+        let msg = TeamWireMessage::TeamDispatchCancel {
+            dispatch_id: id,
+            reason: Some("Sender closed this offer. Ask them to review and resend.".into()),
+        };
+        if self.dispatch_recipient_current(&row)
+            && !self.connectivity.stopped.load(Ordering::Acquire)
+            && send_team_message_on_conn(&conn, &msg).await.is_ok()
+        {
+            let _ = self.storage.confirm_team_closure(id);
+        }
     }
 
     async fn run_outgoing_team_dispatch(
@@ -4437,19 +4475,16 @@ impl UniSyncEngine {
         match self.storage.begin_team_stream(dispatch_id, &bindings, now_unix_ms()) {
             Ok(true) => self.refresh_team_receipt(dispatch_id),
             Ok(false) => {
-                let reason = "Team payload changed. Review and send again.";
+                let reason = match self.storage.has_team_payload_bindings(dispatch_id) {
+                    Ok(false) => "Offer predates this upgrade. Review and send again.",
+                    Ok(true) => "Team payload changed. Review and send again.",
+                    Err(_) => return,
+                };
                 if matches!(
                     self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Failed, Some(reason)),
                     Ok(true)
-                ) && self.dispatch_recipient_current(row) {
-                    let _ = self.send_team_message_to_peer(
-                        row.recipient_device_id,
-                        row.team_circle_id,
-                        &TeamWireMessage::TeamDispatchCancel {
-                            dispatch_id,
-                            reason: Some(reason.into()),
-                        },
-                    ).await;
+                ) {
+                    self.schedule_team_retry(dispatch_id, TeamRetryKind::Closure, row.recipient_device_id);
                 }
                 return;
             }
@@ -4677,6 +4712,12 @@ impl UniSyncEngine {
         ) {
             Ok(true) => self.refresh_team_receipt(row.dispatch_id),
             Ok(false) => (), // Cancellation or expiry already won.
+            Err(crate::storage::StorageError::Sqlite(err)) => {
+                // A peer that already published the inbox can replay its receipt.
+                // Never turn a local write failure into an invalid-receipt verdict.
+                warn!("Could not save Team receipt: {err}");
+                self.retry_interrupted_team_stream(row);
+            }
             Err(_) => {
                 self.fail_outgoing_dispatch(row.dispatch_id, "Invalid Team verification receipt")
             }
@@ -6094,6 +6135,7 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         team_circle_id: TeamCircleId,
     ) {
+        self.flush_team_closures(Some((peer_id, team_circle_id)));
         let Ok(queued) = self
             .storage
             .queued_dispatches_for_team(peer_id, Some(team_circle_id), now_unix_ms())
@@ -6113,6 +6155,7 @@ impl UniSyncEngine {
             return;
         }
         self.retry_pending_team_governance();
+        self.flush_team_closures(None);
         let now = now_unix_ms();
         {
             let owners = self.team_runtime.inflight_outgoing_dispatches.lock().expect("inflight dispatches lock");
@@ -6865,18 +6908,29 @@ impl UniSyncEngine {
                 dispatch_id,
                 reason,
             } => {
-                let is_counterparty = self.load_team_dispatch(dispatch_id).ok().flatten()
-                    .is_some_and(|row| row.team_circle_id == team_circle_id
-                        && match row.direction {
-                            TeamDispatchDirection::Incoming => row.sender_device_id == from_peer,
-                            TeamDispatchDirection::Outgoing => row.recipient_device_id == from_peer,
-                        });
-                if !is_counterparty || !matches!(
-                    self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Cancelled, reason.as_deref()),
-                    Ok(true)
-                ) {
+                let Ok(row) = self.load_team_dispatch(dispatch_id) else {
+                    let _ = send.reset(1u32.into());
+                    return;
+                };
+                if !row.is_some_and(|row| row.team_circle_id == team_circle_id
+                    && match row.direction {
+                        TeamDispatchDirection::Incoming => row.sender_device_id == from_peer,
+                        TeamDispatchDirection::Outgoing => row.recipient_device_id == from_peer,
+                    })
+                {
                     let _ = send.finish();
                     return;
+                }
+                match self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Cancelled, reason.as_deref()) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        let _ = send.finish();
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = send.reset(1u32.into());
+                        return;
+                    }
                 }
                 if let Some(st) = self
                     .team_runtime
@@ -8227,6 +8281,8 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
         ("retry", TeamDispatchStatus::AcceptedVerified),
         ("edited", TeamDispatchStatus::Failed),
         ("gone", TeamDispatchStatus::Declined),
+        ("legacy", TeamDispatchStatus::Failed),
+        ("receipt", TeamDispatchStatus::AcceptedVerified),
     ] {
         let item = host.capture_manual_text(label.into(), None, None, &ClipboardProbe::default())
             .await.unwrap().unwrap();
@@ -8250,7 +8306,34 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
+        if label == "legacy" {
+            // Simulate a pending pre-upgrade offer. No consent or payload was sent.
+            host.storage.with_conn(|db| {
+                db.execute("DELETE FROM team_dispatch_payloads WHERE dispatch_id=?1", [id.0.to_string()])?;
+                Ok(())
+            }).unwrap();
+            host.storage.retire_unbound_team_offers(host.device_id(), now_unix_ms()).unwrap();
+            let row = host.storage.get_team_dispatch(id).unwrap().unwrap();
+            assert_eq!(row.status, TeamDispatchStatus::Failed);
+            assert!(row.error_reason.unwrap().contains("predates this upgrade"));
+            host.flush_all_queued_team_dispatches().await;
+            timeout(Duration::from_secs(10), async {
+                while peer.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::Cancelled {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(peer.list_pending_team_offers().is_empty());
+            continue;
+        }
         let action = match label {
+            "receipt" => {
+                host.storage.with_conn(|db| {
+                    db.execute_batch("CREATE TEMP TRIGGER fail_receipt AFTER UPDATE OF status ON team_dispatches
+                        WHEN NEW.status='accepted_verified' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+                    Ok(())
+                }).unwrap();
+                TeamOfferAction::AcceptAll
+            }
             "retry" => {
                 host.storage.with_conn(|db| {
                     db.execute_batch("CREATE TEMP TRIGGER fail_grants AFTER UPDATE OF status ON team_dispatches
@@ -8260,6 +8343,12 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
                 TeamOfferAction::AcceptAll
             }
             "edited" => {
+                // The first closing message must not get FIN on a failed save.
+                peer.storage.with_conn(|db| {
+                    db.execute_batch("CREATE TEMP TRIGGER fail_close AFTER UPDATE OF status ON team_dispatches
+                        WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+                    Ok(())
+                }).unwrap();
                 assert!(host.set_ocr_text(item.id, "post-review OCR".into()).await.unwrap());
                 TeamOfferAction::AcceptAll
             }
@@ -8269,6 +8358,44 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
             }
         };
         peer.respond_team_offer(id, action, None, false).await.unwrap();
+        if label == "edited" {
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let attempted = host.storage.with_conn(|db| Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM team_dispatch_closures WHERE dispatch_id=?1 AND attempted_ms>0)",
+                        [id.0.to_string()], |r| r.get::<_, bool>(0),
+                    )?)).unwrap();
+                    if attempted && !host.team_runtime.retrying.lock().unwrap().contains_key(&id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(peer.storage.team_response_confirmed(id).unwrap());
+            assert_eq!(peer.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Streaming);
+            let conn = host.ensure_team_connected(peer.device_id(), tid).await.unwrap();
+            conn.close(0u32.into(), b"restart link");
+            peer.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_close")?;
+                Ok(())
+            }).unwrap();
+            let new_conn = host.ensure_team_connected(peer.device_id(), tid).await.unwrap();
+            assert_ne!(conn.stable_id(), new_conn.stable_id());
+        }
+        if label == "receipt" {
+            timeout(Duration::from_secs(10), async {
+                while status() != TeamDispatchStatus::QueuedOffline || owned() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(peer.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::AcceptedVerified);
+            host.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_receipt")?;
+                Ok(())
+            }).unwrap();
+            assert!(host.delete_item(item.id, true).await.unwrap());
+            host.flush_all_queued_team_dispatches().await;
+        }
         if retry {
             timeout(Duration::from_secs(10), async {
                 while owned() {
@@ -8292,7 +8419,7 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap_or_else(|_| panic!("{label}: {:?}", status()));
-        assert_eq!(peer.list_team_inbox(Some(tid)).unwrap().len(), 1);
+        assert_eq!(peer.list_team_inbox(Some(tid)).unwrap().len(), if label == "receipt" { 2 } else { 1 });
     }
     host.shutdown();
     peer.shutdown();

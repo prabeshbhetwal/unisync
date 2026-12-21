@@ -185,6 +185,20 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
                 REFERENCES team_dispatch_items(dispatch_id, item_index) ON DELETE CASCADE
         );
 
+        -- The sender can fail after a receiver has already acknowledged
+        -- consent. Keep the closing message until the peer confirms it.
+        CREATE TABLE IF NOT EXISTS team_dispatch_closures (
+            dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            attempted_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TRIGGER IF NOT EXISTS queue_team_dispatch_closure
+        AFTER UPDATE OF status ON team_dispatches
+        WHEN NEW.direction='outgoing' AND NEW.status='failed'
+             AND OLD.status IN ('offering','queued_offline','awaiting_consent','streaming')
+        BEGIN
+            INSERT OR IGNORE INTO team_dispatch_closures(dispatch_id) VALUES (NEW.dispatch_id);
+        END;
+
         CREATE INDEX IF NOT EXISTS idx_team_dispatch_blob_grant
             ON team_dispatch_items (dispatch_id, blob_hash)
             WHERE blob_hash IS NOT NULL;
@@ -1715,6 +1729,64 @@ impl Storage {
         })
     }
 
+    /// Never manufacture a binding from current history for an earlier offer.
+    /// Keep acknowledged decisions for decline or saved receipt reconciliation.
+    pub(crate) fn retire_unbound_team_offers(&self, sender: DeviceId, now: u64) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute(
+                "UPDATE team_dispatches AS d SET status='failed', updated_at_ms=?2,
+                     error_reason='Offer predates this upgrade. Review and send again.'
+                 WHERE d.direction='outgoing' AND d.sender_device_id=?1
+                   AND d.status IN ('offering','queued_offline','awaiting_consent')
+                   AND NOT EXISTS (SELECT 1 FROM team_dispatch_consents c WHERE c.dispatch_id=d.dispatch_id)
+                   AND NOT EXISTS (SELECT 1 FROM team_dispatch_payloads p WHERE p.dispatch_id=d.dispatch_id)",
+                params![sender.to_hex(), now as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_team_closures(
+        &self, target: Option<(DeviceId, TeamCircleId)>, now: u64,
+    ) -> Result<Vec<(DispatchId, DeviceId)>, StorageError> {
+        self.with_conn(|db| {
+            let mut stmt = db.prepare(
+                "SELECT d.dispatch_id,d.recipient_device_id FROM team_dispatch_closures c
+                 JOIN team_dispatches d USING(dispatch_id)
+                 JOIN team_member_devices m ON m.team_circle_id=d.team_circle_id
+                    AND m.device_id=d.recipient_device_id AND m.user_id=d.recipient_user_id
+                 WHERE d.status='failed' AND d.direction='outgoing'
+                    AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?1)
+                    AND (?2 IS NULL OR (d.recipient_device_id=?2 AND d.team_circle_id=?3))
+                 ORDER BY ROW_NUMBER() OVER (PARTITION BY d.recipient_device_id ORDER BY c.attempted_ms,d.dispatch_id),
+                    c.attempted_ms,d.dispatch_id LIMIT 64",
+            )?;
+            let mut rows = stmt.query(params![now as i64, target.map(|t| t.0.to_hex()), target.map(|t| t.1.to_hex())])?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id = parse_uuid(&row.get::<_, String>(0)?, "dispatch_id")?;
+                result.push((DispatchId(id), parse_device_id(&row.get::<_, String>(1)?)?));
+            }
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn record_team_closure_attempt(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.execute(
+                "UPDATE team_dispatch_closures SET attempted_ms=?2 WHERE dispatch_id=?1",
+                params![id.0.to_string(), now as i64],
+            )? == 1)
+        })
+    }
+
+    pub(crate) fn confirm_team_closure(&self, id: DispatchId) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute("DELETE FROM team_dispatch_closures WHERE dispatch_id=?1", [id.0.to_string()])?;
+            Ok(())
+        })
+    }
+
     /// A crash after acknowledging a response can leave no live consent waiter.
     /// Interrupted streams also need to reconcile with the receiver before resending.
     pub(crate) fn recover_team_consents(
@@ -1957,6 +2029,15 @@ impl Storage {
             tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [key])?;
             tx.commit()?;
             Ok(true)
+        })
+    }
+
+    pub(crate) fn has_team_payload_bindings(&self, id: DispatchId) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_dispatch_payloads WHERE dispatch_id=?1)",
+                [id.0.to_string()], |row| row.get(0),
+            )?)
         })
     }
 
