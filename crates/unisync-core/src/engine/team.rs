@@ -29,7 +29,7 @@ use crate::team_shield::{
     DEFAULT_OVERRIDDEN_SECRET_TTL_MS,
 };
 use crate::team_storage::{
-    PeerConsentOutcome, StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
+    PeerConsentOutcome, PendingTeamRemoval, StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
     TeamDispatchItemDecision, TeamDispatchItemRow, TeamDispatchRow, TeamDispatchStatus,
     TeamInboxItemRow,
 };
@@ -579,11 +579,41 @@ impl TeamRuntime {
 
         // Hydrate active Team Circles from SQLCipher into the shared `TeamCircleRegistry`.
         let _ = storage.purge_expired_team_data(now);
+        // A verified removal can outlive a failed roster write. Replay it
+        // before loading any old roster or allowing a peer to authenticate.
+        let mut pending_governance = HashMap::new();
+        let mut replacements = Vec::new();
+        for (tid, change) in storage.pending_team_removals()? {
+            match change {
+                PendingTeamRemoval::Replace(snapshot) => {
+                    let mgr = TeamCircleManager::from_snapshot(*snapshot)?;
+                    let role = mgr.role_of_device(&identity.device_id()).unwrap_or(TeamRole::Member);
+                    if storage.save_team_circle_snapshot(mgr.snapshot(), role).is_err() {
+                        pending_governance.insert(tid, None);
+                        replacements.push(mgr);
+                    }
+                }
+                PendingTeamRemoval::Wipe(status) => {
+                    if storage.wipe_team_circle_credentials(tid, status, now).is_err() {
+                        pending_governance.insert(tid, Some(status));
+                    }
+                }
+            }
+        }
         let stored_circles = storage.list_team_circles(true)?;
         {
             let mut reg = team_circles.write().expect("team_circles lock");
+            for mgr in replacements {
+                if !mgr.is_dissolved() && mgr.is_active_device(&identity.device_id())
+                    && mgr.policy().expires_at_ms.is_none_or(|exp| exp > now)
+                {
+                    reg.insert(mgr);
+                }
+            }
             for rec in stored_circles {
-                if rec.expires_at_ms.is_some_and(|exp| exp <= now) {
+                if pending_governance.contains_key(&rec.team_circle_id)
+                    || rec.expires_at_ms.is_some_and(|exp| exp <= now)
+                {
                     continue;
                 }
                 if let Ok(Some(snap)) = storage.load_team_circle_snapshot(rec.team_circle_id) {
@@ -800,7 +830,7 @@ impl TeamRuntime {
             retrying: Mutex::new(HashMap::new()),
             inflight_changed: Notify::new(),
             roster_changed: tokio::sync::watch::channel(()).0,
-            pending_governance: Mutex::new(HashMap::new()),
+            pending_governance: Mutex::new(pending_governance),
             team_peer_addrs: Mutex::new(HashMap::new()),
             discovered_team_rooms: RwLock::new(HashMap::new()),
             pending_incoming_offers: Mutex::new(pending_incoming_offers),
@@ -1094,6 +1124,15 @@ fn build_sanitized_team_payload(
         ocr_text: rec.ocr_text.clone(),
         total_size_bytes: rec.total_size_bytes,
     }
+}
+
+// Bind the complete sanitized payload, including OCR and other derived
+// metadata that can change independently of the primary content hash.
+fn team_payload_digest(payload: &TeamItemPayload) -> Result<[u8; 32], EngineError> {
+    let mut digest = blake3::Hasher::new();
+    ciborium::into_writer(payload, &mut digest)
+        .map_err(|e| EngineError::State(format!("Could not bind Team payload: {e}")))?;
+    Ok(*digest.finalize().as_bytes())
 }
 
 fn extract_planned_blobs(rec: &PasteRecord) -> (Option<[u8; 32]>, Vec<PlannedBlobSlice>) {
@@ -3173,6 +3212,7 @@ impl UniSyncEngine {
                 let mut item_blobs = HashMap::new();
                 let mut overridden_indices = HashSet::new();
                 let mut total_bytes = 0u64;
+                let mut bindings = Vec::with_capacity(records.len());
 
                 for (idx, rec) in records.iter().enumerate() {
                     let idx_u32 = idx as u32;
@@ -3181,6 +3221,9 @@ impl UniSyncEngine {
                         overridden_indices.insert(idx_u32);
                     }
                     let summary = build_team_offer_summary(idx_u32, rec, is_overridden)?;
+                    bindings.push(team_payload_digest(&build_sanitized_team_payload(
+                        idx_u32, summary.team_item_id, rec,
+                    ))?);
                     let (primary_blob_hash, planned_blobs) = extract_planned_blobs(rec);
                     if let Some(h) = primary_blob_hash {
                         item_primary_blob_hashes.insert(idx_u32, h);
@@ -3232,10 +3275,11 @@ impl UniSyncEngine {
                     created_at_ms: now,
                     updated_at_ms: now,
                 };
-                self.storage.insert_team_dispatch_with_items(
+                self.storage.insert_bound_dispatch(
                     &dispatch_row,
                     &item_rows,
                     review.as_ref().map(|(_, target)| (&source_spaces, *target)),
+                    &bindings,
                 )?;
 
                 self.team_runtime
@@ -3701,12 +3745,16 @@ impl UniSyncEngine {
 
         let recovering = row.accepted_items != 0
             || items.iter().any(|item| item.decision == TeamDispatchItemDecision::Accepted);
-        if !recovering && self.validate_outgoing_sources(dispatch_id, &items).is_none() {
-            return;
-        }
         let Ok(saved) = self.storage.team_consent(dispatch_id) else {
             return;
         };
+        if let Some((TeamConsentDecision::Declined { reason }, _)) = &saved {
+            self.finish_outgoing_decline(dispatch_id, reason.as_deref());
+            return;
+        }
+        if !recovering && self.validate_outgoing_sources(dispatch_id, &items).is_none() {
+            return;
+        }
 
         // Ensure /unisync/team/1 connection strictly keyed by (recipient_device_id, team_circle_id).
         let connect_res = tokio::select! {
@@ -4230,6 +4278,10 @@ impl UniSyncEngine {
         if !self.dispatch_recipient_current(&row) {
             return;
         }
+        if let TeamConsentDecision::Declined { reason } = &decision {
+            self.finish_outgoing_decline(dispatch_id, reason.as_deref());
+            return;
+        }
         let Some(items) = self.validate_and_load_outgoing_dispatch_items(dispatch_id, &row) else {
             return;
         };
@@ -4278,6 +4330,13 @@ impl UniSyncEngine {
         }
     }
 
+    fn finish_outgoing_decline(&self, id: DispatchId, reason: Option<&str>) {
+        if matches!(self.storage.decline_outgoing_dispatch(id, reason, now_unix_ms()), Ok(true)) {
+            self.refresh_team_receipt(id);
+            self.team_runtime.outgoing_dispatches.lock().expect("outgoing dispatches lock").remove(&id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_outgoing_dispatch_decision(
         self: &Arc<Self>,
@@ -4295,18 +4354,7 @@ impl UniSyncEngine {
 
         let accepted_indices: HashSet<u32> = match decision {
             TeamConsentDecision::Declined { reason } => {
-                for item in items {
-                    let _ = self.storage.update_dispatch_item_decision(
-                        dispatch_id,
-                        item.item_index,
-                        TeamDispatchItemDecision::Skipped,
-                    );
-                }
-                let _ = self.transition_team_dispatch(
-                    dispatch_id,
-                    TeamDispatchStatus::Declined,
-                    reason.as_deref(),
-                );
+                self.finish_outgoing_decline(dispatch_id, reason.as_deref());
                 return;
             }
             TeamConsentDecision::AcceptAll => items.iter().map(|i| i.item_index).collect(),
@@ -4334,44 +4382,7 @@ impl UniSyncEngine {
             return;
         }
 
-        // Persist per-item capability grants BEFORE entering `Streaming` status.
-        for item in items {
-            let dec = if accepted_indices.contains(&item.item_index) {
-                TeamDispatchItemDecision::Accepted
-            } else {
-                TeamDispatchItemDecision::Skipped
-            };
-            if !matches!(
-                self.storage
-                    .update_dispatch_item_decision(dispatch_id, item.item_index, dec),
-                Ok(true)
-            ) {
-                self.fail_outgoing_dispatch(dispatch_id, "Could not save Team selection");
-                return;
-            }
-        }
         let accepted_count = accepted_indices.len() as u32;
-        if !matches!(
-            self.storage.update_team_dispatch_status(
-                dispatch_id,
-                TeamDispatchStatus::Streaming,
-                None,
-                now_unix_ms(),
-            ),
-            Ok(true)
-        ) || !matches!(
-            self.storage.update_team_dispatch_progress(
-                dispatch_id,
-                accepted_count,
-                0,
-                now_unix_ms(),
-            ),
-            Ok(true)
-        ) {
-            return;
-        }
-        self.refresh_team_receipt(dispatch_id);
-
         // Step 4: Send sanitized inline payloads ONLY for accepted items.
         let (payloads, blob_jobs) = {
             let out = self
@@ -4411,6 +4422,44 @@ impl UniSyncEngine {
             }
             (payloads, jobs)
         };
+
+        let bindings = payloads.iter().map(|payload| {
+            team_payload_digest(payload).map(|digest| (payload.item_index, digest))
+        }).collect::<Result<Vec<_>, _>>();
+        let Ok(bindings) = bindings else {
+            self.fail_outgoing_dispatch(dispatch_id, "Could not validate reviewed payload");
+            return;
+        };
+        if bindings.len() != accepted_indices.len() {
+            self.fail_outgoing_dispatch(dispatch_id, "Incomplete Team payload");
+            return;
+        }
+        match self.storage.begin_team_stream(dispatch_id, &bindings, now_unix_ms()) {
+            Ok(true) => self.refresh_team_receipt(dispatch_id),
+            Ok(false) => {
+                let reason = "Team payload changed. Review and send again.";
+                if matches!(
+                    self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Failed, Some(reason)),
+                    Ok(true)
+                ) && self.dispatch_recipient_current(row) {
+                    let _ = self.send_team_message_to_peer(
+                        row.recipient_device_id,
+                        row.team_circle_id,
+                        &TeamWireMessage::TeamDispatchCancel {
+                            dispatch_id,
+                            reason: Some(reason.into()),
+                        },
+                    ).await;
+                }
+                return;
+            }
+            Err(err) => {
+                // The durable consent is intact. The periodic worker can
+                // resume this decision after the current owner drops.
+                warn!(%dispatch_id, "Could not commit Team grants: {err}");
+                return;
+            }
+        }
 
         if cancel_flag.load(Ordering::Acquire) {
             return;
@@ -6065,6 +6114,12 @@ impl UniSyncEngine {
         }
         self.retry_pending_team_governance();
         let now = now_unix_ms();
+        {
+            let owners = self.team_runtime.inflight_outgoing_dispatches.lock().expect("inflight dispatches lock");
+            if let Err(err) = self.storage.recover_idle_team_consents(self.device_id(), now, &owners) {
+                warn!("Could not recover pending Team decisions: {err}");
+            }
+        }
         if let Ok(ids) = self.storage.pending_team_responses(now) {
             let selected: Vec<_> = ids.into_iter()
                 .filter_map(|(id, peer)| self.schedule_team_retry(id, TeamRetryKind::Response, peer).then_some(id))
@@ -7220,6 +7275,16 @@ impl UniSyncEngine {
 
             let mut persistence_failed = false;
             let mut pending = self.team_runtime.pending_governance.lock().expect("pending governance lock");
+            let removed: Vec<_> = mgr.active_devices().into_iter()
+                .map(|dev| dev.profile.device_id)
+                .filter(|id| !next.is_active_device(id))
+                .collect();
+            if removed_status.is_some() || !removed.is_empty() || pending.contains_key(&team_circle_id) {
+                if let Err(err) = self.storage.stage_team_removal(next.snapshot(), removed_status) {
+                    // Still attempt the primary write and enforce the removal in memory.
+                    tracing::error!(%team_circle_id, "Could not journal Team removal: {err}");
+                }
+            }
             if let Some(status) = removed_status {
                 reg.remove(&team_circle_id);
                 if let Err(err) = self.storage.wipe_team_circle_credentials(team_circle_id, status, now) {
@@ -7233,10 +7298,6 @@ impl UniSyncEngine {
                 let role = next.role_of_device(&self_id).unwrap_or(TeamRole::Member);
                 if let Err(err) = self.storage.save_team_circle_snapshot(next.snapshot(), role) {
                     tracing::error!(%team_circle_id, "Team snapshot save failed: {err}");
-                    let removed: Vec<_> = mgr.active_devices().into_iter()
-                        .map(|dev| dev.profile.device_id)
-                        .filter(|id| !next.is_active_device(id))
-                        .collect();
                     if removed.is_empty() && !pending.contains_key(&team_circle_id) {
                         return ApplyTeamEpochsOutcome {
                             persistence_failed: true,
@@ -8152,6 +8213,93 @@ async fn blocked_peer_leaves_capacity_and_unlimited_consent_resumes_without_a_wa
 }
 
 #[tokio::test]
+async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+
+    for (label, expected) in [
+        ("retry", TeamDispatchStatus::AcceptedVerified),
+        ("edited", TeamDispatchStatus::Failed),
+        ("gone", TeamDispatchStatus::Declined),
+    ] {
+        let item = host.capture_manual_text(label.into(), None, None, &ClipboardProbe::default())
+            .await.unwrap().unwrap();
+        let retry = label == "retry";
+        let batch = host.dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: if retry { 600 } else { 0 },
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: peer.user_identity().user_id,
+                recipient_device_ids: vec![peer.device_id()],
+                item_ids: vec![item.id],
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        }).await.unwrap();
+        let id = batch.device_receipts[0].dispatch_id;
+        let owned = || host.team_runtime.inflight_outgoing_dispatches.lock().unwrap().contains(&id);
+        let status = || host.storage.get_team_dispatch(id).unwrap().unwrap().status;
+        timeout(Duration::from_secs(10), async {
+            while status() != TeamDispatchStatus::AwaitingConsent || owned() != retry {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let action = match label {
+            "retry" => {
+                host.storage.with_conn(|db| {
+                    db.execute_batch("CREATE TEMP TRIGGER fail_grants AFTER UPDATE OF status ON team_dispatches
+                        WHEN NEW.status='streaming' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+                    Ok(())
+                }).unwrap();
+                TeamOfferAction::AcceptAll
+            }
+            "edited" => {
+                assert!(host.set_ocr_text(item.id, "post-review OCR".into()).await.unwrap());
+                TeamOfferAction::AcceptAll
+            }
+            _ => {
+                assert!(host.delete_item(item.id, true).await.unwrap());
+                TeamOfferAction::Decline
+            }
+        };
+        peer.respond_team_offer(id, action, None, false).await.unwrap();
+        if retry {
+            timeout(Duration::from_secs(10), async {
+                while owned() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(host.storage.team_consent(id).unwrap().is_some());
+            assert!(peer.storage.team_response_confirmed(id).unwrap());
+            assert_eq!(host.storage.list_dispatch_items(id).unwrap()[0].decision, TeamDispatchItemDecision::Pending);
+            assert_ne!(status(), TeamDispatchStatus::Streaming);
+            host.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_grants")?;
+                Ok(())
+            }).unwrap();
+            host.flush_all_queued_team_dispatches().await;
+        }
+        timeout(Duration::from_secs(12), async {
+            while status() != expected || (label == "edited" &&
+                peer.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::Cancelled)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{label}: {:?}", status()));
+        assert_eq!(peer.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    }
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
 async fn failed_epoch_commit_resets_the_stream_and_allows_retry() {
     let dir = tempfile::tempdir().unwrap();
     let [host, peer, guest] = revocation_fixture(&dir).await;
@@ -8240,15 +8388,24 @@ async fn signed_departure_cancels_live_work_when_snapshot_save_fails() {
     assert!(!host.team_circles.read().unwrap().get(&tid).unwrap().is_active_device(&peer.device_id()));
     assert_eq!(host.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Cancelled);
     assert!(host.team_runtime.pending_governance.lock().unwrap().contains_key(&tid));
-    host.storage.with_conn(|db| {
-        db.execute_batch("DROP TRIGGER fail_removal")?;
-        Ok(())
-    }).unwrap();
-    host.flush_all_queued_team_dispatches().await;
-    assert!(host.team_runtime.pending_governance.lock().unwrap().is_empty());
-    let saved = host.storage.load_team_circle_snapshot(tid).unwrap().unwrap();
-    assert!(!TeamCircleManager::from_snapshot(saved).unwrap().is_active_device(&peer.device_id()));
+    assert_eq!(host.storage.pending_team_removals().unwrap().len(), 1);
+    // Restart before the periodic retry can succeed. The fault only affects
+    // the old SQLite connection. Startup must not authorize the stale roster.
+    let original = host.device_id();
+    let peer_id = peer.device_id();
     host.shutdown();
+    drop(host);
+    let mut cfg = EngineConfig::default_for(dir.path().join("Host"), "Host".into(), PlatformKind::Linux);
+    cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    assert_eq!(restarted.device_id(), original);
+    assert!(!restarted.team_peer_active(tid, sender, peer_id));
+    assert!(restarted.storage.pending_team_removals().unwrap().is_empty());
+    let saved = restarted.storage.load_team_circle_snapshot(tid).unwrap().unwrap();
+    assert!(!TeamCircleManager::from_snapshot(saved).unwrap().is_active_device(&peer_id));
+    restarted.shutdown();
     peer.shutdown();
     guest.shutdown();
 }

@@ -2,7 +2,7 @@
 //! and the strictly quarantined Team Inbox (`CD-13`, `CD-14`, `swarm-03` Part 4).
 //!
 //! Security invariants:
-//! - All 8 Team tables are structurally disjoint from Personal `circle_state`, `paste_items`,
+//! - The Team tables are structurally disjoint from Personal `circle_state`, `paste_items`,
 //!   and `paste_fts`.
 //! - Incoming Team items NEVER touch `paste_items` or `paste_fts` until the user explicitly calls
 //!   [`Storage::promote_team_inbox_item_to_personal`], which is idempotent via `promoted_paste_id`.
@@ -60,6 +60,15 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
 
         CREATE INDEX IF NOT EXISTS idx_team_circles_status_exp
             ON team_circles (status, expires_at_ms);
+
+        -- Commit verified removals before replacing the materialized roster.
+        -- A failed write cannot make startup trust the preceding roster.
+        CREATE TABLE IF NOT EXISTS team_pending_removals (
+            team_circle_id TEXT PRIMARY KEY REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            snapshot_cbor BLOB,
+            wipe_status TEXT,
+            CHECK ((snapshot_cbor IS NULL) != (wipe_status IS NULL))
+        );
 
         -- 3. Materialized User -> Devices Index (fast roster rendering & blinded ptag resolution)
         CREATE TABLE IF NOT EXISTS team_member_devices (
@@ -167,6 +176,15 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
                 REFERENCES team_dispatch_items(dispatch_id, item_index) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS team_dispatch_payloads (
+            dispatch_id TEXT NOT NULL,
+            item_index INTEGER NOT NULL,
+            digest BLOB NOT NULL CHECK(length(digest) = 32),
+            PRIMARY KEY (dispatch_id, item_index),
+            FOREIGN KEY (dispatch_id, item_index)
+                REFERENCES team_dispatch_items(dispatch_id, item_index) ON DELETE CASCADE
+        );
+
         CREATE INDEX IF NOT EXISTS idx_team_dispatch_blob_grant
             ON team_dispatch_items (dispatch_id, blob_hash)
             WHERE blob_hash IS NOT NULL;
@@ -263,6 +281,11 @@ pub enum TeamCircleStatus {
     Revoked,
     Left,
     Dissolved,
+}
+
+pub(crate) enum PendingTeamRemoval {
+    Replace(Box<TeamCircleSnapshot>),
+    Wipe(TeamCircleStatus),
 }
 
 impl TeamCircleStatus {
@@ -887,6 +910,57 @@ impl Storage {
 
     // ── 2. Team Circles & Materialized Member Devices ──────────────────────────────────────────
 
+    /// A separate SQLCipher transaction survives a failed roster save or wipe.
+    /// A self-removal only needs the terminal status, never another copy of the key.
+    pub(crate) fn stage_team_removal(
+        &self,
+        snapshot: &TeamCircleSnapshot,
+        wipe: Option<TeamCircleStatus>,
+    ) -> Result<(), StorageError> {
+        let mut bytes = Vec::new();
+        if wipe.is_none() {
+            ciborium::into_writer(snapshot, &mut bytes)
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+        }
+        self.with_conn(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO team_pending_removals(team_circle_id,snapshot_cbor,wipe_status)
+                 VALUES (?1,?2,?3)",
+                params![snapshot.latest_epoch.body.team_circle_id.to_hex(),
+                        wipe.is_none().then_some(bytes), wipe.map(TeamCircleStatus::as_str)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_team_removals(
+        &self,
+    ) -> Result<Vec<(TeamCircleId, PendingTeamRemoval)>, StorageError> {
+        self.with_conn(|db| {
+            let mut stmt = db.prepare(
+                "SELECT team_circle_id,snapshot_cbor,wipe_status FROM team_pending_removals",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next()? {
+                let tid = parse_team_id(&row.get::<_, String>(0)?)?;
+                let change = if let Some(status) = row.get::<_, Option<String>>(2)? {
+                    PendingTeamRemoval::Wipe(TeamCircleStatus::from_db_str(&status)?)
+                } else {
+                    let bytes: Vec<u8> = row.get(1)?;
+                    let snapshot: TeamCircleSnapshot = ciborium::from_reader(bytes.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if snapshot.latest_epoch.body.team_circle_id != tid {
+                        return Err(StorageError::Corrupt("Mismatched Team removal".into()));
+                    }
+                    PendingTeamRemoval::Replace(Box::new(snapshot))
+                };
+                pending.push((tid, change));
+            }
+            Ok(pending)
+        })
+    }
+
     /// Atomically persists a verified `TeamCircleSnapshot` and materializes its active
     /// `User -> Devices` roster into `team_member_devices`, preserving per-sender `auto_accept_sender`
     /// toggles and `last_seen_ms` timestamps across epoch updates.
@@ -1068,6 +1142,7 @@ impl Storage {
                    )",
                 params![&tid_hex, updated_at_ms as i64],
             )?;
+            tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [&tid_hex])?;
             tx.commit()?;
             Ok(())
         })
@@ -1284,6 +1359,7 @@ impl Storage {
                  WHERE team_circle_id = ?1 AND promoted_paste_id IS NULL",
                 params![&tid_hex],
             )?;
+            tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [&tid_hex])?;
             tx.commit()?;
             Ok(true)
         })
@@ -1452,6 +1528,19 @@ impl Storage {
         items: &[TeamDispatchItemRow],
         review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
     ) -> Result<(), StorageError> {
+        self.insert_bound_dispatch(dispatch, items, review, &[])
+    }
+
+    pub(crate) fn insert_bound_dispatch(
+        &self,
+        dispatch: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+        bindings: &[[u8; 32]],
+    ) -> Result<(), StorageError> {
+        if !bindings.is_empty() && bindings.len() != items.len() {
+            return Err(StorageError::Corrupt("Incomplete Team payload binding".into()));
+        }
         if items.is_empty() {
             return Err(StorageError::Corrupt(
                 "team dispatch requires at least one item".into(),
@@ -1461,6 +1550,12 @@ impl Storage {
             let tx = conn.transaction()?;
             Self::insert_team_dispatch_in(&tx, dispatch)?;
             Self::insert_dispatch_manifest_in(&tx, items, review)?;
+            for (item, digest) in items.iter().zip(bindings) {
+                tx.execute(
+                    "INSERT INTO team_dispatch_payloads(dispatch_id,item_index,digest) VALUES (?1,?2,?3)",
+                    params![dispatch.dispatch_id.0.to_string(), item.item_index, digest.as_slice()],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -1635,6 +1730,30 @@ impl Storage {
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
                    AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
                 params![sender.to_hex(), now as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The caller holds the ownership lock until commit. Never tear down
+    /// another worker's active stream or wait for a restart after a write fault.
+    pub(crate) fn recover_idle_team_consents(
+        &self, sender: DeviceId, now: u64, active: &std::collections::HashSet<DispatchId>,
+    ) -> Result<(), StorageError> {
+        let owners = serde_json::to_string(&active.iter().map(|id| id.0).collect::<Vec<_>>())
+            .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|db| {
+            db.execute(
+                "UPDATE team_dispatches SET status='queued_offline' WHERE dispatch_id IN (
+                    SELECT d.dispatch_id FROM team_dispatches d
+                    JOIN team_dispatch_consents c USING(dispatch_id)
+                    WHERE d.direction='outgoing' AND d.sender_device_id=?1
+                      AND d.status IN ('awaiting_consent','streaming')
+                      AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?2)
+                      AND d.dispatch_id NOT IN (SELECT value FROM json_each(?3))
+                    ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64
+                 )",
+                params![sender.to_hex(), now as i64, owners],
             )?;
             Ok(())
         })
@@ -1816,6 +1935,64 @@ impl Storage {
             }
             tx.commit()?;
             Ok(total)
+        })
+    }
+
+    /// Decide from the durable manifest even if the source is gone.
+    pub(crate) fn decline_outgoing_dispatch(
+        &self, id: DispatchId, reason: Option<&str>, now: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            let tx = db.transaction()?;
+            let key = id.0.to_string();
+            if tx.execute(
+                "UPDATE team_dispatches SET status='declined', error_reason=?2, updated_at_ms=?3
+                 WHERE dispatch_id=?1 AND direction='outgoing'
+                   AND status IN ('offering','queued_offline','awaiting_consent')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+                params![key, reason, now as i64],
+            )? != 1 {
+                return Ok(false);
+            }
+            tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [key])?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// Grant precisely the payloads about to go on the wire. Roll back all
+    /// capabilities if a status write fails or a reviewed payload changed.
+    pub(crate) fn begin_team_stream(
+        &self, id: DispatchId, bindings: &[(u32, [u8; 32])], now: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            let tx = db.transaction()?;
+            let key = id.0.to_string();
+            if tx.execute(
+                "UPDATE team_dispatches
+                 SET status='streaming', accepted_items=?2, transferred_bytes=0,
+                     updated_at_ms=?3, error_reason=NULL
+                 WHERE dispatch_id=?1 AND direction='outgoing' AND status='awaiting_consent'
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+                params![key, bindings.len() as i64, now as i64],
+            )? != 1 {
+                return Ok(false);
+            }
+            tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [&key])?;
+            for (index, digest) in bindings {
+                if tx.execute(
+                    "UPDATE team_dispatch_items SET decision='accepted'
+                     WHERE dispatch_id=?1 AND item_index=?2 AND EXISTS (
+                         SELECT 1 FROM team_dispatch_payloads
+                         WHERE dispatch_id=?1 AND item_index=?2 AND digest=?3
+                     )",
+                    params![key, index, digest.as_slice()],
+                )? != 1 {
+                    return Ok(false);
+                }
+            }
+            tx.commit()?;
+            Ok(true)
         })
     }
 
@@ -2629,6 +2806,7 @@ impl Storage {
             };
             let expired_circles = expired_circle_ids.len();
             for tid in &expired_circle_ids {
+                tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [tid])?;
                 tx.execute("DELETE FROM kv_config WHERE key='team/last_join' AND value LIKE ?1",
                     [format!("%:{tid}")])?;
                 tx.execute(
