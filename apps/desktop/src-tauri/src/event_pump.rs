@@ -473,6 +473,7 @@ pub(crate) struct EventPumpTracker {
     // The last snapshot can exceed the event ring. Keep its membership separately so
     // replaying older offers cannot evict IDs of newer, still-buffered events.
     pending_snapshot_ids: HashSet<Uuid>,
+    live_offers_since_refresh: usize,
     seen_transfer_states: HashMap<Uuid, (TransferStatus, u64, u32)>,
     transfer_last_emit: HashMap<Uuid, Instant>,
 }
@@ -532,8 +533,27 @@ impl EventPumpTracker {
     /// Records an incoming `EngineEvent::TeamOfferArrived` and returns `true` iff this dispatch
     /// has NOT already been delivered (e.g. by lag recovery before a still-buffered event).
     pub(crate) fn note_team_offer_arrived(&mut self, dispatch_id: Uuid) -> bool {
-        !self.pending_snapshot_ids.contains(&dispatch_id)
-            && self.delivered_team_offer_ids.insert(dispatch_id)
+        if self.pending_snapshot_ids.contains(&dispatch_id)
+            || !self.delivered_team_offer_ids.insert(dispatch_id)
+        {
+            return false;
+        }
+        self.live_offers_since_refresh += 1;
+        true
+    }
+
+    // Before the live FIFO rolls over, retain only offers that are both
+    // delivered and still pending. Storage can already contain future events.
+    fn refresh_delivered_offers(&mut self, pending: &[TeamArrivalOfferSnapshot]) {
+        self.pending_snapshot_ids = pending
+            .iter()
+            .map(|offer| offer.dispatch_id.0)
+            .filter(|id| {
+                self.pending_snapshot_ids.contains(id)
+                    || self.delivered_team_offer_ids.ids.contains(id)
+            })
+            .collect();
+        self.live_offers_since_refresh = 0;
     }
 
     pub(crate) fn note_transfer_updated(
@@ -688,6 +708,7 @@ impl EventPumpTracker {
             }
         }
         self.pending_snapshot_ids = pending;
+        self.live_offers_since_refresh = 0;
 
         // 3. Active & state-changed file transfers: always emit all active transfers plus any
         //    transfer whose status/bytes/completed_files changed during the lag window.
@@ -930,6 +951,10 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
             Ok(EngineEvent::TeamOfferArrived(offer)) => {
                 if tracker.note_team_offer_arrived(offer.dispatch_id.0) {
                     sink.on_team_offer_arrived(offer);
+                    if tracker.live_offers_since_refresh >= MAX_DELIVERED_DEDUP_IDS {
+                        let live = sink.capture_reconciliation_snapshot().await;
+                        tracker.refresh_delivered_offers(&live.pending_team_offers);
+                    }
                     sink.on_sync_ambient_hud();
                     sink.on_refresh_tray();
                 }
@@ -2702,6 +2727,20 @@ mod tests {
             spaces_state: SpacesState::default(),
             tray_attention: TrayAttentionSnapshot::default(),
         };
+        // Also cover a full ring of live notifications *before* the first
+        // lag. Future offers visible during the refresh must still arrive.
+        let mut live = EventPumpTracker::new();
+        for offer in snapshot.pending_team_offers.iter().rev() {
+            assert!(live.note_team_offer_arrived(offer.dispatch_id.0));
+            if live.live_offers_since_refresh >= MAX_DELIVERED_DEDUP_IDS {
+                live.refresh_delivered_offers(&snapshot.pending_team_offers);
+            }
+        }
+        assert!(live
+            .reconcile_from_snapshot(1, snapshot.clone())
+            .newly_arrived_team_offers
+            .is_empty());
+
         let mut replay = EventPumpTracker::new();
         let first = replay.reconcile_from_snapshot(1, snapshot.clone());
         assert_eq!(first.newly_arrived_team_offers.len(), offer_count);

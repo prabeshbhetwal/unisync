@@ -1899,6 +1899,19 @@ mod tests {
         let (entered_io_tx, entered_io_rx) = mpsc::channel::<u32>();
         let (release_io_tx, release_io_rx) = mpsc::channel::<()>();
 
+        // pop_next is nonblocking. Seed the queue before spawning the worker
+        // so it cannot see an empty queue and exit before the test begins.
+        let (ack1_tx, ack1_rx) = mpsc::channel();
+        let cmd1_cancelled = Arc::new(AtomicBool::new(false));
+        assert!(queue.enqueue_or_cancel(
+            TestCmd {
+                id: 1,
+                cancelled: Arc::clone(&cmd1_cancelled),
+                ack: ack1_tx,
+            },
+            |_| panic!("active queue must accept cmd #1"),
+        ));
+
         let worker_queue = Arc::clone(&queue);
         let worker = std::thread::spawn(move || {
             let mut claimed_ids = Vec::new();
@@ -1922,18 +1935,6 @@ mod tests {
             }
             claimed_ids
         });
-
-        // Enqueue cmd #1 (will block in simulated X11 I/O) and cmd #2 (queued behind #1).
-        let (ack1_tx, ack1_rx) = mpsc::channel();
-        let cmd1_cancelled = Arc::new(AtomicBool::new(false));
-        assert!(queue.enqueue_or_cancel(
-            TestCmd {
-                id: 1,
-                cancelled: Arc::clone(&cmd1_cancelled),
-                ack: ack1_tx,
-            },
-            |_| panic!("active queue must accept cmd #1"),
-        ));
 
         // Wait until worker is actively blocked INSIDE simulated X11 I/O.
         assert_eq!(
