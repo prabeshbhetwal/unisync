@@ -2891,12 +2891,21 @@ impl UniSyncEngine {
         self.otp_config.read().expect("otp cfg lock").clone()
     }
 
-    /// Bounds the rule list, validates every retained regex, and atomically persists the OTP
-    /// engine configuration to `<data_dir>/otp_config.json`.
+    /// Validate new and changed rules, preserving unchanged unsupported rules
+    /// from older profiles so users can disable OTP or remove rules individually.
     pub fn set_otp_config(&self, config: OtpConfig) -> Result<OtpConfig, EngineError> {
         // Sanitization truncates the list but leaves raw patterns (including padding) intact.
         let config = config.sanitized();
+        let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
+        let mut active = self.otp_config.write().expect("otp cfg lock");
+        let mut unchanged: Vec<_> = active.custom_rules.iter().collect();
         for (idx, rule) in config.custom_rules.iter().enumerate() {
+            // Consume each exact match once. Duplicates cannot inherit an
+            // exception, and a removed rule must validate if added again.
+            if let Some(pos) = unchanged.iter().position(|old| *old == rule) {
+                unchanged.swap_remove(pos);
+                continue;
+            }
             if let Err(err) = validate_otp_regex(&rule.pattern) {
                 let label = if !rule.name.trim().is_empty() {
                     rule.name.trim().to_string()
@@ -2910,17 +2919,13 @@ impl UniSyncEngine {
                 )));
             }
         }
-        self.persist_sanitized_otp_config(config)
-    }
-
-    fn persist_sanitized_otp_config(&self, sanitized: OtpConfig) -> Result<OtpConfig, EngineError> {
-        let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
-        save_otp_config_file(&data_dir, &sanitized)?;
-        *self.otp_config.write().expect("otp cfg lock") = sanitized.clone();
-        if !sanitized.enabled {
+        save_otp_config_file(&data_dir, &config)?;
+        *active = config.clone();
+        drop(active);
+        if !config.enabled {
             self.stop_imap_watcher();
         }
-        Ok(sanitized)
+        Ok(config)
     }
 
     /// Runs local context-aware OTP extraction, persists a minimal privacy-preserving `PasteRecord`
@@ -3075,7 +3080,7 @@ impl UniSyncEngine {
                 if let Some(ref app_id) = existing.source_app_id {
                     cfg.add_suppressed_app(app_id);
                 }
-                let _ = self.persist_sanitized_otp_config(cfg.sanitized());
+                let _ = self.set_otp_config(cfg);
             }
         }
         let mutation = PasteMutation::DismissOtp {
@@ -7244,6 +7249,46 @@ mod pairing_rotation_tests {
         drop(transport);
         drop(engine);
         rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn upgraded_otp_profile_allows_settings_and_removal_but_no_new_invalid_rules() {
+        let dir = tempdir().unwrap();
+        let mut original = OtpConfig::default();
+        for pattern in ["(?=pin)", "["] {
+            original.custom_rules.push(crate::otp::CustomOtpRule {
+                id: format!("legacy-{}", original.custom_rules.len()),
+                name: "Legacy".into(),
+                pattern: pattern.into(),
+                service_hint: None,
+                enabled: true,
+            });
+        }
+        save_otp_config_file(dir.path(), &original).unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "UpgradedOtp")).await.unwrap();
+        let mut cfg = engine.otp_config();
+        assert_eq!(cfg.custom_rules, original.custom_rules);
+        cfg.enabled = false;
+        cfg.auto_copy_incoming = false;
+        let mut saved = engine.set_otp_config(cfg).unwrap();
+        assert_eq!(saved.custom_rules, original.custom_rules);
+        assert_eq!(load_otp_config_file(dir.path()), saved);
+        let mut duplicate = saved.clone();
+        duplicate.custom_rules.push(saved.custom_rules[0].clone());
+        assert!(engine.set_otp_config(duplicate).is_err());
+        let mut changed = saved.clone();
+        changed.custom_rules[0].pattern = "(".into();
+        assert!(engine.set_otp_config(changed).is_err());
+        let removed = saved.custom_rules.remove(0);
+        assert_eq!(engine.set_otp_config(saved.clone()).unwrap(), saved);
+        let mut readded = saved.clone();
+        readded.custom_rules.push(removed);
+        assert!(engine.set_otp_config(readded).is_err());
+        assert_eq!(load_otp_config_file(dir.path()), saved);
+        saved.custom_rules.clear();
+        assert_eq!(engine.set_otp_config(saved.clone()).unwrap(), saved);
+        assert_eq!(load_otp_config_file(dir.path()), saved);
+        engine.shutdown();
     }
 
     #[tokio::test]

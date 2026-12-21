@@ -1358,7 +1358,19 @@ async fn regression_team_offline_queue_auto_flushes_without_mdns_and_cancel_abor
     // Shut down `teammate` so `host` cannot deliver immediately
     teammate.shutdown();
     drop(teammate);
-    sleep(Duration::from_millis(120)).await;
+    // Wait for QUIC draining. Otherwise startup can silently fall back
+    // to a different random port that the offline sender cannot discover.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            match std::net::UdpSocket::bind(mate_addr) {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => panic!("cannot rebind Team loopback socket: {err}"),
+            }
+        }
+    }).await.expect("shut down Team endpoint released the loopback port");
 
     let batch = host
         .dispatch_team_batch(TeamDispatchPlan {
