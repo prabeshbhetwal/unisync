@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 struct SettingsView: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
@@ -10,6 +11,9 @@ struct SettingsView: View {
     @State private var relayURLDraft = ""
     @State private var relayTokenDraft = ""
     @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
+    @AppStorage(BackgroundArrivals.enabledKey) private var backgroundArrivals = false
+    @Environment(\.openURL) private var openURL
+    @State private var notificationPermissionDenied = false
     @AppStorage("workspace.linkPreviews") private var linkPreviews = false
     @Environment(\.dockTabIsActive) private var active
     @State private var hosts: [RemoteComputer] = []
@@ -85,7 +89,7 @@ struct SettingsView: View {
             .overlay {
                 if settings.isEmpty { ContentUnavailableView.search(text: search) }
             }
-            .searchable(text: $search, prompt: "Search settings")
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search settings")
             .listStyle(.insetGrouped)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
@@ -179,6 +183,13 @@ struct SettingsView: View {
                     .tint(appearance.accent.solid(for: effectiveScheme))
                     .accessibilityIdentifier("settings.localOnlyDeletes")
                     Toggle("Arrival banners", isOn: $remoteArrivals)
+                    Toggle("Background arrival notifications", isOn: Binding(get: { backgroundArrivals }, set: updateBackgroundArrivals))
+                        .accessibilityIdentifier("settings.backgroundArrivals")
+                    if notificationPermissionDenied {
+                        Button("Open iOS notification settings") {
+                            if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                        }
+                    }
                     Toggle("Fetch link titles", isOn: Binding(get: { linkPreviews }, set: { enabled in
                         savingPreviewPreference = true
                         Task {
@@ -287,6 +298,23 @@ struct SettingsView: View {
                         }
                     }
                 }
+        }
+    }
+
+    private func updateBackgroundArrivals(_ enabled: Bool) {
+        guard enabled else {
+            backgroundArrivals = false
+            notificationPermissionDenied = false
+            return
+        }
+        Task {
+            do {
+                backgroundArrivals = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                notificationPermissionDenied = !backgroundArrivals
+                if backgroundArrivals { store.refresh(reloadHistory: false) }
+            } catch {
+                store.showToast("Couldn’t request notification permission", kind: .warning)
+            }
         }
     }
 

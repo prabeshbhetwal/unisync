@@ -445,7 +445,7 @@ private struct PairingOfferView: View {
         }
         .task(id: active) {
             copied = nil
-            guard active else { store.cancelPairing(); return }
+            guard active else { return }
             await Task.yield()
             if active && !Task.isCancelled { startCurrentOffer() }
         }

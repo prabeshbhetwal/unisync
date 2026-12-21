@@ -160,7 +160,8 @@ struct ClipboardFeedView: View {
                 .tint(appearance.accent.fg(for: effectiveScheme))
                 .presentationDetents([.medium, .large])
             }
-            .searchable(text: $store.query, prompt: "Search \(store.filter.title.lowercased())")
+            .searchable(text: $store.query, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Search \(store.filter.title.lowercased())")
             .onChange(of: store.filter) { _, _ in
                 store.selected = []
                 store.query = ""

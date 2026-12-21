@@ -198,6 +198,7 @@ struct TeamsView: View {
         Section {
             HStack {
                 Button(form == .create ? "Cancel" : "Create team") { toggle(.create) }
+                    .accessibilityIdentifier("teams.toggleCreate")
                     .disabled(busy || (form != .create && (waiting || loadFailed)))
                 Button(form == .join ? "Cancel" : "Join team") { toggle(.join) }
                     .disabled(busy || (form != .join && (waiting || loadFailed)))
@@ -281,11 +282,13 @@ struct TeamsView: View {
                 Text("12 hours").tag("today")
                 Text("Until dissolved").tag("persistent")
             }
+            .accessibilityIdentifier("teams.duration")
             Picker("Who can join", selection: $access) {
                 Text("Code, QR or nearby approval").tag("code_and_nearby")
                 Text("Code or QR only").tag("code_or_qr_only")
                 Text("Locked").tag("locked")
             }
+            .accessibilityIdentifier("teams.joinPolicy")
             .onChange(of: access) { _, next in
                 if next == "locked" { stealth = false }
             }
@@ -301,6 +304,7 @@ struct TeamsView: View {
             }
             .buttonStyle(primary)
             .disabled(trimmed.isEmpty || trimmed.utf8.count > 64)
+            .accessibilityIdentifier("teams.submitCreate")
         } header: {
             Text("New team")
         } footer: {
@@ -515,6 +519,7 @@ struct TeamsView: View {
                     Text("\(item.monogram) · \(item.name)").tag(item.id)
                 }
             }
+            .accessibilityIdentifier("teams.current")
             VStack(alignment: .leading, spacing: 5) {
                 Text("\(team.role) · \(team.online) online")
                 Text(teamExpiry(team.expiresAt))

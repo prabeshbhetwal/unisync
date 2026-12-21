@@ -3,13 +3,19 @@ set -euo pipefail
 
 project=$1
 cli=$2
+shift 2
 fixture_dir=$(mktemp -d "${TMPDIR:-/tmp}/unisync-ios-qa.XXXXXX")
 data_dir="$fixture_dir/peer"
-derived_data="$fixture_dir/build"
+derived_data="${UNISYNC_QA_DERIVED_DATA:-$fixture_dir/build}"
 results="${UNISYNC_QA_RESULT_PATH:-$fixture_dir/ios-test-results.xcresult}"
 file_name="UniSync-iOS-file-fixture-${fixture_dir##*.}.md"
 original="$fixture_dir/$file_name"
 printf '# UniSync simulator QA\nThe synced Markdown file must keep these exact bytes.\n' > "$original"
+background_clip="UniSyncBackground-${fixture_dir##*.}"
+outbound_clip="UniSyncOutbound-${fixture_dir##*.}"
+direct_name="UniSyncDirect-${fixture_dir##*.}.bin"
+direct_file="$fixture_dir/$direct_name"
+printf 'UniSync direct transfer fixture\000\377\n' > "$direct_file"
 
 simulator_id="${UNISYNC_QA_SIMULATOR_ID:-}"
 if [[ -z "$simulator_id" ]]; then
@@ -43,7 +49,7 @@ raise SystemExit(0 if booted else 1)
 fi
 build_log="$fixture_dir/xcodebuild-build.log"
 if ! xcodebuild -project "$project" -scheme UniSync -destination "$simulator" \
-    -derivedDataPath "$derived_data" build-for-testing > "$build_log" 2>&1; then
+    -derivedDataPath "$derived_data" -jobs 3 build-for-testing > "$build_log" 2>&1; then
     printf 'xcodebuild build-for-testing failed:\n' >&2
     tail -n 120 "$build_log" >&2
     exit 1
@@ -61,8 +67,6 @@ stop_fixture() {
         kill "$peer_pid" 2>/dev/null || true
     fi
     if [[ -n "$simulator_id" ]]; then
-        # Never leave a test UniSync app running in the simulator foreground after QA completes.
-        xcrun simctl terminate "$simulator_id" org.unisync.ios 2>/dev/null || true
         if [[ "$simulator_was_booted" -eq 0 && "${UNISYNC_QA_KEEP_SIMULATOR_BOOTED:-0}" != "1" ]]; then
             xcrun simctl shutdown "$simulator_id" 2>/dev/null || true
         fi
@@ -82,14 +86,14 @@ done
 runs=("$derived_data"/Build/Products/*.xctestrun)
 test "${#runs[@]}" -eq 1
 test_run="${runs[0]}"
-python3 - "$test_run" "$fixture_dir/offer.json" "$file_name" <<'PY'
+python3 - "$test_run" "$fixture_dir/offer.json" "$file_name" "$outbound_clip" "$background_clip" "$direct_name" <<'PY'
 import json
 import os
 import plistlib
 import sys
 from pathlib import Path
 
-run_path, offer_path, file_name = sys.argv[1:]
+run_path, offer_path, file_name, outbound_clip, background_clip, direct_name = sys.argv[1:]
 run = Path(run_path)
 settings = plistlib.loads(run.read_bytes())
 offer = json.loads(Path(offer_path).read_text())
@@ -98,6 +102,9 @@ environment.update(
     UNISYNC_QA_PEER_ADDR="127.0.0.1:" + offer["quic_addr"].rsplit(":", 1)[1],
     UNISYNC_QA_PEER_PIN=offer["pin6"],
     UNISYNC_QA_FILE_NAME=file_name,
+    UNISYNC_QA_OUTBOUND_CLIP=outbound_clip,
+    UNISYNC_QA_BACKGROUND_CLIP=background_clip,
+    UNISYNC_QA_DIRECT_FILE_NAME=direct_name,
 )
 if os.environ.get("UNISYNC_QA_ALLOW_LAN") == "1":
     environment["UNISYNC_QA_ALLOW_LAN"] = "1"
@@ -105,14 +112,53 @@ run.write_bytes(plistlib.dumps(settings))
 PY
 
 (
+    peer_id=
     for ((attempt = 0; attempt < 450; attempt++)); do
-        if "$cli" --data-dir "$data_dir" status 2>/dev/null | jq -e '.connected_peers | length > 0' > /dev/null; then
+        if peer_id=$("$cli" --data-dir "$data_dir" status 2>/dev/null | jq -er '.connected_peers[0].device_id'); then
             "$cli" --data-dir "$data_dir" copy --file "$original"
-            exit 0
+            break
         fi
         sleep 2
     done
-    printf 'The iOS simulator never connected to the test peer.\n' >&2
+    test -n "$peer_id" || { printf 'The iOS simulator never connected to the test peer.\n' >&2; exit 1; }
+
+    group=$(xcrun simctl get_app_container "$simulator_id" org.unisync.ios group.org.unisync.shared)
+    printf '%s\n' "$group" > "$fixture_dir/group-path"
+    profile="$group/Library/Application Support/UniSync"
+    # The outbound clip proves the peer received bytes from iOS. A free profile lock proves
+    # the host has really stopped its engine before the peer sends the catch-up fixture.
+    for ((attempt = 0; attempt < 600; attempt++)); do
+        if "$cli" --data-dir "$data_dir" history --json 2>/dev/null | jq -e --arg marker "$outbound_clip" 'any(.. | strings; . == $marker)' > /dev/null; then
+            break
+        fi
+        sleep 0.25
+    done
+    [[ "$attempt" -lt 600 ]] || { printf 'iOS did not replicate its outbound clipboard fixture.\n' >&2; exit 1; }
+    python3 - "$profile/instance.lock" <<'PY'
+import fcntl
+import sys
+import time
+
+with open(sys.argv[1], 'rb') as lock:
+    for _ in range(100):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.1)
+    else:
+        raise SystemExit('iOS did not release the shared profile in the background.')
+PY
+    "$cli" --data-dir "$data_dir" copy "$background_clip"
+    printf 'The peer published the catch-up clip after iOS released the profile lock.\n'
+
+    for ((attempt = 0; attempt < 120; attempt++)); do
+        if [[ -f "$profile/instance.owner" ]] && "$cli" --data-dir "$data_dir" status 2>/dev/null | jq -e --arg id "$peer_id" 'any(.connected_peers[]; .device_id == $id)' >/dev/null; then
+            if "$cli" --data-dir "$data_dir" send "$peer_id" "$direct_file"; then exit 0; fi
+        fi
+        sleep 0.25
+    done
+    printf 'Could not offer a direct file after iOS resumed.\n' >&2
     exit 1
 ) &
 sender_pid=$!
@@ -120,7 +166,7 @@ sender_pid=$!
 test_log="$fixture_dir/xcodebuild-test.log"
 set +e
 xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
-    -parallel-testing-enabled NO -resultBundlePath "$results" > "$test_log" 2>&1
+    -parallel-testing-enabled NO -resultBundlePath "$results" "$@" > "$test_log" 2>&1
 test_status=$?
 set -e
 if [[ "$test_status" -ne 0 ]]; then
@@ -164,3 +210,8 @@ cmp "$original" "$downloaded"
 wait "$sender_pid"
 sender_pid=
 printf 'The simulator downloaded the exact bytes of %s.\n' "$file_name"
+group=$(cat "$fixture_dir/group-path")
+received=$(find "$group/Library/Application Support/UniSync/received-files" -type f -name "$direct_name" -print -quit)
+test -n "$received"
+cmp "$direct_file" "$received"
+printf 'The simulator received the exact bytes of %s by direct transfer.\n' "$direct_name"

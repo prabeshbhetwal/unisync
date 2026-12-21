@@ -226,11 +226,17 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func start(dataDir: String, deviceName: String, lowMemory: Bool = false) -> String {
         #if UNISYNC_FFI_LINKED
-        return dataDir.withCString { dir in
+        let response = dataDir.withCString { dir in
             deviceName.withCString {
                 take(c_start_with_options(dir, $0, 0, receiveNativeEvent, lowMemory))
             }
         }
+        if let started = try? JSONDecoder().decode(NativeResult<NativeStart>.self, from: Data(response.utf8)),
+           started.ok, let enabled = UniSyncSharedContainer.sharedDefaults()
+               .object(forKey: UniSyncSharedContainer.autoAcceptTransfersKey) as? Bool {
+            _ = configureTransfers(autoAccept: enabled)
+        }
+        return response
         #else
         return unavailable
         #endif

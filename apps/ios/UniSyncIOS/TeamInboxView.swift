@@ -131,15 +131,17 @@ struct TeamInboxView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                controls
-                if failed {
-                    Label("Couldn’t refresh your inbox. Try again.", systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.secondary)
-                }
-                if history {
-                    pastTransfers
+                if store.nativeReady {
+                    controls
+                    if failed {
+                        Label("Couldn’t refresh your inbox. Try again.", systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                    if history { pastTransfers } else { inbox }
+                } else if store.nativeState == .failed || !store.nativeMode {
+                    Label("Team Inbox is unavailable while UniSync is offline.", systemImage: "network.slash")
                 } else {
-                    inbox
+                    ProgressView("Connecting to Team Inbox…")
                 }
             }
             .padding(16)
@@ -154,6 +156,10 @@ struct TeamInboxView: View {
             revision += 1
         }
         .onChange(of: store.workspaceSummary) { revision += 1 }
+        .onChange(of: store.nativeReady) { _, ready in
+            if ready { loading = true; failed = false }
+            revision += 1
+        }
         .onChange(of: phase) {
             if phase != .active {
                 action?.cancel()
@@ -167,7 +173,7 @@ struct TeamInboxView: View {
         }
         .onDisappear { action?.cancel() }
         .task(id: revision) {
-            while !Task.isCancelled && phase == .active {
+            while !Task.isCancelled && phase == .active && store.nativeReady {
                 await load()
                 let expiry = ((snapshot.offers ?? []) + (snapshot.bundles ?? [])).compactMap(\.expires).min()
                 let remaining = expiry.map { $0 / 1000 - Date().timeIntervalSince1970 } ?? 30
@@ -406,7 +412,7 @@ struct TeamInboxView: View {
     }
 
     private func load() async {
-        guard !busy, phase == .active else { return }
+        guard !busy, phase == .active, store.nativeReady else { return }
         let generation = revision
         do {
             let value = try await MobileWorkspace.request(history ? "inbox.history" : "inbox.list")

@@ -60,6 +60,78 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    func testTeamInboxRefreshesAfterResuming() {
+        let app = launchApp()
+        app.buttons["dock.shelf"].tap()
+        let inbox = app.buttons["Team Inbox"].firstMatch
+        scrollToHittable(inbox, in: app)
+        inbox.tap()
+        let refresh = app.buttons["Refresh Team Inbox"].firstMatch
+        XCTAssertTrue(refresh.waitForExistence(timeout: 10))
+        XCUIDevice.shared.press(.home)
+        RunLoop.current.run(until: Date().addingTimeInterval(6))
+        app.activate()
+        XCTAssertTrue(refresh.waitForExistence(timeout: 10))
+        refresh.tap()
+        XCTAssertTrue(refresh.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Couldn’t refresh your inbox. Try again."].exists)
+    }
+
+    @MainActor
+    func testCreatesTeamsWithEachDurationAndJoinPolicy() {
+        let app = launchApp()
+        app.buttons["dock.shelf"].tap()
+        let members = app.buttons["Teams & members"].firstMatch
+        scrollToHittable(members, in: app)
+        members.tap()
+
+        let suffix = String(UUID().uuidString.prefix(6))
+        let combinations = [
+            ("4 hours", "Code, QR or nearby approval", "Short"),
+            ("12 hours", "Code or QR only", "Today"),
+            ("Until dissolved", "Locked", "Persistent"),
+        ]
+        for (duration, policy, label) in combinations {
+            let create = app.buttons["teams.toggleCreate"].firstMatch
+            for _ in 0..<3 where !create.isHittable { app.swipeDown() }
+            scrollToHittable(create, in: app)
+            waitForEnabled(create, timeout: 10)
+            create.tap()
+            let name = app.textFields["Team name"].firstMatch
+            scrollToHittable(name, in: app)
+            let title = "QA \(label) \(suffix)"
+            name.tap()
+            name.typeText(title + "\n")
+
+            for (identifier, option) in [("teams.duration", duration), ("teams.joinPolicy", policy)] {
+                let picker = app.buttons[identifier].firstMatch
+                scrollToHittable(picker, in: app)
+                if picker.value as? String != option && !picker.label.contains(option) {
+                    picker.tap()
+                    let choice = app.buttons[option].firstMatch
+                    XCTAssertTrue(choice.waitForExistence(timeout: 5))
+                    choice.tap()
+                }
+            }
+            let submit = app.buttons["teams.submitCreate"].firstMatch
+            scrollToHittable(submit, in: app)
+            waitForEnabled(submit, timeout: 5)
+            submit.tap()
+            let current = app.buttons["teams.current"].firstMatch
+            expectation(for: NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", title, title), evaluatedWith: current)
+            waitForExpectations(timeout: 12)
+            let persistedPolicy = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", policy)).firstMatch
+            XCTAssertTrue(persistedPolicy.waitForExistence(timeout: 5))
+            XCTAssertEqual(app.buttons["Show invite"].firstMatch.exists, policy != "Locked")
+            if duration == "Until dissolved" {
+                XCTAssertTrue(app.staticTexts[duration].exists)
+            } else {
+                XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Expires '")).firstMatch.exists)
+            }
+        }
+    }
+
+    @MainActor
     func testClipboardPasteAndIndependentPinnedDestination() {
         let fixture = "UniSyncClipboard" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let app = launchApp(clipboardText: fixture)
@@ -77,6 +149,17 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         selectLibraryFilter("All", in: app)
         XCTAssertTrue(clip.waitForExistence(timeout: 5))
+
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertLessThan(search.frame.maxY, app.buttons["dock.Clips"].frame.minY)
+        search.tap()
+        search.typeText("AbsentFixture" + UUID().uuidString.prefix(8))
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: clip)
+        waitForExpectations(timeout: 5)
+        app.buttons["Clear text"].firstMatch.tap()
+        search.typeText(fixture)
+        XCTAssertTrue(clip.waitForExistence(timeout: 8))
     }
 
     @MainActor
@@ -301,13 +384,28 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
-    func testPeerFileDownloadsAsAnAttachment() throws {
+    func testPeerFileDownloadsAndSyncCatchesUpAfterBackgrounding() throws {
         let environment = ProcessInfo.processInfo.environment
         try XCTSkipUnless(environment["UNISYNC_QA_PEER_ADDR"] != nil, "The live peer fixture is started by test-simulator.sh.")
         let address = try XCTUnwrap(environment["UNISYNC_QA_PEER_ADDR"])
         let code = try XCTUnwrap(environment["UNISYNC_QA_PEER_PIN"])
         let name = try XCTUnwrap(environment["UNISYNC_QA_FILE_NAME"])
-        let app = launchApp()
+        let outbound = try XCTUnwrap(environment["UNISYNC_QA_OUTBOUND_CLIP"])
+        let background = try XCTUnwrap(environment["UNISYNC_QA_BACKGROUND_CLIP"])
+        let direct = try XCTUnwrap(environment["UNISYNC_QA_DIRECT_FILE_NAME"])
+        let app = launchApp(clipboardText: outbound)
+        app.buttons["dock.Transfers"].tap()
+        XCTAssertTrue(app.navigationBars["File Transfers"].waitForExistence(timeout: 10))
+        let transferSettings = app.buttons["transfers.settings"].firstMatch
+        XCTAssertTrue(transferSettings.waitForExistence(timeout: 5))
+        transferSettings.tap()
+        let autoAccept = app.switches["Auto-accept from trusted Circle"].firstMatch
+        XCTAssertTrue(autoAccept.waitForExistence(timeout: 5))
+        if autoAccept.value as? String != "0" { tapSwitchControl(autoAccept) }
+        waitForSwitchValue(autoAccept, expected: "0", timeout: 5)
+        app.navigationBars["Transfer settings"].buttons["Done"].tap()
+        app.buttons["dock.Clips"].tap()
+
         openCircle(in: app)
         let joinCircle = app.buttons["Join a Circle"].firstMatch
         for _ in 0..<3 where !joinCircle.isHittable { app.swipeUp() }
@@ -343,6 +441,34 @@ final class ClipboardAndCircleTests: XCTestCase {
         let file = matchingFiles.firstMatch
         XCTAssertTrue(file.waitForExistence(timeout: 25))
         XCTAssertEqual(matchingFiles.count, 1)
+        let paste = app.buttons["clipboard.paste"]
+        waitForEnabled(paste, timeout: 10)
+        tapPaste(paste)
+        let pasted = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", outbound)).firstMatch
+        XCTAssertTrue(pasted.waitForExistence(timeout: 10))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10) || app.state == .runningBackgroundSuspended)
+        // The peer watches the real owner lock and publishes only after suspension handoff.
+        RunLoop.current.run(until: Date().addingTimeInterval(9))
+        app.activate()
+        let caughtUp = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", background)).firstMatch
+        XCTAssertTrue(caughtUp.waitForExistence(timeout: 20))
+        XCTAssertTrue(pasted.exists)
+
+        app.buttons["dock.Transfers"].tap()
+        let accept = app.buttons["Accept"].firstMatch
+        scrollToHittable(accept, in: app)
+        accept.tap()
+        XCTAssertTrue(app.staticTexts[direct].firstMatch.waitForExistence(timeout: 20))
+        transferSettings.tap()
+        XCTAssertTrue(autoAccept.waitForExistence(timeout: 5))
+        XCTAssertEqual(autoAccept.value as? String, "0")
+        tapSwitchControl(autoAccept)
+        waitForSwitchValue(autoAccept, expected: "1", timeout: 5)
+        app.navigationBars["Transfer settings"].buttons["Done"].tap()
+
+        app.buttons["dock.Clips"].tap()
+        scrollToHittable(file, in: app)
         file.tap()
         let openDetails = app.buttons["inline.openDetails"].firstMatch
         if openDetails.waitForExistence(timeout: 3) {
