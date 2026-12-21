@@ -668,7 +668,29 @@ test("framework-safe filling populates single inputs and 4/6-box split grids via
   assert.equal(pastedText, "1357");
 });
 
-test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape, fills on Paste, and handles Dismiss/Mute", async () => {
+test("a delayed countdown cannot fill an expired code", async () => {
+  const doc = createMockDocument("github.com");
+  const input = new MockInputElement({ type: "text", autocomplete: "one-time-code" }, doc);
+  doc.body.append(input);
+  const otp = { id: "expiring", expires_at_ms: Date.now() + 60_000, otp_info: { code: "482910" } };
+  let consumed = false;
+  const chip = otpApi.createChipController(doc, doc.defaultView, {
+    consumeOtp: async () => { consumed = true; },
+  });
+  try {
+    chip.render(otpApi.detectOtpTarget(input), otp, {});
+    assert.equal(chip.isVisible(), true);
+    otp.expires_at_ms = Date.now() - 1;
+    await chip.acceptOtp();
+    assert.equal(chip.isVisible(), false);
+    assert.equal(input.value, "");
+    assert.equal(consumed, false);
+  } finally {
+    chip.hide();
+  }
+});
+
+test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape, fills on Paste, and handles Dismiss/Mute", async (t) => {
   const doc = createMockDocument("github.com");
   const input = new MockInputElement({ type: "text", autocomplete: "one-time-code" }, doc);
   doc.body.append(input);
@@ -712,6 +734,7 @@ test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape
     },
   });
 
+  t.after(() => session.destroy());
   await session.handleTargetInteraction(input);
   assert.equal(session.chip.isVisible(), true);
   const shadow = session.chip.getShadowRoot();
@@ -726,7 +749,10 @@ test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape
   // Re-focus and press Enter on empty OTP input -> fills & consumes
   await session.handleTargetInteraction(input);
   assert.equal(session.chip.isVisible(), true);
-  doc.dispatchEvent({ type: "keydown", key: "Enter", target: input, preventDefault() {} });
+  doc.dispatchEvent({ type: "keydown", key: "Enter", target: input, isTrusted: false, preventDefault() {} });
+  assert.equal(input.value, "");
+  assert.deepEqual(consumed, []);
+  doc.dispatchEvent({ type: "keydown", key: "Enter", target: input, isTrusted: true, preventDefault() {} });
   await Promise.resolve();
   assert.equal(input.value, "482910");
   assert.equal(session.chip.isVisible(), false);

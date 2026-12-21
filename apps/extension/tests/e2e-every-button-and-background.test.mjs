@@ -1229,7 +1229,7 @@ test("every button/control ID in popup.html and options.html is wired to a handl
   assert.match(optionsJs, /if \(res\?\.ok === false\)/);
 });
 
-test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and cleans up detached shadow hosts", async () => {
+test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and cleans up detached shadow hosts", async (t) => {
   const source = fs.readFileSync(path.join(extDir, "content-otp.js"), "utf8");
   const prevTestFlag = globalThis.__UNISYNC_OTP_TEST_MODE__;
   const prevApi = globalThis.__UNISYNC_OTP_AUTOFILL__;
@@ -1375,6 +1375,7 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
     async muteCurrentSite() {},
   });
 
+  t.after(() => chip.hide());
   const target = api.detectOtpTarget(input);
   chip.render(
     target,
@@ -1402,7 +1403,10 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   // Click Paste button -> fills input & calls consumeOtp
   const pasteBtn = buttons.find((b) => b.className === "paste-btn");
   assert.ok(pasteBtn);
-  pasteBtn.dispatchEvent({ type: "click" });
+  pasteBtn.dispatchEvent({ type: "click", isTrusted: false });
+  assert.equal(input.value, "");
+  assert.equal(chip.isVisible(), true);
+  pasteBtn.dispatchEvent({ type: "click", isTrusted: true });
   await Promise.resolve();
   assert.equal(input.value, "654321");
   assert.equal(chip.isVisible(), false);

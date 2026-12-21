@@ -917,6 +917,11 @@
     async function acceptOtp() {
       if (!currentTarget || !currentOtp) return;
       const otp = currentOtp;
+      const expiresAt = otp.expires_at_ms ?? otp.expiresAtMs;
+      if (expiresAt && expiresAt <= Date.now()) {
+        hide();
+        return;
+      }
       const target = currentTarget;
       const info = otp.otp_info || otp.otpInfo;
       const code = info?.normalized_code || info?.normalizedCode || info?.code || "";
@@ -941,7 +946,9 @@
       if (!host || !host.parentNode) {
         host = doc.createElement("div");
         host.setAttribute("data-unisync-otp-host", "true");
-        shadow = host.attachShadow({ mode: "open" });
+        // Keep the code and controls private to the extension until the user
+        // chooses to fill the focused field.
+        shadow = host.attachShadow({ mode: "closed" });
         const style = doc.createElement("style");
         style.textContent = CHIP_STYLES;
         shadow.appendChild(style);
@@ -988,7 +995,9 @@
       codeSpan.textContent = revealed ? formatOtpCode(rawCode) : maskOtpCode(rawCode);
       pasteBtn.appendChild(pastePrefix);
       pasteBtn.appendChild(codeSpan);
-      pasteBtn.addEventListener("click", () => void acceptOtp());
+      pasteBtn.addEventListener("click", (event) => {
+        if (event.isTrusted) void acceptOtp();
+      });
 
       const countdownEl = doc.createElement("span");
       countdownEl.className = "countdown";
@@ -1224,7 +1233,7 @@
         chip.hide();
         return;
       }
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && e.isTrusted && !e.isComposing) {
         const curr = chip.getCurrentTarget();
         const isOnTarget = curr && curr.inputs.includes(e.target);
         const allEmpty = curr && curr.inputs.every((inp) => !String(inp.value || "").trim());

@@ -168,3 +168,33 @@ test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP acti
   expect(dismissed?.text).toContain("804297");
   expect(dismissed?.otpInfo).toBeUndefined();
 });
+
+test("the content script keeps codes private until keyboard acceptance and burns after fill", async ({ optionsPage: options }) => {
+  if (!(await options.locator("#otp-burn").isChecked())) {
+    await options.locator("#otp-burn").check();
+    await expect(options.locator("#otp-status")).toContainText("burned after pasting");
+  }
+  await options.evaluate(async () => {
+    await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 617394." });
+  });
+  const tab = await options.context().newPage();
+  const url = "http://127.0.0.1/synthetic-otp";
+  await tab.route(url, (route) => route.fulfill({
+    contentType: "text/html",
+    body: '<!doctype html><input aria-label="Code" autocomplete="one-time-code" inputmode="numeric">',
+  }));
+  const response = await tab.goto(url);
+  expect(response?.ok()).toBe(true);
+  const field = tab.locator('input[autocomplete="one-time-code"]');
+  await field.focus();
+  const chip = tab.locator("[data-unisync-otp-host]");
+  await expect(chip).toHaveCount(1);
+  expect(await chip.evaluate((host) => host.shadowRoot === null)).toBe(true);
+  await expect(field).toHaveValue("");
+  await field.press("Enter");
+  await expect(field).toHaveValue("617394");
+  await expect(chip).toHaveCount(0);
+  await expect.poll(() => options.evaluate(async () =>
+    (await chrome.runtime.sendMessage({ type: "GET_STATE" })).items.length,
+  )).toBe(0);
+});
