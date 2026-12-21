@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { clip, fileClip, type Clip } from "../src/clips";
 import {
   createRelaySessionRuntime,
+  createWorkspaceTransaction,
   formatRelayReceiveNotice,
 } from "../src/App";
 import {
   createRelaySyncController,
   openClip,
-  receive,
   sameRelaySession,
   sealClip,
   type ReceiveResult,
@@ -676,32 +676,22 @@ describe("RelaySyncController background tab survival & concurrency", () => {
 describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-transfer guard", () => {
   function createMockWorkspace(initialClips: Clip[] = []) {
     let vaultClips = [...initialClips];
-    let txQueue = Promise.resolve();
     let sessionState: Session | undefined;
     let syncingState = false;
     const notices: string[] = [];
     const savedBatches: Clip[][] = [];
-    const updatedCalls: Array<{ id: string; fields: Partial<Clip> }> = [];
     const clockBumps: number[] = [];
 
-    const transaction = (work: (latest: Clip[]) => Promise<Clip[] | void>) => {
-      const next = txQueue.then(async () => {
-        const result = await work([...vaultClips]);
-        if (result) vaultClips = result;
-      });
-      txQueue = next.catch(() => {});
-      return next;
-    };
+    const transaction = createWorkspaceTransaction({
+      load: async () => ({ clips: [...vaultClips] }),
+      publish: clips => { vaultClips = clips; },
+      reload: async () => {},
+      broadcast: () => {},
+      notify: message => notices.push(message),
+    });
 
     const saveClips = async (items: Clip[]) => {
       savedBatches.push(items);
-    };
-
-    const updateClip = (item: Clip, fields: Partial<Clip>) => {
-      updatedCalls.push({ id: item.id, fields });
-      vaultClips = vaultClips.map((c) =>
-        c.id === item.id ? { ...c, ...fields } : c,
-      );
     };
 
     return {
@@ -710,12 +700,10 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
       getSyncing: () => syncingState,
       notices,
       savedBatches,
-      updatedCalls,
       clockBumps,
       deps: {
         transaction,
         saveClips,
-        updateClip,
         notify: (msg: string) => notices.push(msg),
         onSessionChange: (
           next:
@@ -948,7 +936,7 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     resolveUploadA();
     await uploadAPromise;
     expect(ws1.notices).toEqual([lockMsg]);
-    expect(ws1.updatedCalls).toHaveLength(0);
+    expect(ws1.savedBatches).toHaveLength(0);
     stop1();
 
     // 2. Late-settling upload REJECTION (HTTP 500) after inactivity lock
@@ -978,7 +966,7 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     rejectUploadB(new Error("Relay rejected the clip (HTTP 500)."));
     await uploadBPromise;
     expect(ws2.notices).toEqual([lockMsg]);
-    expect(ws2.updatedCalls).toHaveLength(0);
+    expect(ws2.savedBatches).toHaveLength(0);
     stop2();
 
     // 3. Late-settling receive SUCCESS and REJECTION (HTTP 401) after inactivity lock
@@ -1061,7 +1049,7 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     resolveStaleUpload();
     await staleUpload;
     expect(ws4.notices).toEqual([lockMsg]);
-    expect(ws4.updatedCalls).toHaveLength(0);
+    expect(ws4.savedBatches).toHaveLength(0);
     stop4a();
     stop4b();
 
@@ -1169,36 +1157,75 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     stop();
   });
 
-  test("Wave 2 polish: pending saveClips rejecting after inactivity lock NEVER overwrites lock notice", async () => {
-    const session = await makeSession({ afterSeq: 0 });
-    const lockMsg = "Relay locked after 15 minutes of inactivity.";
-    let rejectSave!: (err: unknown) => void;
-    const ws = createMockWorkspace([]);
-    const rt = createRelaySessionRuntime({
-      ...ws.deps,
-      saveClips: () =>
-        new Promise<void>((_res, reject) => {
-          rejectSave = reject;
+  for (const operation of ["upload", "receive"]) {
+    test(`a pending ${operation} save cannot publish or notify after lock and reconnect`, async () => {
+      const session = await makeSession();
+      const item = clip("Synthetic upload", "text", "Web", false);
+      const ws = createMockWorkspace([item]);
+      const lockMessage = "Relay locked after 15 minutes of inactivity.";
+      const started = Promise.withResolvers<void>();
+      const pendingSave = Promise.withResolvers<void>();
+      const rt = createRelaySessionRuntime({
+        ...ws.deps,
+        sendImpl: async () => {},
+        saveClips: () => {
+          started.resolve();
+          return pendingSave.promise;
+        },
+        receiveImpl: async () => ({
+          clips: [clip("Incoming", "text", "Peer", false)],
+          skipped: 0, nextSeq: 5, hasMore: false,
         }),
-      visibleIntervalMs: 60_000,
-      hiddenIntervalMs: 60_000,
-      receiveImpl: async () => ({
-        clips: [clip("Pending save clip", "text", "Circle", false, "personal")],
-        skipped: 0,
-        nextSeq: 5,
-        hasMore: false,
-      }),
+      });
+      rt.connect(session);
+      rt.startSync(false);
+      const transfer = rt.transfer(operation === "upload" ? item : undefined);
+      await started.promise;
+      rt.lock(lockMessage);
+      rt.connect(session);
+      pendingSave.reject(new Error("IndexedDB quota exceeded"));
+      await transfer;
+      // Drain the real transaction queue even if stop() released the caller first.
+      await ws.deps.transaction(async latest => latest);
+      expect(ws.notices).toEqual([lockMessage]);
+      expect(ws.getVaultClips()).toEqual([item]);
+      expect(rt.getSession()?.afterSeq).toBe(0);
+      // Independent workspace errors must still surface.
+      await expect(ws.deps.transaction(async () => { throw Error("local"); })).rejects.toThrow("local");
+      expect(ws.notices.at(-1)).toContain("Workspace update failed.");
     });
-    rt.connect(session);
-    const stop = rt.startSync(false);
-    const recvPromise = rt.transfer();
-    await new Promise((r) => setTimeout(r, 15));
-    rt.lock(lockMsg);
-    rejectSave(new Error("IndexedDB quota exceeded"));
-    await recvPromise;
-    await new Promise((r) => setTimeout(r, 10));
-    expect(ws.notices).toEqual([lockMsg]);
-    stop();
+  }
+
+  test("wake, input and polling cannot revive an expired relay when timers were delayed", async () => {
+    const session = await makeSession();
+    const idleMs = 15 * 60_000;
+    for (const event of ["wake", "input", "poll"]) {
+      let clock = 0;
+      let polls = 0;
+      const ws = createMockWorkspace();
+      const rt = createRelaySessionRuntime({
+        ...ws.deps, now: () => clock,
+        receiveImpl: async () => ({ clips: [], skipped: 0, nextSeq: ++polls, hasMore: false }),
+      });
+      rt.connect(session);
+      const stop = rt.startSync(false);
+      try {
+        clock += 5_000;
+        expect(rt.checkInactivity(true)).toBe(idleMs);
+        clock += idleMs - 1;
+        await rt.getController()!.triggerReceive();
+        expect(rt.getSession()?.afterSeq).toBe(1);
+        expect(rt.checkInactivity()).toBe(1);
+        clock += 1;
+        if (event === "poll") await rt.getController()!.triggerReceive();
+        else rt.checkInactivity(event === "input");
+        expect(polls).toBe(1);
+        expect(rt.getSession()).toBeUndefined();
+        expect(ws.notices).toEqual(["Relay locked after 15 minutes of inactivity."]);
+      } finally {
+        stop();
+      }
+    }
   });
 });
 
@@ -1301,40 +1328,59 @@ describe("Web Companion button & action audit", () => {
     expect(appSrc).toContain("createRelaySyncController");
     expect(appSrc).toContain("sameRelaySession");
     expect(appSrc).toContain("runExclusive");
-    expect(appSrc).toContain('lockRelay("Relay locked after 15 minutes of inactivity.")');
-    expect(appSrc).toContain("relayLockGenRef");
+    expect(appSrc).toContain("runtime.checkInactivity(activity)");
     expect(appSrc).toContain("onReceiveSweepComplete");
     expect(relayPanelSrc).toContain("session.afterSeq");
   });
 
-  test("Wave 2 polish: receive() throws HTTP 401/500 on pagination follow-up instead of hiding behind silent retry", async () => {
-    const session = await makeSession({ afterSeq: 0 });
-    const page1 = await Promise.all(
-      Array.from({ length: 100 }, async (_, idx) => ({
-        sequence: idx + 1,
-        envelope: await sealClip(session, clip(`Item ${idx + 1}`, "text", "Peer", false, "personal")),
-      })),
-    );
-    const origFetch = globalThis.fetch;
-    let callCount = 0;
-    globalThis.fetch = (async () => {
-      callCount += 1;
-      if (callCount === 1) {
-        return new Response(JSON.stringify(page1), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
+});
+
+describe("manual paginated receive", () => {
+  for (const status of [401, 500]) {
+    for (const busy of ["upload", "receive"]) {
+      test(`HTTP ${status} on the second page rejects a manual receive queued during ${busy}`, async () => {
+        const session = await makeSession();
+        const envelope = await sealClip(session, clip("Synthetic clip", "text", "Peer", false));
+        const page = Array.from({ length: 100 }, (_, i) => ({ sequence: i + 1, envelope }));
+        const originalFetch = globalThis.fetch;
+        const gate = Promise.withResolvers<void>();
+        const cursors: string[] = [];
+        let persisted = 0;
+        let holdFirst = busy === "receive";
+        globalThis.fetch = (async (url: string) => {
+          if (holdFirst) {
+            holdFirst = false;
+            await gate.promise;
+            return Response.json([]);
+          }
+          cursors.push(new URL(url).searchParams.get("after_seq")!);
+          if (cursors.length === 1) return Response.json(page);
+          if (cursors.length === 2) return new Response("", { status });
+          return Response.json([]);
+        }) as typeof fetch;
+        const controller = createRelaySyncController({
+          session, onReceive: result => { persisted += result.clips.length; },
         });
-      }
-      if (callCount === 2) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
-    }) as typeof fetch;
-    try {
-      await expect(receive(session)).rejects.toThrow(/Mailbox returned HTTP 401/);
-      expect(callCount).toBe(2);
-    } finally {
-      globalThis.fetch = origFetch;
+        try {
+          const active = busy === "upload"
+            ? controller.runExclusive(() => gate.promise)
+            : controller.triggerReceive();
+          const manual = controller.triggerReceive({ throwOnError: true });
+          const following = controller.runExclusive(async () => "sent");
+          gate.resolve();
+          await expect(manual).rejects.toThrow(`Mailbox returned HTTP ${status}`);
+          await active;
+          expect(await following).toBe("sent");
+          expect(cursors).toEqual(["0", "100"]);
+          expect(persisted).toBe(0);
+          expect(controller.getAfterSeq()).toBe(0);
+          await controller.triggerReceive({ throwOnError: true });
+          expect(cursors).toEqual(["0", "100", "0"]);
+        } finally {
+          controller.stop();
+          globalThis.fetch = originalFetch;
+        }
+      });
     }
-  });
+  }
 });

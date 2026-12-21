@@ -43,6 +43,7 @@ import {
 import { loadClips, purge, resetVault, saveClips } from "./vault";
 import {
   createRelaySyncController,
+  receive,
   sameRelaySession,
   send,
   type ReceiveResult,
@@ -186,10 +187,59 @@ export function formatRelayReceiveNotice({
   );
 }
 
+type WorkspaceTransaction = (
+  work: (latest: Clip[]) => Promise<Clip[] | void>,
+  isCurrent?: () => boolean,
+) => Promise<void>;
+
+export function createWorkspaceTransaction(deps: {
+  load: () => Promise<{ clips: Clip[] }>;
+  publish: (clips: Clip[]) => void;
+  reload: () => Promise<void>;
+  broadcast: () => void;
+  notify: (message: string) => void;
+}): WorkspaceTransaction {
+  let queue = Promise.resolve();
+  return (work, isCurrent = () => true) => {
+    const run = async () => {
+      if (!isCurrent()) return;
+      const { clips } = await deps.load();
+      if (!isCurrent()) return;
+      const optimistic = await work(clips);
+      if (!isCurrent()) return;
+      if (optimistic) deps.publish(optimistic);
+      else await deps.reload();
+      if (isCurrent()) deps.broadcast();
+    };
+    const next = queue.then(async () => {
+      if (globalThis.navigator?.locks)
+        await navigator.locks.request("unisync.workspace.write", run);
+      else await run();
+    });
+    queue = next.catch((e) => {
+      if (isCurrent()) deps.notify("Workspace update failed. " + String(e));
+    });
+    return next;
+  };
+}
+
+function updateStoredClip(
+  item: Clip, fields: Partial<Clip>, save: (items: Clip[]) => Promise<void>,
+) {
+  return async (latest: Clip[]) => {
+    const found = latest.find((i) => i.id === item.id);
+    if (!found) return latest;
+    const updated = { ...found, ...fields };
+    await save([updated]);
+    return latest.map((i) => (i.id === item.id ? updated : i));
+  };
+}
+
+const RELAY_IDLE_MS = 15 * 60_000;
+
 export interface RelaySessionRuntimeDeps {
-  transaction: (work: (latest: Clip[]) => Promise<Clip[] | void>) => Promise<void>;
+  transaction: WorkspaceTransaction;
   saveClips: (items: Clip[]) => Promise<void>;
-  updateClip: (item: Clip, fields: Partial<Clip>) => void;
   notify: (message: string) => void;
   onSessionChange: (
     next:
@@ -216,6 +266,8 @@ export interface RelaySessionRuntimeDeps {
  *   or mutate state for a locked/expired session.
  */
 export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
+  const now = deps.now ?? (() => Date.now());
+  let idleDeadline = 0;
   let currentSession: Session | undefined;
   let sessionGeneration = 0;
   let controller: ReturnType<typeof createRelaySyncController> | null = null;
@@ -239,6 +291,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
 
   const connect = (nextSession: Session) => {
     sessionGeneration += 1;
+    idleDeadline = now() + RELAY_IDLE_MS;
     currentSession = nextSession;
     stopController();
     deps.onSyncingChange(false);
@@ -254,22 +307,32 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
     if (message) deps.notify(message);
   };
 
+  // Suspended tabs can deliver input, wake events or a poll before the idle
+  // timer runs. Check the old deadline before allowing activity to extend it.
+  const checkInactivity = (activity = false) => {
+    if (!currentSession) return 0;
+    const time = now();
+    if (time >= idleDeadline) {
+      lock("Relay locked after 15 minutes of inactivity.");
+      return 0;
+    }
+    if (activity) idleDeadline = time + RELAY_IDLE_MS;
+    return idleDeadline - time;
+  };
+
   const ingestRelayRound = async (
     targetSession: Session,
     targetGen: number,
     { clips, skipped, nextSeq }: ReceiveResult,
     meta?: RelayReceiveSweepMeta,
   ) => {
-    if (!isSessionActive(targetSession, targetGen)) return;
+    const isCurrent = () => isSessionActive(targetSession, targetGen) && checkInactivity() > 0;
+    if (!isCurrent()) return;
     const roundAddedIds: string[] = [];
     const roundUpdatedIds: string[] = [];
-    let aborted = false;
 
     await deps.transaction(async (latest) => {
-      if (!isSessionActive(targetSession, targetGen)) {
-        aborted = true;
-        return latest;
-      }
+      if (!isCurrent()) return latest;
       const byId = new Map(latest.map((i) => [i.id, i]));
       const toSave: Clip[] = [];
       for (const incoming of clips) {
@@ -297,23 +360,11 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
         }
       }
       if (!toSave.length) return latest;
-      try {
-        await deps.saveClips(toSave);
-      } catch (err) {
-        if (!isSessionActive(targetSession, targetGen)) {
-          aborted = true;
-          return latest;
-        }
-        throw err;
-      }
-      if (!isSessionActive(targetSession, targetGen)) {
-        aborted = true;
-        return latest;
-      }
+      await deps.saveClips(toSave);
       return Array.from(byId.values());
-    });
+    }, isCurrent);
 
-    if (aborted || !isSessionActive(targetSession, targetGen)) return;
+    if (!isCurrent()) return;
 
     if (currentSession && nextSeq > (currentSession.afterSeq ?? 0)) {
       currentSession = { ...currentSession, afterSeq: nextSeq };
@@ -388,7 +439,12 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       session: activeSession,
       visibleIntervalMs: deps.visibleIntervalMs,
       hiddenIntervalMs: deps.hiddenIntervalMs,
-      receiveImpl: deps.receiveImpl,
+      receiveImpl: async (session) => {
+        if (!isSessionActive(activeSession, activeGen) || !checkInactivity()) {
+          throw Error("Relay locked.");
+        }
+        return (deps.receiveImpl ?? receive)(session);
+      },
       isHidden: deps.isHidden,
       now: deps.now,
       onSyncingChange: (next) => {
@@ -420,29 +476,30 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
     const activeSession = currentSession;
     const activeGen = sessionGeneration;
     if (!activeSession) return;
-    const isStillActive = () => isSessionActive(activeSession, activeGen);
+    const isStillActive = () => isSessionActive(activeSession, activeGen) && checkInactivity() > 0;
+    if (!isStillActive()) return;
     const activeController =
       controller && controllerGeneration === activeGen ? controller : null;
     const sendFn = deps.sendImpl ?? send;
 
     try {
       if (item) {
+        const upload = async (sessionForUpload: Session) => {
+          if (!isStillActive()) return;
+          await sendFn(sessionForUpload, item);
+          if (!isStillActive()) return;
+          await deps.transaction(
+            updateStoredClip(item, { syncedViaRelay: true }, deps.saveClips),
+            isStillActive,
+          );
+          if (isStillActive()) deps.notify("Sent · Encrypted");
+        };
         if (activeController) {
-          await activeController.runExclusive(async (sessionForUpload) => {
-            if (!isStillActive()) return false;
-            await sendFn(sessionForUpload, item);
-            if (!isStillActive()) return false;
-            deps.updateClip(item, { syncedViaRelay: true });
-            deps.notify("Sent · Encrypted");
-            return true;
-          });
+          await activeController.runExclusive(upload);
         } else {
           deps.onSyncingChange(true);
           try {
-            await sendFn(activeSession, item);
-            if (!isStillActive()) return;
-            deps.updateClip(item, { syncedViaRelay: true });
-            deps.notify("Sent · Encrypted");
+            await upload(activeSession);
           } finally {
             if (isStillActive()) deps.onSyncingChange(false);
           }
@@ -459,6 +516,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
   return {
     connect,
     lock,
+    checkInactivity,
     startSync,
     transfer,
     getSession: () => currentSession,
@@ -505,8 +563,6 @@ export default function App() {
     searchInput = useRef<HTMLInputElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const channel = useRef<BroadcastChannel | null>(null),
-    queue = useRef(Promise.resolve()),
-    relayLockGenRef = useRef(0),
     anchorRef = useRef<string | null>(null),
     rangeBaseRef = useRef<string[]>([]);
   const [copying, setCopying] = useState(false),
@@ -632,33 +688,13 @@ export default function App() {
     };
   }, [reload]);
 
-  const transaction = useCallback(
-    (work: (latest: Clip[]) => Promise<Clip[] | void>) => {
-      const lockGenAtStart = relayLockGenRef.current;
-      const run = async () => {
-        const { clips: latest } = await loadClips();
-        const optimistic = await work(latest);
-        if (optimistic) {
-          setItems((prev) => mergePreservingBlobs(prev, optimistic));
-        } else {
-          await reload();
-        }
-        channel.current?.postMessage("updated");
-      };
-      const next = queue.current.then(async () => {
-        if (navigator.locks)
-          await navigator.locks.request("unisync.workspace.write", run);
-        else await run();
-      });
-      queue.current = next.catch((e) => {
-        if (relayLockGenRef.current === lockGenAtStart) {
-          notify("Workspace update failed. " + String(e));
-        }
-      });
-      return next;
-    },
-    [reload],
-  );
+  const [transaction] = useState(() => createWorkspaceTransaction({
+    load: loadClips,
+    publish: (clips) => setItems((prev) => mergePreservingBlobs(prev, clips)),
+    reload,
+    broadcast: () => channel.current?.postMessage("updated"),
+    notify,
+  }));
 
   useEffect(() => {
     const pending = items.filter((i) => typeof i.removedUntil === "number");
@@ -769,21 +805,13 @@ export default function App() {
     ? `${sessionGeneration}|${sessionKey}`
     : "";
 
-  const relayDepsRef = useRef<{
-    transaction: typeof transaction;
-    update: (item: Clip, fields: Partial<Clip>) => void;
-  }>({
-    transaction,
-    update: () => {},
-  });
   const relayRuntimeRef = useRef<ReturnType<
     typeof createRelaySessionRuntime
   > | null>(null);
   if (!relayRuntimeRef.current) {
     relayRuntimeRef.current = createRelaySessionRuntime({
-      transaction: (work) => relayDepsRef.current.transaction(work),
+      transaction,
       saveClips,
-      updateClip: (item, fields) => relayDepsRef.current.update(item, fields),
       notify,
       onSessionChange: setSession,
       onSyncingChange: sync,
@@ -797,29 +825,34 @@ export default function App() {
   }, []);
 
   const lockRelay = useCallback((message?: string) => {
-    relayLockGenRef.current += 1;
     relayRuntimeRef.current!.lock(message);
     setSessionGeneration(relayRuntimeRef.current!.getGeneration());
   }, []);
 
   useEffect(() => {
     if (!sessionInstanceKey) return;
+    const runtime = relayRuntimeRef.current!;
     let timer: ReturnType<typeof setTimeout>;
-    const reset = () => {
+    const check = (activity: boolean) => {
+      if (runtime.getGeneration() !== sessionGeneration) return;
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        lockRelay("Relay locked after 15 minutes of inactivity.");
-      }, 900000);
+      const remaining = runtime.checkInactivity(activity);
+      if (remaining) timer = setTimeout(onWake, remaining);
     };
-    reset();
-    window.addEventListener("pointerdown", reset);
-    window.addEventListener("keydown", reset);
+    const onWake = () => check(false);
+    const onInput = () => check(true);
+    const wakeEvents = ["focus", "online", "pageshow", "visibilitychange"];
+    onWake();
+    for (const event of wakeEvents) window.addEventListener(event, onWake, true);
+    window.addEventListener("pointerdown", onInput, true);
+    window.addEventListener("keydown", onInput, true);
     return () => {
       clearTimeout(timer);
-      window.removeEventListener("pointerdown", reset);
-      window.removeEventListener("keydown", reset);
+      for (const event of wakeEvents) window.removeEventListener(event, onWake, true);
+      window.removeEventListener("pointerdown", onInput, true);
+      window.removeEventListener("keydown", onInput, true);
     };
-  }, [sessionInstanceKey, lockRelay]);
+  }, [sessionInstanceKey, sessionGeneration]);
 
   function dismiss() {
     if (dialog.current?.open) dialog.current.close();
@@ -843,13 +876,7 @@ export default function App() {
     else requestAnimationFrame(() => searchInput.current?.focus());
   }
   function update(item: Clip, fields: Partial<Clip>) {
-    void transaction(async (latest) => {
-      const found = latest.find((i) => i.id === item.id);
-      if (!found) return latest;
-      const updated = { ...found, ...fields };
-      await saveClips([updated]);
-      return latest.map((i) => (i.id === item.id ? updated : i));
-    }).catch(() => {});
+    void transaction(updateStoredClip(item, fields, saveClips)).catch(() => {});
   }
   function updateBatchSpace(targets: Clip[], space: ClipSpace) {
     if (!targets.length) return;
@@ -1034,7 +1061,6 @@ export default function App() {
       setCopying(false);
     }
   }
-  relayDepsRef.current = { transaction, update };
 
   useEffect(() => {
     if (!sessionInstanceKey) return;

@@ -83,7 +83,11 @@ let filter = "all",
 
 const revealedOtpIds = new Set();
 const activeColorFmtById = new Map();
-let desktopOtpMutationGen = 0;
+// Keep successful actions for this popup's lifetime. A late list can still
+// contain useful, unrelated clips as well as the old OTP.
+const desktopOtpActions = new Map();
+let desktopListRequest = 0;
+let desktopOtpRequest = 0;
 let toastTimer, searchTimer;
 
 const el = (tag, css, text) => {
@@ -340,17 +344,35 @@ function rebuildAllItems() {
   all = merged;
 }
 
+function reconcileDesktopOtps() {
+  desktopOtps = desktopOtps.filter(item => !desktopOtpActions.has(item.id));
+  desktopItems = desktopItems.filter(item => desktopOtpActions.get(item.id) !== "burn");
+  desktopItems = desktopItems.map(item =>
+    desktopOtpActions.get(item.id) === "dismiss"
+      ? { ...item, otpInfo: undefined, otp_info: undefined, expiresAtMs: undefined, expires_at_ms: undefined, otpDismissed: true }
+      : item,
+  );
+}
+
+function recordOtpAction(item, action) {
+  if (desktopOtpActions.get(item.id) !== "burn") desktopOtpActions.set(item.id, action);
+  revealedOtpIds.delete(item.id);
+  if (action === "burn" && expandedId === item.id) expandedId = "";
+  reconcileDesktopOtps();
+}
+
 async function refreshDesktopOtps(force = false) {
-  const genAtStart = desktopOtpMutationGen;
+  const request = ++desktopOtpRequest;
   try {
     const res = await sendRuntimeMessage({ type: "get_active_otps", force });
-    if (genAtStart !== desktopOtpMutationGen) return;
+    if (request !== desktopOtpRequest) return;
     if (res?.settings) otpSettings = { ...otpSettings, ...res.settings };
     if (typeof res?.desktopActive === "boolean" && res.desktopActive !== linked) {
       linked = res.desktopActive;
       status();
     }
     desktopOtps = Array.isArray(res?.items) ? res.items.filter((i) => i.fromDesktop) : [];
+    reconcileDesktopOtps();
     rebuildAllItems();
     render();
   } catch {
@@ -359,11 +381,11 @@ async function refreshDesktopOtps(force = false) {
 }
 
 async function refreshDesktopClips(force = false) {
+  const request = ++desktopListRequest;
   if (!linked && !force) {
     desktopItems = [];
     return;
   }
-  const genAtStart = desktopOtpMutationGen;
   try {
     const res = await sendRuntimeMessage({
       type: "NATIVE_LIST",
@@ -371,9 +393,10 @@ async function refreshDesktopClips(force = false) {
       limit: 50,
       force,
     });
-    if (genAtStart !== desktopOtpMutationGen) return;
+    if (request !== desktopListRequest) return;
     if (Array.isArray(res?.items)) {
       desktopItems = res.items;
+      reconcileDesktopOtps();
       rebuildAllItems();
       render();
     }
@@ -500,7 +523,6 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
     await navigator.clipboard.writeText(code);
     cursor = item.id;
     let burnFailed = false;
-    if (shouldBurn) desktopOtpMutationGen += 1;
     try {
       const res = await sendRuntimeMessage({
         type: "consume_otp",
@@ -509,13 +531,10 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
         fromDesktop: Boolean(item.fromDesktop),
       });
       if (res?.items) localItems = res.items;
-      if (res?.ok === false) {
+      if (!res?.ok || !res.consumed || (shouldBurn && !res.burned)) {
         burnFailed = shouldBurn;
       } else if (shouldBurn) {
-        desktopOtpMutationGen += 1;
-        desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
-        desktopItems = desktopItems.filter((o) => o.id !== item.id);
-        if (expandedId === item.id) expandedId = "";
+        recordOtpAction(item, "burn");
       }
       rebuildAllItems();
       render();
@@ -530,7 +549,7 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
           ? "Code copied & burned"
           : "Verification code copied",
     );
-    setTimeout(() => window.close(), 220);
+    if (!burnFailed) setTimeout(() => window.close(), 220);
     return;
   }
 
@@ -578,7 +597,6 @@ async function runQuickAction(item) {
 }
 
 async function burnOtp(item) {
-  desktopOtpMutationGen += 1;
   const res = await sendRuntimeMessage({
     type: "consume_otp",
     item_id: item.id,
@@ -586,16 +604,12 @@ async function burnOtp(item) {
     fromDesktop: Boolean(item.fromDesktop),
   });
   if (res?.items) localItems = res.items;
-  if (res?.ok === false) {
+  if (!res?.ok || !res.consumed || !res.burned) {
     rebuildAllItems();
     render();
-    throw Error(res.error || "Could not burn verification code on desktop.");
+    throw Error(res?.error || "Could not burn verification code on desktop.");
   }
-  desktopOtpMutationGen += 1;
-  desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
-  desktopItems = desktopItems.filter((o) => o.id !== item.id);
-  revealedOtpIds.delete(item.id);
-  if (expandedId === item.id) expandedId = "";
+  recordOtpAction(item, "burn");
   rebuildAllItems();
   render();
   announce("Verification code burned.");
@@ -603,7 +617,6 @@ async function burnOtp(item) {
 }
 
 async function dismissOtp(item) {
-  desktopOtpMutationGen += 1;
   const res = await sendRuntimeMessage({
     type: "dismiss_otp",
     item_id: item.id,
@@ -611,19 +624,12 @@ async function dismissOtp(item) {
     fromDesktop: Boolean(item.fromDesktop),
   });
   if (res?.items) localItems = res.items;
-  if (res?.ok === false) {
+  if (!res?.ok || !res.dismissed) {
     rebuildAllItems();
     render();
-    throw Error(res.error || "Could not dismiss verification code on desktop.");
+    throw Error(res?.error || "Could not dismiss verification code on desktop.");
   }
-  desktopOtpMutationGen += 1;
-  desktopOtps = desktopOtps.filter((o) => o.id !== item.id);
-  desktopItems = desktopItems.map((entry) =>
-    entry.id === item.id
-      ? { ...entry, otpInfo: undefined, otp_info: undefined, expiresAtMs: undefined, expires_at_ms: undefined, otpDismissed: true }
-      : entry,
-  );
-  revealedOtpIds.delete(item.id);
+  recordOtpAction(item, "dismiss");
   rebuildAllItems();
   render();
   announce("Dismissed as not an OTP.");

@@ -32,8 +32,6 @@ const otpCacheInstanceId =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : `sw-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-let otpLastInvalidatedAt = 0;
-let otpSessionRemoveFailedAtGen = -1;
 let otpSessionWriteQueue = Promise.resolve();
 let otpSessionPending = 0;
 let otpSettingsCache = null;
@@ -580,8 +578,6 @@ function scheduleOtpSessionOp(op) {
 function invalidateOtpCache() {
   otpCacheGeneration += 1;
   const gen = otpCacheGeneration;
-  otpLastInvalidatedAt = Math.max(otpLastInvalidatedAt, Date.now());
-  otpSessionRemoveFailedAtGen = -1;
   otpCache = {
     items: null,
     fetchedAt: 0,
@@ -590,12 +586,12 @@ function invalidateOtpCache() {
     fetchSeq: otpFetchSeq,
   };
   void scheduleOtpSessionOp(async () => {
+    const session = extension.storage.session;
     try {
-      await extension.storage.session.remove("unisync_active_otps_cache");
+      await session.remove("unisync_active_otps_cache");
     } catch {
-      if (gen === otpCacheGeneration) {
-        otpSessionRemoveFailedAtGen = gen;
-      }
+      // Best effort only. Reads still check the generation if both writes fail.
+      await session.set({ unisync_active_otps_cache: null });
     }
   });
 }
@@ -708,22 +704,15 @@ async function resolveActiveHost(allowProbe = true, forceProbe = false) {
   return undefined;
 }
 
-function isNativeReplyFailure(reply, message = null) {
-  if (reply === null || reply === undefined || typeof reply !== "object" || reply.ok === false) {
-    return true;
+function isNativeReplyFailure(reply, message) {
+  if (reply?.ok !== true) return true;
+  // IPC can acknowledge the request even when the item was absent. "burned"
+  // echoes the requested flag, so it alone cannot confirm consumption.
+  const result = reply.data ?? reply;
+  if (message.op === "consume_otp") {
+    return result.consumed !== true || (message.burn && result.burned !== true);
   }
-  const op = message?.op || message?.type;
-  if (op === "consume_otp") {
-    const data = reply.data && typeof reply.data === "object" ? reply.data : null;
-    const consumed = data && "consumed" in data ? data.consumed : reply.consumed;
-    const burned = data && "burned" in data ? data.burned : reply.burned;
-    if (consumed === false) return true;
-    if (message?.burn && burned === false) return true;
-  } else if (op === "dismiss_otp") {
-    const data = reply.data && typeof reply.data === "object" ? reply.data : null;
-    const dismissed = data && "dismissed" in data ? data.dismissed : reply.dismissed;
-    if (dismissed === false) return true;
-  }
+  if (message.op === "dismiss_otp") return result.dismissed !== true;
   return false;
 }
 
@@ -1041,124 +1030,54 @@ function extractSimpleOtpFallback(rawText, meta = {}, now = Date.now(), ttlSecs 
   };
 }
 
-async function readSessionOtpCache(now, expectedGen = otpCacheGeneration) {
+async function readSessionOtpCache(now, expectedGen) {
   if (expectedGen !== otpCacheGeneration) return null;
-  if (
-    otpCache.items !== null &&
-    otpCache.generation === otpCacheGeneration &&
-    now - otpCache.fetchedAt < OTP_CACHE_TTL_MS
-  ) {
-    return otpCache;
+  if (otpCache.items !== null) {
+    return now - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
   }
-  const genBeforeRead = expectedGen;
-  const fetchSeqBeforeRead = otpFetchSeq;
+  const fetchSeq = otpFetchSeq;
+  if (!extension.storage?.session) return null;
   try {
-    if (extension.storage?.session) {
-      while (otpSessionPending > 0) {
-        await otpSessionWriteQueue;
-        if (genBeforeRead !== otpCacheGeneration) {
-          return null;
-        }
-        if (otpCache.items !== null && otpCache.generation === otpCacheGeneration) {
-          const checkNow = Date.now();
-          return checkNow - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
-        }
-      }
-      if (otpSessionRemoveFailedAtGen === otpCacheGeneration) {
-        return null;
-      }
-      const { unisync_active_otps_cache: cached } =
-        await extension.storage.session.get("unisync_active_otps_cache");
-      // Reject/discard any delayed storage.session read if otpCacheGeneration changed while awaiting
-      // or if session cache removal failed for the current generation.
-      if (genBeforeRead !== otpCacheGeneration || otpSessionRemoveFailedAtGen === otpCacheGeneration) {
-        return null;
-      }
-      // Never overwrite an already-populated in-memory otpCache at the current generation with a delayed session read.
-      if (otpCache.items !== null && otpCache.generation === otpCacheGeneration) {
-        const checkNow = Date.now();
-        return checkNow - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
-      }
-      // Do not populate otpCache with older session data if a newer live fetch started while awaiting storage.session.get.
-      if (fetchSeqBeforeRead !== otpFetchSeq) {
-        return null;
-      }
-      const checkNow = Date.now();
-      const staleByInstanceGen =
-        cached &&
-        cached.instanceId === otpCacheInstanceId &&
-        cached.generation !== otpCacheGeneration;
-      const staleByInvalidation =
-        cached &&
-        otpLastInvalidatedAt > 0 &&
-        (!Number.isFinite(cached.fetchedAt) || cached.fetchedAt <= otpLastInvalidatedAt);
-      if (
-        cached &&
-        !staleByInstanceGen &&
-        !staleByInvalidation &&
-        Array.isArray(cached.items) &&
-        checkNow - cached.fetchedAt < OTP_CACHE_TTL_MS &&
-        now - cached.fetchedAt < OTP_CACHE_TTL_MS
-      ) {
-        otpCache = {
-          items: cached.items,
-          fetchedAt: cached.fetchedAt,
-          desktopActive: Boolean(cached.desktopActive),
-          generation: otpCacheGeneration,
-          fetchSeq: otpFetchSeq,
-        };
-        return otpCache;
-      }
+    while (otpSessionPending > 0) {
+      await otpSessionWriteQueue;
+      if (expectedGen !== otpCacheGeneration) return null;
+    }
+    const { unisync_active_otps_cache: cached } =
+      await extension.storage.session.get("unisync_active_otps_cache");
+    if (expectedGen !== otpCacheGeneration) return null;
+    const checkNow = Date.now();
+    if (otpCache.items !== null) {
+      return checkNow - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
+    }
+    // A failed remove can leave an otherwise fresh entry behind, even across
+    // worker restarts. Only the worker that wrote it knows its generation.
+    if (
+      cached?.instanceId === otpCacheInstanceId &&
+      cached.generation === expectedGen &&
+      cached.fetchSeq === fetchSeq &&
+      fetchSeq === otpFetchSeq &&
+      Array.isArray(cached.items) &&
+      checkNow >= cached.fetchedAt &&
+      checkNow - cached.fetchedAt < OTP_CACHE_TTL_MS
+    ) {
+      otpCache = cached;
+      return otpCache;
     }
   } catch {
-    /* session storage optional */
+    /* Session storage is optional. Fall back to a live read. */
   }
   return null;
 }
 
-async function saveSessionOtpCache(items, desktopActive, fetchedAt, expectedGen, expectedFetchSeq) {
-  if (expectedGen !== undefined && expectedGen !== otpCacheGeneration) return false;
-  if (
-    expectedFetchSeq !== undefined &&
-    otpCache.generation === otpCacheGeneration &&
-    expectedFetchSeq < otpCache.fetchSeq
-  ) {
-    return false;
-  }
-  const nextCache = {
-    items,
-    fetchedAt,
-    desktopActive,
-    instanceId: otpCacheInstanceId,
-    generation: otpCacheGeneration,
-    fetchSeq: expectedFetchSeq ?? otpFetchSeq,
-  };
-  otpCache = nextCache;
-  await scheduleOtpSessionOp(async () => {
-    if (expectedGen !== undefined && expectedGen !== otpCacheGeneration) return;
-    if (
-      expectedFetchSeq !== undefined &&
-      otpCache.generation === otpCacheGeneration &&
-      expectedFetchSeq < otpCache.fetchSeq
-    ) {
-      return;
-    }
-    await extension.storage.session.set({
-      unisync_active_otps_cache: nextCache,
-    });
-    if (otpCacheGeneration === nextCache.generation) {
-      otpSessionRemoveFailedAtGen = -1;
+async function saveSessionOtpCache(items, desktopActive, fetchedAt, generation, fetchSeq) {
+  if (generation !== otpCacheGeneration || fetchSeq < otpCache.fetchSeq) return;
+  const snapshot = { items, desktopActive, fetchedAt, generation, fetchSeq, instanceId: otpCacheInstanceId };
+  otpCache = snapshot;
+  await scheduleOtpSessionOp(() => {
+    if (otpCache === snapshot) {
+      return extension.storage.session.set({ unisync_active_otps_cache: snapshot });
     }
   });
-  if (expectedGen !== undefined && expectedGen !== otpCacheGeneration) return false;
-  if (
-    expectedFetchSeq !== undefined &&
-    otpCache.generation === otpCacheGeneration &&
-    expectedFetchSeq < otpCache.fetchSeq
-  ) {
-    return false;
-  }
-  return true;
 }
 
 async function getActiveOtps(hostname = "", force = false) {
@@ -1171,12 +1090,12 @@ async function getActiveOtps(hostname = "", force = false) {
     const cached = await readSessionOtpCache(now, genBeforeSession);
     if (cached && genBeforeSession === otpCacheGeneration) {
       const rankNow = Date.now();
-      const ranked = rankOtpItems(cached.items, hostname, rankNow);
+      const ranked = rankOtpItems(otpCache.items, hostname, rankNow);
       return {
         ok: true,
         items: ranked,
         settings,
-        desktopActive: cached.desktopActive,
+        desktopActive: otpCache.desktopActive,
         cached: true,
       };
     }
@@ -1228,42 +1147,14 @@ async function getActiveOtps(hostname = "", force = false) {
       merged.push(item);
     }
 
-    // Never allow an older overlapping fetch to overwrite or shadow a newer committed snapshot.
-    if (
-      otpCache.items !== null &&
-      otpCache.generation === otpCacheGeneration &&
-      fetchSeq < otpCache.fetchSeq
-    ) {
-      return {
-        ok: true,
-        items: rankOtpItems(otpCache.items, hostname, filterNow),
-        settings,
-        desktopActive: otpCache.desktopActive,
-        cached: false,
-      };
-    }
-
-    const saved = await saveSessionOtpCache(merged, desktopActive, fetchNow, genAtStart, fetchSeq);
-    if (!saved) {
-      if (genAtStart !== otpCacheGeneration) {
-        continue;
-      }
-      if (otpCache.items !== null && otpCache.generation === otpCacheGeneration) {
-        return {
-          ok: true,
-          items: rankOtpItems(otpCache.items, hostname, Date.now()),
-          settings,
-          desktopActive: otpCache.desktopActive,
-          cached: false,
-        };
-      }
-    }
-
+    await saveSessionOtpCache(merged, desktopActive, fetchNow, genAtStart, fetchSeq);
+    // A mutation or newer fetch may have completed while session.set was pending.
+    if (genAtStart !== otpCacheGeneration) continue;
     return {
       ok: true,
-      items: rankOtpItems(merged, hostname, filterNow),
+      items: rankOtpItems(otpCache.items, hostname, Date.now()),
       settings,
-      desktopActive,
+      desktopActive: otpCache.desktopActive,
       cached: false,
     };
   }
@@ -1475,7 +1366,7 @@ async function dispatchAsync(msg) {
     const explicitDesktop = Boolean(msg.fromDesktop ?? msg.from_desktop);
     invalidateOtpCache();
 
-    const { reply: desktopReply, attemptedHosts } = await nativeWithFailover(
+    const { host, reply: desktopReply, attemptedHosts } = await nativeWithFailover(
       { op: "consume_otp", item_id: itemId, burn },
       1200,
     );
@@ -1487,11 +1378,7 @@ async function dispatchAsync(msg) {
       burn,
     }).catch(() => null);
 
-    const desktopSucceeded = !isNativeReplyFailure(desktopReply, {
-      op: "consume_otp",
-      item_id: itemId,
-      burn,
-    });
+    const desktopSucceeded = Boolean(host);
     const localHandled = Boolean(localReply?.handledLocal);
     const desktopAttempted = attemptedHosts.length > 0;
 
@@ -1526,7 +1413,7 @@ async function dispatchAsync(msg) {
     const explicitDesktop = Boolean(msg.fromDesktop ?? msg.from_desktop);
     invalidateOtpCache();
 
-    const { reply: desktopReply, attemptedHosts } = await nativeWithFailover(
+    const { host, reply: desktopReply, attemptedHosts } = await nativeWithFailover(
       { op: "dismiss_otp", item_id: itemId, suppress_sender: suppressSender },
       1200,
     );
@@ -1536,11 +1423,7 @@ async function dispatchAsync(msg) {
       item_id: itemId,
     }).catch(() => null);
 
-    const desktopSucceeded = !isNativeReplyFailure(desktopReply, {
-      op: "dismiss_otp",
-      item_id: itemId,
-      suppress_sender: suppressSender,
-    });
+    const desktopSucceeded = Boolean(host);
     const localHandled = Boolean(localReply?.handledLocal);
     const desktopAttempted = attemptedHosts.length > 0;
 

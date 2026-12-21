@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import * as clipboard from "../clipboard.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extDir = path.resolve(__dirname, "..");
@@ -1223,11 +1224,6 @@ test("every button/control ID in popup.html and options.html is wired to a handl
   assert.match(popupJs, /"Copy & Burn", \(\) => copy\(item, false, true\)/);
   assert.match(popupJs, /"Copy Only", \(\) => copy\(item, false, false\)/);
 
-  // Verify dismissOtp clears otpInfo from desktopItems too and surfaces desktop failures honestly
-  assert.match(popupJs, /desktopItems = desktopItems\.map\(/);
-  assert.match(popupJs, /otpDismissed: true/);
-  assert.match(popupJs, /if \(res\?\.ok === false\)/);
-
   // Verify options.js wraps unmute_otp_domain in try/catch AND checks res?.ok === false
   assert.match(optionsJs, /try \{\s*const res = await sendRuntimeMessage\(\{ type: "unmute_otp_domain", domain \}\);/);
   assert.match(optionsJs, /if \(res\?\.ok === false\)/);
@@ -1470,7 +1466,37 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   chip.hide();
 });
 
-test("Wave 2 polish: failed storage.session.remove and delayed session write never resurrect burned or older OTP snapshots", async () => {
+test("a stale session snapshot cannot survive a failed removal and a worker restart", async () => {
+  for (const type of ["consume_otp", "dismiss_otp"]) {
+    const item = { id: "desktop", otp_info: { code: "123456" } };
+    let items = [item];
+    const nativeHandler = (_host, msg) => {
+      if (msg.op === "active_otps") return { ok: true, data: items };
+      if (msg.op === type) {
+        items = [];
+        return { ok: true, data: { consumed: true, burned: true, dismissed: true } };
+      }
+      return { ok: true };
+    };
+    const first = createBackgroundHarness({
+      nativeHandler,
+      sessionRemoveHook() { throw Error("session storage unavailable"); },
+    });
+    await first.invoke({ type: "get_active_otps", force: true });
+    // Simulate a restore from the last persisted snapshot even if the
+    // invalidation fallback succeeds before this worker goes away.
+    const stale = structuredClone(first.sessionStore);
+    const result = await first.invoke({ type, item_id: item.id, burn: true, fromDesktop: true });
+    assert.equal(result.ok, true);
+    assert.equal(first.sessionStore.unisync_active_otps_cache, null);
+    const restarted = createBackgroundHarness({ initialSession: stale, nativeHandler });
+    const next = await restarted.invoke({ type: "get_active_otps" });
+    assert.equal(next.items.length, 0, type);
+    assert.equal(next.cached, false);
+  }
+});
+
+test("failed storage.session.remove and delayed session writes cannot restore obsolete OTPs", async () => {
   const now = Date.now();
   const otpOld = {
     id: "otp-stale-rem-1",
@@ -1500,10 +1526,15 @@ test("Wave 2 polish: failed storage.session.remove and delayed session write nev
   {
     let desktopOtps = [otpOld];
     const harness = createBackgroundHarness({
-      sessionRemoveHook(keys) {
+      sessionSetHook(obj, writeNow) {
+        if (obj.unisync_active_otps_cache === null) throw Error("session write failure");
+        writeNow();
+      },
+      sessionRemoveHook(keys, removeNow) {
         if (keys === "unisync_active_otps_cache") {
           return Promise.reject(new Error("session remove quota failure"));
         }
+        removeNow();
       },
       nativeHandler(host, msg) {
         if (host !== "org.unisync.host") return null;
@@ -1524,7 +1555,7 @@ test("Wave 2 polish: failed storage.session.remove and delayed session write nev
     const burned = await harness.invoke({ type: "consume_otp", item_id: "otp-stale-rem-1", burn: true });
     assert.equal(burned.ok, true);
     assert.equal(burned.burned, true);
-    // Session store still holds stale entry because remove threw!
+    // Both invalidation writes failed, so the stale entry is still present.
     assert.equal(harness.sessionStore.unisync_active_otps_cache.items.length, 1);
 
     const after = await harness.invoke({ type: "get_active_otps", hostname: "github.com", force: false });
@@ -1539,11 +1570,13 @@ test("Wave 2 polish: failed storage.session.remove and delayed session write nev
     });
     let setCalls = 0;
     let activeCalls = 0;
+    const firstSetStarted = Promise.withResolvers();
     const harness = createBackgroundHarness({
       async sessionSetHook(obj, writeNow) {
         if ("unisync_active_otps_cache" in obj) {
           setCalls += 1;
           if (setCalls === 1) {
+            firstSetStarted.resolve();
             await setGate1;
           }
         }
@@ -1561,17 +1594,42 @@ test("Wave 2 polish: failed storage.session.remove and delayed session write nev
     });
     await harness.invoke({ type: "PROBE_DESKTOP", force: true });
     const p1 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
-    await harness.waitIdle(15);
+    await firstSetStarted.promise;
     const p2 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
-    await harness.waitIdle(15);
+    // Wait for the second in-memory publication, independent of machine speed.
+    const deadline = Date.now() + 2000;
+    while (vm.runInNewContext("otpCache.fetchSeq", harness.sandbox) < 2 && Date.now() < deadline) {
+      await harness.waitIdle(1);
+    }
+    const visible = await harness.invoke({ type: "get_active_otps" });
     releaseSet1();
+    assert.equal(visible.items[0].id, "otp-newer-2");
     const [r1, r2] = await Promise.all([p1, p2]);
     assert.equal(r2.items[0].id, "otp-newer-2");
     assert.equal(r1.items[0].id, "otp-newer-2", "delayed Fetch #1 must not return older snapshot after Fetch #2 committed");
   }
 });
 
-test("Wave 2 polish: consume_otp/dismiss_otp reject false-success {ok:true, burned:false/consumed:false/dismissed:false} and trigger failover", async () => {
+test("desktop OTPs require a positive operation acknowledgement from a reachable host", async () => {
+  for (const [type, data] of [
+    ["consume_otp", { consumed: false, burned: true }],
+    ["consume_otp", { consumed: true, burned: false }],
+    ["consume_otp", { consumed: true }],
+    ["consume_otp", {}],
+    ["dismiss_otp", {}],
+  ]) {
+    const h = createBackgroundHarness({
+      nativeHandler: (_host, msg) => msg.op === "ping" ? { ok: true } : { ok: true, data },
+    });
+    const result = await h.invoke({ type, burn: true, item_id: "desktop", fromDesktop: true });
+    assert.equal(result.ok, false, JSON.stringify(data));
+    assert.equal(result.burned ?? result.dismissed, false);
+    assert.deepEqual(h.nativeCalls.filter(c => c.msg.op === type).map(c => c.host),
+      ["org.unisync.host", "org.unisync.desktop"]);
+  }
+});
+
+test("consume_otp and dismiss_otp fail over on negative operation acknowledgements", async () => {
   // Primary returns { ok: true, data: { burned: false, consumed: false } } -> MUST fail over to org.unisync.desktop
   {
     const harness = createBackgroundHarness({
@@ -1619,15 +1677,61 @@ test("Wave 2 polish: consume_otp/dismiss_otp reject false-success {ok:true, burn
   }
 });
 
-test("Wave 2 polish: popup.js guards refreshDesktopClips (NATIVE_LIST) and refreshDesktopOtps against late pre-action responses", () => {
-  const popupSrc = fs.readFileSync(path.join(extDir, "popup.js"), "utf8");
-  assert.ok(popupSrc.includes("let desktopOtpMutationGen = 0;"));
-  const clipsMatch = popupSrc.match(/async function refreshDesktopClips[\s\S]*?\n\}/);
-  assert.ok(clipsMatch && clipsMatch[0].includes("if (genAtStart !== desktopOtpMutationGen) return;"));
-  const otpsMatch = popupSrc.match(/async function refreshDesktopOtps[\s\S]*?\n\}/);
-  assert.ok(otpsMatch && otpsMatch[0].includes("if (genAtStart !== desktopOtpMutationGen) return;"));
-  const burnMatch = popupSrc.match(/async function burnOtp[\s\S]*?\n\}/);
-  assert.ok(burnMatch && burnMatch[0].includes("desktopOtpMutationGen += 1;"));
-  const dismissMatch = popupSrc.match(/async function dismissOtp[\s\S]*?\n\}/);
-  assert.ok(dismissMatch && dismissMatch[0].includes("desktopOtpMutationGen += 1;"));
+test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-and-burn or dismissal", async () => {
+  const source = fs.readFileSync(path.join(extDir, "popup.js"), "utf8");
+  // Exercise the popup handlers with real clipboard helpers and a deferred runtime bridge.
+  const body = source.slice(source.indexOf("const $ ="), source.indexOf('if ($("check-updates"))'));
+  for (const action of ["burnOtp", "copy", "dismissOtp"]) {
+    const item = { id: "desktop", fromDesktop: true, otpInfo: { code: "123456" } };
+    const other = { id: "other", text: "unrelated" };
+    const pending = new Map();
+    const sandbox = {
+      ...clipboard,
+      document: {
+        getElementById: () => ({ append() {} }),
+        createElement: () => ({ dataset: {} }),
+        querySelectorAll: () => [],
+        addEventListener() {},
+      },
+      window: { addEventListener() {} },
+      navigator: { clipboard: { async writeText() {} } },
+      setTimeout() {},
+      item,
+      bridge: ({ type }) => {
+        if (type === "NATIVE_LIST" || type === "get_active_otps") {
+          return new Promise(resolve => pending.set(type, resolve));
+        }
+        return Promise.resolve({ ok: true, consumed: true, burned: true, dismissed: true });
+      },
+    };
+    const run = expr => vm.runInNewContext(expr, sandbox);
+    run(body + `
+      sendRuntimeMessage = bridge;
+      render = status = announce = toast = () => {};
+      linked = true;
+      desktopOtps = [item];
+      rebuildAllItems();
+    `);
+    assert.equal(run("all.length"), 1);
+    const invoke = action === "copy" ? "copy(item, false, true)" : action + "(item)";
+    const notices = [];
+    sandbox.report = message => notices.push(message);
+    run("toast = report; sendRuntimeMessage = async () => ({ ok: false, error: 'offline' })");
+    if (action === "copy") {
+      await run(invoke);
+      assert.match(notices.at(-1), /burn failed/);
+    } else {
+      await assert.rejects(run(invoke), /offline/);
+    }
+    assert.equal(run("all.some(i => i.otpInfo)"), true);
+    run("sendRuntimeMessage = bridge");
+    const refresh = run("Promise.all([refreshDesktopOtps(true), refreshDesktopClips()])");
+    await run(invoke);
+    pending.get("NATIVE_LIST")({ items: [item, other] });
+    pending.get("get_active_otps")({ items: [item] });
+    await refresh;
+    assert.equal(run("all.some(i => i.otpInfo)"), false, action);
+    assert.equal(run("all.some(i => i.id === 'other')"), true, action);
+    assert.equal(run("all.some(i => i.id === item.id && i.otpDismissed)"), action === "dismissOtp");
+  }
 });
