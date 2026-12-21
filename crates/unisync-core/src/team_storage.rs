@@ -336,6 +336,7 @@ pub enum TeamDispatchDirection {
 pub(crate) enum PeerConsentOutcome {
     Recorded,
     Duplicate,
+    Closed,
     Rejected,
 }
 
@@ -1584,6 +1585,19 @@ impl Storage {
             if changed == 1 {
                 return Ok(PeerConsentOutcome::Recorded);
             }
+            // A matching recipient can stop its outbox on a terminal result.
+            // Conflicting decisions and transient DB errors must never imply success.
+            let closed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_dispatches
+                 WHERE dispatch_id=?1 AND team_circle_id=?2 AND recipient_device_id=?3
+                   AND direction='outgoing' AND (status IN ('cancelled','expired','failed')
+                     OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?4)))",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), now as i64],
+                |r| r.get(0),
+            )?;
+            if closed {
+                return Ok(PeerConsentOutcome::Closed);
+            }
             // Only an identical, already durable decision can safely receive
             // a duplicate FIN. A wrong peer, conflict or stale row must not
             // cause the receiver to clear its pending response.
@@ -1880,6 +1894,15 @@ impl Storage {
         recipient_device_id: DeviceId,
         now_ms: u64,
     ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.queued_dispatches_for_team(recipient_device_id, None, now_ms)
+    }
+
+    pub(crate) fn queued_dispatches_for_team(
+        &self,
+        recipient_device_id: DeviceId,
+        team: Option<TeamCircleId>,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dispatch_id, batch_id, team_circle_id, direction,
@@ -1891,11 +1914,12 @@ impl Storage {
                  WHERE direction = 'outgoing'
                    AND status IN ('queued_offline', 'offering')
                    AND recipient_device_id = ?1
+                   AND (?3 IS NULL OR team_circle_id = ?3)
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC LIMIT 64",
+                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC LIMIT CASE WHEN ?3 IS NULL THEN -1 ELSE 64 END",
             )?;
             let rows = stmt.query_map(
-                params![recipient_device_id.to_hex(), now_ms as i64],
+                params![recipient_device_id.to_hex(), now_ms as i64, team.map(|tid| tid.to_hex())],
                 row_to_team_dispatch,
             )?;
             let mut out = Vec::new();
@@ -3115,6 +3139,24 @@ mod tests {
         replies.rotate_left(16);
         assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
 
+        // The same device has a newer offer in another Team. Reconnect must
+        // apply the Team predicate before selecting the 64 earliest rows.
+        let other = TeamCircleId([0x22; 16]);
+        storage.save_team_circle_snapshot(
+            &make_test_snapshot(other, host_user, host_dev, peer_user, peer_dev, None),
+            TeamRole::Host,
+        ).unwrap();
+        let mut other_row = storage.get_team_dispatch(ordered_ids[69]).unwrap().unwrap();
+        other_row.dispatch_id = DispatchId(Uuid::now_v7());
+        other_row.team_circle_id = other;
+        other_row.created_at_ms += 1;
+        storage.insert_team_dispatch(&other_row).unwrap();
+        let window = storage.queued_dispatches_for_team(peer_dev, Some(other), 5_000).unwrap();
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].dispatch_id, other_row.dispatch_id);
+        storage.update_team_dispatch_status(other_row.dispatch_id,
+            TeamDispatchStatus::Cancelled, None, 5_000).unwrap();
+
         // Cycle 1: first 64 oldest offers are selected.
         let cycle1 = storage.list_all_queued_offline_dispatches(5_000).unwrap();
         assert_eq!(cycle1.len(), 64);
@@ -3381,6 +3423,10 @@ mod tests {
             storage.list_all_queued_offline_dispatches(3_004).unwrap()[0].dispatch_id,
             out_did
         );
+        storage.update_team_dispatch_status(out_did, TeamDispatchStatus::Cancelled, None, 3_005).unwrap();
+        let saved = storage.team_consent(out_did).unwrap().unwrap().0;
+        assert_eq!(record(peer_dev, &saved), PeerConsentOutcome::Closed);
+        assert_eq!(record(host_dev, &saved), PeerConsentOutcome::Rejected);
     }
 
     #[test]

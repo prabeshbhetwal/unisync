@@ -4120,17 +4120,22 @@ async fn pro124_offline_subset_survives_both_restarts_and_future_sender_trust() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_sender_restart_resumes_streaming_subset() {
-    exercise_streaming_restart(false).await;
+    exercise_streaming_restart(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_sender_restart_recovers_lost_verified_receipt() {
-    exercise_streaming_restart(true).await;
+    exercise_streaming_restart(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_receiver_restart_after_inline_ack_replays_blob_manifest() {
+    exercise_streaming_restart(false, true).await;
 }
 
 // Split the connection at the inline batch. Both engines write their own
 // ledgers, but the test controls exactly which frames cross the crash boundary.
-async fn exercise_streaming_restart(lose_receipt: bool) {
+async fn exercise_streaming_restart(lose_receipt: bool, file: bool) {
     use unisync_protocol::TeamConsentDecision;
 
     let host_dir = tempdir().unwrap();
@@ -4156,6 +4161,12 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
         .unwrap();
     let mut item_ids = Vec::new();
     for text in ["keep private", "send only this one"] {
+        if file && !item_ids.is_empty() {
+            let path = host_dir.path().join("resume.bin");
+            std::fs::write(&path, vec![0x43; 128 * 1024]).unwrap();
+            item_ids.push(host.engine.stage_team_file(path).await.unwrap().unwrap().id);
+            break;
+        }
         item_ids.push(
             host.engine
                 .capture_manual_text(text.into(), None, None, &probe())
@@ -4173,7 +4184,7 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
             routes: vec![TeamDispatchRoute {
                 recipient_user_id: guest.engine.user_identity().user_id,
                 recipient_device_ids: vec![guest.engine.device_id()],
-                item_ids,
+                item_ids: item_ids.clone(),
                 note: None,
                 overridden_secret_item_ids: vec![],
             }],
@@ -4230,6 +4241,13 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
                 .status,
             TeamDispatchStatus::Streaming
         );
+        if lose_receipt {
+            // Simulate clearing both the selected and the excluded source
+            // after the receiver consumed this payload but before restart.
+            for &item in &item_ids {
+                assert!(host.engine.delete_item(item, true).await.unwrap());
+            }
+        }
         host.shutdown();
         inline
     })
@@ -4243,6 +4261,12 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
     let before_restart = timeout(Duration::from_secs(12), async {
         let (_transport, conn) = connect_team_wire_peer(&host, &guest, tid).await;
         confirm_team_reader(&conn, tid).await;
+        // This copy arrives before the collector exists. It must not receive FIN.
+        let (mut premature, mut rejected) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut premature, &inline).await.unwrap();
+        premature.finish().unwrap();
+        assert!(matches!(rejected.read_to_end(64).await,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))));
         // Commit exactly the same manual subset, including trust for FUTURE offers.
         let (accepted, ()) = tokio::join!(
             guest.engine.respond_team_offer(id, TeamOfferAction::AcceptSubset, Some(vec![selected]), true),
@@ -4253,13 +4277,17 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
             }
         );
         accepted.unwrap();
-        if !lose_receipt {
+        if !lose_receipt && !file {
             return None;
         }
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         write_team_wire_message(&mut send, &inline).await.unwrap();
         send.finish().unwrap();
         assert!(recv.read_to_end(64).await.unwrap().is_empty());
+        if file {
+            // The inline manifest was consumed, but no blob crossed this link.
+            return None;
+        }
         let (mut ack, mut incoming) = conn.accept_bi().await.unwrap();
         let receipt = read_team_wire_message(&mut incoming).await.unwrap().unwrap();
         assert!(matches!(&receipt, TeamWireMessage::TeamDispatchCompleteAck {
@@ -4307,9 +4335,29 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
             .status,
         TeamDispatchStatus::Streaming
     );
+    let mut guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
+    if file {
+        // The restored consent has no live manifest yet. A resumed sender
+        // must observe a reset and re-offer before it can send this blob.
+        let (_transport, conn) = connect_team_wire_peer(&host, &guest, tid).await;
+        confirm_team_reader(&conn, tid).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut send, &TeamWireMessage::TeamDispatchStreamOpen {
+            dispatch_id: id, item_index: 1, file_index: 0, start_offset: 0,
+            blob_hash: items[1].blob_hash.unwrap(), expected_remaining_bytes: 128 * 1024,
+        }).await.unwrap();
+        send.finish().unwrap();
+        assert!(matches!(timeout(Duration::from_secs(5), recv.read_to_end(64)).await.unwrap(),
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))));
+        conn.close(0u32.into(), b"reconnect real sender");
+        // Make the original address discoverable after the temporary wire peer.
+        guest.shutdown();
+        drop(guest);
+        drop(conn);
+        drop(_transport);
+        guest = restart_live_node(guest_cfg, guest_vault, guest_addr).await;
+    }
     drop(host);
-
-    let guest = restart_live_node(guest_cfg, guest_vault, guest_addr).await;
     let host = restart_live_node(host_cfg, host_vault, host_addr).await;
     eventually("sender recovers the original verified subset", || async {
         host.engine
@@ -4343,6 +4391,10 @@ async fn exercise_streaming_restart(lose_receipt: bool) {
         delivered.aggregate_blake3
     );
     let ledger = host.engine.storage().list_dispatch_items(id).unwrap();
+    assert_eq!(
+        host.engine.storage().get_team_dispatch(id).unwrap().unwrap().transferred_bytes,
+        items[1].total_size_bytes,
+    );
     assert_eq!(ledger[0].decision, TeamDispatchItemDecision::Skipped);
     assert_eq!(ledger[1].verified_blake3, Some(items[1].content_hash));
     assert!(guest.engine.list_pending_team_offers().is_empty());

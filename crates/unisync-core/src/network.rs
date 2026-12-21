@@ -53,6 +53,8 @@ pub enum NetworkError {
     Tls(String),
     #[error("QUIC transport error: {0}")]
     Quic(String),
+    #[error("Team dispatch was cancelled or expired at the sender")]
+    TeamDispatchClosed,
     #[error("mDNS error: {0}")]
     Mdns(String),
     #[error("protocol error: {0}")]
