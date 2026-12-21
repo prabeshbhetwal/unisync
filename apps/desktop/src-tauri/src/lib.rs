@@ -7619,13 +7619,13 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
-            WindowEvent::Focused(true) => {
-                if event_pump::should_consume_pending_ui_refresh_on_focus(window.label()) {
-                    let app = window.app_handle();
-                    if let Some(state) = app.try_state::<Arc<AppState>>() {
-                        if state.pending_ui_refresh.swap(false, Ordering::AcqRel) {
-                            let _ = app.emit("unisync://changed", ());
-                        }
+            WindowEvent::Focused(true)
+                if event_pump::should_consume_pending_ui_refresh_on_focus(window.label()) =>
+            {
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    if state.pending_ui_refresh.swap(false, Ordering::AcqRel) {
+                        let _ = app.emit("unisync://changed", ());
                     }
                 }
             }
