@@ -39,7 +39,13 @@ async function openMailbox(page: Page, relay: Awaited<ReturnType<typeof startRel
   await page.getByLabel("Access token").fill(relay.token);
   await page.getByLabel("Circle ID").fill(tag);
   await page.getByLabel("Encryption key").fill(secret);
+  // React can render the enabled button before the initial sync effect runs.
+  // Wait for that read separately from the one-item connection probe.
+  const initialRead = page.waitForResponse(
+    relay.baseUrl + "/v1/mailboxes/" + tag + "?after_seq=0&limit=100",
+  );
   await button(page, "Connect").click();
+  expect((await initialRead).ok()).toBe(true);
   await expect(button(page, "Receive clips")).toBeEnabled();
   return connect(relay.baseUrl, relay.token, tag, secret, 1);
 }
