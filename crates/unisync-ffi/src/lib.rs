@@ -4028,7 +4028,7 @@ mod clipboard_tests {
         assert!(workspace::require_visible(&engine, clip.id).is_ok());
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
         let (clip_tx, clip_rx) = std::sync::mpsc::channel();
         let resume_rx = Mutex::new(resume_rx);
         let callbacks = EventCallbacks {
@@ -4077,7 +4077,7 @@ mod clipboard_tests {
     fn callback_worker_stop_waits_for_the_active_call_and_discards_queued_calls() {
         let runtime = Runtime::new().unwrap();
         let (calls_tx, calls_rx) = std::sync::mpsc::channel();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
         let resume_rx = Mutex::new(resume_rx);
         let callbacks = EventCallbacks {
             on_state_change: Some(Arc::new(move || {
