@@ -112,6 +112,9 @@ struct TeamInboxView: View {
     @State private var loading = true
     @State private var failed = false
     @State private var revision = 0
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var completedLoadsForUITests = 0
+    #endif
     @State private var action: Task<Void, Never>?
     @State private var saveBundle: InboxDelivery?
     @State private var confirmSave = false
@@ -131,15 +134,17 @@ struct TeamInboxView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                controls
-                if failed {
-                    Label("Couldn’t refresh your inbox. Try again.", systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.secondary)
-                }
-                if history {
-                    pastTransfers
+                if store.nativeReady {
+                    controls
+                    if failed {
+                        Label("Couldn’t refresh your inbox. Try again.", systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                    if history { pastTransfers } else { inbox }
+                } else if store.nativeState == .failed || !store.nativeMode {
+                    Label("Team Inbox is unavailable while UniSync is offline.", systemImage: "network.slash")
                 } else {
-                    inbox
+                    ProgressView("Connecting to Team Inbox…")
                 }
             }
             .padding(16)
@@ -154,6 +159,10 @@ struct TeamInboxView: View {
             revision += 1
         }
         .onChange(of: store.workspaceSummary) { revision += 1 }
+        .onChange(of: store.nativeReady) { _, ready in
+            if ready { loading = true; failed = false }
+            revision += 1
+        }
         .onChange(of: phase) {
             if phase != .active {
                 action?.cancel()
@@ -167,7 +176,7 @@ struct TeamInboxView: View {
         }
         .onDisappear { action?.cancel() }
         .task(id: revision) {
-            while !Task.isCancelled && phase == .active {
+            while !Task.isCancelled && phase == .active && store.nativeReady {
                 await load()
                 let expiry = ((snapshot.offers ?? []) + (snapshot.bundles ?? [])).compactMap(\.expires).min()
                 let remaining = expiry.map { $0 / 1000 - Date().timeIntervalSince1970 } ?? 30
@@ -214,6 +223,10 @@ struct TeamInboxView: View {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Refresh Team Inbox")
+                    .accessibilityIdentifier("inbox.refresh")
+                    #if DEBUG && targetEnvironment(simulator)
+                    .accessibilityValue("\(store.engineStartsForUITests):\(completedLoadsForUITests)")
+                    #endif
                 }
             }
             if snapshot.teams.count > 1 {
@@ -368,6 +381,7 @@ struct TeamInboxView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Button(entry.saved == true ? "Saved" : "Save to Personal") { confirmSave = true }
+                        .accessibilityIdentifier("inbox.saveToPersonal")
                         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
                         .disabled(entry.saved == true)
                         .alert("Save to Personal?", isPresented: $confirmSave) {
@@ -406,7 +420,7 @@ struct TeamInboxView: View {
     }
 
     private func load() async {
-        guard !busy, phase == .active else { return }
+        guard !busy, phase == .active, store.nativeReady else { return }
         let generation = revision
         do {
             let value = try await MobileWorkspace.request(history ? "inbox.history" : "inbox.list")
@@ -430,6 +444,9 @@ struct TeamInboxView: View {
                 confirmSave = false
             }
             failed = false
+            #if DEBUG && targetEnvironment(simulator)
+            completedLoadsForUITests += 1
+            #endif
         } catch {
             guard !Task.isCancelled, generation == revision else { return }
             failed = true
@@ -614,14 +631,17 @@ private struct InboxOfferCard: View {
                         }
                     }
                     .frame(minHeight: 44)
+                    .accessibilityIdentifier("inbox.offer.item.\(entry.id)")
                 }
                 HStack(spacing: 14) {
                     Button("Decline", role: .destructive) { confirmDecline = true }
+                        .accessibilityIdentifier("inbox.offer.decline")
                     Button(offer.entries.count == 1 ? "Accept" : "Accept \(ids.count) of \(offer.entries.count)") {
                         respond(ids)
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: appearance.effectiveScheme(for: scheme), fullWidth: true))
                     .disabled(ids.isEmpty)
+                    .accessibilityIdentifier("inbox.offer.accept")
                 }
             }
         }

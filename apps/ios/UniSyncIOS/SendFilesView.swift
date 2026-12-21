@@ -313,6 +313,7 @@ struct SendFilesView: View {
                         Label("Transfer Settings", systemImage: "slider.horizontal.3")
                             .frame(minWidth: 44, minHeight: 44)
                     }
+                    .accessibilityIdentifier("transfers.settings")
                 }
             }
             .onChange(of: store.circle.peers.map(\.id), initial: true) { _, peerIDs in
@@ -343,7 +344,8 @@ struct SendFilesView: View {
                                 get: { store.autoAcceptTransfers },
                                 set: { store.setAutoAcceptTransfers($0) }
                             ))
-                            .disabled(!store.nativeReady)
+                            .disabled(!store.nativeReady || store.updatingAutoAcceptTransfers)
+                            .accessibilityIdentifier("transfers.autoAccept")
                         }
                     }
                     .scrollContentBackground(.hidden)

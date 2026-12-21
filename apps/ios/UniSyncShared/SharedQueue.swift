@@ -931,10 +931,11 @@ public enum SharedOtpQueue {
         return request
     }
 
-    /// Atomically drains and removes all non-expired pending OTP capture requests.
+    /// Reads non-expired OTP requests. The app keeps requests until the engine acknowledges capture.
     public static func drainAll(
         overrideRoot: URL? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        removing: Bool = true
     ) -> [SharedOtpCaptureRequest] {
         guard let (dir, lock) = try? queueDirectory(overrideRoot: overrideRoot) else { return [] }
         return (try? withLock(lock) {
@@ -948,17 +949,27 @@ public enum SharedOtpQueue {
             }
             var requests: [SharedOtpCaptureRequest] = []
             for file in files where file.pathExtension == "json" {
-                defer { try? manager.removeItem(at: file) }
                 guard let data = try? Data(contentsOf: file),
-                      let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data) else {
+                      let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data),
+                      now.timeIntervalSince(req.createdAt) <= maxLifetimeSeconds else {
+                    try? manager.removeItem(at: file)
                     continue
                 }
-                if now.timeIntervalSince(req.createdAt) <= maxLifetimeSeconds {
-                    requests.append(req)
-                }
+                requests.append(req)
+                if removing { try? manager.removeItem(at: file) }
             }
             return requests.sorted { $0.createdAt < $1.createdAt }
         }) ?? []
+    }
+
+    public static func acknowledge(_ id: UUID, overrideRoot: URL? = nil) throws {
+        let (dir, lock) = try queueDirectory(overrideRoot: overrideRoot)
+        try withLock(lock) {
+            let file = dir.appending(path: "\(id.uuidString).json")
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     public static func pendingCount(overrideRoot: URL? = nil, now: Date = Date()) -> Int {
@@ -1118,7 +1129,8 @@ public enum OtpCapturePipeline {
         }
         let err = result.error ?? "Engine unavailable"
         let lower = err.lowercased()
-        if lower.contains("not running") || lower.contains("unavailable") || lower.contains("not started") {
+        if lower.contains("not running") || lower.contains("unavailable") || lower.contains("not started")
+            || lower.contains("interrupted") {
             return .engineUnavailable
         }
         return .failed(err)

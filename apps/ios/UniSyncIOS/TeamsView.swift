@@ -124,6 +124,8 @@ struct TeamsView: View {
                 Label("Stop screen sharing or recording to use Teams.", systemImage: "eye.slash")
             } else if phase != .active {
                 Label("Teams hidden", systemImage: "lock")
+            } else if store.nativeState == .starting || store.nativeState == .suspending || store.nativeState == .suspended {
+                ProgressView("Connecting to Teams…")
             } else if !store.nativeReady {
                 Label("Teams will be available when UniSync is running.", systemImage: "network.slash")
             } else {
@@ -198,8 +200,10 @@ struct TeamsView: View {
         Section {
             HStack {
                 Button(form == .create ? "Cancel" : "Create team") { toggle(.create) }
+                    .accessibilityIdentifier("teams.toggleCreate")
                     .disabled(busy || (form != .create && (waiting || loadFailed)))
                 Button(form == .join ? "Cancel" : "Join team") { toggle(.join) }
+                    .accessibilityIdentifier("teams.toggleJoin")
                     .disabled(busy || (form != .join && (waiting || loadFailed)))
             }
             .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
@@ -281,11 +285,13 @@ struct TeamsView: View {
                 Text("12 hours").tag("today")
                 Text("Until dissolved").tag("persistent")
             }
+            .accessibilityIdentifier("teams.duration")
             Picker("Who can join", selection: $access) {
                 Text("Code, QR or nearby approval").tag("code_and_nearby")
                 Text("Code or QR only").tag("code_or_qr_only")
                 Text("Locked").tag("locked")
             }
+            .accessibilityIdentifier("teams.joinPolicy")
             .onChange(of: access) { _, next in
                 if next == "locked" { stealth = false }
             }
@@ -301,6 +307,7 @@ struct TeamsView: View {
             }
             .buttonStyle(primary)
             .disabled(trimmed.isEmpty || trimmed.utf8.count > 64)
+            .accessibilityIdentifier("teams.submitCreate")
         } header: {
             Text("New team")
         } footer: {
@@ -515,6 +522,7 @@ struct TeamsView: View {
                     Text("\(item.monogram) · \(item.name)").tag(item.id)
                 }
             }
+            .accessibilityIdentifier("teams.current")
             VStack(alignment: .leading, spacing: 5) {
                 Text("\(team.role) · \(team.online) online")
                 Text(teamExpiry(team.expiresAt))
@@ -541,6 +549,7 @@ struct TeamsView: View {
                 Text("Auto-accept up to 10 MB").tag("auto_accept_under_10mb")
                 Text("Auto-accept all").tag("auto_accept_all")
             }
+            .accessibilityIdentifier("teams.incomingPolicy")
         } header: {
             Text("Team Inbox on this device")
         } footer: {
