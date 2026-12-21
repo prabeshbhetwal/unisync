@@ -344,7 +344,8 @@ struct SendFilesView: View {
                                 get: { store.autoAcceptTransfers },
                                 set: { store.setAutoAcceptTransfers($0) }
                             ))
-                            .disabled(!store.nativeReady)
+                            .disabled(!store.nativeReady || store.updatingAutoAcceptTransfers)
+                            .accessibilityIdentifier("transfers.autoAccept")
                         }
                     }
                     .scrollContentBackground(.hidden)

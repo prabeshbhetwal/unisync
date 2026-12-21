@@ -2,9 +2,13 @@ import SwiftUI
 
 @main struct UniSyncApp: App {
     @UIApplicationDelegateAdaptor(UniSyncAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup { UniSyncScene(store: appDelegate.store) }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                appDelegate.store.handleScenePhase(phase)
+            }
     }
 }
 
@@ -40,9 +44,6 @@ private struct UniSyncScene: View {
             }
             // iOS may deliver the link before the scene resumes its suspended engine.
             pendingIncomingURL = url
-        }
-        .onChange(of: scenePhase, initial: true) { _, phase in
-            store.handleScenePhase(phase)
         }
         .onChange(of: scenePhase == .active && store.nativeReady && !store.joiningPairing ? pendingIncomingURL : nil,
                   initial: true) { _, url in

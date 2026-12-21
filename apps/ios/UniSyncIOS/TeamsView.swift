@@ -124,6 +124,8 @@ struct TeamsView: View {
                 Label("Stop screen sharing or recording to use Teams.", systemImage: "eye.slash")
             } else if phase != .active {
                 Label("Teams hidden", systemImage: "lock")
+            } else if store.nativeState == .starting || store.nativeState == .suspending || store.nativeState == .suspended {
+                ProgressView("Connecting to Teams…")
             } else if !store.nativeReady {
                 Label("Teams will be available when UniSync is running.", systemImage: "network.slash")
             } else {
@@ -201,6 +203,7 @@ struct TeamsView: View {
                     .accessibilityIdentifier("teams.toggleCreate")
                     .disabled(busy || (form != .create && (waiting || loadFailed)))
                 Button(form == .join ? "Cancel" : "Join team") { toggle(.join) }
+                    .accessibilityIdentifier("teams.toggleJoin")
                     .disabled(busy || (form != .join && (waiting || loadFailed)))
             }
             .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
@@ -546,6 +549,7 @@ struct TeamsView: View {
                 Text("Auto-accept up to 10 MB").tag("auto_accept_under_10mb")
                 Text("Auto-accept all").tag("auto_accept_all")
             }
+            .accessibilityIdentifier("teams.incomingPolicy")
         } header: {
             Text("Team Inbox on this device")
         } footer: {

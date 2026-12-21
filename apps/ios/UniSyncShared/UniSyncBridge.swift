@@ -179,13 +179,62 @@ private let c_free = unisync_ffi_free_string
 @_silgen_name("unisync_ffi_free_string") private func c_free(_ ptr: UnsafeMutablePointer<CChar>?)
 #endif
 
+// Shutdown closes admission before waiting, so callers cannot keep the native
+// engine alive indefinitely by starting more work while it is draining.
+final class NativeCallGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var accepting = false
+    private var inFlight = 0
+
+    func begin() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard accepting else { return false }
+        inFlight += 1
+        return true
+    }
+
+    func end() {
+        condition.lock()
+        inFlight -= 1
+        if inFlight == 0 { condition.broadcast() }
+        condition.unlock()
+    }
+
+    func close() {
+        condition.lock()
+        accepting = false
+        condition.unlock()
+    }
+
+    func waitUntilIdle() {
+        condition.lock()
+        while inFlight != 0 { condition.wait() }
+        condition.unlock()
+    }
+
+    func open() {
+        condition.lock()
+        accepting = true
+        condition.unlock()
+    }
+}
+
 public final class UniSyncIOSBridge: @unchecked Sendable {
     public static let shared = UniSyncIOSBridge()
     @MainActor static var onEvent: ((NativeEvent) -> Void)?
     private init() {}
 
     #if UNISYNC_FFI_LINKED
-    private func take(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+    private let calls = NativeCallGate()
+
+    private func take(_ call: @autoclosure () -> UnsafeMutablePointer<CChar>?) -> String {
+        guard !Task.isCancelled, calls.begin() else { return unavailable }
+        defer { calls.end() }
+        return takeRaw(call())
+    }
+
+    private func takeRaw(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
         guard let ptr else { return #"{"ok":false,"error":"null FFI response"}"# }
         defer { c_free(ptr) }
         return String(cString: ptr)
@@ -208,10 +257,10 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         do {
             _ = try sharedKeychainVaultInstance.load()
         } catch {
-            _ = take(c_register_keychain_vault(nil, nil, nil))
+            _ = takeRaw(c_register_keychain_vault(nil, nil, nil))
             return false
         }
-        let resp = take(
+        let resp = takeRaw(
             c_register_keychain_vault(
                 keychainLoadTrampoline,
                 keychainSaveTrampoline,
@@ -228,13 +277,17 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #if UNISYNC_FFI_LINKED
         let response = dataDir.withCString { dir in
             deviceName.withCString {
-                take(c_start_with_options(dir, $0, 0, receiveNativeEvent, lowMemory))
+                takeRaw(c_start_with_options(dir, $0, 0, receiveNativeEvent, lowMemory))
             }
         }
         if let started = try? JSONDecoder().decode(NativeResult<NativeStart>.self, from: Data(response.utf8)),
-           started.ok, let enabled = UniSyncSharedContainer.sharedDefaults()
-               .object(forKey: UniSyncSharedContainer.autoAcceptTransfersKey) as? Bool {
-            _ = configureTransfers(autoAccept: enabled)
+           started.ok {
+            let enabled = UniSyncSharedContainer.sharedDefaults()
+                .object(forKey: UniSyncSharedContainer.autoAcceptTransfersKey) as? Bool
+            if let policy = enabled ?? (lowMemory ? false : nil) {
+                _ = takeRaw(c_configure_transfers(policy, nil))
+            }
+            if !Task.isCancelled { calls.open() }
         }
         return response
         #else
@@ -244,9 +297,18 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func stop() -> String {
         #if UNISYNC_FFI_LINKED
-        return take(c_stop())
+        calls.close()
+        calls.waitUntilIdle()
+        return takeRaw(c_stop())
         #else
         return unavailable
+        #endif
+    }
+
+    // The profile owner calls this synchronously before scheduling the blocking stop.
+    func closeEngineAdmission() {
+        #if UNISYNC_FFI_LINKED
+        calls.close()
         #endif
     }
 
@@ -373,7 +435,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #if UNISYNC_FFI_LINKED
         return oldDir.withCString { oldPtr in
             sharedDir.withCString { sharedPtr in
-                take(c_rebase_clipboard_paths(oldPtr, sharedPtr))
+                takeRaw(c_rebase_clipboard_paths(oldPtr, sharedPtr))
             }
         }
         #else
@@ -421,6 +483,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     func cancelPin() {
         #if UNISYNC_FFI_LINKED
+        guard calls.begin() else { return }
+        defer { calls.end() }
         c_cancel_pin()
         #endif
     }
@@ -538,6 +602,21 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
             return downloadDir.withCString { take(c_configure_transfers(autoAccept, $0)) }
         }
         return take(c_configure_transfers(autoAccept, nil))
+        #else
+        return unavailable
+        #endif
+    }
+
+    func setAutoAcceptPreference(_ enabled: Bool) -> String {
+        #if UNISYNC_FFI_LINKED
+        guard !Task.isCancelled, calls.begin() else { return unavailable }
+        defer { calls.end() }
+        let result = takeRaw(c_configure_transfers(enabled, nil))
+        if let response = try? JSONDecoder().decode(NativeResult<NativeUpdatedResult>.self, from: Data(result.utf8)),
+           response.ok, response.data?.updated == true {
+            UniSyncSharedContainer.sharedDefaults().set(enabled, forKey: UniSyncSharedContainer.autoAcceptTransfersKey)
+        }
+        return result
         #else
         return unavailable
         #endif

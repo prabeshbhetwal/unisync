@@ -13,7 +13,9 @@ struct SettingsView: View {
     @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
     @AppStorage(BackgroundArrivals.enabledKey) private var backgroundArrivals = false
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var notificationPermissionDenied = false
+    @State private var requestingNotificationPermission = false
     @AppStorage("workspace.linkPreviews") private var linkPreviews = false
     @Environment(\.dockTabIsActive) private var active
     @State private var hosts: [RemoteComputer] = []
@@ -104,6 +106,12 @@ struct SettingsView: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Settings")
             .task(id: hostRefresh) { await refreshHosts() }
+            .task(id: active && scenePhase == .active) {
+                guard active, scenePhase == .active else { return }
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                guard !Task.isCancelled, !requestingNotificationPermission else { return }
+                notificationPermissionDenied = settings.authorizationStatus == .denied
+            }
             .onChange(of: active, initial: true) { _, visible in
                 guard visible else { relayTokenDraft = ""; return }
                 syncDraftFromStore()
@@ -183,8 +191,10 @@ struct SettingsView: View {
                     .tint(appearance.accent.solid(for: effectiveScheme))
                     .accessibilityIdentifier("settings.localOnlyDeletes")
                     Toggle("Arrival banners", isOn: $remoteArrivals)
-                    Toggle("Background arrival notifications", isOn: Binding(get: { backgroundArrivals }, set: updateBackgroundArrivals))
+                    Toggle("Background arrival notifications", isOn: Binding(
+                        get: { backgroundArrivals && !notificationPermissionDenied }, set: updateBackgroundArrivals))
                         .accessibilityIdentifier("settings.backgroundArrivals")
+                        .disabled(requestingNotificationPermission)
                     if notificationPermissionDenied {
                         Button("Open iOS notification settings") {
                             if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
@@ -302,16 +312,21 @@ struct SettingsView: View {
     }
 
     private func updateBackgroundArrivals(_ enabled: Bool) {
+        guard !requestingNotificationPermission else { return }
         guard enabled else {
             backgroundArrivals = false
-            notificationPermissionDenied = false
             return
         }
+        requestingNotificationPermission = true
         Task {
+            defer { requestingNotificationPermission = false }
             do {
-                backgroundArrivals = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-                notificationPermissionDenied = !backgroundArrivals
-                if backgroundArrivals { store.refresh(reloadHistory: false) }
+                let authorized = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                notificationPermissionDenied = !authorized
+                if authorized {
+                    await store.prepareBackgroundArrivalNotifications()
+                    backgroundArrivals = true
+                }
             } catch {
                 store.showToast("Couldn’t request notification permission", kind: .warning)
             }
@@ -336,7 +351,7 @@ struct SettingsView: View {
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             Section("Background transfers") {
                 LabeledContent("Background grace", value: "Automatic on background")
-                Text("iOS may allow up to 20 seconds for active transfers to finish when you leave. Keep UniSync open for longer transfers.")
+                Text("iOS limits how long transfers can continue after you leave. Keep UniSync open for longer transfers.")
             }
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
         }

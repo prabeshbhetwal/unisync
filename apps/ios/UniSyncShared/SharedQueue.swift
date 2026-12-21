@@ -1129,7 +1129,8 @@ public enum OtpCapturePipeline {
         }
         let err = result.error ?? "Engine unavailable"
         let lower = err.lowercased()
-        if lower.contains("not running") || lower.contains("unavailable") || lower.contains("not started") {
+        if lower.contains("not running") || lower.contains("unavailable") || lower.contains("not started")
+            || lower.contains("interrupted") {
             return .engineUnavailable
         }
         return .failed(err)

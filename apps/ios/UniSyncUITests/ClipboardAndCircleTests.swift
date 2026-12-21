@@ -52,7 +52,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let members = app.buttons["Teams & members"].firstMatch
         scrollToHittable(members, in: app)
         members.tap()
-        let join = app.buttons["Join team"].firstMatch
+        let join = app.buttons["teams.toggleJoin"].firstMatch
         XCTAssertTrue(join.waitForExistence(timeout: 10))
         join.tap()
         XCTAssertTrue(app.staticTexts["teams.join.nearby"].waitForExistence(timeout: 5))
@@ -60,21 +60,48 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
-    func testTeamInboxRefreshesAfterResuming() {
+    func testTeamInboxRefreshesAfterResuming() throws {
         let app = launchApp()
         app.buttons["dock.shelf"].tap()
         let inbox = app.buttons["Team Inbox"].firstMatch
         scrollToHittable(inbox, in: app)
         inbox.tap()
-        let refresh = app.buttons["Refresh Team Inbox"].firstMatch
+        let refresh = app.buttons["inbox.refresh"].firstMatch
         XCTAssertTrue(refresh.waitForExistence(timeout: 10))
+        let first = try inboxRefreshState(refresh)
         XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
         RunLoop.current.run(until: Date().addingTimeInterval(6))
         app.activate()
         XCTAssertTrue(refresh.waitForExistence(timeout: 10))
+        let resumed = try inboxRefreshState(refresh)
+        XCTAssertGreaterThan(resumed.engine, first.engine, "Returning to the inbox must restart the backgrounded engine")
+        XCTAssertGreaterThan(resumed.loads, first.loads, "The inbox must finish a successful read after the restart")
         refresh.tap()
-        XCTAssertTrue(refresh.waitForExistence(timeout: 10))
+        let nextRead = NSPredicate { _, _ in
+            guard refresh.exists, let state = try? self.inboxRefreshState(refresh) else { return false }
+            return state.loads > resumed.loads
+        }
+        expectation(for: nextRead, evaluatedWith: refresh)
+        waitForExpectations(timeout: 10)
         XCTAssertFalse(app.staticTexts["Couldn’t refresh your inbox. Try again."].exists)
+
+        let beforeHistory = try inboxRefreshState(refresh)
+        let history = app.buttons["History"].firstMatch
+        XCTAssertTrue(history.isHittable)
+        history.tap()
+        expectation(for: NSPredicate { _, _ in
+            guard history.isSelected, refresh.exists, let state = try? self.inboxRefreshState(refresh) else { return false }
+            return state.loads > beforeHistory.loads
+        }, evaluatedWith: refresh)
+        waitForExpectations(timeout: 10)
+    }
+
+    private func inboxRefreshState(_ control: XCUIElement) throws -> (engine: Int, loads: Int) {
+        let value = try XCTUnwrap(control.value as? String)
+        let parts = value.split(separator: ":").compactMap { Int($0) }
+        XCTAssertEqual(parts.count, 2)
+        return (try XCTUnwrap(parts.first), try XCTUnwrap(parts.last))
     }
 
     @MainActor
@@ -262,7 +289,26 @@ final class ClipboardAndCircleTests: XCTestCase {
         scrollToHittable(app.staticTexts["settings.policy.effectiveSummary"], in: app)
         let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
         scrollToHittable(applyCircle, in: app)
-        applyCircle.tap()
+        let search = app.searchFields.firstMatch
+        if !search.isHittable { app.swipeDown() }
+        XCTAssertTrue(search.isHittable)
+        XCTAssertLessThan(search.frame.maxY, app.buttons["dock.Settings"].frame.minY)
+    }
+
+    @MainActor
+    func testSettingsSearchFindsTheBackgroundNotificationControl() {
+        let app = launchApp()
+        app.buttons["dock.Settings"].tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertLessThan(search.frame.maxY, app.buttons["dock.Settings"].frame.minY)
+        search.tap()
+        search.typeText("background arrival notifications")
+
+        let notifications = app.switches["settings.backgroundArrivals"].firstMatch
+        XCTAssertTrue(notifications.waitForExistence(timeout: 5))
+        XCTAssertTrue(notifications.isHittable)
+        XCTAssertFalse(app.buttons["settings.policy.applyCircle"].firstMatch.exists)
     }
 
     @MainActor
@@ -399,7 +445,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let transferSettings = app.buttons["transfers.settings"].firstMatch
         XCTAssertTrue(transferSettings.waitForExistence(timeout: 5))
         transferSettings.tap()
-        let autoAccept = app.switches["Auto-accept from trusted Circle"].firstMatch
+        let autoAccept = app.switches["transfers.autoAccept"].firstMatch
         XCTAssertTrue(autoAccept.waitForExistence(timeout: 5))
         if autoAccept.value as? String != "0" { tapSwitchControl(autoAccept) }
         waitForSwitchValue(autoAccept, expected: "0", timeout: 5)
@@ -429,8 +475,8 @@ final class ClipboardAndCircleTests: XCTestCase {
         for _ in 0..<2 where !submit.isHittable { app.swipeUp() }
         XCTAssertTrue(submit.isEnabled)
         submit.tap()
-        let dismiss = app.alerts.buttons["OK"].firstMatch
-        if dismiss.waitForExistence(timeout: 10) { dismiss.tap() }
+        let failure = app.alerts.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Pairing failed:")).firstMatch
+        XCTAssertFalse(failure.exists)
 
         if !app.buttons["circle.done"].isHittable {
             app.navigationBars["Join a Circle"].buttons.firstMatch.tap()
@@ -467,6 +513,12 @@ final class ClipboardAndCircleTests: XCTestCase {
         waitForSwitchValue(autoAccept, expected: "1", timeout: 5)
         app.navigationBars["Transfer settings"].buttons["Done"].tap()
 
+        app.buttons["dock.Settings"].tap()
+        let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
+        scrollToHittable(applyCircle, in: app)
+        applyCircle.tap()
+        XCTAssertTrue(app.staticTexts["Applied rule to all paired devices."].firstMatch.waitForExistence(timeout: 10))
+
         app.buttons["dock.Clips"].tap()
         scrollToHittable(file, in: app)
         file.tap()
@@ -478,19 +530,14 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(app.buttons["Open"].firstMatch.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Save to Files"].firstMatch.exists)
         let keepOffline = app.buttons["detail.keepOffline"].firstMatch
-        if keepOffline.waitForExistence(timeout: 5) {
-            keepOffline.tap()
-            XCTAssertTrue(app.staticTexts["Kept offline"].firstMatch.waitForExistence(timeout: 10))
-        }
-        let download = app.buttons["Download"].firstMatch
-        if download.exists {
-            download.tap()
-        } else {
-            // Core prefetch already cached the attachment; open it to materialize into clipboard-materialized.
-            app.buttons["Open"].firstMatch.tap()
-        }
-        XCTAssertTrue(app.staticTexts["On this device"].firstMatch.waitForExistence(timeout: 10)
-                      || app.buttons["Done"].firstMatch.waitForExistence(timeout: 10))
+        scrollToHittable(keepOffline, in: app)
+        keepOffline.tap()
+        XCTAssertTrue(app.staticTexts["detail.keptOfflineBadge"].firstMatch.waitForExistence(timeout: 10))
+        let open = app.buttons["Open"].firstMatch
+        scrollToHittable(open, in: app)
+        open.tap()
+        expectation(for: NSPredicate(format: "hittable == false"), evaluatedWith: open)
+        waitForExpectations(timeout: 10)
     }
 
     @MainActor

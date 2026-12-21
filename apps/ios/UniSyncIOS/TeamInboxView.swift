@@ -112,6 +112,9 @@ struct TeamInboxView: View {
     @State private var loading = true
     @State private var failed = false
     @State private var revision = 0
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var completedLoadsForUITests = 0
+    #endif
     @State private var action: Task<Void, Never>?
     @State private var saveBundle: InboxDelivery?
     @State private var confirmSave = false
@@ -220,6 +223,10 @@ struct TeamInboxView: View {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Refresh Team Inbox")
+                    .accessibilityIdentifier("inbox.refresh")
+                    #if DEBUG && targetEnvironment(simulator)
+                    .accessibilityValue("\(store.engineStartsForUITests):\(completedLoadsForUITests)")
+                    #endif
                 }
             }
             if snapshot.teams.count > 1 {
@@ -374,6 +381,7 @@ struct TeamInboxView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Button(entry.saved == true ? "Saved" : "Save to Personal") { confirmSave = true }
+                        .accessibilityIdentifier("inbox.saveToPersonal")
                         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
                         .disabled(entry.saved == true)
                         .alert("Save to Personal?", isPresented: $confirmSave) {
@@ -436,6 +444,9 @@ struct TeamInboxView: View {
                 confirmSave = false
             }
             failed = false
+            #if DEBUG && targetEnvironment(simulator)
+            completedLoadsForUITests += 1
+            #endif
         } catch {
             guard !Task.isCancelled, generation == revision else { return }
             failed = true
@@ -620,14 +631,17 @@ private struct InboxOfferCard: View {
                         }
                     }
                     .frame(minHeight: 44)
+                    .accessibilityIdentifier("inbox.offer.item.\(entry.id)")
                 }
                 HStack(spacing: 14) {
                     Button("Decline", role: .destructive) { confirmDecline = true }
+                        .accessibilityIdentifier("inbox.offer.decline")
                     Button(offer.entries.count == 1 ? "Accept" : "Accept \(ids.count) of \(offer.entries.count)") {
                         respond(ids)
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: appearance.effectiveScheme(for: scheme), fullWidth: true))
                     .disabled(ids.isEmpty)
+                    .accessibilityIdentifier("inbox.offer.accept")
                 }
             }
         }

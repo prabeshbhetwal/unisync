@@ -11,11 +11,16 @@ struct BackgroundTeamOffers: Decodable, Sendable {
     let offers: [Offer]
 }
 
+struct BackgroundTeamHistory: Decodable, Sendable {
+    struct Delivery: Decodable, Sendable { let status: String }
+    let history: [Delivery]
+}
+
 @MainActor enum BackgroundArrivals {
     static let enabledKey = "workspace.backgroundArrivalNotifications"
     private nonisolated static let log = Logger(subsystem: "org.unisync.ios", category: "background-arrivals")
 
-    enum Kind: String {
+    enum Kind: String, CaseIterable {
         case code, file, team
 
         var message: String {
@@ -27,19 +32,25 @@ struct BackgroundTeamOffers: Decodable, Sendable {
         }
     }
 
-    static func observe(_ ids: [String], kind: Kind, background: Bool) {
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: enabledKey) else { return }
-        let key = "workspace.observedBackgroundArrivals." + kind.rawValue
-        let previous = defaults.stringArray(forKey: key)
-        let known = Set(previous ?? [])
-        let new = ids.filter { !known.contains($0) }
-        guard !new.isEmpty || previous == nil else { return }
+    static func resetBaseline() {
+        for kind in Kind.allCases { UserDefaults.standard.removeObject(forKey: ledgerKey(kind)) }
+    }
 
-        // The first snapshot establishes a baseline so existing offers do not generate alerts at opt-in.
-        defaults.set(Array((new + (previous ?? [])).prefix(max(256, ids.count))), forKey: key)
-        guard background, previous != nil else { return }
-        for id in new {
+    private static func ledgerKey(_ kind: Kind) -> String {
+        "workspace.observedBackgroundArrivals." + kind.rawValue
+    }
+
+    // Returns whether a tracked arrival can justify a short extension of the current sync window.
+    static func observe(_ ids: [String], kind: Kind, background: Bool) -> Bool {
+        let defaults = UserDefaults.standard
+        let key = ledgerKey(kind)
+        let previous = defaults.stringArray(forKey: key)
+        let update = BackgroundArrivalLedger.update(previous: previous, current: ids)
+        if previous != update.known { defaults.set(update.known, forKey: key) }
+        guard !update.arrivals.isEmpty else { return false }
+        guard background, defaults.bool(forKey: enabledKey) else { return true }
+
+        for id in update.arrivals {
             let content = UNMutableNotificationContent()
             content.title = "UniSync"
             content.body = kind.message
@@ -49,5 +60,6 @@ struct BackgroundTeamOffers: Decodable, Sendable {
                 if error != nil { log.info("iOS could not present an arrival notification") }
             }
         }
+        return true
     }
 }

@@ -8,13 +8,15 @@ Use the `UniSync` scheme with an installed iPhone Simulator runtime, or `UniSync
 bash apps/ios/test-simulator.sh apps/ios/UniSync.xcodeproj "$PWD/target/release/unisync"
 ```
 
+Pass Xcode’s `-only-testing:` or `-skip-testing:` selectors after the CLI path to run a focused check. The runner starts the isolated peer when the live peer case is selected.
+
 ## Teams and personal devices
 
-Open **Teams → Teams & members** to create a team or join by invitation. Allow local network access for nearby discovery. Review incoming offers in **Team Inbox** and use **Send to Team** to send clips. Team items stay separate from personal history until explicitly promoted.
+Open **Quick Shelf → Teams & members** to create a team or join by invitation. Allow local network access for nearby discovery. Review incoming offers in **Team Inbox** and use **Send to Team** to send clips. Team items stay separate from personal history until explicitly promoted.
 
 Open **Transfers** to send files to several of your own paired devices. Each recipient has an independent result. If you choose recipients in the Share extension, open Transfers to review and send the queued files. Retry failed recipients without resending to those that already accepted the transfer.
 
-**Spaces**, **Quick Shelf** and **Copied Stack** are under Teams. You can open the shelf, inbox or stack from Shortcuts.
+**Spaces** and **Copied Stack** are in Quick Shelf. You can open the shelf, inbox or stack from Shortcuts.
 
 ## Clipboard & Sync, Keep Offline, and Transfers
 
@@ -24,7 +26,7 @@ Open **Transfers** to send files to several of your own paired devices. Each rec
   - **Text + attachments** defaults to **100 MB** per copied selection. Turn off **Set a custom limit** for automatic downloads of any size, or enter a positive MB amount and tap **Save**. Existing local and shared rules are preserved.
   - Choose **Save** for a local override or **Apply to all paired devices** (propagates across the Circle, including devices previously set locally; a later local change overrides until a newer shared rule is applied).
 - **Keep Offline**: images and files offer a persistent **Keep Offline** action in item details, context menus, and multi-select mode (`unisync_ios_keep_clipboard_item_offline`) alongside manual **Download**, **Open**, **Save to Files**, and **Share**.
-- UniSync keeps **active transfers, pairing and pending Team work** running when iOS grants extra background time. UniSync reserves time to close the database and release the shared profile before suspension. Transfers still in progress appear under **Interrupted by iOS**. Accepted resumable transfers may continue after reconnect. Keep the app open for uninterrupted peer-to-peer transfers.
+- UniSync keeps **active transfers, pairing and ongoing Team actions** running when iOS grants extra background time. Team offers awaiting a decision are handled when the recipient returns. UniSync reserves time to close the database and release the shared profile before suspension. Transfers still in progress appear under **Interrupted by iOS**. Accepted resumable transfers may continue after reconnect. Keep the app open for uninterrupted peer-to-peer transfers.
 - iOS decides when to grant **App Refresh or Background Processing** time. UniSync reconnects during an eligible wake or as soon as it returns to the foreground. Catch-up depends on the peer still holding the item or a configured relay being able to deliver it. Enable **Background arrival notifications** under **Settings → Spaces & Privacy** to receive generic alerts for newly observed codes, file transfers and Team Inbox offers while UniSync has runtime. Notifications omit contents, filenames, sender names and code digits.
 
 ## Share Extension (`UniSyncShareExtension`) & App Group Profile Migration

@@ -1557,7 +1557,7 @@ private struct CopiedStackClipPickerSheet: View {
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Add Clips")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "Search clipboard history")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search clipboard history")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }

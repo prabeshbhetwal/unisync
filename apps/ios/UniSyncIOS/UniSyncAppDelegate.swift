@@ -3,9 +3,12 @@ import OSLog
 import UIKit
 
 @MainActor final class UniSyncAppDelegate: NSObject, UIApplicationDelegate {
-    private static let refreshID = "org.unisync.ios.refresh"
-    private static let processingID = "org.unisync.ios.processing"
-    private static let log = Logger(subsystem: "org.unisync.ios", category: "background")
+    private nonisolated static let refreshID = "org.unisync.ios.refresh"
+    private nonisolated static let processingID = "org.unisync.ios.processing"
+    private nonisolated static let log = Logger(subsystem: "org.unisync.ios", category: "background")
+    private static var scheduleRequest: Task<Void, Never>?
+    private var scheduledTasks: [ObjectIdentifier: BGTask] = [:]
+    private var scheduledWork: Task<Void, Never>?
     let store = UniSyncStore()
 
     func application(
@@ -24,21 +27,22 @@ import UIKit
         return true
     }
 
-    func applicationDidEnterBackground(_ application: UIApplication) {
-        store.handleDidEnterBackground()
-    }
-
     static func scheduleBackgroundSync() {
         // Keep existing requests so frequent app switches do not keep moving the earliest start.
-        Task {
+        guard scheduleRequest == nil else { return }
+        scheduleRequest = Task {
+            defer { scheduleRequest = nil }
             let pending = await BGTaskScheduler.shared.pendingTaskRequests()
-            for identifier in [refreshID, processingID] where !pending.contains(where: { $0.identifier == identifier }) {
-                submit(identifier)
+            let missing = [refreshID, processingID].filter { identifier in
+                !pending.contains(where: { $0.identifier == identifier })
             }
+            await Task.detached(priority: .utility) {
+                for identifier in missing { submit(identifier) }
+            }.value
         }
     }
 
-    private static func submit(_ identifier: String) {
+    private nonisolated static func submit(_ identifier: String) {
         let request: BGTaskRequest
         if identifier == processingID {
             let processing = BGProcessingTaskRequest(identifier: identifier)
@@ -55,13 +59,38 @@ import UIKit
     }
 
     private func run(_ task: BGTask) {
-        Self.submit(task.identifier)
-        let processing = task is BGProcessingTask
-        let work = Task { await store.runScheduledSync(processing: processing) }
-        task.expirationHandler = { work.cancel() }
-        Task {
-            let success = await work.value
-            task.setTaskCompleted(success: success)
+        let identifier = task.identifier
+        Task.detached(priority: .utility) { Self.submit(identifier) }
+        let key = ObjectIdentifier(task)
+        scheduledTasks[key] = task
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in self?.expire(key) }
         }
+        guard scheduledWork == nil else { return }
+        let processing = task is BGProcessingTask
+        scheduledWork = Task { [weak self] in
+            guard let self else { return }
+            let success = await store.runScheduledSync(processing: processing)
+            let completed = Array(scheduledTasks.values)
+            scheduledTasks.removeAll()
+            scheduledWork = nil
+            for task in completed { finish(task, success: success) }
+        }
+    }
+
+    private func expire(_ key: ObjectIdentifier) {
+        guard let task = scheduledTasks[key] else { return }
+        if scheduledTasks.count == 1 {
+            // Keep the last grant until cancellation has stopped the engine and released the profile.
+            scheduledWork?.cancel()
+        } else {
+            scheduledTasks.removeValue(forKey: key)
+            finish(task, success: false)
+        }
+    }
+
+    private func finish(_ task: BGTask, success: Bool) {
+        task.expirationHandler = nil
+        task.setTaskCompleted(success: success)
     }
 }
