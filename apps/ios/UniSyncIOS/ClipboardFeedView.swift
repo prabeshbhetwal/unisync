@@ -44,6 +44,7 @@ struct ClipboardFeedView: View {
     @State private var timeline = EdgeTimelineState()
     @State private var timelineVisible = false
     @Environment(\.dockTabIsActive) private var active
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var scrubDate: Date?
     @State private var scrubIndex = 0
@@ -196,11 +197,15 @@ struct ClipboardFeedView: View {
                             .disabled(store.selected.isEmpty)
                         Button("Done") { store.selected = []; selecting = false }
                     } else {
-                        PasteButton(supportedContentTypes: [.item]) { store.captureFromPasteboard($0) }
-                            .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
-                            .labelStyle(.iconOnly)
-                            .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
-                            .accessibilityIdentifier("clipboard.paste")
+                        if scenePhase == .active {
+                            // The system control checks pasteboard availability during initialization.
+                            // Background snapshots must not make that query while iOS is suspending us.
+                            PasteButton(supportedContentTypes: [.item]) { store.captureFromPasteboard($0) }
+                                .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
+                                .labelStyle(.iconOnly)
+                                .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
+                                .accessibilityIdentifier("clipboard.paste")
+                        }
                         Menu {
                             if let deletion = store.pendingDeletes.last, store.visibleDeleteToast == nil {
                                 Button("Undo delete", systemImage: "arrow.uturn.backward") { store.undo(deletion) }
