@@ -563,8 +563,7 @@ export async function receive(session: Session): Promise<ReceiveResult> {
       `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`,
     );
     if (!more.ok) {
-      hasMore = true;
-      break;
+      throw Error("Mailbox returned HTTP " + more.status);
     }
     page = await parseJsonSafe(more, "Mailbox fetch");
   }

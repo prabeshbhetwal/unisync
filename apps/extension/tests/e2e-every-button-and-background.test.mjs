@@ -125,6 +125,7 @@ function createBackgroundHarness({
   nativeHandler,
   sessionGetHook,
   sessionSetHook,
+  sessionRemoveHook,
   initialLocal = {},
   initialSession = {},
   activeTabUrl = "https://github.com/settings/security",
@@ -245,7 +246,13 @@ function createBackgroundHarness({
           writeNow();
         },
         async remove(keys) {
-          for (const k of Array.isArray(keys) ? keys : [keys]) delete sessionStore[k];
+          const removeNow = () => {
+            for (const k of Array.isArray(keys) ? keys : [keys]) delete sessionStore[k];
+          };
+          if (typeof sessionRemoveHook === "function") {
+            return sessionRemoveHook(keys, removeNow);
+          }
+          removeNow();
         },
       },
       onChanged: {
@@ -1461,4 +1468,166 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   );
   assert.equal(chip.isVisible(), false);
   chip.hide();
+});
+
+test("Wave 2 polish: failed storage.session.remove and delayed session write never resurrect burned or older OTP snapshots", async () => {
+  const now = Date.now();
+  const otpOld = {
+    id: "otp-stale-rem-1",
+    preview_text: "717171",
+    origin_device_name: "Pixel 9",
+    created_ms: now,
+    updated_ms: now,
+    expires_at_ms: now + 240_000,
+    fromDesktop: true,
+    otp_info: {
+      code: "717171",
+      normalized_code: "717171",
+      domain_hint: "github.com",
+      service_name: "GitHub",
+      channel: "sms",
+      confidence: 95,
+    },
+  };
+  const otpNew = {
+    ...otpOld,
+    id: "otp-newer-2",
+    preview_text: "828282",
+    otp_info: { ...otpOld.otp_info, code: "828282", normalized_code: "828282" },
+  };
+
+  // Case 1: storage.session.remove throws during consume_otp -> stale session entry MUST be rejected on next non-forced read
+  {
+    let desktopOtps = [otpOld];
+    const harness = createBackgroundHarness({
+      sessionRemoveHook(keys) {
+        if (keys === "unisync_active_otps_cache") {
+          return Promise.reject(new Error("session remove quota failure"));
+        }
+      },
+      nativeHandler(host, msg) {
+        if (host !== "org.unisync.host") return null;
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "active_otps") return { ok: true, data: [...desktopOtps] };
+        if (msg.op === "consume_otp") {
+          desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
+          return { ok: true, data: { consumed: true, burned: true } };
+        }
+        return { ok: false };
+      },
+    });
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    const initial = await harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    assert.equal(initial.items.length, 1);
+    assert.ok(harness.sessionStore.unisync_active_otps_cache, "session cache populated");
+
+    const burned = await harness.invoke({ type: "consume_otp", item_id: "otp-stale-rem-1", burn: true });
+    assert.equal(burned.ok, true);
+    assert.equal(burned.burned, true);
+    // Session store still holds stale entry because remove threw!
+    assert.equal(harness.sessionStore.unisync_active_otps_cache.items.length, 1);
+
+    const after = await harness.invoke({ type: "get_active_otps", hostname: "github.com", force: false });
+    assert.equal(after.items.length, 0, "stale session cache after failed remove must NOT restore burned OTP");
+  }
+
+  // Case 2: Fetch #1 stalls during storage.session.set while Fetch #2 commits newer snapshot in same generation
+  {
+    let releaseSet1;
+    const setGate1 = new Promise((resolve) => {
+      releaseSet1 = resolve;
+    });
+    let setCalls = 0;
+    let activeCalls = 0;
+    const harness = createBackgroundHarness({
+      async sessionSetHook(obj, writeNow) {
+        if ("unisync_active_otps_cache" in obj) {
+          setCalls += 1;
+          if (setCalls === 1) {
+            await setGate1;
+          }
+        }
+        writeNow();
+      },
+      nativeHandler(host, msg) {
+        if (host !== "org.unisync.host") return null;
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "active_otps") {
+          activeCalls += 1;
+          return { ok: true, data: activeCalls === 1 ? [otpOld] : [otpNew] };
+        }
+        return { ok: false };
+      },
+    });
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    const p1 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    await harness.waitIdle(15);
+    const p2 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+    await harness.waitIdle(15);
+    releaseSet1();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r2.items[0].id, "otp-newer-2");
+    assert.equal(r1.items[0].id, "otp-newer-2", "delayed Fetch #1 must not return older snapshot after Fetch #2 committed");
+  }
+});
+
+test("Wave 2 polish: consume_otp/dismiss_otp reject false-success {ok:true, burned:false/consumed:false/dismissed:false} and trigger failover", async () => {
+  // Primary returns { ok: true, data: { burned: false, consumed: false } } -> MUST fail over to org.unisync.desktop
+  {
+    const harness = createBackgroundHarness({
+      nativeHandler(host, msg) {
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "consume_otp") {
+          if (host === "org.unisync.host") return { ok: true, data: { burned: false, consumed: false } };
+          return { ok: true, data: { burned: true, consumed: true } };
+        }
+        if (msg.op === "dismiss_otp") {
+          if (host === "org.unisync.host") return { ok: true, data: { dismissed: false } };
+          return { ok: true, data: { dismissed: true } };
+        }
+        return { ok: false };
+      },
+    });
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    const burnRes = await harness.invoke({ type: "consume_otp", item_id: "false-ok-1", burn: true, fromDesktop: true });
+    assert.equal(burnRes.ok, true);
+    assert.equal(burnRes.burned, true);
+    assert.equal(
+      harness.nativeCalls.some((c) => c.host === "org.unisync.desktop" && c.msg.op === "consume_otp"),
+      true,
+      "consume_otp must fail over when primary replies burned:false/consumed:false",
+    );
+
+    // Now test both hosts returning burned:false/consumed:false and dismissed:false -> MUST report ok:false
+    const harnessBothFail = createBackgroundHarness({
+      nativeHandler(_host, msg) {
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "consume_otp") return { ok: true, data: { burned: false, consumed: false } };
+        if (msg.op === "dismiss_otp") return { ok: true, data: { dismissed: false } };
+        return { ok: false };
+      },
+    });
+    await harnessBothFail.invoke({ type: "PROBE_DESKTOP", force: true });
+    const badBurn = await harnessBothFail.invoke({ type: "consume_otp", item_id: "false-ok-2", burn: true, fromDesktop: true });
+    assert.equal(badBurn.ok, false);
+    assert.equal(badBurn.burned, false);
+    assert.equal(badBurn.consumed, false);
+
+    const badDismiss = await harnessBothFail.invoke({ type: "dismiss_otp", item_id: "false-ok-2", fromDesktop: true });
+    assert.equal(badDismiss.ok, false);
+    assert.equal(badDismiss.dismissed, false);
+  }
+});
+
+test("Wave 2 polish: popup.js guards refreshDesktopClips (NATIVE_LIST) and refreshDesktopOtps against late pre-action responses", () => {
+  const popupSrc = fs.readFileSync(path.join(extDir, "popup.js"), "utf8");
+  assert.ok(popupSrc.includes("let desktopOtpMutationGen = 0;"));
+  const clipsMatch = popupSrc.match(/async function refreshDesktopClips[\s\S]*?\n\}/);
+  assert.ok(clipsMatch && clipsMatch[0].includes("if (genAtStart !== desktopOtpMutationGen) return;"));
+  const otpsMatch = popupSrc.match(/async function refreshDesktopOtps[\s\S]*?\n\}/);
+  assert.ok(otpsMatch && otpsMatch[0].includes("if (genAtStart !== desktopOtpMutationGen) return;"));
+  const burnMatch = popupSrc.match(/async function burnOtp[\s\S]*?\n\}/);
+  assert.ok(burnMatch && burnMatch[0].includes("desktopOtpMutationGen += 1;"));
+  const dismissMatch = popupSrc.match(/async function dismissOtp[\s\S]*?\n\}/);
+  assert.ok(dismissMatch && dismissMatch[0].includes("desktopOtpMutationGen += 1;"));
 });

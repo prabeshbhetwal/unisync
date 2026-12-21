@@ -9,6 +9,7 @@ import {
 import {
   createRelaySyncController,
   openClip,
+  receive,
   sameRelaySession,
   sealClip,
   type ReceiveResult,
@@ -1167,6 +1168,38 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
 
     stop();
   });
+
+  test("Wave 2 polish: pending saveClips rejecting after inactivity lock NEVER overwrites lock notice", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    const lockMsg = "Relay locked after 15 minutes of inactivity.";
+    let rejectSave!: (err: unknown) => void;
+    const ws = createMockWorkspace([]);
+    const rt = createRelaySessionRuntime({
+      ...ws.deps,
+      saveClips: () =>
+        new Promise<void>((_res, reject) => {
+          rejectSave = reject;
+        }),
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      receiveImpl: async () => ({
+        clips: [clip("Pending save clip", "text", "Circle", false, "personal")],
+        skipped: 0,
+        nextSeq: 5,
+        hasMore: false,
+      }),
+    });
+    rt.connect(session);
+    const stop = rt.startSync(false);
+    const recvPromise = rt.transfer();
+    await new Promise((r) => setTimeout(r, 15));
+    rt.lock(lockMsg);
+    rejectSave(new Error("IndexedDB quota exceeded"));
+    await recvPromise;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws.notices).toEqual([lockMsg]);
+    stop();
+  });
 });
 
 describe("Binary attachment encrypted round-trip", () => {
@@ -1269,7 +1302,39 @@ describe("Web Companion button & action audit", () => {
     expect(appSrc).toContain("sameRelaySession");
     expect(appSrc).toContain("runExclusive");
     expect(appSrc).toContain('lockRelay("Relay locked after 15 minutes of inactivity.")');
+    expect(appSrc).toContain("relayLockGenRef");
     expect(appSrc).toContain("onReceiveSweepComplete");
     expect(relayPanelSrc).toContain("session.afterSeq");
+  });
+
+  test("Wave 2 polish: receive() throws HTTP 401/500 on pagination follow-up instead of hiding behind silent retry", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    const page1 = await Promise.all(
+      Array.from({ length: 100 }, async (_, idx) => ({
+        sequence: idx + 1,
+        envelope: await sealClip(session, clip(`Item ${idx + 1}`, "text", "Peer", false, "personal")),
+      })),
+    );
+    const origFetch = globalThis.fetch;
+    let callCount = 0;
+    globalThis.fetch = (async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Response(JSON.stringify(page1), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (callCount === 2) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+    try {
+      await expect(receive(session)).rejects.toThrow(/Mailbox returned HTTP 401/);
+      expect(callCount).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
