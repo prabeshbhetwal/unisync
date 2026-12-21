@@ -1570,13 +1570,14 @@ test("failed storage.session.remove and delayed session writes cannot restore ob
     });
     let setCalls = 0;
     let activeCalls = 0;
-    const firstSetStarted = Promise.withResolvers();
+    let signalFirstSet;
+    const firstSetStarted = new Promise(resolve => { signalFirstSet = resolve; });
     const harness = createBackgroundHarness({
       async sessionSetHook(obj, writeNow) {
         if ("unisync_active_otps_cache" in obj) {
           setCalls += 1;
           if (setCalls === 1) {
-            firstSetStarted.resolve();
+            signalFirstSet();
             await setGate1;
           }
         }
@@ -1594,7 +1595,7 @@ test("failed storage.session.remove and delayed session writes cannot restore ob
     });
     await harness.invoke({ type: "PROBE_DESKTOP", force: true });
     const p1 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
-    await firstSetStarted.promise;
+    await firstSetStarted;
     const p2 = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
     // Wait for the second in-memory publication, independent of machine speed.
     const deadline = Date.now() + 2000;

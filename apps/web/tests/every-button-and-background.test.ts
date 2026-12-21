@@ -1157,8 +1157,11 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     stop();
   });
 
-  for (const operation of ["upload", "receive"]) {
-    test(`a pending ${operation} save cannot publish or notify after lock and reconnect`, async () => {
+  for (const [operation, outcome] of [
+    ["upload", "rejects"], ["upload", "resolves"],
+    ["receive", "rejects"], ["receive", "resolves"],
+  ]) {
+    test(`a pending ${operation} save that ${outcome} after lock cannot affect a reconnected session`, async () => {
       const session = await makeSession();
       const item = clip("Synthetic upload", "text", "Web", false);
       const ws = createMockWorkspace([item]);
@@ -1183,7 +1186,8 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
       await started.promise;
       rt.lock(lockMessage);
       rt.connect(session);
-      pendingSave.reject(new Error("IndexedDB quota exceeded"));
+      if (outcome === "rejects") pendingSave.reject(new Error("IndexedDB quota exceeded"));
+      else pendingSave.resolve();
       await transfer;
       // Drain the real transaction queue even if stop() released the caller first.
       await ws.deps.transaction(async latest => latest);
@@ -1332,7 +1336,6 @@ describe("Web Companion button & action audit", () => {
     expect(appSrc).toContain("onReceiveSweepComplete");
     expect(relayPanelSrc).toContain("session.afterSeq");
   });
-
 });
 
 describe("manual paginated receive", () => {
