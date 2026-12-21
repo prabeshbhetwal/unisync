@@ -41,6 +41,7 @@ function isMacOs(): boolean {
 export interface PasteStackHudPillProps {
   stack: PasteStackStateDto;
   justCompleted?: boolean;
+  menuPlacement?: "up" | "down";
   onPasteNext: () => void;
   onToggleMode: () => void;
   onUndo: () => void;
@@ -51,6 +52,7 @@ export interface PasteStackHudPillProps {
 export function PasteStackHudPill({
   stack,
   justCompleted = false,
+  menuPlacement = "up",
   onPasteNext,
   onToggleMode,
   onUndo,
@@ -58,6 +60,12 @@ export function PasteStackHudPill({
   onDisarm,
 }: PasteStackHudPillProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (stack.items.length <= 1) {
+      setMenuOpen(false);
+    }
+  }, [stack.items.length]);
 
   if (!stack.armed && stack.items.length === 0 && !justCompleted) {
     return null;
@@ -72,10 +80,15 @@ export function PasteStackHudPill({
 
   const modeLabel = stack.mode === "fifo" ? "FIFO" : "LIFO";
   const nextShortcut = isMacOs() ? "⌃⇧V" : "Ctrl+Alt+⇧V";
+  const isMenuOpen = menuOpen && Boolean(onPasteAllJoined) && stack.items.length > 1;
+  const dropdownPositionStyle =
+    menuPlacement === "down"
+      ? { right: 0, top: "calc(100% + 6px)", bottom: "auto", zIndex: 60 }
+      : { right: 0, bottom: "calc(100% + 6px)", top: "auto", zIndex: 60 };
 
   return (
     <section
-      className="fifo-hud ambient-satellite"
+      className={"fifo-hud ambient-satellite" + (isMenuOpen ? " is-menu-open" : "")}
       style={{
         position: "relative",
         right: "auto",
@@ -83,6 +96,7 @@ export function PasteStackHudPill({
         minWidth: 212,
         width: "100%",
         minHeight: 34,
+        zIndex: isMenuOpen ? 60 : undefined,
       }}
       role="status"
       aria-label="Sequential Paste Stack HUD"
@@ -146,12 +160,18 @@ export function PasteStackHudPill({
                 className="btn xs icon-only"
                 title="More queue actions"
                 aria-label="More queue actions"
+                aria-expanded={isMenuOpen}
+                aria-haspopup="menu"
                 onClick={() => setMenuOpen((v) => !v)}
               >
                 <MoreHorizontalIcon size={11} />
               </button>
-              {menuOpen && (
-                <div className="dropdown-menu" style={{ right: 0, bottom: "calc(100% + 6px)", top: "auto" }}>
+              {isMenuOpen && (
+                <div
+                  className="dropdown-menu"
+                  data-placement={menuPlacement}
+                  style={dropdownPositionStyle}
+                >
                   <button
                     type="button"
                     className="dropdown-item"
@@ -475,12 +495,16 @@ export function AmbientHudWindow() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const copyTimer = useRef(0);
   const doneTimer = useRef(0);
+  const closedOtpIdsRef = useRef<Set<string>>(new Set());
+  const otpRevisionRef = useRef(0);
+  const pasteStackRef = useRef<PasteStackStateDto>(EMPTY_STACK);
+  const prevStackJustDoneRef = useRef(false);
 
   useSyncedAppearance();
 
   useEffect(() => {
     document.documentElement.dataset.window = "ambient-hud";
-    document.documentElement.dataset.surface = "ambient-hud";
+    document.documentElement.dataset.surface = "transparent";
     return () => {
       delete document.documentElement.dataset.window;
       delete document.documentElement.dataset.surface;
@@ -489,18 +513,31 @@ export function AmbientHudWindow() {
     };
   }, []);
 
+  const applyBackendOtps = useCallback((rawOtps: PasteItemDto[]) => {
+    const valid = rawOtps.filter((item) => Boolean(item.otp_info));
+    setActiveOtps(valid.filter((item) => !closedOtpIdsRef.current.has(item.id)));
+  }, []);
+
+  const triggerStackJustDone = useCallback(() => {
+    setStackJustDone(true);
+    window.clearTimeout(doneTimer.current);
+    doneTimer.current = window.setTimeout(() => setStackJustDone(false), 1200);
+  }, []);
+
   const refreshState = useCallback(async () => {
+    const revision = ++otpRevisionRef.current;
     try {
       const [otps, stack] = await Promise.all([
         api.listActiveOtps().catch(() => [] as PasteItemDto[]),
         api.getPasteStackState().catch(() => EMPTY_STACK),
       ]);
-      setActiveOtps(otps.filter((item) => Boolean(item.otp_info)));
+      if (revision === otpRevisionRef.current) applyBackendOtps(otps);
+      pasteStackRef.current = stack;
       setPasteStack(stack);
     } catch {
       // Non-fatal in non-Tauri preview
     }
-  }, []);
+  }, [applyBackendOtps]);
 
   useEffect(() => {
     void api.getOtpConfig().then(setOtpConfig, () => {});
@@ -510,31 +547,38 @@ export function AmbientHudWindow() {
   useEffect(() => {
     const stops = [
       api.onAmbientHudUpdated((hud: AmbientHudStateDto) => {
-        setActiveOtps(hud.active_otps.filter((i) => Boolean(i.otp_info)));
+        ++otpRevisionRef.current;
+        applyBackendOtps(hud.active_otps);
+        pasteStackRef.current = hud.paste_stack;
         setPasteStack(hud.paste_stack);
         setPendingOffers(hud.pending_team_offers);
         setPrivacyVeil(hud.privacy_veil);
         setOtpConfig((prev) => ({ ...prev, mask_by_default: hud.mask_otp_by_default }));
       }),
       api.onOtpArrival((arrival) => {
+        ++otpRevisionRef.current;
+        closedOtpIdsRef.current.delete(arrival.item.id);
         setOtpConfig((prev) => ({ ...prev, mask_by_default: arrival.mask_by_default }));
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);
         setOtpIndex(0);
         setNowMs(Date.now());
       }),
       api.onOtpExpired((expired) => {
+        ++otpRevisionRef.current;
+        closedOtpIdsRef.current.add(expired.item_id);
         setActiveOtps((prev) => prev.filter((i) => i.id !== expired.item_id));
       }),
       api.onOtpConfigChanged(setOtpConfig),
       api.onPasteStackChanged((next) => {
-        setPasteStack((prev) => {
-          if (prev.items.length > 0 && next.items.length === 0 && !next.armed) {
-            setStackJustDone(true);
-            window.clearTimeout(doneTimer.current);
-            doneTimer.current = window.setTimeout(() => setStackJustDone(false), 1200);
-          }
-          return next;
-        });
+        const prev = pasteStackRef.current;
+        pasteStackRef.current = next;
+        setPasteStack(next);
+        if (prev.items.length > 0 && next.items.length === 0 && !next.armed) {
+          triggerStackJustDone();
+        } else if (next.armed || next.items.length > 0) {
+          window.clearTimeout(doneTimer.current);
+          setStackJustDone(false);
+        }
       }),
       api.onTeamOfferArrival((offer) => {
         setPendingOffers((prev) => [offer, ...prev.filter((o) => o.dispatch_id !== offer.dispatch_id)]);
@@ -547,7 +591,33 @@ export function AmbientHudWindow() {
     return () => {
       for (const s of stops) void s.then((u) => u(), () => {});
     };
-  }, [refreshState]);
+  }, [applyBackendOtps, refreshState, triggerStackJustDone]);
+
+  // Hide the HUD window immediately if stackJustDone finishes with no remaining satellites.
+  useEffect(() => {
+    const wasJustDone = prevStackJustDoneRef.current;
+    prevStackJustDoneRef.current = stackJustDone;
+    if (
+      wasJustDone &&
+      !stackJustDone &&
+      !hidden &&
+      !privacyVeil &&
+      activeOtps.length === 0 &&
+      !pasteStack.armed &&
+      pasteStack.items.length === 0 &&
+      pendingOffers.length === 0
+    ) {
+      void api.hideOtpPill().catch(() => {});
+    }
+  }, [
+    stackJustDone,
+    hidden,
+    privacyVeil,
+    activeOtps.length,
+    pasteStack.armed,
+    pasteStack.items.length,
+    pendingOffers.length,
+  ]);
 
   // 1Hz OTP countdown & auto-expiry pruning
   useEffect(() => {
@@ -571,7 +641,8 @@ export function AmbientHudWindow() {
   if (hidden || privacyVeil) return null;
   const showOtp = Boolean(currentOtp);
   const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone;
-  const visibleOffers = pendingOffers;
+  const visibleOffers = pendingOffers.slice(0, 2);
+  const remainingOffers = pendingOffers.length - visibleOffers.length;
 
   const handleOtpPaste = async () => {
     if (otpBusy || !currentOtp) return;
@@ -628,26 +699,28 @@ export function AmbientHudWindow() {
     const joined = ordered.map((it) => it.preview_text).join(separator);
     try {
       await api.copyValue(joined, null);
-      await api.clearPasteStack();
-      setStackJustDone(true);
-      window.clearTimeout(doneTimer.current);
-      doneTimer.current = window.setTimeout(() => setStackJustDone(false), 1200);
+      const cleared = await api.clearPasteStack();
+      const nextStack = cleared ?? EMPTY_STACK;
+      pasteStackRef.current = nextStack;
+      setPasteStack(nextStack);
+      triggerStackJustDone();
     } catch {
       // Non-fatal
     }
   };
 
+  const handleOtpClose = () => {
+    if (!currentOtp) return;
+    const closedId = currentOtp.id;
+    ++otpRevisionRef.current;
+    closedOtpIdsRef.current.add(closedId);
+    setActiveOtps((prev) => prev.filter((i) => i.id !== closedId));
+    void api.hideOtpPill(closedId).catch(() => {});
+  };
+
   return (
     <main
       className="ambient-hud-stack"
-      style={{
-        width: 340,
-        maxWidth: "100%",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        padding: 6,
-      }}
       aria-label="UniSync Ambient HUD"
     >
       {showOtp && currentOtp && (
@@ -671,10 +744,7 @@ export function AmbientHudWindow() {
           onCopy={() => void handleOtpCopy()}
           onBurn={() => void handleOtpBurn()}
           onDismiss={() => void handleOtpDismiss()}
-          onClose={() => {
-            setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
-            void api.hideOtpPill().catch(() => {});
-          }}
+          onClose={handleOtpClose}
           onPrev={() => setOtpIndex((idx) => (idx - 1 + activeOtps.length) % activeOtps.length)}
           onNext={() => setOtpIndex((idx) => (idx + 1) % activeOtps.length)}
         />
@@ -684,27 +754,46 @@ export function AmbientHudWindow() {
         <PasteStackHudPill
           stack={pasteStack}
           justCompleted={stackJustDone}
+          menuPlacement={!showOtp && visibleOffers.length > 0 ? "down" : "up"}
           onPasteNext={() => {
-            void api.pasteStackNext(false).then(({ state }) => {
-              setPasteStack(state);
-              if (state.items.length === 0 && !state.armed) {
-                setStackJustDone(true);
-                window.clearTimeout(doneTimer.current);
-                doneTimer.current = window.setTimeout(() => setStackJustDone(false), 1200);
+            void api.pasteStackNext(false).then((res) => {
+              if (!res?.state) return;
+              pasteStackRef.current = res.state;
+              setPasteStack(res.state);
+              if (res.state.items.length === 0 && !res.state.armed) {
+                triggerStackJustDone();
               }
             });
           }}
           onToggleMode={() => {
             const nextMode = pasteStack.mode === "fifo" ? "lifo" : "fifo";
-            void api.setPasteStackMode(nextMode).then(setPasteStack);
+            void api.setPasteStackMode(nextMode).then((next) => {
+              if (!next) return;
+              pasteStackRef.current = next;
+              setPasteStack(next);
+            });
           }}
           onUndo={() => {
-            void api.undoPasteStackPop().then(setPasteStack);
+            void api.undoPasteStackPop().then((next) => {
+              if (!next) return;
+              pasteStackRef.current = next;
+              setPasteStack(next);
+            });
           }}
           onPasteAllJoined={(sep) => void handlePasteAllJoined(sep)}
           onDisarm={() => {
-            void api.clearPasteStack().then(setPasteStack);
-            setStackJustDone(false);
+            window.clearTimeout(doneTimer.current);
+            void api.clearPasteStack().then(
+              (next) => {
+                const nextStack = next ?? EMPTY_STACK;
+                pasteStackRef.current = nextStack;
+                setPasteStack(nextStack);
+                setStackJustDone(false);
+              },
+              () => {
+                setStackJustDone(false);
+              },
+            );
           }}
         />
       )}
@@ -720,6 +809,11 @@ export function AmbientHudWindow() {
           }}
         />
       ))}
+      {remainingOffers > 0 && (
+        <small className="mono" style={{ color: "var(--ink-2)" }}>
+          +{remainingOffers} more {remainingOffers === 1 ? "offer" : "offers"}
+        </small>
+      )}
     </main>
   );
 }

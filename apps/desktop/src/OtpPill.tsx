@@ -97,9 +97,11 @@ export function OtpPillCard({
             {service}
           </strong>
           <span className="pill otp-channel-pill mono">{channel}</span>
-          <span className="otp-pill-origin trunc" title={`From ${originDeviceName}`}>
-            {originDeviceName}
-          </span>
+          {originDeviceName?.trim() && (
+            <span className="otp-pill-origin trunc" title={`From ${originDeviceName}`}>
+              {originDeviceName}
+            </span>
+          )}
         </div>
         <div className="otp-pill-head-right">
           {total > 1 && (
@@ -262,7 +264,7 @@ export function OtpPillWindow() {
 
   useEffect(() => {
     document.documentElement.dataset.window = "otp-pill";
-    document.documentElement.dataset.surface = "otp-pill";
+    document.documentElement.dataset.surface = "transparent";
     return () => {
       delete document.documentElement.dataset.window;
       delete document.documentElement.dataset.surface;
@@ -447,7 +449,7 @@ export function OtpPillWindow() {
         onCopy={() => void handleCopy()}
         onBurn={() => void handleBurn()}
         onDismiss={() => void handleDismiss()}
-        onClose={() => void api.hideOtpPill().catch(() => {})}
+        onClose={() => void api.hideOtpPill(current.item.id).catch(() => {})}
         onPrev={() => setActiveIndex((idx) => (idx - 1 + entries.length) % entries.length)}
         onNext={() => setActiveIndex((idx) => (idx + 1) % entries.length)}
       />

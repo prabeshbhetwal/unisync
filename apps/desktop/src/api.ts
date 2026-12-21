@@ -874,6 +874,7 @@ export const api = {
     invoke<boolean>("dismiss_otp", { itemId, suppressSender }),
   pasteOtpItem: (itemId: string) => invoke<void>("paste_otp_item", { itemId }),
   getOtpConfig: () => invoke<OtpConfigDto>("get_otp_config"),
+  validateOtpRegex: (pattern: string) => invoke<void>("validate_otp_regex", { pattern }),
   setOtpConfig: (config: OtpConfigDto) => invoke<OtpConfigDto>("set_otp_config", { config }),
   testImapOtp: (config: ImapOtpConfigInputDto) =>
     invoke<ImapTestResultDto>("test_imap_otp", { config }),
@@ -885,7 +886,7 @@ export const api = {
     invoke<NativeHostRegistrationDto>("register_browser_native_host", {
       chromeExtensionIds: chromeExtensionIds ?? null,
     }),
-  hideOtpPill: () => invoke<void>("hide_otp_pill"),
+  hideOtpPill: (itemId?: string) => invoke<void>("hide_otp_pill", itemId ? { itemId } : {}),
   copyValue: (value: string, promoteItemId?: string | null) =>
     invoke<PasteItemDto | null>("copy_value", {
       value,

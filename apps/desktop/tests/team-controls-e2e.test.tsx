@@ -1,0 +1,339 @@
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { Window } from "happy-dom";
+import { act, type ReactNode } from "react";
+import type { Root } from "react-dom/client";
+import { TeamCircleModal, TeamsArea } from "../src/TeamPopover";
+import { IncomingShare, TeamRequestDialog } from "../src/TeamRequests";
+import { OtpSettingsSection } from "../src/OtpSettingsSection";
+import { TeamInbox } from "../src/TeamInbox";
+import { DEFAULT_OTP_CONFIG } from "../src/smart";
+import type { TeamArrivalOfferDto, TeamCircleDto, TeamNearbyJoinRequestDto, TeamInboxBundleDto, OtpCaptureStatusDto } from "../src/types";
+
+const circle = {
+  team_circle_id: "circle", name: "Design", monogram: "DE", status: "active", local_role: "host",
+  ttl_mode: "persistent", join_policy: "code_and_nearby", room_code: "123456", qr_uri: null,
+  lan_only: true, expires_at_ms: null,
+  members: [
+    { user_id: "me", display_name: "Me", role: "host", is_self: true, devices: [] },
+    { user_id: "alex", display_name: "Alex", role: "member", is_self: false, devices: [
+      { device_id: "phone", device_name: "Phone", platform: "Android", online: true },
+      { device_id: "pc", device_name: "PC", platform: "Windows", online: true },
+    ] },
+  ],
+} as TeamCircleDto;
+const offer = { dispatch_id: "offer", team_circle_id: "circle", team_circle_name: "Design",
+  sender_display_name: "Alex", sender_device_name: "Phone", has_sensitive_items: true, items: [{}],
+} as TeamArrivalOfferDto;
+let win: Window;
+let root: Root;
+let calls: { command: string; args: unknown }[];
+let rejected: string | null;
+let captureStatus: unknown;
+const globals = new Map<string, PropertyDescriptor | undefined>();
+
+beforeEach(async () => {
+  win = new Window({ url: "https://unisync.test/" });
+  for (const [name, value] of Object.entries({ window: win, document: win.document, HTMLElement: win.HTMLElement,
+    localStorage: win.localStorage, IS_REACT_ACT_ENVIRONMENT: true })) {
+    globals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+  }
+  calls = []; rejected = null; captureStatus = undefined;
+  mockWindows("main");
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command === rejected) throw new Error("offline");
+    if (command === "create_team_circle" || command === "join_team_circle_code") return circle;
+    if (command === "respond_team_nearby_join") return "circle";
+    if (command === "validate_otp_regex") {
+      if ((args as { pattern: string }).pattern === "[") throw new Error("invalid pattern");
+      return null;
+    }
+    if (command === "set_otp_config") return (args as { config: unknown }).config;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+    if (command === "get_otp_capture_status") {
+      if (!captureStatus) throw new Error("unavailable");
+      return captureStatus;
+    }
+    if (command === "test_imap_otp") return { mailbox: "INBOX", unseen_count: 2, supports_idle: true };
+    if (command === "configure_imap_otp") return (captureStatus as { imap_summary: unknown }).imap_summary;
+    return null;
+  }, { shouldMockEvents: true });
+  const { createRoot } = await import("react-dom/client");
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  clearMocks();
+  await win.happyDOM.close();
+  for (const [name, descriptor] of globals) {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+  }
+  globals.clear();
+});
+async function mount(view: ReactNode) { await act(async () => root.render(view)); }
+function button(label: string) {
+  const found = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === label || b.getAttribute("aria-label") === label);
+  if (!found) throw new Error(`Missing button: ${label}`);
+  return found;
+}
+async function click(label: string) { await act(async () => button(label).click()); }
+async function change(field: HTMLInputElement | HTMLSelectElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+    field.dispatchEvent(new win.Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }) as unknown as Event);
+  });
+}
+const modalProps = () => ({ open: true, nearby: [], onRefreshNearby: mock(async () => {}),
+  initialTab: "create" as const, circles: [circle], activeCircleId: "circle", onClose: mock(),
+  onCircleCreatedOrJoined: mock(), notify: mock() });
+
+for (const [ttlLabel, ttlMode] of [["4h", "ephemeral_4h"], ["12 hours", "today"], ["Until closed", "persistent"]] as const) {
+  for (const [policyLabel, joinPolicy] of [["Code + Nearby", "code_and_nearby"], ["Code/QR", "code_or_qr_only"], ["Locked", "locked"]] as const) {
+    test(`create circle sends ${ttlMode} and ${joinPolicy} with network switches`, async () => {
+      const props = modalProps();
+      await mount(<TeamCircleModal {...props} />);
+      await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Design Sprint"]')!, "  Design  ");
+      await click(ttlLabel);
+      await act(async () => document.querySelector<HTMLElement>("details summary")!.click());
+      await click(policyLabel);
+      const toggle = (text: string) => [...document.querySelectorAll("label")].find(label => label.textContent?.includes(text))!.querySelector<HTMLInputElement>('input[role="switch"]')!;
+      await act(async () => { toggle("Allow a private network").click(); toggle("Hide this circle nearby").click(); });
+      await click("Create circle");
+      expect(calls).toContainEqual({ command: "create_team_circle", args: {
+        name: "Design", monogram: null, ttlMode, joinPolicy, lanOnly: false, allowMeshVpn: true, stealthMdns: true,
+      } });
+      expect(props.onCircleCreatedOrJoined).toHaveBeenCalledWith(circle);
+      expect(document.body.textContent).toContain("Invite code");
+    });
+  }
+}
+
+test("join by code or URI submits trimmed input and only closes after success", async () => {
+  const props = modalProps();
+  await mount(<TeamCircleModal {...props} initialTab="join" />);
+  await change(document.querySelector<HTMLInputElement>('[aria-label="Team Circle code or URI"]')!, "  unisync://team/example  ");
+  rejected = "join_team_circle_code";
+  await click("Join");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t join");
+  expect(props.onClose).not.toHaveBeenCalled();
+  rejected = null;
+  await click("Join");
+  expect(calls).toContainEqual({ command: "join_team_circle_code", args: { codeOrQr: "unisync://team/example" } });
+  expect(props.onCircleCreatedOrJoined).toHaveBeenCalledWith(circle);
+  expect(props.onClose).toHaveBeenCalledWith(true);
+});
+
+test("nearby join requests target the selected device and scan again refreshes discovery", async () => {
+  const props = modalProps();
+  const nearby = [{ device_id: "nearby-phone", device_name: "Phone", platform: "Android" }] as Parameters<typeof TeamCircleModal>[0]["nearby"];
+  await mount(<TeamCircleModal {...props} initialTab="join" nearby={nearby} />);
+  expect(props.onRefreshNearby).toHaveBeenCalledTimes(1);
+  await click("Scan again");
+  expect(props.onRefreshNearby).toHaveBeenCalledTimes(2);
+  await click("Ask to join");
+  expect(calls).toContainEqual({ command: "ask_to_join_team", args: { deviceId: "nearby-phone" } });
+  expect(props.onClose).toHaveBeenCalledWith(true);
+});
+
+test("a failed circle creation preserves the entered name and permits retry", async () => {
+  const props = modalProps();
+  await mount(<TeamCircleModal {...props} />);
+  const input = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Design Sprint"]')!;
+  await change(input, "Design");
+  rejected = "create_team_circle";
+  await click("Create circle");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t create");
+  expect(input.value).toBe("Design");
+  expect(props.onCircleCreatedOrJoined).not.toHaveBeenCalled();
+  rejected = null;
+  await click("Create circle");
+  expect(props.onCircleCreatedOrJoined).toHaveBeenCalledWith(circle);
+});
+
+test("invite code copy invokes the clipboard bridge with the room code", async () => {
+  const props = modalProps();
+  await mount(<TeamCircleModal {...props} initialTab="invite" />);
+  await click("Copy Code");
+  expect(calls).toContainEqual({ command: "copy_value", args: { value: "123456", promoteItemId: null } });
+  expect(button("Copied")).toBeDefined();
+});
+
+test("host confirms device removal and circle closing with distinct payloads", async () => {
+  const refresh = mock(async () => {});
+  await mount(<TeamsArea circles={[circle]} activeCircleId="circle" offers={[]} onSelectCircle={mock()} onOpenCircleModal={mock()}
+    onSend={mock()} onRefresh={refresh} notify={mock()}><div>Inbox</div></TeamsArea>);
+  await click("People (2)");
+  await click("Remove device");
+  expect(calls).not.toContainEqual(expect.objectContaining({ command: "revoke_team_member" }));
+  await click("Confirm removal");
+  expect(calls).toContainEqual({ command: "revoke_team_member", args: { teamCircleId: "circle", userId: "alex", deviceId: "phone" } });
+  await click("Close this circle"); await click("Confirm closing for everyone");
+  expect(calls).toContainEqual({ command: "leave_team_circle", args: { teamCircleId: "circle", dissolve: true } });
+  expect(refresh).toHaveBeenCalledTimes(2);
+});
+
+test("request approval chooses an eligible circle and decline never approves", async () => {
+  const request = { request_id: "request", team_circle_id: "0".repeat(32), display_name: "Alex", device_name: "Phone", verification_code: "123456" } as TeamNearbyJoinRequestDto;
+  const decision = mock();
+  await mount(<TeamRequestDialog request={request} circles={[circle]} onDecision={decision} onFailure={mock()} />);
+  expect(button("Add to circle").disabled).toBe(true);
+  await change(document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!, "circle");
+  await click("Add to circle");
+  expect(calls).toContainEqual({ command: "respond_team_nearby_join", args: { requestId: "request", approve: true, verificationCode: "123456", teamCircleId: "circle" } });
+  expect(decision).toHaveBeenCalledWith("circle");
+  await click("Decline");
+  expect(calls).toContainEqual({ command: "respond_team_nearby_join", args: { requestId: "request", approve: false, verificationCode: "123456", teamCircleId: null } });
+});
+
+test("sensitive incoming share requires confirmation and native failures remain visible", async () => {
+  const refresh = mock(async () => {});
+  await mount(<IncomingShare offer={offer} refresh={refresh} />);
+  await click("Accept into inbox");
+  expect(calls).not.toContainEqual(expect.objectContaining({ command: "respond_team_offer" }));
+  rejected = "respond_team_offer";
+  await click("Confirm receipt");
+  expect(document.querySelector('[role="alert"]')).not.toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+  rejected = null;
+  await click("Confirm receipt");
+  expect(calls).toContainEqual({ command: "respond_team_offer", args: { dispatchId: "offer", action: "accept_all", acceptedItemIds: null, autoAcceptSender: false } });
+  await click("Decline");
+  expect(calls).toContainEqual({ command: "respond_team_offer", args: { dispatchId: "offer", action: "decline", acceptedItemIds: null, autoAcceptSender: false } });
+  expect(refresh).toHaveBeenCalledTimes(2);
+});
+
+test("OTP settings switches, expiry and suppression removal send the updated configuration", async () => {
+  const config = { ...DEFAULT_OTP_CONFIG, enabled: true, suppressed_senders: ["sender"], suppressed_apps: ["app"] };
+  await mount(<OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />);
+  for (const [label, field] of [
+    ["Auto-copy incoming codes to clipboard", "auto_copy_incoming"],
+    ["Auto-clear clipboard on expiry", "auto_clear_clipboard_on_expiry"],
+    ["Burn after paste across Circle", "burn_after_paste"],
+    ["Mask codes by default", "mask_by_default"],
+  ] as const) {
+    const input = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+    const next = !input.checked;
+    await act(async () => input.click());
+    const save = calls.filter(c => c.command === "set_otp_config").at(-1)!;
+    expect((save.args as { config: Record<string, unknown> }).config[field]).toBe(next);
+  }
+  await click("10m");
+  expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: { default_ttl_secs: number } }).config.default_ttl_secs).toBe(600);
+  await click("Unsuppress sender sender"); await click("Unsuppress app app");
+  const saved = (calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof config }).config;
+  expect(saved.suppressed_senders).toEqual([]); expect(saved.suppressed_apps).toEqual([]);
+  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Enable smart OTP sync"]')!.click());
+  expect(document.querySelector<HTMLInputElement>('[aria-label="Mask codes by default"]')!.disabled).toBe(true);
+});
+
+test("OTP rules accept the advertised Rust case-insensitive syntax, reject malformed patterns and support removal", async () => {
+  await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }}
+    run={async task => { await task(); return true; }} notify={mock()} />);
+  await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  await change(pattern, "["); await click("Add rule");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
+  expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
+  await change(pattern, "(?i)netcode[:\\s]+(\\d{6})"); await click("Add rule");
+  const saved = (calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: { custom_rules: { name: string; pattern: string; enabled: boolean }[] } }).config;
+  expect(saved.custom_rules).toHaveLength(1);
+  expect(saved.custom_rules[0]).toMatchObject({ name: "Bank", pattern: "(?i)netcode[:\\s]+(\\d{6})", enabled: true });
+  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Toggle rule Bank"]')!.click());
+  expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules[0].enabled).toBe(false);
+  await click("Remove rule Bank");
+  expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules).toEqual([]);
+});
+
+test("OTP rules retain a draft after validation or save failure", async () => {
+  await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true }} run={async task => { await task(); return true; }} notify={mock()} />);
+  const name = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  await change(name, "Bank"); await change(pattern, "["); await click("Add rule");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
+  expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
+  await change(pattern, "(?im)code[0-9]+");
+  rejected = "set_otp_config";
+  await click("Add rule");
+  expect(name.value).toBe("Bank"); expect(pattern.value).toBe("(?im)code[0-9]+");
+  rejected = null;
+  await click("Add rule");
+  expect(name.value).toBe(""); expect(pattern.value).toBe("");
+});
+
+for (const prefix of ["(?i)", "(?m)", "(?s)", "(?im)", "(?x)"]) {
+  test(`OTP rule permits native inline flag ${prefix}`, async () => {
+    await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }} run={async task => { await task(); return true; }} notify={mock()} />);
+    await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
+    await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, `${prefix}code([0-9]+)`);
+    await click("Add rule");
+    expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(1);
+  });
+}
+
+test("OTP rules enforce the native pattern byte limit", async () => {
+  const initial = { ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] };
+  const section = (config: typeof initial) => <OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />;
+  await mount(section(initial));
+  await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
+  await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, "é".repeat(257));
+  await click("Add rule");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("512 bytes");
+  expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
+});
+
+test("IMAP test and enable send the current connection settings and clear the password field", async () => {
+  const summary = { enabled: true, host: "imap.example.com", port: 993, username: "person@example.com", mailbox: "INBOX", use_tls: true, use_idle: true, has_password: true, poll_interval_secs: 15 };
+  captureStatus = { platform: "linux", notification_access: "allowed", native_host_extension_ids: [], native_host_browsers: [], imap_summary: summary };
+  const initialStatus = { ...(captureStatus as object), imap_summary: { ...summary, enabled: false, host: "", username: "", has_password: false } } as OtpCaptureStatusDto;
+  await mount(<OtpSettingsSection initialConfig={DEFAULT_OTP_CONFIG} initialStatus={initialStatus} run={async task => { await task(); return true; }} notify={mock()} />);
+  await change(document.querySelector<HTMLInputElement>('input[placeholder="imap.gmail.com"]')!, " imap.example.com ");
+  await change(document.querySelector<HTMLInputElement>('input[placeholder="you@example.com"]')!, " person@example.com ");
+  await change(document.querySelector<HTMLInputElement>('input[type="password"]')!, "test-password");
+  const payload = { enabled: true, host: "imap.example.com", port: 993, username: "person@example.com", password: "test-password", clear_password: false, mailbox: "INBOX", poll_interval_secs: 15, use_idle: true, use_tls: true };
+  await click("Test Connection");
+  expect(calls).toContainEqual({ command: "test_imap_otp", args: { config: payload } });
+  await click("Enable IMAP Bridge");
+  expect(calls).toContainEqual({ command: "configure_imap_otp", args: { config: payload } });
+  expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe("");
+  expect(document.body.textContent).toContain("Save & Restart Bridge");
+});
+
+test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {
+  const inboxItem = { team_item_id: "item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
+  const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [inboxItem] } as TeamInboxBundleDto;
+  const refresh = mock(async () => {}), history = mock();
+  await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="work" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={mock()} />);
+  expect(document.body.textContent).not.toContain("private text");
+  expect(button("Save All").disabled).toBe(true);
+  await click("Reveal item");
+  expect(document.body.textContent).toContain("private text");
+  await click("Copy Preview");
+  expect(calls).toContainEqual({ command: "copy_value", args: { value: "private text", promoteItemId: null } });
+  await click("Save to My Clips");
+  expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "item", targetSpace: "work" } });
+  await click("Dismiss");
+  expect(calls).toContainEqual({ command: "dismiss_team_inbox_item", args: { teamItemId: "item" } });
+  expect(refresh).toHaveBeenCalledTimes(2); expect(history).toHaveBeenCalledTimes(1);
+});
+
+test("Team Inbox Save All promotes each item into Personal and preserves history on native failure", async () => {
+  const item = { team_item_id: "first", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "one", total_size_bytes: 3, marked_sensitive: false, promoted_paste_id: null };
+  const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [item, { ...item, team_item_id: "second", preview_text: "two" }] } as TeamInboxBundleDto;
+  const refresh = mock(async () => {}), history = mock(), notify = mock();
+  await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="personal" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={notify} />);
+  rejected = "promote_team_item";
+  await click("Save All");
+  expect(history).not.toHaveBeenCalled();
+  expect(notify).toHaveBeenCalledWith("Couldn't save bundle", expect.any(String));
+  rejected = null;
+  await click("Save All");
+  const promotions = calls.filter(c => c.command === "promote_team_item").slice(-2);
+  expect(promotions).toEqual([
+    { command: "promote_team_item", args: { teamItemId: "first", targetSpace: "personal" } },
+    { command: "promote_team_item", args: { teamItemId: "second", targetSpace: "personal" } },
+  ]);
+  expect(refresh).toHaveBeenCalledTimes(1); expect(history).toHaveBeenCalledTimes(1);
+});
