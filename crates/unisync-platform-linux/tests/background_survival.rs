@@ -196,7 +196,7 @@ fn linux_background_survival_source_contracts_hold() {
     // dropping cached handles, and destroys the owner window on exit so a delayed old owner
     // can never reclaim CLIPBOARD after timeout.
     assert!(x11_src.contains("struct OwnerSlotGuard"));
-    assert!(x11_src.contains("invalidate_owner_if_matching(handle.shared.owner_window)"));
+    assert!(x11_src.contains("invalidate_owner_if_matching(&handle.shared)"));
     assert!(x11_src.contains("X11OwnerGenerationFence"));
     assert!(x11_src.contains("X11CommandQueue"));
     assert!(x11_src.contains("shared.queue.pop_next()"));
@@ -208,11 +208,13 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(x11_src.contains("handle.cancel_and_wake()"));
     assert!(x11_src.contains("can_claim_selection()"));
     assert!(x11_src.contains("can_execute_write("));
-    assert!(x11_src.contains("destroy_window(shared.owner_window)"));
+    assert!(x11_src.contains("destroy_window(shared.window())"));
     assert!(x11_src.contains("screen.root"));
     assert!(x11_src.contains("xfixes_select_selection_input"));
-    assert!(x11_src.contains("pub fn clear_x11_clipboard()"));
-    assert!(x11_src.contains("pub fn read_x11_plain_text()"));
+    assert!(x11_src.contains("pub fn clear_x11_if_matches(expected: &str)"));
+    assert!(x11_src.contains("handle.shared.wake.notify_one()"));
+    assert!(!x11_src.contains("wake_conn"));
+    assert!(!x11_src.contains("set_selection_owner(NONE"));
 
     // Wayland watcher classifies stderr on exit via shared classifier, proves real health before
     // resetting backoff, and reaps child + reader thread cleanly on Drop.

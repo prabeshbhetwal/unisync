@@ -336,12 +336,8 @@ mod platform {
             mark_wayland_data_control_unsupported();
         }
 
-        fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
-            x11_backend::read_x11_plain_text()
-        }
-
-        fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError> {
-            x11_backend::clear_x11_clipboard()
+        fn clear_x11_if_matches(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
+            x11_backend::clear_x11_if_matches(expected)
         }
     }
 

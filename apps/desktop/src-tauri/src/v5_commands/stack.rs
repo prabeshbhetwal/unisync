@@ -9,7 +9,6 @@ use crate::paste_stack::{
 };
 use crate::AppState;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::warn;
 use uuid::Uuid;
@@ -134,14 +133,14 @@ pub async fn paste_stack_next_inner(
         };
 
         let eng_lookup = Arc::clone(&state.engine);
-        let rec = match tokio::task::spawn_blocking(move || eng_lookup.storage().get_item(item_id))
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            Ok(Some(record)) if !record.is_deleted => record,
-            Ok(_) => return Ok(result_dto),
-            Err(err) => return Err(err.to_string()),
+        let Some(rec) =
+            tokio::task::spawn_blocking(move || crate::load_paste_candidate(&eng_lookup, item_id))
+                .await
+                .map_err(|e| e.to_string())??
+        else {
+            return Ok(result_dto);
         };
+        state.overlays.require_visible_content()?;
 
         let is_otp = rec.otp_info.is_some();
         let fallback_codes = rec
@@ -183,7 +182,20 @@ pub async fn paste_stack_next_inner(
             }
         }
 
-        if let Err(err) = overlay_windows::restore_target_and_paste(&state.overlays).await {
+        let paste = overlay_windows::restore_target_and_paste(&state.overlays);
+        let result = if is_otp {
+            crate::send_otp_paste_with_grace(
+                &_paste,
+                &state.otp_paste_grace_until,
+                crate::OTP_PASTE_GRACE_PERIOD,
+                item_id,
+                paste,
+            )
+            .await
+        } else {
+            paste.await
+        };
+        if let Err(err) = result {
             warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
         }
 
@@ -197,7 +209,6 @@ pub async fn paste_stack_next_inner(
             let st_clear = state.clone();
             let app_clear = app.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
                 crate::clear_tracked_otp_clipboard(&st_clear, item_id, fallback_codes).await;
                 let _ = app_clear.emit(
                     "otp-expired",

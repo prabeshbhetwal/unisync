@@ -1014,20 +1014,9 @@ pub trait LinuxClipboardClearBackend {
         args: &[&str],
     ) -> Result<(), LinuxPlatformError>;
     fn mark_wayland_unsupported(&mut self);
-    fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError>;
-    fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError>;
-}
-
-fn clear_x11_if_matches<B: LinuxClipboardClearBackend>(
-    expected: &str,
-    backend: &mut B,
-) -> Result<bool, LinuxPlatformError> {
-    let current = backend.read_x11_text()?;
-    if !clipboard_text_matches_expected(current.as_deref(), expected) {
-        return Ok(false);
-    }
-    backend.clear_x11_clipboard()?;
-    Ok(true)
+    /// The owner must check the expected text and release its own selection in
+    /// one command. A prior read can race a write or an external owner change.
+    fn clear_x11_if_matches(&mut self, expected: &str) -> Result<bool, LinuxPlatformError>;
 }
 
 /// Reads the active Linux clipboard (Wayland with automatic XWayland fallback, or X11) and
@@ -1054,13 +1043,13 @@ pub fn clear_clipboard_if_matches_with<B: LinuxClipboardClearBackend>(
                     Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
                         backend.mark_wayland_unsupported();
                         if backend.has_x11_fallback() {
-                            clear_x11_if_matches(expected, backend)
+                            backend.clear_x11_if_matches(expected)
                         } else {
                             Err(LinuxPlatformError::CompositorUnsupported(msg))
                         }
                     }
                     Err(LinuxPlatformError::NoClipboardBackend) if backend.has_x11_fallback() => {
-                        clear_x11_if_matches(expected, backend)
+                        backend.clear_x11_if_matches(expected)
                     }
                     Err(err) => Err(err),
                 }
@@ -1068,17 +1057,17 @@ pub fn clear_clipboard_if_matches_with<B: LinuxClipboardClearBackend>(
             Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
                 backend.mark_wayland_unsupported();
                 if backend.has_x11_fallback() {
-                    clear_x11_if_matches(expected, backend)
+                    backend.clear_x11_if_matches(expected)
                 } else {
                     Err(LinuxPlatformError::CompositorUnsupported(msg))
                 }
             }
             Err(LinuxPlatformError::NoClipboardBackend) if backend.has_x11_fallback() => {
-                clear_x11_if_matches(expected, backend)
+                backend.clear_x11_if_matches(expected)
             }
             Err(err) => Err(err),
         },
-        DisplayBackend::X11 => clear_x11_if_matches(expected, backend),
+        DisplayBackend::X11 => backend.clear_x11_if_matches(expected),
     }
 }
 
@@ -1107,6 +1096,8 @@ fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
         || normalized.contains("does not support")
         || normalized.contains("doesn't seem to support")
         || normalized.contains("does not seem to support")
+        || normalized.contains("watch mode requires a compositor that supports")
+        || normalized.contains("wl-clipboard was built without support for")
         || normalized.contains("not supported")
         || normalized.contains("unsupported")
         || normalized.contains("no data control")
@@ -2000,6 +1991,10 @@ mod tests {
     fn classifies_wl_clipboard_2_2_1_and_2_3_0_verbatim_diagnostics() {
         // 1. Verbatim upstream wl-clipboard 2.2.1 & 2.3.0 unsupported data-control diagnostics.
         let unsupported = [
+            "Watch mode requires a compositor that supports the wlroots data-control protocol",
+            "Watch mode requires a compositor that supports the data-control protocol",
+            "wl-clipboard was built without support for the wlroots data-control protocol",
+            "wl-clipboard was built without support for the data-control protocol",
             "The compositor does not seem to support the data-control protocol",
             "The compositor does not seem to support the data-control protocol\n",
             "The compositor does not seem to support the wlr-data-control protocol",
@@ -2116,14 +2111,14 @@ mod tests {
                 self.marked_wayland_unsupported = true;
             }
 
-            fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
+            fn clear_x11_if_matches(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
                 self.x11_read_calls += 1;
-                self.x11_text.take().unwrap_or(Ok(None))
-            }
-
-            fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError> {
-                self.x11_clear_calls += 1;
-                Ok(())
+                let text = self.x11_text.take().unwrap_or(Ok(None))?;
+                let matched = clipboard_text_matches_expected(text.as_deref(), expected);
+                if matched {
+                    self.x11_clear_calls += 1;
+                }
+                Ok(matched)
             }
         }
 
