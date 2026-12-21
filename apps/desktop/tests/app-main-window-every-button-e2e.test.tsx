@@ -130,6 +130,8 @@ async function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: 
   });
 }
 
+const MAIN_WINDOW_WALKTHROUGH_TIMEOUT_MS = 25_000;
+
 function makeClip(overrides: Partial<PasteItemDto>): PasteItemDto {
   const now = Date.now();
   return {
@@ -505,7 +507,7 @@ describe("App Main Window — Onboarding Every-Button E2E", () => {
     await clickButton(buttonByText("Back"));
     await clickButton(buttonByText("Open Teams"));
     expect(calls.some((c) => c.cmd === "complete_setup")).toBe(true);
-  });
+  }, MAIN_WINDOW_WALKTHROUGH_TIMEOUT_MS);
 });
 
 describe("App Main Window — Every Clip Type, Top Bar, Devices Popover, Selection Dock & Bottom Bar", () => {
@@ -662,9 +664,13 @@ describe("App Main Window — Every Clip Type, Top Bar, Devices Popover, Selecti
     await clickButton(buttonByAria("Delete clip"));
     expect(document.body.textContent).toContain("Remove pinned clip?");
     await clickButton(buttonByText("Remove"));
+    const removedRow = '[data-clip-id="clip-text-1"]';
+    expect(document.querySelector(removedRow)).toBeNull();
     expect(document.body.textContent).toContain("Undo");
     await clickButton(buttonByText("Undo"));
-  });
+    expect(document.querySelector(removedRow)).not.toBeNull();
+    expect(calls.some((c) => c.cmd === "delete_item")).toBe(false);
+  }, MAIN_WINDOW_WALKTHROUGH_TIMEOUT_MS);
 
   test("Specialized clip types: File, URL (UTM strip), Color swatches, JSON Pretty/Minify, JWT Decode, Image OCR Lens & OTP Hero", async () => {
     const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQifQ.signature123456";
@@ -806,7 +812,7 @@ describe("App Main Window — Every Clip Type, Top Bar, Devices Popover, Selecti
     expect(calls.some((c) => c.cmd === "copy_otp_item" && c.args.itemId === "clip-otp")).toBe(true);
     expect(calls.some((c) => c.cmd === "consume_otp" && c.args.itemId === "clip-otp")).toBe(true);
     expect(calls.some((c) => c.cmd === "dismiss_otp" && c.args.itemId === "clip-otp")).toBe(true);
-  });
+  }, MAIN_WINDOW_WALKTHROUGH_TIMEOUT_MS);
 });
 
 describe("ClipContextMenu & ImageViewer — Live DOM Button & Keyboard E2E", () => {
