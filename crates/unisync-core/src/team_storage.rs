@@ -332,6 +332,13 @@ pub enum TeamDispatchDirection {
     Incoming,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerConsentOutcome {
+    Recorded,
+    Duplicate,
+    Rejected,
+}
+
 impl TeamDispatchDirection {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1545,7 +1552,7 @@ impl Storage {
         peer: DeviceId,
         decision: &TeamConsentDecision,
         now: u64,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<PeerConsentOutcome, StorageError> {
         let encoded =
             serde_json::to_string(decision).map_err(|e| StorageError::Corrupt(e.to_string()))?;
         self.with_conn(|conn| {
@@ -1558,7 +1565,28 @@ impl Storage {
                  ON CONFLICT(dispatch_id) DO NOTHING",
                 params![id.0.to_string(), team.to_hex(), peer.to_hex(), encoded, now as i64],
             )?;
-            Ok(changed == 1)
+            if changed == 1 {
+                return Ok(PeerConsentOutcome::Recorded);
+            }
+            // Only an identical, already durable decision can safely receive
+            // a duplicate FIN. A wrong peer, conflict or stale row must not
+            // cause the receiver to clear its pending response.
+            let same: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM team_dispatch_consents c
+                    JOIN team_dispatches d ON d.dispatch_id = c.dispatch_id
+                    WHERE d.dispatch_id = ?1 AND d.team_circle_id = ?2
+                      AND d.recipient_device_id = ?3 AND d.direction = 'outgoing'
+                      AND c.decision = ?4
+                )",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), encoded],
+                |r| r.get(0),
+            )?;
+            Ok(if same {
+                PeerConsentOutcome::Duplicate
+            } else {
+                PeerConsentOutcome::Rejected
+            })
         })
     }
 
@@ -3270,21 +3298,19 @@ mod tests {
         storage
             .update_team_dispatch_status(out_did, TeamDispatchStatus::AwaitingConsent, None, 3_001)
             .unwrap();
-        assert!(!storage
-            .record_peer_consent(out_did, team_id, host_dev, &choice, 3_002)
-            .unwrap());
-        assert!(storage
-            .record_peer_consent(out_did, team_id, peer_dev, &choice, 3_002)
-            .unwrap());
-        assert!(!storage
-            .record_peer_consent(
-                out_did,
-                team_id,
-                peer_dev,
-                &TeamConsentDecision::AcceptAll,
-                3_003,
-            )
-            .unwrap());
+        let record = |peer, decision: &TeamConsentDecision| {
+            storage
+                .record_peer_consent(out_did, team_id, peer, decision, 3_002)
+                .unwrap()
+        };
+        assert_eq!(record(host_dev, &choice), PeerConsentOutcome::Rejected);
+        assert_eq!(record(peer_dev, &choice), PeerConsentOutcome::Recorded);
+        assert_eq!(record(peer_dev, &choice), PeerConsentOutcome::Duplicate);
+        assert_eq!(record(host_dev, &choice), PeerConsentOutcome::Rejected);
+        assert_eq!(
+            record(peer_dev, &TeamConsentDecision::AcceptAll),
+            PeerConsentOutcome::Rejected
+        );
         storage.recover_team_consents().unwrap();
         assert_eq!(
             storage.team_consent(out_did).unwrap(),
