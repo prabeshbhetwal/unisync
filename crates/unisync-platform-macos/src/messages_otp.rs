@@ -544,7 +544,7 @@ impl MessagesOtpWatcher {
     where
         F: Fn(OtpCaptureInput) + Send + Sync + 'static,
     {
-        let mut poller = MessagesOtpPoller::open(db_path)?;
+        let mut poller = Some(MessagesOtpPoller::open(db_path)?);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let callback = Arc::new(on_message);
         let interval = poll_interval.max(Duration::from_millis(100));
@@ -562,8 +562,19 @@ impl MessagesOtpWatcher {
                         }
                     }
                     _ = ticker.tick() => {
-                        match poller.poll_new_messages() {
-                            Ok(messages) => {
+                        let Some(mut active_poller) = poller.take() else {
+                            break;
+                        };
+                        // Offload synchronous read-only SQLite polling (up to 1s busy_timeout)
+                        // so heavy chat.db lock contention from imagent never stalls Tokio workers.
+                        let poll_res = tokio::task::spawn_blocking(move || {
+                            let res = active_poller.poll_new_messages();
+                            (active_poller, res)
+                        })
+                        .await;
+                        match poll_res {
+                            Ok((returned_poller, Ok(messages))) => {
+                                poller = Some(returned_poller);
                                 if !messages.is_empty() {
                                     debug!(count = messages.len(), "dispatched incoming Messages OTP candidates");
                                 }
@@ -571,8 +582,13 @@ impl MessagesOtpWatcher {
                                     callback(msg);
                                 }
                             }
-                            Err(err) => {
+                            Ok((returned_poller, Err(err))) => {
+                                poller = Some(returned_poller);
                                 warn!(error = %err, "Messages OTP watcher poll failed");
+                            }
+                            Err(join_err) => {
+                                warn!(error = %join_err, "Messages OTP watcher blocking poll task failed");
+                                break;
                             }
                         }
                     }

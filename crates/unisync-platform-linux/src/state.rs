@@ -259,6 +259,8 @@ impl LinuxRemoteRevisionGuard {
 pub const NORMAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const MIN_RECOVERY_BACKOFF: Duration = Duration::from_millis(500);
 pub const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
+pub const WAYLAND_WATCH_MIN_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+pub const WAYLAND_WATCH_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_SELF_WRITE_ENTRIES: usize = 16;
 const SELF_WRITE_TTL: Duration = Duration::from_secs(10);
 
@@ -392,6 +394,35 @@ pub fn escape_xdg_desktop_exec(exec_path: &str) -> String {
     escaped
 }
 
+/// Renders a Freedesktop-compliant XDG autostart `.desktop` entry for background tray startup.
+///
+/// Rejects empty paths or control characters (`\n`, `\r`, `\0`) so malformed paths can never
+/// silently produce a broken or injected autostart file. Sets `Terminal=false`,
+/// `StartupNotify=false`, `Hidden=false`, `X-GNOME-Autostart-enabled=true`, and
+/// `X-KDE-autostart-after=panel` so tray registration succeeds reliably at login.
+pub fn render_xdg_autostart_desktop_entry(exec_path: &str) -> Result<String, &'static str> {
+    if exec_path.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return Err("autostart exec_path must not contain control characters");
+    }
+    let trimmed = exec_path.trim();
+    if trimmed.is_empty() {
+        return Err("autostart exec_path must not be empty");
+    }
+    let exec_cmd = escape_xdg_desktop_exec(trimmed);
+    Ok(format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=UniSync\n\
+         Comment=Free E2EE Universal Clipboard\n\
+         Exec={exec_cmd}\n\
+         Terminal=false\n\
+         StartupNotify=false\n\
+         Hidden=false\n\
+         X-GNOME-Autostart-enabled=true\n\
+         X-KDE-autostart-after=panel\n"
+    ))
+}
+
 /// Resolves the XDG autostart directory (`$XDG_CONFIG_HOME/autostart` or `$HOME/.config/autostart`),
 /// failing cleanly instead of writing to a relative `./.config/autostart` when neither env var is set.
 pub fn resolve_xdg_autostart_dir(
@@ -428,21 +459,21 @@ pub fn global_self_write_tracker() -> &'static Mutex<SelfWriteTracker> {
 pub fn begin_global_self_write(text: &str) -> u64 {
     global_self_write_tracker()
         .lock()
-        .expect("linux self-write tracker lock")
+        .unwrap_or_else(|e| e.into_inner())
         .begin_write(text)
 }
 
 pub fn begin_global_self_write_hashes(hashes: Vec<[u8; 32]>) -> u64 {
     global_self_write_tracker()
         .lock()
-        .expect("linux self-write tracker lock")
+        .unwrap_or_else(|e| e.into_inner())
         .begin_write_hashes(hashes)
 }
 
 pub fn abort_global_self_write(generation: u64) {
     global_self_write_tracker()
         .lock()
-        .expect("linux self-write tracker lock")
+        .unwrap_or_else(|e| e.into_inner())
         .abort_write(generation);
 }
 
@@ -457,6 +488,126 @@ pub fn detect_display_backend_from_env(
         Some(DisplayBackend::X11)
     } else {
         None
+    }
+}
+
+/// Resolves the effective clipboard backend, switching cleanly to XWayland (`DisplayBackend::X11`)
+/// when the active Wayland compositor lacks `zwlr_data_control` / `ext-data-control` and an X11
+/// `DISPLAY` is available (avoiding continuous failing `wl-paste` subprocess churn on GNOME Wayland).
+pub fn effective_clipboard_backend(
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+    wayland_data_control_unsupported: bool,
+) -> Option<DisplayBackend> {
+    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    let has_x11 = x11_display.is_some_and(|v| !v.is_empty());
+    if has_wayland {
+        if wayland_data_control_unsupported && has_x11 {
+            Some(DisplayBackend::X11)
+        } else {
+            Some(DisplayBackend::Wayland)
+        }
+    } else if has_x11 {
+        Some(DisplayBackend::X11)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a running `wl-paste --watch` child has proven healthy enough to reset
+/// transient retry backoff — either by emitting at least one genuine change event on stdout OR
+/// by staying alive for at least [`WAYLAND_WATCH_MIN_RETRY_BACKOFF`].
+///
+/// Synthetic startup ticks (`initial_pending`) or unconfirmed `baseline_needed` polls must never
+/// reset backoff before `wl-paste --watch` finishes connecting to the Wayland compositor.
+pub fn wayland_watch_proven_healthy(observed_real_event: bool, uptime: Duration) -> bool {
+    observed_real_event || uptime >= WAYLAND_WATCH_MIN_RETRY_BACKOFF
+}
+
+/// Reason why a `wl-paste --watch` child process exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandWatchExitKind {
+    /// Compositor explicitly reported lack of `zwlr_data_control` / `ext-data-control`.
+    CompositorUnsupported,
+    /// Transient exit (compositor reload, session lock/unlock, missing binary, pipe EOF).
+    Transient,
+}
+
+/// Bounded recovery controller for event-driven `wl-paste --watch` monitoring on Wayland.
+///
+/// - Permanently suppresses respawning `wl-paste --watch` for the current `WAYLAND_DISPLAY` ONLY
+///   when the compositor explicitly reports missing data-control support (letting the monitor
+///   switch immediately to XWayland `X11ChangeWatcher` when `DISPLAY` is available).
+/// - Retries with bounded exponential cooldown (`2s -> 4s -> 8s -> 16s -> 30s`) after transient
+///   exits so compositor reloads or session wakes recover event-driven watching automatically.
+/// - Resets automatically whenever `WAYLAND_DISPLAY` changes.
+#[derive(Debug, Clone, Default)]
+pub struct WaylandWatchPolicy {
+    unsupported_display: Option<String>,
+    retry_after: Option<Instant>,
+    transient_failures: u32,
+}
+
+impl WaylandWatchPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_compositor_unsupported(&self, wayland_display: Option<&str>) -> bool {
+        let Some(current) = wayland_display.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.unsupported_display.as_deref() == Some(current)
+    }
+
+    pub fn can_start(&mut self, wayland_display: Option<&str>, now: Instant) -> bool {
+        let current = wayland_display.filter(|s| !s.is_empty());
+        if self.unsupported_display.as_deref() != current && self.unsupported_display.is_some() {
+            self.unsupported_display = None;
+            self.retry_after = None;
+            self.transient_failures = 0;
+        }
+        if self.is_compositor_unsupported(current) {
+            return false;
+        }
+        if self.retry_after.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        true
+    }
+
+    pub fn record_healthy_event(&mut self) {
+        self.transient_failures = 0;
+        self.retry_after = None;
+    }
+
+    pub fn record_exit(
+        &mut self,
+        wayland_display: Option<&str>,
+        kind: WaylandWatchExitKind,
+        now: Instant,
+    ) -> Option<Duration> {
+        match kind {
+            WaylandWatchExitKind::CompositorUnsupported => {
+                self.unsupported_display = wayland_display
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.retry_after = None;
+                self.transient_failures = 0;
+                None
+            }
+            WaylandWatchExitKind::Transient => {
+                self.transient_failures = self.transient_failures.saturating_add(1);
+                let shift = self.transient_failures.saturating_sub(1).min(4);
+                let delay_secs = WAYLAND_WATCH_MIN_RETRY_BACKOFF
+                    .as_secs()
+                    .saturating_mul(1u64 << shift)
+                    .min(WAYLAND_WATCH_MAX_RETRY_BACKOFF.as_secs());
+                let delay = Duration::from_secs(delay_secs);
+                self.retry_after = Some(now + delay);
+                Some(delay)
+            }
+        }
     }
 }
 

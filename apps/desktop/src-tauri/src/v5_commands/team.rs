@@ -458,6 +458,7 @@ pub async fn respond_team_nearby_join(
             return Err("Choose one circle for this request.".into());
         }
         state.engine.respond_team_nearby_join(uuid, false).map_err(|e| e.to_string())?;
+        state.request_tray_refresh();
         let _ = app.emit("unisync://changed", ());
         return Ok(None);
     }
@@ -476,6 +477,7 @@ pub async fn respond_team_nearby_join(
         };
         state.engine.approve_team_join_in(uuid, selected).await
     }.map_err(|e| e.to_string())?;
+    state.request_tray_refresh();
     let _ = app.emit("unisync://changed", ());
     Ok(Some(id.to_hex()))
 }
@@ -645,6 +647,7 @@ pub async fn respond_team_offer(
         .await
         .map_err(|e| e.to_string())?;
     crate::sync_ambient_hud(&app, state.inner());
+    state.request_tray_refresh();
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }

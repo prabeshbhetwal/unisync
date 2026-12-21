@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -18,7 +18,7 @@ use unisync_core::{
     apply_verified_update, check_sparkle_appcast, classify_smart_lens, detect_entities,
     download_and_verify_update, pinned_sparkle_public_key, test_imap_connection,
     ClipKindFilter, ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe,
-    DiscoveredPeer, EngineConfig, EngineEvent, HistoryCursor, ImapTestResult, ItemSpaceInfo,
+    DiscoveredPeer, EngineConfig, HistoryCursor, ImapTestResult, ItemSpaceInfo,
     OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder,
     TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
     DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
@@ -30,10 +30,11 @@ use unisync_presence::{
 };
 use unisync_protocol::{
     ColorInfo, DetectedEntity, DeviceId, DeviceProfile, HlcTimestamp, OtpInfo, PairingMode,
-    PasteMutation, PasteRecord, PasteRepresentation, PasteType, PlatformKind, SmartLens, SpaceId,
+    PasteRecord, PasteRepresentation, PasteType, PlatformKind, SmartLens, SpaceId,
 };
 use uuid::Uuid;
 
+mod event_pump;
 mod file_actions;
 mod hotkeys;
 mod image_preview;
@@ -69,10 +70,11 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    clear_clipboard_if_matches, get_foreground_hwnd, notification_access_status,
-    request_notification_access as win_request_notification_access, restore_foreground_hwnd,
-    set_autostart as platform_set_autostart, simulate_paste_ctrl_v, write_otp_to_clipboard,
-    NotificationStatusReport, WindowsClipboardService, WindowsNotificationWatcher,
+    clear_clipboard_if_matches, disable_process_power_throttling, get_foreground_hwnd,
+    notification_access_status, request_notification_access as win_request_notification_access,
+    restore_foreground_hwnd, set_autostart as platform_set_autostart, simulate_paste_ctrl_v,
+    write_otp_to_clipboard, NotificationStatusReport, WindowsClipboardService,
+    WindowsNotificationWatcher,
 };
 
 #[cfg(target_os = "macos")]
@@ -84,7 +86,7 @@ use unisync_platform_macos::{
     start_native_sparkle, write_otp_to_pasteboard as mac_write_otp_to_pasteboard,
     write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
     write_record_to_pasteboard_with_staging as mac_write_record_with_staging,
-    MacosClipboardService, MessagesAccessStatus, MessagesOtpWatcher,
+    BackgroundActivityGuard, MacosClipboardService, MessagesAccessStatus, MessagesOtpWatcher,
 };
 
 #[cfg(target_os = "linux")]
@@ -626,6 +628,19 @@ pub(crate) struct TrayHandles {
     auto_sync_item: CheckMenuItem<tauri::Wry>,
 }
 
+enum OtpClipboardWork {
+    IncomingOtp {
+        record: Box<PasteRecord>,
+        origin_device_name: String,
+        auto_copy: bool,
+        mask_by_default: bool,
+    },
+    ClearExpired {
+        item_id: Uuid,
+        fallback_codes: Vec<String>,
+    },
+}
+
 pub(crate) struct AppState {
     pub(crate) engine: Arc<UniSyncEngine>,
     pub(crate) data_dir: PathBuf,
@@ -642,6 +657,15 @@ pub(crate) struct AppState {
     background_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     /// Dynamic tray menu handles updated on peer/pause/auto-sync changes.
     tray_handles: Arc<Mutex<Option<TrayHandles>>>,
+    /// Coalescing signal driving async tray tooltip/badge/status refreshes off the event pump.
+    tray_refresh_notify: Arc<tokio::sync::Notify>,
+    /// Coalescing signal driving off-main-thread Ambient HUD snapshot building + UI presentation.
+    ambient_hud_notify: Arc<tokio::sync::Notify>,
+    /// Lock-free coalescer scheduling `unisync://changed` visibility checks onto the main thread
+    /// without blocking the engine event pump.
+    changed_dispatch: Arc<event_pump::ChangedDispatchCoalescer>,
+    /// Strictly FIFO worker channel for ephemeral OTP clipboard auto-copy and expiry auto-clear.
+    otp_clipboard_tx: tokio::sync::mpsc::UnboundedSender<OtpClipboardWork>,
     pub(crate) prefs: Arc<RwLock<DesktopPrefs>>,
     pub(crate) prefs_writer: Arc<Mutex<()>>,
     pub(crate) paste_lock: tokio::sync::Mutex<()>,
@@ -669,6 +693,8 @@ pub(crate) struct AppState {
     mac_clipboard: Mutex<Option<Arc<MacosClipboardService>>>,
     #[cfg(target_os = "macos")]
     mac_messages_watcher: Mutex<Option<MessagesOtpWatcher>>,
+    #[cfg(target_os = "macos")]
+    mac_background_activity: Mutex<Option<BackgroundActivityGuard>>,
     #[cfg(target_os = "linux")]
     linux_clipboard: Mutex<Option<Arc<LinuxClipboardService>>>,
 }
@@ -789,6 +815,24 @@ where
 }
 
 impl AppState {
+    pub(crate) fn request_tray_refresh(&self) {
+        if !self.shutting_down.load(Ordering::Acquire) {
+            self.tray_refresh_notify.notify_one();
+        }
+    }
+
+    fn request_ambient_hud_sync(&self) {
+        if !self.shutting_down.load(Ordering::Acquire) {
+            self.ambient_hud_notify.notify_one();
+        }
+    }
+
+    fn enqueue_otp_clipboard_work(&self, work: OtpClipboardWork) {
+        if !self.shutting_down.load(Ordering::Acquire) {
+            let _ = self.otp_clipboard_tx.send(work);
+        }
+    }
+
     fn mutate_prefs_sync<F, R>(&self, mutate: F) -> Result<R, String>
     where
         F: FnOnce(&mut DesktopPrefs) -> R,
@@ -955,7 +999,17 @@ impl AppState {
             }
         };
 
-        let all_tags = self.engine.storage().list_all_tags().unwrap_or_default();
+        let engine_for_blocking = Arc::clone(&self.engine);
+        let (all_tags, autostart) = tokio::task::spawn_blocking(move || {
+            let tags = engine_for_blocking
+                .storage()
+                .list_all_tags()
+                .unwrap_or_default();
+            let autostart = detect_os_autostart_enabled();
+            (tags, autostart)
+        })
+        .await
+        .unwrap_or_default();
         let prof = self.engine.local_profile();
         let relay_token_configured = prefs
             .relay_token
@@ -996,10 +1050,7 @@ impl AppState {
             hotkeys: effective_hotkeys,
             local_only_delete: prefs.local_only_delete,
             // Match phone snapshots even when the user changes login items outside UniSync.
-            autostart: tokio::task::spawn_blocking(detect_os_autostart_enabled)
-                .await
-                .ok()
-                .flatten(),
+            autostart,
             url_previews_enabled: prefs.url_previews_enabled,
             incoming_sync_toasts: prefs.incoming_sync_toasts,
             auto_accept_files: prefs.auto_accept_files,
@@ -1169,28 +1220,11 @@ pub(crate) fn build_ambient_hud_state(state: &Arc<AppState>) -> overlay_windows:
     }
 }
 
-/// Pushes live OTP, Paste Stack, and Team Offer state to the lazy `ambient-hud` window on the
-/// main thread (auto-showing when active, or hiding + starting its 60s auto-GC when empty).
-pub(crate) fn sync_ambient_hud(app: &AppHandle, state: &Arc<AppState>) {
-    let hud = build_ambient_hud_state(state);
-    let app_for_main = app.clone();
-    let state_for_main = state.clone();
-    if app
-        .run_on_main_thread(move || {
-            let _ =
-                overlay_windows::update_ambient_hud(&app_for_main, &state_for_main.overlays, &hud);
-        })
-        .is_err()
-    {
-        let _ = overlay_windows::update_ambient_hud(app, &state.overlays, &build_ambient_hud_state(state));
-    }
-}
-
-fn show_otp_pill_window(app: &AppHandle, state: &Arc<AppState>, payload: &OtpArrivalEventDto) {
-    // Emit legacy `otp-arrival` event AND update the unified 4-label `ambient-hud` window (`CD-12`).
-    let _ = app.emit("otp-arrival", payload);
-    let hud = build_ambient_hud_state(state);
-    let _ = overlay_windows::update_ambient_hud(app, &state.overlays, &hud);
+/// Schedules an off-main-thread rebuild of live OTP, Paste Stack, and Team Offer state for the
+/// lazy `ambient-hud` window (coalesced via `ambient_hud_notify` so neither SQLite nor disk I/O
+/// ever runs on the main UI thread or stalls the engine event pump).
+pub(crate) fn sync_ambient_hud(_app: &AppHandle, state: &Arc<AppState>) {
+    state.request_ambient_hud_sync();
 }
 
 fn hide_otp_pill_window(app: &AppHandle) {
@@ -1298,8 +1332,10 @@ fn sync_windows_notification_watcher(state: &Arc<AppState>) {
     {
         let enabled = state.engine.otp_config().enabled;
         if !enabled {
-            let _ = lock_unpoisoned(&state.notification_watcher).take();
-            *lock_unpoisoned(&state.notification_status) = notification_access_status();
+            let prev = lock_unpoisoned(&state.notification_watcher).take();
+            drop(prev);
+            let fresh = notification_access_status();
+            *lock_unpoisoned(&state.notification_status) = fresh;
             return;
         }
         if lock_unpoisoned(&state.notification_watcher).is_some() {
@@ -1315,13 +1351,15 @@ fn sync_windows_notification_watcher(state: &Arc<AppState>) {
             });
         });
         *lock_unpoisoned(&state.notification_status) = report;
-        *lock_unpoisoned(&state.notification_watcher) = watcher;
+        let prev = std::mem::replace(&mut *lock_unpoisoned(&state.notification_watcher), watcher);
+        drop(prev);
     }
     #[cfg(target_os = "macos")]
     {
         let enabled = state.engine.otp_config().enabled;
         if !enabled {
-            let _ = lock_unpoisoned(&state.mac_messages_watcher).take();
+            let prev = lock_unpoisoned(&state.mac_messages_watcher).take();
+            drop(prev);
             return;
         }
         if lock_unpoisoned(&state.mac_messages_watcher).is_some() {
@@ -1512,6 +1550,8 @@ pub(crate) fn show_standard_window(app: &AppHandle, reset_geometry: bool, page: 
     } else {
         ensure_window_on_visible_monitor(&win);
     }
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();
@@ -2042,6 +2082,15 @@ async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
     if state.shutting_down.load(Ordering::Acquire) {
         return;
     }
+    let engine_for_attention = Arc::clone(&state.engine);
+    let attention = tokio::task::spawn_blocking(move || {
+        event_pump::TrayAttentionSnapshot::collect(&engine_for_attention)
+    })
+    .await
+    .unwrap_or_default();
+    if state.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
     let handles = lock_unpoisoned(&state.tray_handles).clone();
     let prefs = Arc::clone(&state.prefs);
     let shutting_down = Arc::clone(&state.shutting_down);
@@ -2058,12 +2107,14 @@ async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
                 p.automatic_clipboard_sync,
             )
         };
-        let (status_label, tooltip) = format_tray_status_label(
+        let (base_label, base_tooltip) = format_tray_status_label(
             setup_completed,
             capture_enabled,
             automatic_sync,
             connected_peers,
         );
+        let (status_label, tooltip) =
+            event_pump::format_tray_with_attention(base_label, base_tooltip, &attention);
         if let Some(handles) = handles {
             let _ = handles.status_item.set_text(&status_label);
             let _ = handles
@@ -2073,6 +2124,8 @@ async fn refresh_tray(app: &AppHandle, state: &Arc<AppState>) {
         }
         if let Some(tray) = app_for_main.tray_by_id(TRAY_ID) {
             let _ = tray.set_tooltip(Some(&tooltip));
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_title(event_pump::macos_tray_badge_title(&attention));
             #[cfg(target_os = "linux")]
             let _ = tray.set_title(linux_tray_title(
                 setup_completed,
@@ -2963,15 +3016,19 @@ async fn consume_otp(
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
     let burn_flag = burn.unwrap_or(false);
     let will_burn = burn_flag || state.engine.otp_config().burn_after_paste;
-    let fallback_codes = state
-        .engine
-        .storage()
-        .get_item(id)
-        .ok()
-        .flatten()
-        .and_then(|r| r.otp_info)
-        .map(|o| vec![o.code, o.normalized_code])
-        .unwrap_or_default();
+    let engine_for_lookup = Arc::clone(&state.engine);
+    let fallback_codes = tokio::task::spawn_blocking(move || {
+        engine_for_lookup
+            .storage()
+            .get_item(id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.otp_info)
+            .map(|o| vec![o.code, o.normalized_code])
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
 
     let changed = state
         .engine
@@ -2989,6 +3046,7 @@ async fn consume_otp(
             },
         );
         sync_otp_pill_visibility(&app, state.inner());
+        state.request_tray_refresh();
     }
     let _ = app.emit("unisync://changed", ());
     Ok(changed)
@@ -3002,15 +3060,19 @@ async fn dismiss_otp(
     suppress_sender: Option<bool>,
 ) -> Result<bool, String> {
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
-    let fallback_codes = state
-        .engine
-        .storage()
-        .get_item(id)
-        .ok()
-        .flatten()
-        .and_then(|r| r.otp_info)
-        .map(|o| vec![o.code, o.normalized_code])
-        .unwrap_or_default();
+    let engine_for_lookup = Arc::clone(&state.engine);
+    let fallback_codes = tokio::task::spawn_blocking(move || {
+        engine_for_lookup
+            .storage()
+            .get_item(id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.otp_info)
+            .map(|o| vec![o.code, o.normalized_code])
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
 
     let changed = state
         .engine
@@ -3027,6 +3089,7 @@ async fn dismiss_otp(
         },
     );
     sync_otp_pill_visibility(&app, state.inner());
+    state.request_tray_refresh();
     let _ = app.emit("unisync://changed", ());
     Ok(changed)
 }
@@ -3115,12 +3178,25 @@ async fn set_otp_config(
         .engine
         .set_otp_config(config)
         .map_err(|e| e.to_string())?;
-    sync_windows_notification_watcher(state.inner());
+    let st_for_sync = state.inner().clone();
+    let saved_imap = tokio::task::spawn_blocking(move || {
+        sync_windows_notification_watcher(&st_for_sync);
+        if updated.enabled {
+            otp_bridge::load_sealed_imap_config(&st_for_sync.data_dir)
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
     if !updated.enabled {
         state.engine.stop_imap_watcher();
         state.imap_running.store(false, Ordering::Relaxed);
         hide_otp_pill_window(&app);
-    } else if let Ok(Some(saved_imap)) = otp_bridge::load_sealed_imap_config(&state.data_dir) {
+    } else if let Some(saved_imap) = saved_imap {
         if saved_imap.enabled && !state.imap_running.load(Ordering::Relaxed) {
             match state.engine.start_imap_watcher(saved_imap) {
                 Ok(()) => {
@@ -3135,6 +3211,7 @@ async fn set_otp_config(
         }
     }
     let _ = app.emit("otp-config-changed", &updated);
+    state.request_tray_refresh();
     let _ = app.emit("unisync://changed", ());
     Ok(updated)
 }
@@ -3144,7 +3221,12 @@ async fn test_imap_otp(
     state: State<'_, Arc<AppState>>,
     config: otp_bridge::ImapOtpConfigInput,
 ) -> Result<ImapTestResult, String> {
-    let existing = otp_bridge::load_sealed_imap_config(&state.data_dir).ok().flatten();
+    let data_dir = state.data_dir.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        otp_bridge::load_sealed_imap_config(&data_dir).ok().flatten()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
     test_imap_connection(&merged)
         .await
@@ -3157,7 +3239,14 @@ async fn configure_imap_otp(
     state: State<'_, Arc<AppState>>,
     config: otp_bridge::ImapOtpConfigInput,
 ) -> Result<otp_bridge::ImapOtpSummaryDto, String> {
-    let existing = otp_bridge::load_sealed_imap_config(&state.data_dir).ok().flatten();
+    let data_dir_for_load = state.data_dir.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        otp_bridge::load_sealed_imap_config(&data_dir_for_load)
+            .ok()
+            .flatten()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
     let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
 
@@ -3464,13 +3553,18 @@ async fn stage_team_files(
     if paths.is_empty() || paths.len() > unisync_protocol::MAX_TEAM_DISPATCH_ITEMS {
         return Err("Choose at least one file within the sharing limit.".into());
     }
-    let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-    let mut unique = std::collections::HashSet::new();
-    for path in &paths {
-        if !path.is_absolute() || !path.exists() || !unique.insert(path) {
-            return Err("Choose available files or folders only once.".into());
+    let paths = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>, String> {
+        let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut unique = std::collections::HashSet::new();
+        for path in &paths {
+            if !path.is_absolute() || !path.exists() || !unique.insert(path) {
+                return Err("Choose available files or folders only once.".into());
+            }
         }
-    }
+        Ok(paths)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
         let record = state.engine.stage_team_file(path).await
@@ -5668,6 +5762,8 @@ fn shutdown_app_services(app: &AppHandle) {
     for handle in lock_unpoisoned(&st.background_tasks).drain(..) {
         handle.abort();
     }
+    st.tray_refresh_notify.notify_waiters();
+    st.ambient_hud_notify.notify_waiters();
     let overlay_ipc = lock_unpoisoned(&st.overlay_ipc).take();
     if let Some(mut overlay_ipc) = overlay_ipc {
         overlay_ipc.stop();
@@ -5683,7 +5779,8 @@ fn shutdown_app_services(app: &AppHandle) {
     }
     #[cfg(windows)]
     {
-        let _ = lock_unpoisoned(&st.notification_watcher).take();
+        let watcher = lock_unpoisoned(&st.notification_watcher).take();
+        drop(watcher);
         let svc = lock_unpoisoned(&st.clipboard).take();
         if let Some(svc) = svc {
             svc.stop();
@@ -5691,19 +5788,31 @@ fn shutdown_app_services(app: &AppHandle) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = lock_unpoisoned(&st.mac_messages_watcher).take();
-        let _ = lock_unpoisoned(&st.mac_clipboard).take();
+        let watcher = lock_unpoisoned(&st.mac_messages_watcher).take();
+        drop(watcher);
+        let clipboard = lock_unpoisoned(&st.mac_clipboard).take();
+        drop(clipboard);
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = lock_unpoisoned(&st.linux_clipboard).take();
+        let clipboard = lock_unpoisoned(&st.linux_clipboard).take();
+        drop(clipboard);
     }
-    let _ = lock_unpoisoned(&st.owner_ipc).take();
+    let owner_ipc = lock_unpoisoned(&st.owner_ipc).take();
+    drop(owner_ipc);
     st.engine.shutdown();
     if let Err(err) = st.engine.checkpoint_wal() {
         warn!("SQLite WAL checkpoint during shutdown failed: {err}");
     }
-    let _ = lock_unpoisoned(&st.data_owner).take();
+    #[cfg(target_os = "macos")]
+    {
+        let activity_guard = lock_unpoisoned(&st.mac_background_activity).take();
+        if let Some(guard) = activity_guard {
+            let _ = guard.release();
+        }
+    }
+    let data_owner = lock_unpoisoned(&st.data_owner).take();
+    drop(data_owner);
 }
 
 #[cfg(target_os = "macos")]
@@ -5792,18 +5901,259 @@ fn is_password_manager_record(rec: &PasteRecord) -> bool {
 }
 
 fn is_main_window_inactive(app: &AppHandle) -> bool {
-    app.get_webview_window("main").is_none_or(|win| {
-        win.is_visible().ok() == Some(false) || win.is_minimized().ok() == Some(true)
-    })
+    app.get_webview_window(overlay_windows::MAIN_WINDOW_LABEL)
+        .is_none_or(|win| {
+            win.is_visible().ok() == Some(false) || win.is_minimized().ok() == Some(true)
+        })
 }
 
-fn emit_or_defer_changed(app: &AppHandle, state: &Arc<AppState>) {
-    if is_main_window_inactive(app) {
-        state.pending_ui_refresh.store(true, Ordering::Release);
+fn visible_auxiliary_window_labels(app: &AppHandle) -> Vec<&'static str> {
+    event_pump::AUXILIARY_WINDOW_LABELS
+        .iter()
+        .copied()
+        .filter(|label| {
+            app.get_webview_window(label)
+                .is_some_and(|win| win.is_visible().unwrap_or(false))
+        })
+        .collect()
+}
+
+fn emit_or_defer_changed_on_main(app: &AppHandle, state: &Arc<AppState>) {
+    let main_inactive = is_main_window_inactive(app);
+    let visible_aux = if main_inactive {
+        visible_auxiliary_window_labels(app)
     } else {
-        state.pending_ui_refresh.store(false, Ordering::Release);
-        let _ = app.emit("unisync://changed", ());
+        Vec::new()
+    };
+    match event_pump::changed_emission_plan(main_inactive, &visible_aux) {
+        event_pump::ChangedEmissionPlan::EmitGlobal => {
+            state.pending_ui_refresh.store(false, Ordering::Release);
+            let _ = app.emit("unisync://changed", ());
+        }
+        event_pump::ChangedEmissionPlan::DeferMainAndEmitVisibleOverlays(labels) => {
+            state.pending_ui_refresh.store(true, Ordering::Release);
+            for label in labels {
+                let _ = app.emit_to(label, "unisync://changed", ());
+            }
+        }
     }
+}
+
+fn emit_changed_immediate_on_main(app: &AppHandle, state: &Arc<AppState>) {
+    // Always broadcast `unisync://changed` during lag recovery, and retain `pending_ui_refresh`
+    // when `main` is hidden so restoring `main` also triggers a fresh reload if its hidden
+    // WebView throttled JS listeners.
+    let main_inactive = is_main_window_inactive(app);
+    state
+        .pending_ui_refresh
+        .store(main_inactive, Ordering::Release);
+    let _ = app.emit("unisync://changed", ());
+}
+
+fn schedule_changed_dispatch(app: &AppHandle, state: &Arc<AppState>, immediate: bool) {
+    if state.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    if !state.changed_dispatch.request(immediate) {
+        return;
+    }
+    let app_for_main = app.clone();
+    let state_for_main = Arc::clone(state);
+    if app
+        .run_on_main_thread(move || {
+            let force_immediate = state_for_main.changed_dispatch.take_on_main_thread();
+            if state_for_main.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            if force_immediate {
+                emit_changed_immediate_on_main(&app_for_main, &state_for_main);
+            } else {
+                emit_or_defer_changed_on_main(&app_for_main, &state_for_main);
+            }
+        })
+        .is_err()
+    {
+        state.changed_dispatch.clear_queued_on_dispatch_error();
+    }
+}
+
+struct TauriEventPumpSink {
+    app: AppHandle,
+    state: Arc<AppState>,
+}
+
+impl event_pump::EventPumpSink for TauriEventPumpSink {
+    async fn capture_reconciliation_snapshot(&self) -> event_pump::LiveReconciliationSnapshot {
+        let engine = Arc::clone(&self.state.engine);
+        let tracked_ids = lock_unpoisoned(&self.state.tracked_clipboard_otps).tracked_ids();
+        tokio::task::spawn_blocking(move || {
+            event_pump::LiveReconciliationSnapshot::capture(&engine, tracked_ids)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            event_pump::LiveReconciliationSnapshot::capture(&self.state.engine, Vec::new())
+        })
+    }
+
+    fn on_otp_received(&self, record: PasteRecord, origin_device_name: String) {
+        let otp_cfg = self.state.engine.otp_config();
+        if !otp_cfg.enabled {
+            return;
+        }
+        self.state
+            .enqueue_otp_clipboard_work(OtpClipboardWork::IncomingOtp {
+                record: Box::new(record),
+                origin_device_name,
+                auto_copy: otp_cfg.auto_copy_incoming,
+                mask_by_default: otp_cfg.mask_by_default,
+            });
+    }
+
+    fn on_otp_expired(&self, item_id: Uuid, is_otp: bool) {
+        if !is_otp {
+            return;
+        }
+        self.state
+            .enqueue_otp_clipboard_work(OtpClipboardWork::ClearExpired {
+                item_id,
+                fallback_codes: Vec::new(),
+            });
+        let _ = self.app.emit(
+            "otp-expired",
+            OtpExpiredEventDto {
+                item_id: item_id.to_string(),
+                is_otp,
+            },
+        );
+    }
+
+    fn on_otp_mutated(&self, item_id: Uuid, clear_and_emit_expired: bool) {
+        if clear_and_emit_expired {
+            self.state
+                .enqueue_otp_clipboard_work(OtpClipboardWork::ClearExpired {
+                    item_id,
+                    fallback_codes: Vec::new(),
+                });
+            let _ = self.app.emit(
+                "otp-expired",
+                OtpExpiredEventDto {
+                    item_id: item_id.to_string(),
+                    is_otp: true,
+                },
+            );
+        }
+    }
+
+    fn on_remote_paste_received(&self, record: PasteRecord) {
+        let name = self.state.peer_name_for(record.updated_hlc.node_id);
+        let is_otp = record.otp_info.is_some();
+        let preview = match record.primary_type {
+            PasteType::Image => "Image".into(),
+            PasteType::File => record
+                .plain_text_preview()
+                .unwrap_or_else(|| "File".into()),
+            _ => record.plain_text_preview().unwrap_or_default(),
+        };
+        let short: String = preview
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        let arrival = ItemArrived {
+            item_id: record.id.to_string(),
+            origin_device_name: name.clone(),
+            primary_type: format!("{:?}", record.primary_type),
+            preview: short.clone(),
+        };
+        if !is_otp {
+            let _ = self.app.emit("unisync://item-arrived", arrival);
+            if read_unpoisoned(&self.state.prefs).incoming_sync_toasts {
+                let _ = self.app.emit(
+                    "unisync://remote-toast",
+                    format!("Synced from {name}: {short}"),
+                );
+            }
+        }
+    }
+
+    fn on_local_paste_captured(&self, record: PasteRecord) {
+        if self
+            .state
+            .overlays
+            .with_paste_stack(|stack| stack.is_armed())
+        {
+            let concealed = is_password_manager_record(&record);
+            let now = paste_stack::now_unix_ms();
+            let origin = self.state.peer_name_for(record.origin_device_id);
+            let (entry, meta) = paste_stack::paste_entry_from_record(&record, origin, now, concealed);
+            let updated_dto = self.state.overlays.with_paste_stack(|stack| {
+                if matches!(
+                    stack.enqueue_from_live_capture_with_meta(entry, meta, now),
+                    paste_stack::EnqueueOutcome::Enqueued { .. }
+                ) {
+                    Some(stack.to_state_dto(now))
+                } else {
+                    None
+                }
+            });
+            if let Some(dto) = updated_dto {
+                overlay_windows::emit_paste_stack_changed(&self.app, &dto);
+                self.state.request_ambient_hud_sync();
+            }
+        }
+    }
+
+    fn on_transfer_updated(&self, snap: TransferSnapshot) {
+        let dto = FileTransferDto::from(&snap);
+        let _ = self.app.emit("unisync://transfer", dto);
+    }
+
+    fn on_team_offer_arrived(&self, offer: unisync_core::TeamArrivalOfferSnapshot) {
+        let dto = v5_commands::team::team_arrival_offer_to_dto(offer);
+        let _ = self.app.emit(v5_commands::dtos::EVENT_TEAM_OFFER, &dto);
+    }
+
+    fn on_team_receipt_updated(&self, receipt: unisync_core::TeamDispatchBatchReceipt) {
+        let dto = v5_commands::team::team_batch_receipt_to_dto(receipt);
+        let _ = self.app.emit(v5_commands::dtos::EVENT_TEAM_RECEIPT, &dto);
+    }
+
+    fn on_spaces_changed(&self, spaces_state: unisync_core::SpacesState) {
+        let dto = v5_commands::spaces::spaces_state_to_dto(spaces_state);
+        let _ = self.app.emit(v5_commands::dtos::EVENT_SPACES_CHANGED, &dto);
+    }
+
+    fn on_teams_changed(&self) {
+        let _ = self.app.emit("unisync://teams-changed", ());
+    }
+
+    fn on_peer_discovery_changed(&self) {
+        let _ = self.app.emit("unisync://presence-lag", 0u64);
+    }
+
+    fn on_sync_ambient_hud(&self) {
+        self.state.request_ambient_hud_sync();
+    }
+
+    fn on_refresh_tray(&self) {
+        self.state.request_tray_refresh();
+    }
+
+    fn on_emit_presence_lag(&self, skipped: u64) {
+        let _ = self.app.emit("unisync://presence-lag", skipped);
+    }
+
+    fn on_emit_changed_debounced(&self) {
+        schedule_changed_dispatch(&self.app, &self.state, false);
+    }
+
+    fn on_emit_changed_immediate(&self) {
+        schedule_changed_dispatch(&self.app, &self.state, true);
+    }
+
+    fn on_channel_closed(&self, _expected_shutdown: bool) {}
 }
 
 pub fn run() {
@@ -5911,8 +6261,42 @@ pub fn run() {
                 None => unisync_presence::try_acquire_data_dir(&data_dir, "desktop")
                     .map_err(|error| format!("UniSync data directory is unavailable: {error}"))?,
             };
+            #[cfg(windows)]
+            {
+                let power_report = disable_process_power_throttling();
+                if power_report.is_disabled() {
+                    info!(
+                        status = power_report.status.as_str(),
+                        "Windows EcoQoS / ProcessPowerThrottling opt-out active: {}",
+                        power_report.detail
+                    );
+                } else {
+                    warn!(
+                        status = power_report.status.as_str(),
+                        win32_error = ?power_report.win32_error,
+                        "Windows EcoQoS / ProcessPowerThrottling opt-out skipped (non-fatal): {}",
+                        power_report.detail
+                    );
+                }
+            }
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
+            #[cfg(target_os = "macos")]
+            let mac_background_activity = {
+                let guard =
+                    BackgroundActivityGuard::begin("UniSync continuous background sync");
+                if guard.is_active() {
+                    info!(
+                        handle = guard.handle(),
+                        "macOS App Nap background activity assertion active"
+                    );
+                } else {
+                    warn!(
+                        "macOS App Nap background activity assertion returned inactive handle"
+                    );
+                }
+                Some(guard)
+            };
             let cli_overlay_handle = handle.clone();
             let cli_overlay_handler: unisync_cli::OverlayHandler = Arc::new(move |trigger| {
                 let action = match trigger {
@@ -6094,6 +6478,11 @@ pub fn run() {
                 auto_sync_applier,
             ));
 
+            let tray_refresh_notify = Arc::new(tokio::sync::Notify::new());
+            let ambient_hud_notify = Arc::new(tokio::sync::Notify::new());
+            let (otp_clipboard_tx, mut otp_clipboard_rx) =
+                tokio::sync::mpsc::unbounded_channel::<OtpClipboardWork>();
+
             let app_state = Arc::new(AppState {
                 engine: engine.clone(),
                 data_dir: data_dir.clone(),
@@ -6103,6 +6492,10 @@ pub fn run() {
                 overlay_ipc: Mutex::new(overlay_ipc),
                 background_tasks: Mutex::new(Vec::new()),
                 tray_handles: Arc::new(Mutex::new(None)),
+                tray_refresh_notify: Arc::clone(&tray_refresh_notify),
+                ambient_hud_notify: Arc::clone(&ambient_hud_notify),
+                changed_dispatch: Arc::new(event_pump::ChangedDispatchCoalescer::new()),
+                otp_clipboard_tx,
                 prefs: Arc::new(RwLock::new(prefs.clone())),
                 prefs_writer: Arc::new(Mutex::new(())),
                 paste_lock: tokio::sync::Mutex::new(()),
@@ -6132,6 +6525,8 @@ pub fn run() {
                 mac_clipboard: Mutex::new(mac_clipboard_service),
                 #[cfg(target_os = "macos")]
                 mac_messages_watcher: Mutex::new(None),
+                #[cfg(target_os = "macos")]
+                mac_background_activity: Mutex::new(mac_background_activity),
                 #[cfg(target_os = "linux")]
                 linux_clipboard: Mutex::new(linux_clipboard_service),
             });
@@ -6246,296 +6641,131 @@ pub fn run() {
                 lock_unpoisoned(&app_state.background_tasks).push(mcp_task);
             }
 
-            // Subscribe to engine events -> debounced UI refresh, throttled transfer progress,
-            // non-focus-stealing pairing notifications, and live tray status sync.
+            // Coalesced off-main-thread Ambient HUD sync worker (never queries SQLite on the
+            // GUI thread or blocks the engine event pump).
             {
-                let mut rx = engine.subscribe();
-                let st = app_state.clone();
-                let ev_handle = handle.clone();
-                let ev_task = tauri::async_runtime::spawn(async move {
-                    let mut changed_dirty = false;
-                    let mut changed_deadline: Option<tokio::time::Instant> = None;
-                    let mut transfer_last_emit: HashMap<Uuid, Instant> = HashMap::new();
-
+                let hud_notify = Arc::clone(&ambient_hud_notify);
+                let hud_handle = handle.clone();
+                let weak_state = Arc::downgrade(&app_state);
+                let hud_task = tauri::async_runtime::spawn(async move {
                     loop {
-                        let recv_event = match changed_deadline {
-                            Some(deadline) => {
-                                tokio::select! {
-                                    res = rx.recv() => Some(res),
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        changed_deadline = None;
-                                        if changed_dirty {
-                                            changed_dirty = false;
-                                            emit_or_defer_changed(&ev_handle, &st);
-                                        }
-                                        None
-                                    }
-                                }
-                            }
-                            None => Some(rx.recv().await),
+                        hud_notify.notified().await;
+                        let Some(st) = weak_state.upgrade() else {
+                            break;
                         };
-
-                        let Some(res) = recv_event else {
+                        if st.shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let st_build = Arc::clone(&st);
+                        let Ok(hud) =
+                            tokio::task::spawn_blocking(move || build_ambient_hud_state(&st_build))
+                                .await
+                        else {
                             continue;
                         };
+                        if st.shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let app_for_main = hud_handle.clone();
+                        let st_for_main = Arc::clone(&st);
+                        let _ = hud_handle.run_on_main_thread(move || {
+                            if st_for_main.shutting_down.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let _ = overlay_windows::update_ambient_hud(
+                                &app_for_main,
+                                &st_for_main.overlays,
+                                &hud,
+                            );
+                        });
+                    }
+                });
+                lock_unpoisoned(&app_state.background_tasks).push(hud_task);
+            }
 
-                        let mut mark_changed = false;
-                        match res {
-                            Ok(EngineEvent::OtpReceived {
+            // Strictly FIFO worker executing ephemeral OTP clipboard auto-copy & expiry auto-clear
+            // off the broadcast event pump so OS clipboard contention never induces `RecvError::Lagged`.
+            {
+                let otp_handle = handle.clone();
+                let weak_state = Arc::downgrade(&app_state);
+                let otp_task = tauri::async_runtime::spawn(async move {
+                    while let Some(work) = otp_clipboard_rx.recv().await {
+                        let Some(st) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if st.shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match work {
+                            OtpClipboardWork::IncomingOtp {
                                 record,
                                 origin_device_name,
-                            }) => {
-                                let otp_cfg = st.engine.otp_config();
-                                if otp_cfg.enabled {
-                                    let auto_copied = if otp_cfg.auto_copy_incoming {
-                                        match write_ephemeral_otp_clipboard(&st, &record).await {
-                                            Ok(_) => true,
-                                            Err(err) => {
-                                                warn!(
-                                                    item_id = %record.id,
-                                                    "failed auto-copying incoming OTP ephemerally: {err}"
-                                                );
-                                                false
-                                            }
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    let dto = st.record_to_dto(&record);
-                                    let payload = OtpArrivalEventDto {
-                                        item: dto,
-                                        origin_device_name,
-                                        auto_copied,
-                                        mask_by_default: otp_cfg.mask_by_default,
-                                    };
-                                    let pill_handle = ev_handle.clone();
-                                    let pill_state = st.clone();
-                                    let pill_payload = payload.clone();
-                                    if ev_handle
-                                        .run_on_main_thread(move || {
-                                            show_otp_pill_window(
-                                                &pill_handle,
-                                                &pill_state,
-                                                &pill_payload,
+                                auto_copy,
+                                mask_by_default,
+                            } => {
+                                let auto_copied = if auto_copy {
+                                    match write_ephemeral_otp_clipboard(&st, &record).await {
+                                        Ok(_) => true,
+                                        Err(err) => {
+                                            warn!(
+                                                item_id = %record.id,
+                                                "failed auto-copying incoming OTP ephemerally: {err}"
                                             );
-                                        })
-                                        .is_err()
-                                    {
-                                        show_otp_pill_window(&ev_handle, &st, &payload);
-                                    }
-                                }
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::ItemExpired { item_id, is_otp }) => {
-                                if is_otp {
-                                    clear_tracked_otp_clipboard(&st, item_id, Vec::new()).await;
-                                    let _ = ev_handle.emit(
-                                        "otp-expired",
-                                        OtpExpiredEventDto {
-                                            item_id: item_id.to_string(),
-                                            is_otp,
-                                        },
-                                    );
-                                    sync_otp_pill_visibility(&ev_handle, &st);
-                                }
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::ItemMutated(ref mutation)) => {
-                                if matches!(
-                                    mutation,
-                                    PasteMutation::ConsumeOtp { .. }
-                                        | PasteMutation::DismissOtp { .. }
-                                        | PasteMutation::Delete { .. }
-                                ) {
-                                    let mutated_id = mutation.item_id();
-                                    if matches!(
-                                        mutation,
-                                        PasteMutation::DismissOtp { .. }
-                                            | PasteMutation::Delete { .. }
-                                    ) {
-                                        clear_tracked_otp_clipboard(&st, mutated_id, Vec::new())
-                                            .await;
-                                        let _ = ev_handle.emit(
-                                            "otp-expired",
-                                            OtpExpiredEventDto {
-                                                item_id: mutated_id.to_string(),
-                                                is_otp: true,
-                                            },
-                                        );
-                                    }
-                                    sync_otp_pill_visibility(&ev_handle, &st);
-                                }
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::RemotePasteReceived(record)) => {
-                                let name = st.peer_name_for(record.updated_hlc.node_id);
-                                let is_otp = record.otp_info.is_some();
-                                let preview = match record.primary_type {
-                                    PasteType::Image => "Image".into(),
-                                    PasteType::File => {
-                                        record.plain_text_preview().unwrap_or_else(|| "File".into())
-                                    }
-                                    _ => record.plain_text_preview().unwrap_or_default(),
-                                };
-                                let short: String = preview
-                                    .split_whitespace()
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                                    .chars()
-                                    .take(80)
-                                    .collect();
-                                let arrival = ItemArrived {
-                                    item_id: record.id.to_string(),
-                                    origin_device_name: name.clone(),
-                                    primary_type: format!("{:?}", record.primary_type),
-                                    preview: short.clone(),
-                                };
-                                if !is_otp {
-                                    let _ = ev_handle.emit("unisync://item-arrived", arrival);
-                                    if read_unpoisoned(&st.prefs).incoming_sync_toasts {
-                                        let _ = ev_handle.emit(
-                                            "unisync://remote-toast",
-                                            format!("Synced from {name}: {short}"),
-                                        );
-                                    }
-                                }
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::PeerConnected { .. })
-                            | Ok(EngineEvent::PeerDisconnected { .. })
-                            | Ok(EngineEvent::CircleUpdated { .. })
-                            | Ok(EngineEvent::PairingCompleted { .. }) => {
-                                refresh_tray(&ev_handle, &st).await;
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::PeerDiscovered(_)) => {
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::PeerDiscoveryChanged) => {
-                                let _ = ev_handle.emit("unisync://presence-lag", 0u64);
-                            }
-                            Ok(EngineEvent::NearbyPairingChanged) => {
-                                // Never steal foreground focus from the active app on incoming LAN requests;
-                                // surface via tray tooltip and UI refresh instead.
-                                if let Some(prompt) = st.engine.nearby_pairing_prompt() {
-                                    if prompt.incoming {
-                                        if let Some(tray) = ev_handle.tray_by_id(TRAY_ID) {
-                                            let _ = tray.set_tooltip(Some(format!(
-                                                "UniSync — Pairing request from {}",
-                                                prompt.device_name
-                                            )));
-                                        }
-                                    }
-                                } else {
-                                    refresh_tray(&ev_handle, &st).await;
-                                }
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::FileTransferUpdated(snap)) => {
-                                let is_streaming = snap.status == TransferStatus::Transferring;
-                                let should_emit = if is_streaming {
-                                    let now = Instant::now();
-                                    match transfer_last_emit.get(&snap.transfer_id) {
-                                        Some(last)
-                                            if now.duration_since(*last)
-                                                < TRANSFER_PROGRESS_THROTTLE =>
-                                        {
                                             false
                                         }
-                                        _ => {
-                                            transfer_last_emit.insert(snap.transfer_id, now);
-                                            true
-                                        }
                                     }
                                 } else {
-                                    transfer_last_emit.remove(&snap.transfer_id);
-                                    true
+                                    false
                                 };
-                                if should_emit {
-                                    let dto = FileTransferDto::from(&snap);
-                                    let _ = ev_handle.emit("unisync://transfer", dto);
-                                }
+                                let st_dto = Arc::clone(&st);
+                                let rec_for_dto = *record;
+                                let dto = match tokio::task::spawn_blocking(move || {
+                                    st_dto.record_to_dto(&rec_for_dto)
+                                })
+                                .await
+                                {
+                                    Ok(dto) => dto,
+                                    Err(_) => continue,
+                                };
+                                let payload = OtpArrivalEventDto {
+                                    item: dto,
+                                    origin_device_name,
+                                    auto_copied,
+                                    mask_by_default,
+                                };
+                                let _ = otp_handle.emit("otp-arrival", &payload);
+                                st.request_ambient_hud_sync();
                             }
-                            Ok(EngineEvent::LocalPasteCaptured(record)) => {
-                                if st.overlays.with_paste_stack(|stack| stack.is_armed()) {
-                                    let concealed = is_password_manager_record(&record);
-                                    let now = paste_stack::now_unix_ms();
-                                    let origin = st.peer_name_for(record.origin_device_id);
-                                    let (entry, meta) = paste_stack::paste_entry_from_record(
-                                        &record, origin, now, concealed,
-                                    );
-                                    let updated_dto = st.overlays.with_paste_stack(|stack| {
-                                        if matches!(
-                                            stack.enqueue_from_live_capture_with_meta(
-                                                entry, meta, now
-                                            ),
-                                            paste_stack::EnqueueOutcome::Enqueued { .. }
-                                        ) {
-                                            Some(stack.to_state_dto(now))
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                    if let Some(dto) = updated_dto {
-                                        overlay_windows::emit_paste_stack_changed(&ev_handle, &dto);
-                                        sync_ambient_hud(&ev_handle, &st);
-                                    }
-                                }
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::TeamOfferArrived(offer)) => {
-                                let dto = v5_commands::team::team_arrival_offer_to_dto(offer);
-                                let _ = ev_handle.emit(v5_commands::dtos::EVENT_TEAM_OFFER, &dto);
-                                sync_ambient_hud(&ev_handle, &st);
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::TeamReceiptUpdated(receipt)) => {
-                                let dto = v5_commands::team::team_batch_receipt_to_dto(receipt);
-                                let _ = ev_handle.emit(v5_commands::dtos::EVENT_TEAM_RECEIPT, &dto);
-                            }
-                            Ok(EngineEvent::SpacesChanged(spaces_state)) => {
-                                let dto = v5_commands::spaces::spaces_state_to_dto(spaces_state);
-                                let _ = ev_handle.emit(v5_commands::dtos::EVENT_SPACES_CHANGED, &dto);
-                                sync_ambient_hud(&ev_handle, &st);
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::TeamInboxChanged) => {
-                                let _ = ev_handle.emit("unisync://teams-changed", ());
-                                sync_ambient_hud(&ev_handle, &st);
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::TeamCirclesChanged)
-                            | Ok(EngineEvent::TeamNearbyJoinChanged) => {
-                                let _ = ev_handle.emit("unisync://teams-changed", ());
-                                sync_ambient_hud(&ev_handle, &st);
-                                mark_changed = true;
-                            }
-                            Ok(EngineEvent::ClipboardDownloadPolicyChanged)
-                            | Ok(EngineEvent::ClipboardDownloadAvailabilityChanged(_)) => {
-                                mark_changed = true;
-                            }
-                            Ok(_) => {
-                                mark_changed = true;
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(
-                                    "engine event stream lagged by {skipped}; refreshing presence from the live snapshot"
-                                );
-                                let _ = ev_handle.emit("unisync://presence-lag", skipped);
-                                refresh_tray(&ev_handle, &st).await;
-                                mark_changed = true;
-                            }
-                        }
-
-                        if mark_changed {
-                            changed_dirty = true;
-                            if changed_deadline.is_none() {
-                                changed_deadline =
-                                    Some(tokio::time::Instant::now() + CHANGED_DEBOUNCE);
+                            OtpClipboardWork::ClearExpired {
+                                item_id,
+                                fallback_codes,
+                            } => {
+                                clear_tracked_otp_clipboard(&st, item_id, fallback_codes).await;
                             }
                         }
                     }
+                });
+                lock_unpoisoned(&app_state.background_tasks).push(otp_task);
+            }
+
+            // Subscribe to engine events -> anti-lag pump, debounced UI refresh, throttled
+            // transfer progress, non-focus-stealing arrivals, and coalesced tray/HUD sync.
+            {
+                let rx = engine.subscribe();
+                let sink = TauriEventPumpSink {
+                    app: handle.clone(),
+                    state: app_state.clone(),
+                };
+                let shutting_down_for_pump = Arc::clone(&app_state.shutting_down);
+                let ev_task = tauri::async_runtime::spawn(async move {
+                    event_pump::run_engine_event_pump(
+                        rx,
+                        shutting_down_for_pump,
+                        CHANGED_DEBOUNCE,
+                        TRANSFER_PROGRESS_THROTTLE,
+                        sink,
+                    )
+                    .await;
                 });
                 lock_unpoisoned(&app_state.background_tasks).push(ev_task);
             }
@@ -6777,10 +7007,10 @@ pub fn run() {
                 .build(app)?;
 
             // Register opt-in personal remote host control delegate (PRO-86) using strictly
-            // non-engine handles; tray refreshes are coalesced asynchronously via Notify so
-            // remote toggles refresh label/tooltip/checkmark without blocking on the main thread.
+            // non-engine handles; tray refreshes are coalesced asynchronously via the shared
+            // `tray_refresh_notify` task so both remote toggles and event-pump bursts refresh
+            // label/tooltip/badge/checkmarks without blocking on the main thread.
             {
-                let tray_refresh_notify = Arc::new(tokio::sync::Notify::new());
                 let notify_rx = Arc::clone(&tray_refresh_notify);
                 let tray_handle = handle.clone();
                 let weak_state = Arc::downgrade(&app_state);
@@ -6803,7 +7033,7 @@ pub fn run() {
                     &app_state.data_dir,
                     Arc::clone(&app_state.mcp_running),
                     Arc::clone(&app_state.shutting_down),
-                    tray_refresh_notify,
+                    Arc::clone(&tray_refresh_notify),
                 );
                 let adapter = remote_host::DesktopRemoteHostAdapter::new(
                     Arc::clone(&app_state.prefs),
@@ -6853,20 +7083,18 @@ pub fn run() {
                     .app_handle()
                     .try_state::<Arc<AppState>>()
                     .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
-                let persistent_label = matches!(
-                    window.label(),
-                    overlay_windows::MAIN_WINDOW_LABEL | overlay_windows::QUICK_OVERLAY_LABEL
-                );
-                if !shutting_down && persistent_label {
+                if event_pump::should_prevent_window_close(window.label(), shutting_down) {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
             WindowEvent::Focused(true) => {
-                let app = window.app_handle();
-                if let Some(state) = app.try_state::<Arc<AppState>>() {
-                    if state.pending_ui_refresh.swap(false, Ordering::AcqRel) {
-                        let _ = app.emit("unisync://changed", ());
+                if event_pump::should_consume_pending_ui_refresh_on_focus(window.label()) {
+                    let app = window.app_handle();
+                    if let Some(state) = app.try_state::<Arc<AppState>>() {
+                        if state.pending_ui_refresh.swap(false, Ordering::AcqRel) {
+                            let _ = app.emit("unisync://changed", ());
+                        }
                     }
                 }
             }
@@ -7031,15 +7259,38 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error building UniSync desktop")
         .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                let shutting_down = app
+                    .try_state::<Arc<AppState>>()
+                    .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
+                if event_pump::should_prevent_exit_request(code, shutting_down) {
+                    api.prevent_exit();
+                }
+            }
             tauri::RunEvent::Exit => {
                 shutdown_app_services(app);
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } => {
-                show_standard_window(app, false, None);
+                let (main_visible, main_minimized) = app
+                    .get_webview_window(overlay_windows::MAIN_WINDOW_LABEL)
+                    .map(|w| {
+                        (
+                            w.is_visible().unwrap_or(false),
+                            w.is_minimized().unwrap_or(false),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if event_pump::should_show_main_on_macos_reopen(
+                    has_visible_windows,
+                    main_visible,
+                    main_minimized,
+                ) {
+                    show_standard_window(app, false, None);
+                }
             }
             _ => {}
         });

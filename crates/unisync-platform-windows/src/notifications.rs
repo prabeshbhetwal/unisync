@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
@@ -38,8 +38,12 @@ const WINDOWS_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
 const TICKS_PER_MS: i64 = 10_000;
 #[cfg(any(windows, test))]
 const MAX_SEEN_NOTIFICATION_IDS: usize = 512;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+#[cfg(any(windows, test))]
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(15);
+#[cfg(any(windows, test))]
+const RECONNECT_ERROR_THRESHOLD: u32 = 3;
 
 /// Access state of Windows `UserNotificationListener`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +191,10 @@ struct SeenNotificationIds {
 
 #[cfg(any(windows, test))]
 impl SeenNotificationIds {
+    fn contains(&self, id: u32) -> bool {
+        self.set.contains(&id)
+    }
+
     fn insert(&mut self, id: u32) -> bool {
         if !self.set.insert(id) {
             return false;
@@ -199,6 +207,95 @@ impl SeenNotificationIds {
         }
         true
     }
+}
+
+/// Returns `true` for WinRT / RPC disconnect HRESULTs indicating that `WpnUserService` or
+/// Explorer restarted and the cached `UserNotificationListener` proxy must be re-acquired.
+#[cfg(any(windows, test))]
+fn is_reconnectable_winrt_hresult(code: u32) -> bool {
+    matches!(
+        code,
+        0x8001_0108 // RPC_E_DISCONNECTED
+            | 0x8007_06BA // RPC_S_SERVER_UNAVAILABLE
+            | 0x8007_06BE // RPC_S_CALL_FAILED
+            | 0x8007_06BF // RPC_S_CALL_FAILED_DNE
+            | 0x8007_0490 // ERROR_NOT_FOUND / stale COM channel
+    )
+}
+
+/// Pure-Rust health & reconnect state machine for the Windows notification listener loop.
+///
+/// Tracks consecutive WinRT/RPC errors and computes bounded interruptible polling/backoff
+/// intervals so transient `WpnUserService` restarts never silently wedge OTP capture.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Default)]
+struct NotificationListenerHealth {
+    consecutive_errors: u32,
+    reconnect_needed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl NotificationListenerHealth {
+    fn record_success(&mut self) {
+        self.consecutive_errors = 0;
+        self.reconnect_needed = false;
+    }
+
+    /// Records a WinRT failure HRESULT and returns `true` when the listener proxy should be
+    /// re-acquired and its `NotificationChanged` event handler re-subscribed.
+    fn record_error(&mut self, hresult: u32) -> bool {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        if is_reconnectable_winrt_hresult(hresult)
+            || self.consecutive_errors >= RECONNECT_ERROR_THRESHOLD
+        {
+            self.reconnect_needed = true;
+        }
+        self.reconnect_needed
+    }
+
+    fn needs_reconnect(&self) -> bool {
+        self.reconnect_needed
+    }
+
+    fn next_poll_interval(&self) -> Duration {
+        if self.consecutive_errors == 0 {
+            return FALLBACK_POLL_INTERVAL;
+        }
+        let shift = self.consecutive_errors.saturating_sub(1).min(4);
+        let scaled_ms = (FALLBACK_POLL_INTERVAL.as_millis() as u64).saturating_mul(1u64 << shift);
+        Duration::from_millis(scaled_ms.min(MAX_RECONNECT_BACKOFF.as_millis() as u64))
+    }
+}
+
+/// Pure delivery decision helper enforcing the critical invariant that a notification ID is ONLY
+/// recorded in [`SeenNotificationIds`] AFTER fetching the notification succeeded.
+///
+/// If WinRT transiently fails `GetNotification(id)` (e.g. while `WpnUserService` is still
+/// committing a newly arrived toast), leaving `id` unseen ensures the next fallback sweep retries
+/// and delivers the OTP instead of permanently dropping it.
+#[cfg(any(windows, test))]
+fn process_notification_fetch<F>(
+    seen: &mut SeenNotificationIds,
+    id: u32,
+    fetch: impl FnOnce(u32) -> Result<Option<RawWindowsNotification>, u32>,
+    on_input: &mut F,
+) -> Result<bool, u32>
+where
+    F: FnMut(OtpCaptureInput),
+{
+    if seen.contains(id) {
+        return Ok(false);
+    }
+    let raw = fetch(id)?;
+    // Mark as seen ONLY after WinRT returned a definitive result (never on transient fetch Err).
+    seen.insert(id);
+    if let Some(raw) = raw {
+        if let Some(input) = map_notification_to_otp_input(&raw) {
+            on_input(input);
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]
@@ -495,6 +592,56 @@ impl Drop for WindowsNotificationWatcher {
 }
 
 #[cfg(windows)]
+fn invoke_callback_safely(
+    callback: &Arc<dyn Fn(OtpCaptureInput) + Send + Sync>,
+    input: OtpCaptureInput,
+) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(input))).is_err() {
+        warn!("WindowsNotificationWatcher callback panicked; keeping watcher alive");
+    }
+}
+
+#[cfg(windows)]
+fn attach_listener_event(
+    listener: &UserNotificationListener,
+    event_tx: &mpsc::Sender<WatcherSignal>,
+) -> Option<i64> {
+    let handler_tx = event_tx.clone();
+    let handler = TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(
+        move |_sender, args| {
+            if let Some(args) = args.as_ref() {
+                if let Ok(UserNotificationChangedKind::Added) = args.ChangeKind() {
+                    if let Ok(id) = args.UserNotificationId() {
+                        let _ = handler_tx.send(WatcherSignal::NotificationAdded(id));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    match listener.NotificationChanged(&handler) {
+        Ok(token) => Some(token),
+        Err(err) => {
+            warn!("WinRT NotificationChanged event subscription unavailable ({err}); using polling fallback");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reconnect_notification_listener(
+    event_tx: &mpsc::Sender<WatcherSignal>,
+) -> Result<(UserNotificationListener, Option<i64>), u32> {
+    let listener = UserNotificationListener::Current().map_err(|e| e.code().0 as u32)?;
+    let status = listener.GetAccessStatus().map_err(|e| e.code().0 as u32)?;
+    if status != UserNotificationListenerAccessStatus::Allowed {
+        return Err(0x8007_0005); // E_ACCESSDENIED
+    }
+    let token = attach_listener_event(&listener, event_tx);
+    Ok((listener, token))
+}
+
+#[cfg(windows)]
 fn run_notification_watcher_thread(
     stop_flag: Arc<AtomicBool>,
     event_tx: mpsc::Sender<WatcherSignal>,
@@ -503,7 +650,7 @@ fn run_notification_watcher_thread(
     callback: Arc<dyn Fn(OtpCaptureInput) + Send + Sync>,
 ) {
     let _guard = WinRtGuard::init_mta();
-    let listener = match UserNotificationListener::Current() {
+    let mut listener = match UserNotificationListener::Current() {
         Ok(l) => l,
         Err(err) => {
             let _ = init_tx.send(format_winrt_unavailable(&err));
@@ -538,69 +685,119 @@ fn run_notification_watcher_thread(
         }
     }
 
-    let handler_tx = event_tx.clone();
-    let handler = TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(
-        move |_sender, args| {
-            if let Some(args) = args.as_ref() {
-                if let Ok(UserNotificationChangedKind::Added) = args.ChangeKind() {
-                    if let Ok(id) = args.UserNotificationId() {
-                        let _ = handler_tx.send(WatcherSignal::NotificationAdded(id));
-                    }
-                }
-            }
-            Ok(())
-        },
-    );
-
-    let event_token = match listener.NotificationChanged(&handler) {
-        Ok(token) => Some(token),
-        Err(err) => {
-            warn!("WinRT NotificationChanged event subscription unavailable ({err}); using polling fallback");
-            None
-        }
-    };
+    let mut event_token = attach_listener_event(&listener, &event_tx);
+    let mut health = NotificationListenerHealth::default();
 
     let _ = init_tx.send(access);
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        match wake_rx.recv_timeout(FALLBACK_POLL_INTERVAL) {
+    while !stop_flag.load(Ordering::Acquire) {
+        if health.needs_reconnect() {
+            if let Some(old_token) = event_token.take() {
+                let _ = listener.RemoveNotificationChanged(old_token);
+            }
+            match reconnect_notification_listener(&event_tx) {
+                Ok((new_listener, new_token)) => {
+                    listener = new_listener;
+                    event_token = new_token;
+                    health.record_success();
+                    info!(
+                        push_subscribed = event_token.is_some(),
+                        "reconnected WinRT UserNotificationListener"
+                    );
+                }
+                Err(code) => {
+                    let _ = health.record_error(code);
+                    debug!(
+                        hresult = format_args!("0x{code:08X}"),
+                        backoff_ms = health.next_poll_interval().as_millis() as u64,
+                        "WinRT UserNotificationListener reconnect failed; will retry"
+                    );
+                }
+            }
+        }
+
+        let poll_timeout = health.next_poll_interval();
+        match wake_rx.recv_timeout(poll_timeout) {
             Ok(WatcherSignal::Stop) => break,
             Ok(WatcherSignal::NotificationAdded(id)) => {
-                if seen.insert(id) {
-                    if let Ok(notif) = listener.GetNotification(id) {
-                        if let Some(raw) = extract_raw_notification(&notif) {
-                            if let Some(input) = map_notification_to_otp_input(&raw) {
-                                callback(input);
-                            }
-                        }
+                if seen.contains(id) {
+                    continue;
+                }
+                let mut dispatch = |input: OtpCaptureInput| invoke_callback_safely(&callback, input);
+                match process_notification_fetch(
+                    &mut seen,
+                    id,
+                    |notif_id| {
+                        let notif = listener
+                            .GetNotification(notif_id)
+                            .map_err(|e| e.code().0 as u32)?;
+                        Ok(extract_raw_notification(&notif))
+                    },
+                    &mut dispatch,
+                ) {
+                    Ok(_) => health.record_success(),
+                    Err(code) => {
+                        let reconnect = health.record_error(code);
+                        debug!(
+                            notification_id = id,
+                            hresult = format_args!("0x{code:08X}"),
+                            reconnect,
+                            "transient GetNotification failure; keeping ID unseen for sweep retry"
+                        );
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Safety-net sweep for newly added toast IDs in case WinRT coalesced an event.
-                if let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) {
-                    if let Ok(list) = op.join() {
-                        if let Ok(count) = list.Size() {
-                            for i in 0..count {
-                                if stop_flag.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let Ok(notif) = list.GetAt(i) else {
-                                    continue;
-                                };
-                                let Ok(id) = notif.Id() else {
-                                    continue;
-                                };
-                                if !seen.insert(id) {
-                                    continue;
-                                }
-                                if let Some(raw) = extract_raw_notification(&notif) {
-                                    if let Some(input) = map_notification_to_otp_input(&raw) {
-                                        callback(input);
-                                    }
-                                }
+                // Safety-net sweep for newly added toast IDs in case WinRT coalesced an event
+                // or a prior push GetNotification(id) transiently failed.
+                let sweep_res: Result<(), u32> = (|| {
+                    let op = listener
+                        .GetNotificationsAsync(NotificationKinds::Toast)
+                        .map_err(|e| e.code().0 as u32)?;
+                    let list = op.join().map_err(|e| e.code().0 as u32)?;
+                    let count = list.Size().map_err(|e| e.code().0 as u32)?;
+                    for i in 0..count {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(notif) = list.GetAt(i) else {
+                            continue;
+                        };
+                        let Ok(id) = notif.Id() else {
+                            continue;
+                        };
+                        if seen.contains(id) {
+                            continue;
+                        }
+                        seen.insert(id);
+                        if let Some(raw) = extract_raw_notification(&notif) {
+                            if let Some(input) = map_notification_to_otp_input(&raw) {
+                                invoke_callback_safely(&callback, input);
                             }
                         }
+                    }
+                    Ok(())
+                })();
+
+                match sweep_res {
+                    Ok(()) => {
+                        health.record_success();
+                        // If push subscription wasn't available initially, opportunistically re-attach.
+                        if event_token.is_none() {
+                            event_token = attach_listener_event(&listener, &event_tx);
+                            if event_token.is_some() {
+                                info!("re-attached WinRT NotificationChanged event subscription");
+                            }
+                        }
+                    }
+                    Err(code) => {
+                        let reconnect = health.record_error(code);
+                        debug!(
+                            hresult = format_args!("0x{code:08X}"),
+                            consecutive_errors = health.consecutive_errors,
+                            reconnect,
+                            "WinRT notification sweep failed"
+                        );
                     }
                 }
             }
@@ -608,9 +805,11 @@ fn run_notification_watcher_thread(
         }
     }
 
-    if let Some(token) = event_token {
+    if let Some(token) = event_token.take() {
         let _ = listener.RemoveNotificationChanged(token);
     }
+    // Explicitly release WinRT listener proxy BEFORE `_guard` drops and calls `RoUninitialize()`.
+    drop(listener);
 }
 
 #[cfg(test)]
@@ -716,5 +915,90 @@ mod tests {
                 | NotificationAccessStatus::Unspecified
                 | NotificationAccessStatus::Unavailable
         ));
+    }
+
+    #[test]
+    fn transient_notification_fetch_failure_keeps_id_unseen_until_retry_succeeds() {
+        let mut seen = SeenNotificationIds::default();
+        let mut delivered = Vec::new();
+
+        // Attempt 1: transient WinRT GetNotification failure must NOT mark id=99 as seen!
+        let err = process_notification_fetch(
+            &mut seen,
+            99,
+            |_| Err(0x8000_4005),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(err, Err(0x8000_4005));
+        assert!(!seen.contains(99));
+        assert!(delivered.is_empty());
+
+        // Attempt 2: sweep/retry succeeds -> delivers OTP AND marks id=99 as seen.
+        let ok = process_notification_fetch(
+            &mut seen,
+            99,
+            |id| {
+                Ok(Some(RawWindowsNotification {
+                    notification_id: id,
+                    app_id: Some("Microsoft.YourPhone_8wekyb3d8bbwe!App".into()),
+                    app_name: Some("Phone Link".into()),
+                    text_lines: vec![
+                        "GitHub".into(),
+                        "Your verification code is 654321".into(),
+                    ],
+                    created_at_ms: 1_735_000_030_000,
+                }))
+            },
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(ok, Ok(true));
+        assert!(seen.contains(99));
+        assert_eq!(delivered.len(), 1);
+
+        // Attempt 3: duplicate sweep for id=99 is skipped without re-querying WinRT or re-delivering.
+        let dup = process_notification_fetch(
+            &mut seen,
+            99,
+            |_| panic!("already-seen notification ID must not re-query WinRT"),
+            &mut |input| delivered.push(input),
+        );
+        assert_eq!(dup, Ok(false));
+        assert_eq!(delivered.len(), 1);
+    }
+
+    #[test]
+    fn notification_listener_health_triggers_reconnect_and_bounds_backoff() {
+        let mut health = NotificationListenerHealth::default();
+        assert!(!health.needs_reconnect());
+        assert_eq!(health.next_poll_interval(), FALLBACK_POLL_INTERVAL);
+
+        // Ordinary transient error does not immediately reconnect until threshold is reached.
+        assert!(!health.record_error(0x8000_4005));
+        assert_eq!(health.next_poll_interval(), Duration::from_millis(1500));
+        assert!(!health.record_error(0x8000_4005));
+        assert_eq!(health.next_poll_interval(), Duration::from_millis(3000));
+        assert!(health.record_error(0x8000_4005));
+        assert_eq!(health.next_poll_interval(), Duration::from_millis(6000));
+
+        // Repeated failures cap strictly at MAX_RECONNECT_BACKOFF.
+        for _ in 0..10 {
+            assert!(health.record_error(0x8000_4005));
+        }
+        assert_eq!(health.next_poll_interval(), MAX_RECONNECT_BACKOFF);
+
+        // Recovery resets consecutive errors and polling interval.
+        health.record_success();
+        assert!(!health.needs_reconnect());
+        assert_eq!(health.next_poll_interval(), FALLBACK_POLL_INTERVAL);
+
+        // RPC disconnect HRESULTs (e.g. WpnUserService restart) trigger immediate reconnect.
+        for rpc_code in [0x8001_0108, 0x8007_06BA, 0x8007_06BE, 0x8007_06BF] {
+            let mut h = NotificationListenerHealth::default();
+            assert!(
+                h.record_error(rpc_code),
+                "expected immediate reconnect for HRESULT 0x{rpc_code:08X}"
+            );
+            assert!(h.needs_reconnect());
+        }
     }
 }

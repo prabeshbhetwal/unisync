@@ -113,6 +113,26 @@ fn owner_slot() -> &'static Mutex<Option<Arc<X11OwnerHandle>>> {
     X11_OWNER.get_or_init(|| Mutex::new(None))
 }
 
+fn invalidate_owner_if_matching(owner_window: Window) {
+    let mut slot = lock_unpoisoned(owner_slot());
+    if slot
+        .as_ref()
+        .is_some_and(|h| h.shared.owner_window == owner_window)
+    {
+        *slot = None;
+    }
+}
+
+struct OwnerSlotGuard {
+    owner_window: Window,
+}
+
+impl Drop for OwnerSlotGuard {
+    fn drop(&mut self) {
+        invalidate_owner_if_matching(self.owner_window);
+    }
+}
+
 fn current_display_key() -> String {
     std::env::var("DISPLAY").unwrap_or_default()
 }
@@ -262,6 +282,9 @@ fn run_x11_owner_loop(
     shared: Arc<OwnerThreadShared>,
     display_key: &str,
 ) {
+    let _slot_guard = OwnerSlotGuard {
+        owner_window: shared.owner_window,
+    };
     let mut atom_cache: HashMap<String, Atom> = HashMap::new();
     let mut current: Option<ServedPayload> = None;
     let mut incr_transfers: HashMap<(Window, Atom), ActiveIncrTransfer> = HashMap::new();
@@ -276,13 +299,6 @@ fn run_x11_owner_loop(
                 Ok(ev) => ev,
                 Err(err) => {
                     warn!(display = display_key, "X11 selection owner disconnected: {err}");
-                    let mut slot = lock_unpoisoned(owner_slot());
-                    if slot
-                        .as_ref()
-                        .is_some_and(|h| h.shared.owner_window == shared.owner_window)
-                    {
-                        *slot = None;
-                    }
                     break;
                 }
             }
@@ -681,16 +697,23 @@ pub fn write_x11_targets(
     };
     if let Err(err) = wake_res {
         // Invalidate stale owner handle so the next attempt reconnects cleanly.
-        let mut slot = lock_unpoisoned(owner_slot());
-        *slot = None;
+        invalidate_owner_if_matching(handle.shared.owner_window);
         return Err(LinuxPlatformError::BackendUnavailable(format!(
             "failed waking X11 selection owner: {err}"
         )));
     }
 
-    ack_rx
-        .recv_timeout(OWNER_ACK_TIMEOUT)
-        .map_err(|_| LinuxPlatformError::BackendUnavailable("timed out waiting for X11 clipboard ownership".into()))?
+    match ack_rx.recv_timeout(OWNER_ACK_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => {
+            // Owner thread disconnected or wedged: invalidate cached handle so the next
+            // write opens a clean X11 selection-owner connection instead of timing out forever.
+            invalidate_owner_if_matching(handle.shared.owner_window);
+            Err(LinuxPlatformError::BackendUnavailable(
+                "timed out waiting for X11 clipboard ownership".into(),
+            ))
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
