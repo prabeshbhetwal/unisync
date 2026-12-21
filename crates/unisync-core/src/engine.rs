@@ -27,7 +27,9 @@ use crate::network::{
     IncomingConnection, MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT,
     QUIC_ERR_UNTRUSTED_PERSONAL_PEER, UNISYNC_PAIR_ALPN,
 };
-use crate::otp::{extract_otp, is_clean_single_token_otp, OtpCaptureInput, OtpConfig};
+use crate::otp::{
+    extract_otp, is_clean_single_token_otp, validate_otp_regex, OtpCaptureInput, OtpConfig,
+};
 use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle};
 use crate::pairing::{
     generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
@@ -285,6 +287,117 @@ impl EngineEvent {
     }
 }
 
+/// Event yielded by [`ReliableEventStream`], guaranteeing lossless urgent delivery alongside
+/// the high-capacity broadcast stream.
+#[derive(Debug, Clone)]
+pub enum ReliableEngineEvent {
+    /// A live [`EngineEvent`]. Urgent events (`EngineEvent::is_urgent() == true`) are delivered
+    /// exclusively from the lossless urgent lane (zero drops, zero duplicates) even if a high-rate
+    /// background burst overflows the main broadcast ring.
+    Event(Box<EngineEvent>),
+    /// The non-urgent broadcast ring overflowed by `skipped` events. Urgent arrivals were NOT
+    /// dropped; consumers should reconcile non-urgent snapshot state (e.g. discovery/history).
+    NonUrgentLagged { skipped: u64 },
+}
+
+/// Error returned by [`ReliableEventStream::try_recv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReliableTryRecvError {
+    Empty,
+    Closed,
+}
+
+/// Overflow-safe production event stream pairing `UniSyncEngine`'s broadcast channel with its
+/// lossless urgent arrival lane (`OtpReceived`, `TeamOfferArrived`, `RemotePasteReceived`,
+/// `FileTransferUpdated(Offered | terminal)`, `PairingCompleted`, `CircleUpdated`, `PeerConnected`,
+/// `PeerDisconnected`, `TeamInboxChanged`, `TeamCirclesChanged`, etc.).
+///
+/// Urgent events are strictly prioritized ahead of non-urgent events, delivered exactly once
+/// (filtered out on the broadcast branch), and NEVER lost to `RecvError::Lagged`.
+pub struct ReliableEventStream {
+    broadcast_rx: broadcast::Receiver<EngineEvent>,
+    urgent_rx: tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
+    broadcast_closed: bool,
+    urgent_closed: bool,
+}
+
+impl ReliableEventStream {
+    /// Receives the next event, strictly prioritizing lossless urgent arrivals ahead of
+    /// non-urgent broadcast traffic. Returns `None` once the engine event bus has closed and all
+    /// queued urgent events have been drained.
+    pub async fn recv(&mut self) -> Option<ReliableEngineEvent> {
+        loop {
+            if !self.urgent_closed {
+                match self.urgent_rx.try_recv() {
+                    Ok(ev) => return Some(ReliableEngineEvent::Event(Box::new(ev))),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        self.urgent_closed = true;
+                    }
+                }
+            }
+            if self.urgent_closed && self.broadcast_closed {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                res = self.urgent_rx.recv(), if !self.urgent_closed => {
+                    match res {
+                        Some(ev) => return Some(ReliableEngineEvent::Event(Box::new(ev))),
+                        None => self.urgent_closed = true,
+                    }
+                }
+                res = self.broadcast_rx.recv(), if !self.broadcast_closed => {
+                    match res {
+                        Ok(ev) if ev.is_urgent() => continue,
+                        Ok(ev) => return Some(ReliableEngineEvent::Event(Box::new(ev))),
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            return Some(ReliableEngineEvent::NonUrgentLagged { skipped });
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.broadcast_closed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking variant of [`Self::recv`], draining urgent arrivals first.
+    pub fn try_recv(&mut self) -> Result<ReliableEngineEvent, ReliableTryRecvError> {
+        loop {
+            if !self.urgent_closed {
+                match self.urgent_rx.try_recv() {
+                    Ok(ev) => return Ok(ReliableEngineEvent::Event(Box::new(ev))),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        self.urgent_closed = true;
+                    }
+                }
+            }
+            if !self.broadcast_closed {
+                match self.broadcast_rx.try_recv() {
+                    Ok(ev) if ev.is_urgent() => continue,
+                    Ok(ev) => return Ok(ReliableEngineEvent::Event(Box::new(ev))),
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        return Ok(ReliableEngineEvent::NonUrgentLagged { skipped });
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => {
+                        return Err(ReliableTryRecvError::Empty);
+                    }
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        self.broadcast_closed = true;
+                    }
+                }
+            }
+            if self.urgent_closed && self.broadcast_closed {
+                return Err(ReliableTryRecvError::Closed);
+            }
+            return Err(ReliableTryRecvError::Empty);
+        }
+    }
+}
+
 /// Dual-lane event bus pairing a high-capacity broadcast channel for all subscribers with a
 /// lossless unbounded urgent-arrival lane so OTPs, Team offers, Direct File offers, and live
 /// Personal Clips can NEVER be lost to `RecvError::Lagged` under heavy background bursts.
@@ -312,6 +425,21 @@ impl EngineEventBus {
         subs.retain(|s| !s.is_closed());
         subs.push(tx);
         rx
+    }
+
+    fn subscribe_reliable(&self) -> ReliableEventStream {
+        let (tx, urgent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut subs = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|s| !s.is_closed());
+        subs.push(tx);
+        let broadcast_rx = self.broadcast.subscribe();
+        drop(subs);
+        ReliableEventStream {
+            broadcast_rx,
+            urgent_rx,
+            broadcast_closed: false,
+            urgent_closed: false,
+        }
     }
 
     fn send(&self, event: EngineEvent) -> usize {
@@ -1006,6 +1134,14 @@ impl UniSyncEngine {
     /// Circle, and Peer lifecycle events even if a high-volume burst overflows the main broadcast ring.
     pub fn subscribe_urgent(&self) -> tokio::sync::mpsc::UnboundedReceiver<EngineEvent> {
         self.events.subscribe_urgent()
+    }
+
+    /// Subscribes to an overflow-safe production [`ReliableEventStream`] combining the main
+    /// broadcast channel with the lossless urgent arrival lane. Urgent arrivals are prioritized,
+    /// delivered exactly once, and never dropped on broadcast ring overflow, while non-urgent lag
+    /// is surfaced explicitly as [`ReliableEngineEvent::NonUrgentLagged`] for snapshot recovery.
+    pub fn subscribe_reliable(&self) -> ReliableEventStream {
+        self.events.subscribe_reliable()
     }
 
     pub fn storage(&self) -> &Storage {
@@ -1778,7 +1914,24 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_text_inner(plain_text, html, rtf, probe, false)
+        self.capture_text_inner(plain_text, html, rtf, probe, false, None)
+            .await
+    }
+
+    /// Captures a local text/URL/HTML/RTF/Color clipboard event directly into `target_space`
+    /// atomically BEFORE persistence, browser relay keying, and live peer fanout so Work-routed
+    /// clips are never transiently published or fanned out as Personal.
+    ///
+    /// When Work-Safe focus lock is active, `SpaceId::Work` still takes Tier 1 precedence.
+    pub async fn capture_local_text_in_space(
+        self: &Arc<Self>,
+        plain_text: String,
+        html: Option<String>,
+        rtf: Option<Vec<u8>>,
+        probe: &ClipboardProbe,
+        target_space: unisync_protocol::SpaceId,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_text_inner(plain_text, html, rtf, probe, false, Some(target_space))
             .await
     }
 
@@ -1792,7 +1945,7 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_text_inner(plain_text, html, rtf, probe, true)
+        self.capture_text_inner(plain_text, html, rtf, probe, true, None)
             .await
     }
 
@@ -1803,6 +1956,7 @@ impl UniSyncEngine {
         rtf: Option<Vec<u8>>,
         probe: &ClipboardProbe,
         manual: bool,
+        explicit_space: Option<unisync_protocol::SpaceId>,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) {
@@ -2052,7 +2206,9 @@ impl UniSyncEngine {
             otp_info: detected_otp_info,
         };
 
-        let saved_opt = self.commit_and_broadcast_local(rec, &[], decision).await?;
+        let saved_opt = self
+            .commit_and_broadcast_local(rec, &[], decision, explicit_space)
+            .await?;
         // Opt-in async URL <title> preview fetch (disabled by default for privacy)
         if let Some(ref saved) = saved_opt {
             if saved.primary_type == PasteType::Url
@@ -2202,7 +2358,8 @@ impl UniSyncEngine {
             otp_info: None,
         };
 
-        self.commit_and_broadcast_local(rec, &[], decision).await
+        self.commit_and_broadcast_local(rec, &[], decision, None)
+            .await
     }
 
     /// Registers a directory used to stage materialized remote clipboard files so paths inside
@@ -2533,8 +2690,14 @@ impl UniSyncEngine {
                 _ => None,
             });
         }
-        self.commit_and_broadcast_local_with_index(rec, &bundle.local_refs, &extra, decision)
-            .await
+        self.commit_and_broadcast_local_with_index(
+            rec,
+            &bundle.local_refs,
+            &extra,
+            decision,
+            None,
+        )
+        .await
     }
 
     async fn commit_and_broadcast_local(
@@ -2542,12 +2705,14 @@ impl UniSyncEngine {
         rec: PasteRecord,
         local_refs: &[(usize, PathBuf)],
         decision: CaptureDecision,
+        explicit_space: Option<unisync_protocol::SpaceId>,
     ) -> Result<Option<PasteRecord>, EngineError> {
         self.commit_and_broadcast_local_with_index(
             rec,
             local_refs,
             &crate::storage::PasteSideIndex::default(),
             decision,
+            explicit_space,
         )
         .await
     }
@@ -2558,6 +2723,7 @@ impl UniSyncEngine {
         local_refs: &[(usize, PathBuf)],
         extra: &crate::storage::PasteSideIndex<'_>,
         decision: CaptureDecision,
+        explicit_space: Option<unisync_protocol::SpaceId>,
     ) -> Result<Option<PasteRecord>, EngineError> {
         if self
             .materialized_clipboard
@@ -2577,7 +2743,17 @@ impl UniSyncEngine {
             CaptureDecision::CaptureSkippingApplePeers => SharingScope::NonApple,
             CaptureDecision::CaptureLocalOnly | CaptureDecision::Ignore { .. } => SharingScope::Local,
         };
-        let resolved_space = self.resolve_space_for_capture(&rec).space;
+        let resolved_space = match explicit_space {
+            Some(space) => {
+                let st = self.spaces_runtime.state.read().expect("spaces lock");
+                if st.enabled && st.work_safe {
+                    unisync_protocol::SpaceId::Work
+                } else {
+                    space
+                }
+            }
+            None => self.resolve_space_for_capture(&rec).space,
+        };
         let peers = self
             .live_replica_recipients_for_space(scope, resolved_space, None)
             .await;
@@ -2850,8 +3026,27 @@ impl UniSyncEngine {
         self.otp_config.read().expect("otp cfg lock").clone()
     }
 
-    /// Sanitizes and atomically persists the OTP engine configuration to `<data_dir>/otp_config.json`.
+    /// Validates every custom regex rule, sanitizes bounds, and atomically persists the OTP
+    /// engine configuration to `<data_dir>/otp_config.json`.
     pub fn set_otp_config(&self, config: OtpConfig) -> Result<OtpConfig, EngineError> {
+        for (idx, rule) in config.custom_rules.iter().enumerate() {
+            if let Err(err) = validate_otp_regex(&rule.pattern) {
+                let label = if !rule.name.trim().is_empty() {
+                    rule.name.trim().to_string()
+                } else if !rule.id.trim().is_empty() {
+                    rule.id.trim().to_string()
+                } else {
+                    format!("#{}", idx + 1)
+                };
+                return Err(EngineError::State(format!(
+                    "invalid custom OTP rule '{label}': {err}"
+                )));
+            }
+        }
+        self.persist_otp_config(config)
+    }
+
+    fn persist_otp_config(&self, config: OtpConfig) -> Result<OtpConfig, EngineError> {
         let sanitized = config.sanitized();
         let data_dir = self.config.read().expect("cfg lock").data_dir.clone();
         save_otp_config_file(&data_dir, &sanitized)?;
@@ -3014,7 +3209,7 @@ impl UniSyncEngine {
                 if let Some(ref app_id) = existing.source_app_id {
                     cfg.add_suppressed_app(app_id);
                 }
-                let _ = self.set_otp_config(cfg);
+                let _ = self.persist_otp_config(cfg);
             }
         }
         let mutation = PasteMutation::DismissOtp {
@@ -7183,5 +7378,128 @@ mod pairing_rotation_tests {
         drop(transport);
         drop(engine);
         rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn set_otp_config_validates_custom_regex_rules_before_persisting() {
+        let dir = tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "OtpRegexNode"))
+            .await
+            .unwrap();
+
+        // 1. Seed a valid baseline config with valid Rust regex custom rules.
+        let mut valid_cfg = engine.otp_config();
+        valid_cfg.default_ttl_secs = 240;
+        valid_cfg.custom_rules = vec![
+            crate::otp::CustomOtpRule {
+                id: "case-insensitive".into(),
+                name: "Case Insensitive Code".into(),
+                pattern: r"(?i)code[:\s]+(\d{6})".into(),
+                service_hint: Some("CorpSSO".into()),
+                enabled: true,
+            },
+            crate::otp::CustomOtpRule {
+                id: "named-group".into(),
+                name: "Named Capture".into(),
+                pattern: r"(?P<otp_code>\d{6})".into(),
+                service_hint: Some("NamedSvc".into()),
+                enabled: true,
+            },
+            crate::otp::CustomOtpRule {
+                id: "dotted-named-group".into(),
+                name: "Dotted Named Capture".into(),
+                pattern: r"(?P<otp.code>\d{6})".into(),
+                service_hint: Some("DottedSvc".into()),
+                enabled: false,
+            },
+            crate::otp::CustomOtpRule {
+                id: "char-diff".into(),
+                name: "Set Difference".into(),
+                pattern: r"[a--b](\d{6})".into(),
+                service_hint: Some("DiffSvc".into()),
+                enabled: false,
+            },
+        ];
+        let saved = engine
+            .set_otp_config(valid_cfg.clone())
+            .expect("valid Rust regex custom rules must be accepted");
+        assert_eq!(saved.custom_rules.len(), 4);
+        let baseline_disk =
+            std::fs::read_to_string(dir.path().join(OTP_CONFIG_FILENAME)).unwrap();
+        assert!(baseline_disk.contains("Case Insensitive Code"));
+
+        // 2. Reject invalid Rust regexes (including disabled rules, unsupported PCRE lookahead,
+        //    invalid escape `\q`, backreference `\1`, invalid capture group names, empty/whitespace,
+        //    and size-limit overflow) WITHOUT mutating in-memory `engine.otp_config()` or persisted
+        //    `otp_config.json`.
+        let invalid_cases = [
+            ("bad-escape", r"OTP\q(\d{6})", true),
+            ("lookahead", r"(?=123)\d{6}", true),
+            ("backref", r"(\d{3})\1", true),
+            ("hyphen-group", r"(?P<otp-code>\d{6})", true),
+            ("leading-dot-group", r"(?P<.otp>\d{6})", true),
+            ("empty", "", true),
+            ("whitespace", "   \t ", true),
+            ("unclosed-disabled", "[unclosed", false),
+            ("size-limit", r"a{1000000}", true),
+        ];
+        for (rule_name, bad_pattern, enabled) in invalid_cases {
+            let mut bad_cfg = saved.clone();
+            bad_cfg.default_ttl_secs = 999; // sentinel change that MUST NOT persist
+            bad_cfg.custom_rules.push(crate::otp::CustomOtpRule {
+                id: rule_name.into(),
+                name: rule_name.into(),
+                pattern: bad_pattern.into(),
+                service_hint: None,
+                enabled,
+            });
+            let err = engine
+                .set_otp_config(bad_cfg)
+                .expect_err(&format!("must reject invalid regex {rule_name}: {bad_pattern}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(rule_name),
+                "error should identify failing rule '{rule_name}', got: {msg}"
+            );
+            assert_eq!(
+                engine.otp_config(),
+                saved,
+                "in-memory OTP config must stay unchanged after rejecting {rule_name}"
+            );
+            let disk_after =
+                std::fs::read_to_string(dir.path().join(OTP_CONFIG_FILENAME)).unwrap();
+            assert_eq!(
+                disk_after, baseline_disk,
+                "otp_config.json must stay unchanged after rejecting {rule_name}"
+            );
+        }
+
+        // 3. Valid custom rule works end-to-end in `capture_otp` and `dismiss_otp(..., true)`
+        //    still persists sender suppression cleanly alongside valid custom rules.
+        let captured = engine
+            .capture_otp(OtpCaptureInput {
+                raw_text: "CODE: 618294".into(),
+                title: None,
+                sender: Some("CorpSSO".into()),
+                app_id: None,
+                app_name: Some("Mail".into()),
+                channel: OtpChannel::Clipboard,
+                received_at_ms: now_unix_ms(),
+            })
+            .await
+            .unwrap()
+            .expect("valid custom rule extracts OTP");
+        assert_eq!(
+            captured.otp_info.as_ref().unwrap().normalized_code,
+            "618294"
+        );
+        assert!(engine.dismiss_otp(captured.id, true).await.unwrap());
+        assert!(engine
+            .otp_config()
+            .suppressed_senders
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("CorpSSO")));
+
+        engine.shutdown();
     }
 }

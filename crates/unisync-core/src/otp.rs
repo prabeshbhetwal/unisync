@@ -26,6 +26,10 @@ const MAX_OTP_INSPECT_BYTES: usize = 16 * 1024;
 const MAX_CUSTOM_RULE_PATTERN_LEN: usize = 512;
 /// Maximum number of custom OTP rules evaluated.
 const MAX_CUSTOM_RULES: usize = 64;
+/// Compiled regex size limit (bytes) shared by custom OTP rule validation and extraction.
+const CUSTOM_RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// Compiled regex DFA size limit (bytes) shared by custom OTP rule validation and extraction.
+const CUSTOM_RULE_REGEX_DFA_SIZE_LIMIT: usize = 1 << 20;
 
 fn default_otp_channel() -> OtpChannel {
     OtpChannel::Clipboard
@@ -487,20 +491,35 @@ fn is_allowlisted_sender(input: &OtpCaptureInput, config: &OtpConfig) -> bool {
     false
 }
 
+fn compile_custom_otp_regex(pattern: &str) -> Result<Regex, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("OTP regex pattern must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_CUSTOM_RULE_PATTERN_LEN {
+        return Err(format!(
+            "OTP regex pattern exceeds maximum length of {MAX_CUSTOM_RULE_PATTERN_LEN} bytes"
+        ));
+    }
+    RegexBuilder::new(trimmed)
+        .size_limit(CUSTOM_RULE_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(CUSTOM_RULE_REGEX_DFA_SIZE_LIMIT)
+        .build()
+        .map_err(|err| format!("invalid OTP regex pattern: {err}"))
+}
+
+/// Validates a custom OTP regex pattern using the exact same `regex::RegexBuilder`
+/// configuration and size/DFA limits enforced during runtime extraction.
+pub fn validate_otp_regex(pattern: &str) -> Result<(), String> {
+    compile_custom_otp_regex(pattern).map(|_| ())
+}
+
 fn match_custom_rules(text: &str, rules: &[CustomOtpRule]) -> Option<(String, Option<String>)> {
     for rule in rules.iter().take(MAX_CUSTOM_RULES) {
         if !rule.enabled {
             continue;
         }
-        let pattern = rule.pattern.trim();
-        if pattern.is_empty() || pattern.len() > MAX_CUSTOM_RULE_PATTERN_LEN {
-            continue;
-        }
-        let Ok(re) = RegexBuilder::new(pattern)
-            .size_limit(1 << 20)
-            .dfa_size_limit(1 << 20)
-            .build()
-        else {
+        let Ok(re) = compile_custom_otp_regex(&rule.pattern) else {
             continue;
         };
         if let Some(caps) = re.captures(text) {
@@ -2027,5 +2046,56 @@ mod tests {
         let res = extract_otp(&terse, &cfg).expect("allowlisted terse OTP");
         assert_eq!(res.normalized_code, "918273");
         assert!(res.otp_info.confidence >= 80);
+    }
+
+    #[test]
+    fn validate_otp_regex_matches_runtime_regex_builder_bounds_and_syntax() {
+        // Valid Rust regex syntax (empirically verified against regex 1.13.2 / regex-syntax 0.8.12):
+        // - `[a--b]` is valid character-class set difference in regex-syntax
+        // - `(?i)code[:\s]+(\d{6})` is valid inline case-insensitive flag + capture group
+        // - `(?P<otp_code>\d{6})`, `(?<otp_code>\d{6})`, and `(?P<otp.code>\d{6})` are all valid
+        //   named capture groups in regex-syntax 0.8.12 ('.' is allowed as a non-leading char)
+        let valid_patterns = [
+            r"ACME-TOKEN:([A-Z0-9]{6})",
+            r"(?i)code[:\s]+(\d{6})",
+            r"(?P<otp_code>\d{6})",
+            r"(?<otp_code>\d{6})",
+            r"(?P<otp.code>\d{6})",
+            r"[a--b](\d{6})",
+            r"  (?i)otp[:\s-]*(\d{4,8})  ",
+        ];
+        for pat in valid_patterns {
+            assert!(
+                validate_otp_regex(pat).is_ok(),
+                "expected valid Rust regex to be accepted: {pat:?} -> {:?}",
+                validate_otp_regex(pat)
+            );
+        }
+
+        // Invalid Rust regexes / unsupported PCRE features / bad group names / empty / overlong /
+        // size-limit overflow (empirically verified against regex 1.13.2 / regex-syntax 0.8.12):
+        let overlong = format!(r"(\d{{6}}){}", "a".repeat(MAX_CUSTOM_RULE_PATTERN_LEN));
+        let invalid_patterns: Vec<&str> = vec![
+            "",
+            "   \t\n  ",
+            r"OTP\q(\d{6})",
+            r"(?=123)\d{6}",
+            r"(?!000)\d{6}",
+            r"(?<=code )\d{6}",
+            r"(\d{3})\1",
+            r"(?P<otp-code>\d{6})",
+            r"(?P<.otp>\d{6})",
+            r"(?P<1otp>\d{6})",
+            "[unclosed",
+            r"(\d{6}",
+            r"a{1000000}", // exceeds 1 MiB compiled size_limit
+            &overlong,
+        ];
+        for pat in invalid_patterns {
+            assert!(
+                validate_otp_regex(pat).is_err(),
+                "expected invalid/unsupported pattern to be rejected: {pat:?}"
+            );
+        }
     }
 }

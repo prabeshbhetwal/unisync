@@ -20,11 +20,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{info, warn};
 use unisync_core::{
     classify_smart_lens, detect_entities, now_unix_ms, resolve_capture_space, CaptureContext,
-    ClipboardProbe, OtpCaptureInput, OtpConfig, ShelfSearchFilter, TeamCircleRecord,
-    TeamInboxItemRow, UniSyncEngine,
+    ClipboardProbe, EngineEvent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
+    ReliableEventStream, ShelfSearchFilter, TeamCircleRecord, TeamInboxItemRow, TransferStatus,
+    UniSyncEngine,
 };
 use unisync_presence::{
     assemble_presence, format_socket, DiagnosticsView, DiscoveredView, MemberView,
@@ -665,7 +666,7 @@ async fn dispatch_ipc(
             };
             let decision = resolve_capture_space(&capture_ctx, &rules);
             match engine
-                .capture_local_text(
+                .capture_local_text_in_space(
                     text,
                     None,
                     None,
@@ -673,25 +674,18 @@ async fn dispatch_ipc(
                         source_app_name: Some("unisync-cli".into()),
                         ..Default::default()
                     },
+                    decision.space,
                 )
                 .await
             {
                 Ok(Some(rec)) => {
-                    let current_space = engine
+                    let resolved_space = engine
                         .storage()
                         .get_item_space(rec.id)
                         .ok()
                         .flatten()
                         .map(|(s, _)| s)
-                        .unwrap_or_default();
-                    let resolved_space = if current_space != decision.space {
-                        match engine.set_clip_space(rec.id, decision.space).await {
-                            Ok(_) => decision.space,
-                            Err(e) => return err_resp(format!("failed assigning item space: {e}")),
-                        }
-                    } else {
-                        current_space
-                    };
+                        .unwrap_or(decision.space);
                     ok_json(serde_json::json!({
                         "id": rec.id.to_string(),
                         "type": format!("{:?}", rec.primary_type),
@@ -1639,9 +1633,184 @@ pub fn has_owner_endpoint(data_dir: &Path) -> bool {
 }
 
 /// Removes `<data_dir>/cli-endpoint.json` if present (ignoring NotFound).
-/// Callers must either hold the data-dir owner lock or have verified that no live owner holds it.
+/// Callers must already hold the exclusive data-dir owner lock (`instance.lock`).
 pub fn remove_owner_endpoint_file(data_dir: &Path) {
     let _ = std::fs::remove_file(endpoint_file_path(data_dir));
+}
+
+/// Acquires the exclusive `instance.lock` for `data_dir` BEFORE unlinking any stale
+/// `cli-endpoint.json`. If another live or starting process holds `instance.lock`, returns
+/// `Err(AcquireError::Busy { .. })` and leaves `cli-endpoint.json` completely untouched.
+pub fn acquire_and_cleanup_stale_owner_endpoint(
+    data_dir: &Path,
+    role: &str,
+) -> Result<unisync_presence::DataDirGuard, unisync_presence::AcquireError> {
+    let owner = unisync_presence::try_acquire_data_dir(data_dir, role)?;
+    remove_owner_endpoint_file(data_dir);
+    Ok(owner)
+}
+
+/// Live counters recorded by [`DaemonEventMonitor`] while draining `UniSyncEngine::subscribe_reliable`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DaemonEventStats {
+    pub remote_pastes_received: u64,
+    pub otps_received: u64,
+    pub team_offers_received: u64,
+    pub direct_offers_received: u64,
+    pub transfers_completed: u64,
+    pub non_urgent_lag_recoveries: u64,
+    pub non_urgent_skipped: u64,
+    pub last_reconciled_connected_peers: usize,
+    pub last_reconciled_active_otps: usize,
+    pub last_reconciled_pending_team_offers: usize,
+}
+
+/// Production background event consumer used by `unisync daemon`.
+///
+/// Consumes [`UniSyncEngine::subscribe_reliable`] so urgent OTP, Team Offer, Direct File Offer,
+/// Personal Clip, and Peer lifecycle arrivals are never dropped even if a burst overflows the
+/// non-urgent broadcast ring, and reconciles live snapshots whenever non-urgent lag occurs.
+pub struct DaemonEventMonitor {
+    stats: Arc<Mutex<DaemonEventStats>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DaemonEventMonitor {
+    /// Spawns the production daemon event monitor on a fresh [`ReliableEventStream`].
+    pub fn spawn(engine: Arc<UniSyncEngine>) -> Self {
+        let stream = engine.subscribe_reliable();
+        Self::from_stream(engine, stream)
+    }
+
+    /// Spawns the production daemon event monitor over an existing [`ReliableEventStream`].
+    pub fn from_stream(engine: Arc<UniSyncEngine>, mut stream: ReliableEventStream) -> Self {
+        let stats = Arc::new(Mutex::new(DaemonEventStats::default()));
+        let stats_task = Arc::clone(&stats);
+        let task = tokio::spawn(async move {
+            while let Some(item) = stream.recv().await {
+                match item {
+                    ReliableEngineEvent::Event(ev) => match *ev {
+                        EngineEvent::RemotePasteReceived(rec) => {
+                            stats_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remote_pastes_received += 1;
+                            info!(
+                                "REMOTE PASTE received id={} type={:?} size_bytes={}",
+                                rec.id, rec.primary_type, rec.total_size_bytes
+                            );
+                        }
+                        EngineEvent::OtpReceived {
+                            record,
+                            origin_device_name,
+                        } => {
+                            stats_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .otps_received += 1;
+                            let service = record
+                                .otp_info
+                                .as_ref()
+                                .and_then(|o| o.service_name.as_deref())
+                                .unwrap_or("unknown");
+                            info!(
+                                "URGENT OTP received id={} from={} service={}",
+                                record.id, origin_device_name, service
+                            );
+                        }
+                        EngineEvent::TeamOfferArrived(offer) => {
+                            stats_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .team_offers_received += 1;
+                            info!(
+                                "URGENT TEAM OFFER arrived dispatch_id={} circle={} items={}",
+                                offer.dispatch_id.0,
+                                offer.team_circle_id.to_hex(),
+                                offer.items.len()
+                            );
+                        }
+                        EngineEvent::FileTransferUpdated(snap) => {
+                            if snap.status == TransferStatus::Offered {
+                                stats_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .direct_offers_received += 1;
+                                info!(
+                                    "URGENT DIRECT TRANSFER OFFER id={} entries={} bytes={}",
+                                    snap.transfer_id,
+                                    snap.entries.len(),
+                                    snap.total_bytes
+                                );
+                            } else if snap.status == TransferStatus::Completed {
+                                stats_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .transfers_completed += 1;
+                                info!(
+                                    "DIRECT TRANSFER completed id={} bytes={}",
+                                    snap.transfer_id, snap.total_bytes
+                                );
+                            }
+                        }
+                        EngineEvent::PeerConnected {
+                            device_name, tier, ..
+                        } => {
+                            info!("PEER CONNECTED {} via {:?}", device_name, tier);
+                        }
+                        EngineEvent::PeerDisconnected { device_id } => {
+                            info!("PEER DISCONNECTED {}", device_id.to_hex());
+                        }
+                        EngineEvent::PeerDiscoveryChanged => {
+                            info!("peer discovery snapshot changed");
+                        }
+                        _ => {}
+                    },
+                    ReliableEngineEvent::NonUrgentLagged { skipped } => {
+                        let connected_peers = engine.connected_peers().await.len();
+                        let active_otps = engine.list_active_otps().map(|v| v.len()).unwrap_or(0);
+                        let pending_team_offers = engine.list_pending_team_offers().len();
+                        {
+                            let mut st = stats_task.lock().unwrap_or_else(|e| e.into_inner());
+                            st.non_urgent_lag_recoveries += 1;
+                            st.non_urgent_skipped = st.non_urgent_skipped.saturating_add(skipped);
+                            st.last_reconciled_connected_peers = connected_peers;
+                            st.last_reconciled_active_otps = active_otps;
+                            st.last_reconciled_pending_team_offers = pending_team_offers;
+                        }
+                        info!(
+                            "non-urgent broadcast stream lagged by {skipped}; urgent lane lossless (reconciled peers={connected_peers} active_otps={active_otps} pending_team_offers={pending_team_offers})"
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            stats,
+            task: Mutex::new(Some(task)),
+        }
+    }
+
+    /// Returns a consistent snapshot of observed urgent arrivals and lag-recovery counts.
+    pub fn stats(&self) -> DaemonEventStats {
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for DaemonEventMonitor {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 /// Reads `cli-endpoint.json` or prints why the CLI cannot reach the running owner.
@@ -2653,5 +2822,426 @@ mod tests {
 
         drop(ipc);
         engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_work_routed_copy_text_never_leaks_to_personal_peer() {
+        let dual_dir = tempfile::tempdir().unwrap();
+        let personal_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+
+        let make_cfg = |dir: &Path, name: &str| {
+            let mut cfg = EngineConfig::default_for(
+                dir.to_path_buf(),
+                name.to_string(),
+                PlatformKind::Windows,
+            );
+            cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.enable_mdns = false;
+            cfg.enable_iroh = false;
+            cfg
+        };
+
+        let dual = UniSyncEngine::start(make_cfg(dual_dir.path(), "DualHost"))
+            .await
+            .unwrap();
+        let personal_only = UniSyncEngine::start(make_cfg(personal_dir.path(), "PersonalPhone"))
+            .await
+            .unwrap();
+        let work_only = UniSyncEngine::start(make_cfg(work_dir.path(), "WorkLaptop"))
+            .await
+            .unwrap();
+
+        dual.set_spaces_enabled(true).unwrap();
+        personal_only.set_spaces_enabled(true).unwrap();
+        work_only.set_spaces_enabled(true).unwrap();
+        personal_only
+            .set_device_space_role(
+                personal_only.device_id(),
+                unisync_core::DeviceSpaceRole::Personal,
+            )
+            .await
+            .unwrap();
+        work_only
+            .set_device_space_role(work_only.device_id(), unisync_core::DeviceSpaceRole::Work)
+            .await
+            .unwrap();
+
+        // Pair both PersonalOnly and WorkOnly peers to DualHost.
+        for peer in [&personal_only, &work_only] {
+            let offer = dual
+                .start_pairing_acceptor(PairingMode::Pin6, 120)
+                .unwrap();
+            peer.pair_with_pin(dual.local_quic_addr(), &offer.pin6.unwrap())
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while dual.connected_peers().await.len() < 2
+                || personal_only.connected_peers().await.is_empty()
+                || work_only.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all peers connected");
+
+        let ipc = serve_owner_ipc(dual.clone(), dual_dir.path())
+            .await
+            .unwrap();
+
+        // Observe EVERY event on `personal_only` and `dual` while Work-routed CopyText runs!
+        let mut personal_events = personal_only.subscribe_reliable();
+        let mut dual_events = dual.subscribe();
+
+        let personal_seen_ids = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let personal_seen_c = Arc::clone(&personal_seen_ids);
+        let personal_watcher = tokio::spawn(async move {
+            while let Some(item) = personal_events.recv().await {
+                if let ReliableEngineEvent::Event(ev) = item {
+                    match *ev {
+                        EngineEvent::RemotePasteReceived(r)
+                        | EngineEvent::RemoteHistoryUpdated(r) => {
+                            personal_seen_c.lock().unwrap().push(r.id);
+                        }
+                        EngineEvent::ItemMutated(m) => {
+                            personal_seen_c.lock().unwrap().push(m.item_id());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let dual_set_space_ids = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let dual_set_space_c = Arc::clone(&dual_set_space_ids);
+        let dual_watcher = tokio::spawn(async move {
+            while let Ok(ev) = dual_events.recv().await {
+                if let EngineEvent::ItemMutated(unisync_protocol::PasteMutation::SetSpace {
+                    item_id,
+                    ..
+                }) = ev
+                {
+                    dual_set_space_c.lock().unwrap().push(item_id);
+                }
+            }
+        });
+
+        // 1. Explicit space=Work, browser_profile_hint=Work, and tab_domain=linear.app
+        let work_reqs = [
+            IpcRequest::CopyText {
+                text: "CONFIDENTIAL-WORK-EXPLICIT-PAYLOAD".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Work),
+            },
+            IpcRequest::CopyText {
+                text: "CONFIDENTIAL-WORK-PROFILE-PAYLOAD".into(),
+                browser_profile_hint: Some("Work Profile".into()),
+                tab_domain: None,
+                space: None,
+            },
+            IpcRequest::CopyText {
+                text: "CONFIDENTIAL-WORK-DOMAIN-PAYLOAD".into(),
+                browser_profile_hint: None,
+                tab_domain: Some("linear.app".into()),
+                space: None,
+            },
+        ];
+
+        let mut work_ids = Vec::new();
+        for req in work_reqs {
+            let resp = transact(dual_dir.path(), req).await.unwrap();
+            assert!(resp.ok, "{resp:?}");
+            assert_eq!(resp.data["space"], "work");
+            let id = Uuid::parse_str(resp.data["id"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                dual.storage().get_item_space(id).unwrap(),
+                Some((SpaceId::Work, false))
+            );
+            work_ids.push(id);
+        }
+
+        // 2. Follow up with a Personal control clip so we prove replication to `personal_only`
+        //    is live and fully flushed past the preceding Work captures.
+        let control_resp = transact(
+            dual_dir.path(),
+            IpcRequest::CopyText {
+                text: "PERSONAL-CONTROL-MARKER".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: Some(SpaceId::Personal),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(control_resp.ok);
+        let control_id = Uuid::parse_str(control_resp.data["id"].as_str().unwrap()).unwrap();
+
+        // Wait for WorkOnly peer to receive all 3 Work clips AND PersonalOnly peer to receive control.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let work_ok = work_ids
+                    .iter()
+                    .all(|id| work_only.storage().get_item(*id).ok().flatten().is_some());
+                let personal_ok = personal_only
+                    .storage()
+                    .get_item(control_id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if work_ok && personal_ok {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("work clips must reach work_only and control clip must reach personal_only");
+
+        // Give event watcher a brief tick to settle any in-flight frames.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Assert ZERO Work clips ever leaked to PersonalOnly (neither DB nor live events)!
+        let leaked_events = personal_seen_ids.lock().unwrap().clone();
+        for id in &work_ids {
+            assert!(
+                !leaked_events.contains(id),
+                "Work-routed CopyText {id} transiently leaked into Personal peer events!"
+            );
+            assert!(
+                personal_only.storage().get_item(*id).unwrap().is_none(),
+                "Work-routed CopyText {id} must NEVER be persisted on PersonalOnly peer!"
+            );
+            assert_eq!(
+                work_only.storage().get_item_space(*id).unwrap(),
+                Some((SpaceId::Work, false))
+            );
+        }
+        // WorkOnly peer must NOT receive the Personal control clip either.
+        assert!(work_only.storage().get_item(control_id).unwrap().is_none());
+        // DualHost must NEVER have published as Personal and then mutated via SetSpace!
+        let set_space_mutations = dual_set_space_ids.lock().unwrap().clone();
+        for id in &work_ids {
+            assert!(
+                !set_space_mutations.contains(id),
+                "Work-routed CopyText {id} must be stored atomically in Work Space without post-hoc SetSpace"
+            );
+        }
+
+        personal_watcher.abort();
+        dual_watcher.abort();
+        drop(ipc);
+        dual.shutdown();
+        personal_only.shutdown();
+        work_only.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_event_monitor_recovers_all_urgent_arrivals_under_broadcast_ring_flood() {
+        let rx_dir = tempfile::tempdir().unwrap();
+        let tx_dir = tempfile::tempdir().unwrap();
+
+        let mut rx_cfg = EngineConfig::default_for(
+            rx_dir.path().to_path_buf(),
+            "DaemonRx".into(),
+            PlatformKind::Windows,
+        );
+        rx_cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        rx_cfg.enable_mdns = false;
+        rx_cfg.enable_iroh = false;
+        rx_cfg.auto_accept_file_transfers = false;
+
+        let mut tx_cfg = EngineConfig::default_for(
+            tx_dir.path().to_path_buf(),
+            "DaemonTx".into(),
+            PlatformKind::Linux,
+        );
+        tx_cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        tx_cfg.enable_mdns = false;
+        tx_cfg.enable_iroh = false;
+
+        let receiver = UniSyncEngine::start(rx_cfg).await.unwrap();
+        let sender = UniSyncEngine::start(tx_cfg).await.unwrap();
+
+        // Pair Personal Circle
+        let offer = receiver
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap();
+        sender
+            .pair_with_pin(receiver.local_quic_addr(), &offer.pin6.unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while receiver.connected_peers().await.is_empty()
+                || sender.connected_peers().await.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("peers connected");
+
+        // Pair Team Circle with manual consent so TeamOfferArrived fires
+        let team = receiver
+            .create_team_circle(unisync_core::CreateTeamCircleParams {
+                name: "DaemonFloodOps".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let team_id = team.team_circle_id;
+        receiver
+            .set_team_auto_accept_policy(team_id, unisync_protocol::TeamAutoAcceptPolicy::AskEveryTime)
+            .unwrap();
+        sender
+            .join_team_circle_room_code(
+                team_id,
+                receiver.local_quic_addr(),
+                &team.room_code.unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let direct_file = tx_dir.path().join("daemon_urgent_offer.txt");
+        std::fs::write(&direct_file, b"urgent-daemon-offer").unwrap();
+        let team_clip = sender
+            .capture_local_text(
+                "daemon-team-offer-clip".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Subscribe BEFORE urgent arrivals and intentional broadcast flood, then attach the
+        // production DaemonEventMonitor to prove it recovers 100% of urgent arrivals even after
+        // the 8,192-slot broadcast ring has overflowed (`NonUrgentLagged`).
+        let stream = receiver.subscribe_reliable();
+
+        let otp = sender
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Your DaemonBank security code is 731942".into(),
+                title: None,
+                sender: Some("DaemonBank".into()),
+                app_id: None,
+                app_name: Some("Messages".into()),
+                channel: unisync_protocol::OtpChannel::Sms,
+                received_at_ms: now_unix_ms(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let clip = sender
+            .capture_local_text(
+                "daemon-urgent-clip-after-flood".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let file_offer = sender
+            .send_files_to_peer(
+                receiver.device_id(),
+                vec![direct_file],
+                Some("daemon-flood-offer".into()),
+            )
+            .await
+            .unwrap();
+        let team_batch = sender
+            .dispatch_team_batch(unisync_core::TeamDispatchPlan {
+                team_circle_id: team_id,
+                ttl_secs: 300,
+                routes: vec![unisync_core::TeamDispatchRoute {
+                    recipient_user_id: receiver.user_identity().user_id,
+                    recipient_device_ids: vec![receiver.device_id()],
+                    item_ids: vec![team_clip.id],
+                    note: Some("daemon-flood-team".into()),
+                    overridden_secret_item_ids: Vec::new(),
+                }],
+            })
+            .await
+            .unwrap();
+        let team_dispatch = team_batch.device_receipts[0].dispatch_id;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let has_otp = receiver.storage().get_item(otp.id).unwrap().is_some();
+                let has_clip = receiver.storage().get_item(clip.id).unwrap().is_some();
+                let has_file = receiver.get_transfer(file_offer.transfer_id).is_some();
+                let has_team = receiver
+                    .list_pending_team_offers()
+                    .iter()
+                    .any(|o| o.dispatch_id == team_dispatch);
+                if has_otp && has_clip && has_file && has_team {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 4 urgent items landed on receiver");
+
+        // Flood 9,000 non-urgent `SpacesChanged` events to guarantee broadcast ring overflow
+        let rx_flood = Arc::clone(&receiver);
+        tokio::task::spawn_blocking(move || {
+            for i in 0..9_000usize {
+                rx_flood
+                    .update_spaces_preferences(Some(i % 2 == 0), None)
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Start the actual production DaemonEventMonitor on the flooded ReliableEventStream.
+        let monitor = DaemonEventMonitor::from_stream(Arc::clone(&receiver), stream);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = monitor.stats();
+                if st.otps_received >= 1
+                    && st.remote_pastes_received >= 1
+                    && st.direct_offers_received >= 1
+                    && st.team_offers_received >= 1
+                    && st.non_urgent_lag_recoveries >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("production DaemonEventMonitor must receive all urgent arrivals and reconcile on lag");
+
+        let st = monitor.stats();
+        assert_eq!(st.otps_received, 1, "OTP delivered exactly once: {st:?}");
+        assert!(
+            st.remote_pastes_received >= 1,
+            "RemotePasteReceived delivered reliably: {st:?}"
+        );
+        assert_eq!(
+            st.direct_offers_received, 1,
+            "Direct file offer delivered exactly once: {st:?}"
+        );
+        assert_eq!(
+            st.team_offers_received, 1,
+            "Team offer delivered exactly once: {st:?}"
+        );
+        assert!(
+            st.non_urgent_lag_recoveries >= 1 && st.non_urgent_skipped > 0,
+            "NonUrgentLagged recovery must fire after 9,000-event flood: {st:?}"
+        );
+        assert_eq!(st.last_reconciled_connected_peers, 1);
+        assert_eq!(st.last_reconciled_active_otps, 1);
+        assert_eq!(st.last_reconciled_pending_team_offers, 1);
+
+        drop(monitor);
+        sender.shutdown();
+        receiver.shutdown();
     }
 }

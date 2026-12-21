@@ -20,9 +20,9 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{sleep, timeout};
 use unisync_core::{
     now_unix_ms, ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe,
-    CreateTeamCircleParams, EngineConfig, EngineEvent, OtpCaptureInput, SearchFilter,
-    TeamDispatchPlan, TeamDispatchRoute, TeamDispatchStatus, TeamOfferAction, TransferStatus,
-    UniSyncEngine,
+    CreateTeamCircleParams, EngineConfig, EngineEvent, OtpCaptureInput, ReliableEngineEvent,
+    ReliableTryRecvError, SearchFilter, TeamDispatchPlan, TeamDispatchRoute, TeamDispatchStatus,
+    TeamOfferAction, TransferStatus, UniSyncEngine,
 };
 use unisync_protocol::{
     DispatchId, OtpChannel, PairingMode, PasteType, PlatformKind, TeamAutoAcceptPolicy,
@@ -1532,4 +1532,202 @@ async fn regression_team_offline_queue_auto_flushes_without_mdns_and_cancel_abor
 
     restarted_mate.shutdown();
     host.shutdown();
+}
+
+/// Regression test for Review #4 (`UniSyncEngine::subscribe_reliable()` production overflow-safe
+/// event stream): proves that under a catastrophic 9,000-event non-urgent broadcast flood:
+/// 1. ALL 4 urgent arrival classes (`OtpReceived`, `RemotePasteReceived`,
+///    `FileTransferUpdated(Offered)`, `TeamOfferArrived`) are prioritized and delivered
+///    EXACTLY ONCE (zero drops AND zero duplicates from the broadcast lane).
+/// 2. `ReliableEngineEvent::NonUrgentLagged { skipped }` is explicitly surfaced after urgent
+///    delivery so production consumers can reconcile non-urgent snapshots cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_reliable_event_stream_never_drops_or_duplicates_urgent_events_under_flood() {
+    let rx_dir = tempdir().unwrap();
+    let tx_dir = tempdir().unwrap();
+
+    let mut rx_cfg = test_config(rx_dir.path(), "ReliableRxNode", PlatformKind::Windows);
+    rx_cfg.auto_accept_file_transfers = false;
+    let receiver = UniSyncEngine::start(rx_cfg).await.unwrap();
+    let sender = UniSyncEngine::start(test_config(
+        tx_dir.path(),
+        "ReliableTxNode",
+        PlatformKind::MacOs,
+    ))
+    .await
+    .unwrap();
+    pair_and_connect(&receiver, &sender).await;
+
+    let team = receiver
+        .create_team_circle(CreateTeamCircleParams {
+            name: "ReliableFlood".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let team_id = team.team_circle_id;
+    receiver
+        .set_team_auto_accept_policy(team_id, TeamAutoAcceptPolicy::AskEveryTime)
+        .unwrap();
+    sender
+        .join_team_circle_room_code(team_id, receiver.local_quic_addr(), &team.room_code.unwrap())
+        .await
+        .unwrap();
+
+    let direct_file = tx_dir.path().join("reliable_offer.txt");
+    std::fs::write(&direct_file, b"reliable-stream-offer-payload").unwrap();
+    let team_clip = sender
+        .capture_local_text(
+            "reliable-stream-team-offer".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut reliable = receiver.subscribe_reliable();
+
+    let otp = sender
+        .capture_otp(OtpCaptureInput {
+            raw_text: "Your ReliableApp verification code is 619482".into(),
+            title: None,
+            sender: Some("ReliableApp".into()),
+            app_id: None,
+            app_name: Some("Messages".into()),
+            channel: OtpChannel::Sms,
+            received_at_ms: now_unix_ms(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let clip = sender
+        .capture_local_text(
+            "reliable-stream-urgent-clip".into(),
+            None,
+            None,
+            &ClipboardProbe::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let file_offer = sender
+        .send_files_to_peer(
+            receiver.device_id(),
+            vec![direct_file],
+            Some("reliable-file".into()),
+        )
+        .await
+        .unwrap();
+    let team_batch = sender
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: team_id,
+            ttl_secs: 300,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: receiver.user_identity().user_id,
+                recipient_device_ids: vec![receiver.device_id()],
+                item_ids: vec![team_clip.id],
+                note: Some("reliable-team".into()),
+                overridden_secret_item_ids: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    let team_dispatch = team_batch.device_receipts[0].dispatch_id;
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let has_otp = receiver.storage().get_item(otp.id).unwrap().is_some();
+            let has_clip = receiver.storage().get_item(clip.id).unwrap().is_some();
+            let has_file = receiver.get_transfer(file_offer.transfer_id).is_some();
+            let has_team = receiver
+                .list_pending_team_offers()
+                .iter()
+                .any(|o| o.dispatch_id == team_dispatch);
+            if has_otp && has_clip && has_file && has_team {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("all 4 urgent arrivals landed on receiver");
+
+    // Intentionally overflow the 8,192-slot broadcast ring with 9,000 non-urgent events
+    let rx_flood = Arc::clone(&receiver);
+    tokio::task::spawn_blocking(move || {
+        for i in 0..9_000usize {
+            rx_flood
+                .update_spaces_preferences(Some(i % 2 == 0), None)
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Drain ReliableEventStream and verify:
+    // - Urgent events arrive BEFORE NonUrgentLagged
+    // - Each urgent event is delivered EXACTLY ONCE (zero drops, zero duplicates)
+    // - NonUrgentLagged is explicitly reported
+    let mut otp_count = 0usize;
+    let mut clip_count = 0usize;
+    let mut file_offer_count = 0usize;
+    let mut team_offer_count = 0usize;
+    let mut saw_lagged = false;
+    let mut urgent_after_lag = false;
+
+    loop {
+        match reliable.try_recv() {
+            Ok(ReliableEngineEvent::Event(ev)) => {
+                if ev.is_urgent() && saw_lagged {
+                    urgent_after_lag = true;
+                }
+                match *ev {
+                    EngineEvent::OtpReceived { record, .. } if record.id == otp.id => {
+                        otp_count += 1;
+                    }
+                    EngineEvent::RemotePasteReceived(rec) if rec.id == clip.id => {
+                        clip_count += 1;
+                    }
+                    EngineEvent::FileTransferUpdated(snap)
+                        if snap.transfer_id == file_offer.transfer_id
+                            && snap.status == TransferStatus::Offered =>
+                    {
+                        file_offer_count += 1;
+                    }
+                    EngineEvent::TeamOfferArrived(offer) if offer.dispatch_id == team_dispatch => {
+                        team_offer_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(ReliableEngineEvent::NonUrgentLagged { skipped }) => {
+                assert!(skipped > 0);
+                saw_lagged = true;
+            }
+            Err(ReliableTryRecvError::Empty | ReliableTryRecvError::Closed) => break,
+        }
+    }
+
+    assert_eq!(otp_count, 1, "OtpReceived must arrive exactly once");
+    assert_eq!(clip_count, 1, "RemotePasteReceived must arrive exactly once");
+    assert_eq!(
+        file_offer_count, 1,
+        "FileTransferUpdated(Offered) must arrive exactly once"
+    );
+    assert_eq!(
+        team_offer_count, 1,
+        "TeamOfferArrived must arrive exactly once"
+    );
+    assert!(
+        saw_lagged,
+        "NonUrgentLagged must be surfaced after 9,000-event broadcast ring overflow"
+    );
+    assert!(
+        !urgent_after_lag,
+        "queued urgent events must be prioritized ahead of NonUrgentLagged"
+    );
+
+    sender.shutdown();
+    receiver.shutdown();
 }

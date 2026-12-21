@@ -2898,3 +2898,878 @@ async fn split_and_route_multi_recipient_batch_mixed_types_shield_outcomes_and_b
     r_decline.shutdown();
     r_cancel.shutdown();
 }
+
+// ── Test 7: PRO-124 Full Live Multi-Node Regression Suite ─────────────────────
+
+async fn restart_live_node(
+    mut cfg: EngineConfig,
+    vault: SharedMemoryVault,
+    bind_addr: SocketAddr,
+) -> LiveNode {
+    cfg.bind_addr = bind_addr;
+    cfg.secret_vault = Some(Arc::new(vault.clone()));
+    // Wait for Quinn's RFC 9000 draining period to release the previous UDP socket if rebinding
+    // the exact same port.
+    if bind_addr.port() != 0 {
+        for _ in 0..300 {
+            if std::net::UdpSocket::bind(bind_addr).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let engine = UniSyncEngine::start(cfg.clone())
+        .await
+        .expect("UniSyncEngine::start on restart");
+    LiveNode {
+        engine,
+        vault,
+        config: cfg,
+    }
+}
+
+fn build_offer_wire_from_host_db(host: &LiveNode, dispatch_id: DispatchId) -> TeamWireMessage {
+    let row = host
+        .engine
+        .storage()
+        .get_team_dispatch(dispatch_id)
+        .unwrap()
+        .expect("host persisted dispatch row");
+    let items = host
+        .engine
+        .storage()
+        .list_dispatch_items(dispatch_id)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.summary)
+        .collect();
+    TeamWireMessage::TeamDispatchOffer {
+        team_circle_id: row.team_circle_id,
+        dispatch_id,
+        sender_user_id: row.sender_user_id,
+        sender_user_name: row.sender_user_name,
+        sender_device_id: row.sender_device_id,
+        sender_device_name: row.sender_device_name,
+        items,
+        total_bytes: row.total_bytes,
+        note: row.note,
+        expires_at_ms: row.expires_at_ms,
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+/// Sends a real `/unisync/team/1` `TeamDispatchOffer` from `sender`'s real `DeviceIdentity`
+/// directly to `recipient`. When `read_reply` is false, drops the stream immediately after
+/// writing so the sender never receives `TeamDispatchOfferAck` (simulating a lost ACK).
+async fn send_raw_team_offer_over_quic(
+    sender: &LiveNode,
+    recipient: &LiveNode,
+    tid: TeamCircleId,
+    offer: &TeamWireMessage,
+    read_reply: bool,
+) -> Option<TeamWireMessage> {
+    let transport = QuicTransport::bind_with_teams(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        sender.identity(),
+        Arc::new(RwLock::new(None)),
+        sender.engine.team_circles_registry(),
+    )
+    .expect("bind raw offer sender transport");
+
+    let (hello_epoch, hello_hash) = {
+        let reg = sender.engine.team_circles_registry();
+        let guard = reg.read().unwrap();
+        let mgr = guard.get(&tid).expect("sender holds circle");
+        (mgr.current_epoch(), mgr.head_hash().unwrap())
+    };
+    let conn = transport
+        .connect_team_peer(
+            recipient.engine.local_quic_addr(),
+            tid,
+            recipient.identity().ed25519_public_bytes(),
+        )
+        .await
+        .expect("connect_team_peer for raw offer");
+
+    let (mut hs_s, mut hs_r) = conn.open_bi().await.unwrap();
+    write_team_wire_message(
+        &mut hs_s,
+        &TeamWireMessage::TeamHello {
+            protocol_version: PROTOCOL_VERSION,
+            team_circle_id: tid,
+            team_epoch: hello_epoch,
+            head_hash: hello_hash,
+            sender_user_id: sender.engine.user_identity().user_id,
+            sender_device: sender.engine.local_profile(),
+            boot_id: Uuid::now_v7(),
+        },
+    )
+    .await
+    .unwrap();
+    hs_s.finish().unwrap();
+    let _ = timeout(Duration::from_secs(5), read_team_wire_message(&mut hs_r))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_team_wire_message(&mut send, offer).await.unwrap();
+    send.finish().unwrap();
+
+    let reply = if read_reply {
+        timeout(Duration::from_secs(5), read_team_wire_message(&mut recv))
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        // Wait briefly for the receiver to persist to SQLite before dropping without reading ACK.
+        if let TeamWireMessage::TeamDispatchOffer { dispatch_id, .. } = offer {
+            eventually("receiver persists incoming dispatch before lost-ACK drop", || async {
+                recipient
+                    .engine
+                    .storage()
+                    .get_team_dispatch(*dispatch_id)
+                    .unwrap()
+                    .is_some()
+            })
+            .await;
+        }
+        None
+    };
+    conn.close(0u32.into(), b"raw offer done");
+    transport.endpoint().close(0u32.into(), b"raw offer done");
+    reply
+}
+
+fn update_node_dispatch_status_raw(node: &LiveNode, dispatch_id: DispatchId, status: &str) {
+    let id = node.identity();
+    let conn = rusqlite::Connection::open(node.config.data_dir.join("unisync.db"))
+        .expect("open node SQLCipher db");
+    #[cfg(feature = "sqlcipher")]
+    {
+        let pragma_val = format!("x'{}'", hex::encode(id.db_master_key()));
+        conn.pragma_update(None, "key", pragma_val.as_str())
+            .expect("unlock node SQLCipher db");
+    }
+    let changed = conn
+        .execute(
+            "UPDATE team_dispatches SET status = ?2 WHERE dispatch_id = ?1",
+            rusqlite::params![dispatch_id.0.to_string(), status],
+        )
+        .expect("update team_dispatches.status");
+    assert_eq!(changed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_link() {
+    let d_host = tempdir().unwrap();
+    let d_guest = tempdir().unwrap();
+
+    let host = LiveNode::start(d_host.path(), "PRO124-Host", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(d_guest.path(), "PRO124-Guest-iOS", PlatformKind::Ios).await;
+
+    let guest_uid = guest.engine.user_identity().user_id;
+    let guest_did = guest.engine.device_id();
+    let guest_cfg = guest.config.clone();
+    let guest_vault = guest.vault.clone();
+    let guest_addr = guest.engine.local_quic_addr();
+
+    let circle = host
+        .engine
+        .create_team_circle(CreateTeamCircleParams {
+            name: "PRO-124 Reconnect Lab".into(),
+            ttl_mode: TeamTtlMode::Persistent,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = circle.team_circle_id;
+    guest
+        .engine
+        .join_team_circle_room_code(tid, host.engine.local_quic_addr(), &circle.room_code.unwrap())
+        .await
+        .unwrap();
+
+    // ── Phase A: Exact PRO-124 lost-ACK + Guest restart + Host retry on NEW QUIC link ──
+    let file_path = d_host.path().join("pro124_design_spec.bin");
+    let file_bytes: Vec<u8> = (0..(512 * 1024))
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    let file_hash = *blake3::hash(&file_bytes).as_bytes();
+    std::fs::write(&file_path, &file_bytes).unwrap();
+    let staged_file = host
+        .engine
+        .stage_team_file(file_path)
+        .await
+        .unwrap()
+        .unwrap();
+    let text_clip = host
+        .engine
+        .capture_manual_text(
+            "PRO124_RECONNECT_TEXT_CANARY".into(),
+            None,
+            None,
+            &probe(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Briefly pause Guest so Host's initial dispatch lands cleanly in `QueuedOffline`
+    // while preserving the real persisted dispatch + manifest on Host.
+    guest.shutdown();
+    drop(guest);
+
+    let batch = host
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest_uid,
+                recipient_device_ids: vec![guest_did],
+                item_ids: vec![text_clip.id, staged_file.id],
+                note: Some("PRO-124 reconnect bundle".into()),
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let did = batch.device_receipts[0].dispatch_id;
+
+    eventually("host queues offer while guest is momentarily offline", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::QueuedOffline)
+    })
+    .await;
+
+    // Bring Guest online on a fresh ephemeral port, deliver Host's EXACT TeamDispatchOffer,
+    // wait for Guest to persist `AwaitingConsent` + items to SQLite, drop without reading ACK
+    // (simulating lost ACK), and IMMEDIATELY stop Guest (wiping in-memory pending_incoming_offers!).
+    let guest_mid = restart_live_node(
+        guest_cfg.clone(),
+        guest_vault.clone(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .await;
+    let wire_offer = build_offer_wire_from_host_db(&host, did);
+    send_raw_team_offer_over_quic(&host, &guest_mid, tid, &wire_offer, false).await;
+
+    assert_eq!(
+        guest_mid
+            .engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .unwrap()
+            .status,
+        TeamDispatchStatus::AwaitingConsent
+    );
+    assert_eq!(
+        guest_mid
+            .engine
+            .storage()
+            .list_dispatch_items(did)
+            .unwrap()
+            .len(),
+        2,
+        "atomic insert must persist dispatch and all items together"
+    );
+    // Simulate iOS suspend / process restart clearing all in-memory state!
+    guest_mid.shutdown();
+    drop(guest_mid);
+
+    // Host still has `QueuedOffline` because TeamDispatchOfferAck was lost.
+    assert_eq!(
+        host.engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .unwrap()
+            .status,
+        TeamDispatchStatus::QueuedOffline
+    );
+
+    // Restart Guest on `guest_addr` so Host's automatic retry dials Guest on a NEW QUIC link!
+    let guest_restarted =
+        restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
+
+    // PRO-124 Item 1: `TeamRuntime::load_or_init()` MUST immediately rehydrate the pending offer!
+    let hydrated = guest_restarted.engine.list_pending_team_offers();
+    assert_eq!(hydrated.len(), 1);
+    assert_eq!(hydrated[0].dispatch_id, did);
+    assert_eq!(hydrated[0].items.len(), 2);
+
+    // Wait for Host's retry loop to resend `TeamDispatchOffer` on the NEW QUIC link.
+    // Guest MUST re-ACK cleanly (NEVER reply `TeamDispatchCancel`!), moving Host to `AwaitingConsent`.
+    eventually("host retries offer on new QUIC link and receives re-ACK (not Cancel)", || async {
+        let status = host
+            .engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_ne!(
+            status,
+            TeamDispatchStatus::Failed,
+            "Guest MUST NOT reply TeamDispatchCancel on retried offer after restart"
+        );
+        assert_ne!(status, TeamDispatchStatus::Cancelled);
+        status == TeamDispatchStatus::AwaitingConsent
+    })
+    .await;
+
+    // Guest accepts on the new QUIC link and receives ALL items + 512 KiB file with BLAKE3-256 verification!
+    guest_restarted
+        .engine
+        .respond_team_offer(did, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .expect("restarted guest accepts rehydrated offer");
+
+    eventually("PRO-124 retried dispatch completes with 100% BLAKE3 verification", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+            && guest_restarted
+                .engine
+                .storage()
+                .get_team_dispatch(did)
+                .unwrap()
+                .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+    })
+    .await;
+
+    let expected_agg = compute_expected_aggregate_blake3(&[
+        (0, text_clip.content_hash),
+        (1, staged_file.content_hash),
+    ]);
+    assert_eq!(
+        host.engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .unwrap()
+            .aggregate_blake3,
+        Some(expected_agg)
+    );
+    assert_eq!(
+        guest_restarted
+            .engine
+            .storage()
+            .get_team_dispatch(did)
+            .unwrap()
+            .unwrap()
+            .aggregate_blake3,
+        Some(expected_agg)
+    );
+    assert_eq!(
+        guest_restarted
+            .engine
+            .get_team_inbox_blob(&file_hash)
+            .unwrap()
+            .as_deref(),
+        Some(file_bytes.as_slice())
+    );
+    let bundles = guest_restarted.engine.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0].items.len(), 2);
+    let file_item = bundles[0]
+        .items
+        .iter()
+        .find(|i| i.row.primary_type == PasteType::File)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(
+            Path::new(file_item.row.saved_file_dir.as_ref().unwrap()).join("pro124_design_spec.bin")
+        )
+        .unwrap(),
+        file_bytes
+    );
+
+    // ── Phase B: PRO-124 Item 2 — Stale pre-consent QUIC `conn` reuse after receiver restart ──
+    let file2_path = d_host.path().join("pro124_post_consent_file.bin");
+    let file2_bytes: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 31 + 3) % 247) as u8)
+        .collect();
+    let file2_hash = *blake3::hash(&file2_bytes).as_bytes();
+    std::fs::write(&file2_path, &file2_bytes).unwrap();
+    let staged_file2 = host
+        .engine
+        .stage_team_file(file2_path)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let batch2 = host
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest_uid,
+                recipient_device_ids: vec![guest_did],
+                item_ids: vec![staged_file2.id],
+                note: Some("Pre-consent conn drop test".into()),
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let did2 = batch2.device_receipts[0].dispatch_id;
+
+    // Wait until Host has received TeamDispatchOfferAck (Host is now awaiting consent_rx
+    // while holding the OLD pre-consent QUIC connection!).
+    eventually("host enters AwaitingConsent holding pre-consent QUIC connection", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(did2)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::AwaitingConsent)
+            && guest_restarted
+                .engine
+                .list_pending_team_offers()
+                .iter()
+                .any(|o| o.dispatch_id == did2)
+    })
+    .await;
+
+    // Restart Guest on a BRAND-NEW ephemeral port — closing the pre-consent QUIC connection!
+    guest_restarted.shutdown();
+    drop(guest_restarted);
+    let guest_new_link = restart_live_node(
+        guest_cfg,
+        guest_vault,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .await;
+    assert_ne!(guest_new_link.engine.local_quic_addr(), guest_addr);
+    assert!(guest_new_link
+        .engine
+        .list_pending_team_offers()
+        .iter()
+        .any(|o| o.dispatch_id == did2));
+
+    // Guest accepts from the brand-new QUIC link! Host MUST re-acquire the live connection via
+    // `ensure_team_connected` (NOT reuse the dead pre-consent `conn`) and stream the file cleanly!
+    guest_new_link
+        .engine
+        .respond_team_offer(did2, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .expect("guest accepts offer on brand-new QUIC link");
+
+    eventually("host streams blob over fresh post-consent QUIC link with BLAKE3 receipt", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(did2)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+            && guest_new_link
+                .engine
+                .get_team_inbox_blob(&file2_hash)
+                .unwrap()
+                .is_some_and(|b| b == file2_bytes)
+    })
+    .await;
+
+    let expected_agg2 = compute_expected_aggregate_blake3(&[(0, staged_file2.content_hash)]);
+    assert_eq!(
+        host.engine
+            .storage()
+            .get_team_dispatch(did2)
+            .unwrap()
+            .unwrap()
+            .aggregate_blake3,
+        Some(expected_agg2)
+    );
+    assert_eq!(
+        guest_new_link
+            .engine
+            .storage()
+            .get_team_dispatch(did2)
+            .unwrap()
+            .unwrap()
+            .aggregate_blake3,
+        Some(expected_agg2)
+    );
+
+    host.shutdown();
+    guest_new_link.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_auto_accept_lost_ack_idempotency_and_sender_restart_offering_recovery() {
+    let d_host = tempdir().unwrap();
+    let d_guest = tempdir().unwrap();
+
+    let host = LiveNode::start(d_host.path(), "PRO124-AutoHost", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(d_guest.path(), "PRO124-AutoGuest", PlatformKind::Ios).await;
+
+    let guest_uid = guest.engine.user_identity().user_id;
+    let guest_did = guest.engine.device_id();
+    let guest_cfg = guest.config.clone();
+    let guest_vault = guest.vault.clone();
+    let guest_addr = guest.engine.local_quic_addr();
+    let host_cfg = host.config.clone();
+    let host_vault = host.vault.clone();
+    let host_addr = host.engine.local_quic_addr();
+
+    let circle = host
+        .engine
+        .create_team_circle(CreateTeamCircleParams {
+            name: "PRO-124 Auto & Sender Recovery".into(),
+            ttl_mode: TeamTtlMode::Persistent,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = circle.team_circle_id;
+    guest
+        .engine
+        .join_team_circle_room_code(tid, host_addr, &circle.room_code.unwrap())
+        .await
+        .unwrap();
+
+    // ── Part 1: PRO-124 Item 6 — Auto-accept vs lost-ACK idempotency ──────────
+    guest
+        .engine
+        .set_team_auto_accept_policy(tid, TeamAutoAcceptPolicy::AutoAcceptAll)
+        .unwrap();
+
+    let auto_file_path = d_host.path().join("auto_accept_lost_ack.bin");
+    let auto_file_bytes: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 17 + 11) % 253) as u8)
+        .collect();
+    let auto_file_hash = *blake3::hash(&auto_file_bytes).as_bytes();
+    std::fs::write(&auto_file_path, &auto_file_bytes).unwrap();
+    let staged_auto = host
+        .engine
+        .stage_team_file(auto_file_path)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Pause Guest so Host queues the dispatch as `QueuedOffline`.
+    guest.shutdown();
+    drop(guest);
+
+    let batch_auto = host
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest_uid,
+                recipient_device_ids: vec![guest_did],
+                item_ids: vec![staged_auto.id],
+                note: Some("AutoAccept lost-ACK test".into()),
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let did_auto = batch_auto.device_receipts[0].dispatch_id;
+    eventually("host queues auto-accept dispatch offline", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(did_auto)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::QueuedOffline)
+    })
+    .await;
+
+    // Restart Guest at `guest_addr`, deliver the exact offer with lost ACK so Guest's AutoAcceptAll
+    // immediately transitions Guest's DB row to `Streaming` BEFORE Host receives `TeamDispatchOfferAck`!
+    let guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
+    let wire_auto_offer = build_offer_wire_from_host_db(&host, did_auto);
+    send_raw_team_offer_over_quic(&host, &guest, tid, &wire_auto_offer, false).await;
+
+    eventually("AutoAcceptAll moves guest dispatch to Streaming (or Completed)", || async {
+        guest
+            .engine
+            .storage()
+            .get_team_dispatch(did_auto)
+            .unwrap()
+            .is_some_and(|r| {
+                matches!(
+                    r.status,
+                    TeamDispatchStatus::Streaming | TeamDispatchStatus::AcceptedVerified
+                )
+            })
+    })
+    .await;
+
+    // Host's retry loop retries the duplicate `TeamDispatchOffer` while Guest is ALREADY `Streaming`!
+    // Guest MUST NOT reply `TeamDispatchCancel` — it must re-ACK and complete the transfer!
+    eventually("AutoAccept lost-ACK retry completes cleanly to AcceptedVerified", || async {
+        let h_status = host
+            .engine
+            .storage()
+            .get_team_dispatch(did_auto)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_ne!(h_status, TeamDispatchStatus::Failed);
+        assert_ne!(h_status, TeamDispatchStatus::Cancelled);
+        h_status == TeamDispatchStatus::AcceptedVerified
+            && guest
+                .engine
+                .storage()
+                .get_team_dispatch(did_auto)
+                .unwrap()
+                .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+    })
+    .await;
+    assert_eq!(
+        guest
+            .engine
+            .get_team_inbox_blob(&auto_file_hash)
+            .unwrap()
+            .as_deref(),
+        Some(auto_file_bytes.as_slice())
+    );
+
+    // Duplicate retry AFTER AutoAccept already reached `AcceptedVerified` MUST still re-ACK
+    // idempotently (NEVER `TeamDispatchCancel`!) and MUST NOT duplicate Team Inbox entries.
+    let replay_completed =
+        send_raw_team_offer_over_quic(&host, &guest, tid, &wire_auto_offer, true)
+            .await
+            .expect("expected reply on completed auto-accept duplicate offer");
+    assert!(
+        matches!(
+            replay_completed,
+            TeamWireMessage::TeamDispatchOfferAck { dispatch_id, .. } if dispatch_id == did_auto
+        ),
+        "duplicate matching offer after AutoAccept completion must re-ACK, got {replay_completed:?}"
+    );
+    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    assert_eq!(
+        guest
+            .engine
+            .storage()
+            .get_team_dispatch(did_auto)
+            .unwrap()
+            .unwrap()
+            .status,
+        TeamDispatchStatus::AcceptedVerified
+    );
+
+    // Tampered duplicate with colliding `dispatch_id` MUST STILL be rejected with `TeamDispatchCancel`!
+    let mut tampered = wire_auto_offer.clone();
+    if let TeamWireMessage::TeamDispatchOffer { note, .. } = &mut tampered {
+        *note = Some("TAMPERED_NOTE".into());
+    }
+    let tampered_reply = send_raw_team_offer_over_quic(&host, &guest, tid, &tampered, true)
+        .await
+        .expect("expected reply on tampered duplicate offer");
+    assert!(matches!(
+        tampered_reply,
+        TeamWireMessage::TeamDispatchCancel { dispatch_id, .. } if dispatch_id == did_auto
+    ));
+
+    // ── Part 2: PRO-124 Item 5 — Sender-side restart recovery of `'offering'` dispatches ──
+    guest
+        .engine
+        .set_team_auto_accept_policy(tid, TeamAutoAcceptPolicy::AskEveryTime)
+        .unwrap();
+
+    let rec_file_path = d_host.path().join("sender_restart_recovery.bin");
+    let rec_file_bytes: Vec<u8> = (0..(192 * 1024))
+        .map(|i| ((i * 23 + 1) % 241) as u8)
+        .collect();
+    let rec_file_hash = *blake3::hash(&rec_file_bytes).as_bytes();
+    std::fs::write(&rec_file_path, &rec_file_bytes).unwrap();
+    let staged_rec = host
+        .engine
+        .stage_team_file(rec_file_path)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 2A: Host dispatches to Guest -> Guest receives and persists `AwaitingConsent`.
+    // Then Host restarts while Host's persisted dispatch row is `'offering'` (simulating a
+    // sender crash right after sending `TeamDispatchOffer` before receiving `TeamDispatchOfferAck`!).
+    let batch_sender_restart = host
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest_uid,
+                recipient_device_ids: vec![guest_did],
+                item_ids: vec![staged_rec.id],
+                note: Some("Sender restart offering recovery".into()),
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let did_sr = batch_sender_restart.device_receipts[0].dispatch_id;
+
+    eventually("guest receives offer before sender restarts", || async {
+        guest
+            .engine
+            .list_pending_team_offers()
+            .iter()
+            .any(|o| o.dispatch_id == did_sr)
+    })
+    .await;
+
+    // Shut down Host, leave persisted dispatch in `'offering'` state, and restart Host at `host_addr`!
+    host.shutdown();
+    update_node_dispatch_status_raw(&host, did_sr, "offering");
+    drop(host);
+
+    let host_restarted = restart_live_node(host_cfg.clone(), host_vault.clone(), host_addr).await;
+
+    // Guest accepts and sends `TeamDispatchResponse` to the restarted Host!
+    // Restarted Host MUST NOT silently drop `TeamDispatchResponse` — it must recover the `'offering'`
+    // dispatch, stream the 192 KiB file, and complete with 100% BLAKE3 verification!
+    guest
+        .engine
+        .respond_team_offer(did_sr, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .expect("guest responds to restarted host");
+
+    eventually("restarted sender recovers 'offering' dispatch and delivers file with BLAKE3 receipt", || async {
+        host_restarted
+            .engine
+            .storage()
+            .get_team_dispatch(did_sr)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+            && guest
+                .engine
+                .storage()
+                .get_team_dispatch(did_sr)
+                .unwrap()
+                .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+    })
+    .await;
+
+    let expected_sr_agg = compute_expected_aggregate_blake3(&[(0, staged_rec.content_hash)]);
+    assert_eq!(
+        host_restarted
+            .engine
+            .storage()
+            .get_team_dispatch(did_sr)
+            .unwrap()
+            .unwrap()
+            .aggregate_blake3,
+        Some(expected_sr_agg)
+    );
+    assert_eq!(
+        guest
+            .engine
+            .get_team_inbox_blob(&rec_file_hash)
+            .unwrap()
+            .as_deref(),
+        Some(rec_file_bytes.as_slice())
+    );
+
+    // 2B: Unexpired `'offering'` dispatch that NEVER reached Guest before sender restart MUST ALSO
+    // be automatically retried by the restarted Host once Guest is reachable!
+    guest.shutdown();
+    drop(guest);
+
+    let retry_text = host_restarted
+        .engine
+        .capture_manual_text("SENDER_RESTART_OFFERING_RETRY_CANARY".into(), None, None, &probe())
+        .await
+        .unwrap()
+        .unwrap();
+    let batch_sr2 = host_restarted
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 600,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest_uid,
+                recipient_device_ids: vec![guest_did],
+                item_ids: vec![retry_text.id],
+                note: Some("Unreached offering retry".into()),
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let did_sr2 = batch_sr2.device_receipts[0].dispatch_id;
+    eventually("host settles unreached dispatch before shutdown", || async {
+        host_restarted
+            .engine
+            .storage()
+            .get_team_dispatch(did_sr2)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::QueuedOffline)
+    })
+    .await;
+
+    host_restarted.shutdown();
+    update_node_dispatch_status_raw(&host_restarted, did_sr2, "offering");
+    drop(host_restarted);
+
+    let guest_final = restart_live_node(guest_cfg, guest_vault, guest_addr).await;
+    assert_eq!(
+        guest_final.engine.local_quic_addr(),
+        guest_addr,
+        "guest_final must rebind original guest_addr so host_final can dial it"
+    );
+    let host_final = restart_live_node(host_cfg, host_vault, host_addr).await;
+    assert_eq!(
+        host_final.engine.local_quic_addr(),
+        host_addr,
+        "host_final must rebind original host_addr"
+    );
+    let sr2_on_restart = host_final
+        .engine
+        .storage()
+        .get_team_dispatch(did_sr2)
+        .unwrap()
+        .expect("did_sr2 must exist after host restart");
+    assert!(
+        matches!(
+            sr2_on_restart.status,
+            TeamDispatchStatus::Offering | TeamDispatchStatus::QueuedOffline | TeamDispatchStatus::AwaitingConsent
+        ),
+        "unexpected did_sr2 status right after host_final restart: {:?}",
+        sr2_on_restart
+    );
+
+    // Restarted Host automatically picks up the unexpired `'offering'` row and delivers it to Guest!
+    eventually("restarted host automatically retries unexpired 'offering' dispatch", || async {
+        guest_final
+            .engine
+            .list_pending_team_offers()
+            .iter()
+            .any(|o| o.dispatch_id == did_sr2)
+    })
+    .await;
+    guest_final
+        .engine
+        .respond_team_offer(did_sr2, TeamOfferAction::AcceptAll, None, false)
+        .await
+        .unwrap();
+    eventually("retried 'offering' dispatch completes cleanly", || async {
+        host_final
+            .engine
+            .storage()
+            .get_team_dispatch(did_sr2)
+            .unwrap()
+            .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+            && guest_final
+                .engine
+                .storage()
+                .get_team_dispatch(did_sr2)
+                .unwrap()
+                .is_some_and(|r| r.status == TeamDispatchStatus::AcceptedVerified)
+    })
+    .await;
+
+    host_final.shutdown();
+    guest_final.shutdown();
+}
