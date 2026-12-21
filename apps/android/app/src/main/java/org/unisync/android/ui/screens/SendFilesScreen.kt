@@ -47,11 +47,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.toggleRecipient
@@ -80,6 +82,16 @@ import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.io.File
 
+internal fun parseTransferActionOutcome(
+    response: JSONObject?,
+    successMessage: String,
+    failureFallback: String
+): Pair<Boolean, String> {
+    if (response?.optBoolean("ok", false) == true) return true to successMessage
+    val err = response?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+    return false to (err ?: failureFallback)
+}
+
 /** Direct, unlimited-size E2EE file transfer screen (LocalSend / SendAnywhere style). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -104,13 +116,36 @@ fun SendFilesScreen(
     }
     var pickerIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
+    var pendingTransferIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var note by rememberSaveable { mutableStateOf("") }
     val model = viewModel<SendFilesModel>()
     val busy = model.sending || pickerIds.isNotEmpty() || model.feedback != null
+    val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
 
     val downloadDir = remember(context) { receivedFilesDirectory(context).absolutePath }
 
-    LaunchedEffect(model.sending) {
+    fun runTransferAction(
+        transferId: String,
+        successMessage: String,
+        failureFallback: String,
+        call: () -> JSONObject
+    ) {
+        if (transferId in pendingTransferIds) return
+        pendingTransferIds = pendingTransferIds + transferId
+        scope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) { runCatching(call).getOrNull() }
+                val (ok, message) = parseTransferActionOutcome(response, successMessage, failureFallback)
+                withContext(Dispatchers.IO) { SendStageManager.refreshTransfers(context) }?.let { transfers = it }
+                if (ok) actions.confirmFeedback() else actions.rejectFeedback()
+                actions.message(message)
+            } finally {
+                pendingTransferIds = pendingTransferIds - transferId
+            }
+        }
+    }
+
+    LaunchedEffect(model.sending, stateVersion) {
         while (true) {
             withContext(Dispatchers.IO) {
                 SendStageManager.refreshTransfers(context)
@@ -296,15 +331,20 @@ fun SendFilesScreen(
                 SettingRow(
                     title = "Auto-accept from trusted Circle",
                     subtitle = "Receives files into UniSync. Use Save as to choose where to keep a copy.",
+                    modifier = Modifier.toggleable(
+                        value = prefs.autoAcceptTransfers,
+                        role = Role.Switch,
+                        onValueChange = { enabled ->
+                            prefs.updateAutoAcceptTransfers(enabled)
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.configureTransfers(enabled, downloadDir) }
+                            }
+                        }
+                    ),
                     trailing = {
                         UniSyncSwitch(
                             checked = prefs.autoAcceptTransfers,
-                            onCheckedChange = { enabled ->
-                                prefs.updateAutoAcceptTransfers(enabled)
-                                scope.launch(Dispatchers.IO) {
-                                    runCatching { UniSyncBridge.configureTransfers(enabled, downloadDir) }
-                                }
-                            }
+                            onCheckedChange = null
                         )
                     }
                 )
@@ -399,16 +439,20 @@ fun SendFilesScreen(
                             modifier = Modifier.padding(top = 6.dp)
                         )
                     }
+                    val transferBusy = t.transferId in pendingTransferIds
                     Row(
                         modifier = Modifier.padding(top = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (t.direction == "incoming" && t.status == "offered") {
                             Button(
+                                enabled = !transferBusy,
                                 onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching { UniSyncBridge.acceptTransfer(t.transferId, downloadDir) }
-                                    }
+                                    runTransferAction(
+                                        transferId = t.transferId,
+                                        successMessage = "Transfer accepted",
+                                        failureFallback = "Couldn't accept transfer"
+                                    ) { UniSyncBridge.acceptTransfer(t.transferId, downloadDir) }
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = c.accent.solid,
@@ -417,20 +461,26 @@ fun SendFilesScreen(
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Accept") }
                             TextButton(
+                                enabled = !transferBusy,
                                 onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching { UniSyncBridge.declineTransfer(t.transferId, "Declined") }
-                                    }
+                                    runTransferAction(
+                                        transferId = t.transferId,
+                                        successMessage = "Transfer declined",
+                                        failureFallback = "Couldn't decline transfer"
+                                    ) { UniSyncBridge.declineTransfer(t.transferId, "Declined") }
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Decline", color = c.status.danger.fg) }
                         }
                         if (t.status == "transferring" || (t.direction == "outgoing" && (t.status == "offered" || t.needsSources))) {
                             TextButton(
+                                enabled = !transferBusy,
                                 onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching { UniSyncBridge.cancelTransfer(t.transferId, "Cancelled") }
-                                    }
+                                    runTransferAction(
+                                        transferId = t.transferId,
+                                        successMessage = "Transfer cancelled",
+                                        failureFallback = "Couldn't cancel transfer"
+                                    ) { UniSyncBridge.cancelTransfer(t.transferId, "Cancelled") }
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Cancel", color = c.status.danger.fg) }

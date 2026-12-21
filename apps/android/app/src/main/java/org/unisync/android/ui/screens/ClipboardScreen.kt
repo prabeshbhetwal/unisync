@@ -332,7 +332,7 @@ fun ClipboardScreen(
                                         thisDeviceId = thisDeviceId,
                                         nowMs = nowMs,
                                         maskByDefault = otpConfig.maskByDefault,
-                                        onCopyOtp = { actions.copyOtp(item, burnAfterPaste = otpConfig.burnAfterPaste) },
+                                        onCopyOtp = { actions.copyOtp(item, burnAfterPaste = false) },
                                         onCopyAndBurnOtp = { actions.copyOtp(item, burnAfterPaste = true) },
                                         onBurnOtp = { actions.burnOtp(item) },
                                         onDismissOtp = { actions.dismissOtp(item, suppressSender = true) },

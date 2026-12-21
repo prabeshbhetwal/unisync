@@ -534,8 +534,11 @@ internal fun JoinCircleCard(
             trailingIcon = {
                 TextButton(
                     onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val pasted = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        val pasted = runCatching {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                            clip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        }.getOrNull()
                         if (!pasted.isNullOrBlank()) uri = pasted.trim()
                     },
                     modifier = Modifier.heightIn(min = 48.dp)

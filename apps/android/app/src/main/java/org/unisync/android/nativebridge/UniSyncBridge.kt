@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -140,9 +141,58 @@ interface NativeCallback {
 object UniSyncBridge {
     private const val STATUS_DEBOUNCE_MS = 160L
     private const val STATUS_COALESCE_MS = 250L
+    internal const val REMOTE_PASTE_BUFFER_CAPACITY = 256
+
+    private val READ_ONLY_TEAMS_OPS = setOf("teams.state", "teams.list", "teams.invite")
+    private val READ_ONLY_TEAM_OPS = setOf("team.state", "team.list", "team.invite")
+    private val READ_ONLY_INBOX_OPS = setOf("inbox.list", "inbox.history", "inbox.inspectOffer", "inbox.copy")
+    private val READ_ONLY_DISPATCH_OPS = setOf(
+        "dispatch.clips",
+        "dispatch.screen",
+        "dispatch.receipts",
+        "dispatch.history",
+        "dispatch.multiTeamResult"
+    )
+    private val READ_ONLY_SPACES_OPS = setOf("spaces.state", "spaces.item")
+    private val MUTATING_SHARE_OPS = setOf("share.setMetadata", "share.tag")
+    private val MUTATING_CONTROLS_OPS = setOf(
+        "controls.run_gc",
+        "controls.clear_finished_transfers",
+        "controls.clear_unpinned_local",
+        "controls.set_policy"
+    )
+    private val MUTATING_REMOTE_OPS = setOf("remote.setGrant", "remote.revokeGrant", "remote.requestChange")
+    private val MUTATING_MAIL_OPS = setOf("mail.start", "mail.stop")
+    private val MUTATING_SHELF_OPS = setOf(
+        "shelf.spaces.set",
+        "shelf.clip.pin",
+        "shelf.clip.action",
+        "shelf.prefs.set_device",
+        "shelf.prefs.save",
+        "shelf.prefs.reset"
+    )
+    private val MUTATING_STACK_OPS = setOf(
+        "stack.load",
+        "stack.enqueue",
+        "stack.remove",
+        "stack.reorder",
+        "stack.reverse",
+        "stack.set_mode",
+        "stack.paste_next",
+        "stack.ack",
+        "stack.join",
+        "stack.undo",
+        "stack.redo",
+        "stack.clear",
+        "stack.lock"
+    )
+    private val MUTATING_MISC_OPS = setOf("backup.restore", "workspace.sync", "workspace.linkPreviews")
 
     @Volatile
     private var libraryLoaded = false
+
+    @Volatile
+    internal var workspaceInvokerForTesting: ((String, String) -> String)? = null
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val statusRefreshLock = Any()
@@ -158,8 +208,47 @@ object UniSyncBridge {
     private val _relayConfigured = MutableStateFlow(false)
     val relayConfigured: StateFlow<Boolean> = _relayConfigured.asStateFlow()
 
-    private val _remotePastes = MutableSharedFlow<PasteItem>(extraBufferCapacity = 64)
+    private val _remotePastes = MutableSharedFlow<PasteItem>(
+        extraBufferCapacity = REMOTE_PASTE_BUFFER_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     val remotePastes: SharedFlow<PasteItem> = _remotePastes
+
+    internal fun resetTestingHooks() {
+        workspaceInvokerForTesting = null
+    }
+
+    internal fun dispatchRemotePasteJson(itemJson: String): Boolean = runCatching {
+        val item = parsePasteItem(JSONObject(itemJson))
+        dispatchRemotePaste(item)
+    }.getOrDefault(false)
+
+    internal fun dispatchRemotePaste(item: PasteItem): Boolean {
+        val emitted = _remotePastes.tryEmit(item)
+        if (item.isOtp) {
+            // Advance stateVersion so OTP reconciliation from listActiveOtps() runs even under heavy bursts.
+            bumpStateVersion()
+        }
+        return emitted
+    }
+
+    internal fun shouldBumpStateVersion(operation: String): Boolean {
+        val op = operation.trim()
+        return when {
+            op.startsWith("teams.") -> op !in READ_ONLY_TEAMS_OPS
+            op.startsWith("team.") -> op !in READ_ONLY_TEAM_OPS
+            op.startsWith("inbox.") -> op !in READ_ONLY_INBOX_OPS
+            op.startsWith("dispatch.") -> op !in READ_ONLY_DISPATCH_OPS
+            op.startsWith("spaces.") -> op !in READ_ONLY_SPACES_OPS
+            op.startsWith("share.") -> op in MUTATING_SHARE_OPS
+            op.startsWith("controls.") -> op in MUTATING_CONTROLS_OPS
+            op.startsWith("remote.") -> op in MUTATING_REMOTE_OPS
+            op.startsWith("mail.") -> op in MUTATING_MAIL_OPS
+            op.startsWith("shelf.") -> op in MUTATING_SHELF_OPS
+            op.startsWith("stack.") -> op in MUTATING_STACK_OPS
+            else -> op in MUTATING_MISC_OPS
+        }
+    }
 
     private fun ensureLoaded() {
         if (!libraryLoaded) {
@@ -285,11 +374,7 @@ object UniSyncBridge {
         runCatching { registerKeystoreVault(dataDir) }
         val cb = object : NativeCallback {
             override fun onRemotePasteReceived(itemJson: String) {
-                runCatching {
-                    val obj = JSONObject(itemJson)
-                    val item = parsePasteItem(obj)
-                    _remotePastes.tryEmit(item)
-                }
+                dispatchRemotePasteJson(itemJson)
             }
 
             override fun onStateChanged() {
@@ -410,15 +495,12 @@ object UniSyncBridge {
 
     /** Blocking, like the other engine calls. Arguments may contain credentials. */
     fun workspace(operation: String, args: JSONObject = JSONObject()): JSONObject {
-        ensureLoaded()
-        val data = resultData(nativeWorkspace(operation, args.toString()))
-        if ((operation.startsWith("spaces.") && operation !in setOf("spaces.state", "spaces.item")) ||
-            operation == "stack.ack" || operation == "shelf.spaces.set" ||
-            operation == "shelf.clip.pin" || operation == "shelf.clip.action" ||
-            operation == "controls.run_gc" || operation == "controls.clear_finished_transfers" ||
-            operation == "controls.clear_unpinned_local" ||
-            operation == "backup.restore" || operation == "inbox.promote" || operation == "workspace.sync"
-        ) bumpStateVersion()
+        val raw = workspaceInvokerForTesting?.invoke(operation, args.toString()) ?: run {
+            ensureLoaded()
+            nativeWorkspace(operation, args.toString())
+        }
+        val data = resultData(raw)
+        if (shouldBumpStateVersion(operation)) bumpStateVersion()
         return data
     }
 

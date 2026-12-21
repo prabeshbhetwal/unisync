@@ -1,5 +1,7 @@
 package org.unisync.android.service
 
+import android.app.AlarmManager
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -46,6 +48,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
@@ -74,9 +77,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Persistent foreground service keeping the Rust E2EE UniSync engine alive on Android.
  *
- * Manages Wi-Fi-only MulticastLock power hygiene, network & Doze reconnect callbacks,
- * persisted relay & transfer auto-accept restoration, dynamic status notifications with
- * Capture / Stop actions, and incoming pairing / file-transfer alerts.
+ * Manages bounded WakeLock + WifiLock during active transfers and sync bursts,
+ * screen-off-aware Wi-Fi MulticastLock hygiene, network & Doze reconnect callbacks,
+ * Recents swipe-away (`onTaskRemoved`) recovery, persisted relay & transfer auto-accept
+ * restoration, dynamic status notifications with Capture / Stop actions, and incoming
+ * pairing, direct file-transfer, Team Arrival Offer, and OTP alerts.
  */
 class UniSyncForegroundService : Service() {
 
@@ -88,6 +93,8 @@ class UniSyncForegroundService : Service() {
     private val destroyed = AtomicBoolean(false)
     private val multicastGuard = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
+    internal var powerLocks: BackgroundPowerLockController? = null
+        private set
     @Volatile
     private var isOnWifi = false
     @Volatile
@@ -101,6 +108,7 @@ class UniSyncForegroundService : Service() {
     private var engineAttempt = -1L
     private val incomingPasteQueue = IncomingPasteQueue()
     private val otpAlerts = Mutex()
+    private val teamOffersGuard = Mutex()
     private var shizuku: ShizukuCapture? = null
 
     private fun refreshShizuku(requestPermission: Boolean = false) {
@@ -125,7 +133,7 @@ class UniSyncForegroundService : Service() {
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == UniSyncPrefs.KEY_OTP_SYNC_ENABLED || key == UniSyncPrefs.KEY_OTP_MASK_BY_DEFAULT) {
-            scope.launch { reconcileOtpAlerts() }
+            scope.launch { reconcileOtpAlerts(syncIncoming = false) }
         }
         if (key == null || key == UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC) {
             incomingPasteQueue.onAutomaticSyncChanged(UniSyncPrefs.automaticClipboardSync(this))
@@ -143,8 +151,27 @@ class UniSyncForegroundService : Service() {
         }
     }
 
-    private suspend fun reconcileOtpAlerts() = otpAlerts.withLock {
-        OtpNotificationManager.reconcile(this)
+    private suspend fun reconcileOtpAlerts(syncIncoming: Boolean, localDeviceId: String? = null) {
+        val autoCopyCode = otpAlerts.withLock {
+            if (!syncIncoming || engineState.value != EngineState.READY) {
+                OtpNotificationManager.reconcile(this)
+                null
+            } else {
+                val posted = OtpNotificationManager.reconcileAndSyncIncoming(this, localDeviceId = localDeviceId)
+                if (posted.isNotEmpty()) powerLocks?.pulseSyncBurst(scope)
+                posted.lastOrNull()?.otpInfo?.normalizedCode
+            }
+        }
+        if (!autoCopyCode.isNullOrBlank() &&
+            UniSyncPrefs.otpAutoCopyIncoming(this) &&
+            canInspectClipboard()
+        ) {
+            withContext(Dispatchers.Main.immediate) {
+                runCatching {
+                    writeTextClip("UniSync Code", autoCopyCode, sensitive = true)
+                }
+            }
+        }
     }
 
     private fun canObserveCopies(): Boolean =
@@ -169,12 +196,14 @@ class UniSyncForegroundService : Service() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             refreshWifiState()
+            powerLocks?.pulseSyncBurst(scope)
             scheduleConnectivityRefresh()
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             isOnWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
             updateMulticastLock()
+            powerLocks?.pulseSyncBurst(scope)
             scheduleConnectivityRefresh()
         }
 
@@ -190,6 +219,15 @@ class UniSyncForegroundService : Service() {
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     val pm = getSystemService(PowerManager::class.java)
                     if (pm != null && !pm.isDeviceIdleMode) {
+                        refreshWifiState()
+                        powerLocks?.pulseSyncBurst(scope)
+                        scheduleConnectivityRefresh(immediate = true)
+                    }
+                }
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    val pm = getSystemService(PowerManager::class.java)
+                    if (pm != null && !pm.isPowerSaveMode) {
+                        refreshWifiState()
                         scheduleConnectivityRefresh()
                     }
                 }
@@ -198,11 +236,16 @@ class UniSyncForegroundService : Service() {
                     shizuku?.pauseForLock()
                     updateMulticastLock()
                 }
-                Intent.ACTION_USER_PRESENT -> shizuku?.refresh()
+                Intent.ACTION_USER_PRESENT -> {
+                    shizuku?.refresh()
+                    refreshWifiState()
+                    updateMulticastLock()
+                }
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
                     shizuku?.refresh()
                     refreshWifiState()
+                    powerLocks?.pulseSyncBurst(scope)
                     scheduleConnectivityRefresh()
                 }
             }
@@ -212,14 +255,7 @@ class UniSyncForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannels()
-        promoted = runCatching {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                buildStatusNotification("Starting encrypted sync…"),
-                foregroundServiceType()
-            )
-        }.isSuccess
+        promoted = promoteToForeground(buildStatusNotification("Starting encrypted sync…"))
         if (!promoted) {
             synchronized(UniSyncForegroundService) {
                 clearPendingStart()
@@ -228,12 +264,19 @@ class UniSyncForegroundService : Service() {
             }
             return
         }
+        cancelRecoveryNotification(applicationContext)
+        cancelTaskRemovedRecovery(applicationContext)
 
         screenInteractive = runCatching {
             getSystemService(PowerManager::class.java)?.isInteractive ?: true
         }.getOrDefault(true)
 
-        // Prepare Wi-Fi MulticastLock (acquired strictly while active network has TRANSPORT_WIFI and screen is on).
+        powerLocks = BackgroundPowerLockController(
+            context = applicationContext,
+            onActiveWorkChanged = { updateMulticastLock() }
+        )
+
+        // Prepare Wi-Fi MulticastLock (held on Wi-Fi while screen is on OR active sync/transfers are in flight).
         runCatching {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             multicastLock = wifi.createMulticastLock("UniSyncMdnsLock").apply {
@@ -251,6 +294,7 @@ class UniSyncForegroundService : Service() {
         runCatching {
             val filter = IntentFilter().apply {
                 addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
@@ -270,10 +314,14 @@ class UniSyncForegroundService : Service() {
         clipboardRegistered = true
         clipboardObservers++
 
-        // Space changes, Work Safe and remote burns all advance the bridge version.
-        // Serialize the visibility check and post with cleanup so a stale post cannot win.
+        // Space changes, Work Safe, remote burns, and high-burst OTP arrivals all advance stateVersion.
+        // Serialize visibility checks and posting with cleanup so stale alerts cannot win and no OTP is lost.
         scope.launch {
-            UniSyncBridge.stateVersion.collect { reconcileOtpAlerts() }
+            val localDeviceId = UniSyncBridge.status.map { it?.deviceId }.distinctUntilChanged()
+            combine(engineState, UniSyncBridge.stateVersion, localDeviceId) { state, _, deviceId -> state to deviceId }
+                .collect { (state, deviceId) ->
+                    reconcileOtpAlerts(syncIncoming = state == EngineState.READY, localDeviceId = deviceId)
+                }
         }
         scope.launch {
             combine(engineState, UniSyncBridge.stateVersion) { state, _ -> state }
@@ -285,6 +333,7 @@ class UniSyncForegroundService : Service() {
         }
         scope.launch(Dispatchers.Main.immediate) {
             UniSyncBridge.remotePastes.collect { item ->
+                powerLocks?.pulseSyncBurst(scope)
                 val now = System.currentTimeMillis()
                 if (item.isOtp) {
                     if (item.isExpired(now)) return@collect
@@ -408,53 +457,109 @@ class UniSyncForegroundService : Service() {
                 }
         }
 
-        // Observe incoming file transfer offers & clean up completed send-stage directories.
+        // Observe incoming file transfer offers, maintain WakeLock+WifiLock during active transfers,
+        // and clean up completed send-stage directories.
         scope.launch {
             val notifications = getSystemService(NotificationManager::class.java)
-            UniSyncBridge.stateVersion.collect {
-                if (engineState.value != EngineState.READY) return@collect
-                delay(200)
-                val transfers = SendStageManager.refreshTransfers(this@UniSyncForegroundService) ?: return@collect
-                val incomingOffers = transfers.filter { it.direction == "incoming" && it.status == "offered" }
-                if (incomingOffers.isEmpty() || mainHasClipboardFocus.get()) {
-                    notifications.cancel(TRANSFER_NOTIFICATION_ID)
-                } else {
-                    val first = incomingOffers.first()
-                    val title = if (incomingOffers.size == 1) {
-                        "Incoming file from ${first.peerDeviceName}"
-                    } else {
-                        "${incomingOffers.size} incoming file transfers"
+            combine(engineState, UniSyncBridge.stateVersion, mainForeground) { state, _, _ -> state }
+                .collect { state ->
+                    if (state != EngineState.READY) {
+                        powerLocks?.setDirectTransferActive(false)
+                        return@collect
                     }
-                    val body = if (incomingOffers.size == 1) {
-                        "${first.totalFiles} file(s) waiting for your approval"
-                    } else {
-                        "Open UniSync Transfers tab to accept or decline"
+                    delay(150)
+                    val transfers = SendStageManager.refreshTransfers(this@UniSyncForegroundService)
+                    if (transfers == null) {
+                        powerLocks?.setDirectTransferActive(SendStageManager.hasActiveStaging())
+                        return@collect
                     }
-                    val openSend = PendingIntent.getActivity(
-                        this@UniSyncForegroundService,
-                        TRANSFER_NOTIFICATION_ID,
-                        Intent(this@UniSyncForegroundService, MainActivity::class.java).apply {
-                            putExtra(EXTRA_OPEN_TAB, TAB_SEND)
-                        },
-                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                    )
-                    val notification = NotificationCompat.Builder(this@UniSyncForegroundService, TRANSFERS_CHANNEL_ID)
-                        .setSmallIcon(R.drawable.ic_stat_unisync)
-                        .setContentTitle(title)
-                        .setContentText(body)
-                        .setContentIntent(openSend)
-                        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                        .setAutoCancel(true)
-                        .build()
-                    runCatching { notifications.notify(TRANSFER_NOTIFICATION_ID, notification) }
+                    val activeDirect = SendStageManager.hasActiveStaging() ||
+                        transfers.any { isActiveDirectTransferStatus(it.status) }
+                    powerLocks?.setDirectTransferActive(activeDirect)
+
+                    val incomingOffers = transfers.filter { it.direction == "incoming" && it.status == "offered" }
+                    if (incomingOffers.isNotEmpty()) {
+                        powerLocks?.pulseSyncBurst(scope)
+                    }
+                    if (incomingOffers.isEmpty() || mainHasClipboardFocus.get()) {
+                        notifications.cancel(TRANSFER_NOTIFICATION_ID)
+                    } else {
+                        val first = incomingOffers.first()
+                        val title = if (incomingOffers.size == 1) {
+                            "Incoming file from ${first.peerDeviceName}"
+                        } else {
+                            "${incomingOffers.size} incoming file transfers"
+                        }
+                        val body = if (incomingOffers.size == 1) {
+                            "${first.totalFiles} file(s) waiting for your approval"
+                        } else {
+                            "Open UniSync Transfers tab to accept or decline"
+                        }
+                        val openSend = PendingIntent.getActivity(
+                            this@UniSyncForegroundService,
+                            TRANSFER_NOTIFICATION_ID,
+                            Intent(this@UniSyncForegroundService, MainActivity::class.java).apply {
+                                putExtra(EXTRA_OPEN_TAB, TAB_SEND)
+                                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            },
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                        )
+                        val notification = NotificationCompat.Builder(this@UniSyncForegroundService, TRANSFERS_CHANNEL_ID)
+                            .setSmallIcon(R.drawable.ic_stat_unisync)
+                            .setContentTitle(title)
+                            .setContentText(body)
+                            .setContentIntent(openSend)
+                            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                            .setAutoCancel(true)
+                            .build()
+                        runCatching { notifications.notify(TRANSFER_NOTIFICATION_ID, notification) }
+                    }
                 }
-            }
         }
+
+        // Observe incoming Team Arrival Offers & active Team dispatches on stateVersion/focus changes.
+        scope.launch {
+            combine(engineState, UniSyncBridge.stateVersion, mainForeground) { state, _, _ -> state }
+                .collect { state ->
+                    if (state != EngineState.READY) {
+                        powerLocks?.setTeamTransferActive(false)
+                        if (state == EngineState.STOPPED || state == EngineState.FAILED) {
+                            TeamOfferNotificationManager.cancel(this@UniSyncForegroundService)
+                        }
+                        return@collect
+                    }
+                    delay(150)
+                    refreshTeamOffersAndTransfers()
+                }
+        }
+    }
+
+    internal suspend fun refreshTeamOffersAndTransfers() = teamOffersGuard.withLock {
+        if (destroyed.get() || engineState.value != EngineState.READY) return@withLock
+        val inboxList = runCatching { UniSyncBridge.workspace("inbox.list") }.getOrNull()
+        if (inboxList != null) {
+            val offers = TeamOfferNotificationManager.parsePendingOffers(inboxList)
+            TeamOfferNotificationManager.reconcile(
+                context = this@UniSyncForegroundService,
+                offers = offers,
+                appInForeground = mainHasClipboardFocus.get()
+            )
+        }
+        val inboxHistory = runCatching { UniSyncBridge.workspace("inbox.history") }.getOrNull()
+        val dispatchReceipts = runCatching {
+            UniSyncBridge.workspace("dispatch.receipts", JSONObject().put("limit", 20))
+        }.getOrNull()
+        val activeTeamTransfer = TeamOfferNotificationManager.hasActiveTeamTransfer(
+            inboxHistoryJson = inboxHistory,
+            dispatchReceiptsJson = dispatchReceipts
+        )
+        powerLocks?.setTeamTransferActive(activeTeamTransfer)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             markStopped()
+            cancelTaskRemovedRecovery(applicationContext)
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -550,6 +655,14 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (stoppedByUser.get() || destroyed.get() || !hasProfile(this)) return
+        // Keep START_STICKY service running AND schedule a bounded AlarmManager safety net
+        // in case an aggressive OEM ROM tears down the process after swiping from Recents.
+        scheduleTaskRemovedRecovery(applicationContext)
+    }
+
     override fun onDestroy() {
         destroyed.set(true)
         if (networkCallbackRegistered) {
@@ -573,7 +686,10 @@ class UniSyncForegroundService : Service() {
         }
         scope.cancel()
         OtpNotificationManager.reconcile(this) { emptyList() }
+        TeamOfferNotificationManager.cancel(this)
         markDestroyed()
+        powerLocks?.releaseAll()
+        powerLocks = null
         releaseMulticastLock()
         if (engineJob != null) nativeCleanupScope.launch { runCatching { UniSyncBridge.stop() } }
         getSystemService(NotificationManager::class.java)?.apply {
@@ -595,10 +711,15 @@ class UniSyncForegroundService : Service() {
         updateMulticastLock()
     }
 
-    private fun updateMulticastLock() {
+    internal fun updateMulticastLock() {
         synchronized(multicastGuard) {
             val lock = multicastLock ?: return
-            val shouldHold = isOnWifi && screenInteractive && !destroyed.get()
+            val shouldHold = shouldHoldMulticastLock(
+                isOnWifi = isOnWifi,
+                screenInteractive = screenInteractive,
+                hasActiveSyncOrTransfer = powerLocks?.hasActiveWork == true,
+                destroyed = destroyed.get()
+            )
             runCatching {
                 if (shouldHold && !lock.isHeld) {
                     lock.acquire()
@@ -607,6 +728,19 @@ class UniSyncForegroundService : Service() {
                 }
             }
         }
+    }
+
+    internal fun setWifiStateForTesting(onWifi: Boolean) {
+        isOnWifi = onWifi
+        updateMulticastLock()
+    }
+
+    internal fun handleSystemBroadcastForTesting(intent: Intent) {
+        systemStateReceiver.onReceive(this, intent)
+    }
+
+    internal fun isMulticastLockHeldForTesting(): Boolean = synchronized(multicastGuard) {
+        runCatching { multicastLock?.isHeld == true }.getOrDefault(false)
     }
 
     private fun releaseMulticastLock() {
@@ -618,13 +752,21 @@ class UniSyncForegroundService : Service() {
     }
 
     @Synchronized
-    private fun scheduleConnectivityRefresh() {
+    private fun scheduleConnectivityRefresh(immediate: Boolean = false) {
         if (engineState.value != EngineState.READY) return
         reconnectDebounceJob?.cancel()
+        val testHook = connectivityRefreshHookForTesting
+        if (immediate && testHook != null) {
+            runCatching { testHook() }
+            return
+        }
         reconnectDebounceJob = scope.launch {
-            delay(350)
+            if (!immediate) delay(350)
             if (engineState.value == EngineState.READY) {
-                runCatching { UniSyncBridge.refreshConnectivity() }
+                runCatching {
+                    val hook = connectivityRefreshHookForTesting
+                    if (hook != null) hook() else UniSyncBridge.refreshConnectivity()
+                }
             }
         }
     }
@@ -633,12 +775,38 @@ class UniSyncForegroundService : Service() {
         !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mainHasClipboardFocus.get() || isUniSyncKeyboardDefault(this))
 
-    private fun foregroundServiceType(): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun foregroundServiceType(): Int = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        } else {
-            0
+        else -> 0
+    }
+
+    private fun promoteToForeground(notification: Notification): Boolean {
+        val primaryType = foregroundServiceType()
+        val primary = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, primaryType)
         }
+        if (primary.isSuccess) return true
+        Log.w(LOG_TAG, "startForeground failed with type=$primaryType", primary.exceptionOrNull())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            primaryType != ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        ) {
+            val fallback = runCatching {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            }
+            if (fallback.isSuccess) return true
+            Log.e(LOG_TAG, "startForeground connectedDevice fallback failed", fallback.exceptionOrNull())
+        }
+        return false
+    }
 
     private fun ensureNotificationChannels() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
@@ -667,6 +835,7 @@ class UniSyncForegroundService : Service() {
         nm.createNotificationChannel(syncChannel)
         nm.createNotificationChannel(pairingChannel)
         nm.createNotificationChannel(transferChannel)
+        TeamOfferNotificationManager.ensureChannel(this)
         OtpNotificationManager.ensureChannel(this)
     }
 
@@ -725,7 +894,29 @@ class UniSyncForegroundService : Service() {
         const val TAB_CIRCLE = "circle"
         const val TAB_CODES = "codes"
         const val TAB_CAPTURE = "capture"
+        const val TAB_TEAM_INBOX = "inbox"
         const val TRANSFERS_CHANNEL_ID = "unisync_file_transfers"
+        const val TEAM_OFFERS_CHANNEL_ID = TeamOfferNotificationManager.CHANNEL_ID
+
+        private val ACTIVE_DIRECT_TRANSFER_STATUSES = setOf(
+            "transferring",
+            "sending",
+            "receiving",
+            "streaming",
+            "verifying",
+            "resuming",
+            "accepted"
+        )
+
+        internal fun shouldHoldMulticastLock(
+            isOnWifi: Boolean,
+            screenInteractive: Boolean,
+            hasActiveSyncOrTransfer: Boolean,
+            destroyed: Boolean
+        ): Boolean = !destroyed && isOnWifi && (screenInteractive || hasActiveSyncOrTransfer)
+
+        internal fun isActiveDirectTransferStatus(status: String): Boolean =
+            status.trim().lowercase() in ACTIVE_DIRECT_TRANSFER_STATUSES
 
         private val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
         private val nativeCleanupScope = CoroutineScope(SupervisorJob() + nativeLifecycleDispatcher)
@@ -743,15 +934,25 @@ class UniSyncForegroundService : Service() {
         }
         private val clipboardAccessVersion = MutableStateFlow(0L)
         private val mainHasClipboardFocus = AtomicBoolean(false)
+        private val mainForeground = MutableStateFlow(false)
         private val stoppedByUser = AtomicBoolean(false)
+
+        @Volatile
+        internal var connectivityRefreshHookForTesting: (() -> Unit)? = null
+
+        @Volatile
+        internal var foregroundServiceStarterForTesting: ((Context, Intent) -> Boolean)? = null
 
         // Both service lifecycles and clipboard callbacks run on the main thread.
         private var clipboardObservers = 0
         internal val observingClipboard: Boolean
             get() = clipboardObservers > 0 && mutableEngineState.value != EngineState.FAILED
 
+        internal fun isStoppedByUser(): Boolean = stoppedByUser.get()
+
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
             if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return
+            mainForeground.value = hasFocus
             clipboardAccessChanged()
         }
 
@@ -772,6 +973,10 @@ class UniSyncForegroundService : Service() {
         private const val TRANSFER_NOTIFICATION_ID = 14131
         private const val CAPTURE_ACTION_REQUEST_CODE = 14132
         private const val STOP_ACTION_REQUEST_CODE = 14133
+        internal const val RECOVERY_CHANNEL_ID = "unisync_sync_recovery"
+        internal const val RECOVERY_NOTIFICATION_ID = 14136
+        internal const val TASK_REMOVED_RECOVERY_REQUEST_CODE = 14137
+        internal const val TASK_REMOVED_RECOVERY_DELAY_MS = 2_000L
 
         fun profileDirectory(context: Context): File = context.filesDir.resolve("unisync-data")
 
@@ -817,18 +1022,45 @@ class UniSyncForegroundService : Service() {
         internal fun resetLifecycleForTesting() {
             markStopped()
             stoppedByUser.set(false)
+            mainHasClipboardFocus.set(false)
+            mainForeground.value = false
+            connectivityRefreshHookForTesting = null
+            foregroundServiceStarterForTesting = null
+            TeamOfferNotificationManager.resetForTesting()
+            OtpNotificationManager.resetAnnouncedForTesting()
         }
 
         @Synchronized
         fun start(context: Context): Boolean {
             stoppedByUser.set(false)
-            return requestStart(context)
+            return requestStart(context, postRecoveryOnBlock = false)
+        }
+
+        /**
+         * Starts the foreground service from `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` while
+         * safely handling Android 14/15 (`targetSdk 35`) background FGS restrictions.
+         */
+        @Synchronized
+        internal fun startFromBootOrUpdate(context: Context): Boolean {
+            stoppedByUser.set(false)
+            return requestStart(context, postRecoveryOnBlock = true)
+        }
+
+        /**
+         * Safely restarts the foreground service from [ServiceRestartReceiver] after
+         * Recents swipe-away, honoring an explicit user Stop and catching API 31–35 restrictions.
+         */
+        @Synchronized
+        internal fun restartFromBackgroundRecovery(context: Context): Boolean {
+            if (stoppedByUser.get() || !hasProfile(context)) return false
+            if (engineState.value == EngineState.STARTING || engineState.value == EngineState.READY) return true
+            return requestStart(context, postRecoveryOnBlock = true)
         }
 
         // Resume a lost service only while the activity is visible. Honour notification Stop.
         @Synchronized
         internal fun resumeIfAllowed(context: Context): Boolean =
-            !stoppedByUser.get() && requestStart(context)
+            !stoppedByUser.get() && requestStart(context, postRecoveryOnBlock = false)
 
         internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
             if (explicit) start(context) else resumeIfAllowed(context)
@@ -836,20 +1068,135 @@ class UniSyncForegroundService : Service() {
         @Synchronized
         internal fun stop(context: Context) {
             markStopped()
+            cancelTaskRemovedRecovery(context)
+            cancelRecoveryNotification(context)
             context.stopService(Intent(context, UniSyncForegroundService::class.java))
         }
 
-        private fun requestStart(context: Context): Boolean {
+        internal fun taskRemovedRecoveryPendingIntent(context: Context, create: Boolean = true): PendingIntent? {
+            val intent = Intent(context.applicationContext, ServiceRestartReceiver::class.java).apply {
+                action = ServiceRestartReceiver.ACTION_RESTART_SERVICE
+            }
+            val flags = PendingIntent.FLAG_IMMUTABLE or
+                if (create) PendingIntent.FLAG_UPDATE_CURRENT else PendingIntent.FLAG_NO_CREATE
+            return PendingIntent.getBroadcast(
+                context.applicationContext,
+                TASK_REMOVED_RECOVERY_REQUEST_CODE,
+                intent,
+                flags
+            )
+        }
+
+        internal fun scheduleTaskRemovedRecovery(
+            context: Context,
+            delayMs: Long = TASK_REMOVED_RECOVERY_DELAY_MS
+        ): Boolean {
+            if (stoppedByUser.get() || !hasProfile(context)) return false
+            val alarmManager = context.applicationContext.getSystemService(AlarmManager::class.java) ?: return false
+            val pi = taskRemovedRecoveryPendingIntent(context, create = true) ?: return false
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(500L)
+            return runCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                true
+            }.onFailure { err ->
+                Log.w(LOG_TAG, "Couldn't schedule task-removed recovery alarm", err)
+            }.getOrDefault(false)
+        }
+
+        internal fun cancelTaskRemovedRecovery(context: Context) {
+            val pi = taskRemovedRecoveryPendingIntent(context, create = false) ?: return
+            runCatching {
+                context.applicationContext.getSystemService(AlarmManager::class.java)?.cancel(pi)
+                pi.cancel()
+            }
+        }
+
+        private fun isForegroundServiceStartNotAllowed(t: Throwable): Boolean =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                t is ForegroundServiceStartNotAllowedException
+
+        private fun postBackgroundRecoveryNotification(context: Context) {
+            val appContext = context.applicationContext
+            val nm = appContext.getSystemService(NotificationManager::class.java) ?: return
+            runCatching {
+                val recoveryChannel = NotificationChannel(
+                    RECOVERY_CHANNEL_ID,
+                    "UniSync Background Recovery",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Alerts if Android pauses background sync after restart"
+                }
+                nm.createNotificationChannel(recoveryChannel)
+                val openIntent = Intent(appContext, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val openPi = PendingIntent.getActivity(
+                    appContext,
+                    RECOVERY_NOTIFICATION_ID,
+                    openIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val title = runCatching { appContext.getString(R.string.notif_recovery_title) }
+                    .getOrDefault("UniSync background sync paused")
+                val body = runCatching { appContext.getString(R.string.notif_recovery_body) }
+                    .getOrDefault("Android paused background sync after restart. Tap to resume encrypted sync.")
+                val notification = NotificationCompat.Builder(appContext, RECOVERY_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_unisync)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setContentIntent(openPi)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(RECOVERY_NOTIFICATION_ID, notification)
+            }
+        }
+
+        private fun cancelRecoveryNotification(context: Context) {
+            runCatching {
+                context.applicationContext.getSystemService(NotificationManager::class.java)
+                    ?.cancel(RECOVERY_NOTIFICATION_ID)
+            }
+        }
+
+        private fun requestStart(context: Context, postRecoveryOnBlock: Boolean): Boolean {
             if (!profileDirectory(context).isDirectory) return false
             if (engineState.value == EngineState.STARTING || engineState.value == EngineState.READY) return true
             val now = SystemClock.elapsedRealtime()
             if (now < pendingUntil) return true
             mutableEngineState.value = EngineState.STOPPED
             pendingUntil = now + 10_000L
-            val queued = runCatching {
-                context.startForegroundService(Intent(context, UniSyncForegroundService::class.java)) != null
-            }.getOrDefault(false)
-            if (!queued) clearPendingStart()
+            val serviceIntent = Intent(context, UniSyncForegroundService::class.java)
+            var blockedByOs = false
+            val queued = try {
+                val starter = foregroundServiceStarterForTesting
+                if (starter != null) {
+                    starter(context, serviceIntent)
+                } else {
+                    context.startForegroundService(serviceIntent) != null
+                }
+            } catch (e: SecurityException) {
+                blockedByOs = true
+                Log.w(LOG_TAG, "Background foreground-service start blocked by security policy", e)
+                false
+            } catch (e: IllegalStateException) {
+                blockedByOs = true
+                if (isForegroundServiceStartNotAllowed(e)) {
+                    Log.w(LOG_TAG, "ForegroundServiceStartNotAllowedException starting sync service from background", e)
+                } else {
+                    Log.w(LOG_TAG, "IllegalStateException starting sync service", e)
+                }
+                false
+            } catch (t: Throwable) {
+                Log.e(LOG_TAG, "Unexpected error starting UniSyncForegroundService", t)
+                false
+            }
+            if (!queued) {
+                clearPendingStart()
+                if (blockedByOs && postRecoveryOnBlock) {
+                    postBackgroundRecoveryNotification(context)
+                }
+            }
             return queued
         }
     }
