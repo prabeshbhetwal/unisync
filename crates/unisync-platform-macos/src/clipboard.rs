@@ -1675,21 +1675,43 @@ impl AbortOnDrop {
         self.0.as_ref().is_some_and(|handle| !handle.is_finished())
     }
 
-    fn clear(&mut self) {
-        if let Some(prev) = self.0.take() {
+    fn abort(&self) {
+        if let Some(prev) = &self.0 {
             prev.abort();
         }
     }
 
-    fn set(&mut self, handle: JoinHandle<()>) {
-        self.clear();
-        self.0 = Some(handle);
+    async fn next_baseline(
+        &mut self,
+        poller: &Mutex<MacosPollerState>,
+        incoming: HlcTimestamp,
+        read_count: impl Fn() -> Option<i64>,
+    ) -> Result<i64, &'static str> {
+        // Aborting a task cannot interrupt a synchronous native commit. Join it
+        // without holding a session or poller lock so AppKit can finish the write
+        // and the worker can publish its revision before we admit the next paste.
+        let observed = if let Some(previous) = self.0.take().filter(|task| !task.is_finished()) {
+            let before = read_count();
+            previous.abort();
+            let _ = previous.await;
+            Some(before.ok_or("inactive_session")?)
+        } else {
+            None
+        };
+        let current = read_count().ok_or("inactive_session")?;
+        let poller = lock_unpoisoned(poller);
+        if let Some(before) = observed {
+            // Only an automatic delivery can advance the baseline while waiting.
+            poller.can_commit_remote_paste(before, current, incoming)?;
+        }
+        poller.can_accept_remote_paste(current, incoming)?;
+        Ok(current)
     }
 }
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.clear();
+        self.abort();
     }
 }
 
@@ -1727,7 +1749,7 @@ async fn run_remote_paste_applier(
                             lock_unpoisoned(&poller_state)
                                 .record_local_hlc(local_rec.updated_hlc);
                             if should_abort {
-                                active_prepare.clear();
+                                active_prepare.abort();
                             }
                             None
                         }
@@ -1793,30 +1815,7 @@ async fn run_remote_paste_applier(
             );
             continue;
         }
-        // 1. Local pasteboard sequence/revision check FIRST (before collecting
-        //    text or pulling any remote image/file bytes).
-        let Some(baseline_cc) = session.commit(current_change_count) else {
-            continue;
-        };
-        if retry
-            .as_ref()
-            .is_some_and(|p| !p.can_retry(&session, baseline_cc))
-        {
-            continue;
-        }
-        if let Err(reason) = lock_unpoisoned(&poller_state)
-            .can_accept_remote_paste(baseline_cc, record.updated_hlc)
-        {
-            debug!(
-                item_id = %record.id,
-                reason,
-                "skipped automatic macOS remote paste due to newer local clipboard revision"
-            );
-            continue;
-        }
-
-        // 2. Receiving-device policy check BEFORE pulling any remote image or
-        //    registering lazy file promises.
+        // 1. A history-only arrival must not abort a permitted in-flight paste.
         if let RemotePastePolicyDecision::HistoryOnly { reason } =
             evaluate_engine_remote_policy(&engine, &record)
         {
@@ -1826,6 +1825,26 @@ async fn run_remote_paste_applier(
                 reason,
                 "kept remote clipboard item in history only under current macOS policy"
             );
+            continue;
+        }
+
+        // 2. Settle any native commit before recording the next baseline.
+        let baseline_cc = match active_prepare
+            .next_baseline(&poller_state, record.updated_hlc, || {
+                session.commit(current_change_count)
+            })
+            .await
+        {
+            Ok(count) => count,
+            Err(reason) => {
+                debug!(item_id = %record.id, reason, "skipped automatic macOS remote paste");
+                continue;
+            }
+        };
+        if retry
+            .as_ref()
+            .is_some_and(|p| !p.can_retry(&session, baseline_cc))
+        {
             continue;
         }
 
@@ -2003,7 +2022,7 @@ async fn run_remote_paste_applier(
                 lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
             }
         });
-        active_prepare.set(prep_task);
+        active_prepare = AbortOnDrop(Some(prep_task));
     }
 }
 
@@ -2046,6 +2065,67 @@ pub fn clean_staging_item(staging_root: &Path, item_id: Uuid) -> std::io::Result
 mod tests {
     use super::*;
     use unisync_core::EngineConfig;
+
+    #[tokio::test]
+    async fn supersession_waits_for_native_commit_and_preserves_intervening_copies() {
+        use std::sync::atomic::AtomicI64;
+
+        let peer = DeviceId::from_ed25519_pub(&[9; 32]);
+        let older = HlcTimestamp::new(1000, 0, peer);
+        let newer = HlcTimestamp::new(2000, 0, peer);
+        for intervening_copy in [false, true] {
+            let poller = Arc::new(Mutex::new(MacosPollerState::new(10, 3)));
+            let count = Arc::new(AtomicI64::new(10));
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let state = poller.clone();
+            let native = count.clone();
+            // A has passed its generation check and cannot be cancelled inside AppKit.
+            let mut active = AbortOnDrop(Some(tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                native.store(11, Ordering::SeqCst);
+                lock_unpoisoned(&state).record_remote_applied(11, older);
+                if intervening_copy {
+                    native.store(12, Ordering::SeqCst);
+                    lock_unpoisoned(&state).record_captured(12);
+                }
+            })));
+            ready.await.unwrap();
+            let baseline =
+                active.next_baseline(&poller, newer, || Some(count.load(Ordering::SeqCst)));
+            tokio::pin!(baseline);
+            tokio::select! {
+                biased;
+                result = &mut baseline => panic!("B admitted before A finished: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            resume.send(()).unwrap();
+            if intervening_copy {
+                assert_eq!(baseline.await, Err("local_pasteboard_changed_before_write"));
+                continue;
+            }
+            let expected = baseline.await.unwrap();
+            assert_eq!(expected, 11);
+
+            // A new image must also latch the settled count for early availability.
+            let mut images = PendingImageRetryState::new();
+            let (generation, attempt) = images.begin_image_prepare(newer, 1, expected);
+            assert_eq!(
+                images.on_availability_changed(1),
+                AvailabilityOutcome::RecordedForInFlight
+            );
+            assert_eq!(
+                images.finish_prepare_retryable_err(generation, Some(attempt)),
+                Some(attempt)
+            );
+            assert_eq!(images.take_awaiting_for_attempt(attempt), Some((1, 11)));
+
+            assert!(count
+                .compare_exchange(expected, 12, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok());
+        }
+    }
 
     #[test]
     fn native_text_commit_rejects_stale_and_competing_writes() {
