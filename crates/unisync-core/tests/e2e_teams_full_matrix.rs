@@ -4120,23 +4120,38 @@ async fn pro124_offline_subset_survives_both_restarts_and_future_sender_trust() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_sender_restart_resumes_streaming_subset() {
-    exercise_streaming_restart(false, false).await;
+    exercise_streaming_restart(RestartCase::BeforeInline).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_sender_restart_recovers_lost_verified_receipt() {
-    exercise_streaming_restart(true, false).await;
+    exercise_streaming_restart(RestartCase::LostReceipt).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_receiver_restart_after_inline_ack_replays_blob_manifest() {
-    exercise_streaming_restart(false, true).await;
+    exercise_streaming_restart(RestartCase::AfterInline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_incompatible_inline_replay_gets_a_terminal_reset() {
+    exercise_streaming_restart(RestartCase::EditedMetadata).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartCase {
+    BeforeInline,
+    LostReceipt,
+    AfterInline,
+    EditedMetadata,
 }
 
 // Split the connection at the inline batch. Both engines write their own
 // ledgers, but the test controls exactly which frames cross the crash boundary.
-async fn exercise_streaming_restart(lose_receipt: bool, file: bool) {
+async fn exercise_streaming_restart(case: RestartCase) {
     use unisync_protocol::TeamConsentDecision;
+    let file = matches!(case, RestartCase::AfterInline | RestartCase::EditedMetadata);
+    let lose_receipt = case == RestartCase::LostReceipt;
 
     let host_dir = tempdir().unwrap();
     let guest_dir = tempdir().unwrap();
@@ -4286,6 +4301,18 @@ async fn exercise_streaming_restart(lose_receipt: bool, file: bool) {
         assert!(recv.read_to_end(64).await.unwrap().is_empty());
         if file {
             // The inline manifest was consumed, but no blob crossed this link.
+            if case == RestartCase::EditedMetadata {
+                let mut changed = inline.clone();
+                if let TeamWireMessage::TeamDispatchInlineBatch { payloads, .. } = &mut changed {
+                    payloads[0].ocr_text = Some("new OCR result".into());
+                }
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                write_team_wire_message(&mut send, &changed).await.unwrap();
+                send.finish().unwrap();
+                assert!(matches!(recv.read_to_end(64).await,
+                    Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
+                    if code.into_inner() == 0x5444));
+            }
             return None;
         }
         let (mut ack, mut incoming) = conn.accept_bi().await.unwrap();
@@ -4322,6 +4349,12 @@ async fn exercise_streaming_restart(lose_receipt: bool, file: bool) {
         Some(committed)
     }).await.expect("control receipt delivery on the authenticated receiver link");
     assert!(guest.engine.list_pending_team_offers().is_empty());
+    if case == RestartCase::EditedMetadata {
+        assert_eq!(guest.engine.storage().get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Failed);
+        assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
+        guest.shutdown();
+        return;
+    }
     guest.shutdown();
     drop(guest);
     let host_cfg = host.config.clone();

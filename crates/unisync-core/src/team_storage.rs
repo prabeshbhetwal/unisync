@@ -1654,19 +1654,36 @@ impl Storage {
         })
     }
 
-    pub(crate) fn pending_team_responses(&self, now: u64) -> Result<Vec<DispatchId>, StorageError> {
+    pub(crate) fn pending_team_responses(&self, now: u64) -> Result<Vec<(DispatchId, DeviceId)>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT d.dispatch_id FROM team_dispatch_consents c
+                "SELECT d.dispatch_id, d.sender_device_id FROM team_dispatch_consents c
                  JOIN team_dispatches d ON d.dispatch_id=c.dispatch_id
                  WHERE c.delivered=0 AND d.direction='incoming'
                    AND d.status IN ('streaming','declined')
                    AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)
-                 ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64",
+                 ORDER BY ROW_NUMBER() OVER (PARTITION BY d.sender_device_id
+                           ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id),
+                          d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64",
             )?;
-            let rows = stmt.query_map([now as i64], |r| r.get::<_, String>(0))?;
-            rows.map(|s| Ok(DispatchId(parse_uuid(&s?, "dispatch_id")?)))
-                .collect()
+            let rows = stmt.query_map([now as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.map(|r| {
+                let (id, peer) = r?;
+                Ok((DispatchId(parse_uuid(&id, "dispatch_id")?), parse_device_id(&peer)?))
+            }).collect()
+        })
+    }
+
+    pub(crate) fn team_response_confirmed(&self, id: DispatchId) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_dispatches d
+                 JOIN team_dispatch_consents c USING(dispatch_id)
+                 WHERE d.dispatch_id=?1 AND d.direction='incoming' AND
+                    (d.status='accepted_verified' OR
+                     (c.delivered=1 AND d.status IN ('streaming', 'declined'))))",
+                [id.0.to_string()], |r| r.get(0),
+            )?)
         })
     }
 
@@ -1945,7 +1962,9 @@ impl Storage {
                  WHERE direction = 'outgoing'
                    AND status IN ('queued_offline', 'offering')
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
-                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
+                 ORDER BY ROW_NUMBER() OVER (PARTITION BY recipient_device_id
+                              ORDER BY last_attempt_ms, created_at_ms, dispatch_id),
+                          last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
                  LIMIT 64",
             )?;
             let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
@@ -3132,10 +3151,10 @@ mod tests {
                 TeamConsentDecision::Declined { reason: None }
             };
             assert!(storage.decide_team_offer(row.dispatch_id, &decision, false, 4_000).unwrap());
-            replies.push(row.dispatch_id);
+            replies.push((row.dispatch_id, peer_dev));
         }
         assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
-        assert_eq!(storage.mark_team_dispatches_attempted(&replies[..16], 5_000).unwrap(), 16);
+        assert_eq!(storage.mark_team_dispatches_attempted(&replies[..16].iter().map(|r| r.0).collect::<Vec<_>>(), 5_000).unwrap(), 16);
         replies.rotate_left(16);
         assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
 
@@ -3361,15 +3380,17 @@ mod tests {
         );
         assert_eq!(
             storage.pending_team_responses(3_001).unwrap(),
-            vec![inc_did]
+            vec![(inc_did, peer_dev)]
         );
         assert!(storage
             .list_pending_incoming_dispatches(3_001)
             .unwrap()
             .is_empty());
         assert!(storage.pending_team_responses(50_000).unwrap().is_empty());
+        assert!(!storage.team_response_confirmed(inc_did).unwrap());
         storage.mark_team_response_delivered(inc_did).unwrap();
         assert!(storage.pending_team_responses(3_001).unwrap().is_empty());
+        assert!(storage.team_response_confirmed(inc_did).unwrap());
 
         let out_did = DispatchId(Uuid::now_v7());
         let mut out_row = inc_row.clone();
