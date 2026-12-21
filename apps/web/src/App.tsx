@@ -297,7 +297,19 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
         }
       }
       if (!toSave.length) return latest;
-      await deps.saveClips(toSave);
+      try {
+        await deps.saveClips(toSave);
+      } catch (err) {
+        if (!isSessionActive(targetSession, targetGen)) {
+          aborted = true;
+          return latest;
+        }
+        throw err;
+      }
+      if (!isSessionActive(targetSession, targetGen)) {
+        aborted = true;
+        return latest;
+      }
       return Array.from(byId.values());
     });
 
@@ -494,6 +506,7 @@ export default function App() {
     upload = useRef<HTMLInputElement>(null);
   const channel = useRef<BroadcastChannel | null>(null),
     queue = useRef(Promise.resolve()),
+    relayLockGenRef = useRef(0),
     anchorRef = useRef<string | null>(null),
     rangeBaseRef = useRef<string[]>([]);
   const [copying, setCopying] = useState(false),
@@ -621,6 +634,7 @@ export default function App() {
 
   const transaction = useCallback(
     (work: (latest: Clip[]) => Promise<Clip[] | void>) => {
+      const lockGenAtStart = relayLockGenRef.current;
       const run = async () => {
         const { clips: latest } = await loadClips();
         const optimistic = await work(latest);
@@ -636,9 +650,11 @@ export default function App() {
           await navigator.locks.request("unisync.workspace.write", run);
         else await run();
       });
-      queue.current = next.catch((e) =>
-        notify("Workspace update failed. " + String(e)),
-      );
+      queue.current = next.catch((e) => {
+        if (relayLockGenRef.current === lockGenAtStart) {
+          notify("Workspace update failed. " + String(e));
+        }
+      });
       return next;
     },
     [reload],
@@ -781,6 +797,7 @@ export default function App() {
   }, []);
 
   const lockRelay = useCallback((message?: string) => {
+    relayLockGenRef.current += 1;
     relayRuntimeRef.current!.lock(message);
     setSessionGeneration(relayRuntimeRef.current!.getGeneration());
   }, []);

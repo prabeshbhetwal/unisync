@@ -28,6 +28,12 @@ let vaultKeyPromise;
 let otpCache = { items: null, fetchedAt: 0, desktopActive: false, generation: 0, fetchSeq: 0 };
 let otpCacheGeneration = 0;
 let otpFetchSeq = 0;
+const otpCacheInstanceId =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `sw-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+let otpLastInvalidatedAt = 0;
+let otpSessionRemoveFailedAtGen = -1;
 let otpSessionWriteQueue = Promise.resolve();
 let otpSessionPending = 0;
 let otpSettingsCache = null;
@@ -574,6 +580,8 @@ function scheduleOtpSessionOp(op) {
 function invalidateOtpCache() {
   otpCacheGeneration += 1;
   const gen = otpCacheGeneration;
+  otpLastInvalidatedAt = Math.max(otpLastInvalidatedAt, Date.now());
+  otpSessionRemoveFailedAtGen = -1;
   otpCache = {
     items: null,
     fetchedAt: 0,
@@ -581,9 +589,15 @@ function invalidateOtpCache() {
     generation: gen,
     fetchSeq: otpFetchSeq,
   };
-  void scheduleOtpSessionOp(() =>
-    extension.storage.session.remove("unisync_active_otps_cache"),
-  );
+  void scheduleOtpSessionOp(async () => {
+    try {
+      await extension.storage.session.remove("unisync_active_otps_cache");
+    } catch {
+      if (gen === otpCacheGeneration) {
+        otpSessionRemoveFailedAtGen = gen;
+      }
+    }
+  });
 }
 
 function native(host, message, timeoutMs = 900) {
@@ -694,8 +708,23 @@ async function resolveActiveHost(allowProbe = true, forceProbe = false) {
   return undefined;
 }
 
-function isNativeReplyFailure(reply) {
-  return reply === null || reply === undefined || typeof reply !== "object" || reply.ok === false;
+function isNativeReplyFailure(reply, message = null) {
+  if (reply === null || reply === undefined || typeof reply !== "object" || reply.ok === false) {
+    return true;
+  }
+  const op = message?.op || message?.type;
+  if (op === "consume_otp") {
+    const data = reply.data && typeof reply.data === "object" ? reply.data : null;
+    const consumed = data && "consumed" in data ? data.consumed : reply.consumed;
+    const burned = data && "burned" in data ? data.burned : reply.burned;
+    if (consumed === false) return true;
+    if (message?.burn && burned === false) return true;
+  } else if (op === "dismiss_otp") {
+    const data = reply.data && typeof reply.data === "object" ? reply.data : null;
+    const dismissed = data && "dismissed" in data ? data.dismissed : reply.dismissed;
+    if (dismissed === false) return true;
+  }
+  return false;
 }
 
 async function nativeWithFailover(message, timeoutMs = 1200, { forceProbe = false } = {}) {
@@ -706,7 +735,7 @@ async function nativeWithFailover(message, timeoutMs = 1200, { forceProbe = fals
 
   const triedHosts = new Set([initialHost]);
   const initialReply = await native(initialHost, message, timeoutMs);
-  if (!isNativeReplyFailure(initialReply)) {
+  if (!isNativeReplyFailure(initialReply, message)) {
     return {
       host: initialHost,
       reply: initialReply,
@@ -715,7 +744,7 @@ async function nativeWithFailover(message, timeoutMs = 1200, { forceProbe = fals
     };
   }
 
-  // Primary host failed (null/timeout/disconnect OR { ok: false }).
+  // Primary host failed (null/timeout/disconnect, { ok: false }, or op-level non-execution).
   // Exclude already-failed hosts when probing alternates so a primary host that still answers `ping`
   // cannot be re-picked instead of trying the alternate healthy host.
   let lastErrorReply = initialReply && typeof initialReply === "object" ? initialReply : null;
@@ -725,7 +754,7 @@ async function nativeWithFailover(message, timeoutMs = 1200, { forceProbe = fals
   for (const altHost of alternateHealthy) {
     triedHosts.add(altHost);
     const altReply = await native(altHost, message, timeoutMs);
-    if (!isNativeReplyFailure(altReply)) {
+    if (!isNativeReplyFailure(altReply, message)) {
       await saveCachedProbe(altHost);
       return {
         host: altHost,
@@ -1035,10 +1064,14 @@ async function readSessionOtpCache(now, expectedGen = otpCacheGeneration) {
           return checkNow - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
         }
       }
+      if (otpSessionRemoveFailedAtGen === otpCacheGeneration) {
+        return null;
+      }
       const { unisync_active_otps_cache: cached } =
         await extension.storage.session.get("unisync_active_otps_cache");
-      // Reject/discard any delayed storage.session read if otpCacheGeneration changed while awaiting.
-      if (genBeforeRead !== otpCacheGeneration) {
+      // Reject/discard any delayed storage.session read if otpCacheGeneration changed while awaiting
+      // or if session cache removal failed for the current generation.
+      if (genBeforeRead !== otpCacheGeneration || otpSessionRemoveFailedAtGen === otpCacheGeneration) {
         return null;
       }
       // Never overwrite an already-populated in-memory otpCache at the current generation with a delayed session read.
@@ -1051,8 +1084,18 @@ async function readSessionOtpCache(now, expectedGen = otpCacheGeneration) {
         return null;
       }
       const checkNow = Date.now();
+      const staleByInstanceGen =
+        cached &&
+        cached.instanceId === otpCacheInstanceId &&
+        cached.generation !== otpCacheGeneration;
+      const staleByInvalidation =
+        cached &&
+        otpLastInvalidatedAt > 0 &&
+        (!Number.isFinite(cached.fetchedAt) || cached.fetchedAt <= otpLastInvalidatedAt);
       if (
         cached &&
+        !staleByInstanceGen &&
+        !staleByInvalidation &&
         Array.isArray(cached.items) &&
         checkNow - cached.fetchedAt < OTP_CACHE_TTL_MS &&
         now - cached.fetchedAt < OTP_CACHE_TTL_MS
@@ -1086,11 +1129,12 @@ async function saveSessionOtpCache(items, desktopActive, fetchedAt, expectedGen,
     items,
     fetchedAt,
     desktopActive,
+    instanceId: otpCacheInstanceId,
     generation: otpCacheGeneration,
     fetchSeq: expectedFetchSeq ?? otpFetchSeq,
   };
   otpCache = nextCache;
-  await scheduleOtpSessionOp(() => {
+  await scheduleOtpSessionOp(async () => {
     if (expectedGen !== undefined && expectedGen !== otpCacheGeneration) return;
     if (
       expectedFetchSeq !== undefined &&
@@ -1099,11 +1143,22 @@ async function saveSessionOtpCache(items, desktopActive, fetchedAt, expectedGen,
     ) {
       return;
     }
-    return extension.storage.session.set({
+    await extension.storage.session.set({
       unisync_active_otps_cache: nextCache,
     });
+    if (otpCacheGeneration === nextCache.generation) {
+      otpSessionRemoveFailedAtGen = -1;
+    }
   });
-  return expectedGen === undefined || expectedGen === otpCacheGeneration;
+  if (expectedGen !== undefined && expectedGen !== otpCacheGeneration) return false;
+  if (
+    expectedFetchSeq !== undefined &&
+    otpCache.generation === otpCacheGeneration &&
+    expectedFetchSeq < otpCache.fetchSeq
+  ) {
+    return false;
+  }
+  return true;
 }
 
 async function getActiveOtps(hostname = "", force = false) {
@@ -1432,7 +1487,11 @@ async function dispatchAsync(msg) {
       burn,
     }).catch(() => null);
 
-    const desktopSucceeded = Boolean(desktopReply?.ok);
+    const desktopSucceeded = !isNativeReplyFailure(desktopReply, {
+      op: "consume_otp",
+      item_id: itemId,
+      burn,
+    });
     const localHandled = Boolean(localReply?.handledLocal);
     const desktopAttempted = attemptedHosts.length > 0;
 
@@ -1477,7 +1536,11 @@ async function dispatchAsync(msg) {
       item_id: itemId,
     }).catch(() => null);
 
-    const desktopSucceeded = Boolean(desktopReply?.ok);
+    const desktopSucceeded = !isNativeReplyFailure(desktopReply, {
+      op: "dismiss_otp",
+      item_id: itemId,
+      suppress_sender: suppressSender,
+    });
     const localHandled = Boolean(localReply?.handledLocal);
     const desktopAttempted = attemptedHosts.length > 0;
 
