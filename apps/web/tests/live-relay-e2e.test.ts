@@ -32,33 +32,79 @@ async function pickEphemeralPort(): Promise<number> {
 }
 
 function findPrebuiltRelay(): string | null {
-  const candidates = [
-    join(repoRoot, "target", "debug", process.platform === "win32" ? "unisync-relay.exe" : "unisync-relay"),
-    join(repoRoot, "target", "release", process.platform === "win32" ? "unisync-relay.exe" : "unisync-relay"),
+  const exe = process.platform === "win32" ? "unisync-relay.exe" : "unisync-relay";
+  const roots = [
+    ...(process.env.CARGO_TARGET_DIR ? [process.env.CARGO_TARGET_DIR] : []),
+    join(repoRoot, "target"),
   ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
+  for (const base of roots) {
+    for (const profile of ["debug", "release"]) {
+      const candidate = join(base, profile, exe);
+      if (existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
 
-async function waitForHealth(baseUrl: string, timeoutMs = 90_000): Promise<void> {
+async function ensureRelayBinary(): Promise<string> {
+  const existing = findPrebuiltRelay();
+  if (existing) return existing;
+  await new Promise<void>((resolve, reject) => {
+    const build = spawn("cargo", ["build", "-p", "unisync-relay"], {
+      cwd: repoRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    build.stdout?.resume();
+    build.stderr?.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    build.on("error", reject);
+    build.on("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`cargo build -p unisync-relay failed (${code}): ${stderr.slice(-500)}`));
+    });
+  });
+  const built = findPrebuiltRelay();
+  if (!built) throw new Error("unisync-relay binary not found after cargo build");
+  return built;
+}
+
+async function waitForHealth(
+  baseUrl: string,
+  proc: ChildProcess,
+  getStderr: () => string,
+  timeoutMs = 15_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown;
   while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`unisync-relay exited early (${proc.exitCode}): ${getStderr().slice(-500)}`);
+    }
     try {
       const service = await health(baseUrl);
       if (service.startsWith("unisync-relay")) return;
     } catch (err) {
       lastErr = err;
     }
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error(`unisync-relay did not become healthy in ${timeoutMs}ms: ${String(lastErr)}`);
+  throw new Error(`unisync-relay did not become healthy in ${timeoutMs}ms: ${String(lastErr)} ${getStderr().slice(-300)}`);
 }
 
 async function terminateProcess(proc: ChildProcess): Promise<void> {
-  if (proc.exitCode !== null || proc.killed) return;
+  if (proc.exitCode !== null) return;
+  if (process.platform === "win32" && proc.pid) {
+    await new Promise<void>((resolve) => {
+      const killer = spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        stdio: "ignore",
+      });
+      killer.on("error", () => resolve());
+      killer.on("exit", () => resolve());
+    });
+    return;
+  }
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
       try {
@@ -83,7 +129,7 @@ async function terminateProcess(proc: ChildProcess): Promise<void> {
 
 describe("Live unisync-relay end-to-end encrypted delivery", () => {
   test(
-    "delivers text, binary attachments, OTPs, and bursts between two Web clients while backgrounded",
+    "delivers text, binary attachments, OTPs, and bursts between two Web clients while always hidden",
     async () => {
       const port = await pickEphemeralPort();
       const baseUrl = `http://127.0.0.1:${port}`;
@@ -93,7 +139,7 @@ describe("Live unisync-relay end-to-end encrypted delivery", () => {
       const secret = "9f".repeat(32);
       const epoch = 1;
 
-      const prebuilt = findPrebuiltRelay();
+      const relayBin = await ensureRelayBinary();
       const relayArgs = [
         "--bind",
         `127.0.0.1:${port}`,
@@ -103,15 +149,18 @@ describe("Live unisync-relay end-to-end encrypted delivery", () => {
         "--allowed-origins",
         origin,
       ];
-      const proc = prebuilt
-        ? spawn(prebuilt, relayArgs, { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] })
-        : spawn("cargo", ["run", "-p", "unisync-relay", "--", ...relayArgs], {
-            cwd: repoRoot,
-            stdio: ["ignore", "pipe", "pipe"],
-          });
+      const proc = spawn(relayBin, relayArgs, {
+        cwd: repoRoot,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderrBuf = "";
+      proc.stdout?.resume();
+      proc.stderr?.on("data", (chunk) => {
+        stderrBuf = (stderrBuf + String(chunk)).slice(-4096);
+      });
 
       try {
-        await waitForHealth(baseUrl, prebuilt ? 15_000 : 120_000);
+        await waitForHealth(baseUrl, proc, () => stderrBuf, 15_000);
 
         // 1. Verify Bearer auth enforcement (401 without token) and CORS origin header
         const unauth = await fetch(`${baseUrl}/v1/mailboxes/${tag}?after_seq=0&limit=1`);
@@ -128,25 +177,26 @@ describe("Live unisync-relay end-to-end encrypted delivery", () => {
         const clientB = await connect(baseUrl, token, tag, secret, epoch);
         expect(clientA.fingerprint).toBe(clientB.fingerprint);
 
-        // 3. Prepare Client B background sync controller (simulated hidden tab)
+        // 3. Prepare Client B background sync controller (stays hidden the ENTIRE delivery window!)
         const receivedByB = new Map<string, Awaited<ReturnType<typeof receive>>["clips"][number]>();
+        let totalDeliveries = 0;
         const seqHistory: number[] = [];
-        let hidden = true;
         const syncB = createRelaySyncController({
           session: clientB,
           visibleIntervalMs: 120,
           hiddenIntervalMs: 150,
-          isHidden: () => hidden,
+          isHidden: () => true,
           onReceive: (res) => {
             if (res.nextSeq > 0) seqHistory.push(res.nextSeq);
             for (const c of res.clips) {
+              totalDeliveries += 1;
               receivedByB.set(c.id, c);
             }
           },
         });
         syncB.start(true);
 
-        // 4. Send Personal text, Work text, OTP, and Binary attachment while Client B is hidden
+        // 4. Send Personal text, Work text, OTP, and Binary attachment while Client B stays hidden
         const personalText = clip("Personal grocery list", "text", "Web A", false, "personal");
         const workText = clip("Q4 API design RFC", "text", "Web A", false, "work");
         const otpClip = clip("Your GitHub verification code is 739184. Valid for 10 minutes.");
@@ -165,18 +215,14 @@ describe("Live unisync-relay end-to-end encrypted delivery", () => {
         await send(clientA, otpClip);
         await send(clientA, binClip);
 
-        // 5. Burst of 20 concurrent encrypted text clips while Client B is backgrounded & busy
+        // 5. Burst of 20 concurrent encrypted text clips while Client B stays strictly hidden
         const burstClips = Array.from({ length: 20 }, (_, i) =>
           clip(`Burst message #${i + 1}`, "text", "Web A", i % 5 === 0, i % 2 === 0 ? "work" : "personal"),
         );
         await Promise.all(burstClips.map((c) => send(clientA, c)));
 
-        // Simulate tab wake (visibilitychange -> visible) and trigger immediate reconciliation
-        hidden = false;
-        await syncB.triggerReceive();
-
-        // Wait briefly if a poll cycle was already in flight
-        const deadline = Date.now() + 5_000;
+        // Wait for hidden-tab polling alone (no manual wake!) to deliver all 24 clips
+        const deadline = Date.now() + 8_000;
         const expectedCount = 4 + burstClips.length;
         while (receivedByB.size < expectedCount && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 100));
@@ -184,8 +230,9 @@ describe("Live unisync-relay end-to-end encrypted delivery", () => {
 
         syncB.stop();
 
-        // 6. Assert 100% encrypted round-trip delivery with zero drops or duplicates
+        // 6. Assert 100% encrypted round-trip delivery with zero drops and zero duplicate deliveries
         expect(receivedByB.size).toBe(expectedCount);
+        expect(totalDeliveries).toBe(expectedCount);
         expect(syncB.getAfterSeq()).toBeGreaterThanOrEqual(expectedCount);
 
         // Sequence monotonicity check

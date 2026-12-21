@@ -455,8 +455,12 @@ export default function App() {
     };
   }, []);
 
+  const sessionKey = session
+    ? `${session.base}|${session.tag}|${session.epoch}|${session.fingerprint}`
+    : "";
+
   useEffect(() => {
-    if (!session) return;
+    if (!sessionKey) return;
     let timer: ReturnType<typeof setTimeout>;
     const reset = () => {
       clearTimeout(timer);
@@ -473,7 +477,7 @@ export default function App() {
       window.removeEventListener("pointerdown", reset);
       window.removeEventListener("keydown", reset);
     };
-  }, [session]);
+  }, [sessionKey]);
 
   function dismiss() {
     if (dialog.current?.open) dialog.current.close();
@@ -751,10 +755,6 @@ export default function App() {
     [transaction],
   );
 
-  const sessionKey = session
-    ? `${session.base}|${session.tag}|${session.epoch}|${session.fingerprint}`
-    : "";
-
   useEffect(() => {
     const activeSession = sessionRef.current;
     if (!sessionKey || !activeSession) {
@@ -787,15 +787,12 @@ export default function App() {
     try {
       if (item) {
         if (controller) {
-          const ran = await controller.runExclusive(async (currentSession) => {
+          await controller.runExclusive(async (currentSession) => {
             await send(currentSession, item);
             update(item, { syncedViaRelay: true });
             notify("Sent · Encrypted");
             return true;
           });
-          if (ran === undefined) {
-            notify("A relay sync is already in progress. Catch-up queued.");
-          }
         } else {
           sync(true);
           try {
@@ -807,7 +804,7 @@ export default function App() {
           }
         }
       } else if (controller) {
-        const result = await controller.triggerReceive();
+        const result = await controller.triggerReceive({ throwOnError: true });
         if (result && result.clips.length === 0 && result.skipped === 0) {
           notify("0 new clips received");
         } else if (!result && controller.isSyncing()) {

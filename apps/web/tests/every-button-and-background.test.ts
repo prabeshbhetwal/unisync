@@ -121,6 +121,134 @@ describe("RelaySyncController background tab survival & concurrency", () => {
 
     controller.stop();
   });
+
+  test("does NOT advance afterSeq when onReceive throws, surfaces manual errors, queues concurrent uploads, and resets syncing on stop()", async () => {
+    const session = await makeSession({ afterSeq: 5 });
+    let shouldFailPersist = true;
+    let shouldFailFetch = false;
+    const syncingStates: boolean[] = [];
+    const seenErrors: unknown[] = [];
+
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 60_000,
+      hiddenIntervalMs: 60_000,
+      onSyncingChange: (s) => syncingStates.push(s),
+      onError: (e) => seenErrors.push(e),
+      receiveImpl: async (s) => {
+        if (shouldFailFetch) throw new Error("HTTP 401 unauthorized");
+        return {
+          clips: [clip("Incoming", "text", "Circle", false, "personal")],
+          skipped: 0,
+          nextSeq: s.afterSeq + 3,
+          hasMore: false,
+        };
+      },
+      onReceive: async () => {
+        if (shouldFailPersist) throw new Error("IndexedDB quota exceeded");
+      },
+    });
+
+    // 1. Vault write failure MUST keep afterSeq at 5 (never lose clip!)
+    await controller.triggerReceive();
+    expect(controller.getAfterSeq()).toBe(5);
+    expect(seenErrors.length).toBe(1);
+
+    // 2. Once persist recovers, afterSeq advances cleanly to 8
+    shouldFailPersist = false;
+    const okRes = await controller.triggerReceive();
+    expect(okRes?.nextSeq).toBe(8);
+    expect(controller.getAfterSeq()).toBe(8);
+
+    // 3. Manual receive with throwOnError surfaces HTTP 401
+    shouldFailFetch = true;
+    await expect(controller.triggerReceive({ throwOnError: true })).rejects.toThrow(/401/);
+
+    // 4. Piggybacked catch-up error must NOT fail an already-succeeded upload, and concurrent uploads are serialized (never dropped!)
+    const order: string[] = [];
+    const u1 = controller.runExclusive(async () => {
+      order.push("u1-start");
+      await new Promise((r) => setTimeout(r, 15));
+      order.push("u1-end");
+      return "first";
+    });
+    // Queue catch-up while u1 is in flight AND queue a 2nd upload u2
+    await controller.triggerReceive();
+    const u2 = controller.runExclusive(async () => {
+      order.push("u2-start");
+      order.push("u2-end");
+      return "second";
+    });
+    expect(await u1).toBe("first");
+    expect(await u2).toBe("second");
+    expect(order).toEqual(["u1-start", "u1-end", "u2-start", "u2-end"]);
+
+    // 5. stop() during an in-flight operation immediately clears syncing=false and late settle does not clobber
+    let releaseSlow!: () => void;
+    const slowPromise = controller.runExclusive(async () => {
+      await new Promise<void>((r) => {
+        releaseSlow = r;
+      });
+      return "late";
+    });
+    expect(controller.isSyncing()).toBe(true);
+    controller.stop();
+    expect(syncingStates[syncingStates.length - 1]).toBe(false);
+    releaseSlow();
+    await slowPromise;
+    expect(syncingStates[syncingStates.length - 1]).toBe(false);
+  });
+
+  test("aggregates received clips across multi-round catch-up and fires timer-driven hidden polling", async () => {
+    const session = await makeSession({ afterSeq: 0 });
+    let call = 0;
+    const delivered: string[] = [];
+    const controller = createRelaySyncController({
+      session,
+      visibleIntervalMs: 50,
+      hiddenIntervalMs: 50,
+      isHidden: () => true,
+      receiveImpl: async (s) => {
+        call += 1;
+        if (call === 1) {
+          return {
+            clips: [],
+            skipped: 1,
+            nextSeq: 1,
+            hasMore: true,
+          };
+        }
+        if (call === 2) {
+          return {
+            clips: [clip("Round 2 clip", "text", "Circle", false, "work")],
+            skipped: 0,
+            nextSeq: 2,
+            hasMore: false,
+          };
+        }
+        return {
+          clips: [clip("Timer poll clip", "text", "Circle", false, "personal")],
+          skipped: 0,
+          nextSeq: s.afterSeq + 1,
+          hasMore: false,
+        };
+      },
+      onReceive: (res) => {
+        for (const c of res.clips) delivered.push(c.text);
+      },
+    });
+
+    const agg = await controller.triggerReceive();
+    expect(agg?.clips).toHaveLength(1);
+    expect(agg?.skipped).toBe(1);
+    expect(agg?.nextSeq).toBe(2);
+
+    // Timer-driven hidden polling fires automatically without wake event
+    controller.start(false);
+    await new Promise((r) => setTimeout(r, 90));
+    controller.stop();
+    expect(delivered).toContain("Timer poll clip");
+  });
 });
 
 describe("Binary attachment encrypted round-trip", () => {
@@ -158,6 +286,7 @@ describe("Web Companion button & action audit", () => {
       "components/RelayPanel.tsx",
       "components/InlineClipRow.tsx",
       "components/Inspector.tsx",
+      "components/ClipView.tsx",
       "components/Downloads.tsx",
       "components/Appearance.tsx",
       "components/UpdateNotice.tsx",

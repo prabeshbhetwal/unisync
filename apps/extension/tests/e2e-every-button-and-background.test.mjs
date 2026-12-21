@@ -124,7 +124,9 @@ function createFakeIndexedDB() {
 function createBackgroundHarness({ nativeHandler, initialLocal = {}, initialSession = {}, activeTabUrl = "https://github.com/settings/security" } = {}) {
   const localStore = { ...initialLocal };
   const sessionStore = { ...initialSession };
+  // Alarm mock supporting get() + tracking create() calls
   const alarms = new Map();
+  let alarmCreateCount = 0;
   const nativeCalls = [];
   const storageChangedListeners = [];
   let messageListener = null;
@@ -172,8 +174,14 @@ function createBackgroundHarness({ nativeHandler, initialLocal = {}, initialSess
       },
     },
     alarms: {
+      get(name, cb) {
+        const val = alarms.get(name) || null;
+        if (typeof cb === "function") cb(val);
+        return Promise.resolve(val);
+      },
       create(name, info) {
-        alarms.set(name, info);
+        alarmCreateCount += 1;
+        alarms.set(name, { name, ...info });
       },
       onAlarm: {
         addListener(fn) {
@@ -265,6 +273,7 @@ function createBackgroundHarness({ nativeHandler, initialLocal = {}, initialSess
   return {
     sandbox,
     alarms,
+    getAlarmCreateCount: () => alarmCreateCount,
     nativeCalls,
     localStore,
     sessionStore,
@@ -306,36 +315,46 @@ test("MV3 background service worker schedules alarms, reconnects after idle TTL,
   let desktopOtps = [];
   const harness = createBackgroundHarness({
     nativeHandler(host, msg) {
+      if (host === "org.unisync.host" && !primaryAlive) return null;
       if (msg.op === "ping" || msg.type === "ping") {
-        if (host === "org.unisync.host") return primaryAlive ? { ok: true } : null;
-        if (host === "org.unisync.desktop") return { ok: true };
+        if (host === "org.unisync.host" || host === "org.unisync.desktop") return { ok: true };
         return null;
       }
       if (msg.op === "active_otps") {
-        if (host === "org.unisync.host" && !primaryAlive) return null;
         return { ok: true, data: desktopOtps };
       }
       if (msg.op === "consume_otp") {
-        if (host === "org.unisync.host" && !primaryAlive) return null;
         desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id || !msg.burn);
         return { ok: true, data: { consumed: true, burned: Boolean(msg.burn) } };
       }
       if (msg.op === "dismiss_otp") {
-        if (host === "org.unisync.host" && !primaryAlive) return null;
         desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
         return { ok: true, data: { dismissed: true } };
       }
+      if (msg.op === "capture_otp") {
+        return { ok: true, data: { id: "desk-otp-cap-1" } };
+      }
       if (msg.op === "copy") {
-        if (host === "org.unisync.host" && !primaryAlive) return null;
         return { ok: true, data: { id: "desk-copy-new" } };
+      }
+      if (msg.op === "list") {
+        return { ok: true, data: [] };
       }
       return { ok: false, error: "unsupported" };
     },
   });
 
-  // Alarm is registered on boot
+  // Alarm is registered on boot (async get() -> create())
+  await harness.waitIdle(10);
   assert.ok(harness.alarms.has("unisync-bg-sync"));
   assert.equal(harness.alarms.get("unisync-bg-sync").periodInMinutes, 1);
+  assert.equal(harness.getAlarmCreateCount(), 1);
+
+  // Repeated onStartup / onInstalled wakes must NOT reset the existing alarm
+  harness.triggerStartup();
+  harness.triggerInstalled();
+  await harness.waitIdle(20);
+  assert.equal(harness.getAlarmCreateCount(), 1, "existing alarm should not be recreated/reset");
 
   // Incoming OTP appears after worker has been idle > PROBE_TTL_MS (10s) without explicit PROBE_DESKTOP!
   desktopOtps = [
@@ -362,7 +381,8 @@ test("MV3 background service worker schedules alarms, reconnects after idle TTL,
   assert.equal(wakeRes.items.length, 1);
   assert.equal(wakeRes.items[0].id, "wake-otp-1");
 
-  // Primary host dies; next get_active_otps automatically clears stale probe and fails over to org.unisync.desktop!
+  // Primary host dies; ALL 6 native-host handlers (get_active_otps, consume_otp, dismiss_otp, capture_otp, NATIVE_COPY, NATIVE_LIST)
+  // must clear stale probe cache immediately (never negative-cache before probing) and fail over to org.unisync.desktop!
   primaryAlive = false;
   harness.advanceTime(4_000); // expire OTP cache (3s) while probe TTL (10s) is still fresh
   const failoverRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
@@ -374,11 +394,31 @@ test("MV3 background service worker schedules alarms, reconnects after idle TTL,
     "expected seamless failover to org.unisync.desktop",
   );
 
+  // Re-test failover on consume_otp, dismiss_otp, capture_otp, NATIVE_COPY, NATIVE_LIST when primary dies mid-TTL
+  for (const opCase of [
+    { msg: { type: "NATIVE_COPY", text: "hello failover", space: "work" }, expectedOp: "copy" },
+    { msg: { type: "NATIVE_LIST", space: "all", limit: 10 }, expectedOp: "list" },
+    { msg: { type: "capture_otp", raw_text: "Your code is 555666", sender: "Acme" }, expectedOp: "capture_otp" },
+    { msg: { type: "dismiss_otp", item_id: "wake-otp-2" }, expectedOp: "dismiss_otp" },
+  ]) {
+    primaryAlive = true;
+    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    primaryAlive = false;
+    const beforeLen = harness.nativeCalls.length;
+    await harness.invoke(opCase.msg);
+    const slice = harness.nativeCalls.slice(beforeLen);
+    assert.ok(
+      slice.some((c) => c.host === "org.unisync.desktop" && c.msg.op === opCase.expectedOp),
+      `expected ${opCase.msg.type} to fail over to org.unisync.desktop without 10s blackhole`,
+    );
+  }
+
   // After TTL expires, consume_otp still probes & delivers burn to desktop host
   harness.advanceTime(20_000);
   const consRes = await harness.invoke({ type: "consume_otp", item_id: "wake-otp-1", burn: true });
   assert.equal(consRes.ok, true);
   assert.equal(consRes.burned, true);
+  assert.ok(consRes.desktop?.ok === true, "expected live desktop ack on burn");
   assert.equal(desktopOtps.length, 0);
 
   // Alarm wake runs maintenance cleanly
@@ -386,6 +426,51 @@ test("MV3 background service worker schedules alarms, reconnects after idle TTL,
   harness.triggerAlarm("unisync-bg-sync");
   await harness.waitIdle(40);
   assert.ok(harness.nativeCalls.length > prevNativeCount);
+});
+
+test("in-flight get_active_otps cannot re-cache a burned desktop OTP after concurrent consume_otp completes", async () => {
+  let releaseGetOtp;
+  const otpGate = new Promise((resolve) => {
+    releaseGetOtp = resolve;
+  });
+  let otps = [
+    {
+      id: "race-otp-1",
+      preview_text: "424242",
+      origin_device_name: "Phone",
+      created_ms: Date.now(),
+      expires_at_ms: Date.now() + 240_000,
+      otp_info: { code: "424242", normalized_code: "424242", domain_hint: "github.com", service_name: "GitHub" },
+    },
+  ];
+  const harness = createBackgroundHarness({
+    async nativeHandler(host, msg) {
+      if (host !== "org.unisync.host") return null;
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "active_otps") {
+        const snapshot = [...otps];
+        await otpGate;
+        return { ok: true, data: snapshot };
+      }
+      if (msg.op === "consume_otp") {
+        otps = otps.filter((o) => o.id !== msg.item_id);
+        return { ok: true, data: { consumed: true, burned: true } };
+      }
+      return { ok: false };
+    },
+  });
+
+  await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+  // Start stale get_active_otps, burn concurrently, then let stale read finish
+  const staleReadPromise = harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
+  await harness.waitIdle(10);
+  await harness.invoke({ type: "consume_otp", item_id: "race-otp-1", burn: true });
+  releaseGetOtp();
+  await staleReadPromise;
+
+  // Next non-forced read MUST NOT return the burned OTP from cache!
+  const freshRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
+  assert.equal(freshRes.items.length, 0);
 });
 
 test("encrypted IndexedDB vault handles heavy incoming bursts without dropping OTPs and purges expired items on BACKGROUND_SYNC", async () => {
@@ -453,10 +538,10 @@ test("encrypted IndexedDB vault handles heavy incoming bursts without dropping O
   assert.equal(afterPurge.items[0].id, pinTarget.id);
   assert.equal(afterPurge.items[0].pinned, true);
 
-  // False-positive rejection: order/currency strings are ignored by capture_otp fallback
+  // False-positive rejection: text containing OTP keyword + order/currency numbers must hit prefixCtx guard and return null
   const falsePos1 = await harness.invoke({
     type: "capture_otp",
-    raw_text: "Your verification order #998877 has shipped for $123456.",
+    raw_text: "Your verification code note: order #998877 shipped, total $123456 in 2026.",
     sender: "Shop",
   });
   assert.equal(falsePos1.ok, true);
@@ -531,8 +616,9 @@ test("every button/control ID in popup.html and options.html is wired to a handl
   assert.match(popupJs, /desktopItems = desktopItems\.map\(/);
   assert.match(popupJs, /otpDismissed: true/);
 
-  // Verify options.js wraps unmute_otp_domain in try/catch
+  // Verify options.js wraps unmute_otp_domain in try/catch AND checks res?.ok === false
   assert.match(optionsJs, /try \{\s*const res = await sendRuntimeMessage\(\{ type: "unmute_otp_domain", domain \}\);/);
+  assert.match(optionsJs, /if \(res\?\.ok === false\)/);
 });
 
 test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and cleans up detached shadow hosts", async () => {
@@ -730,7 +816,7 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   closeBtn.dispatchEvent({ type: "click" });
   assert.equal(chip.isVisible(), false);
 
-  // Re-render and simulate external SPA DOM removal of host node
+  // Re-render and simulate external SPA DOM removal of host node -> next render() MUST re-attach cleanly without crashing!
   chip.render(
     target,
     {
@@ -743,6 +829,31 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   const hostEl = chip.getHostElement();
   assert.ok(hostEl);
   root.removeChild(hostEl);
+  assert.equal(chip.isVisible(), false);
+
+  // Re-rendering after external detachment must recreate/re-attach the host and stay visible
+  chip.render(
+    target,
+    {
+      id: "otp-stripe-4",
+      expires_at_ms: Date.now() + 120_000,
+      otp_info: { code: "778899", normalized_code: "778899", service_name: "Stripe", domain_hint: "stripe.com" },
+    },
+    { enabled: true, burnAfterPaste: false, maskByDefault: false, mutedDomains: [] },
+  );
+  assert.equal(chip.isVisible(), true);
+  assert.ok(chip.getShadowRoot().textContent.includes("778 899"));
+
+  // Rendering an already-expired OTP must return cleanly without throwing or leaving chip visible
+  chip.render(
+    target,
+    {
+      id: "otp-stripe-expired",
+      expires_at_ms: Date.now() - 10_000,
+      otp_info: { code: "000111", normalized_code: "000111", service_name: "Stripe", domain_hint: "stripe.com" },
+    },
+    { enabled: true, burnAfterPaste: false, maskByDefault: false, mutedDomains: [] },
+  );
   assert.equal(chip.isVisible(), false);
   chip.hide();
 });

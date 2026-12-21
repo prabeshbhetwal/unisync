@@ -628,6 +628,18 @@ async function saveCachedProbe(host) {
   }
 }
 
+async function clearCachedProbe() {
+  activeHost = undefined;
+  lastProbeAt = 0;
+  try {
+    if (extension.storage?.session) {
+      await extension.storage.session.remove("unisync_desktop_probe");
+    }
+  } catch {
+    /* session storage optional */
+  }
+}
+
 async function probe(force = false) {
   if (!force) {
     const cached = await readCachedProbe();
@@ -649,6 +661,30 @@ async function resolveActiveHost(allowProbe = true) {
     return activeHost;
   }
   return undefined;
+}
+
+async function nativeWithFailover(message, timeoutMs = 1200) {
+  let host = await resolveActiveHost(true);
+  if (!host) {
+    return { host: null, reply: null, desktopActive: false };
+  }
+  let reply = await native(host, message, timeoutMs);
+  if (reply === null) {
+    // Host disconnected or restarted; clear stale cache (do NOT negative-cache yet), re-probe, and retry once.
+    await clearCachedProbe();
+    await probe(true);
+    host = activeHost;
+    if (!host) {
+      // probe(true) confirmed zero live hosts (already negative-cached).
+      return { host: null, reply: null, desktopActive: false };
+    }
+    reply = await native(host, message, timeoutMs);
+    if (reply === null) {
+      await clearCachedProbe();
+      return { host: null, reply: null, desktopActive: false };
+    }
+  }
+  return { host, reply, desktopActive: true };
 }
 
 function openVaultDb() {
@@ -918,7 +954,8 @@ async function readSessionOtpCache(now) {
   return null;
 }
 
-async function saveSessionOtpCache(items, desktopActive, fetchedAt) {
+async function saveSessionOtpCache(items, desktopActive, fetchedAt, expectedGen) {
+  if (expectedGen !== undefined && expectedGen !== otpCacheGeneration) return false;
   otpCache = { items, fetchedAt, desktopActive };
   try {
     if (extension.storage?.session) {
@@ -929,6 +966,7 @@ async function saveSessionOtpCache(items, desktopActive, fetchedAt) {
   } catch {
     /* session storage optional */
   }
+  return true;
 }
 
 async function getActiveOtps(hostname = "", force = false) {
@@ -950,30 +988,12 @@ async function getActiveOtps(hostname = "", force = false) {
   }
 
   const genAtStart = otpCacheGeneration;
-  let host = await resolveActiveHost(true);
+  const { reply, desktopActive } = await nativeWithFailover({ op: "active_otps" }, 450);
   const desktopItems = [];
-  let desktopActive = Boolean(host);
-
-  if (host) {
-    let reply = await native(host, { op: "active_otps" }, 450);
-    if (reply === null) {
-      // Native host disconnected or restarted; clear stale probe and retry once.
-      await saveCachedProbe(undefined);
-      await probe(true);
-      host = activeHost;
-      if (host) {
-        reply = await native(host, { op: "active_otps" }, 450);
-      }
-    }
-    if (reply?.ok && Array.isArray(reply.data)) {
-      desktopActive = true;
-      for (const raw of reply.data) {
-        const normalized = normalizeWireOtpItem(raw, true);
-        if (normalized) desktopItems.push(normalized);
-      }
-    } else if (reply === null) {
-      desktopActive = false;
-      await saveCachedProbe(undefined);
+  if (reply?.ok && Array.isArray(reply.data)) {
+    for (const raw of reply.data) {
+      const normalized = normalizeWireOtpItem(raw, true);
+      if (normalized) desktopItems.push(normalized);
     }
   }
 
@@ -1004,9 +1024,10 @@ async function getActiveOtps(hostname = "", force = false) {
     merged.push(item);
   }
 
-  // Only commit to cache if no invalidating mutation raced with this fetch.
+  // Only commit to cache if no invalidating mutation or newer fetch raced with this fetch.
   if (genAtStart === otpCacheGeneration) {
-    await saveSessionOtpCache(merged, desktopActive, now);
+    otpCacheGeneration += 1;
+    await saveSessionOtpCache(merged, desktopActive, now, otpCacheGeneration);
   }
   return {
     ok: true,
@@ -1201,16 +1222,12 @@ async function dispatchAsync(msg) {
     const burn = typeof msg.burn === "boolean" ? msg.burn : Boolean(settings.burnAfterPaste);
     invalidateOtpCache();
 
-    let desktopReply = null;
-    const host = await resolveActiveHost(true);
-    if (host) {
-      desktopReply = await native(
-        host,
-        { op: "consume_otp", item_id: itemId, burn },
-        1200,
-      );
-      if (desktopReply === null) await saveCachedProbe(undefined);
-    }
+    const { reply: desktopReply } = await nativeWithFailover(
+      { op: "consume_otp", item_id: itemId, burn },
+      1200,
+    );
+    // Invalidate again after the native call so any in-flight get_active_otps cannot re-cache the pre-burn OTP.
+    invalidateOtpCache();
     const localReply = await enqueueVault({
       type: "CONSUME_OTP_LOCAL",
       item_id: itemId,
@@ -1231,16 +1248,11 @@ async function dispatchAsync(msg) {
     const suppressSender = Boolean(msg.suppress_sender ?? msg.suppressSender);
     invalidateOtpCache();
 
-    let desktopReply = null;
-    const host = await resolveActiveHost(true);
-    if (host) {
-      desktopReply = await native(
-        host,
-        { op: "dismiss_otp", item_id: itemId, suppress_sender: suppressSender },
-        1200,
-      );
-      if (desktopReply === null) await saveCachedProbe(undefined);
-    }
+    const { reply: desktopReply } = await nativeWithFailover(
+      { op: "dismiss_otp", item_id: itemId, suppress_sender: suppressSender },
+      1200,
+    );
+    invalidateOtpCache();
     const localReply = await enqueueVault({
       type: "DISMISS_OTP_LOCAL",
       item_id: itemId,
@@ -1258,23 +1270,19 @@ async function dispatchAsync(msg) {
     if (!rawText.trim()) return { ok: false, error: "missing raw_text" };
     invalidateOtpCache();
 
-    const host = await resolveActiveHost(true);
-    if (host) {
-      const reply = await native(
-        host,
-        {
-          op: "capture_otp",
-          raw_text: rawText,
-          title: msg.title,
-          sender: msg.sender,
-          channel: msg.channel || "clipboard",
-        },
-        1500,
-      );
-      if (reply?.ok) {
-        return { ok: true, data: reply.data, desktopActive: true };
-      }
-      if (reply === null) await saveCachedProbe(undefined);
+    const { reply, desktopActive } = await nativeWithFailover(
+      {
+        op: "capture_otp",
+        raw_text: rawText,
+        title: msg.title,
+        sender: msg.sender,
+        channel: msg.channel || "clipboard",
+      },
+      1500,
+    );
+    invalidateOtpCache();
+    if (reply?.ok) {
+      return { ok: true, data: reply.data, desktopActive: true };
     }
 
     const settings = await getOtpSettings();
@@ -1284,7 +1292,7 @@ async function dispatchAsync(msg) {
       Date.now(),
       settings.defaultTtlSecs,
     );
-    if (!extracted) return { ok: true, data: null, desktopActive: Boolean(host) };
+    if (!extracted) return { ok: true, data: null, desktopActive };
     const saved = await enqueueVault({
       type: "SAVE_CLIP",
       item: {
@@ -1302,7 +1310,7 @@ async function dispatchAsync(msg) {
         otp_info: extracted.otpInfo,
         expires_at_ms: extracted.expiresAtMs,
       },
-      desktopActive: Boolean(host),
+      desktopActive,
     };
   }
 
@@ -1339,20 +1347,15 @@ async function dispatchAsync(msg) {
       tab_domain: msg.tab_domain ?? msg.tabDomain ?? detectedDomain,
       space: explicitSpace || configuredSpace || undefined,
     });
-    const host = await resolveActiveHost(true);
-    if (!host) {
-      return { ok: true, handled: false, desktopActive: false, payload };
-    }
-    const reply = await native(host, payload, 1800);
+    const { reply, desktopActive } = await nativeWithFailover(payload, 1800);
     if (reply?.ok) {
       invalidateOtpCache();
       return { ok: true, handled: true, desktopActive: true, data: reply.data, payload };
     }
-    if (reply === null) await saveCachedProbe(undefined);
     return {
       ok: true,
       handled: false,
-      desktopActive: reply !== null,
+      desktopActive,
       error: reply?.error,
       payload,
     };
@@ -1366,22 +1369,17 @@ async function dispatchAsync(msg) {
       limit: msg.limit ?? 50,
       space: msg.space ?? "all",
     });
-    const host = await resolveActiveHost(true);
-    if (!host) {
-      return { ok: true, items: [], desktopActive: false, payload };
-    }
-    const reply = await native(host, payload, 1200);
+    const { reply, desktopActive } = await nativeWithFailover(payload, 1200);
     if (reply?.ok && Array.isArray(reply.data)) {
       const normalized = reply.data
         .map((entry) => normalizeWireClipItem(entry, true))
         .filter(Boolean);
       return { ok: true, items: normalized, desktopActive: true, payload };
     }
-    if (reply === null) await saveCachedProbe(undefined);
     return {
       ok: true,
       items: [],
-      desktopActive: reply !== null,
+      desktopActive,
       payload,
     };
   }
@@ -1442,9 +1440,32 @@ async function dispatchAsync(msg) {
   return null;
 }
 
-function ensureBackgroundAlarm() {
+function readExistingAlarm(name) {
+  if (typeof extension.alarms?.get !== "function") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const maybePromise = extension.alarms.get(name, (alarm) => {
+        if (extension.runtime?.lastError) resolve(null);
+        else resolve(alarm || null);
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (alarm) => resolve(alarm || null),
+          () => resolve(null),
+        );
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function ensureBackgroundAlarm() {
   try {
     if (typeof extension.alarms?.create !== "function") return;
+    // Check for an existing alarm before creating so frequent SW wakes never reset the 1-min schedule.
+    const existing = await readExistingAlarm(BG_ALARM_NAME);
+    if (existing) return;
     extension.alarms.create(BG_ALARM_NAME, {
       periodInMinutes: BG_ALARM_PERIOD_MIN,
     });
@@ -1479,12 +1500,12 @@ async function runBackgroundMaintenance(force = false) {
 }
 
 extension.runtime?.onInstalled?.addListener(() => {
-  ensureBackgroundAlarm();
+  void ensureBackgroundAlarm();
   void runBackgroundMaintenance(true).catch(() => {});
 });
 
 extension.runtime?.onStartup?.addListener(() => {
-  ensureBackgroundAlarm();
+  void ensureBackgroundAlarm();
   void runBackgroundMaintenance(true).catch(() => {});
 });
 
@@ -1494,7 +1515,7 @@ extension.alarms?.onAlarm?.addListener((alarm) => {
   }
 });
 
-ensureBackgroundAlarm();
+void ensureBackgroundAlarm();
 
 extension.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;

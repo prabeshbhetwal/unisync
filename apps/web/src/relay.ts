@@ -608,6 +608,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
   let catchUpPending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let syncing = false;
+  const exclusiveQueue: Array<() => Promise<void>> = [];
 
   const setSyncing = (next: boolean) => {
     if (syncing === next) return;
@@ -636,30 +637,65 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     }, delay);
   };
 
-  const drainPendingCatchUp = async () => {
-    let extraRounds = 0;
-    while (!stopped && catchUpPending && extraRounds < 10) {
-      catchUpPending = false;
-      extraRounds += 1;
-      await executeReceive();
-    }
+  const mergeReceiveResults = (acc: ReceiveResult | undefined, next: ReceiveResult): ReceiveResult => {
+    if (!acc) return { ...next, clips: [...next.clips] };
+    return {
+      clips: [...acc.clips, ...next.clips],
+      skipped: acc.skipped + next.skipped,
+      nextSeq: Math.max(acc.nextSeq, next.nextSeq),
+      hasMore: next.hasMore,
+    };
   };
 
-  const executeReceive = async () => {
+  const executeReceive = async (): Promise<ReceiveResult> => {
     const cursorBefore = afterSeq;
     const result = await receiveImpl({ ...session, afterSeq: cursorBefore });
+    if (stopped) return result;
+    // Persist/process first; only advance afterSeq after onReceive resolves cleanly.
+    await onReceive(result, cursorBefore);
     if (stopped) return result;
     if (result.nextSeq > afterSeq) {
       afterSeq = result.nextSeq;
     }
-    await onReceive(result, cursorBefore);
     if (result.hasMore) {
       catchUpPending = true;
     }
     return result;
   };
 
-  async function triggerReceive(): Promise<ReceiveResult | undefined> {
+  const drainPendingCatchUp = async (
+    initial?: ReceiveResult,
+    maxRounds = 10,
+  ): Promise<ReceiveResult | undefined> => {
+    let aggregate = initial;
+    let extraRounds = 0;
+    while (!stopped && catchUpPending && extraRounds < maxRounds) {
+      catchUpPending = false;
+      extraRounds += 1;
+      const nextRes = await executeReceive();
+      aggregate = mergeReceiveResults(aggregate, nextRes);
+    }
+    return aggregate;
+  };
+
+  const drainExclusiveQueue = async () => {
+    while (!stopped && exclusiveQueue.length > 0) {
+      const runNext = exclusiveQueue.shift()!;
+      await runNext();
+      // Give pending background catch-up one fair pass between queued uploads so continuous uploads cannot starve polling.
+      if (!stopped && catchUpPending) {
+        try {
+          await drainPendingCatchUp(undefined, 1);
+        } catch (err) {
+          if (!stopped) onError?.(err);
+        }
+      }
+    }
+  };
+
+  async function triggerReceive(opts?: {
+    throwOnError?: boolean;
+  }): Promise<ReceiveResult | undefined> {
     if (stopped) return undefined;
     if (inFlight) {
       catchUpPending = true;
@@ -668,39 +704,78 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     clearTimer();
     inFlight = true;
     setSyncing(true);
-    let lastResult: ReceiveResult | undefined;
+    let aggregate: ReceiveResult | undefined;
     try {
-      lastResult = await executeReceive();
-      await drainPendingCatchUp();
+      const first = await executeReceive();
+      aggregate = await drainPendingCatchUp(mergeReceiveResults(undefined, first));
+      await drainExclusiveQueue();
     } catch (err) {
-      if (!stopped) onError?.(err);
+      if (!stopped) {
+        onError?.(err);
+        if (opts?.throwOnError) throw err;
+      }
     } finally {
       inFlight = false;
-      setSyncing(false);
-      scheduleNext();
+      if (!stopped) {
+        setSyncing(false);
+        scheduleNext();
+      }
     }
-    return lastResult;
+    return aggregate;
   }
 
-  async function runExclusive<T>(task: (current: Session) => Promise<T>): Promise<T | undefined> {
-    if (stopped) return undefined;
+  function runExclusive<T>(task: (current: Session) => Promise<T>): Promise<T | undefined> {
+    if (stopped) return Promise.resolve(undefined);
+
+    const runBody = async (): Promise<T | undefined> => {
+      if (stopped) return undefined;
+      const value = await task({ ...session, afterSeq });
+      // Never let a transient catch-up error fail an already-succeeded upload/exclusive action.
+      if (!stopped && catchUpPending) {
+        try {
+          await drainPendingCatchUp(undefined, 1);
+        } catch (err) {
+          if (!stopped) onError?.(err);
+        }
+      }
+      return value;
+    };
+
     if (inFlight) {
-      catchUpPending = true;
-      return undefined;
+      return new Promise<T | undefined>((resolve, reject) => {
+        exclusiveQueue.push(async () => {
+          try {
+            resolve(await runBody());
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
     }
+
     clearTimer();
     inFlight = true;
     setSyncing(true);
-    try {
-      const value = await task({ ...session, afterSeq });
-      // Drain any catch-up requested while the upload/action was in flight.
-      await drainPendingCatchUp();
-      return value;
-    } finally {
-      inFlight = false;
-      setSyncing(false);
-      scheduleNext();
-    }
+    return (async () => {
+      try {
+        const value = await runBody();
+        await drainExclusiveQueue();
+        if (!stopped && catchUpPending) {
+          try {
+            await drainPendingCatchUp();
+          } catch (err) {
+            if (!stopped) onError?.(err);
+          }
+        }
+        return value;
+      } finally {
+        inFlight = false;
+        if (!stopped) {
+          setSyncing(false);
+          scheduleNext();
+        }
+      }
+    })();
   }
 
   const onVisibilityChange = () => {
@@ -730,6 +805,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
 
   const stop = () => {
     stopped = true;
+    catchUpPending = false;
     clearTimer();
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -738,6 +814,12 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       window.removeEventListener("online", onWake);
       window.removeEventListener("focus", onWake);
     }
+    // Resolve any queued tasks silently so callers never hang after disconnect/lock.
+    while (exclusiveQueue.length > 0) {
+      const pending = exclusiveQueue.shift()!;
+      void pending();
+    }
+    setSyncing(false);
   };
 
   return {

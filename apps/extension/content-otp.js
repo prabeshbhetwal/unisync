@@ -938,7 +938,7 @@
       currentSettings = settings || currentSettings;
       revealed = !currentSettings.maskByDefault;
 
-      if (!host) {
+      if (!host || !host.parentNode) {
         host = doc.createElement("div");
         host.setAttribute("data-unisync-otp-host", "true");
         shadow = host.attachShadow({ mode: "open" });
@@ -1012,6 +1012,9 @@
         countdownEl.classList.toggle("urgent", remaining < 60_000);
       };
       updateCountdown();
+      if (!chipEl || !host || !host.parentNode) {
+        return;
+      }
       if (expiresAtMs) {
         countdownTimer = setInterval(updateCountdown, 1000);
       }
