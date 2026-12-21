@@ -640,14 +640,6 @@ export function AmbientHudWindow() {
   return (
     <main
       className="ambient-hud-stack"
-      style={{
-        width: 340,
-        maxWidth: "100%",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        padding: 6,
-      }}
       aria-label="UniSync Ambient HUD"
     >
       {showOtp && currentOtp && (

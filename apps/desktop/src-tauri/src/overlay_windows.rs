@@ -179,7 +179,8 @@ impl AmbientHudStateDto {
     pub fn estimated_logical_height(&self) -> f64 {
         let mut h = 16.0; // vertical outer padding
         if !self.privacy_veil && !self.active_otps.is_empty() {
-            h += 136.0;
+            // Reserve room for the three card rows, progress track and shadow bleed.
+            h += 160.0;
         }
         if !self.privacy_veil && (self.paste_stack.armed || !self.paste_stack.items.is_empty()) {
             h += 50.0;
@@ -2119,6 +2120,28 @@ mod tests {
         let decoded: AmbientHudStateDto =
             serde_json::from_str(&json).expect("deserialize AmbientHudStateDto");
         assert_eq!(decoded, hud);
+    }
+
+    #[test]
+    fn ambient_hud_height_reserves_space_for_otp_and_other_satellites() {
+        let mut hud = AmbientHudStateDto {
+            active_otps: vec![serde_json::json!({ "id": "otp-1" })],
+            paste_stack: PasteStackState::new().to_state_dto(1_000),
+            pending_team_offers: vec![],
+            privacy_veil: false,
+            work_safe: false,
+            mask_otp_by_default: true,
+        };
+        assert_eq!(hud.estimated_logical_height(), 176.0);
+        // Multiple codes share the same card and add a pager, not another card.
+        hud.active_otps.push(serde_json::json!({ "id": "otp-2" }));
+        assert_eq!(hud.estimated_logical_height(), 176.0);
+        hud.paste_stack.armed = true;
+        assert_eq!(hud.estimated_logical_height(), 226.0);
+        hud.pending_team_offers.push(serde_json::json!({ "dispatch_id": "d-1" }));
+        assert_eq!(hud.estimated_logical_height(), 422.0);
+        hud.privacy_veil = true;
+        assert_eq!(hud.estimated_logical_height(), AMBIENT_HUD_MIN_HEIGHT_LOGICAL);
     }
 
     #[test]
