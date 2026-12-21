@@ -6,7 +6,7 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { act, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
-import { OtpPillCard, type OtpPillCardProps } from "../src/OtpPill";
+import { OtpPillCard, OtpPillWindow, type OtpPillCardProps } from "../src/OtpPill";
 import { AmbientHudWindow, PasteStackHudPill, TeamArrivalBladeCard } from "../src/AmbientHud";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
 import type { PasteItemDto, PasteStackStateDto, TeamArrivalOfferDto } from "../src/types";
@@ -142,6 +142,31 @@ test("ambient OTP actions send the selected item to their dedicated IPC commands
   expect(calls).toContainEqual({ command: "consume_otp", args: { itemId: "second", burn: true } });
   await clickText("Not OTP");
   expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
+});
+
+test("standalone OTP window pages, reveals, copies, pastes and consumes the selected code", async () => {
+  const calls: { command: string; args: unknown }[] = [];
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  mockWindows("otp-pill");
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command === "list_active_otps") return [live, { ...live, id: "second" }];
+    if (command === "get_otp_config") return { ...DEFAULT_OTP_CONFIG, mask_by_default: true };
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+  await render(<OtpPillWindow />);
+  await click('[aria-label="Reveal code"]');
+  expect(document.querySelector('[aria-label="Verification code 123456"]')).not.toBeNull();
+  await clickText("Paste"); await clickText("Copy");
+  expect(calls).toContainEqual({ command: "paste_otp_item", args: { itemId: "otp" } });
+  expect(calls).toContainEqual({ command: "copy_otp_item", args: { itemId: "otp" } });
+  await click('[aria-label="Next code"]'); await clickText("Burn");
+  expect(calls).toContainEqual({ command: "consume_otp", args: { itemId: "second", burn: true } });
+  await clickText("Not OTP");
+  expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
+  expect(calls.some(call => call.command === "hide_otp_pill")).toBe(true);
 });
 
 for (const satellite of ["stack", "offer"] as const) {
