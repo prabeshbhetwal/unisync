@@ -547,6 +547,8 @@ struct CallbackWorker {
     stopping: Arc<AtomicBool>,
     forwarder: tokio::task::AbortHandle,
     thread: std::thread::JoinHandle<()>,
+    #[cfg(test)]
+    queue: tokio::sync::mpsc::WeakSender<CallbackDispatch>,
 }
 
 impl CallbackWorker {
@@ -572,6 +574,8 @@ fn forward_events(
     // Dedicated OS callback thread keeps blocking foreign callbacks (Android JNI / iOS C)
     // completely off the Tokio async worker pool and preserves event ordering.
     let (cb_tx, cb_rx) = tokio::sync::mpsc::channel::<CallbackDispatch>(256);
+    #[cfg(test)]
+    let queue = cb_tx.downgrade();
     let thread = spawn_callback_thread(Arc::downgrade(engine), callbacks, stopping.clone(), cb_rx)?;
 
     let forwarder = rt.spawn(async move {
@@ -599,6 +603,8 @@ fn forward_events(
         stopping,
         forwarder: forwarder.abort_handle(),
         thread,
+        #[cfg(test)]
+        queue,
     })
 }
 
@@ -4099,6 +4105,7 @@ mod clipboard_tests {
             stopping: stopping.clone(),
             forwarder: runtime.spawn(std::future::pending::<()>()).abort_handle(),
             thread,
+            queue: tx.downgrade(),
         };
         tx.blocking_send(CallbackDispatch::Changed(IOS_EVENT_CHANGED))
             .unwrap();
@@ -4128,62 +4135,119 @@ mod clipboard_tests {
     #[test]
     fn slow_mobile_callback_retains_a_burst_larger_than_the_callback_queue() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = EngineConfig::default_for(
-            dir.path().join("mobile"),
-            "Mobile callback fixture".into(),
-            PlatformKind::Android,
-        );
-        config.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
-        config.enable_mdns = false;
-        config.enable_iroh = false;
-        config.url_previews_enabled = false;
-
         let runtime = Runtime::new().unwrap();
-        let engine = runtime.block_on(UniSyncEngine::start(config)).unwrap();
+        let (mobile, peer) = runtime.block_on(async {
+            let fixture = |name: &str, platform| {
+                let mut config =
+                    EngineConfig::default_for(dir.path().join(name), name.into(), platform);
+                config.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+                config.enable_mdns = false;
+                config.enable_iroh = false;
+                config.url_previews_enabled = false;
+                config
+            };
+            let mobile = UniSyncEngine::start(fixture("Mobile", PlatformKind::Android))
+                .await
+                .unwrap();
+            let peer = UniSyncEngine::start(fixture("Peer", PlatformKind::MacOs))
+                .await
+                .unwrap();
+            let offer = mobile
+                .start_pairing_acceptor(PairingMode::Pin6, 30)
+                .unwrap();
+            peer.pair_with_pin(mobile.local_quic_addr(), &offer.pin6.unwrap())
+                .await
+                .unwrap();
+            peer.connect_peer_quic(mobile.device_id(), mobile.local_quic_addr())
+                .await
+                .unwrap();
+            (mobile, peer)
+        });
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let (callback_tx, callback_rx) = std::sync::mpsc::channel();
         let first = AtomicBool::new(true);
         let resume_rx = Mutex::new(resume_rx);
         let callbacks = EventCallbacks {
-            on_state_change: Some(Arc::new(move || {
+            on_remote_paste: Some(Arc::new(move |json| {
                 if first.swap(false, Ordering::Relaxed) {
                     let _ = entered_tx.send(());
                     let _ = resume_rx.lock().unwrap().recv();
                 }
-                let _ = callback_tx.send(());
+                let record: serde_json::Value = serde_json::from_str(&json).unwrap();
+                let id = Uuid::parse_str(record["id"].as_str().unwrap()).unwrap();
+                let _ = callback_tx.send(id);
             })),
             ..Default::default()
         };
-        let worker = forward_events(&runtime, &engine, Arc::new(Mutex::new(callbacks))).unwrap();
+        let mut arrivals = mobile.subscribe_reliable();
+        let worker = forward_events(&runtime, &mobile, Arc::new(Mutex::new(callbacks))).unwrap();
 
         const CAPTURES: usize = 320;
         let capture = |index| {
             runtime
-                .block_on(engine.capture_local_text(
+                .block_on(peer.capture_local_text(
                     format!("Synthetic mobile callback {index}"),
                     None,
                     None,
                     &ClipboardProbe::default(),
                 ))
                 .unwrap()
-                .expect("fixture capture should persist");
+                .expect("fixture capture should persist")
+                .id
         };
-        capture(0);
+        let first_id = capture(0);
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        for index in 1..CAPTURES {
-            capture(index);
-        }
+        let captured: std::collections::HashSet<_> = std::iter::once(first_id)
+            .chain((1..CAPTURES).map(capture))
+            .collect();
+        assert_eq!(captured.len(), CAPTURES);
+
+        // Observe the engine's actual order independently of the native callback worker.
+        let expected = runtime.block_on(async {
+            let mut expected = Vec::with_capacity(CAPTURES);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while expected.len() < CAPTURES {
+                    match arrivals.recv().await.expect("engine event stream closed") {
+                        ReliableEngineEvent::Event(event) => {
+                            if let EngineEvent::RemotePasteReceived(record) = *event {
+                                expected.push(record.id);
+                            }
+                        }
+                        ReliableEngineEvent::NonUrgentLagged { .. } => {}
+                    }
+                }
+            })
+            .await
+            .expect("all remote arrivals should reach the receiving engine");
+            let queue = worker.queue.upgrade().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while queue.capacity() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("callback queue should fill before the blocked callback is released");
+            expected
+        });
+        assert_eq!(
+            expected.iter().copied().collect::<std::collections::HashSet<_>>(),
+            captured
+        );
         resume_tx.send(()).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        for index in 0..CAPTURES {
-            callback_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| panic!("missing callback {}: {error}", index + 1));
+        for id in expected {
+            assert_eq!(
+                callback_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                Ok(id),
+                "missing or out-of-order callback for {id}"
+            );
         }
         worker.stop();
-        engine.shutdown();
+        assert!(callback_rx.try_recv().is_err(), "duplicate remote callback");
+        mobile.shutdown();
+        peer.shutdown();
     }
 
     struct StopEngine;
