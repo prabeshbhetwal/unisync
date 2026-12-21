@@ -38,6 +38,7 @@ let initialHidden: boolean | Promise<boolean>;
 let rejectReveal: boolean;
 let interruptApproval: boolean;
 const calls: string[] = [];
+const callsWithArgs: { command: string; args: unknown }[] = [];
 const responses: unknown[] = [];
 const original = new Map<string, PropertyDescriptor | undefined>();
 
@@ -55,10 +56,12 @@ beforeEach(async () => {
   rejectReveal = false;
   interruptApproval = false;
   calls.length = 0;
+  callsWithArgs.length = 0;
   responses.length = 0;
   mockWindows("main");
   mockIPC(async (cmd, args) => {
     calls.push(cmd);
+    callsWithArgs.push({ command: cmd, args });
     if (["respond_team_nearby_join", "respond_team_offer", "respond_to_nearby_pairing"].includes(cmd)) responses.push(args);
     if (cmd === "respond_team_nearby_join" && interruptApproval) {
       replies.team_activity = { waiting: [], requests: [], offers: [] };
@@ -119,6 +122,69 @@ test("reopening the main window refreshes history even if it missed the backgrou
     expect(document.getElementById("clip-gallery")).not.toBeNull();
   } finally {
     replies.search_items_page = previous;
+  }
+});
+
+test("main history search and content tabs send their active filters and clear correctly", async () => {
+  await mount(<App />);
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "meeting");
+    input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  await act(async () => { await Bun.sleep(200); });
+  expect(callsWithArgs.some(c => c.command === "search_items_page" && (c.args as { query?: string }).query === "meeting")).toBe(true);
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!.click());
+  expect(input.value).toBe("");
+  await clickButton("Images");
+  await act(async () => { await Bun.sleep(30); });
+  expect(callsWithArgs.some(c => c.command === "search_items_page" && (c.args as { kind?: string }).kind === "Image")).toBe(true);
+  await clickButton("All");
+  await act(async () => { await Bun.sleep(30); });
+  const searches = callsWithArgs.filter(c => c.command === "search_items_page");
+  expect((searches.at(-1)!.args as { kind: string | null }).kind).toBeNull();
+});
+
+test("main inspector copy, pin and undo use separate native actions", async () => {
+  replies.paste_item = null;
+  replies.set_pinned = true;
+  try {
+  await mount(<App />);
+  const copy = [...document.querySelectorAll(".detail-actions button")].find(b => b.textContent?.includes("Copy"));
+  expect(copy).toBeDefined();
+  await act(async () => copy!.click());
+  expect(callsWithArgs).toContainEqual({ command: "paste_item", args: { itemId: "sample", plainTextOnly: false, autoPaste: false, promote: true } });
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Pin"]')!.click());
+  expect(callsWithArgs).toContainEqual({ command: "set_pinned", args: { itemId: "sample", pinned: true } });
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Delete clip"]')!.click());
+  expect(document.getElementById("clip-sample")).toBeNull();
+  expect(calls).not.toContain("delete_item");
+  const undo = [...document.querySelectorAll("button")].find(b => b.textContent?.includes("Undo (1)"));
+  expect(undo).toBeDefined();
+  await act(async () => undo!.click());
+  expect(document.getElementById("clip-sample")).not.toBeNull();
+  expect(calls).not.toContain("delete_item");
+  } finally {
+    delete replies.paste_item;
+    delete replies.set_pinned;
+  }
+});
+
+test("Work Safe invokes its own command and locks the Personal scope", async () => {
+  const previous = replies.get_spaces_state;
+  const spaces = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [], auto_detect_app_space: true, require_biometric_personal_unlock: false };
+  replies.get_spaces_state = spaces;
+  replies.set_work_safe = { ...spaces, active_scope: "work", work_safe: true };
+  try {
+    await mount(<App />);
+    await clickButton("Work Safe");
+    expect(callsWithArgs).toContainEqual({ command: "set_work_safe", args: { enabled: true } });
+    expect(document.body.textContent).toContain("Work Safe ON");
+    await clickButton("Personal");
+    expect(document.body.textContent).toContain("Personal Space is locked by Work Safe");
+  } finally {
+    replies.get_spaces_state = previous;
+    delete replies.set_work_safe;
   }
 });
 

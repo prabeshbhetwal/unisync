@@ -157,6 +157,7 @@ let setGrantCalls: Array<{
 let revokeGrantCalls: Array<{ controllerDeviceId: string }>;
 let listGrantsCalls: number;
 let getHotkeyCalls: number;
+let transferCalls: Array<{ command: string; args: unknown }>;
 let failSetGrantError: string | null;
 let listGrantsOverride: (() => Promise<RemoteControlGrantsStateDto>) | null;
 let setGrantOverride:
@@ -192,6 +193,7 @@ beforeEach(async () => {
   revokeGrantCalls = [];
   listGrantsCalls = 0;
   getHotkeyCalls = 0;
+  transferCalls = [];
   failSetGrantError = null;
   listGrantsOverride = null;
   setGrantOverride = null;
@@ -200,6 +202,12 @@ beforeEach(async () => {
   mockWindows("main");
   mockIPC(
     async (cmd, args) => {
+      if (["plugin:dialog|open", "send_files", "set_transfer_prefs", "accept_transfer", "decline_transfer", "cancel_transfer", "clear_finished_transfers", "open_path", "reveal_path"].includes(cmd)) {
+        transferCalls.push({ command: cmd, args });
+        if (cmd === "plugin:dialog|open") return [transferCalls.filter(c => c.command === cmd).length === 1 ? "C:\\sample.txt" : "C:\\folder"];
+        if (cmd === "send_files") return [];
+        return null;
+      }
       if (cmd === "list_remote_control_grants") {
         listGrantsCalls += 1;
         if (listGrantsOverride) {
@@ -667,6 +675,38 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       removeUnpinned: () => {},
     };
   }
+
+  test("file transfer selects multiple peers, sends picked files and dispatches incoming actions", async () => {
+    const props = settingsProps();
+    props.status = makeStatus([SELF_DESKTOP_PEER, PERSONAL_MAC_PEER, PERSONAL_ANDROID_PEER]);
+    props.transfers = [
+      { transfer_id: "incoming", direction: "incoming", status: "offered", peer_device_name: "Phone", total_files: 1, total_bytes: 12, transferred_bytes: 0, saved_paths: [], save_dir: null },
+      { transfer_id: "outgoing", direction: "outgoing", status: "transferring", peer_device_name: "Mac", total_files: 1, total_bytes: 12, transferred_bytes: 2, saved_paths: [], save_dir: null },
+    ] as SettingsModalProps["transfers"];
+    await mount(<SettingsModal {...props} />);
+    const click = async (label: string) => {
+      const target = [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+      expect(target).toBeDefined();
+      await act(async () => target!.click());
+    };
+    await click("MacBook Pro"); await click("Pixel 9 Pro");
+    await click("Add Files…"); await click("Add Folder…");
+    const note = document.querySelector<HTMLInputElement>('input[placeholder="Optional transfer note…"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(note), "value")!.set!.call(note, "  Example note  ");
+      note.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Send (2)");
+    expect(transferCalls).toContainEqual({ command: "send_files", args: { peerIds: ["desktop-mac-003", "phone-android-002"], paths: ["C:\\sample.txt", "C:\\folder"], note: "Example note" } });
+    expect(document.body.textContent).toContain("Send (0)");
+    await click("Accept"); await click("Decline"); await click("Cancel");
+    expect(transferCalls).toContainEqual({ command: "accept_transfer", args: { transferId: "incoming", saveDir: null } });
+    expect(transferCalls).toContainEqual({ command: "decline_transfer", args: { transferId: "incoming", reason: "Declined" } });
+    expect(transferCalls).toContainEqual({ command: "cancel_transfer", args: { transferId: "outgoing", reason: "Cancelled" } });
+    const quickSave = [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Quick Save"))!.querySelector<HTMLInputElement>("input")!;
+    await act(async () => quickSave.click());
+    expect(transferCalls).toContainEqual({ command: "set_transfer_prefs", args: { autoAcceptFiles: true, downloadDir: props.status.download_dir } });
+  });
 
   test("a remote policy refresh preserves an unsaved size limit until the modal closes", async () => {
     const props = settingsProps();

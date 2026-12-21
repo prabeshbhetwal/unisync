@@ -144,7 +144,10 @@ export function OtpSettingsSection({
       return;
     }
     try {
-      new RegExp(pattern);
+      // The native matcher accepts Rust's leading case-insensitive flag, which
+      // JavaScript's RegExp parser does not understand as inline syntax.
+      const hasCaseInsensitiveFlag = pattern.startsWith("(?i)");
+      new RegExp(hasCaseInsensitiveFlag ? pattern.slice(4) : pattern, hasCaseInsensitiveFlag ? "i" : "");
     } catch (err) {
       setRuleError(`Invalid regex pattern: ${String(err)}`);
       return;
