@@ -984,11 +984,6 @@ impl<T> X11CommandQueue<T> {
     }
 }
 
-/// Program invoked to clear the Wayland clipboard (`wl-copy --clear`).
-pub const WAYLAND_CLEAR_PROGRAM: &str = "wl-copy";
-/// Arguments passed to `wl-copy` to clear the Wayland clipboard.
-pub const WAYLAND_CLEAR_ARGS: &[&str] = &["--clear"];
-
 /// Pure matching helper mirroring Windows/macOS OTP clipboard-clear semantics:
 /// trims surrounding whitespace and never matches an empty expected value or empty clipboard.
 pub fn clipboard_text_matches_expected(current: Option<&str>, expected: &str) -> bool {
@@ -1002,73 +997,25 @@ pub fn clipboard_text_matches_expected(current: Option<&str>, expected: &str) ->
     })
 }
 
-/// Injectable backend seam for verifying and clearing the active Linux clipboard (`Wayland` or
-/// `X11`), enabling deterministic cross-platform unit tests on Windows, macOS, and Linux.
+/// The caller holds exclusive access to the same source across comparison and release.
+/// Implementations must only relinquish that source, even if another app copied identical text.
 pub trait LinuxClipboardClearBackend {
-    fn active_backend(&self) -> DisplayBackend;
-    fn has_x11_fallback(&self) -> bool;
-    fn read_wayland_text(&mut self) -> Result<Option<String>, LinuxPlatformError>;
-    fn clear_wayland_clipboard(
-        &mut self,
-        program: &str,
-        args: &[&str],
-    ) -> Result<(), LinuxPlatformError>;
-    fn mark_wayland_unsupported(&mut self);
-    /// The owner must check the expected text and release its own selection in
-    /// one command. A prior read can race a write or an external owner change.
-    fn clear_x11_if_matches(&mut self, expected: &str) -> Result<bool, LinuxPlatformError>;
+    fn owned_otp_fingerprint(&self) -> Option<[u8; 32]>;
+    fn release_otp_source(&mut self, expected: &str) -> Result<bool, LinuxPlatformError>;
 }
 
-/// Reads the active Linux clipboard (Wayland with automatic XWayland fallback, or X11) and
-/// clears it ONLY when its trimmed plain-text content matches `expected.trim()`.
-///
-/// Returns `Ok(true)` if the clipboard matched and was cleared, or `Ok(false)` if `expected`
-/// was empty, the clipboard was empty/non-text, or the clipboard held different text.
+/// Compare against the OTP we published without reading the user's current selection.
 pub fn clear_clipboard_if_matches_with<B: LinuxClipboardClearBackend>(
     expected: &str,
     backend: &mut B,
 ) -> Result<bool, LinuxPlatformError> {
-    if expected.trim().is_empty() {
+    let expected = expected.trim();
+    if expected.is_empty()
+        || backend.owned_otp_fingerprint() != Some(crate::media::fingerprint_text(expected))
+    {
         return Ok(false);
     }
-
-    match backend.active_backend() {
-        DisplayBackend::Wayland => match backend.read_wayland_text() {
-            Ok(current) => {
-                if !clipboard_text_matches_expected(current.as_deref(), expected) {
-                    return Ok(false);
-                }
-                match backend.clear_wayland_clipboard(WAYLAND_CLEAR_PROGRAM, WAYLAND_CLEAR_ARGS) {
-                    Ok(()) => Ok(true),
-                    Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
-                        backend.mark_wayland_unsupported();
-                        if backend.has_x11_fallback() {
-                            backend.clear_x11_if_matches(expected)
-                        } else {
-                            Err(LinuxPlatformError::CompositorUnsupported(msg))
-                        }
-                    }
-                    Err(LinuxPlatformError::NoClipboardBackend) if backend.has_x11_fallback() => {
-                        backend.clear_x11_if_matches(expected)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
-                backend.mark_wayland_unsupported();
-                if backend.has_x11_fallback() {
-                    backend.clear_x11_if_matches(expected)
-                } else {
-                    Err(LinuxPlatformError::CompositorUnsupported(msg))
-                }
-            }
-            Err(LinuxPlatformError::NoClipboardBackend) if backend.has_x11_fallback() => {
-                backend.clear_x11_if_matches(expected)
-            }
-            Err(err) => Err(err),
-        },
-        DisplayBackend::X11 => backend.clear_x11_if_matches(expected),
-    }
+    backend.release_otp_source(expected)
 }
 
 /// Classifies non-zero stderr output from `wl-paste` / `wl-copy` / `xclip` / `xsel` into
@@ -2064,148 +2011,54 @@ mod tests {
     }
 
     #[test]
-    fn clear_clipboard_if_matches_handles_wayland_x11_fallback_and_edge_cases() {
+    fn x11_owner_checks_trimmed_nonempty_text() {
+        assert!(clipboard_text_matches_expected(
+            Some(" 991204\n"),
+            " 991204 "
+        ));
+        assert!(!clipboard_text_matches_expected(
+            Some("different"),
+            "991204"
+        ));
+        assert!(!clipboard_text_matches_expected(None, "991204"));
+        assert!(!clipboard_text_matches_expected(Some("  "), ""));
+    }
+
+    #[test]
+    fn otp_cleanup_only_releases_the_matching_owned_source() {
         #[derive(Default)]
-        struct MockClearBackend {
-            backend: Option<DisplayBackend>,
-            x11_fallback: bool,
-            wayland_text: Option<Result<Option<String>, LinuxPlatformError>>,
-            wayland_clear_err: Option<LinuxPlatformError>,
-            x11_text: Option<Result<Option<String>, LinuxPlatformError>>,
-            wayland_clear_calls: Vec<(String, Vec<String>)>,
-            x11_clear_calls: usize,
-            marked_wayland_unsupported: bool,
-            wayland_read_calls: usize,
-            x11_read_calls: usize,
+        struct MockOwner {
+            fingerprint: Option<[u8; 32]>,
+            replaced_by_another_app: bool,
+            releases: usize,
         }
 
-        impl LinuxClipboardClearBackend for MockClearBackend {
-            fn active_backend(&self) -> DisplayBackend {
-                self.backend.unwrap_or(DisplayBackend::Wayland)
+        impl LinuxClipboardClearBackend for MockOwner {
+            fn owned_otp_fingerprint(&self) -> Option<[u8; 32]> {
+                self.fingerprint
             }
 
-            fn has_x11_fallback(&self) -> bool {
-                self.x11_fallback
-            }
-
-            fn read_wayland_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
-                self.wayland_read_calls += 1;
-                self.wayland_text.take().unwrap_or(Ok(None))
-            }
-
-            fn clear_wayland_clipboard(
-                &mut self,
-                program: &str,
-                args: &[&str],
-            ) -> Result<(), LinuxPlatformError> {
-                self.wayland_clear_calls.push((
-                    program.to_string(),
-                    args.iter().map(|s| (*s).to_string()).collect(),
-                ));
-                if let Some(err) = self.wayland_clear_err.take() {
-                    return Err(err);
-                }
-                Ok(())
-            }
-
-            fn mark_wayland_unsupported(&mut self) {
-                self.marked_wayland_unsupported = true;
-            }
-
-            fn clear_x11_if_matches(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
-                self.x11_read_calls += 1;
-                let text = self.x11_text.take().unwrap_or(Ok(None))?;
-                let matched = clipboard_text_matches_expected(text.as_deref(), expected);
-                if matched {
-                    self.x11_clear_calls += 1;
-                }
-                Ok(matched)
+            fn release_otp_source(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
+                assert_eq!(expected, "482910");
+                self.releases += 1;
+                self.fingerprint.take();
+                Ok(!self.replaced_by_another_app)
             }
         }
 
-        // 1. Wayland matching (including surrounding whitespace) -> invokes `wl-copy --clear` and returns Ok(true).
-        let mut wl_match = MockClearBackend {
-            backend: Some(DisplayBackend::Wayland),
-            wayland_text: Some(Ok(Some(" 482910\n".into()))),
-            ..Default::default()
-        };
-        assert!(clear_clipboard_if_matches_with("482910", &mut wl_match).unwrap());
-        assert_eq!(
-            wl_match.wayland_clear_calls,
-            vec![("wl-copy".to_string(), vec!["--clear".to_string()])]
-        );
-        assert_eq!(wl_match.x11_clear_calls, 0);
+        let mut owner = MockOwner::default();
+        assert!(!clear_clipboard_if_matches_with("482910", &mut owner).unwrap());
+        owner.fingerprint = Some(crate::media::fingerprint_text("482910"));
+        assert!(!clear_clipboard_if_matches_with("   ", &mut owner).unwrap());
+        assert!(!clear_clipboard_if_matches_with("991204", &mut owner).unwrap());
+        assert_eq!(owner.releases, 0);
+        assert!(clear_clipboard_if_matches_with(" 482910\n", &mut owner).unwrap());
+        assert!(!clear_clipboard_if_matches_with("482910", &mut owner).unwrap());
+        assert_eq!(owner.releases, 1);
 
-        // 2. Wayland non-matching -> does NOT clear, returns Ok(false).
-        let mut wl_mismatch = MockClearBackend {
-            backend: Some(DisplayBackend::Wayland),
-            wayland_text: Some(Ok(Some("user copied something else".into()))),
-            ..Default::default()
-        };
-        assert!(!clear_clipboard_if_matches_with("482910", &mut wl_mismatch).unwrap());
-        assert!(wl_mismatch.wayland_clear_calls.is_empty());
-
-        // 3. Wayland empty clipboard -> does NOT clear, returns Ok(false).
-        let mut wl_empty = MockClearBackend {
-            backend: Some(DisplayBackend::Wayland),
-            wayland_text: Some(Ok(None)),
-            ..Default::default()
-        };
-        assert!(!clear_clipboard_if_matches_with("482910", &mut wl_empty).unwrap());
-        assert!(wl_empty.wayland_clear_calls.is_empty());
-
-        // 4. Empty / whitespace expected -> short-circuits WITHOUT reading or clearing!
-        let mut empty_expected = MockClearBackend {
-            backend: Some(DisplayBackend::Wayland),
-            wayland_text: Some(Ok(Some("   ".into()))),
-            ..Default::default()
-        };
-        assert!(!clear_clipboard_if_matches_with("", &mut empty_expected).unwrap());
-        assert!(!clear_clipboard_if_matches_with("   \t\n", &mut empty_expected).unwrap());
-        assert_eq!(empty_expected.wayland_read_calls, 0);
-        assert!(empty_expected.wayland_clear_calls.is_empty());
-
-        // 5. X11 matching -> clears X11 clipboard and returns Ok(true).
-        let mut x11_match = MockClearBackend {
-            backend: Some(DisplayBackend::X11),
-            x11_text: Some(Ok(Some("991204".into()))),
-            ..Default::default()
-        };
-        assert!(clear_clipboard_if_matches_with(" 991204 ", &mut x11_match).unwrap());
-        assert_eq!(x11_match.x11_clear_calls, 1);
-        assert!(x11_match.wayland_clear_calls.is_empty());
-
-        // 6. X11 non-matching and empty clipboard -> does NOT clear, returns Ok(false).
-        let mut x11_mismatch = MockClearBackend {
-            backend: Some(DisplayBackend::X11),
-            x11_text: Some(Ok(Some("different".into()))),
-            ..Default::default()
-        };
-        assert!(!clear_clipboard_if_matches_with("991204", &mut x11_mismatch).unwrap());
-        assert_eq!(x11_mismatch.x11_clear_calls, 0);
-
-        let mut x11_empty = MockClearBackend {
-            backend: Some(DisplayBackend::X11),
-            x11_text: Some(Ok(None)),
-            ..Default::default()
-        };
-        assert!(!clear_clipboard_if_matches_with("991204", &mut x11_empty).unwrap());
-        assert_eq!(x11_empty.x11_clear_calls, 0);
-
-        // 7. Wayland compositor lacking data-control with XWayland DISPLAY -> marks unsupported
-        //    and falls back to X11 read + clear cleanly!
-        let mut wl_fallback = MockClearBackend {
-            backend: Some(DisplayBackend::Wayland),
-            x11_fallback: true,
-            wayland_text: Some(Err(LinuxPlatformError::CompositorUnsupported(
-                "The compositor does not seem to support the data-control protocol".into(),
-            ))),
-            x11_text: Some(Ok(Some("731842".into()))),
-            ..Default::default()
-        };
-        assert!(clear_clipboard_if_matches_with("731842", &mut wl_fallback).unwrap());
-        assert!(wl_fallback.marked_wayland_unsupported);
-        assert_eq!(wl_fallback.x11_read_calls, 1);
-        assert_eq!(wl_fallback.x11_clear_calls, 1);
+        owner.fingerprint = Some(crate::media::fingerprint_text("482910"));
+        owner.replaced_by_another_app = true;
+        assert!(!clear_clipboard_if_matches_with("482910", &mut owner).unwrap());
+        assert_eq!(owner.releases, 2);
     }
 }

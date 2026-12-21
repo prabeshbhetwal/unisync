@@ -217,6 +217,17 @@ pub fn write_text_with_origin_and_url(
     html: Option<&str>,
     rtf: Option<&[u8]>,
 ) -> Result<i64, PlatformError> {
+    write_text_if_unchanged(origin_tag, plain, url, html, rtf, None)
+}
+
+fn write_text_if_unchanged(
+    origin_tag: &str,
+    plain: Option<&str>,
+    url: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&[u8]>,
+    expected_change_count: Option<i64>,
+) -> Result<i64, PlatformError> {
     let has_any = plain.is_some_and(|s| !s.is_empty())
         || url.is_some_and(|s| !s.is_empty())
         || html.is_some_and(|s| !s.is_empty())
@@ -246,7 +257,7 @@ pub fn write_text_with_origin_and_url(
     };
 
     let change_count = unsafe {
-        ffi::unisync_macos_pb_write_text_with_url(
+        ffi::unisync_macos_pb_write_text_if_unchanged(
             origin.as_ptr(),
             origin.len(),
             plain_ptr,
@@ -257,8 +268,14 @@ pub fn write_text_with_origin_and_url(
             html_len,
             rtf_ptr,
             rtf_len,
+            expected_change_count.unwrap_or(-1),
         )
     };
+    if change_count == -2 {
+        return Err(PlatformError::Pasteboard(
+            "pasteboard changed while preparing the remote text".into(),
+        ));
+    }
     if change_count < 0 {
         return Err(PlatformError::Pasteboard(
             "failed to write text item to NSPasteboard".into(),
@@ -1956,12 +1973,13 @@ async fn run_remote_paste_applier(
                         url,
                         html,
                         rtf,
-                    } => write_text_with_origin_and_url(
+                    } => write_text_if_unchanged(
                         &origin_tag,
                         plain.as_deref(),
                         url.as_deref(),
                         html.as_deref(),
                         rtf.as_deref(),
+                        Some(current_cc),
                     ),
                 };
 
@@ -2028,6 +2046,55 @@ pub fn clean_staging_item(staging_root: &Path, item_id: Uuid) -> std::io::Result
 mod tests {
     use super::*;
     use unisync_core::EngineConfig;
+
+    #[test]
+    fn native_text_commit_rejects_stale_and_competing_writes() {
+        // Exercise the Swift critical section with a synthetic revision only.
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.swift");
+        let test = dir.path().join("text-commit");
+        fs::write(
+            &main,
+            r#"
+import Foundation
+
+final class Revision: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int64 = 0
+    func read() -> Int64 { lock.withLock { count } }
+    func advance() -> Int64 { lock.withLock { count += 1; return count } }
+}
+
+let revision = Revision()
+DispatchQueue.concurrentPerform(iterations: 16) { _ in
+    let result = commitPasteboardText(expectedChangeCount: 0, currentChangeCount: revision.read) {
+        Thread.sleep(forTimeInterval: 0.01)
+        return revision.advance()
+    }
+    precondition(result == 1 || result == -2)
+}
+precondition(revision.read() == 1)
+let stale = commitPasteboardText(expectedChangeCount: 0, currentChangeCount: revision.read) {
+    fatalError("stale text cleared a newer copy")
+}
+precondition(stale == -2)
+let local = commitPasteboardText(expectedChangeCount: -1, currentChangeCount: revision.read,
+                                 replace: revision.advance)
+precondition(local == 2)
+"#,
+        )
+        .unwrap();
+        assert!(std::process::Command::new("swiftc")
+            .args(["-swift-version", "6"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("swift/MacosApi.swift"))
+            .arg(main)
+            .arg("-o")
+            .arg(&test)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new(test).status().unwrap().success());
+    }
 
     #[tokio::test]
     async fn image_retry_requires_the_original_live_copy_and_unchanged_pasteboard() {

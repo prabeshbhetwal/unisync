@@ -224,8 +224,9 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(wayland_src.contains("pub fn is_proven_healthy(&self) -> bool"));
     assert!(wayland_src.contains("wayland_watch_proven_healthy("));
     assert!(wayland_src.contains("stderr_handle.take()"));
-    assert!(wayland_src.contains("pub fn clear_wayland_clipboard("));
-    assert!(wayland_src.contains("pub fn read_wayland_plain_text()"));
+    assert!(wayland_src.contains("\"--foreground\""));
+    assert!(!wayland_src.contains("\"--clear\""));
+    assert!(!wayland_src.contains("read_wayland_plain_text"));
 
     // Desktop autostart uses atomic temp-file + rename write via validated renderer.
     assert!(desktop_src.contains("render_xdg_autostart_desktop_entry"));
@@ -245,8 +246,12 @@ fn linux_background_survival_source_contracts_hold() {
     assert!(lib_src.contains("if record.otp_info.is_some()"));
     assert!(lib_src.contains("otp_managed_by_desktop_worker"));
     // M4: crate root exports real Linux clipboard clear_clipboard_if_matches.
-    assert!(lib_src.contains("pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError>"));
-    assert!(lib_src.contains("clear_clipboard_if_matches_with(expected, &mut backend)"));
+    assert!(lib_src.contains(
+        "pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError>"
+    ));
+    assert!(lib_src.contains("pub fn write_otp_to_clipboard(code: &str)"));
+    assert!(lib_src.contains("wayland_backend::OtpProvider::start(code)"));
+    assert!(lib_src.contains("provider.release()"));
 }
 
 #[test]

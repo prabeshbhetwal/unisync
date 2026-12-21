@@ -14,7 +14,7 @@ extern "C" {
     pub fn unisync_macos_pb_probe(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     pub fn unisync_macos_pb_read_snapshot(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
 
-    pub fn unisync_macos_pb_write_text_with_url(
+    pub fn unisync_macos_pb_write_text_if_unchanged(
         origin_ptr: *const u8,
         origin_len: usize,
         plain_ptr: *const u8,
@@ -25,6 +25,7 @@ extern "C" {
         html_len: usize,
         rtf_ptr: *const u8,
         rtf_len: usize,
+        expected_change_count: i64,
     ) -> i64;
 
     pub fn unisync_macos_pb_write_otp(

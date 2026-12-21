@@ -603,6 +603,43 @@ public func unisync_macos_pb_write_text_with_url(
     _ rtfPtr: UnsafePointer<UInt8>?,
     _ rtfLen: Int
 ) -> Int64 {
+    return unisync_macos_pb_write_text_if_unchanged(
+        originPtr, originLen, plainPtr, plainLen, urlPtr, urlLen,
+        htmlPtr, htmlLen, rtfPtr, rtfLen, -1
+    )
+}
+
+// Headless callers can run concurrently. Lock after the main-thread hop and
+// keep the revision check and replacement together for all text writers.
+private let textCommitLock = NSLock()
+
+func commitPasteboardText(
+    expectedChangeCount: Int64,
+    currentChangeCount: () -> Int64,
+    replace: () -> Int64
+) -> Int64 {
+    textCommitLock.withLock {
+        if expectedChangeCount >= 0 && currentChangeCount() != expectedChangeCount {
+            return -2
+        }
+        return replace()
+    }
+}
+
+@_cdecl("unisync_macos_pb_write_text_if_unchanged")
+public func unisync_macos_pb_write_text_if_unchanged(
+    _ originPtr: UnsafePointer<UInt8>?,
+    _ originLen: Int,
+    _ plainPtr: UnsafePointer<UInt8>?,
+    _ plainLen: Int,
+    _ urlPtr: UnsafePointer<UInt8>?,
+    _ urlLen: Int,
+    _ htmlPtr: UnsafePointer<UInt8>?,
+    _ htmlLen: Int,
+    _ rtfPtr: UnsafePointer<UInt8>?,
+    _ rtfLen: Int,
+    _ expectedChangeCount: Int64
+) -> Int64 {
     let plain = dataFromBytes(plainPtr, plainLen).flatMap { $0.isEmpty ? nil : $0 }
     let urlData = dataFromBytes(urlPtr, urlLen).flatMap { $0.isEmpty ? nil : $0 }
     let html = dataFromBytes(htmlPtr, htmlLen).flatMap { $0.isEmpty ? nil : $0 }
@@ -632,9 +669,14 @@ public func unisync_macos_pb_write_text_with_url(
             item.setData(rtf, forType: rtfPasteboardType)
         }
 
-        pb.clearContents()
-        let ok = pb.writeObjects([item])
-        return ok ? Int64(pb.changeCount) : -1
+        return commitPasteboardText(
+            expectedChangeCount: expectedChangeCount,
+            currentChangeCount: { Int64(pb.changeCount) }
+        ) {
+            pb.clearContents()
+            let ok = pb.writeObjects([item])
+            return ok ? Int64(pb.changeCount) : -1
+        }
     }
 }
 

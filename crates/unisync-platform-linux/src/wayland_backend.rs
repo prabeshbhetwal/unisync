@@ -18,6 +18,7 @@ use crate::state::{
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -621,55 +622,143 @@ pub fn read_wayland_snapshot(
     }
 }
 
-/// Reads current plain text from the Wayland clipboard via `wl-paste --no-newline` without
-/// invoking capture privacy policies, returning `Ok(None)` when the clipboard is empty or
-/// holds non-text content (such as an image).
-pub fn read_wayland_plain_text() -> Result<Option<String>, LinuxPlatformError> {
-    let Some(advertised_formats) = wl_list_types()? else {
-        return Ok(None);
-    };
-    for candidate in [
-        "text/plain;charset=utf-8",
-        "text/plain; charset=utf-8",
-        "UTF8_STRING",
-        "text/plain",
-        "text",
-        "STRING",
-    ] {
-        if let Some(mime) = find_mime(&advertised_formats, &[candidate]) {
-            if let Some(bytes) = wl_read_type(mime, true)? {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                if !text.is_empty() {
-                    return Ok(Some(text));
-                }
-            }
-        }
-    }
-    Ok(None)
+/// A foreground wl-copy is itself the Wayland data source. Closing its connection
+/// cannot clear a newer selection, even if the replacement offers identical bytes.
+pub(super) struct OtpProvider {
+    stop: std::sync::mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<Result<bool, LinuxPlatformError>>,
 }
 
-/// Clears the Wayland clipboard via `wl-copy --clear` (invoking `program` with `args`).
-pub fn clear_wayland_clipboard(program: &str, args: &[&str]) -> Result<(), LinuxPlatformError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    let (status, raw_stderr) = run_wl_copy_command(cmd, &[], WL_SUBPROCESS_TIMEOUT)?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&raw_stderr).trim().to_string();
-        return match classify_backend_stderr(&stderr) {
-            BackendFailureKind::CompositorUnsupported => {
-                Err(LinuxPlatformError::CompositorUnsupported(stderr))
-            }
-            BackendFailureKind::DisplayOrBackendUnavailable
-            | BackendFailureKind::EmptyOrUnsupportedType => {
-                Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
-                    format!("{program} {} exited with status {status}", args.join(" "))
-                } else {
-                    stderr
-                }))
-            }
-        };
+const SIGKILL: i32 = 9;
+
+impl OtpProvider {
+    pub(super) fn start(code: &str) -> Result<Self, LinuxPlatformError> {
+        Self::start_with(Command::new("wl-copy"), code)
     }
-    Ok(())
+
+    fn start_with(mut cmd: Command, code: &str) -> Result<Self, LinuxPlatformError> {
+        // A single write to a fresh Linux pipe must fit within PIPE_BUF, even
+        // when a broken utility never reads stdin. Never put the code in argv.
+        if code.is_empty() || code.len() > 4096 {
+            return Err(LinuxPlatformError::InvalidPayload(
+                "invalid OTP length".into(),
+            ));
+        }
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        let (stop, requests) = std::sync::mpsc::channel();
+        let code = code.to_owned();
+        let worker = std::thread::Builder::new()
+            .name("unisync-wl-otp".into())
+            .spawn(move || {
+                let stderr = open_unlinked_stderr_file()?;
+                cmd.args(["--foreground", "--type", "text/plain;charset=utf-8"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(stderr.try_clone()?);
+                bind_to_owner_thread(&mut cmd);
+                let mut child = cmd.spawn().map_err(map_spawn_err)?;
+                let write = child
+                    .stdin
+                    .take()
+                    .expect("piped stdin")
+                    .write_all(code.as_bytes());
+                drop(code);
+
+                // Foreground wl-copy has no ready notification. Give early
+                // failures time to report the compositor diagnostic before
+                // acknowledging a write, without reading anyone's clipboard.
+                std::thread::sleep(Duration::from_millis(75));
+                let result = (|| {
+                    if let Some(status) = child.try_wait()? {
+                        let mut stderr = stderr;
+                        stderr.rewind()?;
+                        let mut raw = Vec::new();
+                        stderr.take(64 * 1024).read_to_end(&mut raw)?;
+                        return Err(copy_failure("text/plain;charset=utf-8", status, &raw));
+                    }
+                    write?;
+                    if ready.send(()).is_ok() {
+                        // Reap promptly on external ownership loss, including
+                        // when expiry cleanup is disabled. Sender drop replaces
+                        // the provider and follows the same stop path as expiry.
+                        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                            requests.recv_timeout(Duration::from_secs(1))
+                        {
+                            if child.try_wait()?.is_some() {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if child.try_wait()?.is_some() {
+                        return Ok(false);
+                    }
+                    child.kill()?;
+                    Ok(child.wait()?.signal() == Some(SIGKILL))
+                })();
+                if result.is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                result
+            })?;
+        let provider = Self { stop, worker };
+        match started.recv_timeout(WL_SUBPROCESS_TIMEOUT) {
+            Ok(()) => Ok(provider),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                provider.release()?;
+                Err(LinuxPlatformError::BackendUnavailable(
+                    "wl-copy exited during startup".into(),
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(
+                LinuxPlatformError::BackendUnavailable("wl-copy startup timed out".into()),
+            ),
+        }
+    }
+
+    pub(super) fn release(self) -> Result<bool, LinuxPlatformError> {
+        drop(self.stop);
+        self.worker.join().map_err(|_| {
+            LinuxPlatformError::BackendUnavailable("wl-copy owner thread failed".into())
+        })?
+    }
+}
+
+// Linux ties the death signal to the spawning *thread*. Keep that thread
+// alive until the provider exits, including across tokio blocking-pool churn.
+fn bind_to_owner_thread(cmd: &mut Command) {
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+        fn getppid() -> i32;
+    }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    let parent = std::process::id();
+    // SAFETY: Only direct system calls and allocation-free error construction
+    // run between fork and exec. Check for parent death before prctl took effect.
+    unsafe {
+        cmd.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL as usize, 0usize, 0usize, 0usize) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if getppid() as u32 != parent {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn copy_failure(mime: &str, status: ExitStatus, raw_stderr: &[u8]) -> LinuxPlatformError {
+    let stderr = String::from_utf8_lossy(raw_stderr).trim().to_string();
+    if classify_backend_stderr(&stderr) == BackendFailureKind::CompositorUnsupported {
+        LinuxPlatformError::CompositorUnsupported(stderr)
+    } else {
+        LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
+            format!("wl-copy --type {mime} exited with status {status}")
+        } else {
+            stderr
+        })
+    }
 }
 
 /// Writes exact bytes under a specific MIME type to the Wayland clipboard via `wl-copy`.
@@ -680,20 +769,71 @@ pub fn write_wayland_mime(mime: &str, data: &[u8]) -> Result<(), LinuxPlatformEr
     cmd.args(["--type", mime]);
     let (status, raw_stderr) = run_wl_copy_command(cmd, data, WL_SUBPROCESS_TIMEOUT)?;
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&raw_stderr).trim().to_string();
-        return match classify_backend_stderr(&stderr) {
-            BackendFailureKind::CompositorUnsupported => {
-                Err(LinuxPlatformError::CompositorUnsupported(stderr))
-            }
-            BackendFailureKind::DisplayOrBackendUnavailable
-            | BackendFailureKind::EmptyOrUnsupportedType => {
-                Err(LinuxPlatformError::BackendUnavailable(if stderr.is_empty() {
-                    format!("wl-copy --type {mime} exited with status {status}")
-                } else {
-                    stderr
-                }))
-            }
-        };
+        return Err(copy_failure(mime, status, &raw_stderr));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod otp_tests {
+    use super::*;
+
+    // Fake providers never connect to a display or read a real clipboard.
+    fn fake(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script, "fake-wl-copy"]);
+        cmd
+    }
+
+    #[test]
+    fn release_targets_only_the_original_provider_even_for_identical_codes() {
+        let provider = || {
+            let cmd = fake(
+                r#"[ "$#" = 3 ] && [ "$1" = --foreground ] && [ "$2" = --type ] &&
+                   [ "$3" = 'text/plain;charset=utf-8' ] && [ "$(cat)" = 482910 ] ||
+                   exit 1
+                   exec sleep 15"#,
+            );
+            OtpProvider::start_with(cmd, "482910").unwrap()
+        };
+        let original = provider();
+        let newer = provider();
+        assert!(original.release().unwrap());
+        assert!(
+            newer.release().unwrap(),
+            "the newer source must still be alive"
+        );
+    }
+
+    #[test]
+    fn ownership_loss_reaps_the_provider_without_an_expiry_request() {
+        let source =
+            OtpProvider::start_with(fake("cat >/dev/null; exec sleep 0.3"), "482910").unwrap();
+        let deadline = Instant::now() + WL_SUBPROCESS_TIMEOUT;
+        while !source.worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(source.worker.is_finished());
+        assert!(!source.release().unwrap());
+    }
+
+    #[test]
+    fn failed_provider_startup_preserves_fallback_errors() {
+        let unsupported = fake("echo 'Compositor does not support data-control' >&2; exit 1");
+        assert!(matches!(
+            OtpProvider::start_with(unsupported, "482910"),
+            Err(LinuxPlatformError::CompositorUnsupported(_))
+        ));
+        assert!(matches!(
+            OtpProvider::start_with(
+                Command::new("/dev/does-not-exist-unisync-wl-copy"),
+                "482910"
+            ),
+            Err(LinuxPlatformError::NoClipboardBackend)
+        ));
+        assert!(matches!(
+            OtpProvider::start_with(fake("exit 0"), "482910"),
+            Err(LinuxPlatformError::BackendUnavailable(_))
+        ));
+    }
 }

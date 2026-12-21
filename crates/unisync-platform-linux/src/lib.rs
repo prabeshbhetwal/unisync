@@ -18,8 +18,7 @@ pub use state::{
     render_xdg_autostart_desktop_entry, resolve_xdg_autostart_dir,
     wayland_exclusion_blocks_capture, wayland_watch_proven_healthy, LinuxClipboardClearBackend,
     LinuxRemoteRevisionGuard, RemotePastePolicyDecision, WaylandWatchExitKind, WaylandWatchPolicy,
-    X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken, WAYLAND_CLEAR_ARGS,
-    WAYLAND_CLEAR_PROGRAM,
+    X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken,
 };
 pub use unisync_protocol::{ClipboardDownloadMode, ClipboardDownloadPolicy};
 pub use window::{
@@ -309,47 +308,79 @@ mod platform {
         Ok(read_clipboard_snapshot(&policy)?.and_then(|snap| snap.text))
     }
 
-    struct LiveLinuxClipboardClearBackend;
+    enum OtpSource {
+        Wayland(wayland_backend::OtpProvider),
+        X11,
+    }
 
-    impl super::state::LinuxClipboardClearBackend for LiveLinuxClipboardClearBackend {
-        fn active_backend(&self) -> DisplayBackend {
-            effective_clipboard_backend_live()
+    // Keep the actual backend used at write time, including XWayland fallback.
+    // Never try a different backend after losing the original selection.
+    struct OtpOwner(Option<([u8; 32], OtpSource)>);
+
+    static OTP_OWNER: Mutex<OtpOwner> = Mutex::new(OtpOwner(None));
+
+    impl super::state::LinuxClipboardClearBackend for OtpOwner {
+        fn owned_otp_fingerprint(&self) -> Option<[u8; 32]> {
+            self.0.as_ref().map(|(hash, _)| *hash)
         }
 
-        fn has_x11_fallback(&self) -> bool {
-            has_x11_display()
-        }
-
-        fn read_wayland_text(&mut self) -> Result<Option<String>, LinuxPlatformError> {
-            wayland_backend::read_wayland_plain_text()
-        }
-
-        fn clear_wayland_clipboard(
-            &mut self,
-            program: &str,
-            args: &[&str],
-        ) -> Result<(), LinuxPlatformError> {
-            wayland_backend::clear_wayland_clipboard(program, args)
-        }
-
-        fn mark_wayland_unsupported(&mut self) {
-            mark_wayland_data_control_unsupported();
-        }
-
-        fn clear_x11_if_matches(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
-            x11_backend::clear_x11_if_matches(expected)
+        fn release_otp_source(&mut self, expected: &str) -> Result<bool, LinuxPlatformError> {
+            match self.0.take() {
+                Some((_, OtpSource::Wayland(provider))) => provider.release(),
+                Some((_, OtpSource::X11)) => x11_backend::clear_x11_if_matches(expected),
+                None => Ok(false),
+            }
         }
     }
 
-    /// Clears the Linux clipboard (Wayland via `wl-copy --clear` with automatic XWayland
-    /// fallback, or X11 via clearing `CLIPBOARD` selection ownership) ONLY when its current
-    /// plain-text content matches `expected` (trimmed).
-    ///
-    /// Returns `Ok(true)` if cleared, or `Ok(false)` if `expected` was empty, the clipboard was
-    /// empty/non-text, or the user copied something else in the meantime.
+    /// Release only the matching OTP source. Other clipboard writes are never probed.
     pub fn clear_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError> {
-        let mut backend = LiveLinuxClipboardClearBackend;
-        super::state::clear_clipboard_if_matches_with(expected, &mut backend)
+        let mut backend = lock_unpoisoned(&OTP_OWNER);
+        super::state::clear_clipboard_if_matches_with(expected, &mut *backend)
+    }
+
+    /// Publish only the normalized code supplied by the desktop OTP bridge.
+    pub fn write_otp_to_clipboard(code: &str) -> Result<(), LinuxPlatformError> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(LinuxPlatformError::InvalidPayload("empty OTP".into()));
+        }
+        let mut owner = lock_unpoisoned(&OTP_OWNER);
+        let write_gen = begin_global_self_write(code);
+        let write_x11 = || {
+            let text = PreparedLinuxWrite::Text(PreparedLinuxTextWrite {
+                plain: Some(code.to_owned()),
+                html: None,
+                rtf: None,
+            });
+            write_x11_prepared(&text, "unisync-otp").map(|()| OtpSource::X11)
+        };
+        let result = match effective_clipboard_backend_live() {
+            DisplayBackend::X11 => write_x11(),
+            DisplayBackend::Wayland => match wayland_backend::OtpProvider::start(code) {
+                Ok(provider) => Ok(OtpSource::Wayland(provider)),
+                Err(err @ LinuxPlatformError::CompositorUnsupported(_)) => {
+                    mark_wayland_data_control_unsupported();
+                    if has_x11_display() {
+                        write_x11()
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(LinuxPlatformError::NoClipboardBackend) if has_x11_display() => write_x11(),
+                Err(err) => Err(err),
+            },
+        };
+        match result {
+            Ok(source) => {
+                owner.0 = Some((fingerprint_text(code), source));
+                Ok(())
+            }
+            Err(err) => {
+                abort_global_self_write(write_gen);
+                Err(err)
+            }
+        }
     }
 
     enum PreparedLinuxWrite {
@@ -1412,7 +1443,7 @@ pub use platform::{
     open_path_in_os, open_url_in_os, read_clipboard_snapshot, read_clipboard_text,
     recognize_text_from_image_bytes, set_autostart, simulate_paste_ctrl_v,
     spawn_linux_clipboard_monitor, write_clipboard_files, write_clipboard_image,
-    write_clipboard_text, LinuxClipboardService, LinuxClipboardSnapshot,
+    write_clipboard_text, write_otp_to_clipboard, LinuxClipboardService, LinuxClipboardSnapshot,
 };
 
 #[cfg(target_os = "linux")]
