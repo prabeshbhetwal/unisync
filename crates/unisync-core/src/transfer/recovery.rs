@@ -155,24 +155,30 @@ impl FileTransferStore {
     }
 
     pub(crate) fn remove_unauthorized(&self) {
-        let mut map = self.transfers.write().expect("transfers");
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        map.retain(|id, state| {
-            if self.authorized(state) {
-                return true;
+        let mut to_discard = Vec::new();
+        {
+            let mut map = self.transfers.write().expect("transfers");
+            if self.stopped.load(Ordering::Acquire) {
+                return;
             }
-            state.cancel_flag.store(true, Ordering::Release);
-            state.cancel_notify.notify_waiters();
-            state.record.discard_parts();
-            if let Some(journal) = &self.journal {
-                if let Err(e) = journal.forget(*id) {
-                    tracing::warn!("forget revoked transfer receipt: {e}");
+            map.retain(|id, state| {
+                if self.authorized(state) {
+                    return true;
                 }
-            }
-            false
-        });
+                state.cancel_flag.store(true, Ordering::Release);
+                state.cancel_notify.notify_waiters();
+                to_discard.push(state.record.clone());
+                if let Some(journal) = &self.journal {
+                    if let Err(e) = journal.forget(*id) {
+                        tracing::warn!("forget revoked transfer receipt: {e}");
+                    }
+                }
+                false
+            });
+        }
+        for record in to_discard {
+            record.discard_parts();
+        }
     }
 
     pub(crate) fn needs_outgoing_sources(&self, id: Uuid) -> bool {

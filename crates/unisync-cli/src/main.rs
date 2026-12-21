@@ -7,15 +7,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tracing::info;
 use unisync_cli::{
-    dispatch_ipc_local, has_owner_endpoint, load_owner_endpoint, run_native_host_stdio,
-    serve_owner_ipc, transact, IpcRequest,
+    acquire_and_cleanup_stale_owner_endpoint, dispatch_ipc_local, has_owner_endpoint,
+    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact, DaemonEventMonitor,
+    IpcRequest,
 };
 use unisync_core::{
-    apply_verified_update, check_sparkle_appcast, classify_smart_lens, derive_sparkle_public_key,
-    detect_entities, download_and_verify_update, generate_sparkle_appcast_xml,
-    generate_sparkle_keypair, pinned_sparkle_public_key, sign_update_file, EngineConfig,
-    EngineEvent, OtpCaptureInput, SparkleEnclosure, SparkleItem, UniSyncEngine, UpdateTarget,
-    DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
+    apply_verified_update, check_sparkle_appcast, derive_sparkle_public_key,
+    download_and_verify_update, generate_sparkle_appcast_xml, generate_sparkle_keypair,
+    pinned_sparkle_public_key, sign_update_file, EngineConfig, OtpCaptureInput, SparkleEnclosure,
+    SparkleItem, UniSyncEngine, UpdateTarget, DEFAULT_QUIC_PORT, DEFAULT_SPARKLE_FEED_URL,
 };
 use unisync_protocol::{OtpChannel, PlatformKind, SpaceId};
 
@@ -465,7 +465,42 @@ async fn wait_for_shutdown_signal() -> io::Result<()> {
             _ = term.recv() => Ok(()),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        let mut sig_c = ctrl_c()?;
+        let mut sig_break = ctrl_break().ok();
+        let mut sig_close = ctrl_close().ok();
+        let mut sig_shutdown = ctrl_shutdown().ok();
+        tokio::select! {
+            _ = sig_c.recv() => Ok(()),
+            _ = async {
+                match sig_break.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => Ok(()),
+            _ = async {
+                match sig_close.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => Ok(()),
+            _ = async {
+                match sig_shutdown.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => Ok(()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::signal::ctrl_c().await
     }
@@ -485,7 +520,9 @@ async fn run_daemon(
         .try_init();
 
     std::fs::create_dir_all(&data_dir)?;
-    let _data_owner = unisync_presence::try_acquire_data_dir(&data_dir, "daemon")?;
+    // Acquire exclusive `instance.lock` BEFORE clearing any stale cli-endpoint.json from a prior
+    // abrupt daemon crash so concurrent startups can never unlink a live owner's endpoint.
+    let _data_owner = acquire_and_cleanup_stale_owner_endpoint(&data_dir, "daemon")?;
     let device_name = name.unwrap_or_else(|| {
         std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -509,37 +546,9 @@ async fn run_daemon(
     let engine = UniSyncEngine::start(cfg).await?;
     let owner_ipc = serve_owner_ipc(engine.clone(), &data_dir).await?;
 
-    // Log remote paste arrivals without exposing plaintext clipboard contents in logs
-    {
-        let mut rx = engine.subscribe();
-        tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(EngineEvent::RemotePasteReceived(rec)) => {
-                        info!(
-                            "REMOTE PASTE received id={} type={:?} size_bytes={}",
-                            rec.id, rec.primary_type, rec.total_size_bytes
-                        );
-                    }
-                    Ok(EngineEvent::PeerConnected {
-                        device_name, tier, ..
-                    }) => {
-                        info!("PEER CONNECTED {} via {:?}", device_name, tier);
-                    }
-                    Ok(EngineEvent::PeerDiscoveryChanged) => {
-                        info!("peer discovery snapshot changed");
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        info!(
-                            "engine event stream lagged by {skipped}; status reads the live snapshot"
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
+    // Consume the overflow-safe reliable event stream (lossless urgent lane + broadcast lane +
+    // snapshot reconciliation on non-urgent lag) without exposing plaintext clipboard contents.
+    let event_monitor = DaemonEventMonitor::spawn(engine.clone());
 
     info!(
         "UniSync headless daemon ready: device_id={} quic={} ipc={}",
@@ -550,6 +559,7 @@ async fn run_daemon(
 
     wait_for_shutdown_signal().await?;
     info!("Shutting down UniSync daemon...");
+    drop(event_monitor);
     drop(owner_ipc);
     engine.shutdown();
     Ok(())
@@ -847,20 +857,10 @@ async fn run_otp_command(data_dir: &Path, action: OtpCmd) -> Result<(), i32> {
         },
     };
 
-    // Prefer live IPC when UniSync Desktop or daemon owns `data_dir`; fall back to a
-    // short-lived local offline engine when no owner process is running.
-    let data = if load_owner_endpoint(data_dir).is_ok() {
-        match transact(data_dir, req).await {
-            Ok(resp) if resp.ok => resp.data,
-            Ok(resp) => {
-                eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
-                return Err(1);
-            }
-            Err(code) => return Err(code),
-        }
-    } else {
-        run_otp_offline(data_dir, req).await?
-    };
+    // Prefer live IPC when UniSync Desktop or daemon owns `data_dir`; fall back cleanly
+    // to a short-lived local offline engine when no owner process is running (or when a
+    // stale cli-endpoint.json remains after an abrupt crash).
+    let data = execute_ipc_or_offline(data_dir, req).await?;
 
     if format_list_text {
         if let Some(items) = data.as_array() {
@@ -895,119 +895,6 @@ async fn run_otp_command(data_dir: &Path, action: OtpCmd) -> Result<(), i32> {
     Ok(())
 }
 
-async fn run_otp_offline(data_dir: &Path, req: IpcRequest) -> Result<serde_json::Value, i32> {
-    if let Err(err) = std::fs::create_dir_all(data_dir) {
-        eprintln!("Failed creating data directory: {err}");
-        return Err(1);
-    }
-    let _owner = match unisync_presence::try_acquire_data_dir(data_dir, "cli-offline") {
-        Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("UniSync data directory is locked by another process: {err}");
-            return Err(1);
-        }
-    };
-    let platform = if cfg!(target_os = "macos") {
-        PlatformKind::MacOs
-    } else if cfg!(windows) {
-        PlatformKind::Windows
-    } else {
-        PlatformKind::Linux
-    };
-    let mut cfg = EngineConfig::default_for(
-        data_dir.to_path_buf(),
-        "UniSync CLI".to_string(),
-        platform,
-    );
-    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    cfg.enable_mdns = false;
-    cfg.enable_iroh = false;
-
-    let engine = match UniSyncEngine::start(cfg).await {
-        Ok(eng) => eng,
-        Err(err) => {
-            eprintln!("Failed starting offline UniSync engine: {err}");
-            return Err(1);
-        }
-    };
-
-    let result: Result<serde_json::Value, String> = match req {
-        IpcRequest::ActiveOtps => engine
-            .list_active_otps()
-            .map(|items| {
-                serde_json::Value::Array(
-                    items
-                        .iter()
-                        .map(|r| {
-                            serde_json::json!({
-                                "id": r.id.to_string(),
-                                "type": format!("{:?}", r.primary_type),
-                                "preview": r.plain_text_preview().unwrap_or_default(),
-                                "pinned": r.is_pinned,
-                                "tags": r.tags,
-                                "size_bytes": r.total_size_bytes,
-                                "origin_device_id": r.origin_device_id.to_hex(),
-                                "updated_ms": r.updated_hlc.physical_ms,
-                                "expires_at_ms": r.expires_at_ms,
-                                "otp_info": r.otp_info,
-                                "smart_lens": classify_smart_lens(r),
-                                "detected_entities": detect_entities(r),
-                            })
-                        })
-                        .collect(),
-                )
-            })
-            .map_err(|e| e.to_string()),
-        IpcRequest::CaptureOtp { input } => match engine.capture_otp(input).await {
-            Ok(Some(r)) => Ok(serde_json::json!({
-                "id": r.id.to_string(),
-                "type": format!("{:?}", r.primary_type),
-                "preview": r.plain_text_preview().unwrap_or_default(),
-                "expires_at_ms": r.expires_at_ms,
-                "otp_info": r.otp_info,
-                "smart_lens": classify_smart_lens(&r),
-                "detected_entities": detect_entities(&r),
-            })),
-            Ok(None) => Ok(serde_json::Value::Null),
-            Err(e) => Err(e.to_string()),
-        },
-        IpcRequest::ConsumeOtp { item_id, burn } => match uuid::Uuid::parse_str(item_id.trim()) {
-            Ok(id) => engine
-                .consume_otp(id, burn)
-                .await
-                .map(|changed| serde_json::json!({ "consumed": changed, "burned": burn }))
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        },
-        IpcRequest::DismissOtp {
-            item_id,
-            suppress_sender,
-        } => match uuid::Uuid::parse_str(item_id.trim()) {
-            Ok(id) => engine
-                .dismiss_otp(id, suppress_sender)
-                .await
-                .map(|changed| {
-                    serde_json::json!({
-                        "dismissed": changed,
-                        "suppressed": suppress_sender
-                    })
-                })
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        },
-        _ => Err("unsupported offline OTP request".into()),
-    };
-
-    engine.shutdown();
-    match result {
-        Ok(val) => Ok(val),
-        Err(msg) => {
-            eprintln!("Error: {msg}");
-            Err(1)
-        }
-    }
-}
-
 fn parse_cli_space_arg(raw: &str) -> Result<SpaceId, i32> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "personal" => Ok(SpaceId::Personal),
@@ -1020,27 +907,47 @@ fn parse_cli_space_arg(raw: &str) -> Result<SpaceId, i32> {
 }
 
 async fn execute_ipc_or_offline(data_dir: &Path, req: IpcRequest) -> Result<serde_json::Value, i32> {
+    let mut acquired_owner: Option<unisync_presence::DataDirGuard> = None;
     if has_owner_endpoint(data_dir) {
-        return match transact(data_dir, req).await {
-            Ok(resp) if resp.ok => Ok(resp.data),
+        match transact(data_dir, req.clone()).await {
+            Ok(resp) if resp.ok => return Ok(resp.data),
             Ok(resp) => {
                 eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
-                Err(1)
+                return Err(1);
             }
-            Err(code) => Err(code),
-        };
+            Err(3) => {
+                // Acquire exclusive `instance.lock` BEFORE unlinking any potentially stale
+                // `cli-endpoint.json` so a client can NEVER race a starting daemon or desktop owner.
+                match acquire_and_cleanup_stale_owner_endpoint(data_dir, "cli-offline") {
+                    Ok(lock) => acquired_owner = Some(lock),
+                    Err(unisync_presence::AcquireError::Busy { .. }) => {
+                        // A live (or starting) owner holds `instance.lock`; preserve its endpoint
+                        // file and propagate the IPC connection error.
+                        return Err(3);
+                    }
+                    Err(err) => {
+                        eprintln!("Failed acquiring UniSync data directory lock: {err}");
+                        return Err(1);
+                    }
+                }
+            }
+            Err(code) => return Err(code),
+        }
     }
 
     if let Err(err) = std::fs::create_dir_all(data_dir) {
         eprintln!("Failed creating data directory: {err}");
         return Err(1);
     }
-    let _owner = match unisync_presence::try_acquire_data_dir(data_dir, "cli-offline") {
-        Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("UniSync data directory is locked by another process: {err}");
-            return Err(1);
-        }
+    let _owner = match acquired_owner {
+        Some(lock) => lock,
+        None => match unisync_presence::try_acquire_data_dir(data_dir, "cli-offline") {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("UniSync data directory is locked by another process: {err}");
+                return Err(1);
+            }
+        },
     };
     let platform = if cfg!(target_os = "macos") {
         PlatformKind::MacOs
@@ -1819,5 +1726,79 @@ mod tests {
         .await
         .expect("offline team inbox");
         assert!(inbox.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_endpoint_cleanup_requires_instance_lock_and_never_unlinks_locked_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep_path = dir.path().join("cli-endpoint.json");
+
+        // Reserve and immediately release a loopback port so connecting to it yields ECONNREFUSED (Err(3)).
+        let dead_addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let endpoint_json = serde_json::json!({
+            "pid": 999999u32,
+            "addr": dead_addr.to_string(),
+            "bearer_token": "0".repeat(64),
+            "api_version": 1
+        });
+        std::fs::write(&ep_path, endpoint_json.to_string()).unwrap();
+
+        // Case 1: Active owner holds `instance.lock` via `try_acquire_data_dir` (e.g. daemon
+        // booting before serving IPC). `execute_ipc_or_offline` MUST fail with Err(3) and MUST
+        // NOT unlink `cli-endpoint.json`.
+        {
+            let _live_lock = unisync_presence::try_acquire_data_dir(dir.path(), "daemon").unwrap();
+            assert!(acquire_and_cleanup_stale_owner_endpoint(dir.path(), "cli-offline").is_err());
+            assert!(
+                ep_path.is_file(),
+                "locked owner must prevent stale-endpoint helper from unlinking cli-endpoint.json"
+            );
+            let res = execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules).await;
+            assert_eq!(res, Err(3));
+            assert!(
+                ep_path.is_file(),
+                "execute_ipc_or_offline must never unlink cli-endpoint.json while instance.lock is held"
+            );
+        }
+
+        // Case 2: Startup race window where a daemon has ALREADY acquired `instance.lock`,
+        // BEFORE `instance.owner` has even been written (`read_live_owner` returns `None`!).
+        // Locking `instance.lock` directly MUST still prevent unlinking `cli-endpoint.json`.
+        {
+            let raw_lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.path().join("instance.lock"))
+                .unwrap();
+            raw_lock_file.try_lock().unwrap();
+            assert!(
+                unisync_presence::read_live_owner(dir.path()).is_none(),
+                "reproduces the startup race window where instance.owner is absent"
+            );
+
+            let res = execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules).await;
+            assert_eq!(res, Err(3));
+            assert!(
+                ep_path.is_file(),
+                "holding raw instance.lock must prevent unlinking cli-endpoint.json even without instance.owner"
+            );
+            raw_lock_file.unlock().unwrap();
+        }
+
+        // Case 3: No process holds `instance.lock` (crashed/dead owner). `execute_ipc_or_offline`
+        // acquires `instance.lock`, safely unlinks stale `cli-endpoint.json`, and succeeds offline.
+        let rules = execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules)
+            .await
+            .expect("unlocked dead owner must be cleaned up and fall back offline");
+        assert!(rules.as_array().unwrap().is_empty());
+        assert!(
+            !ep_path.exists(),
+            "stale cli-endpoint.json must be cleaned up once instance.lock is acquired"
+        );
     }
 }

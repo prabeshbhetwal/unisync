@@ -88,6 +88,15 @@ impl TransferSnapshot {
     }
 }
 
+/// QUIC stream priority for urgent control frames, live OTPs, Personal clips, offers & cancels.
+/// Strictly preempts lower-priority lazy blob pulls and multi-MB bulk file transfers on the
+/// same QUIC connection so large transfers never head-of-line block incoming arrivals.
+pub(crate) const STREAM_PRIORITY_URGENT: i32 = 10;
+/// QUIC stream priority for lazy clipboard attachment / blob chunk pulls.
+pub(crate) const STREAM_PRIORITY_BLOB: i32 = -5;
+/// QUIC stream priority for multi-MB direct file and Team blob bulk streams.
+pub(crate) const STREAM_PRIORITY_BULK: i32 = -10;
+
 /// Unified send half over either direct LAN/Tailscale QUIC (`quinn`) or Tier 3 `iroh` QUIC.
 pub enum PeerSendStream {
     Quic(quinn::SendStream),
@@ -96,6 +105,19 @@ pub enum PeerSendStream {
 }
 
 impl PeerSendStream {
+    /// Sets the underlying QUIC/iroh stream scheduler priority (higher values preempt lower).
+    pub fn set_priority(&self, priority: i32) {
+        match self {
+            Self::Quic(s) => {
+                let _ = s.set_priority(priority);
+            }
+            #[cfg(feature = "iroh-transport")]
+            Self::Iroh(s) => {
+                let _ = s.set_priority(priority);
+            }
+        }
+    }
+
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), NetworkError> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             match self {
@@ -343,23 +365,31 @@ impl FileTransferStore {
     }
 
     pub fn clear_finished(&self) {
-        self.transfers
-            .write()
-            .expect("transfers")
-            .retain(|id, state| {
-                if !state.snapshot.is_terminal() {
-                    return true;
-                }
-                if self
-                    .journal
-                    .as_ref()
-                    .is_some_and(|j| j.forget(*id).is_err())
-                {
-                    return true;
-                }
-                state.record.discard_parts();
-                false
-            });
+        let mut to_discard = Vec::new();
+        {
+            self.transfers
+                .write()
+                .expect("transfers")
+                .retain(|id, state| {
+                    if !state.snapshot.is_terminal() {
+                        return true;
+                    }
+                    if self
+                        .journal
+                        .as_ref()
+                        .is_some_and(|j| j.forget(*id).is_err())
+                    {
+                        return true;
+                    }
+                    to_discard.push(state.record.clone());
+                    false
+                });
+        }
+        // Delete temporary `.unisync-part` files OUTSIDE the transfers write lock so
+        // concurrent transfer progress/status updates and incoming offers never stall on disk I/O.
+        for record in to_discard {
+            record.discard_parts();
+        }
     }
 
     fn insert(
@@ -477,36 +507,43 @@ impl FileTransferStore {
         id: Uuid,
         reason: Option<String>,
     ) -> Option<(DeviceId, TransferSnapshot)> {
-        let mut map = self.transfers.write().expect("transfers lock");
-        let entry = map.get_mut(&id)?;
-        let mut next = entry.record.clone();
-        if !matches!(
-            next.snapshot.status,
-            TransferStatus::Completed | TransferStatus::Declined
-        ) {
-            next.snapshot.status = TransferStatus::Cancelled;
-            next.snapshot.error = reason.clone();
-            next.snapshot.bytes_per_sec = 0;
-            next.snapshot.eta_secs = None;
-            next.snapshot.updated_at_ms = now_unix_ms();
-        }
-        if let Err(e) = self.save(&next) {
-            tracing::warn!("cancel transfer: {e}");
-            return None;
-        }
-        entry.record = next;
-        entry.restart_worker = false;
-        entry.cancel_flag.store(true, Ordering::Release);
-        entry.cancel_notify.notify_waiters();
-        entry.record.discard_parts();
-        if let Some(tx) = entry.response_tx.take() {
-            let _ = tx.send(OfferDecision {
-                accepted: false,
-                reason,
-                resume_offsets: Vec::new(),
-            });
-        }
-        Some((entry.snapshot.peer_device_id, entry.snapshot.clone()))
+        let (peer_id, snapshot, record_to_discard) = {
+            let mut map = self.transfers.write().expect("transfers lock");
+            let entry = map.get_mut(&id)?;
+            let mut next = entry.record.clone();
+            if !matches!(
+                next.snapshot.status,
+                TransferStatus::Completed | TransferStatus::Declined
+            ) {
+                next.snapshot.status = TransferStatus::Cancelled;
+                next.snapshot.error = reason.clone();
+                next.snapshot.bytes_per_sec = 0;
+                next.snapshot.eta_secs = None;
+                next.snapshot.updated_at_ms = now_unix_ms();
+            }
+            if let Err(e) = self.save(&next) {
+                tracing::warn!("cancel transfer: {e}");
+                return None;
+            }
+            entry.record = next;
+            entry.restart_worker = false;
+            entry.cancel_flag.store(true, Ordering::Release);
+            entry.cancel_notify.notify_waiters();
+            if let Some(tx) = entry.response_tx.take() {
+                let _ = tx.send(OfferDecision {
+                    accepted: false,
+                    reason,
+                    resume_offsets: Vec::new(),
+                });
+            }
+            (
+                entry.snapshot.peer_device_id,
+                entry.snapshot.clone(),
+                entry.record.clone(),
+            )
+        };
+        record_to_discard.discard_parts();
+        Some((peer_id, snapshot))
     }
 
     pub(crate) fn update_state<F>(&self, id: Uuid, mut f: F) -> Option<TransferSnapshot>
@@ -752,13 +789,17 @@ pub(crate) struct StreamOpenParams<'a> {
     pub cancel_notify: Option<&'a Notify>,
 }
 
-async fn wait_cancelled(cancel_flag: &AtomicBool, cancel_notify: Option<&Notify>) {
+pub(crate) async fn wait_cancelled(cancel_flag: &AtomicBool, cancel_notify: Option<&Notify>) {
     if cancel_flag.load(Ordering::Acquire) {
         return;
     }
     match cancel_notify {
         Some(notify) => loop {
             let notified = notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter BEFORE re-checking `cancel_flag` so a concurrent
+            // `cancel_flag.store(true); notify.notify_waiters();` can never be missed.
+            notified.as_mut().enable();
             if cancel_flag.load(Ordering::Acquire) {
                 return;
             }
@@ -852,6 +893,8 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
         _ = wait_cancelled(cancel_flag, cancel_notify) => return Err("transfer cancelled".into()),
         res = send.write_wire(&open_msg) => res.map_err(|e| e.to_string())?,
     }
+    // Lower bulk file data priority below urgent OTPs/clips/offers on the shared QUIC link.
+    send.set_priority(STREAM_PRIORITY_BULK);
 
     if wait_for_resume_ready {
         let mut previous = 0;

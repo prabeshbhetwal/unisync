@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use unisync_protocol::{
     BatchId, DeviceId, DispatchId, HlcTimestamp, PasteRecord, PasteType, PlatformKind, SpaceId,
-    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamItemPayload, TeamJoinPolicy,
+    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamConsentDecision, TeamItemPayload, TeamJoinPolicy,
     TeamOfferItemSummary, TeamRole, TeamTtlMode, UserId,
 };
 use uuid::Uuid;
@@ -114,7 +114,8 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             error_reason TEXT,
             expires_at_ms INTEGER,
             created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
+            updated_at_ms INTEGER NOT NULL,
+            last_attempt_ms INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_team_dispatches_batch
@@ -124,6 +125,18 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             WHERE direction = 'outgoing' AND status IN ('queued_offline', 'offering');
         CREATE INDEX IF NOT EXISTS idx_team_dispatches_team_recent
             ON team_dispatches (team_circle_id, created_at_ms DESC);
+
+        -- One immutable decision per dispatch. For incoming offers delivered=0
+        -- is a durable response outbox. For outgoing offers this is the peer's
+        -- decision, recorded before acknowledging its response stream.
+        CREATE TABLE IF NOT EXISTS team_dispatch_consents (
+            dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            decision TEXT NOT NULL,
+            automatic INTEGER NOT NULL,
+            delivered INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_unsent_consents
+            ON team_dispatch_consents(dispatch_id) WHERE delivered = 0;
 
         -- 6. Per-Item Dispatch Manifest, Scoped Blob Capability Grant & BLAKE3 Receipt
         CREATE TABLE IF NOT EXISTS team_dispatch_items (
@@ -193,6 +206,27 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             team_name
         );
         "#,
+    )?;
+
+    // Idempotent migration for pre-existing databases lacking `team_dispatches.last_attempt_ms`.
+    let has_last_attempt: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(team_dispatches)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        cols.iter().any(|c| c == "last_attempt_ms")
+    };
+    if !has_last_attempt {
+        conn.execute(
+            "ALTER TABLE team_dispatches ADD COLUMN last_attempt_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_team_dispatches_retry_order
+            ON team_dispatches (direction, status, last_attempt_ms ASC, created_at_ms ASC)
+            WHERE direction = 'outgoing' AND status IN ('queued_offline', 'offering')",
+        [],
     )?;
     Ok(())
 }
@@ -296,6 +330,13 @@ pub struct TeamMemberDeviceRow {
 pub enum TeamDispatchDirection {
     Outgoing,
     Incoming,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerConsentOutcome {
+    Recorded,
+    Duplicate,
+    Rejected,
 }
 
 impl TeamDispatchDirection {
@@ -437,11 +478,10 @@ pub struct TeamDispatchRow {
 }
 
 impl TeamDispatchRow {
-    /// Compare the immutable wire fields before re-acknowledging a pending
-    /// manifest. A reconnect can change the local timestamp and device name.
-    pub(crate) fn matches_pending_offer(&self, offer: &Self) -> bool {
+    /// Compare the immutable wire fields of an incoming offer independent of its
+    /// local lifecycle status. A reconnect can change the local timestamp and device name.
+    pub(crate) fn matches_offer_metadata(&self, offer: &Self) -> bool {
         self.direction == TeamDispatchDirection::Incoming
-            && self.status == TeamDispatchStatus::AwaitingConsent
             && self.dispatch_id == offer.dispatch_id
             && self.team_circle_id == offer.team_circle_id
             && self.sender_device_id == offer.sender_device_id
@@ -456,6 +496,14 @@ impl TeamDispatchRow {
             && self.expires_at_ms == offer.expires_at_ms
             && self.created_at_ms == offer.created_at_ms
     }
+
+    /// Compare the immutable wire fields before re-acknowledging a pending
+    /// manifest. A reconnect can change the local timestamp and device name.
+    pub(crate) fn matches_pending_offer(&self, offer: &Self) -> bool {
+        self.status == TeamDispatchStatus::AwaitingConsent && self.matches_offer_metadata(offer)
+    }
+
+
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1246,50 +1294,112 @@ impl Storage {
         })
     }
 
+    fn insert_team_dispatch_in(
+        conn: &Connection,
+        dispatch: &TeamDispatchRow,
+    ) -> Result<(), StorageError> {
+        conn.execute(
+            "INSERT INTO team_dispatches (
+                dispatch_id, batch_id, team_circle_id, direction,
+                sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms,
+                last_attempt_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23,
+                0
+             )",
+            params![
+                dispatch.dispatch_id.0.to_string(),
+                dispatch.batch_id.map(|b| b.0.to_string()),
+                dispatch.team_circle_id.to_hex(),
+                dispatch.direction.as_str(),
+                dispatch.sender_user_id.to_hex(),
+                &dispatch.sender_user_name,
+                dispatch.sender_device_id.to_hex(),
+                &dispatch.sender_device_name,
+                dispatch.recipient_user_id.to_hex(),
+                &dispatch.recipient_user_name,
+                dispatch.recipient_device_id.to_hex(),
+                &dispatch.recipient_device_name,
+                dispatch.status.as_str(),
+                dispatch.note.as_deref(),
+                dispatch.total_items as i64,
+                dispatch.accepted_items as i64,
+                dispatch.total_bytes as i64,
+                dispatch.transferred_bytes as i64,
+                dispatch.aggregate_blake3.as_ref().map(|h| h.as_slice()),
+                dispatch.error_reason.as_deref(),
+                dispatch.expires_at_ms.map(|v| v as i64),
+                dispatch.created_at_ms as i64,
+                dispatch.updated_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_dispatch_manifest_in(
+        tx: &rusqlite::Transaction<'_>,
+        items: &[TeamDispatchItemRow],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+    ) -> Result<(), StorageError> {
+        let mut stmt = tx.prepare(
+            "INSERT INTO team_dispatch_items (
+                dispatch_id, item_index, team_item_id, source_paste_id,
+                primary_type, title_preview, content_hash, blob_hash,
+                total_size_bytes, sender_overridden_secret, decision,
+                verified_blake3, summary_cbor
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        for item in items {
+            item.summary
+                .validate_file_paths()
+                .map_err(StorageError::UnsafePath)?;
+            let mut summary_cbor = Vec::new();
+            ciborium::into_writer(&item.summary, &mut summary_cbor)
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            stmt.execute(params![
+                item.dispatch_id.0.to_string(),
+                item.item_index as i64,
+                item.team_item_id.to_string(),
+                item.source_paste_id.map(|id| id.to_string()),
+                item.primary_type.as_u8() as i64,
+                &item.title_preview,
+                item.content_hash.as_slice(),
+                item.blob_hash.as_ref().map(|h| h.as_slice()),
+                item.total_size_bytes as i64,
+                item.sender_overridden_secret as i64,
+                item.decision.as_str(),
+                item.verified_blake3.as_ref().map(|h| h.as_slice()),
+                summary_cbor,
+            ])?;
+            if let Some((spaces, target)) = review {
+                let source = item
+                    .source_paste_id
+                    .and_then(|id| spaces.get(&id))
+                    .ok_or_else(|| StorageError::Corrupt("Missing reviewed Space".into()))?;
+                tx.execute(
+                    "INSERT INTO team_dispatch_spaces
+                     (dispatch_id, item_index, source_space, target_space) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        item.dispatch_id.0.to_string(),
+                        item.item_index,
+                        source.as_u8(),
+                        target.as_u8()
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn insert_team_dispatch(&self, dispatch: &TeamDispatchRow) -> Result<(), StorageError> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO team_dispatches (
-                    dispatch_id, batch_id, team_circle_id, direction,
-                    sender_user_id, sender_user_name, sender_device_id, sender_device_name,
-                    recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
-                    status, note, total_items, accepted_items, total_bytes, transferred_bytes,
-                    aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4,
-                    ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18,
-                    ?19, ?20, ?21, ?22, ?23
-                 )",
-                params![
-                    dispatch.dispatch_id.0.to_string(),
-                    dispatch.batch_id.map(|b| b.0.to_string()),
-                    dispatch.team_circle_id.to_hex(),
-                    dispatch.direction.as_str(),
-                    dispatch.sender_user_id.to_hex(),
-                    &dispatch.sender_user_name,
-                    dispatch.sender_device_id.to_hex(),
-                    &dispatch.sender_device_name,
-                    dispatch.recipient_user_id.to_hex(),
-                    &dispatch.recipient_user_name,
-                    dispatch.recipient_device_id.to_hex(),
-                    &dispatch.recipient_device_name,
-                    dispatch.status.as_str(),
-                    dispatch.note.as_deref(),
-                    dispatch.total_items as i64,
-                    dispatch.accepted_items as i64,
-                    dispatch.total_bytes as i64,
-                    dispatch.transferred_bytes as i64,
-                    dispatch.aggregate_blake3.as_ref().map(|h| h.as_slice()),
-                    dispatch.error_reason.as_deref(),
-                    dispatch.expires_at_ms.map(|v| v as i64),
-                    dispatch.created_at_ms as i64,
-                    dispatch.updated_at_ms as i64,
-                ],
-            )?;
-            Ok(())
-        })
+        self.with_conn(|conn| Self::insert_team_dispatch_in(conn, dispatch))
     }
 
     pub fn insert_team_dispatch_items(
@@ -1309,49 +1419,212 @@ impl Storage {
         }
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
-            {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO team_dispatch_items (
-                        dispatch_id, item_index, team_item_id, source_paste_id,
-                        primary_type, title_preview, content_hash, blob_hash,
-                        total_size_bytes, sender_overridden_secret, decision,
-                        verified_blake3, summary_cbor
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            Self::insert_dispatch_manifest_in(&tx, items, review)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Atomically inserts a `team_dispatches` row and all of its `team_dispatch_items`
+    /// (plus optional local Space review rows) inside ONE SQLite transaction so a
+    /// mid-write crash/suspend or item validation error can NEVER leave an orphan
+    /// `team_dispatches` row without items.
+    pub fn insert_team_dispatch_with_items(
+        &self,
+        dispatch: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+    ) -> Result<(), StorageError> {
+        if items.is_empty() {
+            return Err(StorageError::Corrupt(
+                "team dispatch requires at least one item".into(),
+            ));
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            Self::insert_team_dispatch_in(&tx, dispatch)?;
+            Self::insert_dispatch_manifest_in(&tx, items, review)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Persist the automatic choice with the offer itself. A crash cannot
+    /// leave an acknowledged automatic offer without a response to retry.
+    pub(crate) fn insert_auto_accepted_offer(
+        &self,
+        dispatch: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+    ) -> Result<(), StorageError> {
+        if dispatch.direction != TeamDispatchDirection::Incoming
+            || items.is_empty()
+            || items.iter().any(|i| i.summary.marked_sensitive)
+        {
+            return Err(StorageError::Corrupt("invalid automatic Team offer".into()));
+        }
+        let mut row = dispatch.clone();
+        row.status = TeamDispatchStatus::Streaming;
+        let encoded = serde_json::to_string(&TeamConsentDecision::AcceptAll)
+            .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            Self::insert_team_dispatch_in(&tx, &row)?;
+            Self::insert_dispatch_manifest_in(&tx, items, None)?;
+            tx.execute(
+                "INSERT INTO team_dispatch_consents(dispatch_id,decision,automatic,delivered)
+                 VALUES (?1,?2,1,0)",
+                params![row.dispatch_id.0.to_string(), encoded],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Claim a pending offer exactly once, including its original selection and
+    /// optional future trust setting. No network I/O occurs inside the transaction.
+    pub(crate) fn decide_team_offer(
+        &self,
+        id: DispatchId,
+        decision: &TeamConsentDecision,
+        trust_sender: bool,
+        now: u64,
+    ) -> Result<bool, StorageError> {
+        let encoded =
+            serde_json::to_string(decision).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        let (status, reason) = match decision {
+            TeamConsentDecision::Declined { reason } => ("declined", reason.as_deref()),
+            _ => ("streaming", None),
+        };
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let key = id.0.to_string();
+            if tx.execute(
+                "UPDATE team_dispatches SET status = ?2, error_reason = ?3, updated_at_ms = ?4
+                 WHERE dispatch_id = ?1 AND direction = 'incoming' AND status = 'awaiting_consent'
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?4)",
+                params![key, status, reason, now as i64],
+            )? != 1 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO team_dispatch_consents(dispatch_id,decision,automatic,delivered)
+                 VALUES (?1,?2,0,0)",
+                params![key, encoded],
+            )?;
+            if trust_sender && status == "streaming" {
+                tx.execute(
+                    "UPDATE team_member_devices SET auto_accept_sender=1
+                     WHERE (team_circle_id,user_id) IN
+                        (SELECT team_circle_id,sender_user_id FROM team_dispatches WHERE dispatch_id=?1)",
+                    [&key],
                 )?;
-                for item in items {
-                    item.summary
-                        .validate_file_paths()
-                        .map_err(StorageError::UnsafePath)?;
-                    let mut summary_cbor = Vec::new();
-                    ciborium::into_writer(&item.summary, &mut summary_cbor)
-                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
-                    stmt.execute(params![
-                        item.dispatch_id.0.to_string(),
-                        item.item_index as i64,
-                        item.team_item_id.to_string(),
-                        item.source_paste_id.map(|id| id.to_string()),
-                        item.primary_type.as_u8() as i64,
-                        &item.title_preview,
-                        item.content_hash.as_slice(),
-                        item.blob_hash.as_ref().map(|h| h.as_slice()),
-                        item.total_size_bytes as i64,
-                        item.sender_overridden_secret as i64,
-                        item.decision.as_str(),
-                        item.verified_blake3.as_ref().map(|h| h.as_slice()),
-                        summary_cbor,
-                    ])?;
-                    if let Some((spaces, target)) = review {
-                        let source = item.source_paste_id.and_then(|id| spaces.get(&id))
-                            .ok_or_else(|| StorageError::Corrupt("Missing reviewed Space".into()))?;
-                        tx.execute(
-                            "INSERT INTO team_dispatch_spaces
-                             (dispatch_id, item_index, source_space, target_space) VALUES (?1, ?2, ?3, ?4)",
-                            params![item.dispatch_id.0.to_string(), item.item_index, source.as_u8(), target.as_u8()],
-                        )?;
-                    }
-                }
             }
             tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn team_consent(
+        &self,
+        id: DispatchId,
+    ) -> Result<Option<(TeamConsentDecision, bool)>, StorageError> {
+        self.with_conn(|conn| {
+            let row: Option<(String, bool)> = conn
+                .query_row(
+                    "SELECT decision, automatic FROM team_dispatch_consents WHERE dispatch_id=?1",
+                    [id.0.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(encoded, automatic)| {
+                let decision = serde_json::from_str(&encoded)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                Ok((decision, automatic))
+            })
+            .transpose()
+        })
+    }
+
+    pub(crate) fn record_peer_consent(
+        &self,
+        id: DispatchId,
+        team: TeamCircleId,
+        peer: DeviceId,
+        decision: &TeamConsentDecision,
+        now: u64,
+    ) -> Result<PeerConsentOutcome, StorageError> {
+        let encoded =
+            serde_json::to_string(decision).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "INSERT INTO team_dispatch_consents(dispatch_id,decision,automatic,delivered)
+                 SELECT dispatch_id,?4,0,1 FROM team_dispatches
+                 WHERE dispatch_id=?1 AND team_circle_id=?2 AND recipient_device_id=?3
+                   AND direction='outgoing' AND status IN ('offering','queued_offline','awaiting_consent')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?5)
+                 ON CONFLICT(dispatch_id) DO NOTHING",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), encoded, now as i64],
+            )?;
+            if changed == 1 {
+                return Ok(PeerConsentOutcome::Recorded);
+            }
+            // Only an identical, already durable decision can safely receive
+            // a duplicate FIN. A wrong peer, conflict or stale row must not
+            // cause the receiver to clear its pending response.
+            let same: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM team_dispatch_consents c
+                    JOIN team_dispatches d ON d.dispatch_id = c.dispatch_id
+                    WHERE d.dispatch_id = ?1 AND d.team_circle_id = ?2
+                      AND d.recipient_device_id = ?3 AND d.direction = 'outgoing'
+                      AND c.decision = ?4
+                )",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), encoded],
+                |r| r.get(0),
+            )?;
+            Ok(if same {
+                PeerConsentOutcome::Duplicate
+            } else {
+                PeerConsentOutcome::Rejected
+            })
+        })
+    }
+
+    /// A crash after acknowledging a response can leave no live consent waiter.
+    /// Only restart may put these rows back on the existing fair retry queue.
+    pub(crate) fn recover_team_consents(&self) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE team_dispatches SET status='queued_offline'
+                 WHERE direction='outgoing' AND status='awaiting_consent'
+                   AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_team_responses(&self, now: u64) -> Result<Vec<DispatchId>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.dispatch_id FROM team_dispatch_consents c
+                 JOIN team_dispatches d ON d.dispatch_id=c.dispatch_id
+                 WHERE c.delivered=0 AND d.direction='incoming'
+                   AND d.status IN ('streaming','declined')
+                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)",
+            )?;
+            let rows = stmt.query_map([now as i64], |r| r.get::<_, String>(0))?;
+            rows.map(|s| Ok(DispatchId(parse_uuid(&s?, "dispatch_id")?)))
+                .collect()
+        })
+    }
+
+    pub(crate) fn mark_team_response_delivered(&self, id: DispatchId) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE team_dispatch_consents SET delivered=1 WHERE dispatch_id=?1",
+                [id.0.to_string()],
+            )?;
             Ok(())
         })
     }
@@ -1388,7 +1661,16 @@ impl Storage {
         self.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE team_dispatches
-                 SET status = ?2, error_reason = ?3, updated_at_ms = ?4
+                 SET status = ?2,
+                     error_reason = ?3,
+                     updated_at_ms = ?4,
+                     last_attempt_ms = CASE
+                         WHEN ?2 = 'queued_offline' THEN MAX(
+                             COALESCE((SELECT MAX(last_attempt_ms) FROM team_dispatches), 0) + 1,
+                             ?4
+                         )
+                         ELSE last_attempt_ms
+                     END
                  WHERE dispatch_id = ?1
                    AND status IN ('offering', 'queued_offline', 'awaiting_consent', 'streaming')
                    AND (?2 NOT IN ('queued_offline', 'awaiting_consent')
@@ -1401,6 +1683,70 @@ impl Storage {
                 ],
             )?;
             Ok(changed > 0)
+        })
+    }
+
+    /// Advances `last_attempt_ms` strictly monotonically for an outgoing retryable dispatch so
+    /// fair round-robin retry scheduling rotates through all queued offers without starving #65+.
+    pub fn mark_team_dispatch_attempted(
+        &self,
+        dispatch_id: DispatchId,
+        attempted_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE team_dispatches
+                 SET last_attempt_ms = MAX(
+                     COALESCE((SELECT MAX(last_attempt_ms) FROM team_dispatches), 0) + 1,
+                     ?2
+                 )
+                 WHERE dispatch_id = ?1
+                   AND direction = 'outgoing'
+                   AND status IN ('queued_offline', 'offering')",
+                params![dispatch_id.0.to_string(), attempted_at_ms as i64],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Batch variant of [`Self::mark_team_dispatch_attempted`] executed in one transaction,
+    /// assigning strictly ascending `last_attempt_ms` values to preserve exact FIFO round-robin
+    /// order across retry cycles even when many offers are attempted within the same millisecond.
+    pub fn mark_team_dispatches_attempted(
+        &self,
+        dispatch_ids: &[DispatchId],
+        attempted_at_ms: u64,
+    ) -> Result<usize, StorageError> {
+        if dispatch_ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let current_max: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(last_attempt_ms), 0) FROM team_dispatches",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut next_ts = (attempted_at_ms as i64).max(current_max.saturating_add(1));
+            let mut total = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE team_dispatches
+                     SET last_attempt_ms = ?2
+                     WHERE dispatch_id = ?1
+                       AND direction = 'outgoing'
+                       AND status IN ('queued_offline', 'offering')",
+                )?;
+                for id in dispatch_ids {
+                    let changed = stmt.execute(params![id.0.to_string(), next_ts])?;
+                    if changed > 0 {
+                        total += changed;
+                        next_ts = next_ts.saturating_add(1);
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(total)
         })
     }
 
@@ -1505,15 +1851,106 @@ impl Storage {
                         aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
                  FROM team_dispatches
                  WHERE direction = 'outgoing'
-                   AND status = 'queued_offline'
+                   AND status IN ('queued_offline', 'offering')
                    AND recipient_device_id = ?1
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                 ORDER BY created_at_ms ASC",
+                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC",
             )?;
             let rows = stmt.query_map(
                 params![recipient_device_id.to_hex(), now_ms as i64],
                 row_to_team_dispatch,
             )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_all_queued_offline_dispatches(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE direction = 'outgoing'
+                   AND status IN ('queued_offline', 'offering')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
+                 LIMIT 64",
+            )?;
+            let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists all unexpired incoming dispatches currently in `awaiting_consent` status
+    /// for startup rehydration into `TeamRuntime::pending_incoming_offers`.
+    pub fn list_pending_incoming_dispatches(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.list_incoming_dispatches_for_recovery(now_ms, false)
+    }
+
+    pub(crate) fn list_incoming_dispatches_for_recovery(
+        &self,
+        now_ms: u64,
+        include_streaming: bool,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE direction = 'incoming'
+                   AND (status = 'awaiting_consent' OR (?2 AND status = 'streaming'))
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                 ORDER BY created_at_ms ASC, dispatch_id ASC",
+            )?;
+            let rows = stmt.query_map(params![now_ms as i64, include_streaming], row_to_team_dispatch)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists all unexpired outgoing dispatches in pre-streaming states (`offering`,
+    /// `queued_offline`, `awaiting_consent`) for sender-side restart recovery.
+    pub fn list_recoverable_outgoing_dispatches(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE direction = 'outgoing'
+                   AND status IN ('offering', 'queued_offline', 'awaiting_consent')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC",
+            )?;
+            let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row??);
@@ -2568,5 +3005,365 @@ mod tests {
         assert_eq!(purge.expired_circles, 1);
         assert!(storage.load_team_circle_snapshot(team_id).unwrap().is_none());
         assert!(storage.get_item(p1).unwrap().is_some());
+    }
+
+    #[test]
+    fn fair_retry_scheduling_never_starves_offers_beyond_limit_64() {
+        let storage = Storage::open_in_memory(&[0x6B; 32]).unwrap();
+        let team_id = TeamCircleId([0x21; 16]);
+        let host_user = UserId([0x11; 16]);
+        let peer_user = UserId([0x12; 16]);
+        let host_dev = DeviceId([0xD1; 16]);
+        let peer_dev = DeviceId([0xD2; 16]);
+
+        let snap = make_test_snapshot(team_id, host_user, host_dev, peer_user, peer_dev, None);
+        storage
+            .save_team_circle_snapshot(&snap, TeamRole::Host)
+            .unwrap();
+
+        let mut ordered_ids = Vec::with_capacity(70);
+        for i in 0u64..70 {
+            let did = DispatchId(Uuid::now_v7());
+            ordered_ids.push(did);
+            storage
+                .insert_team_dispatch(&TeamDispatchRow {
+                    dispatch_id: did,
+                    batch_id: None,
+                    team_circle_id: team_id,
+                    direction: TeamDispatchDirection::Outgoing,
+                    sender_user_id: host_user,
+                    sender_user_name: "Prabesh".into(),
+                    sender_device_id: host_dev,
+                    sender_device_name: "PraBookPro".into(),
+                    recipient_user_id: peer_user,
+                    recipient_user_name: "Maya Lin".into(),
+                    recipient_device_id: peer_dev,
+                    recipient_device_name: "Maya MacBook".into(),
+                    status: TeamDispatchStatus::QueuedOffline,
+                    note: Some(format!("offer-{i}")),
+                    total_items: 1,
+                    accepted_items: 0,
+                    total_bytes: 128,
+                    transferred_bytes: 0,
+                    aggregate_blake3: None,
+                    error_reason: Some("peer offline".into()),
+                    expires_at_ms: Some(100_000),
+                    created_at_ms: 1_000 + i,
+                    updated_at_ms: 1_000 + i,
+                })
+                .unwrap();
+        }
+
+        // Cycle 1: first 64 oldest offers are selected.
+        let cycle1 = storage.list_all_queued_offline_dispatches(5_000).unwrap();
+        assert_eq!(cycle1.len(), 64);
+        assert_eq!(
+            cycle1.iter().map(|r| r.dispatch_id).collect::<Vec<_>>(),
+            ordered_ids[..64]
+        );
+        let cycle1_ids: Vec<DispatchId> = cycle1.iter().map(|r| r.dispatch_id).collect();
+        assert_eq!(
+            storage
+                .mark_team_dispatches_attempted(&cycle1_ids, 5_000)
+                .unwrap(),
+            64
+        );
+
+        // Cycle 2 (even at the EXACT same wall-clock ms!): offers #65..#70 MUST come first!
+        let cycle2 = storage.list_all_queued_offline_dispatches(5_000).unwrap();
+        assert_eq!(cycle2.len(), 64);
+        let cycle2_ids: Vec<DispatchId> = cycle2.iter().map(|r| r.dispatch_id).collect();
+        assert_eq!(
+            &cycle2_ids[..6],
+            &ordered_ids[64..70],
+            "offers #65..#70 must be scheduled first on cycle 2 instead of starving behind #1..#64"
+        );
+        storage
+            .mark_team_dispatches_attempted(&cycle2_ids, 5_000)
+            .unwrap();
+
+        // Run 10 total cycles across all 70 offers (mix of mark_team_dispatches_attempted and
+        // update_team_dispatch_status(..., QueuedOffline, ...)) and verify near-uniform fairness.
+        let mut counts: HashMap<DispatchId, usize> =
+            ordered_ids.iter().map(|&id| (id, 0usize)).collect();
+        for id in &cycle1_ids {
+            *counts.get_mut(id).unwrap() += 1;
+        }
+        for id in &cycle2_ids {
+            *counts.get_mut(id).unwrap() += 1;
+        }
+        for c in 2u64..10 {
+            let batch = storage
+                .list_all_queued_offline_dispatches(5_000 + c)
+                .unwrap();
+            assert_eq!(batch.len(), 64);
+            for row in &batch {
+                *counts.get_mut(&row.dispatch_id).unwrap() += 1;
+                if c % 2 == 0 {
+                    storage
+                        .update_team_dispatch_status(
+                            row.dispatch_id,
+                            TeamDispatchStatus::QueuedOffline,
+                            Some("still offline"),
+                            5_000 + c,
+                        )
+                        .unwrap();
+                } else {
+                    storage
+                        .mark_team_dispatch_attempted(row.dispatch_id, 5_000 + c)
+                        .unwrap();
+                }
+            }
+        }
+        let min_attempts = *counts.values().min().unwrap();
+        let max_attempts = *counts.values().max().unwrap();
+        assert!(
+            min_attempts >= 9 && max_attempts - min_attempts <= 1,
+            "expected fair round-robin scheduling across all 70 offers; min={min_attempts}, max={max_attempts}"
+        );
+    }
+
+    #[test]
+    fn atomic_dispatch_with_items_rolls_back_and_recovers_offering_and_pending_incoming() {
+        let storage = Storage::open_in_memory(&[0x7C; 32]).unwrap();
+        let team_id = TeamCircleId([0x31; 16]);
+        let host_user = UserId([0x21; 16]);
+        let peer_user = UserId([0x22; 16]);
+        let host_dev = DeviceId([0xE1; 16]);
+        let peer_dev = DeviceId([0xE2; 16]);
+
+        let snap = make_test_snapshot(team_id, host_user, host_dev, peer_user, peer_dev, None);
+        storage
+            .save_team_circle_snapshot(&snap, TeamRole::Host)
+            .unwrap();
+
+        // 1. Atomic rollback when an item fails path validation -> ZERO orphan team_dispatches row!
+        let bad_did = DispatchId(Uuid::now_v7());
+        let bad_row = TeamDispatchRow {
+            dispatch_id: bad_did,
+            batch_id: None,
+            team_circle_id: team_id,
+            direction: TeamDispatchDirection::Incoming,
+            sender_user_id: peer_user,
+            sender_user_name: "Maya Lin".into(),
+            sender_device_id: peer_dev,
+            sender_device_name: "Maya MacBook".into(),
+            recipient_user_id: host_user,
+            recipient_user_name: "Prabesh".into(),
+            recipient_device_id: host_dev,
+            recipient_device_name: "PraBookPro".into(),
+            status: TeamDispatchStatus::AwaitingConsent,
+            note: None,
+            total_items: 1,
+            accepted_items: 0,
+            total_bytes: 64,
+            transferred_bytes: 0,
+            aggregate_blake3: None,
+            error_reason: None,
+            expires_at_ms: Some(50_000),
+            created_at_ms: 2_000,
+            updated_at_ms: 2_000,
+        };
+        let bad_item_id = Uuid::now_v7();
+        let bad_item = TeamDispatchItemRow {
+            dispatch_id: bad_did,
+            item_index: 0,
+            team_item_id: bad_item_id,
+            source_paste_id: None,
+            primary_type: PasteType::File,
+            title_preview: "escape".into(),
+            content_hash: [0x11; 32],
+            blob_hash: None,
+            total_size_bytes: 64,
+            sender_overridden_secret: false,
+            decision: TeamDispatchItemDecision::Pending,
+            verified_blake3: None,
+            summary: TeamOfferItemSummary {
+                item_index: 0,
+                team_item_id: bad_item_id,
+                primary_type: PasteType::File,
+                title_preview: "escape".into(),
+                content_hash: [0x11; 32],
+                total_size_bytes: 64,
+                is_code_snippet: false,
+                code_language: None,
+                color_info: None,
+                thumbnail_bytes: None,
+                file_names: vec!["../escape.txt".into()],
+                marked_sensitive: false,
+            },
+        };
+        assert!(storage
+            .insert_team_dispatch_with_items(&bad_row, &[bad_item], None)
+            .is_err());
+        assert!(
+            storage.get_team_dispatch(bad_did).unwrap().is_none(),
+            "atomic rollback must leave ZERO orphan team_dispatches row"
+        );
+        assert!(storage.list_dispatch_items(bad_did).unwrap().is_empty());
+
+        // 2. Valid atomic insert + incoming pending recovery + outgoing 'offering' recovery!
+        let inc_did = DispatchId(Uuid::now_v7());
+        let mut inc_row = bad_row.clone();
+        inc_row.dispatch_id = inc_did;
+        let inc_item_id = Uuid::now_v7();
+        let inc_item = TeamDispatchItemRow {
+            dispatch_id: inc_did,
+            item_index: 0,
+            team_item_id: inc_item_id,
+            source_paste_id: None,
+            primary_type: PasteType::Text,
+            title_preview: "hello".into(),
+            content_hash: [0x22; 32],
+            blob_hash: None,
+            total_size_bytes: 5,
+            sender_overridden_secret: false,
+            decision: TeamDispatchItemDecision::Pending,
+            verified_blake3: None,
+            summary: TeamOfferItemSummary {
+                item_index: 0,
+                team_item_id: inc_item_id,
+                primary_type: PasteType::Text,
+                title_preview: "hello".into(),
+                content_hash: [0x22; 32],
+                total_size_bytes: 5,
+                is_code_snippet: false,
+                code_language: None,
+                color_info: None,
+                thumbnail_bytes: None,
+                file_names: vec![],
+                marked_sensitive: false,
+            },
+        };
+        storage
+            .insert_team_dispatch_with_items(&inc_row, &[inc_item], None)
+            .unwrap();
+        let pending_inc = storage.list_pending_incoming_dispatches(3_000).unwrap();
+        assert_eq!(pending_inc.len(), 1);
+        assert_eq!(pending_inc[0].dispatch_id, inc_did);
+
+        // A stale map entry can never overwrite a decision that already won.
+        let choice = TeamConsentDecision::AcceptSubset {
+            accepted_indices: vec![0],
+        };
+        assert!(storage
+            .decide_team_offer(inc_did, &choice, true, 3_000)
+            .unwrap());
+        assert!(!storage
+            .decide_team_offer(inc_did, &TeamConsentDecision::AcceptAll, false, 3_001)
+            .unwrap());
+        assert_eq!(
+            storage.team_consent(inc_did).unwrap(),
+            Some((choice.clone(), false))
+        );
+        assert_eq!(
+            storage.pending_team_responses(3_001).unwrap(),
+            vec![inc_did]
+        );
+        assert!(storage
+            .list_pending_incoming_dispatches(3_001)
+            .unwrap()
+            .is_empty());
+        assert!(storage.pending_team_responses(50_000).unwrap().is_empty());
+        storage.mark_team_response_delivered(inc_did).unwrap();
+        assert!(storage.pending_team_responses(3_001).unwrap().is_empty());
+
+        let out_did = DispatchId(Uuid::now_v7());
+        let mut out_row = inc_row.clone();
+        out_row.dispatch_id = out_did;
+        out_row.direction = TeamDispatchDirection::Outgoing;
+        out_row.status = TeamDispatchStatus::Offering;
+        out_row.sender_user_id = host_user;
+        out_row.sender_device_id = host_dev;
+        out_row.recipient_user_id = peer_user;
+        out_row.recipient_device_id = peer_dev;
+        storage.insert_team_dispatch(&out_row).unwrap();
+        assert!(storage
+            .list_all_queued_offline_dispatches(3_000)
+            .unwrap()
+            .iter()
+            .any(|r| r.dispatch_id == out_did));
+        assert!(storage
+            .list_queued_offline_dispatches(peer_dev, 3_000)
+            .unwrap()
+            .iter()
+            .any(|r| r.dispatch_id == out_did));
+        assert!(storage
+            .list_recoverable_outgoing_dispatches(3_000)
+            .unwrap()
+            .iter()
+            .any(|r| r.dispatch_id == out_did));
+
+        // Simulate a crash between response FIN and the consent waiter waking.
+        storage
+            .update_team_dispatch_status(out_did, TeamDispatchStatus::AwaitingConsent, None, 3_001)
+            .unwrap();
+        let record = |peer, decision: &TeamConsentDecision| {
+            storage
+                .record_peer_consent(out_did, team_id, peer, decision, 3_002)
+                .unwrap()
+        };
+        assert_eq!(record(host_dev, &choice), PeerConsentOutcome::Rejected);
+        assert_eq!(record(peer_dev, &choice), PeerConsentOutcome::Recorded);
+        assert_eq!(record(peer_dev, &choice), PeerConsentOutcome::Duplicate);
+        assert_eq!(record(host_dev, &choice), PeerConsentOutcome::Rejected);
+        assert_eq!(
+            record(peer_dev, &TeamConsentDecision::AcceptAll),
+            PeerConsentOutcome::Rejected
+        );
+        storage.recover_team_consents().unwrap();
+        assert_eq!(
+            storage.team_consent(out_did).unwrap(),
+            Some((choice, false))
+        );
+        assert_eq!(
+            storage.list_all_queued_offline_dispatches(3_004).unwrap()[0].dispatch_id,
+            out_did
+        );
+    }
+
+    #[test]
+    fn legacy_team_dispatches_migration_adds_last_attempt_ms() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a legacy DB created before `last_attempt_ms` existed.
+        conn.execute_batch(
+            "CREATE TABLE team_dispatches (
+                dispatch_id TEXT PRIMARY KEY,
+                batch_id TEXT,
+                team_circle_id TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                sender_user_id TEXT NOT NULL,
+                sender_user_name TEXT NOT NULL,
+                sender_device_id TEXT NOT NULL,
+                sender_device_name TEXT NOT NULL,
+                recipient_user_id TEXT NOT NULL,
+                recipient_user_name TEXT NOT NULL,
+                recipient_device_id TEXT NOT NULL,
+                recipient_device_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT,
+                total_items INTEGER NOT NULL,
+                accepted_items INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL,
+                transferred_bytes INTEGER NOT NULL DEFAULT 0,
+                aggregate_blake3 BLOB,
+                error_reason TEXT,
+                expires_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        init_team_schema(&conn).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(team_dispatches)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "last_attempt_ms"));
+        // Idempotent second run succeeds cleanly.
+        init_team_schema(&conn).unwrap();
     }
 }
