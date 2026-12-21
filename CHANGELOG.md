@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Recover Team sharing decisions and retry pending responses when paired devices reconnect.
 - Keep active transfers running when a connection is redialed and apply updated Team membership before retrying.
 - Improve relay restart recovery and check Work Space routing before publishing a clip.
+- Older Team offers that still need to send their contents may ask you to review the offer again after updating.
 
 ## [0.12.1] - 2026-12-21
 
