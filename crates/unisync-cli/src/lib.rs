@@ -6,9 +6,10 @@ mod ipc;
 pub mod native_host;
 
 pub use ipc::{
-    dispatch_ipc_local, has_owner_endpoint, load_owner_endpoint, serve_owner_ipc,
-    serve_owner_ipc_with_overlay_handler, transact, IpcRequest, IpcResponse, OverlayHandler,
-    OverlayTrigger, OwnerIpc,
+    acquire_and_cleanup_stale_owner_endpoint, dispatch_ipc_local, has_owner_endpoint,
+    load_owner_endpoint, remove_owner_endpoint_file, serve_owner_ipc,
+    serve_owner_ipc_with_overlay_handler, transact, DaemonEventMonitor, DaemonEventStats,
+    IpcRequest, IpcResponse, OverlayHandler, OverlayTrigger, OwnerIpc,
 };
 pub use native_host::{
     handle_native_message, read_native_message, run_native_host_stdio, serve_native_host_io,

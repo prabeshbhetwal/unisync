@@ -60,6 +60,7 @@ impl RelayClient {
             base_url,
             bearer_token,
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .expect("relay client"),

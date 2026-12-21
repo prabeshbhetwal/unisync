@@ -156,7 +156,14 @@ pub async fn write_iroh_message(
     send: &mut iroh::endpoint::SendStream,
     msg: &WireMessage,
 ) -> Result<(), NetworkError> {
-    let framed = encode_frame(msg)?;
+    let framed = if crate::network::is_heavy_wire_message(msg) {
+        let owned = msg.clone();
+        tokio::task::spawn_blocking(move || encode_frame(&owned))
+            .await
+            .map_err(|e| NetworkError::Quic(format!("iroh wire encode worker failed: {e}")))??
+    } else {
+        encode_frame(msg)?
+    };
     send.write_all(&framed)
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
@@ -186,5 +193,12 @@ pub async fn read_iroh_message(
     recv.read_exact(&mut payload)
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
-    Ok(Some(decode_payload(&payload)?))
+    let decoded = if payload.len() >= crate::network::CBOR_BLOCKING_OFFLOAD_BYTES {
+        tokio::task::spawn_blocking(move || decode_payload(&payload))
+            .await
+            .map_err(|e| NetworkError::Quic(format!("iroh wire decode worker failed: {e}")))??
+    } else {
+        decode_payload(&payload)?
+    };
+    Ok(Some(decoded))
 }

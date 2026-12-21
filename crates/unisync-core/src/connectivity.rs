@@ -1359,8 +1359,10 @@ impl UniSyncEngine {
     async fn serve_session(self: Arc<Self>, link: ActivePeerLink) {
         let id = link.device_id;
         let generation = link.generation();
-        let control_slots = Arc::new(tokio::sync::Semaphore::new(32));
-        let transfer_slots = Arc::new(tokio::sync::Semaphore::new(8));
+        let control_slots = Arc::new(tokio::sync::Semaphore::new(128));
+        let blob_slots = Arc::new(tokio::sync::Semaphore::new(16));
+        let query_slots = Arc::new(tokio::sync::Semaphore::new(16));
+        let transfer_slots = Arc::new(tokio::sync::Semaphore::new(16));
         let reason = loop {
             let permit = control_slots
                 .clone()
@@ -1372,6 +1374,8 @@ impl UniSyncEngine {
                 Err(e) => break e.to_string(),
             };
             let engine = self.clone();
+            let blob_slots = blob_slots.clone();
+            let query_slots = query_slots.clone();
             let transfer_slots = transfer_slots.clone();
             tokio::spawn(async move {
                 let control_permit = permit;
@@ -1398,7 +1402,7 @@ impl UniSyncEngine {
                 } = msg
                 {
                     // Release the control-plane slot immediately so long file transfers never
-                    // starve live clipboard replication or heartbeats.
+                    // starve live clipboard replication, OTPs, or heartbeats.
                     drop(control_permit);
                     let Ok(_transfer_permit) = transfer_slots.acquire_owned().await else {
                         return;
@@ -1417,6 +1421,35 @@ impl UniSyncEngine {
                         .await;
                     return;
                 }
+                if matches!(msg, WireMessage::PullBlobRequest { .. }) {
+                    // Release the control-plane slot immediately so concurrent 1 MiB blob pulls
+                    // never exhaust control slots or head-of-line block urgent clips/OTPs.
+                    drop(control_permit);
+                    let Ok(_blob_permit) = blob_slots.acquire_owned().await else {
+                        return;
+                    };
+                    send.set_priority(crate::transfer::STREAM_PRIORITY_BLOB);
+                    if let Some(reply) = engine.handle_trusted_message(id, msg).await {
+                        let _ = timeout(Duration::from_secs(20), send.write_wire(&reply)).await;
+                    }
+                    send.finish().await;
+                    return;
+                }
+                if matches!(msg, WireMessage::FileTransferQuery { .. }) {
+                    // Isolate transfer checkpoint queries from the urgent control lane so an
+                    // in-flight file transfer's receive_lock can never exhaust control slots.
+                    drop(control_permit);
+                    let Ok(_query_permit) = query_slots.acquire_owned().await else {
+                        return;
+                    };
+                    send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+                    if let Some(reply) = engine.handle_trusted_message(id, msg).await {
+                        let _ = timeout(Duration::from_secs(20), send.write_wire(&reply)).await;
+                    }
+                    send.finish().await;
+                    return;
+                }
+                send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
                 if let Some(reply) = engine.handle_trusted_message(id, msg).await {
                     let _ = timeout(Duration::from_secs(20), send.write_wire(&reply)).await;
                 }
