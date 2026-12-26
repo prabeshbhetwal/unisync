@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Older Team offers that still need to send their contents may ask you to review the offer again after updating.
 - Keep cleared verification codes out of the browser extension after it restarts and retry a second desktop connection when the preferred one is unavailable.
 - Make Web Companion receives more reliable during uploads and keep the inactivity lock in effect when a delayed relay response arrives.
+- Preserve mobile clipboard updates when incoming items arrive faster than the app can process them.
 
 ## [0.12.1] - 2026-12-21
 
