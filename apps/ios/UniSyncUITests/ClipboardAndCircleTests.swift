@@ -526,17 +526,27 @@ final class ClipboardAndCircleTests: XCTestCase {
         if openDetails.waitForExistence(timeout: 3) {
             openDetails.tap()
         }
-        XCTAssertTrue(app.navigationBars["File details"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Open"].firstMatch.waitForExistence(timeout: 10))
+        let fileDetails = app.navigationBars["File details"]
+        XCTAssertTrue(fileDetails.waitForExistence(timeout: 5))
+        let open = app.buttons["detail.openFile"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Save to Files"].firstMatch.exists)
         let keepOffline = app.buttons["detail.keepOffline"].firstMatch
         scrollToHittable(keepOffline, in: app)
         keepOffline.tap()
         XCTAssertTrue(app.staticTexts["detail.keptOfflineBadge"].firstMatch.waitForExistence(timeout: 10))
-        let open = app.buttons["Open"].firstMatch
-        scrollToHittable(open, in: app)
+        waitForEnabled(open, timeout: 5)
+        if !open.isHittable {
+            // Keep Offline rebuilds the form and can leave Open at its bottom edge.
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        let done = fileDetails.buttons["Done"]
+        XCTAssertTrue(done.isHittable)
+        XCTAssertTrue(open.isHittable)
         open.tap()
-        expectation(for: NSPredicate(format: "hittable == false"), evaluatedWith: open)
+        expectation(for: NSPredicate(format: "hittable == false"), evaluatedWith: done)
         waitForExpectations(timeout: 10)
     }
 

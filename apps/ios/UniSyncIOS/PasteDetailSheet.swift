@@ -150,6 +150,7 @@ struct PasteDetailSheet: View {
                         }
                         if item.type == .file {
                             Button("Open", systemImage: "doc.text.magnifyingglass") { operation = .open }
+                                .accessibilityIdentifier("detail.openFile")
                         } else {
                             Button("View Actual Size", systemImage: "arrow.up.left.and.arrow.down.right") { operation = .viewImage }
                             Button("Extract Text", systemImage: "text.viewfinder") { operation = .recognise }
