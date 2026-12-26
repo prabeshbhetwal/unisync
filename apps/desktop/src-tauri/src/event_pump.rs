@@ -812,6 +812,7 @@ pub(crate) trait EventPumpSink: Send + Sync {
     fn on_transfer_updated(&self, snap: TransferSnapshot);
     fn team_batch(&self) -> &TeamOfferBatch;
     fn pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot>;
+    fn replay_team_offers(&self, ids: Vec<Uuid>) -> impl Future<Output = ()> + Send;
     fn on_team_offer_arrived(&self, offer: TeamArrivalOfferSnapshot);
     fn on_team_receipt_updated(&self, receipt: TeamDispatchBatchReceipt);
     fn on_spaces_changed(&self, spaces_state: SpacesState);
@@ -856,6 +857,26 @@ impl Drop for TeamResponse<'_> {
 }
 
 impl TeamOfferBatch {
+    pub(crate) fn replay(
+        &self,
+        ids: Vec<Uuid>,
+        load_offers: impl FnOnce() -> Vec<TeamArrivalOfferSnapshot>,
+        still_pending: impl Fn(&TeamArrivalOfferSnapshot) -> bool,
+        mut notify: impl FnMut(TeamArrivalOfferSnapshot),
+    ) {
+        self.begin(ids);
+        // A sender can cancel B while A is being delivered. Read the queue
+        // once, then recheck each planned dispatch by primary key just before
+        // emission. No batch lock is held during either storage operation.
+        for offer in load_offers() {
+            let id = offer.dispatch_id.0;
+            let planned = crate::lock_unpoisoned(&self.0).pending.contains(&id);
+            if planned && still_pending(&offer) {
+                self.emit(id, || notify(offer));
+            }
+        }
+    }
+
     fn begin(&self, ids: impl IntoIterator<Item = Uuid>) {
         let mut state = crate::lock_unpoisoned(&self.0);
         state.pending = ids
@@ -878,6 +899,31 @@ impl TeamOfferBatch {
         }
         notify();
         true
+    }
+}
+
+pub(crate) fn team_offer_awaits_consent(
+    engine: &UniSyncEngine,
+    offer: &TeamArrivalOfferSnapshot,
+) -> bool {
+    use unisync_core::{TeamDispatchDirection, TeamDispatchStatus};
+    // The wire handler persists cancellation before removing the in-memory offer.
+    match engine.storage().get_team_dispatch(offer.dispatch_id) {
+        Ok(Some(row)) => {
+            row.direction == TeamDispatchDirection::Incoming
+                && row.status == TeamDispatchStatus::AwaitingConsent
+                && row.team_circle_id == offer.team_circle_id
+                && row.sender_device_id == offer.sender_device_id
+                && row.sender_user_id == offer.sender_user_id
+                && row.expires_at_ms.is_none_or(|expiry| {
+                    expiry > crate::paste_stack::now_unix_ms().max(0) as u64
+                })
+        }
+        Ok(None) => false,
+        Err(_) => {
+            warn!("could not verify pending Team dispatch during replay");
+            false
+        }
     }
 }
 
@@ -908,7 +954,7 @@ fn deliver_live_team_offer<S: EventPumpSink>(
 }
 
 /// Applies every reconciled action in `plan` to `sink`.
-pub(crate) fn apply_lag_reconciliation<S: EventPumpSink>(plan: LagReconciliationPlan, sink: &S) {
+pub(crate) async fn apply_lag_reconciliation<S: EventPumpSink>(plan: LagReconciliationPlan, sink: &S) {
     if plan.emit_presence_lag {
         sink.on_emit_presence_lag(plan.skipped);
     }
@@ -928,18 +974,13 @@ pub(crate) fn apply_lag_reconciliation<S: EventPumpSink>(plan: LagReconciliation
     }
 
     if !plan.newly_arrived_team_offers.is_empty() {
-        // Consent can change while the rest of the snapshot is reconciled.
-        // Read the current queue once for the whole batch. Leave newer offers
-        // outside the plan to their own broadcast or the next recovery.
-        let batch = sink.team_batch();
-        batch.begin(
+        sink.replay_team_offers(
             plan.newly_arrived_team_offers
                 .into_iter()
-                .map(|offer| offer.dispatch_id.0),
-        );
-        for offer in sink.pending_team_offers() {
-            batch.emit(offer.dispatch_id.0, || sink.on_team_offer_arrived(offer));
-        }
+                .map(|offer| offer.dispatch_id.0)
+                .collect(),
+        )
+        .await;
     }
 
     for snap in plan.transfers_to_emit {
@@ -1157,7 +1198,7 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
                     break;
                 }
                 let plan = tracker.reconcile_from_snapshot(skipped, snapshot);
-                apply_lag_reconciliation(plan, &sink);
+                apply_lag_reconciliation(plan, &sink).await;
             }
         }
 
@@ -1477,6 +1518,17 @@ mod tests {
                 .unwrap()
                 .pending_team_offers
                 .clone()
+        }
+
+        async fn replay_team_offers(&self, ids: Vec<Uuid>) {
+            self.team_batch.replay(
+                ids,
+                || self.pending_team_offers(),
+                |offer| self.engine_for_live_capture.as_ref().is_none_or(|engine| {
+                    team_offer_awaits_consent(engine, offer)
+                }),
+                |offer| self.on_team_offer_arrived(offer),
+            );
         }
 
         fn on_team_offer_arrived(&self, offer: TeamArrivalOfferSnapshot) {
@@ -2159,8 +2211,8 @@ mod tests {
         receiver.shutdown();
     }
 
-    #[test]
-    fn otp_disabled_in_lag_reconciliation_still_expires_tracked_otps_and_syncs_all_other_state() {
+    #[tokio::test]
+    async fn otp_disabled_in_lag_reconciliation_still_expires_tracked_otps_and_syncs_all_other_state() {
         let mut tracker = EventPumpTracker::new();
         let active_id = Uuid::now_v7();
         let stale_tracked_id = Uuid::now_v7();
@@ -2185,7 +2237,7 @@ mod tests {
 
         let plan = tracker.reconcile_from_snapshot(9, snapshot.clone());
         let (sink, recorded) = RecordingPumpSink::with_static_snapshot(snapshot);
-        apply_lag_reconciliation(plan, &sink);
+        apply_lag_reconciliation(plan, &sink).await;
 
         let rec = lock_unpoisoned(&recorded);
         assert!(
@@ -2300,8 +2352,78 @@ mod tests {
         assert_eq!(sent, [a]);
     }
 
-    #[test]
-    fn resolved_broadcasts_cannot_evict_a_pending_notification() {
+    #[tokio::test]
+    async fn sender_cancellation_during_replay_skips_only_the_cancelled_dispatch() {
+        use unisync_core::{TeamDispatchDirection, TeamDispatchRow, TeamDispatchStatus};
+
+        let (_dir, engine) = test_engine("Replay cancellation", PlatformKind::Windows).await;
+        let circle = engine
+            .create_team_circle(CreateTeamCircleParams {
+                name: "Replay".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let offers = ["First", "Cancelled", "Last"].map(|name| {
+            let mut offer = sample_team_offer(Uuid::now_v7(), name);
+            offer.team_circle_id = circle.team_circle_id;
+            offer.expires_at_ms = None;
+            engine
+                .storage()
+                .insert_team_dispatch(&TeamDispatchRow {
+                    dispatch_id: offer.dispatch_id,
+                    batch_id: None,
+                    team_circle_id: offer.team_circle_id,
+                    direction: TeamDispatchDirection::Incoming,
+                    sender_user_id: offer.sender_user_id,
+                    sender_user_name: offer.sender_display_name.clone(),
+                    sender_device_id: offer.sender_device_id,
+                    sender_device_name: offer.sender_device_name.clone(),
+                    recipient_user_id: UserId([5; 16]),
+                    recipient_user_name: "Recipient".into(),
+                    recipient_device_id: engine.device_id(),
+                    recipient_device_name: "Desktop".into(),
+                    status: TeamDispatchStatus::AwaitingConsent,
+                    note: None,
+                    total_items: 1,
+                    accepted_items: 0,
+                    total_bytes: offer.total_bytes,
+                    transferred_bytes: 0,
+                    aggregate_blake3: None,
+                    error_reason: None,
+                    expires_at_ms: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                })
+                .unwrap();
+            offer
+        });
+        let [first, cancelled, last] = offers.each_ref().map(|offer| offer.dispatch_id);
+        let mut sent = Vec::new();
+        TeamOfferBatch::default().replay(
+            vec![first.0, cancelled.0, last.0],
+            || offers.into(),
+            |offer| team_offer_awaits_consent(&engine, offer),
+            |offer| {
+                sent.push(offer.dispatch_id);
+                if offer.dispatch_id == first {
+                    assert!(engine
+                        .storage()
+                        .update_team_dispatch_status(
+                            cancelled,
+                            TeamDispatchStatus::Cancelled,
+                            None,
+                            2_000,
+                        )
+                        .unwrap());
+                }
+            },
+        );
+        assert_eq!(sent, [first, last]);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn resolved_broadcasts_cannot_evict_a_pending_notification() {
         let pending = sample_team_offer(Uuid::now_v7(), "Pending");
         let snapshot = LiveReconciliationSnapshot {
             local_device_id: DeviceId([0; 16]),
@@ -2329,15 +2451,15 @@ mod tests {
             ));
         }
         assert_eq!(tracker.live_team_arrivals_since_snapshot, 1);
-        apply_lag_reconciliation(tracker.reconcile_from_snapshot(1, snapshot), &sink);
+        apply_lag_reconciliation(tracker.reconcile_from_snapshot(1, snapshot), &sink).await;
         assert_eq!(
             lock_unpoisoned(&recorded).team_offers,
             [pending.dispatch_id.0]
         );
     }
 
-    #[test]
-    fn lag_replay_skips_offers_declined_after_capture_and_leaves_new_arrivals_live() {
+    #[tokio::test]
+    async fn lag_replay_skips_offers_declined_after_capture_and_leaves_new_arrivals_live() {
         let declined = sample_team_offer(Uuid::now_v7(), "Declined");
         let pending = sample_team_offer(Uuid::now_v7(), "Still pending");
         let newer = sample_team_offer(Uuid::now_v7(), "New");
@@ -2357,7 +2479,7 @@ mod tests {
         assert_eq!(plan.newly_arrived_team_offers.len(), 2);
         snapshot.pending_team_offers = vec![newer.clone(), pending.clone()];
         let (sink, recorded) = RecordingPumpSink::with_static_snapshot(snapshot);
-        apply_lag_reconciliation(plan, &sink);
+        apply_lag_reconciliation(plan, &sink).await;
         assert_eq!(
             lock_unpoisoned(&recorded).team_offers,
             [pending.dispatch_id.0]
@@ -2635,7 +2757,7 @@ mod tests {
             dismissed_tracker.reconcile_from_snapshot(5, snap_with_dismissed.clone());
         let (dismissed_sink, dismissed_recorded) =
             RecordingPumpSink::with_static_snapshot(snap_with_dismissed);
-        apply_lag_reconciliation(plan_with_dismissed, &dismissed_sink);
+        apply_lag_reconciliation(plan_with_dismissed, &dismissed_sink).await;
 
         {
             let dr = lock_unpoisoned(&dismissed_recorded);
@@ -2998,7 +3120,7 @@ mod tests {
         let plan_newer = tracker.reconcile_from_snapshot(4, snap_newer.clone());
         assert_eq!(plan_newer.auto_copy_otp_id, Some(newer_second.id));
         let (sink_newer, rec_newer) = RecordingPumpSink::with_static_snapshot(snap_newer);
-        apply_lag_reconciliation(plan_newer, &sink_newer);
+        apply_lag_reconciliation(plan_newer, &sink_newer).await;
         let rn = lock_unpoisoned(&rec_newer);
         assert_eq!(
             rn.otp_arrival_details,

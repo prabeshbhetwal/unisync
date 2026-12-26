@@ -6566,6 +6566,7 @@ fn schedule_changed_dispatch(app: &AppHandle, state: &Arc<AppState>, immediate: 
     }
 }
 
+#[derive(Clone)]
 struct TauriEventPumpSink {
     app: AppHandle,
     state: Arc<AppState>,
@@ -6717,6 +6718,23 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
 
     fn pending_team_offers(&self) -> Vec<unisync_core::TeamArrivalOfferSnapshot> {
         self.state.engine.list_pending_team_offers()
+    }
+
+    async fn replay_team_offers(&self, ids: Vec<Uuid>) {
+        let sink = self.clone();
+        if tokio::task::spawn_blocking(move || {
+            sink.team_batch().replay(
+                ids,
+                || sink.pending_team_offers(),
+                |offer| event_pump::team_offer_awaits_consent(&sink.state.engine, offer),
+                |offer| sink.on_team_offer_arrived(offer),
+            );
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("Team notification replay worker stopped unexpectedly");
+        }
     }
 
     fn on_team_offer_arrived(&self, offer: unisync_core::TeamArrivalOfferSnapshot) {

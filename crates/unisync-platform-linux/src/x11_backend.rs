@@ -13,7 +13,7 @@ use crate::media::{
     advertised_has_gnome_file_format, advertised_has_uri_list_format,
     decode_and_normalize_captured_image, decode_html_bytes, normalize_existing_linux_paths,
     parse_gnome_copied_files, parse_uri_list, resolve_linux_snapshot_disposition,
-    text_preempts_linux_image, trim_rtf_nul_padding, LinuxCaptureSelection,
+    text_preempts_linux_image, trim_rtf_nul_padding, LinuxCaptureSelection, LinuxImageFormat,
     LinuxSnapshotDisposition,
 };
 use crate::state::{
@@ -533,7 +533,10 @@ async fn run_x11_owner_loop(
     // stays open and unchanged until Tokio deregisters it on drop.
     let socket = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
         .map_err(std::io::Error::from)?;
-    let mut atom_cache: HashMap<String, Atom> = HashMap::new();
+    // Resolve every format before the first claim, when closing a stalled
+    // connection cannot destroy an earlier selection. Later writes only look
+    // up atoms locally, even when switching from text to images or files.
+    let write_atoms = intern_write_targets(&conn)?;
     let mut current: Option<ServedPayload> = None;
     let mut incr_transfers: HashMap<(Window, Atom), ActiveIncrTransfer> = HashMap::new();
     let mut buffered_events: VecDeque<Event> = VecDeque::new();
@@ -650,7 +653,7 @@ async fn run_x11_owner_loop(
                             atoms,
                             &shared,
                             ts,
-                            &mut atom_cache,
+                            &write_atoms,
                             cmd.payload,
                         ) {
                             InstallOutcome::Installed(served) => {
@@ -846,22 +849,34 @@ enum InstallOutcome {
     Failed(LinuxPlatformError),
 }
 
-fn intern_cached(
+fn intern_write_targets(
     conn: &RustConnection,
-    cache: &mut HashMap<String, Atom>,
-    name: &str,
-) -> Result<Atom, LinuxPlatformError> {
-    if let Some(&atom) = cache.get(name) {
-        return Ok(atom);
+) -> Result<HashMap<&'static str, Atom>, LinuxPlatformError> {
+    // Pipeline the fixed set emitted by the Linux clipboard writer in one round trip.
+    let names = [
+        "UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT",
+        "text/html", "text/rtf", "application/rtf", "text/uri-list",
+        "x-special/gnome-copied-files",
+        LinuxImageFormat::Png.mime_type(),
+        LinuxImageFormat::Jpeg.mime_type(),
+        LinuxImageFormat::Bmp.mime_type(),
+        LinuxImageFormat::Tiff.mime_type(),
+    ];
+    let mut requests = Vec::with_capacity(names.len());
+    for name in names {
+        let request = conn
+            .intern_atom(false, name.as_bytes())
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("intern {name}: {e}")))?;
+        requests.push((name, request));
     }
-    let atom = conn
-        .intern_atom(false, name.as_bytes())
-        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("intern {name}: {e}")))?
-        .reply()
-        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("intern reply {name}: {e}")))?
-        .atom;
-    cache.insert(name.to_string(), atom);
-    Ok(atom)
+    let mut atoms = HashMap::with_capacity(names.len());
+    for (name, request) in requests {
+        let reply = request.reply().map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("intern reply {name}: {e}"))
+        })?;
+        atoms.insert(name, reply.atom);
+    }
+    Ok(atoms)
 }
 
 fn install_served_payload(
@@ -869,7 +884,7 @@ fn install_served_payload(
     atoms: X11Atoms,
     shared: &OwnerThreadShared,
     ownership_time: u32,
-    atom_cache: &mut HashMap<String, Atom>,
+    write_atoms: &HashMap<&'static str, Atom>,
     payload: WritePayload,
 ) -> InstallOutcome {
     if !shared.token().can_execute_write(&payload.cancelled) {
@@ -892,9 +907,10 @@ fn install_served_payload(
     by_atom.insert(atoms.origin_marker, Arc::new(payload.origin_value));
 
     for (name, bytes) in payload.targets {
-        let atom = match intern_cached(conn, atom_cache, &name) {
-            Ok(atom) => atom,
-            Err(err) => return InstallOutcome::Failed(err),
+        let Some(&atom) = write_atoms.get(name.as_str()) else {
+            return InstallOutcome::Failed(LinuxPlatformError::InvalidPayload(
+                "unsupported X11 clipboard target".into(),
+            ));
         };
         if !targets_list.contains(&atom) {
             targets_list.push(atom);
@@ -2101,6 +2117,24 @@ mod owner_tests {
                 .owner
         };
         write("123456");
+        // A cache miss with an existing payload must fail locally, never wait
+        // on an InternAtom reply or destroy the current selection.
+        let original = owner();
+        assert!(matches!(
+            write_x11_targets(
+                vec![("application/x-unknown-target".into(), vec![1])],
+                b"unisync-text".to_vec(),
+            ),
+            Err(LinuxPlatformError::InvalidPayload(_))
+        ));
+        assert_eq!(owner(), original);
+        assert!(clear_x11_if_matches("123456").unwrap());
+        write_x11_targets(
+            vec![("text/html".into(), b"<b>next</b>".to_vec())],
+            b"unisync-text".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(Some(owner()), our_owner_window_id());
         write("newer content");
         assert!(!clear_x11_if_matches("123456").unwrap());
         assert_eq!(Some(owner()), our_owner_window_id());

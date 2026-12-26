@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 #[cfg(any(windows, test))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use tracing::{debug, info, warn};
@@ -608,6 +608,20 @@ enum WatcherSignal {
     Stop,
 }
 
+// A zero-duration recv_timeout still consumes a queued message. Give an
+// overdue sweep priority even when pushes keep the channel continuously full.
+#[cfg(any(windows, test))]
+fn receive_before_sweep<T>(
+    rx: &mpsc::Receiver<T>,
+    now: Instant,
+    deadline: Instant,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    if now >= deadline {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
+    rx.recv_timeout(deadline - now)
+}
+
 impl WindowsNotificationWatcher {
     /// Attempts to start the Windows toast notification listener.
     ///
@@ -796,6 +810,7 @@ fn run_notification_watcher_thread(
 
     let mut event_token = attach_listener_event(&listener, &event_tx);
     let mut health = NotificationListenerHealth::default();
+    let mut next_sweep = Instant::now() + health.next_poll_interval();
 
     let _ = init_tx.send(access);
 
@@ -825,8 +840,10 @@ fn run_notification_watcher_thread(
             }
         }
 
-        let poll_timeout = health.next_poll_interval();
-        match wake_rx.recv_timeout(poll_timeout) {
+        let now = Instant::now();
+        // A recovered listener can shorten backoff, but pushes never defer a sweep.
+        next_sweep = next_sweep.min(now + health.next_poll_interval());
+        match receive_before_sweep(&wake_rx, now, next_sweep) {
             Ok(WatcherSignal::Stop) => break,
             Ok(WatcherSignal::NotificationAdded(id)) => {
                 let mut dispatch =
@@ -993,6 +1010,7 @@ fn run_notification_watcher_thread(
                         );
                     }
                 }
+                next_sweep = Instant::now() + health.next_poll_interval();
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -1400,6 +1418,31 @@ mod tests {
         }
         assert!(seen.extraction_failures.len() <= MAX_SEEN_NOTIFICATION_IDS);
         assert_eq!(seen.extraction_failures.len(), seen.failure_order.len());
+    }
+
+    #[test]
+    fn queued_pushes_cannot_starve_a_due_notification_sweep() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let deadline = start + FALLBACK_POLL_INTERVAL;
+        for id in 0..4 {
+            tx.send(id).unwrap();
+        }
+        assert_eq!(receive_before_sweep(&rx, start, deadline), Ok(0));
+        assert_eq!(
+            receive_before_sweep(&rx, deadline - Duration::from_millis(1), deadline),
+            Ok(1)
+        );
+        for now in [deadline, deadline + Duration::from_millis(1)] {
+            assert_eq!(
+                receive_before_sweep(&rx, now, deadline),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+        }
+        // The forced poll must not discard any pending pushes.
+        let next = deadline + FALLBACK_POLL_INTERVAL;
+        assert_eq!(receive_before_sweep(&rx, deadline, next), Ok(2));
+        assert_eq!(receive_before_sweep(&rx, deadline, next), Ok(3));
     }
 
     #[test]
