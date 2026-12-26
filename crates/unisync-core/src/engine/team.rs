@@ -336,6 +336,11 @@ enum NearbyApproval {
     Create(Box<TeamCircleManager>, oneshot::Sender<TeamCircleId>),
 }
 
+// A reasonless cancellation is also sent by pre-recovery peers for a
+// completed offer. Only use this explicit marker for a confirmed cancellation.
+const TEAM_RECOVERY_CANCELLED: &str = "Recipient cancelled this delivery";
+const TEAM_RECOVERY_REJECTED: &str = "Recipient rejected delivery recovery";
+
 enum OfferReply {
     Ack,
     Replay,
@@ -3870,7 +3875,7 @@ impl UniSyncEngine {
                         &verified_items,
                         aggregate_blake3,
                     ) {
-                        self.finish_recovered_receipt(&row, &items, Some(decision), Some("Invalid saved Team receipt"));
+                        self.finish_recovered_receipt(&row, &items, Some(decision), Some((TeamDispatchStatus::Failed, "Invalid saved Team receipt")));
                         return;
                     }
                     if !matches!(self.stage_verified_digest(dispatch_id, row.recipient_device_id, aggregate_blake3), Ok(true)) {
@@ -3904,7 +3909,7 @@ impl UniSyncEngine {
                         .as_deref()
                         != Some(items.as_slice())
                     {
-                        self.finish_recovered_receipt(&row, &items, Some(decision), Some("Source changed during recovery"));
+                        self.finish_recovered_receipt(&row, &items, Some(decision), Some((TeamDispatchStatus::Failed, "Source changed during recovery")));
                         return;
                     }
                 }
@@ -3918,6 +3923,15 @@ impl UniSyncEngine {
                     return;
                 }
                 Err(TeamOfferAttemptError::StreamFailed(_)) => return,
+                Ok(TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: Some(reason) })
+                    if id == dispatch_id && reason == TEAM_RECOVERY_CANCELLED =>
+                {
+                    self.finish_recovered_receipt(
+                        &row, &items, Some(decision),
+                        Some((TeamDispatchStatus::Cancelled, TEAM_RECOVERY_CANCELLED)),
+                    );
+                    return;
+                }
                 Ok(TeamWireMessage::TeamDispatchOfferAck { dispatch_id: id, .. }
                     | TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: None })
                     if id == dispatch_id =>
@@ -3939,7 +3953,7 @@ impl UniSyncEngine {
                 }
                 Ok(_) => {
                     self.finish_recovered_receipt(
-                        &row, &items, Some(decision), Some("Peer could not confirm Team delivery"),
+                        &row, &items, Some(decision), Some((TeamDispatchStatus::Failed, "Peer could not confirm Team delivery")),
                     );
                     return;
                 }
@@ -4517,7 +4531,9 @@ impl UniSyncEngine {
                     Ok(true) => "Team payload changed. Review and send again.",
                     Err(_) => return,
                 };
-                self.finish_recovered_receipt(row, items, recovery.as_ref(), Some(reason));
+                self.finish_recovered_receipt(
+                    row, items, recovery.as_ref(), Some((TeamDispatchStatus::Failed, reason)),
+                );
                 if self.load_team_dispatch(dispatch_id).ok().flatten()
                     .is_some_and(|r| r.status == TeamDispatchStatus::Failed)
                 {
@@ -4741,7 +4757,7 @@ impl UniSyncEngine {
         row: &TeamDispatchRow,
         items: &[TeamDispatchItemRow],
         decision: Option<&TeamConsentDecision>,
-        failure: Option<&str>,
+        terminal: Option<(TeamDispatchStatus, &str)>,
     ) -> bool {
         let id = row.dispatch_id;
         let aggregate = {
@@ -4756,8 +4772,10 @@ impl UniSyncEngine {
                 Ok(Some(aggregate)) => aggregate,
                 Err(_) => return true,
                 Ok(None) => {
-                    if let Some(reason) = failure {
-                        self.fail_outgoing_dispatch(id, reason);
+                    if let Some((status, reason)) = terminal {
+                        if matches!(self.transition_team_dispatch(id, status, Some(reason)), Ok(true)) {
+                            entries.remove(&id);
+                        }
                         return true;
                     }
                     return false;
@@ -5298,6 +5316,10 @@ impl UniSyncEngine {
     ) -> Result<OfferReply, EngineError> {
         let dispatch_id = row.dispatch_id;
         let reply = match row.status {
+            TeamDispatchStatus::Cancelled => TeamWireMessage::TeamDispatchCancel {
+                dispatch_id,
+                reason: Some(TEAM_RECOVERY_CANCELLED.into()),
+            },
             TeamDispatchStatus::AcceptedVerified => {
                 let Some(aggregate_blake3) = row.aggregate_blake3 else {
                     return Ok(OfferReply::Reject);
@@ -6855,6 +6877,7 @@ impl UniSyncEngine {
 
                 let snapshot =
                     build_arrival_offer_snapshot(&incoming_row, team_name, team_monogram, &items);
+                let is_recovery = recovery.is_some();
                 let action = match self.register_incoming_offer(
                     &incoming_row,
                     &item_rows,
@@ -6878,7 +6901,7 @@ impl UniSyncEngine {
                 let reply = if matches!(action, OfferReply::Reject) {
                     TeamWireMessage::TeamDispatchCancel {
                         dispatch_id,
-                        reason: None,
+                        reason: is_recovery.then(|| TEAM_RECOVERY_REJECTED.into()),
                     }
                 } else {
                     TeamWireMessage::TeamDispatchOfferAck {
@@ -8752,7 +8775,7 @@ async fn exercise_late_team_decisions() {
             assert!(host.stage_outgoing_receipt(id, tid, peer.device_id(), &verified, &digest).unwrap());
             let items = host.storage.list_dispatch_items(id).unwrap();
             assert!(host.finish_recovered_receipt(
-                &row, &items, Some(&TeamConsentDecision::AcceptAll), Some("source removed during retry")
+                &row, &items, Some(&TeamConsentDecision::AcceptAll), Some((TeamDispatchStatus::Failed, "source removed during retry"))
             ));
             timeout(Duration::from_secs(10), async {
                 while host.storage.pending_team_receipt(id).unwrap().is_none() || owned() {

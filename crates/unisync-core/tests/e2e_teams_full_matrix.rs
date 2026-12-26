@@ -4387,6 +4387,11 @@ async fn pro124_legacy_reply_before_completion_keeps_receipt_eligible() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_no_expiry_reconciles_receiver_cancellation_while_sender_offline() {
+    exercise_streaming_restart(RestartCase::CancelledOffline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_receiver_restart_after_inline_ack_replays_blob_manifest() {
     exercise_streaming_restart(RestartCase::AfterInline).await;
 }
@@ -4402,6 +4407,7 @@ enum RestartCase {
     LostReceipt,
     DelayedReceipt,
     LegacyAckFirst,
+    CancelledOffline,
     AfterInline,
     EditedMetadata,
 }
@@ -4455,7 +4461,7 @@ async fn exercise_streaming_restart(case: RestartCase) {
         .engine
         .dispatch_team_batch(TeamDispatchPlan {
             team_circle_id: tid,
-            ttl_secs: 600,
+            ttl_secs: if case == RestartCase::CancelledOffline { 0 } else { 600 },
             routes: vec![TeamDispatchRoute {
                 recipient_user_id: guest.engine.user_identity().user_id,
                 recipient_device_ids: vec![guest.engine.device_id()],
@@ -4609,6 +4615,32 @@ async fn exercise_streaming_restart(case: RestartCase) {
         Some(committed)
     }).await.expect("control receipt delivery on the authenticated receiver link");
     assert!(guest.engine.list_pending_team_offers().is_empty());
+    if case == RestartCase::CancelledOffline {
+        // The sender persisted a grant, but the receiver never got the
+        // payload. Its cancellation cannot reach the stopped sender.
+        let granted = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+        assert_eq!(granted.status, TeamDispatchStatus::Streaming);
+        assert_eq!(granted.accepted_items, 1);
+        assert!(granted.expires_at_ms.is_none());
+        guest.engine.cancel_team_dispatch(id).await.unwrap();
+        assert_eq!(guest.engine.storage().get_team_dispatch(id).unwrap().unwrap().status,
+                   TeamDispatchStatus::Cancelled);
+        let (cfg, vault) = (host.config.clone(), host.vault.clone());
+        drop(host);
+        let host = restart_live_node(cfg, vault, host_addr).await;
+        eventually("sender honours the durable cancellation on recovery", || async {
+            let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+            assert_ne!(row.status, TeamDispatchStatus::Failed);
+            row.status == TeamDispatchStatus::Cancelled
+        }).await;
+        assert!(host.engine.storage().list_all_queued_offline_dispatches(now_unix_ms())
+            .unwrap().iter().all(|row| row.dispatch_id != id));
+        assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
+        assert!(guest.engine.list_pending_team_offers().is_empty());
+        host.shutdown();
+        guest.shutdown();
+        return;
+    }
     if case == RestartCase::EditedMetadata {
         assert_eq!(guest.engine.storage().get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Failed);
         assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
