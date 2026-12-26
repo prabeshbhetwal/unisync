@@ -2705,21 +2705,23 @@ mod tests {
         )
         .await;
 
-        let rec = lock_unpoisoned(&recorded);
-        assert_eq!(
-            rec.otp_arrival_details,
-            vec![
-                (oldest_id, "111111".to_string(), false),
-                (middle_id, "555555".to_string(), false),
-                (newest_id, "999999".to_string(), true),
-            ],
-            "lagged OTP replay must run oldest -> newest with auto-copy only on the newest code"
-        );
-        assert_eq!(
-            rec.simulated_clipboard_code.as_deref(),
-            Some("999999"),
-            "newest OTP code must win on the clipboard after broadcast lag"
-        );
+        {
+            let rec = lock_unpoisoned(&recorded);
+            assert_eq!(
+                rec.otp_arrival_details,
+                vec![
+                    (oldest_id, "111111".to_string(), false),
+                    (middle_id, "555555".to_string(), false),
+                    (newest_id, "999999".to_string(), true),
+                ],
+                "lagged OTP replay must run oldest -> newest with auto-copy only on the newest code"
+            );
+            assert_eq!(
+                rec.simulated_clipboard_code.as_deref(),
+                Some("999999"),
+                "newest OTP code must win on the clipboard after broadcast lag"
+            );
+        }
 
         // Also verify equal-timestamp tie-breaking preserves reverse-of-storage (oldest -> newest).
         let mut tracker = EventPumpTracker::new();
