@@ -8381,6 +8381,7 @@ fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads() {
         .block_on(exercise_late_team_decisions());
 }
 
+#[cfg(test)]
 async fn exercise_late_team_decisions() {
     let dir = tempfile::tempdir().unwrap();
     let [host, peer, guest] = revocation_fixture(&dir).await;
