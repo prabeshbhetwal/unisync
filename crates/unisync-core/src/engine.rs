@@ -840,6 +840,8 @@ impl UniSyncEngine {
             });
         }
 
+        engine.reconnect_teams_after_port_change();
+
         // Spawn durable background task & GC worker
         {
             let eng = engine.clone();

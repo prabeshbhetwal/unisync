@@ -1559,6 +1559,59 @@ impl UniSyncEngine {
         }
     }
 
+    // A receiver with no pending local work still needs to announce its
+    // new port to senders that only know the addresses from admission.
+    pub(super) fn reconnect_teams_after_port_change(self: &Arc<Self>) {
+        let me = self.device_id();
+        let port = self.local_quic_addr().port();
+        let mut contacts = Vec::new();
+        {
+            let reg = self.team_circles.read().expect("team_circles lock");
+            for tid in reg.circle_ids() {
+                let Some(team) = reg.get(&tid) else { continue };
+                let Some((_, local)) = team.find_device(&me) else { continue };
+                if team.is_dissolved() || team.policy().expires_at_ms.is_some_and(|t| t <= now_unix_ms())
+                    || local.profile.endpoints.iter().any(|ep| ep.port == port)
+                {
+                    continue;
+                }
+                for entry in team.active_devices() {
+                    let peer = entry.profile.device_id;
+                    if peer != me {
+                        contacts.push((peer, tid));
+                    }
+                }
+            }
+        }
+        if contacts.is_empty() {
+            return;
+        }
+        let mut stop = self.shutdown_tx.subscribe();
+        let engine = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut pending = tokio::task::JoinSet::new();
+            for (peer, tid) in contacts {
+                if pending.len() >= 4 {
+                    tokio::select! {
+                        _ = stop.recv() => return,
+                        _ = pending.join_next() => (),
+                    }
+                }
+                let Some(eng) = engine.upgrade() else { return };
+                if eng.connectivity.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                pending.spawn(async move {
+                    let _ = eng.ensure_team_connected(peer, tid).await;
+                });
+            }
+            tokio::select! {
+                _ = stop.recv() => (),
+                _ = async { while pending.join_next().await.is_some() {} } => (),
+            }
+        });
+    }
+
     // ── Team mDNS Background Lifecycle ──────────────────────────────────────────────────────────
 
     pub(super) fn start_team_mdns(self: &Arc<Self>) {
@@ -3790,6 +3843,33 @@ impl UniSyncEngine {
             self.finish_outgoing_decline(dispatch_id, reason.as_deref());
             return;
         }
+        if recovering {
+            // Complete locally even if the receiver has gone offline or is
+            // too old to replay a receipt. Never infer a receipt from consent.
+            match self.storage.pending_team_receipt(dispatch_id) {
+                Ok(Some(aggregate)) => {
+                    let verified: Vec<_> = items.iter()
+                        .filter(|item| item.decision == TeamDispatchItemDecision::Accepted)
+                        .map(|item| (item.item_index, item.content_hash))
+                        .collect();
+                    if !saved.as_ref().is_some_and(|(decision, _)| {
+                        matches_saved_receipt(&row, &items, decision, &verified, aggregate)
+                    }) {
+                        self.fail_outgoing_dispatch(dispatch_id, "Invalid saved Team receipt");
+                        return;
+                    }
+                    if self.dispatch_recipient_current(&row) && matches!(
+                        self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Streaming, None),
+                        Ok(true)
+                    ) {
+                        self.commit_outgoing_receipt(&row, &verified, &aggregate, &items);
+                    }
+                    return;
+                }
+                Err(_) => return,
+                Ok(None) => {}
+            }
+        }
         if !recovering && self.validate_outgoing_sources(dispatch_id, &items).is_none() {
             return;
         }
@@ -3870,6 +3950,9 @@ impl UniSyncEngine {
                         aggregate_blake3,
                     ) {
                         self.fail_outgoing_dispatch(dispatch_id, "Invalid saved Team receipt");
+                        return;
+                    }
+                    if !matches!(self.storage.remember_team_receipt(dispatch_id, &aggregate_blake3), Ok(true)) {
                         return;
                     }
                     if matches!(
@@ -4689,6 +4772,31 @@ impl UniSyncEngine {
         }
     }
 
+    // Validate the peer, selection and hashes before recording the aggregate
+    // in its own transaction. Only a durable receipt earns a stream FIN.
+    fn stage_outgoing_receipt(
+        &self, id: DispatchId, team: TeamCircleId, peer: DeviceId,
+        verified: &[(u32, [u8; 32])], aggregate: &[u8; 32],
+    ) -> Result<bool, EngineError> {
+        let Some(row) = self.load_team_dispatch(id)? else { return Ok(false) };
+        if row.direction != TeamDispatchDirection::Outgoing || row.team_circle_id != team
+            || row.recipient_device_id != peer || row.sender_device_id != self.device_id()
+        {
+            return Ok(false);
+        }
+        if row.status == TeamDispatchStatus::AcceptedVerified {
+            return Ok(row.aggregate_blake3.as_ref() == Some(aggregate));
+        }
+        let Some((decision, _)) = self.storage.team_consent(id)? else { return Ok(false) };
+        let items = self.storage.list_dispatch_items(id)?;
+        if !valid_team_manifest(&row, &items)
+            || !matches_saved_receipt(&row, &items, &decision, verified, *aggregate)
+        {
+            return Ok(false);
+        }
+        Ok(self.storage.remember_team_receipt(id, aggregate)?)
+    }
+
     fn commit_outgoing_receipt(
         &self,
         row: &TeamDispatchRow,
@@ -4713,8 +4821,8 @@ impl UniSyncEngine {
             Ok(true) => self.refresh_team_receipt(row.dispatch_id),
             Ok(false) => (), // Cancellation or expiry already won.
             Err(crate::storage::StorageError::Sqlite(err)) => {
-                // A peer that already published the inbox can replay its receipt.
-                // Never turn a local write failure into an invalid-receipt verdict.
+                // The local receipt survives this rollback. Retry without
+                // requiring a second delivery or a receiver upgrade.
                 warn!("Could not save Team receipt: {err}");
                 self.retry_interrupted_team_stream(row);
             }
@@ -5056,6 +5164,9 @@ impl UniSyncEngine {
             .pending_incoming_offers
             .lock()
             .expect("pending offers lock");
+        if self.storage.team_offer_already_cancelled(row.team_circle_id, row.sender_device_id, id)? {
+            return Ok(OfferReply::Reject);
+        }
         match self.load_team_dispatch(id)? {
             // A recovery request can never insert an offer or adopt today's trust.
             None if recovery.is_some() => return Ok(OfferReply::Reject),
@@ -5978,6 +6089,15 @@ impl UniSyncEngine {
                 None
             }
         };
+        // The authenticated Team hello establishes a dialable return route
+        // even when multicast discovery is disabled. Retain a bounded set.
+        if fallback.is_none() {
+            let mut routes = self.team_runtime.team_peer_addrs.lock().expect("team peer addrs lock");
+            let addrs = routes.entry((peer_id, team_circle_id)).or_default();
+            addrs.retain(|addr| *addr != remote_addr);
+            addrs.insert(0, remote_addr);
+            addrs.truncate(12);
+        }
         let _ = self.touch_team_member_last_seen(team_circle_id, peer_id, now_unix_ms());
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
 
@@ -6881,6 +7001,15 @@ impl UniSyncEngine {
                 ok,
                 error,
             } => {
+                if ok && (error.is_some() || !matches!(
+                    self.stage_outgoing_receipt(
+                        dispatch_id, team_circle_id, from_peer, &verified_items, &aggregate_blake3,
+                    ),
+                    Ok(true)
+                )) {
+                    let _ = send.reset(1u32.into());
+                    return;
+                }
                 let tx = {
                     let mut out = self
                         .team_runtime
@@ -6908,10 +7037,21 @@ impl UniSyncEngine {
                 dispatch_id,
                 reason,
             } => {
+                // Serialize a close arriving on an independent QUIC stream
+                // with offer registration, including a not-yet-inserted row.
+                let mut pending = self.team_runtime.pending_incoming_offers.lock().expect("pending offers lock");
                 let Ok(row) = self.load_team_dispatch(dispatch_id) else {
                     let _ = send.reset(1u32.into());
                     return;
                 };
+                if row.is_none() {
+                    if self.storage.remember_early_team_cancel(team_circle_id, from_peer, dispatch_id).is_ok() {
+                        let _ = send.finish();
+                    } else {
+                        let _ = send.reset(1u32.into());
+                    }
+                    return;
+                }
                 if !row.is_some_and(|row| row.team_circle_id == team_circle_id
                     && match row.direction {
                         TeamDispatchDirection::Incoming => row.sender_device_id == from_peer,
@@ -6932,6 +7072,8 @@ impl UniSyncEngine {
                         return;
                     }
                 }
+                pending.remove(&dispatch_id);
+                drop(pending);
                 if let Some(st) = self
                     .team_runtime
                     .outgoing_dispatches
@@ -6942,11 +7084,6 @@ impl UniSyncEngine {
                     st.cancel_flag.store(true, Ordering::Release);
                     st.cancel_notify.notify_waiters();
                 }
-                self.team_runtime
-                    .pending_incoming_offers
-                    .lock()
-                    .expect("pending offers lock")
-                    .remove(&dispatch_id);
                 self.team_runtime
                     .incoming_collectors
                     .lock()
@@ -8389,6 +8526,10 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
                 }
             }).await.unwrap();
             assert_eq!(peer.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::AcceptedVerified);
+            // No reply, including a legacy offer ACK, can be needed to
+            // recover the verified receipt from this failed transaction.
+            assert!(host.storage.pending_team_receipt(id).unwrap().is_some());
+            peer.shutdown();
             host.storage.with_conn(|db| {
                 db.execute_batch("DROP TRIGGER fail_receipt")?;
                 Ok(())
@@ -9436,6 +9577,19 @@ async fn duplicate_offer_pk_collision_repopulates_pending_offers_and_reacks() {
         created_at_ms: row.created_at_ms,
     };
     let conn = host.ensure_team_connected(guest.device_id(), tid).await.unwrap();
+    // A different dispatch arrives on two independently scheduled streams.
+    // Deliver the closure first, then let the delayed offer reach registration.
+    let early_id = DispatchId(Uuid::now_v7());
+    let close = TeamWireMessage::TeamDispatchCancel { dispatch_id: early_id, reason: None };
+    send_team_message_on_conn(&conn, &close).await.unwrap();
+    let mut late = dup_offer.clone();
+    if let TeamWireMessage::TeamDispatchOffer { dispatch_id, .. } = &mut late {
+        *dispatch_id = early_id;
+    }
+    assert!(matches!(send_team_offer_attempt(&conn, &late).await.unwrap(),
+        TeamWireMessage::TeamDispatchCancel { dispatch_id, .. } if dispatch_id == early_id));
+    assert!(guest.storage.get_team_dispatch(early_id).unwrap().is_none());
+    assert!(guest.list_pending_team_offers().is_empty());
     let reply = send_team_offer_attempt(&conn, &dup_offer)
         .await
         .expect("duplicate matching offer must receive reply");

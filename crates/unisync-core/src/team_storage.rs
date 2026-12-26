@@ -187,6 +187,20 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
 
         -- The sender can fail after a receiver has already acknowledged
         -- consent. Keep the closing message until the peer confirms it.
+        CREATE TABLE IF NOT EXISTS team_early_cancellations (
+            team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            sender_device_id TEXT NOT NULL,
+            dispatch_id TEXT NOT NULL,
+            PRIMARY KEY (team_circle_id, sender_device_id, dispatch_id)
+        );
+
+        -- A validated receipt is enough to commit delivery without asking
+        -- an older peer to implement the new recovery exchange.
+        CREATE TABLE IF NOT EXISTS team_pending_receipts (
+            dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            aggregate_blake3 BLOB NOT NULL CHECK(length(aggregate_blake3) = 32)
+        );
+
         CREATE TABLE IF NOT EXISTS team_dispatch_closures (
             dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
             attempted_ms INTEGER NOT NULL DEFAULT 0
@@ -1374,6 +1388,7 @@ impl Storage {
                 params![&tid_hex],
             )?;
             tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [&tid_hex])?;
+            tx.execute("DELETE FROM team_early_cancellations WHERE team_circle_id=?1", [&tid_hex])?;
             tx.commit()?;
             Ok(true)
         })
@@ -1743,6 +1758,57 @@ impl Storage {
                 params![sender.to_hex(), now as i64],
             )?;
             Ok(())
+        })
+    }
+
+    pub(crate) fn remember_early_team_cancel(
+        &self, team: TeamCircleId, sender: DeviceId, id: DispatchId,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO team_early_cancellations(team_circle_id,sender_device_id,dispatch_id)
+                 VALUES (?1,?2,?3)",
+                params![team.to_hex(), sender.to_hex(), id.0.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn team_offer_already_cancelled(
+        &self, team: TeamCircleId, sender: DeviceId, id: DispatchId,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_early_cancellations
+                 WHERE team_circle_id=?1 AND sender_device_id=?2 AND dispatch_id=?3)",
+                params![team.to_hex(), sender.to_hex(), id.0.to_string()], |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub(crate) fn remember_team_receipt(
+        &self, id: DispatchId, aggregate: &[u8; 32],
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.execute(
+                "INSERT INTO team_pending_receipts(dispatch_id,aggregate_blake3)
+                 SELECT dispatch_id,?2 FROM team_dispatches WHERE dispatch_id=?1
+                   AND direction='outgoing' AND status IN ('streaming','queued_offline')
+                 ON CONFLICT(dispatch_id) DO UPDATE SET aggregate_blake3=excluded.aggregate_blake3
+                 WHERE team_pending_receipts.aggregate_blake3=excluded.aggregate_blake3",
+                params![id.0.to_string(), aggregate.as_slice()],
+            )? == 1)
+        })
+    }
+
+    pub(crate) fn pending_team_receipt(
+        &self, id: DispatchId,
+    ) -> Result<Option<[u8; 32]>, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT aggregate_blake3 FROM team_pending_receipts WHERE dispatch_id=?1",
+                [id.0.to_string()], |r| r.get(0),
+            ).optional()?)
         })
     }
 
@@ -2154,6 +2220,7 @@ impl Storage {
                     return Err(StorageError::Corrupt("Invalid Team item receipt".into()));
                 }
             }
+            tx.execute("DELETE FROM team_pending_receipts WHERE dispatch_id=?1", [dispatch_id.0.to_string()])?;
             if let Some((team_name, items)) = inbox {
                 for item in items {
                     Self::insert_team_inbox_item_in(&tx, item, team_name)?;
@@ -2888,6 +2955,7 @@ impl Storage {
             let expired_circles = expired_circle_ids.len();
             for tid in &expired_circle_ids {
                 tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [tid])?;
+                tx.execute("DELETE FROM team_early_cancellations WHERE team_circle_id=?1", [tid])?;
                 tx.execute("DELETE FROM kv_config WHERE key='team/last_join' AND value LIKE ?1",
                     [format!("%:{tid}")])?;
                 tx.execute(

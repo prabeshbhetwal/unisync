@@ -3279,6 +3279,159 @@ fn update_node_dispatch_status_raw(node: &LiveNode, dispatch_id: DispatchId, sta
     assert_eq!(changed, 1);
 }
 
+async fn offer_for_consent_deadline(host: &LiveNode, guest: &LiveNode, tid: TeamCircleId, text: &str) -> DispatchId {
+    let item = host.engine.capture_manual_text(text.into(), None, None, &probe())
+        .await.unwrap().unwrap();
+    let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 4 * 60 * 60,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: guest.engine.user_identity().user_id,
+            recipient_device_ids: vec![guest.engine.device_id()],
+            item_ids: vec![item.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("both peers await consent", || async {
+        host.engine.storage().get_team_dispatch(id).unwrap().is_some_and(|row| {
+            row.status == TeamDispatchStatus::AwaitingConsent
+                && row.expires_at_ms == Some(row.created_at_ms + 4 * 60 * 60 * 1_000)
+        }) && guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == id)
+    }).await;
+    id
+}
+
+async fn join_consent_team(host: &LiveNode, guest: &LiveNode) -> TeamCircleId {
+    let team = host.engine.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    guest.engine.join_team_circle_room_code(
+        team.team_circle_id, host.engine.local_quic_addr(), &team.room_code.unwrap(),
+    ).await.unwrap();
+    team.team_circle_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exercises the former ten-minute cutoff in real time"]
+async fn pro124_four_hour_offer_accepts_after_ten_minutes() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let id = offer_for_consent_deadline(&host, &guest, tid, "valid late acceptance").await;
+    // The old sender timed out ten minutes after the offer ACK. Wait from
+    // observed ACK, then verify both ends and the original delivery receipt.
+    let after_cutoff = tokio::time::Instant::now() + Duration::from_secs(605);
+    tokio::time::sleep_until(after_cutoff).await;
+    let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+    assert_eq!(row.status, TeamDispatchStatus::AwaitingConsent);
+    assert!(row.expires_at_ms.unwrap() > now_unix_ms());
+    guest.engine.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("late selection verified on both peers", || async {
+        [&host, &guest].iter().all(|node| {
+            node.engine.storage().get_team_dispatch(id).unwrap().is_some_and(|row| {
+                row.status == TeamDispatchStatus::AcceptedVerified && row.aggregate_blake3.is_some()
+            })
+        })
+    }).await;
+    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_queued_offer_reaches_restarted_receiver_on_a_fresh_port_without_mdns() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Android).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let old_addr = guest.engine.local_quic_addr();
+    let user = guest.engine.user_identity().user_id;
+    let device = guest.engine.device_id();
+    let (cfg, vault) = (guest.config.clone(), guest.vault.clone());
+    assert!(!cfg.enable_mdns && !host.config.enable_mdns);
+    guest.shutdown();
+    drop(guest);
+    // Keep the old endpoint occupied so the receiver must use a fresh port.
+    let _old_socket = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(socket) = std::net::UdpSocket::bind(old_addr) {
+                break socket;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("old receiver socket drained");
+    let clip = host.engine.capture_manual_text("queued while offline".into(), None, None, &probe())
+        .await.unwrap().unwrap();
+    let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 14_400,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: user,
+            recipient_device_ids: vec![device],
+            item_ids: vec![clip.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("queued with old port unreachable", || async {
+        host.engine.storage().get_team_dispatch(id).unwrap().unwrap().status == TeamDispatchStatus::QueuedOffline
+    }).await;
+    let guest = restart_live_node(cfg, vault, SocketAddr::new(old_addr.ip(), 0)).await;
+    assert_eq!(guest.engine.device_id(), device);
+    assert_ne!(guest.engine.local_quic_addr().port(), old_addr.port());
+    eventually("restarted receiver reconnects without an outbound dispatch", || async {
+        guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == id)
+    }).await;
+    guest.engine.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("queued offer is verified on both peers", || async {
+        [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(id)
+            .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified))
+    }).await;
+    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_stale_accept_closes_after_sender_expiry_or_offline_cancellation() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let expired = offer_for_consent_deadline(&host, &guest, tid, "expired offer").await;
+    let deadline = host.engine.storage().get_team_dispatch(expired).unwrap().unwrap().expires_at_ms.unwrap();
+    // Advance only the sender's actual storage sweep. The receiver still
+    // shows a pending offer and must reconcile the stale action over QUIC.
+    host.engine.storage().purge_expired_team_data(deadline + 1).unwrap();
+    assert_eq!(host.engine.storage().get_team_dispatch(expired).unwrap().unwrap().status, TeamDispatchStatus::Expired);
+    assert!(guest.engine.respond_team_offer(expired, TeamOfferAction::AcceptAll, None, false).await.is_err());
+    assert_eq!(guest.engine.storage().get_team_dispatch(expired).unwrap().unwrap().status, TeamDispatchStatus::Cancelled);
+
+    let cancelled = offer_for_consent_deadline(&host, &guest, tid, "cancelled offer").await;
+    let (cfg, vault, addr) = (guest.config.clone(), guest.vault.clone(), guest.engine.local_quic_addr());
+    guest.shutdown();
+    drop(guest);
+    host.engine.cancel_team_dispatch(cancelled).await.unwrap();
+    let guest = restart_live_node(cfg, vault, addr).await;
+    assert!(guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == cancelled));
+    assert!(guest.engine.respond_team_offer(cancelled, TeamOfferAction::AcceptAll, None, false).await.is_err());
+    for node in [&host, &guest] {
+        assert_eq!(node.engine.storage().get_team_dispatch(cancelled).unwrap().unwrap().status, TeamDispatchStatus::Cancelled);
+    }
+    assert!(guest.engine.list_pending_team_offers().is_empty());
+    assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
+    host.shutdown();
+    guest.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_link() {
     let d_host = tempdir().unwrap();
