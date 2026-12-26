@@ -3446,7 +3446,41 @@ async fn exercise_fresh_port(sender_returns_later: bool) {
             .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified))
     }).await;
     assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
-    host.shutdown();
+    if sender_returns_later {
+        // The sender has learned the receiver's current port. Restart it
+        // to lose that route, keeping the obsolete port occupied throughout.
+        let sender_addr = host.engine.local_quic_addr();
+        let (sender_cfg, sender_vault) = (host.config.clone(), host.vault.clone());
+        host.shutdown();
+        drop(host);
+        let host = restart_live_node(sender_cfg, sender_vault, sender_addr).await;
+        let next = host.engine.capture_manual_text("after a second boot".into(), None, None, &probe())
+            .await.unwrap().unwrap();
+        let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 14_400,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: user,
+                recipient_device_ids: vec![device],
+                item_ids: vec![next.id],
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        }).await.unwrap();
+        let second = batch.device_receipts[0].dispatch_id;
+        eventually("receiver reannounces its port after the sender loses its route", || async {
+            guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == second)
+        }).await;
+        guest.engine.respond_team_offer(second, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+        eventually("second delivery verified by both peers", || async {
+            [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(second)
+                .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified))
+        }).await;
+        assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 2);
+        host.shutdown();
+    } else {
+        host.shutdown();
+    }
     guest.shutdown();
 }
 
