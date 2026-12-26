@@ -3603,16 +3603,20 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
     })
     .await;
 
-    // Bring Guest online on a fresh ephemeral port, deliver Host's EXACT TeamDispatchOffer,
-    // wait for Guest to persist `AwaitingConsent` + items to SQLite, drop without reading ACK
-    // (simulating lost ACK), and IMMEDIATELY stop Guest (wiping in-memory pending_incoming_offers!).
+    // Isolate the lost ACK. A fresh-port receiver announces itself to the
+    // real sender, which can otherwise retry and receive a second ACK in
+    // parallel with the raw stream. Only the independent QUIC sender runs
+    // until we have verified both durable states and the rehydrated prompt.
+    let wire_offer = build_offer_wire_from_host_db(&host, did);
+    let host_addr = host.engine.local_quic_addr();
+    let (host_cfg, host_vault) = (host.config.clone(), host.vault.clone());
+    host.shutdown();
     let guest_mid = restart_live_node(
         guest_cfg.clone(),
         guest_vault.clone(),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
     )
     .await;
-    let wire_offer = build_offer_wire_from_host_db(&host, did);
     send_raw_team_offer_over_quic(&host, &guest_mid, tid, &wire_offer, false).await;
 
     assert_eq!(
@@ -3650,7 +3654,8 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
         TeamDispatchStatus::QueuedOffline
     );
 
-    // Restart Guest on `guest_addr` so Host's automatic retry dials Guest on a NEW QUIC link!
+    drop(host);
+    // Restore the receiver on its original endpoint before enabling retries.
     let guest_restarted =
         restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
 
@@ -3660,6 +3665,7 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
     assert_eq!(hydrated[0].dispatch_id, did);
     assert_eq!(hydrated[0].items.len(), 2);
 
+    let host = restart_live_node(host_cfg, host_vault, host_addr).await;
     // Wait for Host's retry loop to resend `TeamDispatchOffer` on the NEW QUIC link.
     // Guest MUST re-ACK cleanly (NEVER reply `TeamDispatchCancel`!), moving Host to `AwaitingConsent`.
     eventually("host retries offer on new QUIC link and receives re-ACK (not Cancel)", || async {
@@ -4367,6 +4373,11 @@ async fn pro124_sender_restart_recovers_lost_verified_receipt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_late_completion_precedes_a_legacy_offer_ack() {
+    exercise_streaming_restart(RestartCase::DelayedReceipt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_receiver_restart_after_inline_ack_replays_blob_manifest() {
     exercise_streaming_restart(RestartCase::AfterInline).await;
 }
@@ -4380,6 +4391,7 @@ async fn pro124_incompatible_inline_replay_gets_a_terminal_reset() {
 enum RestartCase {
     BeforeInline,
     LostReceipt,
+    DelayedReceipt,
     AfterInline,
     EditedMetadata,
 }
@@ -4389,7 +4401,7 @@ enum RestartCase {
 async fn exercise_streaming_restart(case: RestartCase) {
     use unisync_protocol::TeamConsentDecision;
     let file = matches!(case, RestartCase::AfterInline | RestartCase::EditedMetadata);
-    let lose_receipt = case == RestartCase::LostReceipt;
+    let lose_receipt = matches!(case, RestartCase::LostReceipt | RestartCase::DelayedReceipt);
 
     let host_dir = tempdir().unwrap();
     let guest_dir = tempdir().unwrap();
@@ -4594,9 +4606,48 @@ async fn exercise_streaming_restart(case: RestartCase) {
         return;
     }
     guest.shutdown();
-    drop(guest);
     let host_cfg = host.config.clone();
     let host_vault = host.vault.clone();
+    if case == RestartCase::DelayedReceipt {
+        // Keep the real receiver offline. The controlled peer stages its
+        // actual completion on another stream before replying like a legacy
+        // implementation to the recovery offer.
+        drop(host);
+        let host = restart_live_node(host_cfg, host_vault, host_addr).await;
+        timeout(Duration::from_secs(20), async {
+            let (_transport, conn) = connect_team_wire_peer(&guest, &host, tid).await;
+            confirm_team_reader(&conn, tid).await;
+            let (mut reply, mut incoming) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_team_wire_message(&mut incoming).await.unwrap().as_ref(), Some(&offer));
+            assert_eq!(read_team_wire_message(&mut incoming).await.unwrap().as_ref(), Some(&response));
+            let aggregate = before_restart.as_ref().unwrap().aggregate_blake3.unwrap();
+            let (mut send, mut fin) = conn.open_bi().await.unwrap();
+            write_team_wire_message(&mut send, &TeamWireMessage::TeamDispatchCompleteAck {
+                dispatch_id: id,
+                verified_items: vec![(1, items[1].content_hash)],
+                aggregate_blake3: aggregate,
+                ok: true,
+                error: None,
+            }).await.unwrap();
+            send.finish().unwrap();
+            assert!(fin.read_to_end(64).await.unwrap().is_empty());
+            write_team_wire_message(&mut reply, &TeamWireMessage::TeamDispatchOfferAck {
+                dispatch_id: id, received_at_ms: now_unix_ms(),
+            }).await.unwrap();
+            reply.finish().unwrap();
+            eventually("completion wins over legacy offer ACK", || async {
+                let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+                assert_ne!(row.status, TeamDispatchStatus::Failed);
+                row.status == TeamDispatchStatus::AcceptedVerified
+                    && row.aggregate_blake3 == Some(aggregate)
+                    && row.accepted_items == 1
+            }).await;
+            assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+        }).await.expect("mixed-version receipt reconciliation");
+        host.shutdown();
+        return;
+    }
+    drop(guest);
     assert_eq!(
         host.engine
             .storage()
