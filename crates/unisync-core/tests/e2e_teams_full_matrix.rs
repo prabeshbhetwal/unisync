@@ -179,7 +179,9 @@ async fn pair_personal(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
         .pair_with_pin(host.local_quic_addr(), &pin)
         .await
         .expect("pair personal engines");
-    eventually("personal engines connected", || async {
+    // A transport link can precede adoption of the paired user identity.
+    // Wait for the binding used by Team admission before creating a Team.
+    eventually("personal engines connected with a shared user identity", || async {
         host.connected_peers()
             .await
             .iter()
@@ -189,6 +191,7 @@ async fn pair_personal(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
                 .await
                 .iter()
                 .any(|(id, _)| *id == host.device_id())
+            && host.user_identity().user_id == joiner.user_identity().user_id
     })
     .await;
 }
@@ -1420,11 +1423,6 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
     // each person shares a single verified `UserId` across 2 devices!
     pair_personal(&carol1.engine, &carol2.engine).await;
     pair_personal(&dave1.engine, &dave2.engine).await;
-    eventually("Carol and Dave sync their personal UserIds across devices", || async {
-        carol1.engine.user_identity().user_id == carol2.engine.user_identity().user_id
-            && dave1.engine.user_identity().user_id == dave2.engine.user_identity().user_id
-    })
-    .await;
 
     let alice_uid = alice.engine.user_identity().user_id;
     let bob_uid = bob.engine.user_identity().user_id;

@@ -1793,7 +1793,8 @@ impl Storage {
             Ok(db.execute(
                 "INSERT INTO team_pending_receipts(dispatch_id,aggregate_blake3)
                  SELECT dispatch_id,?2 FROM team_dispatches WHERE dispatch_id=?1
-                   AND direction='outgoing' AND status IN ('streaming','queued_offline')
+                   AND direction='outgoing' AND accepted_items > 0
+                   AND status IN ('streaming','queued_offline','awaiting_consent')
                  ON CONFLICT(dispatch_id) DO UPDATE SET aggregate_blake3=excluded.aggregate_blake3
                  WHERE team_pending_receipts.aggregate_blake3=excluded.aggregate_blake3",
                 params![id.0.to_string(), aggregate.as_slice()],
@@ -2125,6 +2126,7 @@ impl Storage {
                  SET status='streaming', accepted_items=?2, transferred_bytes=0,
                      updated_at_ms=?3, error_reason=NULL
                  WHERE dispatch_id=?1 AND direction='outgoing' AND status='awaiting_consent'
+                   AND NOT EXISTS (SELECT 1 FROM team_pending_receipts WHERE dispatch_id=?1)
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
                 params![key, selected.len() as i64, now as i64],
             )? != 1 {
