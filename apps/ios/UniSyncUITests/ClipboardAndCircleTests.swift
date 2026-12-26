@@ -314,7 +314,7 @@ final class ClipboardAndCircleTests: XCTestCase {
     @MainActor
     func testAutomaticClipboardSyncCanBeDisabledWithoutDisablingManualPaste() {
         let fixture = "ManualPaste" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let app = launchApp()
+        let app = launchApp(skipAnimations: false)
         let settingsTab = app.buttons["dock.Settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 10))
         settingsTab.tap()
@@ -654,7 +654,11 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
-    private func launchApp(clipboardText: String? = nil, clipboardImageText: String? = nil) -> XCUIApplication {
+    private func launchApp(
+        clipboardText: String? = nil,
+        clipboardImageText: String? = nil,
+        skipAnimations: Bool = true
+    ) -> XCUIApplication {
         let app = XCUIApplication()
         // Keep automated simulator UI tests off the real LAN mDNS bus, public iroh relays,
         // and host UDP port 14129 unless explicitly opted in for live LAN QA.
@@ -663,7 +667,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         }
         app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_TEXT"] = clipboardText
         app.launchEnvironment["UNISYNC_UI_TEST_CLIPBOARD_IMAGE_TEXT"] = clipboardImageText
-        app.launchEnvironment["UNISYNC_UI_TEST_SKIP_ANIMATIONS"] = "1"
+        if skipAnimations { app.launchEnvironment["UNISYNC_UI_TEST_SKIP_ANIMATIONS"] = "1" }
         Self.launchedApps.append(app)
         app.launch()
         let startLocal = app.buttons["Start Local"]
