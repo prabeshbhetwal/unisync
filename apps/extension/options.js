@@ -34,6 +34,10 @@ function renderSpaceSettings(settings) {
 async function refreshSpaceSettings() {
   try {
     const res = await sendRuntimeMessage({ type: "get_space_settings" });
+    if (res?.ok === false) {
+      setSpaceStatus(res.error || "Could not load Space context settings.");
+      return;
+    }
     if (res?.settings) renderSpaceSettings(res.settings);
   } catch (err) {
     setSpaceStatus(err?.message || "Could not load Space context settings.");
@@ -43,6 +47,10 @@ async function refreshSpaceSettings() {
 async function saveSpacePatch(patch, confirmation) {
   try {
     const res = await sendRuntimeMessage({ type: "set_space_settings", settings: patch });
+    if (res?.ok === false) {
+      setSpaceStatus(res.error || "Failed to update Space context settings.");
+      return;
+    }
     if (res?.settings) {
       renderSpaceSettings(res.settings);
       if (confirmation) setSpaceStatus(confirmation);
@@ -80,10 +88,18 @@ function renderOtpSettings(settings) {
     btn.type = "button";
     btn.textContent = "Unmute";
     btn.onclick = async () => {
-      const res = await sendRuntimeMessage({ type: "unmute_otp_domain", domain });
-      if (res?.settings) {
-        renderOtpSettings(res.settings);
-        setOtpStatus(`Unmuted ${domain}`);
+      try {
+        const res = await sendRuntimeMessage({ type: "unmute_otp_domain", domain });
+        if (res?.ok === false) {
+          setOtpStatus(res.error || `Could not unmute ${domain}.`);
+          return;
+        }
+        if (res?.settings) {
+          renderOtpSettings(res.settings);
+          setOtpStatus(`Unmuted ${domain}`);
+        }
+      } catch (err) {
+        setOtpStatus(err?.message || `Could not unmute ${domain}.`);
       }
     };
     li.append(span, btn);
@@ -94,6 +110,10 @@ function renderOtpSettings(settings) {
 async function refreshOtpSettings() {
   try {
     const res = await sendRuntimeMessage({ type: "get_otp_settings" });
+    if (res?.ok === false) {
+      setOtpStatus(res.error || "Could not load OTP settings.");
+      return;
+    }
     if (res?.settings) renderOtpSettings(res.settings);
   } catch (err) {
     setOtpStatus(err?.message || "Could not load OTP settings.");
@@ -103,6 +123,10 @@ async function refreshOtpSettings() {
 async function saveOtpPatch(patch, confirmation) {
   try {
     const res = await sendRuntimeMessage({ type: "set_otp_settings", settings: patch });
+    if (res?.ok === false) {
+      setOtpStatus(res.error || "Failed to update settings.");
+      return;
+    }
     if (res?.settings) {
       renderOtpSettings(res.settings);
       if (confirmation) setOtpStatus(confirmation);
@@ -208,6 +232,10 @@ document.getElementById("mute-domain-form")?.addEventListener("submit", async (e
   if (!domain) return;
   try {
     const res = await sendRuntimeMessage({ type: "mute_otp_domain", domain });
+    if (res?.ok === false) {
+      setOtpStatus(res.error || "Could not mute domain.");
+      return;
+    }
     if (res?.settings) {
       renderOtpSettings(res.settings);
       input.value = "";
