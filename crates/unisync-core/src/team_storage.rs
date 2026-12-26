@@ -2110,7 +2110,12 @@ impl Storage {
     /// Grant precisely the payloads about to go on the wire. Roll back all
     /// capabilities if a status write fails or a reviewed payload changed.
     pub(crate) fn begin_team_stream(
-        &self, id: DispatchId, bindings: &[(u32, [u8; 32])], now: u64,
+        &self,
+        id: DispatchId,
+        selected: &[(u32, Uuid)],
+        now: u64,
+        work_safe: bool,
+        mut bind: impl FnMut(u32, Uuid, &PasteRecord) -> Option<[u8; 32]>,
     ) -> Result<bool, StorageError> {
         self.with_conn(|db| {
             let tx = db.transaction()?;
@@ -2121,12 +2126,30 @@ impl Storage {
                      updated_at_ms=?3, error_reason=NULL
                  WHERE dispatch_id=?1 AND direction='outgoing' AND status='awaiting_consent'
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
-                params![key, bindings.len() as i64, now as i64],
+                params![key, selected.len() as i64, now as i64],
             )? != 1 {
                 return Ok(false);
             }
             tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [&key])?;
-            for (index, digest) in bindings {
+            for &(index, team_item_id) in selected {
+                // Revalidate visibility and the reviewed Space in the same
+                // transaction as the capability grant. The callback hashes
+                // exactly the sanitized payload that will be transmitted.
+                let bytes: Option<Vec<u8>> = tx.query_row(
+                    "SELECT p.record_cbor FROM team_dispatch_items i
+                     JOIN paste_items p ON p.id=i.source_paste_id
+                     LEFT JOIN team_dispatch_spaces s USING(dispatch_id,item_index)
+                     WHERE i.dispatch_id=?1 AND i.item_index=?2 AND i.team_item_id=?3
+                       AND p.is_deleted=0 AND p.local_only_deleted=0
+                       AND (p.expires_at_ms IS NULL OR p.expires_at_ms>?4)
+                       AND (s.source_space IS NULL OR s.source_space=p.space_id)
+                       AND (?5=0 OR (p.space_id=?6 AND (s.target_space IS NULL OR s.target_space=?6)))",
+                    params![key, index, team_item_id.to_string(), now as i64, work_safe, SpaceId::Work.as_u8()],
+                    |r| r.get(0),
+                ).optional()?;
+                let Some(bytes) = bytes else { return Ok(false) };
+                let Ok(record) = ciborium::from_reader(bytes.as_slice()) else { return Ok(false) };
+                let Some(digest) = bind(index, team_item_id, &record) else { return Ok(false) };
                 if tx.execute(
                     "UPDATE team_dispatch_items SET decision='accepted'
                      WHERE dispatch_id=?1 AND item_index=?2 AND EXISTS (

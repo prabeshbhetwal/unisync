@@ -360,10 +360,6 @@ struct OutgoingDispatchState {
     batch_id: BatchId,
     team_circle_id: TeamCircleId,
     recipient_device_id: DeviceId,
-    source_records: HashMap<u32, PasteRecord>,
-    item_primary_blob_hashes: HashMap<u32, [u8; 32]>,
-    item_blobs: HashMap<u32, Vec<PlannedBlobSlice>>,
-    overridden_indices: HashSet<u32>,
     consent_tx: Option<oneshot::Sender<TeamConsentDecision>>,
     pending_decision: Option<TeamConsentDecision>,
     complete_tx: Option<oneshot::Sender<TeamCompleteAckResult>>,
@@ -761,50 +757,12 @@ impl TeamRuntime {
                     if row.accepted_items != 0 || row.status == TeamDispatchStatus::AwaitingConsent {
                         continue;
                     }
-                    let mut source_records = HashMap::with_capacity(item_rows.len());
-                    let mut item_primary_blob_hashes = HashMap::new();
-                    let mut item_blobs = HashMap::new();
-                    let mut overridden_indices = HashSet::new();
-                    let mut valid = true;
-                    for it in &item_rows {
-                        if it.sender_overridden_secret {
-                            overridden_indices.insert(it.item_index);
-                        }
-                        let Some(src_id) = it.source_paste_id else {
-                            valid = false;
-                            break;
-                        };
-                        let Ok(Some((rec, _))) = storage.get_visible_item_with_space(src_id, now)
-                        else {
-                            valid = false;
-                            break;
-                        };
-                        if rec.content_hash != it.content_hash {
-                            valid = false;
-                            break;
-                        }
-                        let (ph, bl) = extract_planned_blobs(&rec);
-                        if let Some(h) = ph {
-                            item_primary_blob_hashes.insert(it.item_index, h);
-                        }
-                        if !bl.is_empty() {
-                            item_blobs.insert(it.item_index, bl);
-                        }
-                        source_records.insert(it.item_index, rec);
-                    }
-                    if !valid || source_records.len() != item_rows.len() {
-                        continue;
-                    }
                     outgoing_dispatches.insert(
                         row.dispatch_id,
                         OutgoingDispatchState {
                             batch_id: row.batch_id.unwrap_or_default(),
                             team_circle_id: row.team_circle_id,
                             recipient_device_id: row.recipient_device_id,
-                            source_records,
-                            item_primary_blob_hashes,
-                            item_blobs,
-                            overridden_indices,
                             consent_tx: None,
                             // Reload durable decisions on every retry. Only live responses
                             // may bypass reconciliation via the pending-decision handoff.
@@ -1589,25 +1547,49 @@ impl UniSyncEngine {
         let mut stop = self.shutdown_tx.subscribe();
         let engine = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut pending = tokio::task::JoinSet::new();
-            for (peer, tid) in contacts {
-                if pending.len() >= 4 {
+            let mut backoff = Duration::from_secs(1);
+            while !contacts.is_empty() {
+                let mut pending = tokio::task::JoinSet::new();
+                let mut attempts = std::mem::take(&mut contacts).into_iter();
+                loop {
+                    while pending.len() < 4 {
+                        let Some((peer, tid)) = attempts.next() else { break };
+                        let Some(eng) = engine.upgrade() else { return };
+                        if eng.connectivity.stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let active = eng.team_circles.read().expect("team_circles lock")
+                            .get(&tid).is_some_and(|team| {
+                                !team.is_dissolved() && team.is_active_device(&me)
+                                    && team.is_active_device(&peer)
+                                    && team.policy().expires_at_ms.is_none_or(|t| t > now_unix_ms())
+                            });
+                        if active {
+                            pending.spawn(async move {
+                                eng.ensure_team_connected(peer, tid).await.err().map(|_| (peer, tid))
+                            });
+                        }
+                    }
                     tokio::select! {
                         _ = stop.recv() => return,
-                        _ = pending.join_next() => (),
+                        result = pending.join_next() => match result {
+                            None => break,
+                            Some(Ok(Some(contact))) => contacts.push(contact),
+                            _ => (),
+                        },
                     }
                 }
-                let Some(eng) = engine.upgrade() else { return };
-                if eng.connectivity.stopped.load(Ordering::Acquire) {
+                if contacts.is_empty() {
                     return;
                 }
-                pending.spawn(async move {
-                    let _ = eng.ensure_team_connected(peer, tid).await;
-                });
-            }
-            tokio::select! {
-                _ = stop.recv() => (),
-                _ = async { while pending.join_next().await.is_some() {} } => (),
+                // The sender can come back after this receiver. Only failed
+                // contacts need another announcement. Do not keep the engine
+                // alive between rounds, or dial removed peers on the next one.
+                tokio::select! {
+                    _ = stop.recv() => return,
+                    _ = tokio::time::sleep(backoff) => (),
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(60));
             }
         });
     }
@@ -3262,30 +3244,17 @@ impl UniSyncEngine {
 
                 let dispatch_id = DispatchId::new();
                 let mut item_rows = Vec::with_capacity(records.len());
-                let mut source_records = HashMap::with_capacity(records.len());
-                let mut item_primary_blob_hashes = HashMap::new();
-                let mut item_blobs = HashMap::new();
-                let mut overridden_indices = HashSet::new();
                 let mut total_bytes = 0u64;
                 let mut bindings = Vec::with_capacity(records.len());
 
                 for (idx, rec) in records.iter().enumerate() {
                     let idx_u32 = idx as u32;
                     let is_overridden = overridden_set.contains(&rec.id);
-                    if is_overridden {
-                        overridden_indices.insert(idx_u32);
-                    }
                     let summary = build_team_offer_summary(idx_u32, rec, is_overridden)?;
                     bindings.push(team_payload_digest(&build_sanitized_team_payload(
                         idx_u32, summary.team_item_id, rec,
                     ))?);
-                    let (primary_blob_hash, planned_blobs) = extract_planned_blobs(rec);
-                    if let Some(h) = primary_blob_hash {
-                        item_primary_blob_hashes.insert(idx_u32, h);
-                    }
-                    if !planned_blobs.is_empty() {
-                        item_blobs.insert(idx_u32, planned_blobs);
-                    }
+                    let (primary_blob_hash, _) = extract_planned_blobs(rec);
                     total_bytes = total_bytes.saturating_add(summary.total_size_bytes);
                     item_rows.push(TeamDispatchItemRow {
                         dispatch_id,
@@ -3302,7 +3271,6 @@ impl UniSyncEngine {
                         verified_blake3: None,
                         summary,
                     });
-                    source_records.insert(idx_u32, rec.clone());
                 }
 
                 let dispatch_row = TeamDispatchRow {
@@ -3347,10 +3315,6 @@ impl UniSyncEngine {
                             batch_id,
                             team_circle_id: plan.team_circle_id,
                             recipient_device_id,
-                            source_records,
-                            item_primary_blob_hashes,
-                            item_blobs,
-                            overridden_indices,
                             consent_tx: None,
                             pending_decision: None,
                             complete_tx: None,
@@ -3639,16 +3603,6 @@ impl UniSyncEngine {
         Some(items)
     }
 
-    fn validate_and_load_outgoing_dispatch_items(
-        &self,
-        dispatch_id: DispatchId,
-        row: &TeamDispatchRow,
-    ) -> Option<Vec<TeamDispatchItemRow>> {
-        let items = self.load_outgoing_manifest(dispatch_id, row)?;
-        self.validate_outgoing_sources(dispatch_id, &items)?;
-        Some(items)
-    }
-
     fn validate_outgoing_sources(
         &self,
         dispatch_id: DispatchId,
@@ -3703,7 +3657,6 @@ impl UniSyncEngine {
     fn attach_outgoing_dispatch_channels(
         &self,
         row: &TeamDispatchRow,
-        items: &[TeamDispatchItemRow],
         consent_tx: Option<oneshot::Sender<TeamConsentDecision>>,
         complete_tx: oneshot::Sender<TeamCompleteAckResult>,
         allow_awaiting_consent: bool,
@@ -3739,46 +3692,6 @@ impl UniSyncEngine {
             let pending = st.pending_decision.take();
             Some((st.cancel_flag.clone(), st.cancel_notify.clone(), pending))
         } else {
-            // Rehydrate from storage if recovered from offline queue / restart
-            let mut source_records = HashMap::new();
-            let mut item_primary_blob_hashes = HashMap::new();
-            let mut item_blobs = HashMap::new();
-            let mut overridden_indices = HashSet::new();
-            for it in items {
-                if it.sender_overridden_secret {
-                    overridden_indices.insert(it.item_index);
-                }
-                if let Some(src_id) = it.source_paste_id {
-                    if let Ok(Some((rec, _))) =
-                        self.storage.get_visible_item_with_space(src_id, now_unix_ms())
-                    {
-                        if rec.content_hash != it.content_hash {
-                            drop(out);
-                            self.fail_outgoing_dispatch(
-                                dispatch_id,
-                                "Source changed. Review and send again.",
-                            );
-                            return None;
-                        }
-                        let (ph, bl) = extract_planned_blobs(&rec);
-                        if let Some(h) = ph {
-                            item_primary_blob_hashes.insert(it.item_index, h);
-                        }
-                        if !bl.is_empty() {
-                            item_blobs.insert(it.item_index, bl);
-                        }
-                        source_records.insert(it.item_index, rec);
-                    }
-                }
-            }
-            if source_records.len() != items.len() {
-                drop(out);
-                self.fail_outgoing_dispatch(
-                    dispatch_id,
-                    "Source unavailable. Review and send again.",
-                );
-                return None;
-            }
             let flag = Arc::new(AtomicBool::new(false));
             let notify = Arc::new(Notify::new());
             out.insert(
@@ -3787,10 +3700,6 @@ impl UniSyncEngine {
                     batch_id: row.batch_id.unwrap_or_default(),
                     team_circle_id: row.team_circle_id,
                     recipient_device_id: row.recipient_device_id,
-                    source_records,
-                    item_primary_blob_hashes,
-                    item_blobs,
-                    overridden_indices,
                     consent_tx,
                     pending_decision: None,
                     complete_tx: Some(complete_tx),
@@ -3870,7 +3779,7 @@ impl UniSyncEngine {
                 Ok(None) => {}
             }
         }
-        if !recovering && self.validate_outgoing_sources(dispatch_id, &items).is_none() {
+        if !recovering && saved.is_none() && self.validate_outgoing_sources(dispatch_id, &items).is_none() {
             return;
         }
 
@@ -3979,7 +3888,7 @@ impl UniSyncEngine {
                 }) if id == dispatch_id && &confirmed == decision => {
                     // The receiver still owns the original incomplete collector.
                     if self
-                        .validate_and_load_outgoing_dispatch_items(dispatch_id, &row)
+                        .load_outgoing_manifest(dispatch_id, &row)
                         .as_deref()
                         != Some(items.as_slice())
                     {
@@ -4012,7 +3921,6 @@ impl UniSyncEngine {
         let Some((cancel_flag, cancel_notify, early_decision)) = self
             .attach_outgoing_dispatch_channels(
                 &row,
-                &items,
                 Some(consent_tx),
                 complete_tx,
                 false,
@@ -4403,7 +4311,7 @@ impl UniSyncEngine {
             self.finish_outgoing_decline(dispatch_id, reason.as_deref());
             return;
         }
-        let Some(items) = self.validate_and_load_outgoing_dispatch_items(dispatch_id, &row) else {
+        let Some(items) = self.load_outgoing_manifest(dispatch_id, &row) else {
             return;
         };
         if matches!(
@@ -4422,7 +4330,7 @@ impl UniSyncEngine {
 
         let (complete_tx, complete_rx) = oneshot::channel();
         let Some((cancel_flag, cancel_notify, _)) =
-            self.attach_outgoing_dispatch_channels(&row, &items, None, complete_tx, true)
+            self.attach_outgoing_dispatch_channels(&row, None, complete_tx, true)
         else {
             return;
         };
@@ -4503,59 +4411,51 @@ impl UniSyncEngine {
             return;
         }
 
-        let accepted_count = accepted_indices.len() as u32;
-        // Step 4: Send sanitized inline payloads ONLY for accepted items.
-        let (payloads, blob_jobs) = {
-            let out = self
-                .team_runtime
-                .outgoing_dispatches
-                .lock()
-                .expect("outgoing dispatches lock");
-            let Some(st) = out.get(&dispatch_id) else {
-                return;
-            };
-            let mut payloads = Vec::new();
-            let mut jobs = Vec::new();
-            for item in items {
-                if !accepted_indices.contains(&item.item_index) {
-                    continue;
-                }
-                if let Some(rec) = st.source_records.get(&item.item_index) {
-                    payloads.push(build_sanitized_team_payload(
-                        item.item_index,
-                        item.team_item_id,
-                        rec,
-                    ));
-                    if let Some(slices) = st.item_blobs.get(&item.item_index) {
-                        let primary_hash = st
-                            .item_primary_blob_hashes
-                            .get(&item.item_index)
-                            .copied();
-                        for sl in slices {
-                            jobs.push((
-                                item.item_index,
-                                primary_hash.unwrap_or(sl.blob_hash),
-                                sl.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-            (payloads, jobs)
-        };
-
-        let bindings = payloads.iter().map(|payload| {
-            team_payload_digest(payload).map(|digest| (payload.item_index, digest))
-        }).collect::<Result<Vec<_>, _>>();
-        let Ok(bindings) = bindings else {
-            self.fail_outgoing_dispatch(dispatch_id, "Could not validate reviewed payload");
+        // Consent can outlive the original connection. Reconnect before
+        // reading the payload, so edits during the dial are visible too.
+        let Ok(live_conn) = self
+            .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
+            .await
+        else {
+            // The saved consent is retried by the queue without a new offer.
             return;
         };
-        if bindings.len() != accepted_indices.len() {
-            self.fail_outgoing_dispatch(dispatch_id, "Incomplete Team payload");
+        if cancel_flag.load(Ordering::Acquire)
+            || !self.dispatch_recipient_current(row)
+            || self.connectivity.stopped.load(Ordering::Acquire)
+        {
             return;
         }
-        match self.storage.begin_team_stream(dispatch_id, &bindings, now_unix_ms()) {
+
+        let accepted_count = accepted_indices.len() as u32;
+        // Read the selected records at consent, under the same SQL snapshot
+        // as the grants. No payload is retained while the offer is pending.
+        let selected: Vec<_> = items.iter()
+            .filter(|item| accepted_indices.contains(&item.item_index))
+            .map(|item| (item.item_index, item.team_item_id))
+            .collect();
+        let storage = self.storage.clone();
+        let work_safe = self.get_spaces_state().work_safe;
+        let result = tokio::task::spawn_blocking(move || {
+            let mut payloads = Vec::with_capacity(selected.len());
+            let mut jobs = Vec::new();
+            let granted = storage.begin_team_stream(
+                dispatch_id, &selected, now_unix_ms(), work_safe,
+                |index, team_item_id, record| {
+                    let payload = build_sanitized_team_payload(index, team_item_id, record);
+                    let digest = team_payload_digest(&payload).ok()?;
+                    payloads.push(payload);
+                    let (primary, slices) = extract_planned_blobs(record);
+                    for slice in slices {
+                        jobs.push((index, primary.unwrap_or(slice.blob_hash), slice));
+                    }
+                    Some(digest)
+                },
+            );
+            (granted, payloads, jobs)
+        }).await;
+        let Ok((granted, payloads, blob_jobs)) = result else { return };
+        match granted {
             Ok(true) => self.refresh_team_receipt(dispatch_id),
             Ok(false) => {
                 let reason = match self.storage.has_team_payload_bindings(dispatch_id) {
@@ -4579,19 +4479,6 @@ impl UniSyncEngine {
             }
         }
 
-        if cancel_flag.load(Ordering::Acquire) {
-            return;
-        }
-
-        // PRO-124 Item 2: ALWAYS re-acquire a live Team connection after consent resolves
-        // (never reuse a stale pre-consent QUIC `conn`!).
-        let Ok(live_conn) = self
-            .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
-            .await
-        else {
-            self.retry_interrupted_team_stream(row);
-            return;
-        };
         if cancel_flag.load(Ordering::Acquire)
             || !self.dispatch_recipient_current(row)
             || self.connectivity.stopped.load(Ordering::Acquire)
@@ -4774,7 +4661,7 @@ impl UniSyncEngine {
 
     // Validate the peer, selection and hashes before recording the aggregate
     // in its own transaction. Only a durable receipt earns a stream FIN.
-    fn stage_outgoing_receipt(
+    async fn stage_outgoing_receipt(
         &self, id: DispatchId, team: TeamCircleId, peer: DeviceId,
         verified: &[(u32, [u8; 32])], aggregate: &[u8; 32],
     ) -> Result<bool, EngineError> {
@@ -4794,7 +4681,28 @@ impl UniSyncEngine {
         {
             return Ok(false);
         }
-        Ok(self.storage.remember_team_receipt(id, aggregate)?)
+        // An older receiver cannot replay this ACK once its immediate
+        // retries are exhausted. Keep the validated digest across transient
+        // write errors, without acknowledging it or holding a lock asleep.
+        let mut stop = self.shutdown_tx.subscribe();
+        for delay in [0, 40, 120, 300, 700, 1200] {
+            if delay > 0 {
+                tokio::select! {
+                    _ = stop.recv() => return Ok(false),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => (),
+                }
+            }
+            if self.connectivity.stopped.load(Ordering::Acquire)
+                || !self.dispatch_recipient_current(&row)
+            {
+                return Ok(false);
+            }
+            match self.storage.remember_team_receipt(id, aggregate) {
+                Err(crate::storage::StorageError::Sqlite(_)) if delay < 1200 => continue,
+                result => return Ok(result?),
+            }
+        }
+        Ok(false)
     }
 
     fn commit_outgoing_receipt(
@@ -7004,7 +6912,7 @@ impl UniSyncEngine {
                 if ok && (error.is_some() || !matches!(
                     self.stage_outgoing_receipt(
                         dispatch_id, team_circle_id, from_peer, &verified_items, &aggregate_blake3,
-                    ),
+                    ).await,
                     Ok(true)
                 )) {
                     let _ = send.reset(1u32.into());
@@ -8417,6 +8325,8 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
     for (label, expected) in [
         ("retry", TeamDispatchStatus::AcceptedVerified),
         ("edited", TeamDispatchStatus::Failed),
+        ("finite edit", TeamDispatchStatus::Failed),
+        ("finite deletion", TeamDispatchStatus::Failed),
         ("gone", TeamDispatchStatus::Declined),
         ("legacy", TeamDispatchStatus::Failed),
         ("receipt", TeamDispatchStatus::AcceptedVerified),
@@ -8424,9 +8334,10 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
         let item = host.capture_manual_text(label.into(), None, None, &ClipboardProbe::default())
             .await.unwrap().unwrap();
         let retry = label == "retry";
+        let finite = retry || label.starts_with("finite");
         let batch = host.dispatch_team_batch(TeamDispatchPlan {
             team_circle_id: tid,
-            ttl_secs: if retry { 600 } else { 0 },
+            ttl_secs: if finite { 600 } else { 0 },
             routes: vec![TeamDispatchRoute {
                 recipient_user_id: peer.user_identity().user_id,
                 recipient_device_ids: vec![peer.device_id()],
@@ -8439,7 +8350,7 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
         let owned = || host.team_runtime.inflight_outgoing_dispatches.lock().unwrap().contains(&id);
         let status = || host.storage.get_team_dispatch(id).unwrap().unwrap().status;
         timeout(Duration::from_secs(10), async {
-            while status() != TeamDispatchStatus::AwaitingConsent || owned() != retry {
+            while status() != TeamDispatchStatus::AwaitingConsent || owned() != finite {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
@@ -8465,7 +8376,16 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
         let action = match label {
             "receipt" => {
                 host.storage.with_conn(|db| {
-                    db.execute_batch("CREATE TEMP TRIGGER fail_receipt AFTER UPDATE OF status ON team_dispatches
+                    // RAISE(FAIL) preserves the counter update in this autocommit
+                    // statement. Both the first write and its first retry fail.
+                    db.execute_batch("CREATE TEMP TABLE receipt_attempts (n INTEGER);
+                        INSERT INTO receipt_attempts VALUES(0);
+                        CREATE TEMP TRIGGER fail_staging BEFORE INSERT ON team_pending_receipts
+                        WHEN (SELECT n FROM receipt_attempts) < 2 BEGIN
+                            UPDATE receipt_attempts SET n=n+1;
+                            SELECT RAISE(FAIL, 'transient staging fault');
+                        END;
+                        CREATE TEMP TRIGGER fail_receipt AFTER UPDATE OF status ON team_dispatches
                         WHEN NEW.status='accepted_verified' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
                     Ok(())
                 }).unwrap();
@@ -8477,6 +8397,14 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
                         WHEN NEW.status='streaming' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
                     Ok(())
                 }).unwrap();
+                TeamOfferAction::AcceptAll
+            }
+            "finite edit" => {
+                assert!(host.set_ocr_text(item.id, "later annotation".into()).await.unwrap());
+                TeamOfferAction::AcceptAll
+            }
+            "finite deletion" => {
+                assert!(host.delete_item(item.id, true).await.unwrap());
                 TeamOfferAction::AcceptAll
             }
             "edited" => {
@@ -8531,7 +8459,9 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
             assert!(host.storage.pending_team_receipt(id).unwrap().is_some());
             peer.shutdown();
             host.storage.with_conn(|db| {
-                db.execute_batch("DROP TRIGGER fail_receipt")?;
+                let failures: i64 = db.query_row("SELECT n FROM receipt_attempts", [], |r| r.get(0))?;
+                assert_eq!(failures, 2);
+                db.execute_batch("DROP TRIGGER fail_staging; DROP TABLE receipt_attempts; DROP TRIGGER fail_receipt")?;
                 Ok(())
             }).unwrap();
             assert!(host.delete_item(item.id, true).await.unwrap());
@@ -8554,7 +8484,7 @@ async fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads(
             host.flush_all_queued_team_dispatches().await;
         }
         timeout(Duration::from_secs(12), async {
-            while status() != expected || (label == "edited" &&
+            while status() != expected || (expected == TeamDispatchStatus::Failed &&
                 peer.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::Cancelled)
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;

@@ -3345,6 +3345,15 @@ async fn pro124_four_hour_offer_accepts_after_ten_minutes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_queued_offer_reaches_restarted_receiver_on_a_fresh_port_without_mdns() {
+    exercise_fresh_port(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_restarted_receiver_retries_fresh_port_when_sender_returns_later() {
+    exercise_fresh_port(true).await;
+}
+
+async fn exercise_fresh_port(sender_returns_later: bool) {
     let host_dir = tempdir().unwrap();
     let guest_dir = tempdir().unwrap();
     let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
@@ -3383,7 +3392,49 @@ async fn pro124_queued_offer_reaches_restarted_receiver_on_a_fresh_port_without_
     eventually("queued with old port unreachable", || async {
         host.engine.storage().get_team_dispatch(id).unwrap().unwrap().status == TeamDispatchStatus::QueuedOffline
     }).await;
-    let guest = restart_live_node(cfg, vault, SocketAddr::new(old_addr.ip(), 0)).await;
+    let fresh = SocketAddr::new(old_addr.ip(), 0);
+    let (host, guest) = if sender_returns_later {
+        let sender_addr = host.engine.local_quic_addr();
+        let (sender_cfg, sender_vault) = (host.config.clone(), host.vault.clone());
+        host.shutdown();
+        drop(host);
+        let offline = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(socket) = tokio::net::UdpSocket::bind(sender_addr).await {
+                    break socket;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("old sender socket drained");
+        let guest = restart_live_node(cfg, vault, fresh).await;
+        // Drop the entire first connection attempt. Wait for a second QUIC
+        // connection ID instead of guessing when the first dial timed out.
+        timeout(Duration::from_secs(20), async {
+            let mut first = None;
+            let mut datagram = [0u8; 2048];
+            loop {
+                let (n, from) = offline.recv_from(&mut datagram).await.unwrap();
+                if from.port() != guest.engine.local_quic_addr().port() || n < 6
+                    || datagram[0] & 0xc0 != 0xc0
+                {
+                    continue;
+                }
+                // RFC 9000 long header, version, destination ID length and ID.
+                let len = datagram[5] as usize;
+                if len == 0 || n < 6 + len {
+                    continue;
+                }
+                let id = &datagram[6..6 + len];
+                if first.get_or_insert_with(|| id.to_vec()).as_slice() != id {
+                    break;
+                }
+            }
+        }).await.expect("receiver tried again after the first dial failed");
+        drop(offline);
+        (restart_live_node(sender_cfg, sender_vault, sender_addr).await, guest)
+    } else {
+        (host, restart_live_node(cfg, vault, fresh).await)
+    };
     assert_eq!(guest.engine.device_id(), device);
     assert_ne!(guest.engine.local_quic_addr().port(), old_addr.port());
     eventually("restarted receiver reconnects without an outbound dispatch", || async {
