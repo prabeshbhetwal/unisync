@@ -505,6 +505,7 @@ const TEAM_RECEIPTS_PER_PEER: usize = TEAM_RECEIPT_CAPACITY / 4;
 struct ReceiptSlot {
     peer: DeviceId,
     digest: Option<[u8; 32]>,
+    retry_after: Option<Instant>,
 }
 type ReceiptQueue = Mutex<HashMap<DispatchId, ReceiptSlot>>;
 
@@ -1723,6 +1724,21 @@ impl UniSyncEngine {
             .collect();
         rooms.sort_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
         rooms
+    }
+
+    // Run before the final WAL checkpoint, after signalling the workers.
+    // Serialize with staging and keep unsuccessful writes for a later
+    // shutdown call if local storage is still unavailable.
+    pub(super) fn flush_team_receipts_on_shutdown(&self) {
+        let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+        entries.retain(|&id, slot| {
+            let Some(digest) = &slot.digest else { return false };
+            if let Err(err) = self.storage.remember_team_receipt(id, digest) {
+                warn!(%id, "Could not journal verified Team receipt on shutdown: {err}");
+                return true;
+            }
+            false
+        });
     }
 
     pub(super) fn shutdown_team_runtime(&self) {
@@ -3902,6 +3918,25 @@ impl UniSyncEngine {
                     return;
                 }
                 Err(TeamOfferAttemptError::StreamFailed(_)) => return,
+                Ok(TeamWireMessage::TeamDispatchOfferAck { dispatch_id: id, .. }
+                    | TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: None })
+                    if id == dispatch_id =>
+                {
+                    // Older receivers only answer the offer, even if their
+                    // original completion is in flight on a separate stream.
+                    // Keep the original grants eligible for a validated ACK.
+                    // Only an explicit matching recovery decision above may
+                    // authorize a retransmission. Pace further probes.
+                    if let Some(slot) = self.team_runtime.unstaged_receipts.lock()
+                        .expect("receipt queue").get_mut(&id)
+                    {
+                        slot.retry_after = Some(Instant::now() + Duration::from_secs(30));
+                    }
+                    let _ = self.transition_team_dispatch(
+                        id, TeamDispatchStatus::QueuedOffline, Some("Awaiting delivery confirmation"),
+                    );
+                    return;
+                }
                 Ok(_) => {
                     self.finish_recovered_receipt(
                         &row, &items, Some(decision), Some("Peer could not confirm Team delivery"),
@@ -4299,7 +4334,11 @@ impl UniSyncEngine {
         {
             return;
         }
-        if !self.dispatch_recipient_current(&row)
+        // An independent consent frame is enough for the initial offer.
+        // After a grant it can only be a duplicate. Resume exclusively via
+        // the bound recovery exchange, after checking for a late receipt.
+        if row.accepted_items != 0
+            || !self.dispatch_recipient_current(&row)
             || self.unstaged_receipt(dispatch_id).is_some()
             || !matches!(self.storage.pending_team_receipt(dispatch_id), Ok(None))
         {
@@ -4682,14 +4721,15 @@ impl UniSyncEngine {
             return false;
         }
         if let Some(slot) = entries.get(&id) {
-            return slot.peer == peer && slot.digest.is_none();
+            return slot.peer == peer && slot.digest.is_none()
+                && slot.retry_after.is_none_or(|deadline| deadline <= Instant::now());
         }
         if entries.len() >= TEAM_RECEIPT_CAPACITY
             || entries.values().filter(|slot| slot.peer == peer).count() >= TEAM_RECEIPTS_PER_PEER
         {
             return false;
         }
-        entries.insert(id, ReceiptSlot { peer, digest: None });
+        entries.insert(id, ReceiptSlot { peer, digest: None, retry_after: None });
         true
     }
 
@@ -4754,7 +4794,7 @@ impl UniSyncEngine {
         } else if entries.len() < TEAM_RECEIPT_CAPACITY
             && entries.values().filter(|slot| slot.peer == peer).count() < TEAM_RECEIPTS_PER_PEER
         {
-            entries.insert(id, ReceiptSlot { peer, digest: Some(digest) });
+            entries.insert(id, ReceiptSlot { peer, digest: Some(digest), retry_after: None });
         }
         Ok(result?)
     }
@@ -8418,6 +8458,74 @@ async fn blocked_peer_leaves_capacity_and_unlimited_consent_resumes_without_a_wa
     stalled.shutdown();
 }
 
+#[tokio::test]
+async fn shutdown_journals_a_verified_receipt_before_the_retry_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, other] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    let item = host.capture_manual_text("shutdown handoff".into(), None, None, &ClipboardProbe::default())
+        .await.unwrap().unwrap();
+    let batch = host.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 600,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: peer.user_identity().user_id,
+            recipient_device_ids: vec![peer.device_id()],
+            item_ids: vec![item.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    timeout(Duration::from_secs(10), async {
+        while peer.list_pending_team_offers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    host.storage.with_conn(|db| {
+        db.execute_batch("CREATE TEMP TRIGGER fail_staging BEFORE INSERT ON team_pending_receipts
+            BEGIN SELECT RAISE(ABORT, 'staging unavailable'); END")?;
+        Ok(())
+    }).unwrap();
+    peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while host.unstaged_receipt(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let digest = host.unstaged_receipt(id).unwrap();
+    peer.shutdown();
+    other.shutdown();
+    assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
+    host.storage.with_conn(|db| {
+        db.execute_batch("DROP TRIGGER fail_staging")?;
+        Ok(())
+    }).unwrap();
+    // No yield or retry sweep between recovery of the disk and shutdown.
+    host.shutdown();
+    assert_eq!(host.storage.pending_team_receipt(id).unwrap(), Some(digest));
+    let mut cfg = host.config.read().unwrap().clone();
+    cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    drop(host);
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let row = restarted.storage.get_team_dispatch(id).unwrap().unwrap();
+            if row.status == TeamDispatchStatus::AcceptedVerified {
+                assert_eq!(row.aggregate_blake3, Some(digest));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    restarted.shutdown();
+}
+
 #[test]
 fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads() {
     tokio::runtime::Builder::new_current_thread()
@@ -8610,7 +8718,7 @@ async fn exercise_late_team_decisions() {
                 queue.get_mut(&id).unwrap().digest = None;
                 while queue.len() < TEAM_RECEIPT_CAPACITY {
                     let peer = DeviceId([(queue.len() / TEAM_RECEIPTS_PER_PEER) as u8; 16]);
-                    queue.insert(DispatchId::new(), ReceiptSlot { peer, digest: None });
+                    queue.insert(DispatchId::new(), ReceiptSlot { peer, digest: None, retry_after: None });
                 }
             }
             assert!(!host.reserve_team_receipt(DispatchId::new(), peer.device_id()));

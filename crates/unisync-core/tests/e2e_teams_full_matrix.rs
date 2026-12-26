@@ -4031,6 +4031,12 @@ async fn pro124_auto_accept_lost_ack_idempotency_and_sender_restart_offering_rec
     ));
 
     // ── Part 2: PRO-124 Item 5 — Sender-side restart recovery of `'offering'` dispatches ──
+    // Part 1 impersonated the sender on multiple throwaway UDP ports. Start
+    // this phase with a real receiver whose route cache contains no test
+    // transports. Keep it running throughout the actual sender restart.
+    guest.shutdown();
+    drop(guest);
+    let guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
     guest
         .engine
         .set_team_auto_accept_policy(tid, TeamAutoAcceptPolicy::AskEveryTime)
@@ -4376,6 +4382,11 @@ async fn pro124_late_completion_precedes_a_legacy_offer_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_legacy_reply_before_completion_keeps_receipt_eligible() {
+    exercise_streaming_restart(RestartCase::LegacyAckFirst).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_receiver_restart_after_inline_ack_replays_blob_manifest() {
     exercise_streaming_restart(RestartCase::AfterInline).await;
 }
@@ -4390,6 +4401,7 @@ enum RestartCase {
     BeforeInline,
     LostReceipt,
     DelayedReceipt,
+    LegacyAckFirst,
     AfterInline,
     EditedMetadata,
 }
@@ -4399,7 +4411,7 @@ enum RestartCase {
 async fn exercise_streaming_restart(case: RestartCase) {
     use unisync_protocol::TeamConsentDecision;
     let file = matches!(case, RestartCase::AfterInline | RestartCase::EditedMetadata);
-    let lose_receipt = matches!(case, RestartCase::LostReceipt | RestartCase::DelayedReceipt);
+    let lose_receipt = matches!(case, RestartCase::LostReceipt | RestartCase::DelayedReceipt | RestartCase::LegacyAckFirst);
 
     let host_dir = tempdir().unwrap();
     let guest_dir = tempdir().unwrap();
@@ -4606,10 +4618,9 @@ async fn exercise_streaming_restart(case: RestartCase) {
     guest.shutdown();
     let host_cfg = host.config.clone();
     let host_vault = host.vault.clone();
-    if case == RestartCase::DelayedReceipt {
-        // Keep the real receiver offline. The controlled peer stages its
-        // actual completion on another stream before replying like a legacy
-        // implementation to the recovery offer.
+    if matches!(case, RestartCase::DelayedReceipt | RestartCase::LegacyAckFirst) {
+        // Keep the real receiver offline. Reproduce both possible orderings
+        // between a legacy reply and a completion on a different stream.
         drop(host);
         let host = restart_live_node(host_cfg, host_vault, host_addr).await;
         timeout(Duration::from_secs(20), async {
@@ -4619,6 +4630,19 @@ async fn exercise_streaming_restart(case: RestartCase) {
             assert_eq!(read_team_wire_message(&mut incoming).await.unwrap().as_ref(), Some(&offer));
             assert_eq!(read_team_wire_message(&mut incoming).await.unwrap().as_ref(), Some(&response));
             let aggregate = before_restart.as_ref().unwrap().aggregate_blake3.unwrap();
+            let legacy_reply = TeamWireMessage::TeamDispatchOfferAck {
+                dispatch_id: id, received_at_ms: now_unix_ms(),
+            };
+            if case == RestartCase::LegacyAckFirst {
+                write_team_wire_message(&mut reply, &legacy_reply).await.unwrap();
+                reply.finish().unwrap();
+                eventually("sender processed the legacy ACK without resending", || async {
+                    let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+                    assert_ne!(row.status, TeamDispatchStatus::Failed);
+                    row.status == TeamDispatchStatus::QueuedOffline
+                        && row.error_reason.as_deref() == Some("Awaiting delivery confirmation")
+                }).await;
+            }
             let (mut send, mut fin) = conn.open_bi().await.unwrap();
             write_team_wire_message(&mut send, &TeamWireMessage::TeamDispatchCompleteAck {
                 dispatch_id: id,
@@ -4629,10 +4653,10 @@ async fn exercise_streaming_restart(case: RestartCase) {
             }).await.unwrap();
             send.finish().unwrap();
             assert!(fin.read_to_end(64).await.unwrap().is_empty());
-            write_team_wire_message(&mut reply, &TeamWireMessage::TeamDispatchOfferAck {
-                dispatch_id: id, received_at_ms: now_unix_ms(),
-            }).await.unwrap();
-            reply.finish().unwrap();
+            if case == RestartCase::DelayedReceipt {
+                write_team_wire_message(&mut reply, &legacy_reply).await.unwrap();
+                reply.finish().unwrap();
+            }
             eventually("completion wins over legacy offer ACK", || async {
                 let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
                 assert_ne!(row.status, TeamDispatchStatus::Failed);

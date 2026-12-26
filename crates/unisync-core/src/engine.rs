@@ -1323,6 +1323,7 @@ impl UniSyncEngine {
             mdns.shutdown();
         }
         self.quic.endpoint().close(0u32.into(), b"shutdown");
+        self.flush_team_receipts_on_shutdown();
         let _ = self.storage.checkpoint_wal();
     }
 
