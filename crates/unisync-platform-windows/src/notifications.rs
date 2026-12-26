@@ -291,6 +291,7 @@ fn is_reconnectable_winrt_hresult(code: u32) -> bool {
 struct NotificationListenerHealth {
     consecutive_errors: u32,
     reconnect_needed: bool,
+    retry_reconnect_at: Option<Instant>,
 }
 
 #[cfg(any(windows, test))]
@@ -314,6 +315,17 @@ impl NotificationListenerHealth {
 
     fn needs_reconnect(&self) -> bool {
         self.reconnect_needed
+    }
+
+    fn reconnect_due(&self, now: Instant) -> bool {
+        self.needs_reconnect() && self.retry_reconnect_at.is_none_or(|retry| now >= retry)
+    }
+
+    fn reconnect_failed(&mut self, code: u32, now: Instant) {
+        self.record_error(code);
+        // Queued callbacks can still succeed or fail on the old proxy. Neither
+        // may advance the next attempt to acquire a replacement listener.
+        self.retry_reconnect_at = Some(now + self.next_poll_interval());
     }
 
     fn next_poll_interval(&self) -> Duration {
@@ -815,7 +827,7 @@ fn run_notification_watcher_thread(
     let _ = init_tx.send(access);
 
     while !stop_flag.load(Ordering::Acquire) {
-        if health.needs_reconnect() {
+        if health.reconnect_due(Instant::now()) {
             if let Some(old_token) = event_token.take() {
                 let _ = listener.RemoveNotificationChanged(old_token);
             }
@@ -823,14 +835,14 @@ fn run_notification_watcher_thread(
                 Ok((new_listener, new_token)) => {
                     listener = new_listener;
                     event_token = new_token;
-                    health.record_success();
+                    health = NotificationListenerHealth::default();
                     info!(
                         push_subscribed = event_token.is_some(),
                         "reconnected WinRT UserNotificationListener"
                     );
                 }
                 Err(code) => {
-                    let _ = health.record_error(code);
+                    health.reconnect_failed(code, Instant::now());
                     debug!(
                         hresult = format_args!("0x{code:08X}"),
                         backoff_ms = health.next_poll_interval().as_millis() as u64,
@@ -1418,6 +1430,27 @@ mod tests {
         }
         assert!(seen.extraction_failures.len() <= MAX_SEEN_NOTIFICATION_IDS);
         assert_eq!(seen.extraction_failures.len(), seen.failure_order.len());
+    }
+
+    #[test]
+    fn queued_pushes_cannot_bypass_failed_reconnect_backoff() {
+        let mut health = NotificationListenerHealth::default();
+        let now = Instant::now();
+        let disconnect = 0x8001_0108;
+        assert!(health.record_error(disconnect));
+        assert!(health.reconnect_due(now));
+        health.reconnect_failed(disconnect, now);
+        let retry = now + Duration::from_secs(3);
+        for _ in 0..100 {
+            health.record_error(disconnect);
+            assert!(!health.reconnect_due(retry - Duration::from_millis(1)));
+        }
+        assert!(health.reconnect_due(retry));
+        health.reconnect_failed(disconnect, retry);
+        health.record_success();
+        assert!(health.record_error(disconnect));
+        assert!(!health.reconnect_due(retry + FALLBACK_POLL_INTERVAL));
+        assert!(health.reconnect_due(retry + MAX_RECONNECT_BACKOFF));
     }
 
     #[test]
