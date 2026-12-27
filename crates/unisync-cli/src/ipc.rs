@@ -245,6 +245,11 @@ pub enum IpcRequest {
         #[serde(default)]
         include_dismissed: bool,
     },
+    /// Writes readable copies of a Team Inbox item's files into a folder.
+    TeamSaveFiles {
+        team_item_id: String,
+        dest: PathBuf,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1616,6 +1621,21 @@ async fn dispatch_ipc(
                 Ok(Ok(list)) => ok_json(serde_json::Value::Array(list)),
                 Ok(Err(e)) => err_resp(e),
                 Err(e) => err_resp(format!("internal team inbox error: {e}")),
+            }
+        }
+        IpcRequest::TeamSaveFiles { team_item_id, dest } => {
+            let Ok(id) = Uuid::parse_str(team_item_id.trim()) else {
+                return err_resp("invalid team_item_id");
+            };
+            if !dest.is_absolute() {
+                return err_resp("the destination must be an absolute path");
+            }
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || eng.save_team_item_files(id, &dest)).await {
+                Ok(Ok(paths)) if paths.is_empty() => err_resp("this item has no files"),
+                Ok(Ok(paths)) => ok_json(serde_json::json!(paths)),
+                Ok(Err(e)) => err_resp(e.to_string()),
+                Err(e) => err_resp(format!("internal team file error: {e}")),
             }
         }
     }
@@ -3087,6 +3107,18 @@ mod tests {
         .await
         .expect("bad circle");
         assert!(!bad_circle.ok);
+
+        // Files can be saved only for an item that exists and has some.
+        for (item, error) in [
+            (active_item.team_item_id, "no files"),
+            (Uuid::now_v7(), "no longer available"),
+        ] {
+            let saved = transact(dir.path(), IpcRequest::TeamSaveFiles {
+                team_item_id: item.to_string(),
+                dest: dir.path().join("copies"),
+            }).await.expect("save files");
+            assert!(saved.error.unwrap().contains(error));
+        }
 
         // 4. Personal History stays 100% isolated from quarantined Team Inbox items (CD-14).
         let personal_hist = transact(

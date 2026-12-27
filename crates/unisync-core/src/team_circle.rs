@@ -34,6 +34,14 @@ pub const TEAM_PRESENCE_DOMAIN: &[u8] = b"unisync-team-presence-v1";
 /// Domain separation prefix for `TeamAction::LeaveUser` user-key authorization signatures.
 pub const TEAM_LEAVE_USER_DOMAIN: &[u8] = b"unisync-team-leave-user-v1";
 
+/// Recorded when the host withdraws an admission that never completed.
+const JOIN_UNFINISHED_REASON: &str = "Join did not finish";
+/// The full history travels in one 16 MiB frame. Changes made on this device
+/// stop before that. Removals keep room of their own, so that a busy team can
+/// still be managed. Received histories are not limited here.
+const MAX_TEAM_HISTORY_BYTES: u64 = 16 * 1024 * 1024 - 256 * 1024;
+const ROUTINE_TEAM_HISTORY_BYTES: u64 = 12 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum TeamCircleError {
     #[error("empty team circle epoch chain")]
@@ -52,6 +60,8 @@ pub enum TeamCircleError {
     InvalidBinding(String),
     #[error("team circle is dissolved")]
     Dissolved,
+    #[error("this team's history is full; create a new team to make further changes")]
+    HistoryFull,
     #[error("invalid team circle state: {0}")]
     InvalidState(String),
     #[error("crypto error: {0}")]
@@ -742,6 +752,30 @@ impl TeamCircleManager {
         Some(chain[..=idx + 1].to_vec())
     }
 
+    /// A person or device that was removed on purpose needs a new decision by
+    /// the host. Withdrawing an unfinished join is not a removal in that sense.
+    pub fn requires_host_approval(&self, user_id: Option<&UserId>, device_id: &DeviceId) -> bool {
+        if !user_id.is_some_and(|id| self.is_revoked_user(id)) && !self.is_revoked_device(device_id) {
+            return false;
+        }
+        let chain = &self.snapshot.epoch_chain;
+        for index in (1..chain.len()).rev() {
+            let reason = match &chain[index].body.action {
+                TeamAction::RevokeDevice { target_device_id, reason }
+                    if target_device_id == device_id => reason,
+                TeamAction::RevokeUser { target_user_id, reason }
+                    if Some(target_user_id) == user_id
+                        || chain[index - 1].body.users.iter().any(|u| {
+                            u.profile.user_id == *target_user_id
+                                && u.devices.iter().any(|d| d.profile.device_id == *device_id)
+                        }) => reason,
+                _ => continue,
+            };
+            return reason != JOIN_UNFINISHED_REASON;
+        }
+        true
+    }
+
     // ── Governance & Membership Actions ─────────────────────────────────────────
 
     /// Admits a verified user/device into the Team Circle (Host or CoHost action).
@@ -912,7 +946,7 @@ impl TeamCircleManager {
         {
             return Err(TeamCircleError::InvalidState("admission has changed".into()));
         }
-        self.commit_device_revocation(author, target, "Join did not finish".into(), now_ms)
+        self.commit_device_revocation(author, target, JOIN_UNFINISHED_REASON.into(), now_ms)
     }
 
     fn commit_device_revocation(
@@ -1139,6 +1173,24 @@ impl TeamCircleManager {
         Ok(())
     }
 
+    /// Whether this device should replace the key because somebody left since
+    /// the last rotation. Only the longest-serving Host device answers yes, so
+    /// that several host devices do not compete.
+    pub(crate) fn key_rotation_due(&self, me: &DeviceId) -> bool {
+        let chain = &self.snapshot.epoch_chain;
+        let departed = chain.iter().rev().take_while(|e| !is_team_rotation(e)).any(|e| {
+            matches!(e.body.action, TeamAction::LeaveDevice { .. } | TeamAction::LeaveUser { .. })
+        });
+        departed
+            && !self.is_dissolved()
+            && self.active_users().iter()
+                .filter(|u| u.role == TeamRole::Host)
+                .flat_map(|u| &u.devices)
+                .map(|d| d.profile.device_id)
+                .min_by_key(|id| (author_seniority(chain, id), *id))
+                == Some(*me)
+    }
+
     // ── Internal helpers ────────────────────────────────────────────────────────
 
     fn ensure_not_dissolved(&self) -> Result<(), TeamCircleError> {
@@ -1194,6 +1246,7 @@ impl TeamCircleManager {
         let signed = sign_team_epoch(body, author_identity)?;
         // Self-check against wire verifier to guarantee local commits always pass remote validation.
         verify_team_successor(&self.snapshot.epoch_chain, &signed)?;
+        ensure_history_fits(&self.snapshot.epoch_chain, &signed)?;
         self.snapshot.epoch_chain.push(signed.clone());
         self.snapshot.latest_epoch = signed.clone();
         Ok(signed)
@@ -1367,6 +1420,41 @@ fn team_fork_rank(
         .unwrap_or(u8::MAX);
     let seniority = author_seniority(prefix, &epoch.body.author_device_id);
     Ok((action_class, role_rank, seniority, epoch.epoch_hash()?))
+}
+
+/// Keeps the history small enough to be sent in one sync frame. Routine member
+/// changes stop first, so that managing the team still works after that.
+fn ensure_history_fits(chain: &[TeamEpoch], next: &TeamEpoch) -> Result<(), TeamCircleError> {
+    let mut total = encoded_len(next)?;
+    for epoch in chain {
+        total = total.saturating_add(encoded_len(epoch)?);
+    }
+    let removes = matches!(next.body.action,
+        TeamAction::RevokeDevice { .. } | TeamAction::RevokeUser { .. }
+            | TeamAction::LeaveDevice { .. } | TeamAction::LeaveUser { .. }
+            | TeamAction::Dissolve { .. });
+    let limit = if removes { MAX_TEAM_HISTORY_BYTES } else { ROUTINE_TEAM_HISTORY_BYTES };
+    if total > limit {
+        return Err(TeamCircleError::HistoryFull);
+    }
+    Ok(())
+}
+
+fn encoded_len(epoch: &TeamEpoch) -> Result<u64, TeamCircleError> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    ciborium::into_writer(epoch, &mut count)
+        .map_err(|e| TeamCircleError::InvalidState(e.to_string()))?;
+    Ok(count.0)
 }
 
 fn sign_team_epoch(
@@ -2460,5 +2548,80 @@ mod tests {
             mgr.rotate_key(&alice_dev1, "after dissolve", 1015),
             Err(TeamCircleError::Dissolved)
         ));
+    }
+
+    struct Person(UserIdentityKeys, DeviceIdentity, DeviceProfile);
+
+    impl Person {
+        fn new(name: &str) -> Self {
+            let (id, profile) = make_dev(name);
+            Self(UserIdentityKeys::generate(), id, profile)
+        }
+
+        fn join(&self, team: &mut TeamCircleManager, by: &Person, role: TeamRole, now: u64) {
+            let device = TeamDeviceEntry {
+                profile: self.2.clone(),
+                binding: self.0.sign_device_binding(self.2.device_id, &self.2.ed25519_pub, now),
+                added_at_ms: now,
+            };
+            team.add_device(&by.1, self.0.make_profile("Somebody", 1).unwrap(), role, device, now).unwrap();
+        }
+    }
+
+    fn team_of(host: &Person) -> TeamCircleManager {
+        TeamCircleManager::create(
+            &host.0, host.0.make_profile("Host", 1).unwrap(), &host.1, host.2.clone(), default_policy(), 1000,
+        ).unwrap()
+    }
+
+    #[test]
+    fn only_a_deliberate_removal_asks_for_approval() {
+        let [host, member] = ["H", "M"].map(Person::new);
+        let mut team = team_of(&host);
+        member.join(&mut team, &host, TeamRole::Member, 1001);
+        let (user, device) = (member.0.user_id(), member.2.device_id);
+        assert!(!team.requires_host_approval(Some(&user), &device));
+
+        let mut left = team.clone();
+        left.leave_user(&member.1, &member.0, 1002).unwrap();
+        assert!(!left.requires_host_approval(Some(&user), &device));
+
+        team.revoke_user(&host.1, user, "gone", 1002).unwrap();
+        assert!(team.requires_host_approval(None, &device));
+        // The same person on another device.
+        assert!(team.requires_host_approval(Some(&user), &make_dev("New").1.device_id));
+        assert!(!team.requires_host_approval(None, &make_dev("New").1.device_id));
+    }
+
+    #[test]
+    fn the_key_changes_after_a_departure() {
+        let [host, member] = ["H", "M"].map(Person::new);
+        let mut team = team_of(&host);
+        member.join(&mut team, &host, TeamRole::Member, 1001);
+        assert!(!team.key_rotation_due(&host.1.device_id()));
+        team.leave_user(&member.1, &member.0, 1002).unwrap();
+        assert!(team.key_rotation_due(&host.1.device_id()));
+        assert!(!team.key_rotation_due(&member.1.device_id()));
+        team.rotate_key(&host.1, "a member left", 1003).unwrap();
+        assert!(!team.key_rotation_due(&host.1.device_id()));
+    }
+
+    #[test]
+    fn a_full_history_still_allows_removals() {
+        let [host, member] = ["H", "M"].map(Person::new);
+        let mut team = team_of(&host);
+        member.join(&mut team, &host, TeamRole::Member, 1001);
+        let routine = team.snapshot().latest_epoch.clone();
+        let removal = team.revoke_user(&host.1, member.0.user_id(), "gone", 1002).unwrap().epoch;
+        // As many copies as fit, so that one more of the same is too many.
+        let filled = |epoch: &TeamEpoch, limit: u64| {
+            vec![epoch.clone(); (limit / encoded_len(epoch).unwrap()) as usize]
+        };
+        let routine_full = filled(&routine, ROUTINE_TEAM_HISTORY_BYTES);
+        assert!(matches!(ensure_history_fits(&routine_full, &routine), Err(TeamCircleError::HistoryFull)));
+        ensure_history_fits(&routine_full, &removal).unwrap();
+        let full = filled(&removal, MAX_TEAM_HISTORY_BYTES);
+        assert!(matches!(ensure_history_fits(&full, &removal), Err(TeamCircleError::HistoryFull)));
+        ensure_history_fits(&full[1..], &removal).unwrap();
     }
 }
