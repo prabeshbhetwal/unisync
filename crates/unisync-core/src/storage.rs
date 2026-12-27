@@ -4035,8 +4035,9 @@ impl Storage {
                    AND (?4 = 0 OR s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), ''))))
                    AND p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.received_bridge = 0
                    AND (p.is_pinned = 1 OR p.expires_at_ms IS NULL OR p.expires_at_ms > ?5)
-                   AND (p.id = ?1 OR p.id = (SELECT restored_id FROM backup_restore_sources
-                       WHERE source_id = ?1 AND content_hash = ?2 AND space_id = ?3 AND scope = ?4)))",
+                   AND (p.id = ?1 OR EXISTS (SELECT 1 FROM backup_restore_sources b
+                       WHERE b.restored_id = p.id AND b.source_id = ?1 AND b.content_hash = ?2
+                         AND (?6 OR (b.space_id = ?3 AND b.scope = ?4)))))",
                 params![source.to_string(), record.content_hash.as_slice(), space.as_u8(), scope_value, now_unix_ms() as i64, legacy],
                 |row| row.get(0),
             )?;
