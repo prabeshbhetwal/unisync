@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       full:
-        description: Also run the full workspace clippy and tests on Windows and macOS. The LAN pairing test stays on Linux only, because hosted Windows runners lack the multicast discovery it needs.
+        description: Also run the full workspace clippy and tests, and the LAN pairing test, on Windows and macOS.
         type: boolean
         default: false
 
@@ -218,6 +218,10 @@ jobs:
       - name: Full suite workspace tests
         if: inputs.full
         run: cargo test --locked --workspace --exclude unisync-desktop
+      - name: Full suite nearby pairing over LAN multicast (ignored by default)
+        if: inputs.full
+        run: cargo test --locked -p unisync-core --test e2e_personal_circle_lifecycle nearby_pairing_end_to_end_denial_and_approval_into_three_node_circle -- --ignored --exact
+
   rust-macos:
     name: Rust tests (macOS clipboard platform)
     needs: [changes, lint]

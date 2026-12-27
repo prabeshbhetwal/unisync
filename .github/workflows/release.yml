@@ -584,6 +584,29 @@ jobs:
             echo "Generated appcast.xml is missing release notes <description>" >&2
             exit 1
           fi
+          # Updated apps refuse an entry without a manifest signature, so every enclosure must carry one.
+          enclosures=$(tr '\n' ' ' < publish-files/appcast.xml | grep -o '<enclosure [^>]*>' || true)
+          count() { printf '%s\n' "$enclosures" | grep -c "$1" || true; }
+          total=$(count '<enclosure ')
+          ed_count=$(tr '\n' ' ' < publish-files/appcast.xml | grep -o 'sparkle:edSignature=' | wc -l)
+          manifest_count=$(tr '\n' ' ' < publish-files/appcast.xml | grep -o 'unisync:manifestSignature=' | wc -l)
+          if [ "$total" -eq 0 ] || [ "$total" -ne "$ed_count" ] || [ "$total" -ne "$manifest_count" ]; then
+            echo "appcast.xml needs one sparkle:edSignature and one unisync:manifestSignature per enclosure, and at least one enclosure. Found $total enclosures, $ed_count edSignature, $manifest_count manifestSignature." >&2
+            exit 1
+          fi
+          while IFS= read -r enclosure; do
+            for attr in 'sparkle:os=' 'unisync:arch=' 'unisync:sha256=' 'length='; do
+              if ! grep -q "$attr" <<< "$enclosure"; then
+                echo "appcast.xml enclosure is missing $attr: $enclosure" >&2
+                exit 1
+              fi
+            done
+            length=$(sed -n 's/.*length="\([0-9]*\)".*/\1/p' <<< "$enclosure")
+            if [ -z "$length" ] || [ "$length" -gt 536870912 ]; then
+              echo "appcast.xml enclosure length must be at most 536870912 bytes: $enclosure" >&2
+              exit 1
+            fi
+          done <<< "$enclosures"
       - name: Write SHA256SUMS for every release file
         working-directory: publish-files
         run: sha256sum -- * > SHA256SUMS
