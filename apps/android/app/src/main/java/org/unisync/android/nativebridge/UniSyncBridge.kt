@@ -163,7 +163,7 @@ object UniSyncBridge {
         "controls.reset_pairing_lockout"
     )
     private val MUTATING_REMOTE_OPS = setOf("remote.setGrant", "remote.revokeGrant", "remote.requestChange")
-    private val MUTATING_MAIL_OPS = setOf("mail.start", "mail.stop", "mail.resume")
+    private val MUTATING_MAIL_OPS = setOf("mail.start", "mail.stop")
     private val MUTATING_SHELF_OPS = setOf(
         "shelf.spaces.set",
         "shelf.clip.pin",
@@ -185,8 +185,7 @@ object UniSyncBridge {
         "stack.undo",
         "stack.redo",
         "stack.clear",
-        "stack.lock",
-        "stack.prune"
+        "stack.lock"
     )
     private val MUTATING_MISC_OPS = setOf("backup.restore", "workspace.sync", "workspace.linkPreviews")
 

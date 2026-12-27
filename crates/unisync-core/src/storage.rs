@@ -266,6 +266,9 @@ impl HistoryCursor {
     }
 }
 
+/// `(device, matching items, matching pinned items)`.
+pub type DeviceSearchCount = (DeviceId, usize, usize);
+
 /// Paginated clipboard history page returned by [`Storage::search_items_page`] and
 /// `UniSyncEngine::search_page`.
 #[derive(Debug, Clone)]
@@ -2699,7 +2702,7 @@ impl Storage {
     pub fn search_device_counts(
         &self,
         filter: &ShelfSearchFilter,
-    ) -> Result<Option<Vec<(DeviceId, usize, usize)>>, StorageError> {
+    ) -> Result<Option<Vec<DeviceSearchCount>>, StorageError> {
         let base = build_search_base_clause(filter, now_unix_ms() as i64);
         if base.post_filter_lens.is_some() {
             return Ok(None);
