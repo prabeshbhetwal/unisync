@@ -778,6 +778,47 @@ impl Storage {
         Ok(changed)
     }
 
+    pub(crate) fn max_visible_updated_hlc(&self) -> Result<Option<HlcTimestamp>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let row: Option<(i64, i64, String)> = conn
+            .query_row(
+                "SELECT updated_phys_ms, updated_logical, updated_node_id
+                 FROM paste_items
+                 WHERE is_deleted = 0 AND local_only_deleted = 0
+                 ORDER BY updated_phys_ms DESC, updated_logical DESC
+                 LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(phys, logical, node_hex)| {
+            let node = DeviceId::from_hex(&node_hex)
+                .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+            Ok(HlcTimestamp::new(phys as u64, logical as u32, node))
+        })
+        .transpose()
+    }
+
+    /// Saves a capture that stays on this device.
+    pub fn insert_private_paste(
+        &self,
+        record: &PasteRecord,
+    ) -> Result<super::InsertOutcome, StorageError> {
+        // A window of zero switches the one-time-code merge off, which could otherwise
+        // fold this save into an item that other devices can see.
+        self.insert_paste_inner(
+            record,
+            &[],
+            &Default::default(),
+            true,
+            SharingScope::Local,
+            &[],
+            None,
+            0,
+            None,
+        )
+    }
+
     pub(crate) fn item_replication_scope(
         &self,
         item_id: Uuid,

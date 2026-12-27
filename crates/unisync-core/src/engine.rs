@@ -1783,6 +1783,22 @@ impl UniSyncEngine {
             })
     }
 
+    /// Saves text that stays on this device, classified and routed like any other capture.
+    /// Exclusion rules apply; a paused automatic capture does not block this explicit save.
+    pub async fn capture_private_text(
+        self: &Arc<Self>,
+        plain_text: String,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let hints = spaces::TextRoutingHints {
+            local_only: true,
+            ..Default::default()
+        };
+        self.capture_text_inner(plain_text, None, None, probe, true, hints)
+            .await
+            .map(|saved| saved.map(|(rec, _)| rec))
+    }
+
     /// Routes a CLI or browser copy using the classified record and its capture timestamp.
     pub async fn capture_local_text_with_hints(
         self: &Arc<Self>,
@@ -1793,6 +1809,7 @@ impl UniSyncEngine {
         space: Option<unisync_protocol::SpaceId>,
     ) -> Result<Option<(PasteRecord, crate::spaces::SpaceRoutingDecision)>, EngineError> {
         let hints = spaces::TextRoutingHints {
+            local_only: false,
             space,
             browser_profile,
             tab_domain,
@@ -1853,6 +1870,11 @@ impl UniSyncEngine {
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
         }
+        let decision = if hints.local_only {
+            CaptureDecision::CaptureLocalOnly
+        } else {
+            decision
+        };
 
         let total_raw_bytes = plain_text
             .len()
@@ -2101,9 +2123,18 @@ impl UniSyncEngine {
             otp_info: detected_otp_info,
         };
 
+        // A private save must not fold into a code that other devices can see.
+        let merge_codes = !hints.local_only;
         let routing = self.resolve_space_with_hints(&rec, hints);
         let saved_opt = self
-            .commit_and_broadcast_local(rec, &[], decision, Some(routing.space))
+            .commit_and_broadcast_local_with_index(
+                rec,
+                &[],
+                &crate::storage::PasteSideIndex::default(),
+                decision,
+                Some(routing.space),
+                merge_codes,
+            )
             .await?;
         // Opt-in async URL <title> preview fetch (disabled by default for privacy)
         if let Some(ref saved) = saved_opt {
@@ -2611,6 +2642,7 @@ impl UniSyncEngine {
             &extra,
             decision,
             None,
+            true,
         )
         .await
     }
@@ -2628,6 +2660,7 @@ impl UniSyncEngine {
             &crate::storage::PasteSideIndex::default(),
             decision,
             explicit_space,
+            true,
         )
         .await
     }
@@ -2639,6 +2672,7 @@ impl UniSyncEngine {
         extra: &crate::storage::PasteSideIndex<'_>,
         decision: CaptureDecision,
         explicit_space: Option<unisync_protocol::SpaceId>,
+        merge_codes: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
         if self
             .materialized_clipboard
@@ -2675,7 +2709,12 @@ impl UniSyncEngine {
         let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
             .then(|| self.browser_relay_key(scope, &rec))
             .flatten();
-        let dedup_window_secs = self.otp_config().dedup_window_secs;
+        // A window of zero switches the one-time-code merge off.
+        let dedup_window_secs = if merge_codes {
+            self.otp_config().dedup_window_secs
+        } else {
+            0
+        };
         let outcome = self.storage.insert_paste_inner(
             &rec,
             local_refs,
@@ -7224,6 +7263,135 @@ mod transfer_recovery_tests {
 #[cfg(test)]
 #[path = "engine/transfer_restart_tests.rs"]
 mod transfer_restart_tests;
+
+#[cfg(test)]
+mod private_save_tests {
+    use super::transfer_recovery_tests::config;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_private_save_never_joins_a_shared_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let probe = ClipboardProbe::default();
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .expect("captured");
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        // The shared record and its replica revision, as stored.
+        let stored = || {
+            let record = engine.storage.get_item(shared.id).unwrap().unwrap();
+            let revision = engine
+                .storage
+                .replica_for_delivery(circle, shared.id)
+                .unwrap()
+                .expect("shared revision");
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&(record, revision), &mut bytes).unwrap();
+            bytes
+        };
+        let before = stored();
+
+        let saved = engine
+            .capture_private_text("482910".into(), &probe)
+            .await
+            .unwrap()
+            .expect("saved");
+
+        assert_ne!(saved.id, shared.id);
+        assert!(stored() == before, "the shared item changed");
+        assert!(engine
+            .storage
+            .replica_for_delivery(circle, saved.id)
+            .unwrap()
+            .is_none());
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_shared_save_after_a_private_one_is_offered_to_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let probe = ClipboardProbe::default();
+        let private = engine
+            .capture_private_text("482910".into(), &probe)
+            .await
+            .unwrap()
+            .expect("saved");
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .expect("captured");
+        assert_ne!(shared.id, private.id);
+
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        let offered: Vec<Uuid> = engine
+            .storage
+            .pending_replicas(
+                circle,
+                DeviceId([9; 16]),
+                PlatformKind::Linux,
+                &crate::storage::ReplicaAudience::all(),
+                "",
+                32,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(_, state)| state.base.id)
+            .collect();
+        assert_eq!(offered, vec![shared.id]);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_local_only_capture_leaves_a_shared_code_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        let stored = || {
+            let record = engine.storage.get_item(shared.id).unwrap().unwrap();
+            let revision = engine
+                .storage
+                .replica_for_delivery(circle, shared.id)
+                .unwrap()
+                .expect("shared revision");
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&(record, revision), &mut bytes).unwrap();
+            bytes
+        };
+        let before = stored();
+
+        // A remote desktop's clipboard is captured automatically and kept on this device.
+        let remote_desktop = ClipboardProbe {
+            advertised_formats: vec!["dyn.com.rustdesk.owner".into()],
+            source_app_name: Some("Remote Desktop".into()),
+            ..Default::default()
+        };
+        let local = engine
+            .capture_local_text("482910".into(), None, None, &remote_desktop)
+            .await
+            .unwrap()
+            .expect("captured");
+
+        assert_ne!(local.id, shared.id);
+        assert!(stored() == before, "the shared item changed");
+        engine.shutdown();
+    }
+}
 
 #[cfg(test)]
 mod pairing_rotation_tests {

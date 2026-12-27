@@ -240,6 +240,11 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     let tombstone = capture(&sender, "offline delete".into(), &[]).await;
     public_ids.insert(tombstone);
     sender.set_clip_space(tombstone, SpaceId::Personal).await.unwrap();
+    let before_delete = sender.storage.replica_for_delivery(circle, tombstone).unwrap().unwrap();
+    let digest = replica_state_digest(&before_delete).unwrap();
+    for recipient in [receiver_profile.device_id, apple_profile.device_id] {
+        sender.storage.acknowledge_replica(recipient, tombstone, digest).unwrap();
+    }
     sender.delete_item(tombstone, false).await.unwrap();
     let mut legacy = sender.storage.get_item(tombstone).unwrap().unwrap();
     legacy.id = Uuid::now_v7();
