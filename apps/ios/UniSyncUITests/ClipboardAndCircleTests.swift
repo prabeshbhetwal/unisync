@@ -439,7 +439,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let outbound = try XCTUnwrap(environment["UNISYNC_QA_OUTBOUND_CLIP"])
         let background = try XCTUnwrap(environment["UNISYNC_QA_BACKGROUND_CLIP"])
         let direct = try XCTUnwrap(environment["UNISYNC_QA_DIRECT_FILE_NAME"])
-        let app = launchApp(clipboardText: outbound)
+        let app = launchApp(clipboardText: outbound, skipAnimations: false)
         app.buttons["dock.Transfers"].tap()
         XCTAssertTrue(app.navigationBars["File Transfers"].waitForExistence(timeout: 10))
         let transferSettings = app.buttons["transfers.settings"].firstMatch
