@@ -307,6 +307,7 @@ mod tests {
         let engine = UniSyncEngine::start(cfg).await.unwrap();
         let state = handle(engine.clone(), "state", json!({})).await.unwrap();
         assert_eq!(state["running"], false);
+        assert_eq!(state["connecting"], false);
 
         // Only a local TLS socket is reachable. No login or clipboard access.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -316,26 +317,30 @@ mod tests {
         account["device_id"] = state["device_id"].clone();
         let request = |op: &'static str| handle(engine.clone(), op, account.clone());
         let started = request("start").await.unwrap();
-        assert_eq!(started["running"], true);
+        assert_eq!(started["running"], false);
+        assert_eq!(started["connecting"], true);
         assert!(!started.to_string().contains("synthetic secret"));
         let mut master = engine.otp_config();
         master.enabled = false;
         engine.set_otp_config(master.clone()).unwrap();
         assert!(!engine.imap_watcher_running());
-        assert_eq!(request("resume").await.unwrap()["running"], false);
+        assert_eq!(request("resume").await.unwrap()["connecting"], false);
         master.enabled = true;
         engine.set_otp_config(master).unwrap();
-        assert_eq!(request("resume").await.unwrap()["running"], true);
+        assert_eq!(request("resume").await.unwrap()["connecting"], true);
         engine.set_work_safe(true).unwrap();
         for op in ["state", "start", "resume"] {
             let paused = request(op).await.unwrap();
             assert_eq!(paused["work_safe"], true);
             assert_eq!(paused["running"], false);
+            assert_eq!(paused["connecting"], false);
         }
         assert_eq!(request("test").await.unwrap()["verified"], false);
         engine.set_work_safe(false).unwrap();
-        assert_eq!(request("resume").await.unwrap()["running"], true);
-        assert_eq!(request("stop").await.unwrap()["running"], false);
+        assert_eq!(request("resume").await.unwrap()["connecting"], true);
+        let stopped = request("stop").await.unwrap();
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["connecting"], false);
         engine
             .set_device_space_role(engine.device_id(), unisync_core::DeviceSpaceRole::Work)
             .await
@@ -343,6 +348,7 @@ mod tests {
         let blocked = request("resume").await.unwrap();
         assert_eq!(blocked["work_only"], true);
         assert_eq!(blocked["running"], false);
+        assert_eq!(blocked["connecting"], false);
         assert_eq!(request("test").await.unwrap()["verified"], false);
         engine.shutdown();
     }
