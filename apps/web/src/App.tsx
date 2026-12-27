@@ -40,7 +40,7 @@ import {
   type SmartLens,
   type SpaceFilter,
 } from "./clips";
-import { loadClips, purge, resetVault, saveClips } from "./vault";
+import { loadClips, purge, removedIds, resetVault, sampleClips, saveClips } from "./vault";
 import {
   createRelaySyncController,
   receive,
@@ -237,9 +237,24 @@ function updateStoredClip(
 
 const RELAY_IDLE_MS = 15 * 60_000;
 
+export interface RelayHealth {
+  lastOk?: number;
+  error?: string;
+}
+
+export function describeRelayError(error: unknown): string {
+  const text = String(error);
+  if (/HTTP 401/.test(text)) return "The relay rejected the access token.";
+  if (error instanceof TypeError) return "The relay cannot be reached.";
+  return text.replace(/^Error: /, "");
+}
+
 export interface RelaySessionRuntimeDeps {
   transaction: WorkspaceTransaction;
   saveClips: (items: Clip[]) => Promise<void>;
+  removedIds?: () => Promise<Set<string>>;
+  purge?: (ids: string[]) => Promise<void>;
+  onHealthChange?: (health: RelayHealth) => void;
   notify: (message: string) => void;
   onSessionChange: (
     next:
@@ -249,7 +264,7 @@ export interface RelaySessionRuntimeDeps {
   ) => void;
   onSyncingChange: (syncing: boolean) => void;
   onClockBump: (nowMs: number) => void;
-  sendImpl?: (session: Session, item: Clip) => Promise<void>;
+  sendImpl?: (session: Session, item: Clip) => Promise<void | { dropped: number }>;
   receiveImpl?: (session: Session) => Promise<ReceiveResult>;
   visibleIntervalMs?: number;
   hiddenIntervalMs?: number;
@@ -323,7 +338,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
   const ingestRelayRound = async (
     targetSession: Session,
     targetGen: number,
-    { clips, skipped, nextSeq }: ReceiveResult,
+    { clips, skipped, nextSeq, deleted = [] }: ReceiveResult,
     meta?: RelayReceiveSweepMeta,
   ) => {
     const isCurrent = () => isSessionActive(targetSession, targetGen) && checkInactivity() > 0;
@@ -335,7 +350,12 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       if (!isCurrent()) return latest;
       const byId = new Map(latest.map((i) => [i.id, i]));
       const toSave: Clip[] = [];
+      const gone = new Set(await deps.removedIds?.());
+      for (const id of deleted) gone.add(id);
+      const toPurge = deleted.filter((id) => byId.delete(id));
+      if (deleted.length) await deps.purge?.(deleted);
       for (const incoming of clips) {
+        if (gone.has(incoming.id)) continue;
         const existing = byId.get(incoming.id);
         if (!existing) {
           byId.set(incoming.id, incoming);
@@ -359,8 +379,8 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
           roundUpdatedIds.push(incoming.id);
         }
       }
-      if (!toSave.length) return latest;
-      await deps.saveClips(toSave);
+      if (!toSave.length && !toPurge.length) return latest;
+      if (toSave.length) await deps.saveClips(toSave);
       return Array.from(byId.values());
     }, isCurrent);
 
@@ -417,6 +437,11 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
     const bucket = sweepBuckets.get(summary.sweepId);
     sweepBuckets.delete(summary.sweepId);
     if (!isSessionActive(targetSession, targetGen)) return;
+    deps.onHealthChange?.(
+      summary.error === undefined
+        ? { lastOk: (deps.now ?? Date.now)() }
+        : { error: describeRelayError(summary.error) },
+    );
     // On manual receive error, let transfer()'s catch block report the error directly.
     if (summary.error !== undefined && summary.manual) return;
     const added = bucket?.addedIds.size ?? 0;
@@ -457,7 +482,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       onReceiveSweepComplete: (summary) =>
         completeRelaySweep(activeSession, activeGen, summary),
       onError: () => {
-        // Keep background polling silent on transient network hiccups.
+        // No toast per failed poll: completeRelaySweep records the state shown in the header.
       },
     });
     controller = nextController;
@@ -486,13 +511,18 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       if (item) {
         const upload = async (sessionForUpload: Session) => {
           if (!isStillActive()) return;
-          await sendFn(sessionForUpload, item);
+          const ack = await sendFn(sessionForUpload, item);
           if (!isStillActive()) return;
           await deps.transaction(
             updateStoredClip(item, { syncedViaRelay: true }, deps.saveClips),
             isStillActive,
           );
-          if (isStillActive()) deps.notify("Sent · Encrypted");
+          if (isStillActive())
+            deps.notify(
+              ack?.dropped
+                ? `Uploaded to the relay. It was full, so ${ack.dropped} older ${ack.dropped === 1 ? "item was" : "items were"} removed.`
+                : "Uploaded to the relay",
+            );
         };
         if (activeController) {
           await activeController.runExclusive(upload);
@@ -805,6 +835,28 @@ export default function App() {
     ? `${sessionGeneration}|${sessionKey}`
     : "";
 
+  const [persisted, setPersisted] = useState<boolean>();
+  useEffect(() => {
+    void globalThis.navigator?.storage?.persisted?.().then(setPersisted);
+  }, [page]);
+  const [retried, setRetried] = useState(false);
+  const [resetWord, setResetWord] = useState("");
+  const [relayHealth, setRelayHealth] = useState<RelayHealth>({});
+  const [online, setOnline] = useState(() => globalThis.navigator?.onLine !== false);
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine !== false);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+  const relayProblem = !session
+    ? undefined
+    : !online
+      ? "This browser is offline."
+      : relayHealth.error;
   const relayRuntimeRef = useRef<ReturnType<
     typeof createRelaySessionRuntime
   > | null>(null);
@@ -812,6 +864,10 @@ export default function App() {
     relayRuntimeRef.current = createRelaySessionRuntime({
       transaction,
       saveClips,
+      removedIds,
+      purge,
+      onHealthChange: (next) =>
+        setRelayHealth((prev) => ({ lastOk: next.lastOk ?? prev.lastOk, error: next.error })),
       notify,
       onSessionChange: setSession,
       onSyncingChange: sync,
@@ -820,6 +876,7 @@ export default function App() {
   }
 
   const connectRelay = useCallback((next: Session) => {
+    setRelayHealth({});
     relayRuntimeRef.current!.connect(next);
     setSessionGeneration(relayRuntimeRef.current!.getGeneration());
   }, []);
@@ -1121,7 +1178,7 @@ export default function App() {
       const mod = e.ctrlKey || e.metaKey;
       if (welcome || confirmRemove) return;
       if (
-        (mod && ["k", "f"].includes(e.key.toLowerCase())) ||
+        (mod && e.key.toLowerCase() === "k") ||
         (e.key === "/" && !editable(e.target))
       ) {
         e.preventDefault();
@@ -1244,7 +1301,12 @@ export default function App() {
         e.preventDefault();
         update(current, { pinned: !current.pinned });
       }
-      if (e.key === "Delete" || e.key === "Backspace") {
+      // Only from the clip list, never while another control has focus.
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        !e.repeat &&
+        (isCardHit || targetEl === document.body)
+      ) {
         e.preventDefault();
         remove(current);
       }
@@ -1262,14 +1324,18 @@ export default function App() {
     };
   }, []);
 
-  const status = syncing
-    ? "E2EE · syncing"
-    : session
-      ? "E2EE · relay"
-      : "Local E2EE";
-  const statusDetail = session
-    ? `End-to-end encrypted via ${session.base}. Keys stay in this browser tab.`
-    : "End-to-end encrypted locally in this browser. Connect a relay to sync with your Circle.";
+  const status = !session
+    ? "This browser"
+    : relayProblem
+      ? "Relay problem"
+      : syncing
+        ? "Checking relay"
+        : "Relay";
+  const statusDetail = !session
+    ? "Clips are kept in this browser only. UniSync desktop and phone apps cannot sync with this page yet."
+    : relayProblem
+      ? `${relayProblem} Retrying automatically.`
+      : `Connected to ${session.base}. Uploaded clips reach only browsers using the same ID and key.`;
 
   // CD-09: Responsive toolbar chips (2FA auto-hides when 0; More holds overflow)
   const primaryChips: Array<{ id: Filter; label: string; hideMd?: boolean }> = [
@@ -1341,13 +1407,12 @@ export default function App() {
 
           <div
             className="seg space-filter-seg"
-            role="tablist"
+            role="group"
             aria-label="Space filter"
           >
             <button
               type="button"
-              role="tab"
-              aria-selected={page === "history" && spaceFilter === "personal"}
+              aria-pressed={page === "history" && spaceFilter === "personal"}
               className={
                 page === "history" && spaceFilter === "personal" ? "on-em" : ""
               }
@@ -1363,8 +1428,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={page === "history" && spaceFilter === "work"}
+              aria-pressed={page === "history" && spaceFilter === "work"}
               className={
                 page === "history" && spaceFilter === "work" ? "on-work" : ""
               }
@@ -1385,8 +1449,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={page === "history" && spaceFilter === "all"}
+              aria-pressed={page === "history" && spaceFilter === "all"}
               className={
                 page === "history" && spaceFilter === "all" ? "on" : ""
               }
@@ -1538,7 +1601,6 @@ export default function App() {
                 type="button"
                 className={"fchip" + (overflowActive ? " on" : "")}
                 aria-expanded={moreFiltersOpen}
-                aria-haspopup="menu"
                 onClick={() => setMoreFiltersOpen((v) => !v)}
               >
                 <span>
@@ -1551,7 +1613,7 @@ export default function App() {
                 <ChevronDownIcon size={11} />
               </button>
               {moreFiltersOpen && (
-                <div className="dropdown-menu" role="menu">
+                <div className="dropdown-menu" role="group" aria-label="More filters">
                   {overflowChips.map((chip) => {
                     const isActive = filter === chip.id;
                     const ChipIcon =
@@ -1563,7 +1625,7 @@ export default function App() {
                     return (
                       <button
                         type="button"
-                        role="menuitem"
+                        aria-pressed={isActive}
                         key={chip.id}
                         className={"dropdown-item" + (isActive ? " on" : "")}
                         onClick={() => {
@@ -1602,13 +1664,30 @@ export default function App() {
                     <button
                       type="button"
                       className="btn sm"
-                      onClick={() => void reload()}
+                      onClick={() => {
+                        setRetried(true);
+                        void reload().catch((e) => setFailure(String(e)));
+                      }}
                     >
                       Retry
                     </button>
-                    <button
+                  </div>
+                  {retried && (
+                    <div className="vault-reset">
+                      <p>
+                        Resetting deletes every clip stored in this browser and
+                        cannot be undone. Type RESET to confirm.
+                      </p>
+                      <input
+                        aria-label="Type RESET to confirm"
+                        value={resetWord}
+                        onChange={(e) => setResetWord(e.target.value)}
+                        autoComplete="off"
+                      />
+                      <button
                       type="button"
                       className="btn sm rose"
+                      disabled={resetWord !== "RESET"}
                       onClick={() =>
                         void resetVault()
                           .then(({ clips }) => {
@@ -1616,14 +1695,15 @@ export default function App() {
                             setCorrupted(0);
                             setFailure("");
                             setReady(true);
-                            notify("Local encrypted vault reset.");
+                            notify("Local vault reset.");
                           })
                           .catch((e) => setFailure(String(e)))
                       }
                     >
                       Reset local vault
                     </button>
-                  </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1731,6 +1811,15 @@ export default function App() {
                           <BoltIcon size={13} active />
                           Capture now
                         </button>
+                        {!items.length && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => void add(sampleClips()).catch(() => {})}
+                          >
+                            Show examples
+                          </button>
+                        )}
                       </div>
                     </>
                   )}
@@ -1855,6 +1944,8 @@ export default function App() {
           {page === "relay" ? (
             <RelayPanel
               session={session}
+              problem={relayProblem}
+              lastOk={relayHealth.lastOk}
               syncing={syncing}
               onConnect={(next) => {
                 if (next) connectRelay(next);
@@ -1879,10 +1970,18 @@ export default function App() {
                   Browser workspace
                 </h2>
                 <p>
-                  {active.length} clips stored locally in encrypted browser
-                  storage ({spaceCounts.personal} Personal · {spaceCounts.work}{" "}
-                  Work).
+                  {active.length} clips stored in this browser (
+                  {spaceCounts.personal} Personal · {spaceCounts.work} Work).
+                  They are scrambled with a key kept in the same browser profile,
+                  so anyone who can use this profile can read them.
                 </p>
+                {persisted !== undefined && (
+                  <p className="muted">
+                    {persisted
+                      ? "The browser has agreed to keep this data when space runs low."
+                      : "The browser may delete this data when space runs low."}
+                  </p>
+                )}
                 <button
                   type="button"
                   className="btn"
@@ -1907,7 +2006,7 @@ export default function App() {
           />
           <LockIcon size={12} color="var(--us-ink-3)" />
           <span className="trunc">
-            Zero-knowledge E2EE · Keys stay in this browser
+            Kept in this browser · UniSync apps cannot sync with this page yet
           </span>
         </span>
         <span className="status-bar-hints hide-md mono">
@@ -1981,9 +2080,9 @@ export default function App() {
         <BrandPrismMark size={40} />
         <h1>Your private clipboard</h1>
         <p>
-          Clips and attachments stay encrypted in this browser. Organize clips
-          across Personal and Work Spaces, and connect a self-hosted relay when
-          you want to sync encrypted clips with your Circle.
+          Clips and attachments are kept in this browser. Organize clips across
+          Personal and Work Spaces. A self-hosted relay can pass clips between
+          browsers; UniSync desktop and phone apps cannot sync with this page yet.
         </p>
         <p>
           Select any clip to inspect rich previews, decode JWTs, convert colors,

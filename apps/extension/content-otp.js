@@ -41,6 +41,11 @@
   const RE_POSITIVE_OTP =
     /\b(?:otp|one[\s_-]?time(?:[\s_-]?(?:code|pass(?:code|word)|pin))?|verification[\s_-]?code|verify[\s_-]?code|security[\s_-]?code|2fa|two[\s_-]?factor|mfa|multi[\s_-]?factor|passcode|auth(?:entication)?[\s_-]?code|confirm(?:ation)?[\s_-]?code|login[\s_-]?code|sign[\s_-]?in[\s_-]?code|sms[\s_-]?code|email[\s_-]?code|totp|token[\s_-]?code|verification[\s_-]?pin|security[\s_-]?pin|access[\s_-]?code)\b/i;
 
+  // Wording that marks a row of single-character boxes as a code entry. A PIN or
+  // licence key row has none of it.
+  const RE_CODE_WORDING =
+    /\b(?:code\s(?:we\s)?(?:sent|texted|emailed)|\d[\s-]?digit\s(?:verification\s)?code)\b/i;
+
   const RE_PAYMENT_CONTEXT =
     /\b(?:cvv|cvc|csc|cc-csc|cc-number|credit[\s_-]?card|debit[\s_-]?card|card[\s_-]?number|cardholder|billing|expir(?:y|ation))\b/i;
 
@@ -99,33 +104,6 @@
     return host.replace(/^www\./, "");
   }
 
-  function domainMatchScore(pageHostname, domainHint, serviceName) {
-    const host = normalizeHostname(pageHostname);
-    if (!host) return 0;
-    const hint = normalizeHostname(domainHint);
-    if (hint) {
-      if (host === hint) return 300;
-      if (host.endsWith("." + hint) || hint.endsWith("." + host)) return 200;
-      const hintStem = hint.split(".")[0];
-      if (hintStem && hintStem.length >= 3 && host.split(".").includes(hintStem)) {
-        return 120;
-      }
-    }
-    if (serviceName) {
-      const svc = String(serviceName)
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, "");
-      if (svc.length >= 3) {
-        const hostCompact = host.replace(/[^a-z0-9.]/g, "");
-        if (hostCompact.split(".").some((part) => part === svc || part.includes(svc))) {
-          return 100;
-        }
-      }
-    }
-    return 0;
-  }
-
   function isDomainMuted(hostname, mutedDomains) {
     const host = normalizeHostname(hostname);
     if (!host || !Array.isArray(mutedDomains) || !mutedDomains.length) return false;
@@ -135,32 +113,29 @@
     });
   }
 
-  function rankOtpsForHostname(items, hostname, now = Date.now()) {
-    const scored = [];
-    for (const item of items || []) {
+  // The background's best code for this site that also fits the field.
+  function pickOtp(items, target, now = Date.now()) {
+    const fitting = (items || []).filter((item) => {
       const otp = item?.otp_info || item?.otpInfo;
-      if (!otp) continue;
-      const normalized = otp.normalized_code || otp.normalizedCode || normalizeOtpCode(otp.code);
-      if (!normalized) continue;
+      if (item?.site_match !== true || !otp) return false;
+      const code = otp.normalized_code || otp.normalizedCode || normalizeOtpCode(otp.code);
+      if (!code || (target?.kind === "grid" && code.length !== target.length)) return false;
       const exp = item.expires_at_ms ?? item.expiresAtMs;
-      if (typeof exp === "number" && Number.isFinite(exp) && exp > 0 && exp <= now) continue;
-      const score = domainMatchScore(
-        hostname,
-        otp.domain_hint || otp.domainHint,
-        otp.service_name || otp.serviceName,
-      );
-      const ts =
-        item.updated_ms ??
-        item.created_ms ??
-        item.updatedAt ??
-        item.createdAt ??
-        item.updated ??
-        item.created ??
-        0;
-      scored.push({ item, score, ts, conf: Number(otp.confidence) || 0 });
+      return !(typeof exp === "number" && exp > 0 && exp <= now);
+    });
+    return fitting[0] || null;
+  }
+
+  function surroundingText(container) {
+    const parts = [];
+    for (let depth = 0; depth < 3 && container; depth++) {
+      const tag = String(container.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML") break;
+      const text = String(container.textContent || "").trim();
+      if (text.length <= 400) parts.push(text);
+      container = container.parentElement;
     }
-    scored.sort((a, b) => b.score - a.score || b.ts - a.ts || b.conf - a.conf);
-    return scored.map((entry) => entry.item);
+    return parts.join(" ");
   }
 
   function getAttr(el, name) {
@@ -340,15 +315,6 @@
     return false;
   }
 
-  function isStrictSingleCharBox(input) {
-    const maxLenAttr = getAttr(input, "maxlength").trim();
-    if (maxLenAttr === "1" || input.maxLength === 1) return true;
-    const sizeAttr = getAttr(input, "size").trim();
-    if (sizeAttr === "1" || input.size === 1) return true;
-    const pattern = getAttr(input, "pattern").trim();
-    return /^\^?(?:\[0-9\]|\\d|\[0-9a-zA-Z\]|\[a-zA-Z0-9\])(?:\{1\})?\$?$/.test(pattern);
-  }
-
   function detectSplitOtpGrid(input) {
     if (!isSingleCharBox(input)) return null;
     if (isExcludedInput(input)) return null;
@@ -373,7 +339,6 @@
           (el) => isSingleCharBox(el) && !isExcludedInput(el),
         );
         if (allValid) {
-          const allStrict = visibleEditable.every(isStrictSingleCharBox);
           const containerMeta = splitIdentifierWords(
             [
               getAttr(container, "class"),
@@ -381,20 +346,16 @@
               getAttr(container, "aria-label"),
               getAttr(container, "data-testid"),
               ...visibleEditable.map((el) => collectInputMetadata(el)),
+              surroundingText(container),
             ].join(" "),
           );
           const hasExplicitOtp = visibleEditable.some((el) =>
             getAutocompleteTokens(el).includes("one-time-code"),
           );
-          const hasNumericMode = visibleEditable.every((el) => {
-            const mode = getAttr(el, "inputmode").trim().toLowerCase();
-            const t = getAttr(el, "type").trim().toLowerCase();
-            return mode === "numeric" || mode === "decimal" || t === "tel" || t === "number";
-          });
           if (RE_EXCLUDED_CARD_OR_SENSITIVE.test(containerMeta) && !hasExplicitOtp) {
             return null;
           }
-          if (allStrict || hasExplicitOtp || (hasNumericMode && RE_POSITIVE_OTP.test(containerMeta))) {
+          if (hasExplicitOtp || RE_POSITIVE_OTP.test(containerMeta) || RE_CODE_WORDING.test(containerMeta)) {
             return {
               kind: "grid",
               inputs: visibleEditable,
@@ -547,7 +508,9 @@
 
     if (target.kind === "grid") {
       const boxes = target.inputs;
-      const chars = Array.from(code).slice(0, boxes.length);
+      // Never truncate a code to fit, or leave boxes half filled.
+      if (Array.from(code).length !== boxes.length) return { filled: false, count: 0, value: "" };
+      const chars = Array.from(code);
       const win = boxes[0]?.ownerDocument?.defaultView || globalThis;
       for (let i = 0; i < chars.length; i++) {
         const box = boxes[i];
@@ -859,6 +822,7 @@
     let currentSettings = { enabled: true, burnAfterPaste: false, maskByDefault: false, mutedDomains: [] };
     let revealed = false;
     let countdownTimer = null;
+    let primaryButton = null;
 
     function destroyCountdown() {
       if (countdownTimer) {
@@ -877,6 +841,7 @@
       host = null;
       shadow = null;
       chipEl = null;
+      primaryButton = null;
     }
 
     function positionChip() {
@@ -988,6 +953,7 @@
       const pasteBtn = doc.createElement("button");
       pasteBtn.type = "button";
       pasteBtn.className = "paste-btn";
+      pasteBtn.title = "Press the down arrow in the code field to reach this button";
       const pastePrefix = doc.createElement("span");
       pastePrefix.textContent = "Paste ";
       const codeSpan = doc.createElement("span");
@@ -1036,12 +1002,15 @@
       closeBtn.addEventListener("click", hide);
 
       topRow.append(iconWrap, pasteBtn, countdownEl, closeBtn);
+      primaryButton = pasteBtn;
 
       const metaRow = doc.createElement("div");
       metaRow.className = "meta";
       const metaLabel = doc.createElement("span");
       metaLabel.className = "meta-label";
-      metaLabel.textContent = `${service}${originPart}`;
+      const site = info.domain_hint || info.domainHint || "";
+      const sitePart = site ? `Code for ${site} · ` : "";
+      metaLabel.textContent = `${sitePart}${service}${originPart}`;
       metaRow.appendChild(metaLabel);
 
       const actionsRow = doc.createElement("div");
@@ -1101,6 +1070,7 @@
       hide,
       positionChip,
       acceptOtp,
+      focusPrimary: () => primaryButton?.focus?.(),
       isVisible: () => Boolean(chipEl && host && host.parentNode),
       getCurrentTarget: () => currentTarget,
       getShadowRoot: () => shadow,
@@ -1146,8 +1116,16 @@
     };
   }
 
+  function isCrossOriginFrame(win) {
+    try {
+      return Boolean(win.top) && win.top !== win && win.top.location.origin !== win.location.origin;
+    } catch {
+      return true;
+    }
+  }
+
   function initContentOtp(doc = document, win = window, customBridge = null) {
-    if (!doc || !win) return null;
+    if (!doc || !win || isCrossOriginFrame(win)) return null;
     if (doc.contentType && !/html|xhtml/i.test(doc.contentType)) return null;
 
     const extensionApi = globalThis.browser ?? globalThis.chrome;
@@ -1186,12 +1164,12 @@
         chip.hide();
         return;
       }
-      const ranked = rankOtpsForHostname(resp?.items || [], hostname, Date.now());
-      if (!ranked.length) {
+      const otp = pickOtp(resp?.items, target, Date.now());
+      if (!otp) {
         chip.hide();
         return;
       }
-      chip.render(target, ranked[0], settings);
+      chip.render(target, otp, settings);
     }
 
     const onFocusIn = (e) => {
@@ -1230,17 +1208,15 @@
       if (!chip.isVisible()) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        const field = chip.getCurrentTarget()?.anchor;
+        const fromChip = e.target === chip.getHostElement();
         chip.hide();
+        if (fromChip) field?.focus?.();
         return;
       }
-      if (e.key === "Enter" && e.isTrusted && !e.isComposing) {
-        const curr = chip.getCurrentTarget();
-        const isOnTarget = curr && curr.inputs.includes(e.target);
-        const allEmpty = curr && curr.inputs.every((inp) => !String(inp.value || "").trim());
-        if (isOnTarget && allEmpty) {
-          e.preventDefault();
-          void chip.acceptOtp();
-        }
+      if (e.key === "ArrowDown" && chip.getCurrentTarget()?.inputs.includes(e.target)) {
+        e.preventDefault();
+        chip.focusPrimary();
       }
     };
     const onReposition = () => {
@@ -1280,9 +1256,8 @@
     maskOtpCode,
     formatCountdown,
     normalizeHostname,
-    domainMatchScore,
     isDomainMuted,
-    rankOtpsForHostname,
+    pickOtp,
     createChipController,
     initContentOtp,
   };
