@@ -127,6 +127,8 @@ final class ShareExtensionModel: ObservableObject {
 
     @Published private(set) var phase: Phase = .loading
     @Published private(set) var items: [SharedAttachmentItem] = []
+    /// Set when some attachments could not be read, so the person knows before sending the rest.
+    @Published private(set) var extractionNotice: String?
     @Published private(set) var snapshot: SharedRuntimeSnapshot?
     @Published var draft = MultiTeamShareState(undoSeconds: MultiTeamShareState.extensionUndoSeconds)
     @Published private(set) var teams: [ShareTeam] = []
@@ -196,7 +198,8 @@ final class ShareExtensionModel: ObservableObject {
                 stagingFilesDirectory: stagingDir
             )
             try Task.checkCancellation()
-            items = extracted
+            items = extracted.items
+            extractionNotice = extracted.notice
             phase = .ready
         } catch {
             cleanupGuard.discardNow()
@@ -219,7 +222,9 @@ final class ShareExtensionModel: ObservableObject {
             try Task.checkCancellation()
             try await Task.detached(priority: .userInitiated) {
                 let bridge = UniSyncIOSBridge.shared
-                _ = bridge.registerSharedKeychainVault()
+                guard bridge.registerSharedKeychainVault() else {
+                    throw SharedBridgeError(message: "UniSync can’t reach the Keychain. Unlock your iPhone and try again.")
+                }
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profile), !receipt.referencesRebased {
                     throw SharedBridgeError(message: "Open UniSync to finish updating your shared profile.")
                 }
@@ -422,7 +427,9 @@ final class ShareExtensionModel: ObservableObject {
 
             do {
                 try Task.checkCancellation()
-                _ = bridge.registerSharedKeychainVault()
+                guard bridge.registerSharedKeychainVault() else {
+                    throw SharedBridgeError(message: "The Keychain is unavailable.")
+                }
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profileDir),
                    !receipt.referencesRebased {
                     let rebaseResponse = bridge.rebaseClipboardPaths(
@@ -521,7 +528,8 @@ final class ShareExtensionModel: ObservableObject {
         _ = bridge.refreshConnectivity()
 
         let remotePeerIDs = Set(remotePeers.map(\.device_id))
-        var peerNamesByID: [String: String] = Dictionary(uniqueKeysWithValues: remotePeers.map { ($0.device_id, $0.device_name) })
+        var peerNamesByID: [String: String] = Dictionary(
+            remotePeers.map { ($0.device_id, $0.device_name) }, uniquingKeysWith: { _, latest in latest })
         var acknowledgedDeviceIDs: Set<String> = []
 
         // Poll durable replica ACKs for EVERY newly captured item ID before claiming delivery.
@@ -715,6 +723,9 @@ private struct ShareExtensionRootView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(model.items) { item in
                         ShareAttachmentRow(item: item, thumbnail: model.thumbnailImage(for: item))
+                    }
+                    if let notice = model.extractionNotice {
+                        Label(notice, systemImage: "exclamationmark.triangle")
                     }
                     ShareDestinationFields(draft: $model.draft, peers: model.availablePeers,
                                            teams: model.teams, teamStatus: model.teamStatus,
