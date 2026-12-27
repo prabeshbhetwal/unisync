@@ -45,12 +45,12 @@ export function useAppearance() {
         localStorage.getItem("unisync.appearance") || "{}",
       );
       return {
-        // Default to Obsidian Chrome Dark per design/tokens.json v5.1
-        theme: themes.includes(value.theme) ? value.theme : "dark",
+        // Follow the operating system until a theme is chosen.
+        theme: themes.includes(value.theme) ? value.theme : "system",
         accent: accents.includes(value.accent) ? value.accent : "indigo",
       };
     } catch {
-      return { theme: "dark", accent: "indigo" };
+      return { theme: "system", accent: "indigo" };
     }
   });
   const mounted = useRef(false);

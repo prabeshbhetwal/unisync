@@ -37,7 +37,7 @@ async function openMailbox(page: Page, relay: Awaited<ReturnType<typeof startRel
   await button(page, "Test health").click();
   await expect(page.getByText(/Healthy · unisync-relay/)).toBeVisible();
   await page.getByLabel("Access token").fill(relay.token);
-  await page.getByLabel("Circle ID").fill(tag);
+  await page.getByLabel("Mailbox ID").fill(tag);
   await page.getByLabel("Encryption key").fill(secret);
   // React can render the enabled button before the initial sync effect runs.
   // Wait for that read separately from the one-item connection probe.
@@ -84,8 +84,8 @@ test("manual errors, retry after failed vault write, and persisted clip actions"
     await send(peer, otp);
     await send(peer, file);
     await receive.click();
-    await expect(page.getByText("Synced · seq 3")).toBeVisible();
-    await page.getByRole("tab", { name: /^All/ }).click();
+    await expect(page.getByText("Received up to item 3")).toBeVisible();
+    await page.getByRole("group", { name: "Space filter" }).getByRole("button", { name: /^All/ }).click();
     const row = page.locator("#clip-" + text.id);
     await row.getByRole("button", { name: "Expand inline preview" }).click();
     const action = (name: string) => row.getByRole("button", { name, exact: true });
@@ -135,7 +135,7 @@ test("background cursor advances do not extend the idle deadline", async ({ page
     await page.clock.fastForward("10:00");
     await send(peer, clip("synthetic background item"));
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
-    await expect(page.getByText("Synced · seq 1")).toBeVisible();
+    await expect(page.getByText("Received up to item 1")).toBeVisible();
     await page.clock.fastForward("05:01");
     await expect(button(page, "Connect")).toBeVisible();
     await expect(page.getByText("Connected to your Circle mailbox.")).toHaveCount(0);
@@ -185,7 +185,7 @@ test("an unfocused tab receives a burst under simulated hidden visibility and re
     const json = clip('{"name":"test","count":42}');
     const others = Array.from({ length: 10 }, (_, i) => clip("Hidden browser clip " + i));
     await Promise.all([json, ...others].map((item) => send(peer, item)));
-    await expect(page.getByText("Synced · seq 11")).toHaveCount(1, { timeout: 30_000 });
+    await expect(page.getByText("Received up to item 11")).toHaveCount(1, { timeout: 30_000 });
     expect(await page.evaluate(() => document.visibilityState)).toBe("hidden");
     expect(await page.evaluate(() => document.hasFocus())).toBe(false);
     await page.evaluate(() => {
@@ -193,7 +193,7 @@ test("an unfocused tab receives a burst under simulated hidden visibility and re
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await page.bringToFront();
-    await page.getByRole("tab", { name: /^All/ }).click();
+    await page.getByRole("group", { name: "Space filter" }).getByRole("button", { name: /^All/ }).click();
     for (const item of [json, ...others]) {
       await expect(page.locator("#clip-" + item.id)).toHaveCount(1);
     }
