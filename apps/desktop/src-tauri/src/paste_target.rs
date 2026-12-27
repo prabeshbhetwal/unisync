@@ -60,6 +60,7 @@ pub(super) fn select(
     match source {
         Some(overlay_windows::MAIN_WINDOW_LABEL) => main_target(),
         Some(overlay_windows::QUICK_OVERLAY_LABEL) => state.overlays.paste_target(),
+        Some(overlay_windows::AMBIENT_HUD_LABEL) => capture_external(),
         Some(overlay_windows::SHELF_POPOVER_LABEL) => {
             state.overlays.paste_target().or_else(main_target)
         }

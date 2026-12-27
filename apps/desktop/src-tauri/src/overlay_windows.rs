@@ -1057,14 +1057,13 @@ pub fn open_quick_overlay(
         payload.privacy_veil = Some(true);
         return Ok(payload);
     }
-    if let Some(target) = crate::paste_target::capture_external() {
-        *lock_unpoisoned(&runtime.paste_target) = Some(target);
-    }
+    let paste_target = crate::paste_target::capture_external();
+    *lock_unpoisoned(&runtime.paste_target) = paste_target;
     let summon = capture_platform_summon(app);
     *lock_unpoisoned(&runtime.summon_anchor) = Some((summon.anchor, summon.override_work_area));
-    if let Some(captured_target) = summon.target {
-        runtime.set_last_target(captured_target);
-    }
+    let mut captured_target = summon.target.unwrap_or_default();
+    captured_target.can_auto_paste &= paste_target.is_some();
+    runtime.set_last_target(captured_target);
     let target = runtime.last_target();
 
     if payload.target_app_name.is_none() {

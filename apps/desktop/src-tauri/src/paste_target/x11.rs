@@ -1,5 +1,9 @@
 use super::COPY_ONLY;
-use std::{error::Error, thread, time::Duration};
+use std::{
+    error::Error,
+    thread,
+    time::{Duration, Instant},
+};
 use unisync_platform_linux::{get_x11_active_window, restore_x11_active_window};
 use x11rb::{
     connection::{Connection, RequestConnection},
@@ -37,6 +41,37 @@ fn send_paste(target: Window) -> Result<(), Box<dyn Error>> {
         .intern_atom(true, b"_NET_ACTIVE_WINDOW")?
         .reply()?
         .atom;
+    let modifier_mask = KeyButMask::SHIFT
+        | KeyButMask::CONTROL
+        | KeyButMask::MOD1
+        | KeyButMask::MOD3
+        | KeyButMask::MOD4
+        | KeyButMask::MOD5;
+    let modifiers_down = || -> Result<bool, Box<dyn Error>> {
+        let pressed = connection.query_pointer(root)?.reply()?.mask;
+        Ok(u16::from(pressed & modifier_mask) != 0)
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while modifiers_down()? {
+        if Instant::now() >= deadline {
+            return Err("X11 paste shortcut modifiers are held".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // The server processes the focus check and the synthetic key sequence with other
+    // clients paused. Dropping this connection also releases the grab on any error.
+    connection.grab_server()?.check()?;
+    let active = connection
+        .get_property(false, root, active_window, AtomEnum::WINDOW, 0, 1)?
+        .reply()?;
+    if active.value32().and_then(|mut windows| windows.next()) != Some(target)
+        || modifiers_down()?
+        || !has_input_focus(&connection, target, root)?
+    {
+        return Err("X11 paste target is not ready for keyboard input".into());
+    }
+
     let first_keycode = setup.min_keycode;
     let keycode_count = setup.max_keycode - first_keycode + 1;
     let mapping = connection
@@ -55,25 +90,6 @@ fn send_paste(target: Window) -> Result<(), Box<dyn Error>> {
     };
     let (control, v) = (keycode(LEFT_CONTROL)?, keycode(LOWERCASE_V)?);
 
-    // The server processes the focus check and the synthetic key sequence with other
-    // clients paused. Dropping this connection also releases the grab on any error.
-    connection.grab_server()?.check()?;
-    let active = connection
-        .get_property(false, root, active_window, AtomEnum::WINDOW, 0, 1)?
-        .reply()?;
-    let modifiers = connection.query_pointer(root)?.reply()?.mask;
-    let held = KeyButMask::SHIFT
-        | KeyButMask::CONTROL
-        | KeyButMask::MOD1
-        | KeyButMask::MOD3
-        | KeyButMask::MOD4
-        | KeyButMask::MOD5;
-    if active.value32().and_then(|mut windows| windows.next()) != Some(target)
-        || u16::from(modifiers & held) != 0
-        || !has_input_focus(&connection, target, root)?
-    {
-        return Err("X11 paste target is not ready for keyboard input".into());
-    }
     for (event, code) in [
         (KEY_PRESS_EVENT, control),
         (KEY_PRESS_EVENT, v),
