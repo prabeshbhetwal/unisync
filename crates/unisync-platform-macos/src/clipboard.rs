@@ -435,6 +435,8 @@ enum LazyFileStatus {
 
 static LAZY_FILE_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<LazyFileEntry>>>> = OnceLock::new();
 
+static NEXT_LAZY_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 fn lazy_registry() -> &'static Mutex<HashMap<u64, Arc<LazyFileEntry>>> {
     LAZY_FILE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }

@@ -16,7 +16,8 @@ use unisync_platform_macos::{
     get_cursor_screen_pos, is_accessibility_trusted, make_window_non_activating, probe_pasteboard,
     read_pasteboard_snapshot, recognize_text_from_image_bytes, register_lazy_remote_files,
     render_text_png, resolve_paste_keycode, set_autostart_in_dir, write_image_with_origin,
-    write_otp_to_pasteboard, write_text_with_origin, write_text_with_origin_and_url,
+    write_otp_to_pasteboard, write_record_to_pasteboard_with_staging, write_text_with_origin,
+    write_text_with_origin_and_url,
     KeychainSecretVault, MacosClipboardService, PasteboardBackupGuard, PlatformError,
     AUTO_GENERATED_PASTEBOARD_TYPE, LAUNCH_AGENT_LABEL, TRANSIENT_PASTEBOARD_TYPE,
     UNISYNC_ORIGIN_PASTEBOARD_TYPE,
@@ -245,14 +246,7 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
         "probe must NOT trigger lazy remote blob download"
     );
 
-    let staged_path = staging_dir
-        .path()
-        .join(remote_rec.id.to_string())
-        .join("quarterly-report.txt");
-    assert!(
-        !staged_path.exists(),
-        "probe must NOT stage remote file prior to fulfillment"
-    );
+    assert!(std::fs::read_dir(staging_dir.path()).unwrap().next().is_none());
 
     // Trigger Swift NSPasteboardItemDataProvider -> Rust callback -> QUIC pull -> BLAKE3 verify -> staging!
     let file_url = fulfill_lazy_file_token(reg.tokens[0]).await
@@ -261,6 +255,9 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
         file_url.starts_with("file://"),
         "expected file:// URL, got {file_url}"
     );
+    let staged_path = url::Url::parse(&file_url).unwrap().to_file_path().unwrap();
+    assert!(staged_path.starts_with(staging_dir.path()));
+    assert_eq!(staged_path.file_name().unwrap(), "quarterly-report.txt");
 
     assert!(
         staged_path.exists(),
@@ -274,6 +271,16 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
         blob_hash,
         "staged file BLAKE3 digest must match announced blob hash"
     );
+    write_record_to_pasteboard_with_staging(
+        &receiver,
+        &remote_rec,
+        staging_dir.path().to_path_buf(),
+    )
+    .await
+    .expect("write a cached file from History");
+    let snapshot = read_pasteboard_snapshot().expect("read file offer on the first request");
+    assert_eq!(snapshot.file_paths.len(), 1);
+    assert_eq!(std::fs::read(&snapshot.file_paths[0]).unwrap(), payload);
 
     sender.shutdown();
     receiver.shutdown();
@@ -510,10 +517,9 @@ async fn lazy_remote_folder_bundle_preserves_hierarchy_and_empty_dirs() {
     let url2 = t2.await.unwrap().expect("fulfill folder 2");
     assert_eq!(url1, url2);
 
-    let staged_folder = staging_dir
-        .path()
-        .join(remote_rec.id.to_string())
-        .join("DesignAssets");
+    let staged_folder = url::Url::parse(&url1).unwrap().to_file_path().unwrap();
+    assert!(staged_folder.starts_with(staging_dir.path()));
+    assert_eq!(staged_folder.file_name().unwrap(), "DesignAssets");
     assert!(staged_folder.is_dir(), "folder root must be staged as directory");
     assert!(
         staged_folder.join("nested/empty").is_dir(),
@@ -628,6 +634,30 @@ async fn clipboard_service_applies_remote_paste_without_echo_loop() {
         echo.is_err(),
         "com.unisync.origin must prevent any echo loop back to sender"
     );
+
+    let file_path = sender_dir.path().join("first-remote-paste.txt");
+    let payload = b"First remote file paste";
+    std::fs::write(&file_path, payload).unwrap();
+    sender
+        .capture_local_files(vec![file_path], &ClipboardProbe::default())
+        .await
+        .expect("capture a small file on the sender")
+        .expect("new file clip");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if probe_pasteboard().is_ok_and(|snapshot| {
+                snapshot.probe.advertised_formats.iter().any(|f| f == "public.file-url")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("remote file offer should be published");
+    let snapshot = read_pasteboard_snapshot().expect("read the first remote file offer");
+    assert_eq!(snapshot.file_paths.len(), 1);
+    assert_eq!(std::fs::read(&snapshot.file_paths[0]).unwrap(), payload);
 
     service.stop().await;
     sender.shutdown();
