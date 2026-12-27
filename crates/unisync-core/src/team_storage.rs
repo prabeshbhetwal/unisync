@@ -2549,6 +2549,16 @@ impl Storage {
         team_circle_id: TeamCircleId,
         limit: u32,
     ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.list_recent_team_dispatches_in(team_circle_id, None, limit)
+    }
+
+    /// Newest dispatches of a circle, filtered by direction before the limit applies.
+    pub fn list_recent_team_dispatches_in(
+        &self,
+        team_circle_id: TeamCircleId,
+        direction: Option<TeamDispatchDirection>,
+        limit: u32,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
         let cap = if limit == 0 { 50 } else { limit.min(500) } as i64;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -2558,9 +2568,48 @@ impl Storage {
                         status, note, total_items, accepted_items, total_bytes, transferred_bytes,
                         aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
                  FROM team_dispatches
-                 WHERE team_circle_id = ?1
+                 WHERE team_circle_id = ?1 AND (?3 IS NULL OR direction = ?3)
                  ORDER BY created_at_ms DESC
                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    team_circle_id.to_hex(),
+                    cap,
+                    direction.map(TeamDispatchDirection::as_str)
+                ],
+                row_to_team_dispatch,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Every device row of the newest `batches` outgoing batches, so no batch is cut in half.
+    pub fn list_recent_outgoing_dispatch_batches(
+        &self,
+        team_circle_id: TeamCircleId,
+        batches: u32,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        let cap = batches.clamp(1, 500) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE team_circle_id = ?1 AND direction = 'outgoing' AND batch_id IN (
+                     SELECT batch_id FROM team_dispatches
+                     WHERE team_circle_id = ?1 AND direction = 'outgoing' AND batch_id IS NOT NULL
+                     GROUP BY batch_id
+                     ORDER BY MAX(created_at_ms) DESC
+                     LIMIT ?2)
+                 ORDER BY created_at_ms DESC",
             )?;
             let rows = stmt.query_map(
                 params![team_circle_id.to_hex(), cap],

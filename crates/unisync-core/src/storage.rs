@@ -2693,6 +2693,46 @@ impl Storage {
         Ok(out)
     }
 
+    /// Per-device `(device, matching items, matching pinned items)` for `filter`, counted by
+    /// SQLite without loading any record. `None` when the filter includes a Smart Lens that
+    /// can only be evaluated record by record. Limit, offset and ordering are ignored.
+    pub fn search_device_counts(
+        &self,
+        filter: &ShelfSearchFilter,
+    ) -> Result<Option<Vec<(DeviceId, usize, usize)>>, StorageError> {
+        let base = build_search_base_clause(filter, now_unix_ms() as i64);
+        if base.post_filter_lens.is_some() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT p.origin_device_id, COUNT(*), SUM(p.is_pinned) FROM paste_items p {}WHERE {} GROUP BY p.origin_device_id",
+            base.joins,
+            base.conditions.join(" AND ")
+        );
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(&sql)?;
+        let refs: Vec<(&str, &dyn rusqlite::ToSql)> = base
+            .bindings
+            .iter()
+            .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
+            .collect();
+        let rows = stmt.query_map(refs.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (device, total, pinned) = row?;
+            let device =
+                DeviceId::from_hex(&device).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+            out.push((device, total.max(0) as usize, pinned.max(0) as usize));
+        }
+        Ok(Some(out))
+    }
+
     /// Keyset-paginated clipboard history query returning a deterministic [`HistoryPage`]
     /// (`items`, `next_cursor`, `has_more`, and optional `total_count`).
     ///
@@ -6483,6 +6523,25 @@ mod tests {
         assert_eq!(work_activity.len(), 1);
         assert_eq!(work_activity[0].device_id, dev_b);
         assert_eq!(work_activity[0].total_clips, 1);
+
+        // SQL-only filtered counts agree with what the same filter returns.
+        let pinned_only = ShelfSearchFilter {
+            pinned_only: true,
+            ..Default::default()
+        };
+        for filter in [ShelfSearchFilter::default(), pinned_only] {
+            let listed = storage.search_items_page(&filter, None, true).unwrap();
+            let counted = storage.search_device_counts(&filter).unwrap().unwrap();
+            assert_eq!(
+                Some(counted.iter().map(|row| row.1).sum::<usize>()),
+                listed.total_count
+            );
+        }
+        let notes = ShelfSearchFilter {
+            smart_lens: Some(SmartLens::Notes),
+            ..Default::default()
+        };
+        assert!(storage.search_device_counts(&notes).unwrap().is_none());
 
         // 4. Zero-CBOR search_device_hit_counts
         let hits = storage
