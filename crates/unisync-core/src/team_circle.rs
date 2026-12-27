@@ -2901,4 +2901,22 @@ mod tests {
         assert!(team.apply_key_grant(other).is_err());
         team.apply_key_grant(grant).unwrap();
     }
+
+    #[test]
+    fn a_full_history_still_allows_removals() {
+        let [host, member] = ["H", "M"].map(Person::new);
+        let mut team = team_of(&host);
+        member.join(&mut team, &host, TeamRole::Member, 1001);
+        let routine = team.snapshot().latest_epoch.clone();
+        let removal = team.revoke_user(&host.1, member.0.user_id(), "gone", 1002).unwrap().epoch;
+        let filled = |limit: u64| {
+            let each = encoded_len(&routine).unwrap();
+            vec![routine.clone(); (limit / each) as usize]
+        };
+        let routine_full = filled(ROUTINE_TEAM_HISTORY_BYTES);
+        assert!(matches!(ensure_history_fits(&routine_full, std::slice::from_ref(&routine)),
+            Err(TeamCircleError::HistoryFull)));
+        ensure_history_fits(&routine_full, std::slice::from_ref(&removal)).unwrap();
+        assert!(ensure_history_fits(&filled(MAX_TEAM_HISTORY_BYTES), &[removal.clone(), removal]).is_err());
+    }
 }

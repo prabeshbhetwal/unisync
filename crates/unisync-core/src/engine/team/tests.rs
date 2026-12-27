@@ -335,3 +335,35 @@ async fn a_cancelled_offer_disappears_from_a_device_that_was_offline() {
     guest.shutdown();
     host.shutdown();
 }
+
+#[tokio::test]
+async fn one_device_cannot_pile_up_offers_and_none_is_lost() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let clip = copy_text(&host, "Agenda").await;
+    for _ in 0..MAX_PENDING_OFFERS_PER_DEVICE {
+        host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+    }
+    until("the offers arrive", || {
+        guest.list_pending_team_offers().len() == MAX_PENDING_OFFERS_PER_DEVICE
+    }).await;
+    let extra = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap()
+        .device_receipts[0].dispatch_id;
+    let waiting = || guest.list_pending_team_offers().iter().any(|o| o.dispatch_id == extra);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting());
+
+    // Answering one makes room, and the sender tries again.
+    let first = guest.list_pending_team_offers()[0].dispatch_id;
+    guest.respond_team_offer(first, TeamOfferAction::Decline, None, false).await.unwrap();
+    for _ in 0..20 {
+        host.flush_queued_team_dispatches_for(guest.device_id(), tid).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if waiting() {
+            break;
+        }
+    }
+    assert!(waiting());
+    guest.shutdown();
+    host.shutdown();
+}
