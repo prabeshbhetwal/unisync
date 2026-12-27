@@ -1017,9 +1017,9 @@ mod tests {
         assert!(validate_single_hotkey("Ctrl+Shift", TargetPlatform::Windows).is_err());
         assert!(validate_single_hotkey("Ctrl+V+Shift", TargetPlatform::Windows).is_err());
 
-        // Exact and alias/order-permuted duplicate detection
+        // Duplicate detection against the current Windows Quick Shelf default.
         let mut dup = HotkeyPrefs::default_for_platform(TargetPlatform::Windows);
-        dup.copied_stack = "Shift+Alt+s".to_string(); // same as the default Quick Shelf shortcut
+        dup.copied_stack = dup.quick_shelf.clone();
         let err = validate_hotkey_prefs_for_platform(&dup, TargetPlatform::Windows)
             .expect_err("duplicate shortcut must fail");
         assert!(err.contains("Duplicate"));
