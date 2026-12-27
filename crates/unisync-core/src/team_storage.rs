@@ -199,7 +199,8 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
         -- an older peer to implement the new recovery exchange.
         CREATE TABLE IF NOT EXISTS team_pending_receipts (
             dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
-            aggregate_blake3 BLOB NOT NULL CHECK(length(aggregate_blake3) = 32)
+            aggregate_blake3 BLOB NOT NULL CHECK(length(aggregate_blake3) = 32),
+            verified_at_ms INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS team_dispatch_closures (
@@ -255,6 +256,12 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
         "#,
     )?;
 
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_pending_receipts') WHERE name='verified_at_ms')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE team_pending_receipts ADD COLUMN verified_at_ms INTEGER", [])?;
+    }
     // Both scheduling fields can be absent on an existing database.
     let cols = conn.prepare("PRAGMA table_info(team_dispatches)")?
         .query_map([], |row| row.get::<_, String>(1))?
@@ -1794,18 +1801,21 @@ impl Storage {
         })
     }
 
+    // Only pre-deadline evidence can enter this journal. Its presence
+    // permits local accounting after expiry, never a new grant or transfer.
     pub(crate) fn remember_team_receipt(
-        &self, id: DispatchId, aggregate: &[u8; 32],
+        &self, id: DispatchId, aggregate: &[u8; 32], verified_at_ms: u64,
     ) -> Result<bool, StorageError> {
         self.with_conn(|db| {
             Ok(db.execute(
-                "INSERT INTO team_pending_receipts(dispatch_id,aggregate_blake3)
-                 SELECT dispatch_id,?2 FROM team_dispatches WHERE dispatch_id=?1
+                "INSERT INTO team_pending_receipts(dispatch_id,aggregate_blake3,verified_at_ms)
+                 SELECT dispatch_id,?2,?3 FROM team_dispatches WHERE dispatch_id=?1
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)
                    AND direction='outgoing' AND accepted_items > 0
                    AND status IN ('streaming','queued_offline','awaiting_consent')
                  ON CONFLICT(dispatch_id) DO UPDATE SET aggregate_blake3=excluded.aggregate_blake3
                  WHERE team_pending_receipts.aggregate_blake3=excluded.aggregate_blake3",
-                params![id.0.to_string(), aggregate.as_slice()],
+                params![id.0.to_string(), aggregate.as_slice(), verified_at_ms as i64],
             )? == 1)
         })
     }
@@ -1874,7 +1884,8 @@ impl Storage {
                 "UPDATE team_dispatches SET status='queued_offline'
                  WHERE direction='outgoing' AND sender_device_id=?1
                    AND status IN ('awaiting_consent','streaming')
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2
+                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
                    AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
                 params![sender.to_hex(), now as i64],
             )?;
@@ -1896,7 +1907,8 @@ impl Storage {
                     JOIN team_dispatch_consents c USING(dispatch_id)
                     WHERE d.direction='outgoing' AND d.sender_device_id=?1
                       AND d.status IN ('awaiting_consent','streaming')
-                      AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?2)
+                      AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?2
+                           OR d.dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
                       AND d.dispatch_id NOT IN (SELECT value FROM json_each(?3))
                     ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64
                  )",
@@ -2021,6 +2033,7 @@ impl Storage {
                      END
                  WHERE dispatch_id = ?1
                    AND status IN ('offering', 'queued_offline', 'awaiting_consent', 'streaming')
+                   AND (?2 != 'expired' OR dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts))
                    AND (?2 NOT IN ('queued_offline', 'awaiting_consent')
                         OR status IN ('offering', 'queued_offline'))",
                 params![
@@ -2242,7 +2255,13 @@ impl Storage {
                      aggregate_blake3 = ?4,
                      error_reason = NULL,
                      updated_at_ms = ?5
-                 WHERE dispatch_id = ?1 AND status = 'streaming'",
+                 WHERE dispatch_id = ?1 AND (
+                    status = 'streaming' OR (
+                        direction='outgoing' AND status IN ('queued_offline','awaiting_consent')
+                        AND EXISTS (SELECT 1 FROM team_pending_receipts
+                                    WHERE dispatch_id=?1 AND aggregate_blake3=?4)
+                    )
+                 )",
                 params![
                     dispatch_id.0.to_string(),
                     verified_items.len() as i64,
@@ -2314,9 +2333,9 @@ impl Storage {
                    AND status IN ('queued_offline', 'offering')
                    AND recipient_device_id = ?1
                    AND (?3 IS NULL OR team_circle_id = ?3)
-                   AND (probe_after_ms IS NULL OR probe_after_ms <= ?2 OR updated_at_ms > ?2
-                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                   AND (dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts)
+                        OR ((expires_at_ms IS NULL OR expires_at_ms > ?2)
+                            AND (probe_after_ms IS NULL OR probe_after_ms <= ?2 OR updated_at_ms > ?2)))
                  ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC LIMIT CASE WHEN ?3 IS NULL THEN -1 ELSE 64 END",
             )?;
             let rows = stmt.query_map(
@@ -2345,9 +2364,9 @@ impl Storage {
                  FROM team_dispatches
                  WHERE direction = 'outgoing'
                    AND status IN ('queued_offline', 'offering')
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
-                   AND (probe_after_ms IS NULL OR probe_after_ms <= ?1 OR updated_at_ms > ?1
-                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
+                   AND (dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts)
+                        OR ((expires_at_ms IS NULL OR expires_at_ms > ?1)
+                            AND (probe_after_ms IS NULL OR probe_after_ms <= ?1 OR updated_at_ms > ?1)))
                  ORDER BY ROW_NUMBER() OVER (PARTITION BY recipient_device_id
                               ORDER BY last_attempt_ms, created_at_ms, dispatch_id),
                           last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
@@ -2398,6 +2417,7 @@ impl Storage {
         })
     }
 
+    /// Includes local-only receipt recovery after the dispatch deadline.
     /// Lists all unexpired outgoing dispatches in pre-streaming states (`offering`,
     /// `queued_offline`, `awaiting_consent`) for sender-side restart recovery.
     pub fn list_recoverable_outgoing_dispatches(
@@ -2414,7 +2434,8 @@ impl Storage {
                  FROM team_dispatches
                  WHERE direction = 'outgoing'
                    AND status IN ('offering', 'queued_offline', 'awaiting_consent')
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1
+                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
                  ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC",
             )?;
             let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
@@ -3037,7 +3058,8 @@ impl Storage {
                  SET status = 'expired', updated_at_ms = ?1
                  WHERE status IN ('queued_offline', 'offering', 'awaiting_consent', 'streaming')
                    AND (
-                       (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1)
+                       (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
+                        AND dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts))
                        OR team_circle_id IN (
                            SELECT team_circle_id FROM team_circles WHERE status != 'active'
                        )
