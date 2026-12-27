@@ -2613,13 +2613,15 @@ mod tests {
         member.join(&mut team, &host, TeamRole::Member, 1001);
         let routine = team.snapshot().latest_epoch.clone();
         let removal = team.revoke_user(&host.1, member.0.user_id(), "gone", 1002).unwrap().epoch;
-        let filled = |limit: u64| {
-            let each = encoded_len(&routine).unwrap();
-            vec![routine.clone(); (limit / each) as usize]
+        // As many copies as fit, so that one more of the same is too many.
+        let filled = |epoch: &TeamEpoch, limit: u64| {
+            vec![epoch.clone(); (limit / encoded_len(epoch).unwrap()) as usize]
         };
-        let routine_full = filled(ROUTINE_TEAM_HISTORY_BYTES);
+        let routine_full = filled(&routine, ROUTINE_TEAM_HISTORY_BYTES);
         assert!(matches!(ensure_history_fits(&routine_full, &routine), Err(TeamCircleError::HistoryFull)));
         ensure_history_fits(&routine_full, &removal).unwrap();
-        assert!(ensure_history_fits(&filled(MAX_TEAM_HISTORY_BYTES), &removal).is_err());
+        let full = filled(&removal, MAX_TEAM_HISTORY_BYTES);
+        assert!(matches!(ensure_history_fits(&full, &removal), Err(TeamCircleError::HistoryFull)));
+        ensure_history_fits(&full[1..], &removal).unwrap();
     }
 }
