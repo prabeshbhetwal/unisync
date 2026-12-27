@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Keep cleared verification codes out of the browser extension after it restarts and retry a second desktop connection when the preferred one is unavailable.
 - Make Web Companion receives more reliable during uploads and keep the inactivity lock in effect when a delayed relay response arrives.
 - Preserve mobile clipboard updates when incoming items arrive faster than the app can process them.
+- On Android, receive Team offers while UniSync runs in the background and open them directly from the notification. Keep verification-code alerts separate when they show the same digits.
 
 ## [0.12.1] - 2026-12-21
 
