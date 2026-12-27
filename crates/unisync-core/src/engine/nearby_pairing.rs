@@ -23,8 +23,8 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use unisync_protocol::{
-    is_valid_wire_device_name, NearbyPairingChallenge, NearbyPairingDevice, NearbyPairingHello,
-    NearbyPairingMessage, PairingMode, PlatformKind, MAX_FRAME_SIZE,
+    is_valid_wire_device_name, EndpointAddr, NearbyPairingChallenge, NearbyPairingDevice,
+    NearbyPairingHello, NearbyPairingMessage, PairingMode, PlatformKind, MAX_FRAME_SIZE,
 };
 use uuid::Uuid;
 
@@ -32,6 +32,12 @@ pub(super) const APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const LAN_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const LAN_DIAL_STAGGER: Duration = Duration::from_millis(150);
+/// How long a request keeps starting dials. Discovery reports a device one network adapter at a
+/// time, so the first address can be one that this device cannot use.
+const LAN_DIAL_WINDOW: Duration = Duration::from_secs(5);
+const LAN_DIAL_RETRY: Duration = Duration::from_secs(1);
+const LAN_DIAL_POLL: Duration = Duration::from_millis(200);
+const MAX_LAN_DIALS: usize = 12;
 const PEER_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PEER_MAX_ATTEMPTS_PER_WINDOW: u32 = 3;
 const PEER_COOLDOWN_DURATION: Duration = Duration::from_secs(30);
@@ -615,52 +621,44 @@ impl UniSyncEngine {
         }
     }
 
+    /// Dials every current LAN address of `peer`, including ones discovered while this runs, until
+    /// one answers as that device or [`LAN_DIAL_WINDOW`] has passed.
     async fn dial_nearby(
         self: &Arc<Self>,
         peer: &super::DiscoveredPeer,
     ) -> Result<(SocketAddr, quinn::Connection), EngineError> {
-        let bound = self.local_quic_addr();
         let expected = peer.device_id;
-        let endpoints = peer.endpoints.iter().filter_map(|endpoint| {
-            let addr = SocketAddr::new(endpoint.ip.parse().ok()?, endpoint.port);
-            (self.dialable(&addr) && on_lan(addr.ip(), None, bound)).then_some(addr)
-        });
+        let deadline = Instant::now() + LAN_DIAL_WINDOW;
         // A stale Wi-Fi or Ethernet route should not delay a usable address on the other interface.
         // Only the winning connection opens the request stream and prompts the receiver.
         let mut attempts = JoinSet::new();
-        for (index, address) in endpoints.take(12).enumerate() {
-            let engine = self.clone();
-            attempts.spawn(async move {
-                sleep(LAN_DIAL_STAGGER * index as u32).await;
-                match timeout(
-                    LAN_DIAL_TIMEOUT,
-                    engine.quic.connect_for_nearby_pairing(address),
-                )
-                .await
-                {
-                    Ok(Ok(conn)) => {
-                        if QuicTransport::peer_identity_from_connection(&conn)
-                            .is_some_and(|(_, id)| id == expected)
-                        {
-                            return Ok((address, conn));
-                        }
-                        conn.close(1u32.into(), b"nearby pairing identity mismatch");
-                    }
-                    Ok(Err(error)) => {
-                        tracing::debug!(%address, %error, "Nearby pairing dial failed");
-                        return Err(is_unsupported_protocol(&error));
-                    }
-                    Err(_) => tracing::debug!(%address, "Nearby pairing dial timed out"),
-                }
-                Err(false)
-            });
-        }
+        let mut plan = LanDialPlan::default();
         let mut outdated = false;
-        while let Some(attempt) = attempts.join_next().await {
-            match attempt {
-                Ok(Ok(connection)) => return Ok(connection),
-                Ok(Err(unsupported)) => outdated |= unsupported,
-                Err(_) => {}
+        loop {
+            let now = Instant::now();
+            if now < deadline && !outdated {
+                let due = plan.next(&self.nearby_lan_addresses(peer), now);
+                for (index, address) in due.into_iter().enumerate() {
+                    let engine = self.clone();
+                    attempts.spawn(async move {
+                        sleep(LAN_DIAL_STAGGER * index as u32).await;
+                        (address, engine.dial_nearby_address(address, expected).await)
+                    });
+                }
+            } else if attempts.is_empty() {
+                break;
+            }
+            tokio::select! {
+                Some(attempt) = attempts.join_next(), if !attempts.is_empty() => match attempt {
+                    Ok((address, Ok(conn))) => return Ok((address, conn)),
+                    Ok((address, Err(failure))) => {
+                        outdated |= failure == DialFailure::Outdated;
+                        let retry = failure == DialFailure::Unreachable;
+                        plan.failed(address, retry.then(|| Instant::now() + LAN_DIAL_RETRY));
+                    }
+                    Err(_) => {}
+                },
+                _ = sleep(LAN_DIAL_POLL) => {}
             }
         }
         if outdated {
@@ -670,6 +668,66 @@ impl UniSyncEngine {
         Err(pairing_error(
             "Could not reach this device on the local network. Try pairing with a PIN or QR code.",
         ))
+    }
+
+    async fn dial_nearby_address(
+        &self,
+        address: SocketAddr,
+        expected: DeviceId,
+    ) -> Result<quinn::Connection, DialFailure> {
+        let dial = self.quic.connect_for_nearby_pairing(address);
+        match timeout(LAN_DIAL_TIMEOUT, dial).await {
+            Ok(Ok(conn)) => {
+                if QuicTransport::peer_identity_from_connection(&conn)
+                    .is_some_and(|(_, id)| id == expected)
+                {
+                    return Ok(conn);
+                }
+                conn.close(1u32.into(), b"nearby pairing identity mismatch");
+                Err(DialFailure::OtherDevice)
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%address, %error, "Nearby pairing dial failed");
+                Err(if is_unsupported_protocol(&error) {
+                    DialFailure::Outdated
+                } else {
+                    DialFailure::Unreachable
+                })
+            }
+            Err(_) => {
+                tracing::debug!(%address, "Nearby pairing dial timed out");
+                Err(DialFailure::Unreachable)
+            }
+        }
+    }
+
+    /// The addresses in `peer` and any discovered since, limited to those on a network this
+    /// device is on right now.
+    fn nearby_lan_addresses(&self, peer: &super::DiscoveredPeer) -> Vec<SocketAddr> {
+        let current = self
+            .discovered_peers()
+            .into_iter()
+            .find(|current| current.device_id == peer.device_id);
+        let bound = self.local_quic_addr();
+        let networks = enumerate_ranked_endpoints(bound.port());
+        let mut addresses = Vec::new();
+        for endpoint in peer
+            .endpoints
+            .iter()
+            .chain(current.iter().flat_map(|current| &current.endpoints))
+        {
+            let Ok(ip) = endpoint.ip.parse() else {
+                continue;
+            };
+            let address = SocketAddr::new(ip, endpoint.port);
+            if self.dialable(&address)
+                && on_networks(ip, None, bound, &networks)
+                && !addresses.contains(&address)
+            {
+                addresses.push(address);
+            }
+        }
+        addresses
     }
 
     fn nearby_pairing_device(&self) -> Result<NearbyPairingDevice, EngineError> {
@@ -993,7 +1051,61 @@ fn current_circle<'a>(
         .ok_or_else(|| pairing_error("The Device Circle changed during pairing. Try again."))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DialFailure {
+    Unreachable,
+    /// The device answered but has no nearby pairing version in common with this one.
+    Outdated,
+    /// A different device answered.
+    OtherDevice,
+}
+
+/// Decides which addresses to dial next while one nearby request looks for its device.
+#[derive(Default)]
+struct LanDialPlan {
+    /// When a dialed address may be tried again. `None` while it is being dialed, or if it
+    /// belongs to another device.
+    retry_at: HashMap<SocketAddr, Option<Instant>>,
+    active: usize,
+}
+
+impl LanDialPlan {
+    fn next(&mut self, current: &[SocketAddr], now: Instant) -> Vec<SocketAddr> {
+        let mut due = Vec::new();
+        for address in current {
+            if self.active >= MAX_LAN_DIALS {
+                break;
+            }
+            let ready = self
+                .retry_at
+                .get(address)
+                .is_none_or(|retry| retry.is_some_and(|at| at <= now));
+            if ready {
+                self.retry_at.insert(*address, None);
+                self.active += 1;
+                due.push(*address);
+            }
+        }
+        due
+    }
+
+    fn failed(&mut self, address: SocketAddr, retry_at: Option<Instant>) {
+        self.active = self.active.saturating_sub(1);
+        self.retry_at.insert(address, retry_at);
+    }
+}
+
 fn on_lan(remote: IpAddr, local: Option<IpAddr>, bound: SocketAddr) -> bool {
+    on_networks(remote, local, bound, &enumerate_ranked_endpoints(bound.port()))
+}
+
+/// Whether `remote` is on one of this device's own LAN `networks`.
+fn on_networks(
+    remote: IpAddr,
+    local: Option<IpAddr>,
+    bound: SocketAddr,
+    networks: &[EndpointAddr],
+) -> bool {
     let remote = remote.to_canonical();
     if remote.is_loopback() {
         return bound.ip().is_loopback();
@@ -1004,8 +1116,8 @@ fn on_lan(remote: IpAddr, local: Option<IpAddr>, bound: SocketAddr) -> bool {
     if super::connectivity::route_tier(remote) != TransportTier::Lan {
         return false;
     }
-    enumerate_ranked_endpoints(bound.port())
-        .into_iter()
+    networks
+        .iter()
         .any(|endpoint| {
             let Ok(ip) = endpoint.ip.parse::<IpAddr>() else {
                 return false;
@@ -1034,7 +1146,7 @@ mod tests {
     use crate::engine::EngineConfig;
     use crate::network::{DiscoveredPeer, DiscoveryUpdate};
     use std::path::Path;
-    use unisync_protocol::{EndpointAddr, PairingMode, PlatformKind, PROTOCOL_VERSION};
+    use unisync_protocol::PROTOCOL_VERSION;
 
     async fn start(path: &Path, name: &str, platform: PlatformKind) -> Arc<UniSyncEngine> {
         let mut config = EngineConfig::default_for(path.to_path_buf(), name.to_string(), platform);
@@ -1289,6 +1401,110 @@ mod tests {
             .expect("reachable address should not wait for the first dial to time out")
             .unwrap();
         assert_eq!(address, mac.local_quic_addr());
+        win.shutdown();
+        mac.shutdown();
+    }
+
+    fn endpoint(ip: &str, prefix_len: u8) -> EndpointAddr {
+        EndpointAddr {
+            ip: ip.into(),
+            port: 4000,
+            prefix_len,
+            tier: TransportTier::Lan,
+            interface_name: None,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[test]
+    fn only_addresses_on_a_network_of_this_device_are_dialed() {
+        let bound = "0.0.0.0:4000".parse().unwrap();
+        let networks = [endpoint("10.1.0.4", 20), endpoint("192.168.1.20", 24)];
+        let usable = |ip: &str| on_networks(ip.parse().unwrap(), None, bound, &networks);
+        assert!(usable("10.1.0.9"));
+        assert!(usable("192.168.1.7"));
+        // A virtual adapter of the other device, another network, and a VPN address.
+        assert!(!usable("172.20.0.1"));
+        assert!(!usable("192.168.2.7"));
+        assert!(!usable("100.64.0.7"));
+    }
+
+    #[test]
+    fn a_dial_plan_adds_new_addresses_and_retries_failed_ones() {
+        let address = |n: u16| SocketAddr::from(([10, 1, 0, 4], n));
+        let start = Instant::now();
+        let later = start + LAN_DIAL_RETRY;
+        let mut plan = LanDialPlan::default();
+        assert!(plan.next(&[], start).is_empty());
+        assert_eq!(
+            plan.next(&[address(1), address(2)], start),
+            [address(1), address(2)]
+        );
+        // Being dialed already; only the new address is due.
+        let current = [address(1), address(2), address(3)];
+        assert_eq!(plan.next(&current, start), [address(3)]);
+
+        plan.failed(address(1), Some(later));
+        plan.failed(address(2), None);
+        assert!(plan.next(&current, start).is_empty());
+        assert_eq!(plan.next(&current, later), [address(1)]);
+
+        // Many advertised addresses are dialed a few at a time, and none is left out.
+        let many: Vec<_> = (10..40).map(address).collect();
+        let mut plan = LanDialPlan::default();
+        let mut dialed = Vec::new();
+        loop {
+            let due = plan.next(&many, start);
+            if due.is_empty() {
+                break;
+            }
+            assert!(due.len() <= MAX_LAN_DIALS);
+            due.iter().for_each(|dialed| plan.failed(*dialed, None));
+            dialed.extend(due);
+        }
+        assert_eq!(dialed, many);
+    }
+
+    #[tokio::test]
+    async fn a_nearby_request_uses_an_address_discovered_after_it_started() {
+        let dirs = tempfile::tempdir().unwrap();
+        let win = start(&dirs.path().join("win"), "Windows", PlatformKind::Windows).await;
+        let mac = start(&dirs.path().join("mac"), "Mac", PlatformKind::MacOs).await;
+        observe(&win, &mac);
+        let mut first = win.discovered_peers().pop().unwrap();
+        first.endpoints = vec![endpoint("203.0.113.1", 0)];
+        win.observe(DiscoveryUpdate::Resolved(first));
+
+        let (result, ()) = tokio::join!(win.request_nearby_pairing(mac.device_id()), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            observe(&win, &mac);
+            let incoming = prompt(&mac).await;
+            mac.respond_to_nearby_pairing(incoming.request_id, false)
+                .unwrap();
+        });
+        assert!(result.unwrap_err().to_string().contains("denied"));
+        win.shutdown();
+        mac.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_nearby_request_gives_up_when_no_address_can_be_used() {
+        let dirs = tempfile::tempdir().unwrap();
+        let win = start(&dirs.path().join("win"), "Windows", PlatformKind::Windows).await;
+        let mac = start(&dirs.path().join("mac"), "Mac", PlatformKind::MacOs).await;
+        observe(&win, &mac);
+        let mut peer = win.discovered_peers().pop().unwrap();
+        peer.endpoints = vec![endpoint("203.0.113.1", 0)];
+        win.observe(DiscoveryUpdate::Resolved(peer));
+        let error = timeout(
+            LAN_DIAL_WINDOW + LAN_DIAL_TIMEOUT,
+            win.request_nearby_pairing(mac.device_id()),
+        )
+        .await
+        .expect("the search for an address is bounded")
+        .unwrap_err();
+        assert!(error.to_string().contains("Could not reach this device"));
+        assert!(mac.nearby_pairing_prompt().is_none());
         win.shutdown();
         mac.shutdown();
     }
