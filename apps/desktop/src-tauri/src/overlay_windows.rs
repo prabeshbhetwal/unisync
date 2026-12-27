@@ -562,8 +562,8 @@ mod linux_bridge {
 mod macos_bridge {
     use super::*;
     use unisync_platform_macos::{
-        configure_key_only_panel, configure_passive_hud_panel, deactivate_and_restore_previous_app,
-        dismiss_panel, get_caret_or_cursor_rect, get_frontmost_app_info, is_accessibility_trusted,
+        configure_key_only_panel, configure_passive_hud_panel, dismiss_panel,
+        get_caret_or_cursor_rect, get_frontmost_app_info, is_accessibility_trusted,
         remember_frontmost_app, summon_key_only_panel, summon_passive_hud_panel,
         visible_frame_for_logical_point, CaretRectSource,
     };
