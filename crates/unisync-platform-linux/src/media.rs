@@ -222,14 +222,9 @@ pub fn decode_html_bytes(raw: &[u8]) -> Option<String> {
 
 /// Trims trailing NUL padding from RTF clipboard bytes.
 pub fn trim_rtf_nul_padding(mut raw: Vec<u8>) -> Option<Vec<u8>> {
-    if let Some(pos) = raw.iter().position(|&b| b == 0) {
-        raw.truncate(pos);
-    }
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
-    }
+    let end = raw.iter().rposition(|&byte| byte != 0)? + 1;
+    raw.truncate(end);
+    Some(raw)
 }
 
 /// Returns true when an HTML fragment is purely an `<img>` wrapper (e.g., Firefox/Chrome
@@ -326,7 +321,7 @@ fn parse_single_file_uri(line: &str) -> (bool, Option<PathBuf>) {
         return (false, None);
     }
     // Case-insensitive `file://` prefix check
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+    if !trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
         return (false, None);
     }
     let rest = &trimmed[7..];
@@ -685,6 +680,20 @@ pub fn fingerprint_files(paths: &[PathBuf]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uri_lists_ignore_non_file_schemes_with_multibyte_characters() {
+        let parsed = parse_uri_list("smb://équipe/share\r\nfile:///tmp/local.txt\r\n".as_bytes());
+        assert!(parsed.has_file_uri);
+        assert_eq!(parsed.paths, vec![PathBuf::from("/tmp/local.txt")]);
+    }
+
+    #[test]
+    fn rtf_padding_removal_preserves_interior_binary_nul() {
+        let input = b"{\\rtf1\\bin3 A\0B}\0\0";
+        let expected = b"{\\rtf1\\bin3 A\0B}";
+        assert_eq!(trim_rtf_nul_padding(input.to_vec()).as_deref(), Some(expected.as_slice()));
+    }
     use image::{ImageBuffer, Rgb};
     use unisync_protocol::{BlobRef, DeviceId, HlcTimestamp, PasteRepresentation};
     use uuid::Uuid;

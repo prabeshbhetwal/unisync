@@ -12,7 +12,11 @@ export function RelayPanel({
   syncing = false,
   onConnect,
   refresh,
+  problem,
+  lastOk,
 }: {
+  problem?: string;
+  lastOk?: number;
   session?: Session;
   syncing?: boolean;
   onConnect: (s?: Session) => void;
@@ -26,7 +30,9 @@ export function RelayPanel({
   );
   const [token, auth] = useState(""),
     [secret, key] = useState(""),
-    [epoch, setEpoch] = useState("1");
+    [epoch, setEpoch] = useState(
+      () => localStorage.getItem("unisync.relay.epoch") || "1",
+    );
   const [status, setStatus] = useState(""),
     [busy, setBusy] = useState(false);
 
@@ -37,6 +43,7 @@ export function RelayPanel({
         const s = await connect(base, token, tag, secret, Number(epoch));
         localStorage.setItem("unisync.relay.url", s.base);
         localStorage.setItem("unisync.relay.tag", s.tag);
+        localStorage.setItem("unisync.relay.epoch", String(s.epoch));
         onConnect(s);
         auth("");
         key("");
@@ -60,9 +67,20 @@ export function RelayPanel({
       </div>
       <h1>Relay &amp; Circle</h1>
       <p>
-        Connect to your self-hosted mailbox. Clip contents are encrypted in this
-        browser before upload.
+        Pass clips between web browsers through a relay you host.
       </p>
+      <div className="vault-alert" role="note">
+        <p>
+          <strong>UniSync desktop and phone apps cannot sync with this page yet.</strong>{" "}
+          No app shows these values, and no app reads what this page uploads.
+        </p>
+        <p>
+          What works: enter the same relay, ID, key and key version in two
+          browsers. You can choose any 64 hex digits for the ID and the key; keep
+          the key private. Upload a clip in one and receive it in the other.
+          Removing a clip in one browser does not remove it from the other.
+        </p>
+      </div>
       <div className="panel">
         <h2>
           <ShieldCheckIcon size={16} active color="var(--us-sig-em)" />
@@ -75,8 +93,15 @@ export function RelayPanel({
               <dd>{session.base}</dd>
               <dt>Key fingerprint</dt>
               <dd className="mono">{session.fingerprint}</dd>
-              <dt>Sync state</dt>
-              <dd>{session.afterSeq > 0 ? `Synced · seq ${session.afterSeq}` : "Ready"}</dd>
+              <dt>State</dt>
+              <dd>
+                {problem ??
+                  (session.afterSeq > 0
+                    ? `Received up to item ${session.afterSeq}`
+                    : "Ready")}
+              </dd>
+              <dt>Last reached</dt>
+              <dd>{lastOk ? new Date(lastOk).toLocaleTimeString() : "Not yet"}</dd>
               <dt>Session</dt>
               <dd>This tab only · Auto-locks after 15 min idle</dd>
             </dl>
@@ -132,7 +157,7 @@ export function RelayPanel({
               />
             </label>
             <label>
-              Circle ID
+              Mailbox ID
               <input
                 className="mono"
                 value={tag}
@@ -167,8 +192,9 @@ export function RelayPanel({
               </label>
             </div>
             <p className="muted">
-              End-to-end encrypted in your browser before upload. Session
-              credentials stay in memory for this tab only.
+              The token and key are kept in this tab's memory only. Clips are
+              scrambled with the key before upload. A new key version also means
+              a new ID and key: if nothing arrives, check all three match.
             </p>
             <div className="actions">
               <button type="submit" disabled={busy} className="btn pri">
@@ -188,7 +214,7 @@ export function RelayPanel({
         )}
         {(session || status) && (
           <p role="status" className="muted" style={{ marginTop: 10 }}>
-            {session ? "Connected to your Circle mailbox." : status}
+            {session ? (problem ?? "Connected to the relay.") : status}
           </p>
         )}
       </div>

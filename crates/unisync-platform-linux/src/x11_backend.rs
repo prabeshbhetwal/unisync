@@ -55,6 +55,7 @@ const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const TARGET_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 const OWNER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const INCR_STALE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const PASSWORD_HINT_TARGET: &str = "x-kde-passwordManagerHint";
 
 #[derive(Clone, Copy)]
 struct X11Atoms {
@@ -64,7 +65,7 @@ struct X11Atoms {
     multiple: Atom,
     incr: Atom,
     atom_pair: Atom,
-    sel_prop: Atom,
+    password_hint: Atom,
     ts_prop: Atom,
     origin_marker: Atom,
     net_wm_pid: Atom,
@@ -87,7 +88,7 @@ impl X11Atoms {
             multiple: intern("MULTIPLE")?,
             incr: intern("INCR")?,
             atom_pair: intern("ATOM_PAIR")?,
-            sel_prop: intern("_UNISYNC_SEL_PROP")?,
+            password_hint: intern(PASSWORD_HINT_TARGET)?,
             ts_prop: intern("_UNISYNC_TS_PROP")?,
             origin_marker: intern(ORIGIN_MARKER_MIME)?,
             net_wm_pid: intern("_NET_WM_PID")?,
@@ -449,7 +450,7 @@ struct ActiveIncrTransfer {
     target: Atom,
     data: Arc<Vec<u8>>,
     offset: usize,
-    started_at: Instant,
+    last_progress: Instant,
 }
 
 struct ServedPayload {
@@ -590,7 +591,7 @@ async fn run_x11_owner_loop(
         if !incr_transfers.is_empty() {
             let stale_keys: Vec<(Window, Atom)> = incr_transfers
                 .iter()
-                .filter(|(_, tr)| tr.started_at.elapsed() >= INCR_STALE_TIMEOUT)
+                .filter(|(_, tr)| tr.last_progress.elapsed() >= INCR_STALE_TIMEOUT)
                 .map(|(k, _)| *k)
                 .collect();
             for key in stale_keys {
@@ -756,6 +757,7 @@ async fn run_x11_owner_loop(
                         {
                             finished = true;
                         } else {
+                            tr.last_progress = Instant::now();
                             let _ = conn.flush();
                         }
                     }
@@ -789,12 +791,7 @@ async fn run_x11_owner_loop(
                 current = None;
                 shared.has_payload.store(false, Ordering::Release);
                 *lock_unpoisoned(&shared.otp) = Weak::new();
-                let windows: Vec<Window> = incr_transfers.keys().map(|(w, _)| *w).collect();
-                incr_transfers.clear();
-                for w in windows {
-                    unsubscribe_requestor(&conn, w);
-                }
-                let _ = conn.flush();
+                // An accepted transfer keeps its own payload until the requestor finishes.
                 debug!("UniSync lost X11 CLIPBOARD ownership to another application");
             }
             _ => {}
@@ -856,7 +853,7 @@ fn intern_write_targets(
     let names = [
         "UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT",
         "text/html", "text/rtf", "application/rtf", "text/uri-list",
-        "x-special/gnome-copied-files",
+        "x-special/gnome-copied-files", PASSWORD_HINT_TARGET,
         LinuxImageFormat::Png.mime_type(),
         LinuxImageFormat::Jpeg.mime_type(),
         LinuxImageFormat::Bmp.mime_type(),
@@ -1062,7 +1059,7 @@ fn fulfill_single_target(
             target,
             data: data.clone(),
             offset: 0,
-            started_at: Instant::now(),
+            last_progress: Instant::now(),
         },
     );
     true
@@ -1340,7 +1337,27 @@ fn read_owner_attribution(
             _ => break,
         }
     }
-    (None, None)
+    // Selection owners often use a hidden window with no WM_CLASS or _NET_WM_PID.
+    // XRes can identify the local client that created that window.
+    use x11rb::protocol::res::{query_client_ids, ClientIdMask, ClientIdSpec};
+    let spec = [ClientIdSpec {
+        client: start_win,
+        mask: ClientIdMask::LOCAL_CLIENT_PID,
+    }];
+    let process_name = query_client_ids(conn, &spec)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| {
+            reply
+                .ids
+                .into_iter()
+                .find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
+                .and_then(|id| id.value.first().copied())
+        })
+        .filter(|pid| *pid > 0)
+        .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
+    (process_name.clone(), process_name)
 }
 
 fn read_selection_target_raw(
@@ -1350,8 +1367,13 @@ fn read_selection_target_raw(
     owner_before: Window,
     target: Atom,
 ) -> Result<Option<(Atom, u8, Vec<u8>)>, LinuxPlatformError> {
-    let _ = conn.delete_property(req_win, atoms.sel_prop);
-    conn.convert_selection(req_win, atoms.clipboard, target, atoms.sel_prop, CURRENT_TIME)
+    // This private request window can use the target atom as its reply property.
+    // Different targets therefore cannot overwrite one another's replies.
+    let property = target;
+    let metadata =
+        target == atoms.targets || target == atoms.password_hint || target == atoms.timestamp;
+    let _ = conn.delete_property(req_win, property);
+    conn.convert_selection(req_win, atoms.clipboard, target, property, CURRENT_TIME)
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("convert_selection: {e}")))?;
     conn.flush()
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
@@ -1360,7 +1382,9 @@ fn read_selection_target_raw(
     let mut sleep_ms = 1u64;
     let mut checks = 0u32;
 
-    let notified_prop = loop {
+    // Only a matching SelectionNotify completes this request. A late reply for
+    // a timed-out format has its own target and property.
+    let notified_prop = 'wait: loop {
         while let Some(ev) = conn
             .poll_for_event()
             .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 poll_for_event: {e}")))?
@@ -1370,18 +1394,11 @@ fn read_selection_target_raw(
                     if sn.property == NONE {
                         return Ok(None);
                     }
-                    break;
+                    if sn.property == property {
+                        break 'wait sn.property;
+                    }
                 }
             }
-        }
-        // Re-check if property was already set by SelectionNotify above
-        let check = conn
-            .get_property(false, req_win, atoms.sel_prop, AtomEnum::ANY, 0, 0)
-            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property check: {e}")))?
-            .reply()
-            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property reply: {e}")))?;
-        if check.type_ != NONE {
-            break atoms.sel_prop;
         }
         // Fast bail-out if selection owner changed or exited while waiting (prevents 1.5s stall)
         checks += 1;
@@ -1396,7 +1413,7 @@ fn read_selection_target_raw(
             }
         }
         if Instant::now() >= deadline {
-            return Ok(None);
+            return Err(LinuxPlatformError::ReadTimedOut);
         }
         std::thread::sleep(Duration::from_millis(sleep_ms));
         sleep_ms = (sleep_ms * 2).min(15);
@@ -1409,6 +1426,16 @@ fn read_selection_target_raw(
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property reply: {e}")))?;
 
     if reply.type_ == NONE {
+        return Err(LinuxPlatformError::InvalidPayload(
+            "X11 selection reply contained no property".into(),
+        ));
+    }
+    if reply.bytes_after != 0 {
+        if metadata {
+            return Err(LinuxPlatformError::InvalidPayload(
+                "X11 selection metadata exceeded the clipboard read limit".into(),
+            ));
+        }
         return Ok(None);
     }
 
@@ -1442,10 +1469,21 @@ fn read_selection_target_raw(
                 .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("incr get_property: {e}")))?
                 .reply()
                 .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("incr get_property reply: {e}")))?;
-            if chunk_reply.value.is_empty() {
+            if chunk_reply.type_ == NONE {
+                continue;
+            }
+            if chunk_reply.value.is_empty() && chunk_reply.bytes_after == 0 {
                 break;
             }
-            if accumulated.len().saturating_add(chunk_reply.value.len()) > MAX_READ_BYTES {
+            if chunk_reply.bytes_after != 0
+                || accumulated.len().saturating_add(chunk_reply.value.len()) > MAX_READ_BYTES
+            {
+                if metadata {
+                    return Err(LinuxPlatformError::InvalidPayload(
+                        "X11 INCR metadata exceeded the clipboard read limit".into(),
+                    ));
+                }
+                // Each requested format has its own property. Other formats may still fit.
                 return Ok(None);
             }
             final_type = chunk_reply.type_;
@@ -1454,7 +1492,7 @@ fn read_selection_target_raw(
             let _ = conn.flush();
         } else {
             if Instant::now() >= incr_deadline {
-                return Ok(None);
+                return Err(LinuxPlatformError::ReadTimedOut);
             }
             std::thread::sleep(Duration::from_millis(incr_sleep));
             incr_sleep = (incr_sleep * 2).min(15);
@@ -1462,6 +1500,19 @@ fn read_selection_target_raw(
     }
 
     Ok(Some((final_type, final_format, accumulated)))
+}
+
+fn read_optional_selection_target(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    window: Window,
+    owner: Window,
+    target: Atom,
+) -> Result<Option<(Atom, u8, Vec<u8>)>, LinuxPlatformError> {
+    match read_selection_target_raw(conn, atoms, window, owner, target) {
+        Err(LinuxPlatformError::ReadTimedOut) => Ok(None),
+        result => result,
+    }
 }
 
 fn find_advertised_atom(
@@ -1527,16 +1578,12 @@ impl X11ChangeWatcher {
         self.initial_pending = true;
     }
 
-    /// Returns `Ok(true)` if a non-self X11 clipboard change occurred since the last check.
-    pub fn poll_changed(&mut self) -> Result<bool, LinuxPlatformError> {
+    /// Returns whether a read is needed and whether the watcher reported a non-self change.
+    pub fn poll_changed(&mut self) -> Result<(bool, bool), LinuxPlatformError> {
         if self.display_key != current_display_key() {
             return Err(LinuxPlatformError::BackendUnavailable(
                 "X11 DISPLAY changed".into(),
             ));
-        }
-        if self.initial_pending {
-            self.initial_pending = false;
-            return Ok(true);
         }
         let mut changed = false;
         let our_win = our_owner_window_id();
@@ -1552,7 +1599,7 @@ impl X11ChangeWatcher {
                 }
             }
         }
-        Ok(changed)
+        Ok((std::mem::take(&mut self.initial_pending) || changed, changed))
     }
 }
 
@@ -1616,6 +1663,50 @@ pub fn read_x11_snapshot(
     result
 }
 
+fn read_selection_timestamp(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    window: Window,
+    owner: Window,
+) -> Result<Option<u32>, LinuxPlatformError> {
+    match read_optional_selection_target(conn, atoms, window, owner, atoms.timestamp) {
+        Ok(Some((kind, 32, bytes))) if kind == u32::from(AtomEnum::INTEGER) => {
+            Ok(bytes.try_into().ok().map(u32::from_ne_bytes))
+        }
+        Ok(_) | Err(LinuxPlatformError::InvalidPayload(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_selection_unchanged(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    window: Window,
+    owner: Window,
+    timestamp: Option<u32>,
+) -> Result<(), LinuxPlatformError> {
+    if timestamp.is_some() && read_selection_timestamp(conn, atoms, window, owner)? != timestamp {
+        return Err(LinuxPlatformError::TornRead);
+    }
+    let actual = conn
+        .get_selection_owner(atoms.clipboard)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.owner);
+    if actual != Some(owner) {
+        return Err(LinuxPlatformError::TornRead);
+    }
+    Ok(())
+}
+
+fn decode_x11_text(kind: Atom, bytes: &[u8]) -> String {
+    if kind == u32::from(AtomEnum::STRING) {
+        bytes.iter().copied().map(char::from).collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 fn read_x11_snapshot_with_window(
     conn: &RustConnection,
     atoms: X11Atoms,
@@ -1625,33 +1716,36 @@ fn read_x11_snapshot_with_window(
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
     let (source_app_id, source_app_name) = read_owner_attribution(conn, atoms, owner_before);
 
-    // 1. Read TARGETS first (metadata only — pipeline all get_atom_name requests in 1 round-trip!)
+    // Get the advertised formats before asking the owner for any clipboard content.
+    let targets = read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?;
     let mut advertised: Vec<(String, Atom)> = Vec::new();
-    if let Some((_, format, raw_atoms)) =
-        read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?
-    {
-        if format == 32 {
-            let cookies: Vec<_> = raw_atoms
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter_map(|chunk| {
-                    let atom = u32::from_ne_bytes(*chunk);
-                    if atom == NONE {
-                        None
-                    } else {
-                        conn.get_atom_name(atom).ok().map(|cookie| (atom, cookie))
-                    }
-                })
-                .collect();
-            for (atom, cookie) in cookies {
-                if let Ok(reply) = cookie.reply() {
-                    let name = String::from_utf8_lossy(&reply.name).into_owned();
-                    if !name.is_empty() {
-                        advertised.push((name, atom));
-                    }
-                }
-            }
+    if let Some((target_type, format, raw_atoms)) = &targets {
+        if *target_type != u32::from(AtomEnum::ATOM) || *format != 32 || raw_atoms.len() % 4 != 0 {
+            return Err(LinuxPlatformError::InvalidPayload("invalid X11 TARGETS reply".into()));
+        }
+        let cookies: Result<Vec<_>, _> = raw_atoms
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_ne_bytes(*chunk))
+            .filter(|atom| *atom != NONE)
+            .map(|atom| conn.get_atom_name(atom).map(|cookie| (atom, cookie)))
+            .collect();
+        for (atom, cookie) in cookies.map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("X11 format lookup failed: {e}"))
+        })? {
+            let reply = cookie.reply().map_err(|e| {
+                LinuxPlatformError::BackendUnavailable(format!("X11 format lookup failed: {e}"))
+            })?;
+            advertised.push((String::from_utf8_lossy(&reply.name).into_owned(), atom));
+        }
+    } else {
+        // Some older selection owners explicitly refuse TARGETS. Probe the KDE privacy
+        // marker before falling back to a legacy text target.
+        if read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.password_hint)?
+            .is_some()
+        {
+            return Err(LinuxPlatformError::ProtectedSelection);
         }
     }
 
@@ -1672,12 +1766,20 @@ fn read_x11_snapshot_with_window(
         return Err(LinuxPlatformError::AttributionUnavailable);
     }
 
-    if matches!(
-        evaluate_capture_policy(&probe, policy),
-        CaptureDecision::Ignore { .. }
-    ) {
-        return Ok(None);
+    if let CaptureDecision::Ignore { reason } = evaluate_capture_policy(&probe, policy) {
+        return if reason == "self_origin_marker" {
+            Ok(None)
+        } else {
+            Err(LinuxPlatformError::ProtectedSelection)
+        };
     }
+
+    // Some X11 owners return clipboard data for an unrecognized target.
+    let timestamp = if advertised.iter().any(|(_, atom)| *atom == atoms.timestamp) {
+        read_selection_timestamp(conn, atoms, req_win, owner_before)?
+    } else {
+        None
+    };
 
     // 2. Check File targets (`x-special/gnome-copied-files`, `text/uri-list`)
     let mut has_file_uri = false;
@@ -1708,14 +1810,7 @@ fn read_x11_snapshot_with_window(
 
     // If file formats are advertised (and confirmed file://), do not waste work reading images/text
     if advertised_has_gnome_file_format(&advertised_formats) || has_file_uri {
-        let owner_after = conn
-            .get_selection_owner(atoms.clipboard)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.owner);
-        if owner_after != Some(owner_before) {
-            return Err(LinuxPlatformError::TornRead);
-        }
+        verify_selection_unchanged(conn, atoms, req_win, owner_before, timestamp)?;
         return match resolve_linux_snapshot_disposition(
             &advertised_formats,
             has_file_uri,
@@ -1736,26 +1831,7 @@ fn read_x11_snapshot_with_window(
         };
     }
 
-    // 3. Read RichText (HTML / RTF) and PlainText FIRST so rich-text selections with companion
-    //    bitmaps (LibreOffice/Firefox/Chrome) skip unnecessary multi-MB INCR image transfers.
-    let html = if let Some((_, atom)) =
-        find_advertised_atom(&advertised, &["text/html", "text/html;charset=utf-8"])
-    {
-        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-            .and_then(|(_, _, bytes)| decode_html_bytes(&bytes))
-    } else {
-        None
-    };
-
-    let rtf = if let Some((_, atom)) =
-        find_advertised_atom(&advertised, &["text/rtf", "application/rtf"])
-    {
-        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-            .and_then(|(_, _, bytes)| trim_rtf_nul_padding(bytes))
-    } else {
-        None
-    };
-
+    // 3. Read plain text first so optional rich formats can time out safely.
     let mut plain_text = None;
     for text_target in [
         "UTF8_STRING",
@@ -1766,10 +1842,10 @@ fn read_x11_snapshot_with_window(
         "TEXT",
     ] {
         if let Some((_, atom)) = find_advertised_atom(&advertised, &[text_target]) {
-            if let Some((_, _, bytes)) =
+            if let Some((kind, _, bytes)) =
                 read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
             {
-                let s = String::from_utf8_lossy(&bytes).into_owned();
+                let s = decode_x11_text(kind, &bytes);
                 if !s.is_empty() {
                     plain_text = Some(s);
                     break;
@@ -1778,14 +1854,35 @@ fn read_x11_snapshot_with_window(
         }
     }
 
+    let html = if let Some((_, atom)) =
+        find_advertised_atom(&advertised, &["text/html", "text/html;charset=utf-8"])
+    {
+        read_optional_selection_target(conn, atoms, req_win, owner_before, atom)?
+            .and_then(|(_, _, bytes)| decode_html_bytes(&bytes))
+    } else {
+        None
+    };
+
+    let rtf = if let Some((_, atom)) =
+        find_advertised_atom(&advertised, &["text/rtf", "application/rtf"])
+    {
+        read_optional_selection_target(conn, atoms, req_win, owner_before, atom)?
+            .and_then(|(_, _, bytes)| trim_rtf_nul_padding(bytes))
+    } else {
+        None
+    };
+
     // 4. Only read Image targets (PNG > JPEG > TIFF > BMP) if rich text didn't preempt image capture.
     let mut image = None;
     if !text_preempts_linux_image(plain_text.as_deref(), html.as_deref(), rtf.is_some()) {
         for mime in ["image/png", "image/jpeg", "image/tiff", "image/bmp", "image/x-ms-bmp"] {
             if let Some((_, atom)) = find_advertised_atom(&advertised, &[mime]) {
-                if let Some((_, _, bytes)) =
+                let image_read = if plain_text.is_some() || html.is_some() || rtf.is_some() {
+                    read_optional_selection_target(conn, atoms, req_win, owner_before, atom)?
+                } else {
                     read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-                {
+                };
+                if let Some((_, _, bytes)) = image_read {
                     if let Some(decoded) = decode_and_normalize_captured_image(&bytes) {
                         image = Some(decoded);
                         break;
@@ -1796,17 +1893,17 @@ fn read_x11_snapshot_with_window(
     }
 
     // Fallback when a legacy X11 client does not advertise TARGETS at all: probe UTF8_STRING / STRING
-    if advertised.is_empty() && plain_text.is_none() && image.is_none() {
+    if targets.is_none() && plain_text.is_none() && image.is_none() {
         for fallback_name in ["UTF8_STRING", "STRING"] {
             if let Ok(atom_reply) = conn
                 .intern_atom(false, fallback_name.as_bytes())
                 .map(|c| c.reply())
             {
                 if let Ok(atom) = atom_reply.map(|r| r.atom) {
-                    if let Some((_, _, bytes)) =
+                    if let Some((kind, _, bytes)) =
                         read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
                     {
-                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                        let s = decode_x11_text(kind, &bytes);
                         if !s.is_empty() {
                             plain_text = Some(s);
                             break;
@@ -1817,15 +1914,7 @@ fn read_x11_snapshot_with_window(
         }
     }
 
-    // Torn-read check
-    let owner_after = conn
-        .get_selection_owner(atoms.clipboard)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| r.owner);
-    if owner_after != Some(owner_before) {
-        return Err(LinuxPlatformError::TornRead);
-    }
+    verify_selection_unchanged(conn, atoms, req_win, owner_before, timestamp)?;
 
     match resolve_linux_snapshot_disposition(
         &advertised_formats,

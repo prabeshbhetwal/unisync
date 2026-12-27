@@ -117,7 +117,8 @@ cargo run -p unisync-relay -- --bind 0.0.0.0:8787 --token "your-secret-token" --
 docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 
 # Or deploy the $0 Cloudflare Worker from crates/unisync-relay/cloudflare/
-# (set `wrangler secret put RELAY_TOKEN` and optional `ALLOWED_ORIGINS` var for browser clients)
+# Run `wrangler secret put RELAY_TOKEN` first: without it every request is refused.
+# See crates/unisync-relay/cloudflare/README.md for settings and limits.
 ```
 
 ### 6. External Script Plugins & Browser Extension

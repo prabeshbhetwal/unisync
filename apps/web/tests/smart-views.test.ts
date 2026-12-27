@@ -394,7 +394,11 @@ describe("v2.0 Clean URL stripping & Translucent Circular Receipt derivation", (
   test("derives local, online, limit, and all receipt badge states accurately", () => {
     const base = clip("Encrypted precision", "text", "Browser", false);
     expect(deriveReceiptState(base).state).toBe("local");
-    expect(deriveReceiptState(base, { relayConnected: true }).state).toBe("online");
+    // A connected relay says nothing about a clip that was never uploaded or received.
+    expect(deriveReceiptState(base, { relayConnected: true }).state).toBe("local");
+    // Uploading is not delivery; only a clip read from the relay counts as remote.
+    expect(deriveReceiptState({ ...base, syncedViaRelay: true }).state).toBe("local");
+    expect(deriveReceiptState({ ...base, syncedViaRelay: true, source: "Circle · Mac" }).state).toBe("online");
     expect(
       deriveReceiptState({ ...base, ackedPeerIds: ["Mac"], circlePeerCount: 3 }).state,
     ).toBe("online");

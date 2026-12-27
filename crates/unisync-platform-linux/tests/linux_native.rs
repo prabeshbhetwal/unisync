@@ -188,20 +188,37 @@ async fn native_linux_capture_dedup_write_and_two_peer_sync() {
     let (_dir_b, engine_b) = start_loopback_engine("Linux QA Peer").await;
     pair_loopback(&engine_a, &engine_b).await;
 
+    let text_mime = if backend == DisplayBackend::X11 {
+        "UTF8_STRING"
+    } else {
+        "text/plain;charset=utf-8"
+    };
+    let startup_text = "UniSync Linux QA existing clipboard";
+    copy_external(text_mime, startup_text.as_bytes());
     let svc_a = LinuxClipboardService::start(engine_a.clone(), dir_a.path().join("staging"))
         .expect("start LinuxClipboardService");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), svc_a.wait_for_initial_baseline())
+            .await
+            .expect("clipboard monitor establishes its startup baseline")
+    );
 
     // 1. Native Text + UTF-8 capture & sync
     let text_payload = "UniSync Linux QA UTF-8 — café 🚀";
-    copy_external(
-        if backend == DisplayBackend::X11 { "UTF8_STRING" } else { "text/plain;charset=utf-8" },
-        text_payload.as_bytes(),
-    );
+    copy_external(text_mime, text_payload.as_bytes());
     let rec_text = wait_for_item(&engine_b, Duration::from_secs(5), |r| {
         r.primary_type == PasteType::Text && r.plain_text_preview().as_deref() == Some(text_payload)
     })
     .await;
     println!("Text synced -> id={} type={:?}", rec_text.id, rec_text.primary_type);
+    assert!(
+        engine_a
+            .search(&SearchFilter { limit: 50, ..Default::default() })
+            .expect("search local History")
+            .iter()
+            .all(|record| record.plain_text_preview().as_deref() != Some(startup_text)),
+        "clipboard content already present at startup must stay out of History"
+    );
 
     // 2. Native Link (URL) capture & sync
     let url_payload = "https://unisync.example.invalid/linux-qa?v=0.3.1";
@@ -364,6 +381,28 @@ async fn native_linux_capture_dedup_write_and_two_peer_sync() {
         "Peer B must only have its own +2 items (image + file) with ZERO echo back from Linux"
     );
 
+    // A protected local selection must allow a newer remote clip without capturing the secret.
+    let protected_text = "synthetic clipboard password";
+    copy_external("x-kde-passwordManagerHint", protected_text.as_bytes());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let newer_text = "Remote text after a protected copy";
+    engine_b
+        .capture_local_text(newer_text.into(), None, None, &Default::default())
+        .await
+        .expect("capture newer remote text");
+    wait_for_item(&engine_a, Duration::from_secs(5), |record| {
+        record.plain_text_preview().as_deref() == Some(newer_text)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(read_external(text_mime, true), newer_text.as_bytes());
+    let history = engine_a
+        .search(&SearchFilter { limit: 50, ..Default::default() })
+        .expect("search local clipboard history");
+    assert!(history
+        .iter()
+        .all(|record| record.plain_text_preview().as_deref() != Some(protected_text)));
+
     // 7. Explicit `write_record_and_wait` for Text, Image, and File
     svc_a
         .write_record_and_wait(rec_text.clone(), false)
@@ -404,6 +443,9 @@ fn native_otp_expiry_preserves_replacement_selection() {
     };
     write_otp_to_clipboard("654321").unwrap();
     assert_eq!(read_external(mime, true), b"654321");
+    if detect_display_backend() == DisplayBackend::X11 {
+        assert_eq!(read_external("x-kde-passwordManagerHint", true), b"secret");
+    }
     assert!(!clear_clipboard_if_matches("654320").unwrap());
     assert!(clear_clipboard_if_matches("654321").unwrap());
     assert!(!clear_clipboard_if_matches("654321").unwrap());
