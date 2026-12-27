@@ -72,7 +72,7 @@ enum IOSSetting: CaseIterable {
         case .device: "Device name rename"
         case .computers: "Paired computers remote Mac Windows PC Linux startup hotkeys sync policy automatic clips login permissions display session hotkey presets"
         case .clipboard: "Clipboard & sync automatic download size limit circle rule text links attachments Unlimited MB custom history only off paste incoming"
-        case .privacy: "Spaces & privacy visible spaces work safe local-only deletes fetch link titles arrival banners ignored apps encryption E2EE keys iCloud backups"
+        case .privacy: "Spaces & privacy visible spaces work safe local-only deletes fetch link titles arrival banners background arrival notifications ignored apps encryption E2EE keys iCloud backups"
         case .codes: "Verification codes & email OTP mask burn after paste expiration rules IMAP SMS share shortcuts sender mail autofill auto-fill expiry"
         case .shortcuts: "Shortcuts & keyboard automation Share Extension background transfer grace shared storage capture automation"
         case .storage: "Storage transfers encrypted backup restore Retention Vault Passphrase archive export cache disk"

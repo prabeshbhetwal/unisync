@@ -37,6 +37,7 @@ public enum UniSyncSharedContainer {
     public static let appGroupIdentifier = "group.org.unisync.shared"
     public static let queueChangedNotification = "org.unisync.ios.shareQueueChanged"
     public static let automaticClipboardSyncKey = "unisync.automaticClipboardSync"
+    public static let autoAcceptTransfersKey = "unisync.autoAcceptTransfers"
     private static let identityFileName = "identity.vault"
     private static let databaseFileName = "unisync.db"
     private static let migrationReceiptFileName = "migration-receipt.json"
@@ -521,11 +522,11 @@ public final class DataDirOwnerLock: @unchecked Sendable {
             guard fd >= 0 else { return }
             let currentFD = fd
             fd = -1
-            _ = UniSyncSharedContainer.flockRetryingEINTR(currentFD, LOCK_UN)
-            close(currentFD)
             if Self.ownerFileMatches(at: ownerPath, role: role, pid: pid) {
                 try? FileManager.default.removeItem(at: ownerPath)
             }
+            _ = UniSyncSharedContainer.flockRetryingEINTR(currentFD, LOCK_UN)
+            close(currentFD)
         }
     }
 

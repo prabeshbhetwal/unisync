@@ -1,4 +1,5 @@
 import SwiftUI
+import OSLog
 #if canImport(UIKit)
 import ImageIO
 import UIKit
@@ -130,7 +131,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
     @Published private(set) var retryingBatchRecipients: Set<String> = []
     @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
-    @Published var autoAcceptTransfers = true
+    @Published private(set) var autoAcceptTransfers: Bool
+    @Published private(set) var updatingAutoAcceptTransfers = false
     @Published var updateInfo: NativeUpdateCheck?
     @Published var checkingUpdates = false
     private var lastUpdateCheck = Date.distantPast
@@ -177,7 +179,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var statusGeneration = 0
     private var presencePoll: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var completedRefreshes = 0
+    private var reconnectTask: Task<Void, Never>?
     private var refreshPending = false
+    private var seedBackgroundArrivals = false
     private var eventRefresh: Task<Void, Never>?
     private var startEngineTask: Task<Void, Never>?
     private var stopEngineTask: Task<Void, Never>?
@@ -188,7 +193,15 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var lastAutoAppliedRemote: (id: UUID, updatedAt: Date)?
     private var pairingExpiration: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
-    private var appActive = true
+    private var appActive = false
+    private var enteredBackground = false
+    private var scheduledSyncRunning = false
+    private var lastSyncActivity: ContinuousClock.Instant?
+    private var streamingTeamTransfer = false
+    private let reconnectLog = Logger(subsystem: "org.unisync.ios", category: "reconnect")
+    #if DEBUG && targetEnvironment(simulator)
+    private(set) var engineStartsForUITests = 0
+    #endif
     private var ownPasteboardChange: Int?
     private var lastObservedPasteboardChangeCount: Int?
     private var localClipboardChangedInstant: ContinuousClock.Instant?
@@ -204,8 +217,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var preparingTransfers = 0
     private var queueDrainRequested = false
     private var queueObserver: ShareQueueDarwinObserver?
+    private let runtimeSnapshotWriter = DispatchQueue(label: "org.unisync.ios.runtime-snapshot", qos: .utility)
     #if canImport(UIKit)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundTaskGeneration: UUID?
     #endif
 
     private let sharedDefaults: UserDefaults
@@ -260,6 +275,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         self.sharedDefaults = defaults
         self.localOnlyDeletes = defaults.bool(forKey: Self.localOnlyDeletesKey)
         self.automaticClipboardSync = defaults.object(forKey: UniSyncSharedContainer.automaticClipboardSyncKey) as? Bool ?? true
+        self.autoAcceptTransfers = defaults.object(forKey: UniSyncSharedContainer.autoAcceptTransfersKey) as? Bool ?? true
         #if canImport(UIKit)
         let defaultName = UIDevice.current.name
         #else
@@ -272,13 +288,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
         self.profileResolution = resolution
         self.profileDirectory = resolution.directory
-        #if canImport(UIKit)
-        self.lastObservedPasteboardChangeCount = UIPasteboard.general.changeCount
-        #endif
-
         self.queueObserver = ShareQueueDarwinObserver { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.appActive else { return }
+                guard let self, self.canDrainSharedQueue else { return }
                 self.drainSharedQueue()
             }
         }
@@ -289,7 +301,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             return
         }
         UniSyncIOSBridge.onEvent = { [weak self] in self?.receive($0) }
-        startNativeEngine(isInitialLaunch: true)
+        nativeState = .suspended
     }
 
     private var historyQuery: ClipboardHistoryQuery {
@@ -663,13 +675,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
-    private func startNativeEngine(isInitialLaunch: Bool) {
+    private func startNativeEngine() {
         guard bridge.available else { return }
         guard nativeState != .starting && nativeState != .ready else { return }
-        suspendTask?.cancel()
-        suspendTask = nil
-        endBackgroundTaskIfNeeded()
-
         let pendingStop = stopEngineTask
         nativeState = .starting
         let directory = profileDirectory
@@ -694,7 +702,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }
             guard !Task.isCancelled else { return }
 
-            let outcome: Result<(DataDirOwnerLock, NativeStart), Error> = await Task.detached(priority: .userInitiated) {
+            let startup = Task.detached(priority: .userInitiated) { () -> Result<(DataDirOwnerLock, NativeStart), Error> in
                 do {
                     // Wait briefly if the Share Extension is currently finishing a short P2P push and releasing the lock.
                     var acquired: DataDirOwnerLock?
@@ -704,8 +712,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         do {
                             acquired = try DataDirOwnerLock.tryAcquire(in: directory, role: "ios-app")
                             break
-                        } catch let err as SharedContainerError {
-                            lastError = err
+                        } catch SharedContainerError.lockBusy(let role, let pid) {
+                            lastError = SharedContainerError.lockBusy(role: role, pid: pid)
                             if attempt < 19 {
                                 try? await Task.sleep(for: .milliseconds(250))
                             }
@@ -713,6 +721,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     }
                     guard let lock = acquired else {
                         throw lastError ?? SharedContainerError.lockBusy(role: "another UniSync process", pid: nil)
+                    }
+
+                    if Task.isCancelled {
+                        lock.release()
+                        throw CancellationError()
                     }
 
                     let bridge = UniSyncIOSBridge.shared
@@ -727,6 +740,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         if let _: NativeRebasePathsResult = try? Self.decode(rebaseResponse) {
                             UniSyncSharedContainer.markMigrationReferencesRebased(in: directory)
                         }
+                    }
+
+                    if Task.isCancelled {
+                        lock.release()
+                        throw CancellationError()
                     }
 
                     let response = bridge.start(dataDir: directory.path, deviceName: activeDeviceName)
@@ -757,7 +775,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 } catch {
                     return .failure(error)
                 }
-            }.value
+            }
+            let outcome = await withTaskCancellationHandler {
+                await startup.value
+            } onCancel: {
+                startup.cancel()
+            }
 
             guard let self, !Task.isCancelled else {
                 if case .success(let pair) = outcome {
@@ -772,15 +795,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             switch outcome {
             case .success(let pair):
                 self.ownerLock = pair.0
+                #if DEBUG && targetEnvironment(simulator)
+                self.engineStartsForUITests += 1
+                #endif
                 self.nativeState = .ready
                 self.publishRuntimeSnapshot(active: self.appActive)
-                self.refresh()
-                self.startPresencePoll()
+                self.noteForeground()
+                if self.appActive { self.startPresencePoll() }
                 if UserDefaults.standard.bool(forKey: "workspace.linkPreviews") {
                     _ = try? await MobileWorkspace.request("workspace.linkPreviews", ["enabled": true])
                 }
-                self.drainSharedQueue()
-                Task { await MailCodes.resume() }
+                if self.appActive { Task { await MailCodes.resume() } }
             case .failure(let error):
                 if error is CancellationError { return }
                 self.nativeState = .failed
@@ -792,53 +817,42 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .active:
-            setAppActive(true)
-        case .inactive:
-            appActive = false
-            cancelPairing()
-            copyTask?.cancel()
-            eventRefresh?.cancel()
-            eventRefresh = nil
-            pendingArrival = nil
-        case .background:
-            appActive = false
-            handleDidEnterBackground()
-        @unknown default:
-            appActive = false
-        }
-    }
-
-    func setAppActive(_ active: Bool) {
-        appActive = active
-        if active {
+            guard !appActive else { return }
+            appActive = true
+            enteredBackground = false
             suspendTask?.cancel()
             suspendTask = nil
             endBackgroundTaskIfNeeded()
             observePasteboardRevisionOnForeground()
             if nativeState == .suspended || nativeState == .suspending || nativeState == .failed {
-                startNativeEngine(isInitialLaunch: false)
+                startNativeEngine()
             } else {
                 noteForeground()
                 if nativeReady && presencePoll == nil { startPresencePoll() }
                 if nativeReady { Task { await MailCodes.resume() } }
             }
             publishRuntimeSnapshot(active: true)
-        } else {
-            cancelPairing()
+        case .inactive:
+            #if canImport(UIKit)
+            if appActive && (nativeReady || nativeState == .starting) { beginBackgroundTaskIfNeeded() }
+            #endif
+            appActive = false
             copyTask?.cancel()
-            eventRefresh?.cancel()
-            eventRefresh = nil
             pendingArrival = nil
-            publishRuntimeSnapshot(active: false)
+        case .background:
+            handleDidEnterBackground()
+        @unknown default:
+            appActive = false
         }
     }
 
     /// Releases engine & `instance.lock` ownership cleanly before iOS suspends SQLite WAL in the App Group container,
     /// allowing the Share Extension to run safely when the host app was previously used and minimized.
     func handleDidEnterBackground() {
+        guard !enteredBackground else { return }
+        enteredBackground = true
         appActive = false
         captureTickets.removeAll()
-        cancelPairing()
         copyTask?.cancel()
         eventRefresh?.cancel()
         eventRefresh = nil
@@ -847,50 +861,27 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         presencePoll = nil
         publishRuntimeSnapshot(active: false)
 
-        guard nativeMode, nativeState != .suspended, nativeState != .suspending else { return }
-        guard suspendTask == nil else { return }
+        #if canImport(UIKit)
+        if nativeMode { UniSyncAppDelegate.scheduleBackgroundSync() }
+        #endif
+        startSuspensionHandoff()
+    }
 
+    private func startSuspensionHandoff() {
+        guard nativeState == .ready || nativeState == .starting, !scheduledSyncRunning, suspendTask == nil else { return }
         #if canImport(UIKit)
         beginBackgroundTaskIfNeeded()
         #endif
-
-        // Reuse the OS handoff grant only for an action or a recently observed live
-        // prompt. No discovery, state polling or automatic decisions in the background.
-        let teamDeadline = ContinuousClock.now.advanced(by: .seconds(20))
-        #if canImport(UIKit)
-        let allowTeamGrace = backgroundTaskID != .invalid && hasLiveTeamWork
-        #else
-        let allowTeamGrace = false
-        #endif
-        let activeBeforeSuspend = hasActiveTransfers || !materializationTasks.isEmpty || capturing
+        let enteredAt = ContinuousClock.now
+        let priorRefreshes = completedRefreshes
         suspendTask = Task { [weak self] in
             guard let self else { return }
-            if activeBeforeSuspend || allowTeamGrace {
-                // Give short in-flight transfers or captures a brief window to finish inside the iOS background grant.
-                while ContinuousClock.now < teamDeadline && !Task.isCancelled && !self.appActive {
-                    if activeBeforeSuspend && self.nativeReady {
-                        let refreshed = await Task.detached {
-                            let bridge = UniSyncIOSBridge.shared
-                            let pairedIDs = Self.fetchPairedPeerIDs(fromStatusJSON: bridge.status())
-                            let list = SendStageManager.shared.refreshTransfers(
-                                listTransfers: { bridge.listTransfers() },
-                                fetchPairedPeerIds: { pairedIDs }
-                            )
-                            return (list, pairedIDs)
-                        }.value
-                        if let list = refreshed.0 {
-                            self.applyTransfers(list, pairedPeerIDs: refreshed.1)
-                        }
-                    }
-                    let waitingForTeam = allowTeamGrace && ContinuousClock.now < teamDeadline && self.hasLiveTeamWork
-                    if !waitingForTeam && !self.hasActiveTransfers && self.materializationTasks.isEmpty && !self.capturing {
-                        break
-                    }
-                    try? await Task.sleep(for: .milliseconds(500))
-                }
+            while !Task.isCancelled && !self.appActive && self.hasHandoffTime(since: enteredAt) {
+                if self.completedRefreshes != priorRefreshes && !self.hasLiveBackgroundWork
+                    && enteredAt.duration(to: .now) >= .seconds(2) { break }
+                self.refresh(reloadHistory: false)
+                try? await Task.sleep(for: .seconds(1))
             }
-            // Foregrounding or expiration already ended this task's grant. A
-            // subsequent background transition may now own a different grant.
             guard !Task.isCancelled, !self.appActive else { return }
             await self.releaseEngineForSuspension(reason: "iOS suspended UniSync while this transfer was in progress.")
             guard !Task.isCancelled else { return }
@@ -899,26 +890,108 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
+    private var hasLiveBackgroundWork: Bool {
+        transfers.contains { $0.status == "transferring" } || preparingTransfers > 0
+            || !retryingBatchRecipients.isEmpty || hasLiveTeamWork || streamingTeamTransfer
+            || !materializationTasks.isEmpty || capturing
+            || pairingSession != nil || joiningPairing || queueDrainTask != nil
+            || nativeState == .starting
+            || (lastSyncActivity.map { $0.duration(to: .now) < .seconds(5) } ?? false)
+    }
+
+    private func hasHandoffTime(since enteredAt: ContinuousClock.Instant) -> Bool {
+        #if canImport(UIKit)
+        guard backgroundTaskID != .invalid else { return false }
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        // Leave time to stop Rust and close SQLCipher before UIKit expires the grant.
+        if remaining < Double.greatestFiniteMagnitude { return remaining > 8 }
+        return enteredAt.duration(to: .now) < .seconds(20)
+        #else
+        return false
+        #endif
+    }
+
+    func runScheduledSync(processing: Bool) async -> Bool {
+        #if canImport(UIKit)
+        if !UIApplication.shared.isProtectedDataAvailable {
+            // The shared profile and identity use after-first-unlock protection and can
+            // still be available while the screen is locked. Never bootstrap an identity here.
+            guard var identity = try? SharedKeychainVault().load(), !identity.isEmpty else { return false }
+            SharedKeychainVault.zeroize(&identity)
+        }
+        #endif
+        guard nativeMode, !scheduledSyncRunning, !Task.isCancelled else { return false }
+        if appActive { return await reconnectAndRead() }
+        scheduledSyncRunning = true
+        suspendTask?.cancel()
+        suspendTask = nil
+        endBackgroundTaskIfNeeded()
+        defer {
+            scheduledSyncRunning = false
+            if enteredBackground && !appActive { startSuspensionHandoff() }
+        }
+        startNativeEngine()
+
+        let started = ContinuousClock.now
+        let catchUpWindow: Duration = processing ? .seconds(20) : .seconds(8)
+        let deadline = started.advanced(by: processing ? .seconds(52) : .seconds(22))
+        var readySince: ContinuousClock.Instant?
+        let priorRefreshes = completedRefreshes
+        while !Task.isCancelled, !appActive, ContinuousClock.now < deadline {
+            if nativeReady {
+                if readySince == nil { readySince = .now }
+                if let readySince, readySince.duration(to: .now) >= catchUpWindow,
+                   completedRefreshes != priorRefreshes, !hasLiveBackgroundWork { break }
+                refresh(reloadHistory: false)
+            } else if nativeState == .failed { break }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        if !appActive {
+            await releaseEngineForSuspension(reason: "iOS background sync ended before the transfer completed.")
+        }
+        return !Task.isCancelled && completedRefreshes != priorRefreshes
+    }
+
     private func releaseEngineForSuspension(reason: String) async {
         if let existingStop = stopEngineTask {
             await existingStop.value
-            return
+            if stopEngineTask == existingStop { stopEngineTask = nil }
         }
+        guard let stopTask = beginEngineStop(reason: reason) else { return }
+        await stopTask.value
+        if stopEngineTask == stopTask { stopEngineTask = nil }
+    }
+
+    private func beginEngineStop(reason: String) -> Task<Void, Never>? {
+        guard !appActive, stopEngineTask == nil,
+              nativeState == .ready || nativeState == .starting else { return nil }
 
         // Record truthful interruption state for any transfer still in flight before stopping the engine.
         recordInterruptedTransfers(reason: reason)
+        nativeState = .suspending
+        bridge.closeEngineAdmission()
+        cancelPairing()
+        streamingTeamTransfer = false
+        statusGeneration += 1
+        eventRefresh?.cancel()
+        eventRefresh = nil
         let inFlightStart = startEngineTask
         startEngineTask?.cancel()
         startEngineTask = nil
         presencePoll?.cancel()
         presencePoll = nil
+        let inFlightRefresh = refreshTask
         refreshTask?.cancel()
         refreshTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        refreshPending = false
+        seedBackgroundArrivals = false
+        reloadHistoryPending = false
+        queueDrainTask?.cancel()
+        queueDrainRequested = false
+        for task in materializationTasks.values { task.cancel() }
         resetStaleHistory()
-
-        if nativeState == .ready || nativeState == .starting {
-            nativeState = .suspending
-        }
 
         let stopTask = Task { [weak self] in
             // Wait for any cancelled startup task to unwind cleanly before stopping.
@@ -933,18 +1006,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 _ = UniSyncIOSBridge.shared.stop()
                 lockToRelease?.release()
             }.value
+            await inFlightRefresh?.value
 
             // Only transition to `.suspended` AFTER stop() + lock.release() have completed.
             if self.nativeState == .suspending {
                 self.nativeState = .suspended
             }
-            self.publishRuntimeSnapshot(active: false)
+            self.publishRuntimeSnapshot(active: self.appActive)
+            await withCheckedContinuation { continuation in
+                self.runtimeSnapshotWriter.async { continuation.resume() }
+            }
         }
         stopEngineTask = stopTask
-        await stopTask.value
-        if stopEngineTask == stopTask {
-            stopEngineTask = nil
-        }
+        return stopTask
     }
 
     private func recordInterruptedTransfers(reason: String) {
@@ -984,15 +1058,33 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     #if canImport(UIKit)
     private func beginBackgroundTaskIfNeeded() {
         guard backgroundTaskID == .invalid else { return }
+        let generation = UUID()
+        backgroundTaskGeneration = generation
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "org.unisync.ios.suspend-handoff") { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, !self.appActive, self.backgroundTaskID != .invalid else { return }
+            guard let self, self.backgroundTaskGeneration == generation else { return }
+            let reason = "iOS background execution time expired before the transfer completed."
+            var stopping: Task<Void, Never>?
+            if !self.appActive {
                 self.suspendTask?.cancel()
                 self.suspendTask = nil
-                await self.releaseEngineForSuspension(reason: "iOS background execution time expired before the transfer completed.")
-                self.endBackgroundTaskIfNeeded()
+                stopping = self.beginEngineStop(reason: reason) ?? self.stopEngineTask
+                if stopping != nil && self.nativeState == .starting {
+                    self.startEngineTask?.cancel()
+                    self.startEngineTask = nil
+                    self.nativeState = .suspending
+                }
+            }
+            // UIKit requires the expiration handler to end the grant promptly. The
+            // stop task still owns the profile until all native calls have returned.
+            self.endBackgroundTaskIfNeeded()
+            if let stopping {
+                Task { @MainActor [weak self] in
+                    await stopping.value
+                    if self?.stopEngineTask == stopping { self?.stopEngineTask = nil }
+                }
             }
         }
+        if backgroundTaskID == .invalid { backgroundTaskGeneration = nil }
     }
     #endif
 
@@ -1001,6 +1093,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard backgroundTaskID != .invalid else { return }
         let id = backgroundTaskID
         backgroundTaskID = .invalid
+        backgroundTaskGeneration = nil
         UIApplication.shared.endBackgroundTask(id)
         #endif
     }
@@ -1019,6 +1112,16 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Refresh, Policy & Events
 
+    func prepareBackgroundArrivalNotifications() async {
+        guard nativeReady else {
+            BackgroundArrivals.resetBaseline()
+            return
+        }
+        seedBackgroundArrivals = true
+        refresh(reloadHistory: false)
+        await refreshTask?.value
+    }
+
     func refresh(reloadHistory: Bool = true) {
         guard nativeReady else { return }
         refreshPending = true
@@ -1032,9 +1135,15 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 let arrival = self.pendingArrival
                 self.statusGeneration += 1
                 let statusGen = self.statusGeneration
-                let responses = await Task.detached {
+                let readBackgroundState = self.enteredBackground || self.scheduledSyncRunning
+                let readHistory = self.appActive
+                let seedingArrivals = self.seedBackgroundArrivals
+                let checkTeamOffers = seedingArrivals || readBackgroundState
+                    || UserDefaults.standard.bool(forKey: BackgroundArrivals.enabledKey)
+                self.seedBackgroundArrivals = false
+                let snapshot = Task.detached {
                     let bridge = UniSyncIOSBridge.shared
-                    let searchResp = Result { try Self.fetchHistory(ClipboardHistoryQuery()) }
+                    let searchResp = readHistory ? Result { try Self.fetchHistory(ClipboardHistoryQuery()) } : nil
                     let statusResp = bridge.status()
                     let pairedPeerIDs = Self.fetchPairedPeerIDs(fromStatusJSON: statusResp)
                     let refreshedTransfers = SendStageManager.shared.refreshTransfers(
@@ -1045,14 +1154,21 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         searchResp,
                         statusResp,
                         refreshedTransfers,
-                        bridge.clipboardDownloadPolicy(),
+                        readHistory ? bridge.clipboardDownloadPolicy() : nil,
                         bridge.listActiveOtps(),
-                        bridge.getOtpConfig(),
-                        bridge.smartLensCounts(),
+                        readHistory ? bridge.getOtpConfig() : nil,
+                        readHistory ? bridge.smartLensCounts() : nil,
                         bridge.workspace("workspace.summary", "{}"),
-                        pairedPeerIDs
+                        pairedPeerIDs,
+                        checkTeamOffers ? bridge.workspace("inbox.list", "{}") : nil,
+                        readBackgroundState ? bridge.workspace("inbox.history", "{}") : nil
                     )
-                }.value
+                }
+                let responses = await withTaskCancellationHandler {
+                    await snapshot.value
+                } onCancel: {
+                    snapshot.cancel()
+                }
 
                 guard !Task.isCancelled, self.nativeReady else { return }
                 let summary: WorkspaceSummary? = try? Self.decode(responses.7)
@@ -1060,81 +1176,104 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     if summary.work_safe && self.workspaceSummary?.work_safe != true {
                         self.purgeMaterializedClips()
                     }
-                    if self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
+                    if self.appActive, self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
                         Task { await MailCodes.resume() }
                     }
                     self.workspaceSummary = summary
                 }
 
-                if let policyState: ClipboardDownloadPolicyState = try? Self.decode(responses.3) {
+                if let raw = responses.3, let policyState: ClipboardDownloadPolicyState = try? Self.decode(raw) {
                     if policyState != self.clipboardPolicyState {
                         self.clipboardPolicyState = policyState
                     }
                     self.policyLoaded = true
                 }
 
-                if let otps: [NativeRecord] = try? Self.decode(responses.4) {
+                let otps: [NativeRecord]? = try? Self.decode(responses.4)
+                if let otps {
                     let mapped = otps.map(\.item)
                     if mapped != self.activeOtps { self.activeOtps = mapped }
                 }
 
-                if let cfg: OtpConfig = try? Self.decode(responses.5), cfg != self.otpConfig {
+                if let raw = responses.5, let cfg: OtpConfig = try? Self.decode(raw), cfg != self.otpConfig {
                     self.otpConfig = cfg
                 }
 
-                if let counts: SmartLensCounts = try? Self.decode(responses.6), counts != self.smartLensCounts {
+                if let raw = responses.6, let counts: SmartLensCounts = try? Self.decode(raw), counts != self.smartLensCounts {
                     self.smartLensCounts = counts
                 }
 
-                if statusGen == self.statusGeneration, let status: NativeStatus = try? Self.decode(responses.1) {
-                    self.apply(status)
+                if let status: NativeStatus = try? Self.decode(responses.1) {
+                    if statusGen == self.statusGeneration { self.apply(status) }
+                    if summary != nil { self.completedRefreshes += 1 }
                 }
 
-                do {
-                    let page = try responses.0.get()
-                    guard summary != nil, self.matchesWorkspace(page) else {
-                        throw NativeError(message: "Space changed. Refresh clipboard history.")
-                    }
-                    let items = page.items
-                    let changed = page != self.recentPage
-                    let scopeChanged = self.recentPage.map { !self.matchesWorkspace($0) } ?? true
-                    self.recentPage = page
-                    if scopeChanged {
-                        self.resetHistory()
-                    } else if changed || reloadHistory {
-                        if self.historyQuery == ClipboardHistoryQuery(), !self.loadingHistory,
-                           self.items.count <= page.items.count {
-                            self.displayHistory(page.items, cursor: page.cursor)
-                        } else {
-                            self.loadHistory(refreshing: true)
+                if let history = responses.0, self.appActive {
+                    do {
+                        let page = try history.get()
+                        guard summary != nil, self.matchesWorkspace(page) else {
+                            throw NativeError(message: "Space changed. Refresh clipboard history.")
                         }
-                    }
-                    if let shown = self.arrival, !items.contains(where: { $0.id == shown.item.id }) {
+                        let items = page.items
+                        let changed = page != self.recentPage
+                        let scopeChanged = self.recentPage.map { !self.matchesWorkspace($0) } ?? true
+                        self.recentPage = page
+                        if scopeChanged {
+                            self.resetHistory()
+                        } else if changed || reloadHistory {
+                            if self.historyQuery == ClipboardHistoryQuery(), !self.loadingHistory,
+                               self.items.count <= page.items.count {
+                                self.displayHistory(page.items, cursor: page.cursor)
+                            } else {
+                                self.loadHistory(refreshing: true)
+                            }
+                        }
+                        if let shown = self.arrival, !items.contains(where: { $0.id == shown.item.id }) {
+                            self.dismissArrival()
+                        }
+                        if self.appActive, let arrival, self.pendingArrival == arrival,
+                           let item = items.first(where: { $0.id == arrival.id }) {
+                            self.presentArrival(item)
+                            self.pendingArrival = nil
+                            if let generation = arrival.automaticPasteGeneration {
+                                self.maybeAutoApplyRemotePaste(
+                                    item,
+                                    generation: generation,
+                                    receivedInstant: arrival.receivedInstant
+                                )
+                            }
+                        }
+                    } catch {
+                        self.resetStaleHistory()
+                        self.activeOtps = []
+                        self.selected = []
+                        self.smartLensCounts = .empty
                         self.dismissArrival()
+                        self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
                     }
-                    if self.appActive, let arrival, self.pendingArrival == arrival,
-                       let item = items.first(where: { $0.id == arrival.id }) {
-                        self.presentArrival(item)
-                        self.pendingArrival = nil
-                        if let generation = arrival.automaticPasteGeneration {
-                            self.maybeAutoApplyRemotePaste(
-                                item,
-                                generation: generation,
-                                receivedInstant: arrival.receivedInstant
-                            )
-                        }
-                    }
-                } catch {
-                    self.resetStaleHistory()
-                    self.activeOtps = []
-                    self.selected = []
-                    self.smartLensCounts = .empty
-                    self.dismissArrival()
-                    self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
                 }
 
                 if let list = responses.2 {
                     self.applyTransfers(list, pairedPeerIDs: responses.8)
+                }
+                if let raw = responses.10, let history: BackgroundTeamHistory = try? Self.decode(raw) {
+                    self.streamingTeamTransfer = history.history.contains { $0.status == "streaming" }
+                }
+                let background = !seedingArrivals && !self.appActive && (self.enteredBackground || self.scheduledSyncRunning)
+                if self.appActive || background || seedingArrivals {
+                    if let otps, let localID = self.localDeviceID {
+                        if BackgroundArrivals.observe(otps.filter { $0.origin_device_id != nil && $0.origin_device_id != localID }
+                            .map { $0.id.uuidString }, kind: .code, background: background) { self.lastSyncActivity = .now }
+                    }
+                    if let transfers = responses.2 {
+                        if BackgroundArrivals.observe(transfers.filter { $0.direction == "incoming" && ($0.isActive || $0.status == "completed") }
+                            .map(\.id), kind: .file, background: background) { self.lastSyncActivity = .now }
+                    }
+                    if let rawOffers = responses.9, let inbox: BackgroundTeamOffers = try? Self.decode(rawOffers) {
+                        if BackgroundArrivals.observe(inbox.offers.map { "\($0.id).\($0.time)" }, kind: .team, background: background) {
+                            self.lastSyncActivity = .now
+                        }
+                    }
                 }
             }
             self?.refreshTask = nil
@@ -1334,16 +1473,41 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func noteForeground() {
-        guard nativeReady else { return }
-        Task.detached { _ = UniSyncIOSBridge.shared.refreshConnectivity() }
-        refresh()
+        guard nativeReady, reconnectTask == nil else { return }
+        reconnectTask = Task { [weak self] in
+            let reconnect = Task.detached { UniSyncIOSBridge.shared.refreshConnectivity() }
+            let response = await withTaskCancellationHandler {
+                await reconnect.value
+            } onCancel: {
+                reconnect.cancel()
+            }
+            guard let self, !Task.isCancelled, self.nativeReady else { return }
+            if let result: NativeReconnectResult = try? Self.decode(response), result.refreshed {
+                self.reconnectLog.debug("Requested connectivity refresh")
+            } else {
+                self.reconnectLog.notice("Connectivity refresh was unavailable")
+            }
+            self.reconnectTask = nil
+            self.refresh()
+        }
         drainSharedQueue()
+    }
+
+    private struct NativeReconnectResult: Decodable, Sendable { let refreshed: Bool }
+
+    private func reconnectAndRead() async -> Bool {
+        let priorRefreshes = completedRefreshes
+        noteForeground()
+        await reconnectTask?.value
+        await refreshTask?.value
+        return !Task.isCancelled && completedRefreshes != priorRefreshes
     }
 
     private func receive(_ event: NativeEvent) {
         switch event {
         case .pairingCompleted: cancelPairing()
         case .remotePaste(let id):
+            lastSyncActivity = .now
             if appActive {
                 pendingArrival = RemoteArrival(
                     id: id,
@@ -1353,7 +1517,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }
         case .changed: break
         }
-        guard appActive, nativeReady, eventRefresh == nil else { return }
+        guard appActive || enteredBackground || scheduledSyncRunning, nativeReady, eventRefresh == nil else { return }
         eventRefresh = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let self else { return }
@@ -1412,12 +1576,20 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             },
             mainAppActive: active
         )
-        Task.detached(priority: .utility) {
+        runtimeSnapshotWriter.async {
             SharedImportQueue.saveRuntimeSnapshot(snapshot)
         }
     }
 
     // MARK: - Share Extension Persistent Queue Coordination
+
+    private var canDrainSharedQueue: Bool {
+        #if canImport(UIKit)
+        return appActive || scheduledSyncRunning || backgroundTaskID != .invalid
+        #else
+        return appActive || scheduledSyncRunning
+        #endif
+    }
 
     func refreshSharedQueueSnapshot() {
         guard UniSyncSharedContainer.isAvailable else {
@@ -1463,24 +1635,32 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             }.value
             self.sharedQueueEntries = initialEntries
 
-            let pendingOtpRequests = await Task.detached(priority: .userInitiated) {
-                SharedOtpQueue.drainAll()
-            }.value
-            if !pendingOtpRequests.isEmpty {
-                await Task.detached(priority: .userInitiated) {
-                    for req in pendingOtpRequests {
-                        _ = UniSyncIOSBridge.shared.captureOtp(req.input)
-                    }
+            if self.canDrainSharedQueue && self.nativeReady {
+                let pending = await Task.detached(priority: .userInitiated) {
+                    SharedOtpQueue.drainAll(removing: false)
                 }.value
-                self.refresh()
+                for request in pending {
+                    guard self.canDrainSharedQueue, self.nativeReady, !Task.isCancelled else { break }
+                    do {
+                        try await Task.detached(priority: .userInitiated) {
+                            let _: NativeRecord? = try Self.decodeOptional(UniSyncIOSBridge.shared.captureOtp(request.input))
+                            try SharedOtpQueue.acknowledge(request.id)
+                        }.value
+                    } catch { continue }
+                }
+                if !pending.isEmpty { self.refresh() }
             }
 
-            while self.nativeReady && self.appActive && !Task.isCancelled {
+            while self.nativeReady && self.canDrainSharedQueue && !Task.isCancelled {
                 let claimed = await Task.detached(priority: .userInitiated) {
                     SharedImportQueue.claimNextQueuedEntry()
                 }.value
                 self.sharedQueueEntries = await Task.detached { SharedImportQueue.listEntries() }.value
                 guard let entry = claimed else { break }
+                guard self.nativeReady, !Task.isCancelled else {
+                    await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
+                    break
+                }
 
                 switch entry.destination {
                 case .clipboard:
@@ -1493,10 +1673,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         catch { self.message = "Clip saved. Couldn’t save the description. " + error.localizedDescription }
                         await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
                         self.refresh()
-                    } catch is CancellationError {
-                        await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
-                        break
                     } catch {
+                        if Task.isCancelled || !self.nativeReady || error is CancellationError {
+                            await Task.detached { SharedImportQueue.requeueInterrupted(id: entry.id) }.value
+                            break
+                        }
                         await Task.detached {
                             SharedImportQueue.markFailed(id: entry.id, message: error.localizedDescription)
                         }.value
@@ -2809,45 +2990,54 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         preparingTransfers += 1
         defer { preparingTransfers -= 1 }
-        let outcome: (offer: SendBatchOfferResult, refreshedTransfers: [NativeFileTransfer]?, pairedPeerIDs: Set<String>) =
-            try await Task.detached(priority: .userInitiated) {
-                let stage = try SendStageManager.shared.stage(urls: urls, requireAll: queueClaim != nil)
-                guard !stage.stagedPaths.isEmpty else {
-                    throw NativeError(message: "Couldn't read the selected files. Try picking them again.")
-                }
+        let worker = Task.detached(priority: .userInitiated) { () -> (offer: SendBatchOfferResult, refreshedTransfers: [NativeFileTransfer]?, pairedPeerIDs: Set<String>) in
+            let stage = try SendStageManager.shared.stage(urls: urls, requireAll: queueClaim != nil)
+            guard !stage.stagedPaths.isEmpty else {
+                throw NativeError(message: "Couldn't read the selected files. Try picking them again.")
+            }
+            if Task.isCancelled {
+                SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                throw CancellationError()
+            }
 
-                let bridge = UniSyncIOSBridge.shared
-                let statusJSON = bridge.status()
-                guard let status: NativeStatus = try? Self.decode(statusJSON) else {
-                    SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
-                    throw NativeError(message: "Couldn't check paired devices. Try again when sync is running.")
-                }
+            let bridge = UniSyncIOSBridge.shared
+            let statusJSON = bridge.status()
+            guard let status: NativeStatus = try? Self.decode(statusJSON) else {
+                SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                throw NativeError(message: "Couldn't check paired devices. Try again when sync is running.")
+            }
 
-                let pairedPeers = status.peers.filter { !$0.is_self }.map(\.peer)
-                let pairedPeerIDs = Set(pairedPeers.map(\.deviceId))
+            let pairedPeers = status.peers.filter { !$0.is_self }.map(\.peer)
+            let pairedPeerIDs = Set(pairedPeers.map(\.deviceId))
 
-                let offer = await SendBatchCoordinator.offerToRecipients(
-                    stage: stage,
-                    requestedPeerIds: uniquePeerIDs,
-                    peers: pairedPeers,
-                    note: cleanNote,
-                    stageManager: SendStageManager.shared,
-                    retainBatchPin: retainBatchPin
-                ) { peerID, paths, offerNote in
-                    if let queueClaim {
-                        return SharedImportQueue.offerQueuedFile(claim: queueClaim, peerId: peerID) {
-                            bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
-                        }
+            let offer = await SendBatchCoordinator.offerToRecipients(
+                stage: stage,
+                requestedPeerIds: uniquePeerIDs,
+                peers: pairedPeers,
+                note: cleanNote,
+                stageManager: SendStageManager.shared,
+                retainBatchPin: retainBatchPin
+            ) { peerID, paths, offerNote in
+                guard !Task.isCancelled else { return #"{"ok":false,"error":"Native engine unavailable"}"# }
+                if let queueClaim {
+                    return SharedImportQueue.offerQueuedFile(claim: queueClaim, peerId: peerID) {
+                        bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
                     }
-                    return bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
                 }
+                return bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+            }
 
-                let refreshed = SendStageManager.shared.refreshTransfers(
-                    listTransfers: { bridge.listTransfers() },
-                    fetchPairedPeerIds: { pairedPeerIDs }
-                )
-                return (offer, refreshed, pairedPeerIDs)
-            }.value
+            let refreshed = SendStageManager.shared.refreshTransfers(
+                listTransfers: { bridge.listTransfers() },
+                fetchPairedPeerIds: { pairedPeerIDs }
+            )
+            return (offer, refreshed, pairedPeerIDs)
+        }
+        let outcome = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
 
         let offer = outcome.offer
         let visibleBatch: SendBatchState?
@@ -3150,9 +3340,19 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func setAutoAcceptTransfers(_ enabled: Bool) {
-        autoAcceptTransfers = enabled
         guard nativeReady else { return }
-        Task.detached { _ = UniSyncIOSBridge.shared.configureTransfers(autoAccept: enabled) }
+        guard !updatingAutoAcceptTransfers else { return }
+        updatingAutoAcceptTransfers = true
+        Task { [weak self] in
+            let response = await Task.detached { UniSyncIOSBridge.shared.setAutoAcceptPreference(enabled) }.value
+            guard let self else { return }
+            updatingAutoAcceptTransfers = false
+            guard let result: NativeUpdatedResult = try? Self.decode(response), result.updated else {
+                showToast("Couldn’t update transfer settings", kind: .warning)
+                return
+            }
+            autoAcceptTransfers = enabled
+        }
     }
 
     // MARK: - Updates
