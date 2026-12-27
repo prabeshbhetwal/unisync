@@ -147,7 +147,7 @@ async fn a_removed_member_needs_a_new_decision_by_the_host() {
     assert!(guest.join_team_circle_room_code(tid, addr, &old_code).await.is_err());
     // Knowing the current code is not enough either.
     assert!(guest.join_team_circle_room_code(tid, addr, &new_code).await.is_err());
-    assert_eq!(host.list_team_circles().unwrap()[0].users.len(), 1);
+    assert_eq!(host.list_team_circles().unwrap()[0].members.len(), 1);
 
     // Somebody else can still use it.
     let other = start(dir.path(), "Other").await;
@@ -270,4 +270,68 @@ async fn delivery_results_return_after_a_restart() {
     assert!(verified(&host));
     host.shutdown();
     guest.shutdown();
+}
+
+#[tokio::test]
+async fn members_that_were_offline_learn_about_the_end_of_a_team() {
+    for dissolve in [true, false] {
+        let dir = tempdir().unwrap();
+        let (host, guest, tid, _) = team_of_two(dir.path()).await;
+        guest.shutdown();
+        drop(guest);
+        if dissolve {
+            host.leave_team_circle(tid, true).await.unwrap();
+        } else {
+            let person = host.list_team_circles().unwrap()[0].members.iter()
+                .find(|u| u.user_id != host.user_identity().user_id).unwrap().user_id;
+            host.revoke_team_member(tid, person, None, None).await.unwrap();
+        }
+        let guest = start(dir.path(), "Guest").await;
+        let _ = guest.ensure_team_connected(host.device_id(), tid).await;
+        until("the guest learns about it", || guest.list_team_circles().unwrap().is_empty()).await;
+        guest.shutdown();
+        host.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_departure_changes_nothing() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    // A member cannot end the team for everybody.
+    assert!(guest.leave_team_circle(tid, true).await.is_err());
+    // The only host cannot leave the others without one.
+    assert!(host.leave_team_circle(tid, false).await.is_err());
+    assert_eq!(guest.list_team_circles().unwrap().len(), 1);
+    assert_eq!(host.list_team_circles().unwrap()[0].users.len(), 2);
+
+    // After a hand-over the first host can go, and the team keeps working.
+    host.transfer_team_host(tid, guest.user_identity().user_id).await.unwrap();
+    until("the guest becomes host", || {
+        guest.list_team_circles().unwrap()[0].local_role == TeamRole::Host
+    }).await;
+    host.leave_team_circle(tid, false).await.unwrap();
+    assert!(host.list_team_circles().unwrap().is_empty());
+    until("the guest sees the departure", || {
+        guest.list_team_circles().unwrap()[0].members.len() == 1
+    }).await;
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn a_cancelled_offer_disappears_from_a_device_that_was_offline() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let clip = copy_text(&host, "Agenda").await;
+    let sent = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+    guest.shutdown();
+    drop(guest);
+    host.cancel_team_dispatch(sent.device_receipts[0].dispatch_id).await.unwrap();
+    let guest = start(dir.path(), "Guest").await;
+    let _ = guest.ensure_team_connected(host.device_id(), tid).await;
+    until("the offer is withdrawn", || guest.list_pending_team_offers().is_empty()).await;
+    guest.shutdown();
+    host.shutdown();
 }
