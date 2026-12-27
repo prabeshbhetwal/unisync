@@ -990,7 +990,9 @@ class UniSyncForegroundService : Service() {
 
         fun profileDirectory(context: Context): File = context.filesDir.resolve("unisync-data")
 
-        fun hasProfile(context: Context): Boolean = profileDirectory(context).isDirectory
+        /** True once this phone is set up. A first-run restore makes the folder before it has succeeded. */
+        fun hasProfile(context: Context): Boolean =
+            profileDirectory(context).isDirectory && !UniSyncPrefs.setupUnfinished(context)
 
         // A queued Android intent is not proof the service has begun startup.
         // Suppress duplicate requests briefly, then allow retry even if Android

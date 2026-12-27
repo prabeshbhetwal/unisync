@@ -90,6 +90,7 @@ object UniSyncPrefs {
     const val KEY_ACCENT = "accent"
     const val KEY_ONBOARDING_DONE = "onboardingDone"
     const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
+    private const val KEY_SETUP_UNFINISHED = "setupUnfinished"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
     const val KEY_PASTE_INCOMING_CLIPS = "pasteIncomingClips"
     const val KEY_STOPPED_BY_USER = "stoppedByUser"
@@ -141,6 +142,18 @@ object UniSyncPrefs {
         val edit = prefs(context).edit().putBoolean(KEY_ONBOARDING_DONE, done)
         if (done) edit.putString(KEY_GUIDE_VERSION, BuildConfig.VERSION_NAME)
         edit.apply()
+    }
+
+    /**
+     * True while a first-run restore has made the profile folder but has not succeeded. Phones set up
+     * before this was recorded have a folder and no entry, so they count as finished.
+     */
+    fun setupUnfinished(context: Context): Boolean = prefs(context).getBoolean(KEY_SETUP_UNFINISHED, false)
+
+    fun setSetupUnfinished(context: Context, unfinished: Boolean) {
+        prefs(context).edit().apply {
+            if (unfinished) putBoolean(KEY_SETUP_UNFINISHED, true) else remove(KEY_SETUP_UNFINISHED)
+        }.commit()
     }
 
     fun automaticClipboardSync(context: Context): Boolean =

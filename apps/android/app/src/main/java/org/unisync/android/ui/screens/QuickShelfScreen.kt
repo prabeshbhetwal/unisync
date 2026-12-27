@@ -2855,7 +2855,7 @@ internal fun QuickShelfContent(
                 detailClipId = null
                 requestDeleteClip(detailClip)
             },
-            onSaveEdit = { newText -> scope.launch { controller.editClipText(detailClip.id, newText) } },
+            onSaveEdit = { newText -> controller.editClipText(detailClip.id, newText) != null },
             onUpdateTags = { actions.updateTags(item, it) },
             onViewImage = { show -> actions.whenVisible(item, show) },
             attachmentRequest = actions.attachmentRequest(item),

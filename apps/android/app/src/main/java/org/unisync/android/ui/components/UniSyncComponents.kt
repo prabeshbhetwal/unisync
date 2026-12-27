@@ -91,6 +91,7 @@ import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.theme.ChipTone
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncMicro
+import org.unisync.android.ui.theme.UniSyncMicroName
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
@@ -131,7 +132,7 @@ fun Modifier.announced(): Modifier = semantics { liveRegion = LiveRegionMode.Pol
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text.uppercase(Locale.ROOT),
-        style = UniSyncMicro,
+        style = UniSyncMicroName,
         color = UniSyncTheme.colors.text.tertiary,
         modifier = modifier.asHeading().padding(horizontal = 4.dp, vertical = 4.dp)
     )
@@ -215,7 +216,7 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
                 .clip(CircleShape)
                 .background(color)
         )
-        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicro, color = color, maxLines = 1)
+        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicroName, color = color, maxLines = 1)
     }
 }
 
@@ -663,7 +664,7 @@ fun PeerFilterStrip(
                 )
                 Text(
                     text = "All",
-                    style = UniSyncMicro,
+                    style = UniSyncMicroName,
                     color = if (selected) c.accent.fg else c.text.tertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -705,7 +706,7 @@ fun PeerFilterStrip(
                 )
                 Text(
                     text = displayName,
-                    style = UniSyncMicro,
+                    style = UniSyncMicroName,
                     color = if (selected) c.accent.fg else c.text.tertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

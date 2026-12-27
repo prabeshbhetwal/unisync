@@ -62,6 +62,7 @@ import org.unisync.android.ui.state.isVaultBackup
 import org.unisync.android.ui.state.mergeVaultBackup
 import org.unisync.android.ui.state.restoredMessage
 import org.unisync.android.ui.state.stageBackup
+import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
 
 internal class AndroidMigrationModel : ViewModel() {
@@ -98,6 +99,7 @@ internal class AndroidMigrationModel : ViewModel() {
         if (restoring) return false
         val profile = UniSyncForegroundService.profileDirectory(context)
         return if (profile.mkdirs() || profile.isDirectory) {
+            UniSyncPrefs.setSetupUnfinished(context, false)
             completed = true
             true
         } else {
@@ -123,7 +125,7 @@ internal class AndroidMigrationModel : ViewModel() {
                         check(response.optBoolean("ok")) { response.optString("error", "Restore failed") }
                     }
                     null
-                }
+                }.onSuccess { UniSyncPrefs.setSetupUnfinished(context, false) }
             }
             restoring = false
             result.onSuccess { count ->
@@ -140,6 +142,7 @@ internal class AndroidMigrationModel : ViewModel() {
     /** A clip backup is merged into an open vault, so this phone is set up first. */
     private suspend fun restoreClips(context: Context, archive: Uri, passphrase: String): Int {
         val profile = UniSyncForegroundService.profileDirectory(context)
+        if (!profile.isDirectory) UniSyncPrefs.setSetupUnfinished(context, true)
         check(profile.mkdirs() || profile.isDirectory) { "The UniSync profile folder could not be created" }
         check(UniSyncForegroundService.start(context) && UniSyncForegroundService.awaitEngine()) {
             UniSyncForegroundService.startError ?: "UniSync could not start. Try again."

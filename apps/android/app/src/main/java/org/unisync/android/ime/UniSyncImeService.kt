@@ -365,7 +365,7 @@ class UniSyncImeService : InputMethodService() {
             }
             return
         }
-        if (!UniSyncForegroundService.profileDirectory(this).isDirectory) {
+        if (!UniSyncForegroundService.hasProfile(this)) {
             if (announce) Toast.makeText(this, CaptureResult.UNAVAILABLE.message, Toast.LENGTH_SHORT).show()
             return
         }

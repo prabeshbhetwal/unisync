@@ -1675,6 +1675,8 @@ internal class TeamDispatchController(
     var lastSent by mutableStateOf<SentDraft?>(null)
         private set
 
+    /** Set while it isn't known whether a send went out. Nothing else is sent before that is settled. */
+    private var unconfirmed: DispatchAttempt? = null
     private var hasLoaded = false
     private var initialClipIds = emptyList<String>()
     private var loadedVersions = emptyMap<String, String?>()
@@ -2082,7 +2084,7 @@ internal class TeamDispatchController(
         }.distinct()
         if (recipientDeviceIds.isEmpty()) return Result.failure(IllegalArgumentException("Select recipient devices."))
 
-        return dispatch("Team dispatch failed.", visibleVersions, validation.reviewVersions) {
+        return dispatch(team.id, "Team dispatch failed.", visibleVersions, validation.reviewVersions) {
             repository.send(
                 teamCircleId = team.id,
                 itemIds = validation.effectiveItemIds,
@@ -2112,7 +2114,7 @@ internal class TeamDispatchController(
             return Result.failure(IllegalArgumentException(msg))
         }
         val team = requireNotNull(state.activeTeam)
-        return dispatch("Split & Route dispatch failed.", visibleVersions, validation.reviewVersions) {
+        return dispatch(team.id, "Split & Route dispatch failed.", visibleVersions, validation.reviewVersions) {
             repository.splitRoute(
                 teamCircleId = team.id,
                 routes = validation.routes,
@@ -2126,6 +2128,7 @@ internal class TeamDispatchController(
     }
 
     private suspend fun dispatch(
+        teamId: String,
         failureMessage: String,
         visibleVersions: Map<String, String>,
         currentVersions: Map<String, String>,
@@ -2138,18 +2141,11 @@ internal class TeamDispatchController(
         }
         state = state.copy(dispatching = true, dispatchError = null)
         return try {
-            val batch = submit()
-            ++receiptsRevision
-            val updatedBatches = listOf(batch) + state.batches.filterNot { it.batchId == batch.batchId }
+            settleEarlierSend()
+            val batch = confirmed(teamId) { submit() }
             lastSent = state.sentDraft(batch.batchId)
-            state = state.withoutDraft().copy(
-                receiptsLoading = false,
-                dispatching = false,
-                dispatchError = null,
-                batches = updatedBatches,
-                focusedBatchId = batch.batchId,
-                section = DispatchSection.RECEIPTS
-            )
+            state = state.withoutDraft().copy(dispatching = false, dispatchError = null)
+            showReceipt(batch)
             refreshAfterMutation(includeReceipts = false)
             Result.success(batch)
         } catch (e: CancellationException) {
@@ -2162,6 +2158,58 @@ internal class TeamDispatchController(
             loadInitial(initialClipIds)
             Result.failure(e)
         }
+    }
+
+    /**
+     * Runs [submit] and returns its receipt. A failure can hide a send that did go out, so the
+     * receipts are checked before the error is reported and the draft is offered again.
+     */
+    private suspend fun confirmed(teamId: String?, submit: suspend () -> BatchDispatchReceipt): BatchDispatchReceipt {
+        val attempt = DispatchAttempt(teamId, System.currentTimeMillis(), state.batches.map { it.batchId }.toSet())
+        unconfirmed = attempt
+        val batch = try {
+            submit()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val sent = try {
+                repository.receiptOf(attempt)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw IllegalStateException(SEND_UNCONFIRMED, e)
+            }
+            unconfirmed = null
+            sent ?: throw e
+        }
+        unconfirmed = null
+        return batch
+    }
+
+    /** Throws when an earlier send went out after all, or when that still can't be checked. */
+    private suspend fun settleEarlierSend() {
+        val sent = try {
+            repository.receiptOf(unconfirmed ?: return)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException(EARLIER_SEND_UNKNOWN, e)
+        }
+        unconfirmed = null
+        if (sent != null) {
+            showReceipt(sent)
+            error(EARLIER_SEND_FOUND)
+        }
+    }
+
+    private fun showReceipt(batch: BatchDispatchReceipt) {
+        ++receiptsRevision
+        state = state.copy(
+            receiptsLoading = false,
+            batches = listOf(batch) + state.batches.filterNot { it.batchId == batch.batchId },
+            focusedBatchId = batch.batchId,
+            section = DispatchSection.RECEIPTS
+        )
     }
 
     /** Brings the last sent draft back for review. */
@@ -2278,16 +2326,15 @@ internal class TeamDispatchController(
         }
         state = state.copy(retryingDispatchIds = state.retryingDispatchIds + dispatchId)
         return try {
-            val result = repository.retryDispatch(dispatchId, ttlSecs)
-            val updatedBatches = listOf(result.batch) + state.batches.filterNot { it.batchId == result.batch.batchId }
-            state = state.copy(
-                retryingDispatchIds = state.retryingDispatchIds - dispatchId,
-                batches = updatedBatches,
-                focusedBatchId = result.batch.batchId,
-                section = DispatchSection.RECEIPTS
-            )
+            settleEarlierSend()
+            val teamId = state.batches.firstOrNull { batch -> batch.deviceReceipts.any { it.dispatchId == dispatchId } }
+                ?.teamCircleId
+            var answer: RetryDispatchResult? = null
+            val batch = confirmed(teamId) { repository.retryDispatch(dispatchId, ttlSecs).also { answer = it }.batch }
+            state = state.copy(retryingDispatchIds = state.retryingDispatchIds - dispatchId)
+            showReceipt(batch)
             refreshAfterMutation(includeReceipts = true)
-            Result.success(result)
+            Result.success(answer ?: RetryDispatchResult(dispatchId, batch))
         } catch (e: Exception) {
             state = state.copy(retryingDispatchIds = state.retryingDispatchIds - dispatchId)
             if (e is CancellationException) throw e
@@ -2330,7 +2377,6 @@ fun TeamDispatchScreen(
     var reviewTitle by remember(controller) { mutableStateOf("") }
     var reviewText by remember(controller) { mutableStateOf("") }
     var leftBeforeSending by remember(controller) { mutableStateOf(false) }
-    var submitting by remember(controller) { mutableStateOf(false) }
 
     fun cancelPending() {
         pending = null
@@ -2339,7 +2385,7 @@ fun TeamDispatchScreen(
     }
     fun reviewSend(retry: Boolean = false, action: suspend () -> Unit) {
         val reviewed = controller.state
-        if (pending != null || submitting || reviewed.loading || reviewed.dispatching ||
+        if (pending != null || holder.sending || reviewed.loading || reviewed.dispatching ||
             owner.lifecycle.currentState != Lifecycle.State.RESUMED) return
         // Mobile previews can be truncated. Confirm every send, including unclassified codes.
         val name = reviewed.activeTeam?.name ?: "this circle"
@@ -2388,15 +2434,8 @@ fun TeamDispatchScreen(
             remaining--
         }
         if (pending !== action) return@LaunchedEffect
-        submitting = true
         cancelPending()
-        scope.launch {
-            try {
-                if (owner.lifecycle.currentState == Lifecycle.State.RESUMED) action()
-            } finally {
-                submitting = false
-            }
-        }
+        if (owner.lifecycle.currentState == Lifecycle.State.RESUMED) holder.send(action)
     }
     if (pending != null) {
         AlertDialog(
@@ -2420,7 +2459,7 @@ fun TeamDispatchScreen(
     // Only actual workspace changes and resumes request a refresh.
     LaunchedEffect(controller, lifecycle, stateVersion) {
         if (lifecycle != Lifecycle.State.RESUMED) return@LaunchedEffect
-        snapshotFlow { pending == null && !submitting }.first { it }
+        snapshotFlow { pending == null && !holder.sending }.first { it }
         controller.loadInitial(initialIds)
     }
 

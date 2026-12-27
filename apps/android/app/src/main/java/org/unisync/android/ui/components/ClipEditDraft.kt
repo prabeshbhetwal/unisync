@@ -14,6 +14,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.launch
 import org.unisync.android.ui.theme.UniSyncTheme
 
 /**
@@ -24,6 +26,22 @@ internal class ClipEditDraft : ViewModel() {
     private var itemId by mutableStateOf<String?>(null)
     private var base by mutableStateOf("")
     var text by mutableStateOf("")
+    var saving by mutableStateOf(false)
+        private set
+
+    /** Writes the draft and closes it only once [write] reports success, so a failed save loses nothing. */
+    fun save(write: suspend (String) -> Boolean) {
+        val id = itemId ?: return
+        if (saving) return
+        saving = true
+        viewModelScope.launch {
+            try {
+                if (write(text) && itemId == id) stop()
+            } finally {
+                saving = false
+            }
+        }
+    }
 
     fun isEditing(id: String) = itemId == id
 

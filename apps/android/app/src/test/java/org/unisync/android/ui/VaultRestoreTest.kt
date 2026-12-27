@@ -14,8 +14,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowToast
+import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.state.VaultWork
 import org.unisync.android.ui.state.isVaultBackup
+import org.unisync.android.ui.theme.UniSyncPrefs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -32,6 +34,24 @@ class VaultRestoreTest {
         assertTrue(isVaultBackup(context, file("UNISYNC1 encrypted clips")))
         assertFalse(isVaultBackup(context, file("age-encryption.org/v1")))
         assertFalse(isVaultBackup(context, file("UNI")))
+    }
+
+    @Test
+    fun aFailedFirstRestoreLeavesSetupOpenAndUpgradesNeverSeeIt() {
+        val profile = UniSyncForegroundService.profileDirectory(context)
+        try {
+            assertTrue(profile.mkdirs())
+            assertTrue("a phone set up by an earlier version", UniSyncForegroundService.hasProfile(context))
+
+            UniSyncPrefs.setSetupUnfinished(context, true)
+            assertFalse(UniSyncForegroundService.hasProfile(context))
+
+            assertTrue(AndroidMigrationModel().startFresh(context))
+            assertTrue(UniSyncForegroundService.hasProfile(context))
+        } finally {
+            profile.deleteRecursively()
+            UniSyncPrefs.prefs(context).edit().clear().commit()
+        }
     }
 
     @Test

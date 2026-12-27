@@ -9,7 +9,7 @@ import androidx.compose.ui.unit.sp
 
 /*
  * Typography — DESIGN.md §4 with the Android M3 mapping from tokens.json
- * `typography.platformMap.android_m3` (micro 12 sp, caption 11 sp, footnote 12, body 14,
+ * `typography.platformMap.android_m3` (micro/caption 10–11 sp, footnote 12, body 14,
  * bodyLarge 16, label 14, titleSmall 14, title 16, titleLarge 22, display 24).
  * Tabular numbers (`tnum`) are enabled wherever digits change (time, size, PIN).
  */
@@ -18,12 +18,14 @@ private const val TNUM = "tnum"
 
 /** `micro` — pills, kbd hints, tier badges (callers apply `.uppercase()`). */
 val UniSyncMicro = TextStyle(
-    // Names, status and sections are read here, so it stays at 12 sp or more.
-    fontSize = 12.sp,
-    lineHeight = 16.sp,
+    fontSize = 10.sp,
+    lineHeight = 14.sp,
     fontWeight = FontWeight.SemiBold,
     letterSpacing = 0.04.em
 )
+
+/** `micro` at a readable size, for section, device and connection status names. */
+val UniSyncMicroName = UniSyncMicro.copy(fontSize = 12.sp, lineHeight = 16.sp)
 
 /** `caption` — timestamps, source app, metadata. */
 val UniSyncCaption = TextStyle(

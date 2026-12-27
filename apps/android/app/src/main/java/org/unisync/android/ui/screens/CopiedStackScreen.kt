@@ -130,7 +130,7 @@ import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.urlDomain
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
-import org.unisync.android.ui.theme.UniSyncMicro
+import org.unisync.android.ui.theme.UniSyncMicroName
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
@@ -2601,7 +2601,7 @@ private fun NextUpPreviewWell(
         ) {
             Text(
                 text = "NEXT UP",
-                style = UniSyncMicro,
+                style = UniSyncMicroName,
                 color = c.accent.fg,
             )
             Icon(
@@ -2679,7 +2679,7 @@ private fun CurrentlyStagedBanner(
             ) {
                 Text(
                     text = "STAGED ON CLIPBOARD",
-                    style = UniSyncMicro,
+                    style = UniSyncMicroName,
                     color = tone.fg,
                 )
                 if (stagedAtMs != null && stagedAtMs > 0L) {

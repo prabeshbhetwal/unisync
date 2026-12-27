@@ -1,11 +1,33 @@
 package org.unisync.android.ui.screens
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.launch
 
 /** Keeps an unfinished dispatch while the screen is rotated or left. */
 internal class TeamDispatchHolder : ViewModel() {
     private var ids: List<String>? = null
     private var controller = TeamDispatchController()
+
+    /** True from a confirmed send until the engine has answered, whatever happens to the screen. */
+    var sending by mutableStateOf(false)
+        private set
+
+    /** Runs a confirmed send. Rotating or leaving the screen can't cut it off and lose its result. */
+    fun send(action: suspend () -> Unit) {
+        if (sending) return
+        sending = true
+        viewModelScope.launch {
+            try {
+                action()
+            } finally {
+                sending = false
+            }
+        }
+    }
 
     fun controllerFor(initialIds: List<String>): TeamDispatchController {
         if (ids != initialIds) {
@@ -18,7 +40,7 @@ internal class TeamDispatchHolder : ViewModel() {
 
     /** A finished dispatch is not a draft: the next visit starts again with the chosen clips. */
     fun screenLeft() {
-        if (controller.lastSent == null || controller.state.hasDraft) return
+        if (sending || controller.lastSent == null || controller.state.hasDraft) return
         ids = null
         controller = TeamDispatchController()
     }

@@ -283,16 +283,16 @@ class ClipActions internal constructor(
     /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
     fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
-    fun editClip(item: PasteItem, newText: String) {
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    UniSyncBridge.editText(item.id, newText).optBoolean("ok", false)
-                }.getOrDefault(false)
-            }
-            if (ok) hapticConfirm() else hapticReject()
-            message(if (ok) "Clip updated" else "Couldn't save edit")
+    /** Returns true once the new text is stored. */
+    suspend fun editClip(item: PasteItem, newText: String): Boolean {
+        val ok = withContext(Dispatchers.IO) {
+            runCatching {
+                UniSyncBridge.editText(item.id, newText).optBoolean("ok", false)
+            }.getOrDefault(false)
         }
+        if (ok) hapticConfirm() else hapticReject()
+        message(if (ok) "Clip updated" else "Couldn't save edit")
+        return ok
     }
 
     fun saveEditAsNew(text: String) {

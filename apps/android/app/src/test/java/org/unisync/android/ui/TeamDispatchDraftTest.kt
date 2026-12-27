@@ -1,5 +1,7 @@
 package org.unisync.android.ui
 
+import android.os.Looper
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.unisync.android.ui.screens.CancelDispatchResult
 import org.unisync.android.ui.screens.DispatchWireState
@@ -60,6 +63,24 @@ class TeamDispatchDraftTest {
         assertSame(first, holder.controllerFor(listOf("clip-1")))
         assertNotSame(first, holder.controllerFor(listOf("clip-2")))
         assertNull(holder.controllerFor(listOf("clip-2")).lastSent)
+    }
+
+    @Test
+    fun aConfirmedSendOutlivesTheScreenAndBlocksASecondOne() {
+        val holder = TeamDispatchHolder()
+        val controller = holder.controllerFor(listOf("clip-1"))
+        val answer = CompletableDeferred<Unit>()
+        var finished = 0
+        holder.send { answer.await(); finished++ }
+        holder.send { finished += 10 }
+        holder.screenLeft()
+        assertTrue(holder.sending)
+        assertSame(controller, holder.controllerFor(listOf("clip-1")))
+
+        answer.complete(Unit)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(holder.sending)
+        assertEquals(1, finished)
     }
 
     @Test

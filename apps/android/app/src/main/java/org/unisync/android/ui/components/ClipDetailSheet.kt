@@ -431,7 +431,7 @@ fun ClipDetailSheet(
     onSave: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
-    onSaveEdit: (String) -> Unit,
+    onSaveEdit: suspend (String) -> Boolean,
     onUpdateTags: (List<String>) -> Unit,
     onViewImage: (() -> Unit) -> Unit,
     attachmentRequest: AttachmentRequest?,
@@ -462,6 +462,8 @@ fun ClipDetailSheet(
     var fullTextFailed by remember(item.id) { mutableStateOf(false) }
     var fullTextRetry by remember(item.id) { mutableIntStateOf(0) }
     var fullText by remember(item.id) { mutableStateOf(item.displayText()) }
+    // The clip version [fullText] was read from. Saving waits until a newer one has been compared.
+    var fullTextMs by remember(item.id) { mutableStateOf<Long?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
 
@@ -470,6 +472,7 @@ fun ClipDetailSheet(
         if (!needsFullText) {
             fullText = item.displayText()
             fullTextReady = true
+            fullTextMs = item.updatedMs
         } else {
             val hydrated = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.itemText(item.id)?.text }.getOrNull()
@@ -477,6 +480,7 @@ fun ClipDetailSheet(
             if (!hydrated.isNullOrEmpty()) {
                 fullText = hydrated
                 fullTextReady = true
+                fullTextMs = item.updatedMs
             } else {
                 fullTextReady = false
                 fullTextFailed = true
@@ -486,7 +490,8 @@ fun ClipDetailSheet(
 
     ModalBottomSheet(
         onDismissRequest = {
-            edit.stop()
+            // A save under way still needs the draft in case it fails.
+            if (!edit.saving) edit.stop()
             onDismiss()
         },
         sheetState = sheetState,
@@ -537,7 +542,7 @@ fun ClipDetailSheet(
                 kind = kind,
                 editing = editing,
                 draft = edit.text,
-                onDraftChange = { edit.text = it },
+                onDraftChange = { if (!edit.saving) edit.text = it },
                 onViewImage = onViewImage,
                 onCopyValue = onCopyValue,
                 maskCodes = maskCodes
@@ -577,11 +582,9 @@ fun ClipDetailSheet(
             if (editing) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = {
-                            onSaveEdit(edit.text)
-                            edit.stop()
-                        },
-                        enabled = edit.text.isNotBlank() && edit.text != fullText,
+                        onClick = { edit.save(onSaveEdit) },
+                        enabled = !edit.saving && fullTextMs == item.updatedMs && !edit.conflictsWith(fullText) &&
+                            edit.text.isNotBlank() && edit.text != fullText,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
@@ -590,9 +593,10 @@ fun ClipDetailSheet(
                             containerColor = c.accent.solid,
                             contentColor = c.accent.onSolid
                         )
-                    ) { Text("Save changes") }
+                    ) { Text(if (edit.saving) "Saving…" else "Save changes") }
                     OutlinedButton(
                         onClick = edit::stop,
+                        enabled = !edit.saving,
                         modifier = Modifier.heightIn(min = 48.dp),
                         shape = CircleShape
                     ) { Text("Cancel") }

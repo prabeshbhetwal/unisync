@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startProfile(justSetUp: Boolean) {
-        profileReady = UniSyncForegroundService.profileDirectory(this).isDirectory
+        profileReady = UniSyncForegroundService.hasProfile(this)
         // Opening or rotating the app must not undo Stop.
         if (profileReady) {
             if (justSetUp) UniSyncForegroundService.start(this) else UniSyncForegroundService.resumeIfAllowed(this)
