@@ -118,7 +118,8 @@ docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 docker run -p 8787:8787 -v unisync-relay:/data -e UNISYNC_RELAY_TOKEN="your-secret-token" unisync-relay
 
 # Or deploy the $0 Cloudflare Worker from crates/unisync-relay/cloudflare/
-# (set `wrangler secret put RELAY_TOKEN` and optional `ALLOWED_ORIGINS` var for browser clients)
+# Run `wrangler secret put RELAY_TOKEN` first: without it every request is refused.
+# See crates/unisync-relay/cloudflare/README.md for settings and limits.
 ```
 
 The Rust relay serves other machines only when it has a token. `--allow-open` turns that check off, and anyone who can reach the relay can then use it. The relay speaks plain HTTP, so put it behind an HTTPS proxy before it is reachable from the internet. An `http://` relay address is meant for this computer, a private network or a VPN. The desktop app refuses a new one anywhere else, and an address you already saved keeps working. After revoking a device, give the relay a new token, because the revoked device still knows the old one.
