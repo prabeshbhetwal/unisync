@@ -6815,7 +6815,7 @@ fn reclaim_clipboard_partials(
         }
         let modified = metadata.modified()?;
         if modified.elapsed().is_ok_and(|age| age >= std::time::Duration::from_secs(86_400)) {
-            std::fs::remove_file(path)?;
+            remove_clipboard_partial(&path)?;
             continue;
         }
         other_bytes = other_bytes.saturating_add(metadata.len());
@@ -6826,10 +6826,17 @@ fn reclaim_clipboard_partials(
         if other_bytes.saturating_add(expected) <= budget {
             break;
         }
-        std::fs::remove_file(path)?;
+        remove_clipboard_partial(&path)?;
         other_bytes -= size;
     }
     Ok(other_bytes.saturating_add(expected) <= budget)
+}
+
+fn remove_clipboard_partial(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
@@ -7206,6 +7213,8 @@ mod transfer_recovery_tests {
         assembler.push_chunk(0, bytes).unwrap();
         let listed = std::fs::read_dir(&partials).unwrap().next().unwrap().unwrap();
         assert_eq!(listed.path(), partial);
+        let sized_path = listed.path();
+        assert_eq!(std::fs::symlink_metadata(&sized_path).unwrap().len(), bytes.len() as u64);
 
         assembler.finalize_and_verify().unwrap();
         drop(lock);
@@ -7214,6 +7223,7 @@ mod transfer_recovery_tests {
             std::io::ErrorKind::NotFound,
         );
         assert!(reclaim_clipboard_partials([Ok(listed)], "next.part", 8, 8, &resumes).unwrap());
+        remove_clipboard_partial(&sized_path).unwrap();
         assert_eq!(std::fs::read(dest).unwrap(), bytes);
     }
 
