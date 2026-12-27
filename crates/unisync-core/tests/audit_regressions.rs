@@ -460,6 +460,50 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
 }
 
 #[tokio::test]
+async fn backup_reports_missing_attachments_and_restores_available_legacy_clips() {
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let src = UniSyncEngine::start(test_config(source.path(), "Src", PlatformKind::Linux))
+        .await.unwrap();
+    let text = src.capture_local_text(
+        "available clipboard text".into(), None, None, &ClipboardProbe::default(),
+    ).await.unwrap().unwrap();
+    let path = source.path().join("sample.bin");
+    std::fs::write(&path, vec![42; 8_192]).unwrap();
+    let file = src.capture_local_files(vec![path.clone()], &ClipboardProbe::default())
+        .await.unwrap().unwrap();
+    let pass = "synthetic-backup-passphrase";
+    let complete = src.export_backup(pass).unwrap();
+    let mut legacy = import_encrypted_backup(&complete, pass).unwrap();
+    assert_eq!(legacy.items.len(), 2);
+    legacy.schema_version = 1;
+    legacy.routes.clear();
+    legacy.blobs.clear();
+    let sealed = export_encrypted_backup(&legacy, pass).unwrap();
+
+    let dst = UniSyncEngine::start(test_config(target.path(), "Dst", PlatformKind::Linux))
+        .await.unwrap();
+    let restored = dst.import_backup_with_report(&sealed, pass).unwrap();
+    assert_eq!(restored.value, 1);
+    assert_eq!(restored.skipped[0].item_id, file.id);
+    assert_eq!(restored.skipped[0].file_name.as_deref(), Some("sample.bin"));
+    assert_eq!(dst.import_backup_with_report(&sealed, pass).unwrap().value, 0);
+    assert_eq!(src.import_backup_with_report(&sealed, pass).unwrap().value, 0);
+
+    let capped = src.export_backup_with_report(pass, 4_096).unwrap();
+    assert_eq!(capped.skipped[0].reason, "sizeLimit");
+    let blob = file.representations.iter().find_map(|rep| rep.blob_ref.as_ref()).unwrap();
+    let hash = blob.file_manifest.iter().find(|entry| !entry.is_dir)
+        .map_or(blob.blob_hash, |entry| entry.blake3);
+    src.blob_store().delete_blob(&hash).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report = src.export_backup_with_report(pass, 2 * 1024 * 1024).unwrap();
+    assert_eq!(report.skipped[0].item_id, file.id);
+    let exported = import_encrypted_backup(&report.value, pass).unwrap();
+    assert_eq!(exported.items.iter().map(|record| record.id).collect::<Vec<_>>(), vec![text.id]);
+}
+
+#[tokio::test]
 async fn send_files_with_colliding_root_basenames_delivers_all_files_distinctly() {
     let sender_dir = tempdir().unwrap();
     let recv_dir = tempdir().unwrap();

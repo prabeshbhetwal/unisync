@@ -330,6 +330,16 @@ fn replica_revision(state: &ReplicaState) -> HlcTimestamp {
     state.mutations.iter().map(PasteMutation::hlc).fold(state.base.updated_hlc, HlcTimestamp::max)
 }
 
+fn is_scrubbed(base: &PasteRecord) -> bool {
+    base.is_deleted && base.content_hash == [0; 32] && base.representations.is_empty()
+}
+
+fn retain_tombstone_mutations(state: &mut ReplicaState) {
+    state.mutations.retain(|mutation| {
+        matches!(mutation, PasteMutation::Delete { .. } | PasteMutation::SetSpace { .. })
+    });
+}
+
 pub(super) fn promote_base(state: &mut ReplicaState, hlc: HlcTimestamp) -> Result<(), StorageError> {
     state.base.updated_hlc = hlc;
     merge_mutation(&mut state.mutations, &PasteMutation::Restore { item_id: state.base.id, hlc })?;
@@ -367,7 +377,7 @@ pub(super) fn scrub_tombstone(tx: &Transaction<'_>, record: &mut PasteRecord) ->
             state.base.updated_hlc = state.base.updated_hlc.max(delete.hlc());
         }
         state.base.is_deleted = true;
-        state.mutations.retain(|mutation| matches!(mutation, PasteMutation::Delete { .. } | PasteMutation::SetSpace { .. }));
+        retain_tombstone_mutations(&mut state);
         scrub(&mut state.base);
         save_state(tx, &state)?;
     }
@@ -647,7 +657,7 @@ impl Storage {
             return Ok(changed);
         }
         if let Some(mut state) = replica_state(&tx, id)? {
-            if matches!(mutation, PasteMutation::Restore { .. }) && state.base.is_deleted && state.base.content_hash == [0; 32] {
+            if matches!(mutation, PasteMutation::Restore { .. }) && is_scrubbed(&state.base) {
                 return Ok(false);
             }
             if matches!(mutation, PasteMutation::SetPinned { pinned: true, .. } | PasteMutation::SetTags { .. })
@@ -679,6 +689,12 @@ impl Storage {
                 || !merge_mutation(&mut state.mutations, mutation)?
             {
                 return Ok(false);
+            }
+            if matches!(mutation, PasteMutation::Restore { .. }) {
+                state.base.updated_hlc = state.base.updated_hlc.max(mutation.hlc());
+            }
+            if is_scrubbed(&state.base) {
+                retain_tombstone_mutations(&mut state);
             }
             let mut rec = materialize(&state);
             if !rec.is_deleted && rec.is_pinned && state.base.expires_at_ms.is_some() {
@@ -937,21 +953,44 @@ impl Storage {
                 return Ok((None, digest));
             }
             state = previous.clone();
-            if wins(
+            for mutation in &incoming.mutations {
+                merge_mutation(&mut state.mutations, mutation)?;
+            }
+            let restore = state.mutations.iter().find_map(|mutation| match mutation {
+                PasteMutation::Restore { hlc, .. } => Some(*hlc),
+                _ => None,
+            });
+            let incoming_scrubbed = is_scrubbed(&incoming.base);
+            let previous_scrubbed = is_scrubbed(&state.base);
+            let incoming_wins = if incoming_scrubbed != previous_scrubbed
+                && restore.is_some_and(|hlc| {
+                    hlc > if incoming_scrubbed { incoming.base.updated_hlc } else { state.base.updated_hlc }
+                })
+            {
+                !incoming_scrubbed
+            } else {
+                wins(
                 incoming.base.updated_hlc,
                 &incoming.base,
                 state.base.updated_hlc,
                 &state.base,
-            )? {
+                )?
+            };
+            if incoming_wins {
                 state.base = incoming.base.clone();
             }
-            for mutation in &incoming.mutations {
-                merge_mutation(&mut state.mutations, mutation)?;
+            if let Some(hlc) = restore.filter(|_| !is_scrubbed(&state.base)) {
+                state.base.updated_hlc = state.base.updated_hlc.max(hlc);
             }
             changed = state != previous;
         }
         if merge_pending_for_replica(&tx, &mut state)? {
             changed = true;
+        }
+        if is_scrubbed(&state.base) {
+            let previous_len = state.mutations.len();
+            retain_tombstone_mutations(&mut state);
+            changed |= previous_len != state.mutations.len();
         }
         let mut rec = materialize(&state);
         if bridged {
@@ -1134,7 +1173,7 @@ impl Storage {
         let (label, retry) = match reason {
             unisync_protocol::ReplicaDeclineReason::Scope => ("scope", super::now_unix_ms() as i64 + 300_000),
             unisync_protocol::ReplicaDeclineReason::Evicted => ("evicted", i64::MAX),
-            unisync_protocol::ReplicaDeclineReason::Invalid => ("invalid", i64::MAX),
+            unisync_protocol::ReplicaDeclineReason::Invalid => ("invalid", super::now_unix_ms() as i64 + 86_400_000),
         };
         conn.execute(
             "INSERT OR REPLACE INTO replica_decline (peer_id, item_id, digest, reason, retry_ms)

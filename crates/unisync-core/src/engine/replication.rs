@@ -695,6 +695,9 @@ impl UniSyncEngine {
             &state, live.then_some(from_peer), bridge_source.is_some(),
         ) {
             Ok(result) => result,
+            Err(StorageError::ReplicaEvicted) if revision_digest.is_none() => {
+                return Ok(Some(WireMessage::ReplicaAck { item_id: id, digest }));
+            }
             Err(StorageError::ReplicaEvicted) => return decline(ReplicaDeclineReason::Evicted),
             Err(StorageError::Replication(_) | StorageError::UnsafePath(_)) => {
                 return decline(ReplicaDeclineReason::Invalid);

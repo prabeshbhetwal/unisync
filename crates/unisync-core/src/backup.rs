@@ -10,6 +10,23 @@ use zeroize::Zeroizing;
 /// Magic header for encrypted UniSync backup files (`.unisync-backup`).
 pub const BACKUP_MAGIC: &[u8; 8] = b"UNISYNC1";
 
+pub const DEFAULT_BACKUP_PAYLOAD_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// One clip omitted from an otherwise usable export or restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSkippedItem {
+    pub item_id: uuid::Uuid,
+    pub file_name: Option<String>,
+    pub reason: &'static str,
+}
+
+#[derive(Debug)]
+pub struct BackupOutcome<T> {
+    pub value: T,
+    pub skipped: Vec<BackupSkippedItem>,
+}
+
 #[derive(Debug, Error)]
 pub enum BackupError {
     #[error("invalid backup magic or truncated header")]
