@@ -1483,7 +1483,7 @@ fn take_observed_owner(state: &SharedHookState, seq: u32) -> Option<String> {
 
 async fn dispatch_captured_snapshot(
     engine: &Arc<UniSyncEngine>,
-    snap: CapturedSnapshot,
+    mut snap: CapturedSnapshot,
 ) -> Option<PasteRecord> {
     let selection = select_capture_kind(
         !snap.files.is_empty(),
@@ -1526,6 +1526,11 @@ async fn dispatch_captured_snapshot(
         }
         CaptureSelection::RichText => {
             let text = snap.text.unwrap_or_default();
+            unisync_desktop_clipboard::fit_rich_text_to_capture_limit(
+                &text,
+                &mut snap.html,
+                &mut snap.rtf,
+            );
             match engine
                 .capture_local_text(text, snap.html, snap.rtf, &snap.probe)
                 .await
@@ -1659,6 +1664,10 @@ fn read_clipboard_snapshot(
             advertised.push("Clipboard Viewer Ignore".to_string());
         } else if fmt == fmts.can_include_history {
             win_can_include = read_dword_format(fmts.can_include_history).or(Some(0));
+        } else if fmt == fmts.can_upload_cloud {
+            if read_dword_format(fmt).unwrap_or(0) == 0 {
+                advertised.push("CanUploadToCloudClipboard".to_string());
+            }
         } else if let Some(name) = get_format_name(fmt) {
             advertised.push(name);
         }
@@ -1677,7 +1686,11 @@ fn read_clipboard_snapshot(
     // (e.g. elevated UAC password manager where OpenProcess fails with ERROR_ACCESS_DENIED).
     let has_app_exclusions =
         !policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty();
-    if has_app_exclusions && probe.source_app_name.is_none() && probe.source_app_id.is_none() {
+    if has_app_exclusions
+        && !owner_before.is_null()
+        && probe.source_app_name.is_none()
+        && probe.source_app_id.is_none()
+    {
         debug!("skipped Windows clipboard capture because owner attribution is unavailable with excluded apps configured");
         return SnapshotReadResult::IgnoredOrEmpty {
             final_seq: unsafe { GetClipboardSequenceNumber() },
@@ -1716,7 +1729,14 @@ fn read_clipboard_snapshot(
                 }
             };
         }
+        drop(_guard);
         let files = normalize_hdrop_paths(raw_files);
+        let current_seq = unsafe { GetClipboardSequenceNumber() };
+        if current_seq != seq_after {
+            return SnapshotReadResult::TornRead {
+                observed_seq: current_seq,
+            };
+        }
         if files.is_empty() {
             return SnapshotReadResult::IgnoredOrEmpty {
                 final_seq: seq_after,

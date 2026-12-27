@@ -783,13 +783,12 @@ mod platform {
                 )
                 .await
         } else if snapshot.text.is_some() || snapshot.html.is_some() || snapshot.rtf.is_some() {
+            let plain = snapshot.text.unwrap_or_default();
+            let mut html = snapshot.html;
+            let mut rtf = snapshot.rtf;
+            unisync_desktop_clipboard::fit_rich_text_to_capture_limit(&plain, &mut html, &mut rtf);
             engine
-                .capture_local_text(
-                    snapshot.text.unwrap_or_default(),
-                    snapshot.html,
-                    snapshot.rtf,
-                    &snapshot.probe,
-                )
+                .capture_local_text(plain, html, rtf, &snapshot.probe)
                 .await
         } else {
             return;

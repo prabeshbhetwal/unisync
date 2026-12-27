@@ -1532,8 +1532,11 @@ async fn dispatch_snapshot_to_engine(
         }
         MacosCaptureSelection::RichText => {
             let plain = snapshot.plain_text.unwrap_or_default();
+            let mut html = snapshot.html;
+            let mut rtf = snapshot.rtf;
+            unisync_desktop_clipboard::fit_rich_text_to_capture_limit(&plain, &mut html, &mut rtf);
             match engine
-                .capture_local_text(plain, snapshot.html, snapshot.rtf, &snapshot.probe)
+                .capture_local_text(plain, html, rtf, &snapshot.probe)
                 .await
             {
                 Ok(Some(rec)) => DispatchOutcome::Captured(rec.updated_hlc),

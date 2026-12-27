@@ -5,6 +5,44 @@ use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
 use unisync_core::{EngineEvent, ReliableEngineEvent, ReliableEventStream, UniSyncEngine};
 
+use unisync_protocol::DEFAULT_MAX_INLINE_BYTES;
+
+/// Keep the complete plain text when optional rich formats exceed the capture budget.
+pub fn fit_rich_text_to_capture_limit(
+    plain: &str,
+    html: &mut Option<String>,
+    rtf: &mut Option<Vec<u8>>,
+) {
+    let with_html = plain
+        .len()
+        .saturating_add(html.as_ref().map_or(0, String::len));
+    if with_html.saturating_add(rtf.as_ref().map_or(0, Vec::len)) > DEFAULT_MAX_INLINE_BYTES {
+        *rtf = None;
+    }
+    if with_html > DEFAULT_MAX_INLINE_BYTES {
+        *html = None;
+    }
+}
+
+#[cfg(test)]
+mod rich_text_tests {
+    use super::*;
+
+    #[test]
+    fn large_rich_formats_keep_plain_text_and_drop_rtf_first() {
+        let plain = "copied text";
+        let mut html = Some("<b>copied text</b>".to_string());
+        let mut rtf = Some(vec![0; DEFAULT_MAX_INLINE_BYTES]);
+        fit_rich_text_to_capture_limit(plain, &mut html, &mut rtf);
+        assert!(html.is_some());
+        assert!(rtf.is_none());
+
+        let mut html = Some("x".repeat(DEFAULT_MAX_INLINE_BYTES));
+        fit_rich_text_to_capture_limit(plain, &mut html, &mut rtf);
+        assert!(html.is_none());
+    }
+}
+
 pub struct AutomaticClipboardSync {
     engine: Arc<UniSyncEngine>,
     session: watch::Sender<Option<Arc<ClipboardSyncSession>>>,
