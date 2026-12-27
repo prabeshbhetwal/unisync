@@ -241,9 +241,7 @@ async fn e2e_otp_cross_source_dedup_sms_and_email_enrichment() {
     // 2. Same normalized code arrives via Email with richer service/domain/WebOTP + longer expiry
     let second = engine
         .capture_otp(OtpCaptureInput {
-            raw_text:
-                "Your Chase security code is 774-411. Valid for 10 minutes.\n@chase.com #774-411"
-                    .into(),
+            raw_text: "Your Chase security code is 774-411. Valid for 10 minutes.\n@chase.com #774-411".into(),
             title: Some("Chase Security Alert".into()),
             sender: Some("no-reply@chase.com".into()),
             app_id: None,
@@ -340,11 +338,7 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
     assert_eq!(notifications, vec![(expired_id, true)]);
 
     let pinned_id = Uuid::now_v7();
-    let pinned_rec = PasteRecord {
-        id: pinned_id,
-        is_pinned: true,
-        ..expired_rec.clone()
-    };
+    let pinned_rec = PasteRecord { id: pinned_id, is_pinned: true, ..expired_rec.clone() };
     engine
         .storage()
         .insert_scoped_paste(&pinned_rec, &[], true, SharingScope::Circle)
@@ -377,21 +371,11 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         .unwrap();
 
     assert!(engine.purge_expired_items().unwrap().is_empty());
-    assert!(
-        engine
-            .storage()
-            .get_item(pinned_id)
-            .unwrap()
-            .unwrap()
-            .is_pinned
-    );
+    assert!(engine.storage().get_item(pinned_id).unwrap().unwrap().is_pinned);
     assert!(engine.delete_item(pinned_id, false).await.unwrap());
 
     let expired_id = Uuid::now_v7();
-    let expired_rec = PasteRecord {
-        id: expired_id,
-        ..expired_rec
-    };
+    let expired_rec = PasteRecord { id: expired_id, ..expired_rec };
     engine
         .storage()
         .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
@@ -495,10 +479,7 @@ async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
         })
         .unwrap();
     assert_eq!(dev_items.len(), 1);
-    assert_eq!(
-        dev_items[0].plain_text_preview().as_deref(),
-        Some("#4F46E5")
-    );
+    assert_eq!(dev_items[0].plain_text_preview().as_deref(), Some("#4F46E5"));
 
     let web_items = engine
         .search(&SearchFilter {
