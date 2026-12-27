@@ -658,13 +658,11 @@ impl CircleManager {
     /// Strictly verifies a remote chain (a suffix linking to our chain, or a full chain from
     /// genesis) and merges it, resolving competing heads with a deterministic fork choice.
     ///
-    /// A branch never wins on the strength of epochs signed by a device the other branch has
-    /// revoked, wherever on the branch that revocation sits (see [`revocation_verdict`]).
-    ///
-    /// Otherwise the choice is made at the first divergent height `d` (both candidates are
-    /// validly signed by members of the shared epoch `d-1`): a `RevokeMember` epoch beats any
-    /// non-revocation, then the more senior author (added earliest on the shared prefix) wins,
-    /// then the lower `epoch_hash`. Branch length is deliberately ignored.
+    /// Fork choice at the first divergent height `d` (both candidates are validly signed by
+    /// members of the shared epoch `d-1`): a `RevokeMember` epoch beats any non-revocation, then
+    /// the more senior author (added earliest on the shared prefix) wins, then the lower
+    /// `epoch_hash`. Branch length is deliberately ignored so a device being revoked cannot
+    /// outvote its revocation by signing many epochs on a competing branch.
     pub fn merge_remote_chain(
         &mut self,
         epochs: &[CircleEpoch],
@@ -723,11 +721,9 @@ impl CircleManager {
             return Ok(ChainMerge::FastForward { applied });
         }
         let prefix = &local[..d];
-        let remote_wins = match revocation_verdict(prefix, &local[d..], &remote[d..]) {
-            Some(remote_wins) => remote_wins,
-            None => fork_rank(prefix, &remote[d])? < fork_rank(prefix, &local[d])?,
-        };
-        if remote_wins {
+        let local_rank = fork_rank(prefix, &local[d])?;
+        let remote_rank = fork_rank(prefix, &remote[d])?;
+        if remote_rank < local_rank {
             let orphaned = local[d..].to_vec();
             self.replace_chain(remote)?;
             Ok(ChainMerge::SwitchedFork {
@@ -867,54 +863,6 @@ fn author_seniority(prefix: &[CircleEpoch], author: &DeviceId) -> u64 {
         })
         .map(|e| e.body.epoch)
         .unwrap_or(u64::MAX)
-}
-
-/// Devices that signed epochs on `other` although `branch` ends with them revoked, reduced to
-/// the seniority of the most senior device that revoked one of them.
-fn overriding_revoker(
-    prefix: &[CircleEpoch],
-    branch: &[CircleEpoch],
-    other: &[CircleEpoch],
-) -> Option<u64> {
-    let revoked = &branch.last()?.body.revoked_ids;
-    branch
-        .iter()
-        .filter(|epoch| match &epoch.body.action {
-            CircleAction::RevokeMember {
-                revoked_device_id, ..
-            } => {
-                revoked.contains(revoked_device_id)
-                    && other
-                        .iter()
-                        .any(|o| o.body.author_device_id == *revoked_device_id)
-            }
-            _ => false,
-        })
-        .map(|epoch| author_seniority(prefix, &epoch.body.author_device_id))
-        .min()
-}
-
-/// Decides a fork by revocations that apply to the authors of the competing branch.
-/// `Some(true)` means `remote` wins, `None` means no such revocation settles it.
-///
-/// When only one branch revokes an author of the other, that branch wins. When each does, the
-/// more senior revoker wins, so moving the fork to an earlier epoch gains nothing. The rule is
-/// symmetric, so two devices holding the same two branches reach the same result.
-fn revocation_verdict(
-    prefix: &[CircleEpoch],
-    local: &[CircleEpoch],
-    remote: &[CircleEpoch],
-) -> Option<bool> {
-    match (
-        overriding_revoker(prefix, local, remote),
-        overriding_revoker(prefix, remote, local),
-    ) {
-        (None, None) => None,
-        (Some(_), None) => Some(false),
-        (None, Some(_)) => Some(true),
-        (Some(ours), Some(theirs)) if ours == theirs => None,
-        (Some(ours), Some(theirs)) => Some(theirs < ours),
-    }
 }
 
 /// Limits on epochs newly received from another member. Chains already stored on this device
@@ -1398,90 +1346,6 @@ mod tests {
         assert!(lin_c.is_revoked(&did(&lin)));
         assert!(mac_c.replay_plan(&orphaned, did(&mac)).is_empty());
         assert!(win_c.replay_plan(&orphaned, did(&win)).is_empty());
-    }
-
-    #[test]
-    fn revocation_holds_against_an_earlier_competing_branch() {
-        let (mac, win, phone, extra) = (dev("mac"), dev("win"), dev("phone"), dev("extra"));
-        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
-        mac_c.add_member(&mac.id, win.prof.clone()).unwrap(); // 1
-        mac_c.add_member(&mac.id, phone.prof.clone()).unwrap(); // 2
-        let shared = mac_c.snapshot().clone();
-        let mut win_c = CircleManager::from_verified_snapshot(shared.clone()).unwrap();
-
-        // The owner renames a device (3) and then revokes win (4).
-        let mut renamed = mac.prof.clone();
-        renamed.device_name = "Renamed".into();
-        mac_c.update_profile(&mac.id, renamed).unwrap();
-        // The phone has seen the rename but not the revocation.
-        let mut phone_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
-        mac_c.revoke_member(&mac.id, did(&win), "lost").unwrap();
-
-        // A competing branch from epoch 3, signed by the revoked device.
-        win_c.revoke_member(&win.id, did(&mac), "other").unwrap();
-        win_c.add_member(&win.id, extra.prof.clone()).unwrap();
-
-        assert!(matches!(
-            pull(&mut mac_c, &win_c, did(&win)),
-            ChainMerge::LocalForkWins { fork_epoch: 3 }
-        ));
-        assert!(mac_c.is_active_member(&did(&mac)) && mac_c.is_revoked(&did(&win)));
-
-        // A member that heard the other branch first returns to the owner's as soon as it
-        // learns of the revocation, and then stays there.
-        pull(&mut phone_c, &win_c, did(&win));
-        assert!(matches!(
-            pull(&mut phone_c, &mac_c, did(&mac)),
-            ChainMerge::SwitchedFork { fork_epoch: 3, .. }
-        ));
-        assert_eq!(phone_c.head_hash().unwrap(), mac_c.head_hash().unwrap());
-        assert!(matches!(
-            pull(&mut phone_c, &win_c, did(&win)),
-            ChainMerge::LocalForkWins { fork_epoch: 3 }
-        ));
-        assert!(!phone_c.is_active_member(&did(&extra)));
-
-        // An ordinary epoch from the revoked device cannot displace the revocation either,
-        // even when that device is senior to the one that revoked it.
-        let mut founder_c = CircleManager::from_verified_snapshot(shared.clone()).unwrap();
-        let mut win_c = CircleManager::from_verified_snapshot(shared).unwrap();
-        let mut renamed = win.prof.clone();
-        renamed.device_name = "Win 2".into();
-        win_c.update_profile(&win.id, renamed).unwrap();
-        win_c.revoke_member(&win.id, did(&mac), "stolen").unwrap();
-        founder_c.add_member(&mac.id, extra.prof.clone()).unwrap();
-        assert!(matches!(
-            pull(&mut win_c, &founder_c, did(&mac)),
-            ChainMerge::LocalForkWins { fork_epoch: 3 }
-        ));
-        assert!(matches!(
-            pull(&mut founder_c, &win_c, did(&win)),
-            ChainMerge::SwitchedFork { fork_epoch: 3, .. }
-        ));
-    }
-
-    #[test]
-    fn revoked_device_can_be_paired_again_after_a_fork() {
-        let (mac, win, phone) = (dev("mac"), dev("win"), dev("phone"));
-        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
-        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
-        mac_c.add_member(&mac.id, phone.prof.clone()).unwrap();
-        let mut phone_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
-        mac_c.revoke_member(&mac.id, did(&win), "reset").unwrap();
-        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
-        assert!(matches!(
-            pull(&mut phone_c, &mac_c, did(&mac)),
-            ChainMerge::FastForward { applied: 2 }
-        ));
-        assert!(phone_c.is_active_member(&did(&win)));
-        let mut win_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
-        let mut renamed = win.prof.clone();
-        renamed.device_name = "Win again".into();
-        win_c.update_profile(&win.id, renamed).unwrap();
-        assert!(matches!(
-            pull(&mut phone_c, &win_c, did(&win)),
-            ChainMerge::FastForward { applied: 1 }
-        ));
     }
 
     #[test]

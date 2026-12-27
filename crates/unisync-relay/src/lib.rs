@@ -43,6 +43,9 @@ const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Serialized envelopes returned by one query. Clients stop reading at 9 MiB, and ask again from
 /// the last entry they received.
 const MAX_QUERY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The most a client without sequence numbers accepts. It cannot ask for the rest, so it gets
+/// everything or an error.
+const MAX_LEGACY_RESPONSE_BYTES: usize = 9 * 1024 * 1024;
 /// Queries being answered at once, which bounds the memory their responses need.
 const MAX_CONCURRENT_QUERIES: usize = 16;
 
@@ -1056,10 +1059,15 @@ impl MailboxStore {
         Ok(next_seq)
     }
 
-    fn query_legacy(&mut self, tag: &[u8; 32], since_ms: u64, now_ms: u64) -> Vec<RelayEnvelope> {
+    fn query_legacy(
+        &mut self,
+        tag: &[u8; 32],
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Option<Vec<RelayEnvelope>> {
         let (res, has_expired) = {
             let Some(bucket) = self.buckets.get(tag) else {
-                return Vec::new();
+                return Some(Vec::new());
             };
             let mut has_expired = false;
             let mut res = Vec::new();
@@ -1077,16 +1085,10 @@ impl MailboxStore {
                     .cmp(&b.created_at_ms)
                     .then_with(|| a.envelope_id.cmp(&b.envelope_id))
             });
-            let mut size = 0usize;
-            let res: Vec<RelayEnvelope> = res
-                .into_iter()
-                .enumerate()
-                .take_while(|(index, envelope)| {
-                    size += serialized_size(envelope);
-                    *index == 0 || size <= MAX_QUERY_RESPONSE_BYTES
-                })
-                .map(|(_, envelope)| envelope.clone())
-                .collect();
+            // The size counts before anything is copied. `None` means it does not fit.
+            let size: usize = res.iter().map(|envelope| serialized_size(envelope)).sum();
+            let res = (size <= MAX_LEGACY_RESPONSE_BYTES)
+                .then(|| res.into_iter().cloned().collect::<Vec<RelayEnvelope>>());
             (res, has_expired)
         };
         if has_expired {
@@ -1811,7 +1813,18 @@ async fn handle_http_conn(
                     .query_legacy(&tag, since_ms, now_ms())
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|_| Some(Vec::new()));
+            let Some(list) = list else {
+                write_json_resp(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    r#"{"error":"too many waiting messages for this endpoint; use /v1/mailboxes"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
             write_json_resp(&mut stream, 200, "OK", &json, cors_origin).await?;
         }
@@ -2905,7 +2918,7 @@ mod tests {
         // 3. `query_mailbox` and `query_legacy` filter expired items from results but MUST NOT
         //    delete envelope files on disk when `state.json` flush fails.
         assert!(store.query_mailbox(&tag, 0, 10, expired_now).is_empty());
-        assert!(store.query_legacy(&tag, 0, expired_now).is_empty());
+        assert!(store.query_legacy(&tag, 0, expired_now).unwrap().is_empty());
         assert!(path1.is_file(), "query flush failure must not delete env1");
         assert!(path2.is_file(), "query flush failure must not delete env2");
 
@@ -2985,10 +2998,11 @@ mod tests {
         }
         assert_eq!(seen, 30);
 
-        let legacy = store.query_legacy(&tag, 0, now);
-        assert!(legacy.len() < 30);
-        assert_eq!(legacy[0].created_at_ms, now, "the oldest entries come first");
-        assert!(serde_json::to_string(&legacy).unwrap().len() <= MAX_QUERY_RESPONSE_BYTES);
+        // Without sequence numbers a partial answer would hide the newer messages.
+        assert!(store.query_legacy(&tag, 0, now).is_none());
+        let newest = store.query_legacy(&tag, now + 26, now).unwrap();
+        assert_eq!(newest.len(), 4, "a complete answer that fits is returned");
+        assert_eq!(newest[3].created_at_ms, now + 29);
     }
 
     #[test]

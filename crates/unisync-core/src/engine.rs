@@ -101,6 +101,12 @@ pub enum EngineError {
     TeamJoin(#[from] crate::team_join::TeamJoinError),
     #[error("Your Circle changed. Check it, then confirm pairing again.")]
     CircleChanged,
+    #[error(
+        "This device already syncs with other devices, and joining would remove it from that \
+         Circle. Confirm that first. If this app does not ask, remove this device from its Circle \
+         on one of your other devices, then pair again."
+    )]
+    LeavesCircle,
     #[error("engine state error: {0}")]
     State(String),
 }
@@ -567,8 +573,6 @@ pub(super) struct IncomingFileStream {
 }
 
 type LinkGeneration = (bool, usize);
-/// Our Circle head and a peer's, when they differ.
-type ForkHeads = ([u8; 32], [u8; 32]);
 
 const LOCAL_DEVICE_NAME_KEY: &str = "local_device_name";
 const LAST_CONFIG_DEVICE_NAME_KEY: &str = "last_config_device_name";
@@ -596,9 +600,6 @@ pub struct UniSyncEngine {
     pairing_sessions: Mutex<AcceptorSessionTable>,
     /// Sessions opened with a code whose owner chose not to be asked. Anything else asks.
     pre_approved_sessions: Mutex<HashMap<[u8; 16], Instant>>,
-    /// Last losing branch answered per peer (our head, their head), so two devices that keep
-    /// different branches do not answer each other forever.
-    fork_replies: Mutex<HashMap<DeviceId, ForkHeads>>,
     nearby_pairing: NearbyPairing,
     reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
@@ -838,7 +839,6 @@ impl UniSyncEngine {
             pending_pairing: Mutex::new(None),
             pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
             pre_approved_sessions: Mutex::new(HashMap::new()),
-            fork_replies: Mutex::new(HashMap::new()),
             nearby_pairing: NearbyPairing::default(),
             reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: Arc::new(AsyncRwLock::new(HashMap::new())),
@@ -1538,7 +1538,7 @@ impl UniSyncEngine {
             .as_ref()
             .is_some_and(|c| c.active_members().len() > 1 && !c.is_active_member(&acceptor));
         if leaves_others && !consent.replace_circle {
-            return Err(leaves_circle_error());
+            return Err(EngineError::LeavesCircle);
         }
         Ok(())
     }
@@ -1929,7 +1929,7 @@ impl UniSyncEngine {
                     && current.active_members().len() > 1
                     && !consent.replace_circle
                 {
-                    return Err(leaves_circle_error());
+                    return Err(EngineError::LeavesCircle);
                 }
                 self.reconcile_team_identity(current)?;
             }
@@ -5137,19 +5137,27 @@ impl UniSyncEngine {
             self.save_pairing_failures(&guard);
             checked
         };
+        let mut approved_circle = None;
         let refusal = match checked {
             Ok(ProofCheck::Verified { profile, mode }) if !self.is_pre_approved(&session_id) => {
-                let decision = tokio::select! {
+                let (decision, circle) = tokio::select! {
                     decision = self.approve_join(session_id, mode, &profile) => decision,
                     // The joining device may come back on another route with the same session.
                     () = closed => return,
                 };
                 match decision {
-                    JoinDecision::Approved => None,
+                    JoinDecision::Approved => {
+                        approved_circle = Some(circle);
+                        None
+                    }
                     JoinDecision::Denied => Some("The other device declined to pair."),
                     JoinDecision::Expired => {
                         Some("Nobody approved pairing on the other device in time. Try again.")
                     }
+                    JoinDecision::TooSlow => Some(
+                        "Nobody approved pairing on the other device in time. Try again and \
+                         approve it sooner, or update UniSync on this device.",
+                    ),
                     JoinDecision::Busy => {
                         Some("The other device is already handling a pairing request. Try again.")
                     }
@@ -5166,7 +5174,8 @@ impl UniSyncEngine {
             send_pairing_cancel(&mut send, session_id, reason.into()).await;
             return;
         }
-        self.commit_pairing(&mut send, &proof).await;
+        self.commit_pairing(&mut send, &proof, approved_circle.as_deref())
+            .await;
     }
 
     fn is_pre_approved(&self, session_id: &[u8; 16]) -> bool {
@@ -5259,7 +5268,13 @@ impl UniSyncEngine {
     }
 
     /// Signs the joining device into the circle (once per session) and sends it the result.
-    async fn commit_pairing(self: &Arc<Self>, send: &mut PeerSendStream, proof: &PairingProof) {
+    /// `approved_circle` is the Circle this device's user was looking at when they approved.
+    async fn commit_pairing(
+        self: &Arc<Self>,
+        send: &mut PeerSendStream,
+        proof: &PairingProof,
+        approved_circle: Option<&str>,
+    ) {
         let session_id = proof.session_id;
         let outcome = {
             let now = now_unix_ms();
@@ -5272,6 +5287,13 @@ impl UniSyncEngine {
                     .ok_or_else(|| PairingError::Spake2("missing local circle".into()))?;
                 if current.key_status() == KeyStatus::Stale {
                     return Err(PairingError::Rejected(STALE_CIRCLE_KEY.into()));
+                }
+                if approved_circle.is_some_and(|circle| circle != current.membership_tag()) {
+                    return Err(PairingError::Rejected(
+                        "The Circle on the other device changed during pairing. Show a new code \
+                         there and try again."
+                            .into(),
+                    ));
                 }
                 let mut next = current.clone();
                 self.connectivity
@@ -6053,12 +6075,6 @@ impl UniSyncEngine {
             }
             let mut next = current.clone();
             let merge = next.merge_remote_chain(&epochs, full_chain)?;
-            if let Some(device) = own_revocation_undone(&merge, &next, self_id) {
-                warn!("kept this device's Circle: the other branch was signed by {device}, which this device revoked");
-                return Err(EngineError::State(
-                    "the other branch relies on a device revoked here".into(),
-                ));
-            }
             if mode == CircleSyncMode::RevocationOnly
                 && (next.is_active_member(&self_id) || !next.is_revoked(&self_id))
             {
@@ -6133,15 +6149,7 @@ impl UniSyncEngine {
             } else {
                 Vec::new()
             };
-            let repeated_reply = match (&merge, epochs.last()) {
-                (ChainMerge::LocalForkWins { .. }, Some(theirs)) => {
-                    let heads = (next.head_hash()?, theirs.epoch_hash()?);
-                    let mut replies = self.fork_replies.lock().expect("fork replies");
-                    replies.insert(from_peer, heads) == Some(heads)
-                }
-                _ => false,
-            };
-            let peer_push = if merge.peer_needs_ours() && !self_revoked && !repeated_reply {
+            let peer_push = if merge.peer_needs_ours() && !self_revoked {
                 let grant = if next.is_active_member(&from_peer) {
                     next.key_grant()
                 } else {
@@ -6588,36 +6596,6 @@ async fn send_via_link_static(link: &ActivePeerLink, msg: &WireMessage) -> Resul
 
 /// Network-level failures move on to the next pairing route; protocol / credential / crypto
 /// failures (wrong PIN, consumed credential, lockout, cancel) are terminal.
-/// A device never gives up a revocation its own user made because of epochs that the revoked
-/// device signed at or after the fork. Returns that device.
-fn own_revocation_undone(
-    merge: &ChainMerge,
-    adopted: &CircleManager,
-    self_id: DeviceId,
-) -> Option<DeviceId> {
-    let ChainMerge::SwitchedFork {
-        fork_epoch,
-        orphaned,
-    } = merge
-    else {
-        return None;
-    };
-    let revoked = &orphaned.last()?.body.revoked_ids;
-    orphaned.iter().find_map(|epoch| match &epoch.body.action {
-        unisync_protocol::CircleAction::RevokeMember {
-            revoked_device_id, ..
-        } if epoch.body.author_device_id == self_id
-            && revoked.contains(revoked_device_id)
-            && adopted.snapshot().epoch_chain[*fork_epoch as usize..]
-                .iter()
-                .any(|e| e.body.author_device_id == *revoked_device_id) =>
-        {
-            Some(*revoked_device_id)
-        }
-        _ => None,
-    })
-}
-
 fn is_retryable_pairing_error(e: &EngineError) -> bool {
     matches!(e, EngineError::Network(_) | EngineError::Io(_))
 }
@@ -6674,14 +6652,6 @@ fn readable_peer_reason(reason: &str) -> String {
 
 fn membership_tag(circle: Option<&CircleManager>) -> String {
     circle.map(CircleManager::membership_tag).unwrap_or_default()
-}
-
-fn leaves_circle_error() -> EngineError {
-    EngineError::State(
-        "This device already syncs with other devices. Joining would remove it from that Circle, \
-         so confirm that first."
-            .into(),
-    )
 }
 
 async fn send_pairing_cancel(send: &mut PeerSendStream, session_id: [u8; 16], reason: String) {
@@ -7456,6 +7426,45 @@ mod pairing_rotation_tests {
         assert!(joiner.pair_with_pin(host.local_quic_addr(), &pin).await.is_err());
         assert_eq!(joiner.circle_snapshot(), changed);
 
+        for engine in [host, joiner, other] {
+            engine.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_not_used_for_a_circle_that_changed_meanwhile() {
+        let dirs: Vec<_> = (0..3).map(|_| tempdir().unwrap()).collect();
+        let host = UniSyncEngine::start(config(dirs[0].path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(dirs[1].path(), "PeerBeta"))
+            .await
+            .unwrap();
+        let other = UniSyncEngine::start(config(dirs[2].path(), "GuestGamma"))
+            .await
+            .unwrap();
+        let before = joiner.circle_snapshot();
+        let pin = host.offer_pairing(PairingMode::Pin6, 60).unwrap().pin6.unwrap();
+        let address = host.local_quic_addr();
+        let join = tokio::spawn({
+            let joiner = joiner.clone();
+            async move { joiner.pair_with_pin(address, &pin).await }
+        });
+        let request = prompt(&host).await;
+        host.circle
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .add_member(&host.identity, other.local_profile())
+            .unwrap();
+        let changed = host.circle_snapshot();
+        host.respond_to_nearby_pairing(request.request_id, true)
+            .unwrap();
+        let error = join.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("changed during pairing"), "{error}");
+        assert_eq!(host.circle_snapshot(), changed);
+        assert_eq!(joiner.circle_snapshot(), before);
         for engine in [host, joiner, other] {
             engine.shutdown();
         }

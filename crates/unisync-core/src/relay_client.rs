@@ -27,8 +27,6 @@ pub enum RelayError {
     Status(u16),
     #[error("relay URL not configured")]
     NotConfigured,
-    #[error("this relay address sends its token unencrypted over the internet; use an https:// address")]
-    InsecureUrl,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +35,16 @@ pub(crate) struct MailboxEntry {
     pub envelope: RelayEnvelope,
 }
 
-/// Plain HTTP is accepted only for this computer, a private network or a VPN address, where no
+/// Why a relay address should not be used, for the person who entered it. Settings refuse a new
+/// address for this reason. One that is already saved keeps working, with a warning.
+pub fn insecure_relay_reason(base_url: &str) -> Option<&'static str> {
+    (!is_acceptable_relay_url(base_url)).then_some(
+        "This relay address is not encrypted, so others on the way could read its token. Use an \
+         https:// address.",
+    )
+}
+
+/// Plain HTTP is acceptable only for this computer, a private network or a VPN address, where no
 /// public network carries the token.
 fn is_acceptable_relay_url(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url) else {
@@ -93,6 +100,9 @@ impl fmt::Debug for RelayClient {
 impl RelayClient {
     pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        if let Some(reason) = insecure_relay_reason(&base_url) {
+            tracing::warn!("{reason}");
+        }
         Self {
             base_url,
             bearer_token,
@@ -101,14 +111,6 @@ impl RelayClient {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .expect("relay client"),
-        }
-    }
-
-    fn check_url(&self) -> Result<(), RelayError> {
-        if is_acceptable_relay_url(&self.base_url) {
-            Ok(())
-        } else {
-            Err(RelayError::InsecureUrl)
         }
     }
 
@@ -135,7 +137,6 @@ impl RelayClient {
 
     pub(crate) async fn upload_envelope(&self, envelope: &RelayEnvelope) -> Result<(), RelayError> {
         let url = format!("{}/v1/envelopes", self.base_url);
-        self.check_url()?;
         let mut req = self.http.post(&url).json(envelope);
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
@@ -161,7 +162,6 @@ impl RelayClient {
             "{}/v1/mailboxes/{tag}?after_seq={after_seq}&limit=8",
             self.base_url
         );
-        self.check_url()?;
         let mut req = self.http.get(url);
         if let Some(token) = &self.bearer_token {
             req = req.bearer_auth(token);
@@ -210,7 +210,6 @@ impl RelayClient {
             "{}/v1/envelopes/{tag_hex}?since_ms={since_ms}",
             self.base_url
         );
-        self.check_url()?;
         let mut req = self.http.get(&url);
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
@@ -266,6 +265,7 @@ mod tests {
             "HTTP://relay.example.com",
         ] {
             assert!(!is_acceptable_relay_url(url), "{url}");
+            assert!(insecure_relay_reason(url).unwrap().contains("https://"));
         }
     }
 }

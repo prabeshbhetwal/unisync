@@ -86,8 +86,8 @@ Each installation generates two long-term keys on first boot:
 ### 3.3 Signed Device Circle (Pair Once, Sync With All)
 - A user's devices form a **Circle** (`circle_id`, `epoch: u64`, `circle_secret_epoch_key: [u8; 32]`, `members: Vec<MemberCert>`, `revoked: Vec<RevocationEntry>`).
 - Every membership change increments `epoch` and is signed by the authorizing member's `Ed25519` key referencing the prior epoch hash (tamper-evident hash chain).
-- **Revocation:** Revoking any device increments `epoch`, rotates `circle_secret_epoch_key`, distributes the new key over mTLS to remaining trusted members, rejects stale keys on relay/pairing, and immediately drops revoked peer connections. When two histories compete, one that contains a revocation is never replaced by epochs the revoked device signed.
-- **Limits of revocation:** Every member may add and revoke devices, and there is no recovery key above them. If two devices revoke each other, the one that joined first wins. A revoked device keeps what it already received, and the relay token if it had one.
+- **Revocation:** Revoking any device increments `epoch`, rotates `circle_secret_epoch_key`, distributes the new key over mTLS to remaining trusted members, rejects stale keys on relay/pairing, and immediately drops revoked peer connections.
+- **Limits of revocation:** Every member may add and revoke devices, and there is no recovery key above them. If two histories compete, a revocation at the point where they split wins, then the device that joined first. A revocation made later on the losing history is repeated only while the device that made it is still a member, so check the device list after revoking a device while others are offline. A revoked device keeps what it already received, and the relay token if it had one.
 - **Spaces** organise clips between trusted devices. A device's Space list is declared by that device, so it is not an access control against another Circle member.
 
 ### 3.4 Transport & Offline Blob Encryption

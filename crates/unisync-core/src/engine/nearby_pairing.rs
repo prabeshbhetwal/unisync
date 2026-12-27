@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use unisync_protocol::{
@@ -46,6 +46,9 @@ const ADDRESS_MAX_ATTEMPTS_PER_WINDOW: u32 = 6;
 const MAX_TRACKED_RATE_PEERS: usize = 128;
 /// A joining device reconnects between routes. Once it stays away this long, stop asking.
 const JOINER_ABSENT_TIMEOUT: Duration = Duration::from_secs(12);
+/// The shortest time after which 0.12.x abandons a connection that is waiting for approval,
+/// less a margin for the handshake.
+const OLD_JOINER_TIMEOUT: Duration = Duration::from_secs(8);
 const JOIN_DECISION_RETENTION: Duration = Duration::from_secs(600);
 /// Pairing connections being served at once, in total and from one address or iroh node.
 const MAX_PAIRING_CONNECTIONS: usize = 32;
@@ -83,7 +86,8 @@ pub struct NearbyPairingPrompt {
 
 struct PendingPrompt {
     details: NearbyPairingPrompt,
-    response: Option<oneshot::Sender<bool>>,
+    /// Takes the approval and, until the other device has answered, its withdrawal.
+    response: Option<mpsc::UnboundedSender<bool>>,
 }
 
 struct PeerRateLimit {
@@ -104,6 +108,8 @@ pub(super) enum JoinDecision {
     Approved,
     Denied,
     Expired,
+    /// The joining device runs a version that stops waiting before the approval window ends.
+    TooSlow,
     Busy,
 }
 
@@ -112,6 +118,17 @@ struct JoinApproval {
     /// Connections from the joining device that are currently waiting for the decision.
     waiting: Arc<AtomicUsize>,
     created: Instant,
+    /// This device's Circle when its user was asked.
+    circle: String,
+}
+
+/// Records the first decision. Later ones change nothing.
+fn settle(decision: &watch::Sender<Option<JoinDecision>>, answer: JoinDecision) {
+    decision.send_if_modified(|current| {
+        let first = current.is_none();
+        current.get_or_insert(answer);
+        first
+    });
 }
 
 struct Waiting(Arc<AtomicUsize>);
@@ -271,6 +288,8 @@ impl UniSyncEngine {
             .map(|prompt| prompt.details.clone())
     }
 
+    /// Approves or declines the current request. While an approved nearby request still waits for
+    /// the other device, `approve: false` cancels it.
     pub fn respond_to_nearby_pairing(
         &self,
         request_id: Uuid,
@@ -283,59 +302,87 @@ impl UniSyncEngine {
             .ok_or_else(|| pairing_error("This pairing request is no longer pending"))?;
         let sender = prompt
             .response
-            .take()
+            .as_ref()
+            .filter(|_| !(approve && prompt.details.approved))
             .ok_or_else(|| pairing_error("This pairing request is no longer pending"))?;
-        prompt.details.approved = approve;
         sender
             .send(approve)
             .map_err(|_| pairing_error("This pairing request has expired"))?;
+        prompt.details.approved = approve;
+        if !approve {
+            prompt.response = None;
+        }
         drop(state);
         let _ = self.events.send(EngineEvent::NearbyPairingChanged);
         Ok(())
     }
 
-    /// Asks this device's user whether the device that proved the code may join. Every
-    /// connection carrying the same session shares one question and one answer.
+    /// Asks this device's user whether the device that proved the code may join, and returns the
+    /// Circle they were asked about. Every connection carrying the same session shares one
+    /// question and one answer.
     pub(super) async fn approve_join(
         self: &Arc<Self>,
         session_id: [u8; 16],
         mode: PairingMode,
         joining: &DeviceProfile,
-    ) -> JoinDecision {
-        let (mut decision, _waiting) = {
+    ) -> (JoinDecision, String) {
+        let (sender, circle, _waiting, wait) = {
             let mut joins = self.nearby_pairing.joins.lock().expect("join approvals");
             joins.retain(|_, join| join.created.elapsed() < JOIN_DECISION_RETENTION);
-            let (receiver, waiting) = match joins.get(&session_id) {
-                Some(join) => (join.decision.subscribe(), join.waiting.clone()),
+            let full_wait = APPROVAL_WINDOW + Duration::from_secs(5);
+            match joins.get(&session_id) {
+                Some(join) => {
+                    // 0.12.x reconnects when its own shorter limit passes, and gives up after the
+                    // second time. Answer it before then, so its user sees why.
+                    let asked = join.created.elapsed();
+                    let wait = if asked >= OLD_JOINER_TIMEOUT {
+                        (asked - Duration::from_secs(3)).min(full_wait)
+                    } else {
+                        full_wait
+                    };
+                    (
+                        join.decision.clone(),
+                        join.circle.clone(),
+                        Waiting::new(join.waiting.clone()),
+                        wait,
+                    )
+                }
                 None => {
-                    let (sender, receiver) = watch::channel(None);
+                    let (sender, _) = watch::channel(None);
                     let waiting = Arc::new(AtomicUsize::new(0));
+                    let circle = super::membership_tag(
+                        self.circle.read().expect("circle lock").as_ref(),
+                    );
                     joins.insert(
                         session_id,
                         JoinApproval {
                             decision: sender.clone(),
                             waiting: waiting.clone(),
                             created: Instant::now(),
+                            circle: circle.clone(),
                         },
                     );
+                    let slot = Waiting::new(waiting.clone());
+                    let decision = sender.clone();
                     let engine = self.clone();
                     let device = (joining.device_name.clone(), joining.platform);
-                    let present = waiting.clone();
                     tokio::spawn(async move {
-                        let answer = engine.ask_about_join(mode, device, present).await;
-                        sender.send_replace(Some(answer));
+                        let answer = engine
+                            .ask_about_join(mode, device, waiting, decision.subscribe())
+                            .await;
+                        settle(&decision, answer);
                     });
-                    (receiver, waiting)
+                    (sender, circle, slot, full_wait)
                 }
-            };
-            (receiver, Waiting::new(waiting))
+            }
         };
-        let wait = APPROVAL_WINDOW + Duration::from_secs(5);
-        let answer = match timeout(wait, decision.wait_for(Option::is_some)).await {
-            Ok(Ok(answer)) => *answer,
-            _ => None,
-        };
-        answer.unwrap_or(JoinDecision::Expired)
+        let mut decision = sender.subscribe();
+        let answered = timeout(wait, decision.wait_for(Option::is_some)).await.is_ok();
+        if !answered {
+            settle(&sender, JoinDecision::TooSlow);
+        }
+        let answer = *sender.borrow();
+        (answer.unwrap_or(JoinDecision::Expired), circle)
     }
 
     async fn ask_about_join(
@@ -343,6 +390,7 @@ impl UniSyncEngine {
         mode: PairingMode,
         (device_name, platform): (String, PlatformKind),
         waiting: Arc<AtomicUsize>,
+        settled: watch::Receiver<Option<JoinDecision>>,
     ) -> JoinDecision {
         let Ok(_gate) = self.nearby_pairing.gate.try_lock() else {
             return JoinDecision::Busy;
@@ -350,7 +398,7 @@ impl UniSyncEngine {
         if !is_valid_wire_device_name(&device_name) {
             return JoinDecision::Denied;
         }
-        let (response, mut answer) = oneshot::channel();
+        let (response, mut answer) = mpsc::unbounded_channel();
         let _prompt = self.show_pairing_prompt(
             NearbyPairingPrompt {
                 request_id: Uuid::new_v4(),
@@ -372,16 +420,19 @@ impl UniSyncEngine {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
-                answer = &mut answer => return match answer {
-                    Ok(true) => JoinDecision::Approved,
-                    Ok(false) => JoinDecision::Denied,
-                    Err(_) => JoinDecision::Expired,
+                answer = answer.recv() => return match answer {
+                    Some(true) => JoinDecision::Approved,
+                    Some(false) => JoinDecision::Denied,
+                    None => JoinDecision::Expired,
                 },
                 _ = tick.tick() => {
                     if waiting.load(Ordering::Acquire) > 0 {
                         last_seen = Instant::now();
                     }
-                    if Instant::now() >= expires || last_seen.elapsed() >= JOINER_ABSENT_TIMEOUT {
+                    if settled.borrow().is_some()
+                        || Instant::now() >= expires
+                        || last_seen.elapsed() >= JOINER_ABSENT_TIMEOUT
+                    {
                         return JoinDecision::Expired;
                     }
                 }
@@ -475,7 +526,7 @@ impl UniSyncEngine {
         if !is_valid_wire_device_name(&device_name) {
             return Err(pairing_error("The other device sent an invalid name"));
         }
-        let (response, answer) = oneshot::channel();
+        let (response, mut answer) = mpsc::unbounded_channel();
         let _prompt = self.show_pairing_prompt(
             NearbyPairingPrompt {
                 request_id: Uuid::new_v4(),
@@ -491,23 +542,27 @@ impl UniSyncEngine {
         );
         let theirs = read(recv, APPROVAL_WINDOW + EXCHANGE_TIMEOUT);
         let expiry = sleep(APPROVAL_WINDOW);
-        tokio::pin!(answer, theirs, expiry);
+        tokio::pin!(theirs, expiry);
         let mut approved = false;
         let mut remote = None;
         while !approved || remote.is_none() {
             tokio::select! {
                 biased;
+                answer = answer.recv() => match answer {
+                    Some(true) if !approved => {
+                        write(send, NearbyPairingMessage::Confirmed(local.clone())).await?;
+                        approved = true;
+                    }
+                    Some(true) => {}
+                    Some(false) if !approved => {
+                        return Err(pairing_error("Pairing request was denied"));
+                    }
+                    _ => return Err(pairing_error("Pairing request was cancelled")),
+                },
                 message = &mut theirs, if remote.is_none() => match message? {
                     NearbyPairingMessage::Confirmed(device) => remote = Some(device),
                     _ => return Err(pairing_error("The device did not approve the pairing request")),
                 },
-                answer = &mut answer, if !approved => {
-                    if !answer.map_err(|_| pairing_error("Pairing request was cancelled"))? {
-                        return Err(pairing_error("Pairing request was denied"));
-                    }
-                    write(send, NearbyPairingMessage::Confirmed(local.clone())).await?;
-                    approved = true;
-                }
                 _ = conn.closed() => return Err(pairing_error("The other device cancelled or disconnected")),
                 _ = &mut expiry => return Err(pairing_error("Pairing request expired")),
             }
@@ -746,7 +801,7 @@ impl UniSyncEngine {
     fn show_pairing_prompt(
         &self,
         details: NearbyPairingPrompt,
-        response: oneshot::Sender<bool>,
+        response: mpsc::UnboundedSender<bool>,
     ) -> VisiblePrompt<'_> {
         *self.nearby_pairing.prompt.lock().expect("pairing prompt") = Some(PendingPrompt {
             details,
@@ -1485,6 +1540,65 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("denied"));
         win.shutdown();
         mac.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_approved_nearby_request_can_be_cancelled_while_it_waits() {
+        let dirs = tempfile::tempdir().unwrap();
+        let win = start(&dirs.path().join("win"), "Windows", PlatformKind::Windows).await;
+        let mac = start(&dirs.path().join("mac"), "Mac", PlatformKind::MacOs).await;
+        let before = (win.circle_snapshot(), mac.circle_snapshot());
+        observe(&win, &mac);
+        let (result, ()) = tokio::join!(win.request_nearby_pairing(mac.device_id()), async {
+            let (outgoing, _) = tokio::join!(prompt(&win), prompt(&mac));
+            win.respond_to_nearby_pairing(outgoing.request_id, true)
+                .unwrap();
+            assert!(win
+                .respond_to_nearby_pairing(outgoing.request_id, true)
+                .is_err());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            win.respond_to_nearby_pairing(outgoing.request_id, false)
+                .unwrap();
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        timeout(Duration::from_secs(5), async {
+            while mac.nearby_pairing_prompt().is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the other device stops asking");
+        assert_eq!((win.circle_snapshot(), mac.circle_snapshot()), before);
+        win.shutdown();
+        mac.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_device_that_stops_waiting_early_is_told_why() {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
+        let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
+        let profile = old.local_profile();
+        let ask = |limit| {
+            timeout(
+                Duration::from_secs(limit),
+                host.approve_join([7; 16], PairingMode::Pin6, &profile),
+            )
+        };
+        // The limits 0.12.x uses for its two attempts.
+        assert!(ask(10).await.is_err(), "still waiting for the user");
+        assert!(host.nearby_pairing_prompt().is_some());
+        let (decision, _) = ask(10).await.expect("answered before the second limit");
+        assert_eq!(decision, JoinDecision::TooSlow);
+        timeout(Duration::from_secs(2), async {
+            while host.nearby_pairing_prompt().is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("nothing is left to approve");
+        host.shutdown();
+        old.shutdown();
     }
 
     #[tokio::test]

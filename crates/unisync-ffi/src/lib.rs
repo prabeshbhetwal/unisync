@@ -2020,9 +2020,11 @@ pub mod core_bridge {
     pub fn configure_relay(url: Option<String>, token: Option<String>) -> String {
         let url = url.filter(|s| !s.trim().is_empty());
         let token = token.filter(|s| !s.trim().is_empty());
+        let warning = url.as_deref().and_then(unisync_core::insecure_relay_reason);
         match with_engine(|engine| {
             engine.configure_relay(url, token);
-            ok_str(serde_json::json!({ "updated": true }))
+            // The apps also call this with their saved address, so it is applied either way.
+            ok_str(serde_json::json!({ "updated": true, "warning": warning }))
         }) {
             Ok(resp) => resp,
             Err(e) => err_str(e),

@@ -6277,6 +6277,12 @@ async fn configure_relay(
     let clean_url = url
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
+    if let Some(reason) = clean_url.as_deref().and_then(unisync_core::insecure_relay_reason) {
+        // An address saved before this rule keeps working until it is changed.
+        if read_unpoisoned(&state.prefs).relay_url != clean_url {
+            return Err(reason.into());
+        }
+    }
     let clean_url_for_prefs = clean_url.clone();
     let effective_token = state
         .inner()

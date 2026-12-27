@@ -121,7 +121,7 @@ docker run -p 8787:8787 -v unisync-relay:/data -e UNISYNC_RELAY_TOKEN="your-secr
 # (set `wrangler secret put RELAY_TOKEN` and optional `ALLOWED_ORIGINS` var for browser clients)
 ```
 
-The Rust relay serves other machines only when it has a token. `--allow-open` turns that check off, and anyone who can reach the relay can then use it. The relay speaks plain HTTP, so put it behind an HTTPS proxy before it is reachable from the internet. UniSync apps refuse an `http://` relay address unless it is on this computer, a private network or a VPN. After revoking a device, give the relay a new token, because the revoked device still knows the old one.
+The Rust relay serves other machines only when it has a token. `--allow-open` turns that check off, and anyone who can reach the relay can then use it. The relay speaks plain HTTP, so put it behind an HTTPS proxy before it is reachable from the internet. An `http://` relay address is meant for this computer, a private network or a VPN. The desktop app refuses a new one anywhere else, and an address you already saved keeps working. After revoking a device, give the relay a new token, because the revoked device still knows the old one.
 
 ### 6. External Script Plugins & Browser Extension
 - **Plugins:** See [plugins/json-pretty](plugins/json-pretty/manifest.json) and `crates/unisync-plugins` (folder-matched IDs, BLAKE3 directory tree-digest approval gate, symlink/shell blocking, sanitized environment, bounded streaming output, and 30 s process-tree kill).
