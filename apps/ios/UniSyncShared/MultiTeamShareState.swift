@@ -263,7 +263,11 @@ final class MultiTeamDelivery: ObservableObject {
                     submission = try MultiTeamSubmission(reply, expectedTeams: draft.selectedTeamIDs, undoID: id)
                 } catch {
                     // Backgrounding can also coincide with a failed status read.
-                    guard error is CancellationError || Task.isCancelled || cancelRequested else { throw error }
+                    guard error is CancellationError || Task.isCancelled || cancelRequested else {
+                        // One failed read says nothing about the send. Keep Undo and ask again; the
+                        // deadline above ends the wait.
+                        continue
+                    }
                     guard pending, !attemptedUndo else {
                         throw SharedBridgeError(message: "Send status unknown. Check team history before trying again.")
                     }

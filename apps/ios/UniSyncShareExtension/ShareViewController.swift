@@ -127,6 +127,8 @@ final class ShareExtensionModel: ObservableObject {
 
     @Published private(set) var phase: Phase = .loading
     @Published private(set) var items: [SharedAttachmentItem] = []
+    /// Set when some attachments could not be read, so the person knows before sending the rest.
+    @Published private(set) var extractionNotice: String?
     @Published private(set) var snapshot: SharedRuntimeSnapshot?
     @Published var draft = MultiTeamShareState(undoSeconds: MultiTeamShareState.extensionUndoSeconds)
     @Published private(set) var teams: [ShareTeam] = []
@@ -196,7 +198,8 @@ final class ShareExtensionModel: ObservableObject {
                 stagingFilesDirectory: stagingDir
             )
             try Task.checkCancellation()
-            items = extracted
+            items = extracted.items
+            extractionNotice = extracted.notice
             phase = .ready
         } catch {
             cleanupGuard.discardNow()
@@ -356,7 +359,7 @@ final class ShareExtensionModel: ObservableObject {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 self.phase = .finished(.queued(
                     title: "Queued for \(entry.recipientSummaryLabel ?? "your devices")",
-                    detail: "Open File Transfers in UniSync to review the recipients and send."
+                    detail: "Not sent yet. Open UniSync and tap Send files in Transfers."
                 ))
                 return
             }
@@ -521,7 +524,8 @@ final class ShareExtensionModel: ObservableObject {
         _ = bridge.refreshConnectivity()
 
         let remotePeerIDs = Set(remotePeers.map(\.device_id))
-        var peerNamesByID: [String: String] = Dictionary(uniqueKeysWithValues: remotePeers.map { ($0.device_id, $0.device_name) })
+        var peerNamesByID: [String: String] = Dictionary(
+            remotePeers.map { ($0.device_id, $0.device_name) }, uniquingKeysWith: { _, latest in latest })
         var acknowledgedDeviceIDs: Set<String> = []
 
         // Poll durable replica ACKs for EVERY newly captured item ID before claiming delivery.
@@ -716,12 +720,16 @@ private struct ShareExtensionRootView: View {
                     ForEach(model.items) { item in
                         ShareAttachmentRow(item: item, thumbnail: model.thumbnailImage(for: item))
                     }
+                    if let notice = model.extractionNotice {
+                        Label(notice, systemImage: "exclamationmark.triangle")
+                    }
                     ShareDestinationFields(draft: $model.draft, peers: model.availablePeers,
                                            teams: model.teams, teamStatus: model.teamStatus,
-                                           reloadingTeams: model.loadingTeams, reloadTeams: model.loadTeams)
+                                           reloadingTeams: model.loadingTeams, reloadTeams: model.loadTeams,
+                                           clipboardTitle: "All my devices", collapsesDetails: true)
                     switch model.draft.destination {
                     case .clipboard:
-                        Text("Saved clips follow your personal sync rules. The description stays private.")
+                        Text("This is saved to your clipboard history and follows your personal sync rules. A description stays private.")
                     case .circle:
                         Text("Review in Transfers before sending. Shared text becomes a .txt file.")
                     case .teams:
@@ -760,8 +768,8 @@ private struct ShareExtensionRootView: View {
 
     private var actionTitle: String {
         switch model.draft.destination {
-        case .clipboard: "Save to Clipboard"
-        case .circle: "Queue for \(model.draft.devices.count) devices"
+        case .clipboard: "Send"
+        case .circle: "Queue for \(model.draft.devices.count) \(model.draft.devices.count == 1 ? "device" : "devices")"
         case .teams: "Review team send"
         }
     }

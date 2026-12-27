@@ -166,6 +166,14 @@ final class NativeCallGate: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// Stops the engine before waiting for running calls. The engine interrupts calls that wait for another
+    /// device, so waiting first could outlast the background time iOS grants.
+    func shutdown<Value>(_ stop: () -> Value) -> Value {
+        close()
+        defer { waitUntilIdle() }
+        return stop()
+    }
+
     func open() {
         condition.lock()
         accepting = true
@@ -241,7 +249,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
-    @discardableResult
+    /// Returns whether the Keychain vault is in use. `false` alone is not a failure: `start` accepts a build
+    /// without Keychain access and returns an error when the Keychain can't be used right now.
     public func registerSharedKeychainVault() -> Bool {
         #if UNISYNC_FFI_LINKED
         // A build without Keychain entitlements (unsigned test hosts, some re-signed installs) never
@@ -301,9 +310,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func stop() -> String {
         #if UNISYNC_FFI_LINKED
-        calls.close()
-        calls.waitUntilIdle()
-        return takeRaw(c_stop())
+        return calls.shutdown { takeRaw(c_stop()) }
         #else
         return unavailable
         #endif

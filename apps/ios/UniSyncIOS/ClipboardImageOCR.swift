@@ -21,7 +21,8 @@ enum ClipboardImageOCR {
             throw ClipboardImageError.unreadable
         }
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
+        request.recognitionLevel = .accurate
+        request.automaticallyDetectsLanguage = true
         request.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: image).perform([request])
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")

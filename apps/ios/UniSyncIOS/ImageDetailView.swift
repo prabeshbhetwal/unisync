@@ -4,7 +4,7 @@ import UIKit
 struct ImageDetailView: View {
     let image: UIImage
     @Environment(\.dismiss) private var dismiss
-    @State private var zoom = ZoomRequest(actual: true)
+    @State private var zoom = ZoomRequest(actual: false)
 
     var body: some View {
         NavigationStack {

@@ -2170,12 +2170,21 @@ pub mod core_bridge {
         };
         match on_runtime(move |engine| async move {
             workspace::require_visible(&engine, id)?;
-            engine
+            let changed = engine
                 .consume_otp(id, burn)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            // Copied text can be kept although burning was asked for, so report what happened.
+            let kept = engine
+                .storage()
+                .get_item(id)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|record| !record.is_deleted);
+            Ok::<_, String>((changed, !kept))
         }) {
-            Ok(Ok(changed)) => ok_str(serde_json::json!({ "consumed": changed, "burned": burn })),
+            Ok(Ok((changed, burned))) => {
+                ok_str(serde_json::json!({ "consumed": changed, "burned": burned }))
+            }
             Ok(Err(e)) => err_str(e.to_string()),
             Err(e) => err_str(e),
         }
@@ -5629,6 +5638,47 @@ mod clipboard_tests {
     }
 
     #[test]
+    fn consume_otp_reports_whether_the_clip_was_deleted() {
+        let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _stop = StopEngine;
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |raw: String| -> serde_json::Value { serde_json::from_str(&raw).unwrap() };
+        let started = parse(core_bridge::start_engine(
+            dir.path().to_string_lossy().into_owned(),
+            "Burn Test".into(),
+            PlatformKind::Ios,
+            0,
+            None,
+            None,
+        ));
+        assert_eq!(started["ok"], true);
+
+        let message = parse(core_bridge::capture_otp(
+            serde_json::json!({
+                "raw_text": "Your GitHub verification code is 482910. Valid for 10 minutes.",
+                "sender": "GitHub",
+                "channel": "sms"
+            })
+            .to_string(),
+        ));
+        let copy = |text: &str| parse(core_bridge::capture_text(text.into(), None, None, false));
+        let note = copy("Your Example verification code is 593021. Keep the rest of this note.");
+        let bare = copy("604132");
+
+        let burn = |item: &serde_json::Value| {
+            let id = item["data"]["id"].as_str().expect("item id").to_string();
+            let reply = parse(core_bridge::consume_otp(id.clone(), true));
+            assert_eq!(reply["ok"], true, "{reply}");
+            let kept = parse(core_bridge::item_text(&id))["ok"] == true;
+            assert_eq!(reply["data"]["burned"], !kept, "{reply}");
+            !kept
+        };
+        assert!(burn(&message), "a received code is deleted");
+        assert!(!burn(&note), "a copied note is kept");
+        burn(&bare);
+    }
+
+    #[test]
     fn ffi_otp_bridge_and_smart_lens_json_shapes() {
         let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _stop = StopEngine;
@@ -5703,6 +5753,7 @@ mod clipboard_tests {
         let consume_val: serde_json::Value = serde_json::from_str(&consume_str).unwrap();
         assert_eq!(consume_val["ok"], true);
         assert_eq!(consume_val["data"]["consumed"], true);
+        assert_eq!(consume_val["data"]["burned"], false);
 
         let after_consume: serde_json::Value =
             serde_json::from_str(&core_bridge::list_active_otps()).unwrap();

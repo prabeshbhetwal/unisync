@@ -2065,9 +2065,8 @@ public final class QuickShelfController: ObservableObject {
             hasLoadedOnce = true
             await runQuery(cursor: nil, append: false)
         } catch {
+            // Keep the last clips on screen. An empty shelf would say they are gone.
             guard stateGeneration == generation else { return }
-            clearResults()
-            recentlyDeletedClip = nil
             errorMessage = error.localizedDescription
         }
     }
@@ -2225,7 +2224,6 @@ public final class QuickShelfController: ObservableObject {
             reconcileSelection()
         } catch {
             guard generation == queryGeneration else { return }
-            if !append { clearResults() }
             errorMessage = error.localizedDescription
         }
     }
@@ -2277,6 +2275,10 @@ public final class QuickShelfController: ObservableObject {
         if workSafe == enabled {
             noticeMessage = enabled ? "Work Safe enabled" : "Work Safe off"
         }
+    }
+
+    public func setUnlockCheck(_ required: Bool) async {
+        await changeSpace(["require_biometric_personal_unlock": required])
     }
 
     public func setSpacesEnabled(_ enabled: Bool) async {
@@ -2560,11 +2562,12 @@ public final class QuickShelfController: ObservableObject {
         }
         if burn {
             guard let result = await performClipAction(.burnOtp, itemId: clip.id),
-                  result.ok && result.affectedCount > 0 else {
+                  result.ok && (result.affectedCount > 0 || clip.burningKeepsClip) else {
                 errorMessage = "Code copied, but it could not be burned"
                 return false
             }
-            noticeMessage = "Code copied and burned"
+            noticeMessage = clip.burningKeepsClip
+                ? "Code copied. The clip stays in your history." : "Code copied and burned"
         } else if response.promoted {
             await runQuery()
         }
@@ -2626,6 +2629,10 @@ public final class QuickShelfController: ObservableObject {
                 let confirmed = resp.confirmedCount ?? resp.affectedCount
                 noticeMessage = "Synced \(confirmed) clip\(confirmed == 1 ? "" : "s") to device"
             case .burnOtp:
+                if resp.ok, items.contains(where: { $0.id == itemId && $0.burningKeepsClip }) {
+                    noticeMessage = "Code marked as used. The clip stays in your history."
+                    return resp
+                }
                 guard resp.ok && resp.affectedCount > 0 else { return resp }
                 if let itemId {
                     items.removeAll { $0.id == itemId }

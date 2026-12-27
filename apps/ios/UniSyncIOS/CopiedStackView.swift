@@ -19,6 +19,7 @@ struct CopiedStackView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var controller: CopiedStackController
+    @State private var confirmingReset = false
     @State private var showingClipPicker = false
     @State private var dropTargetEntryID: String?
     @State private var successHapticCount = 0
@@ -109,6 +110,12 @@ struct CopiedStackView: View {
             .padding(.bottom, 28)
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme).ignoresSafeArea())
+        .confirmationDialog("Empty this stack?", isPresented: $confirmingReset, titleVisibility: .visible) {
+            Button("Empty Stack", role: .destructive) { Task { await performClear(resetSession: true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes every clip from the stack and can't be undone. Your clipboard history stays.")
+        }
         .task(id: canUseStack ? initialIDs : nil) {
             guard canUseStack else { return }
             await controller.bootstrap(initialIDs: initialIDs)
@@ -208,7 +215,7 @@ struct CopiedStackView: View {
                     .accessibilityIdentifier("copiedStack.unlock")
 
                     Button {
-                        Task { await performClear(resetSession: true) }
+                        confirmingReset = true
                     } label: {
                         Label("Clear", systemImage: "trash")
                     }
@@ -230,7 +237,7 @@ struct CopiedStackView: View {
                     Text("Loading Copied Stack…")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                    Text("Resolving live clipboard queue from encrypted workspace.")
+                    Text("Getting the clips you queued.")
                         .font(.caption)
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                 }
@@ -396,7 +403,7 @@ struct CopiedStackView: View {
                     )
 
                     UniSyncPill(
-                        text: state.keepItems ? "Loop" : "Pop",
+                        text: state.keepItems ? "Keeps clips" : "Removes after copy",
                         symbol: state.keepItems ? "repeat" : "tray.and.arrow.up",
                         variant: state.keepItems ? .status("syncing") : .neutral
                     )
@@ -419,7 +426,7 @@ struct CopiedStackView: View {
                 if state.stagedCount > 0 || (state.keepItems && state.count > 0) {
                     ProgressView(value: state.progressFraction)
                         .tint(appearance.accent.solid(for: effectiveScheme))
-                        .accessibilityLabel("Sequential paste progress")
+                        .accessibilityLabel("Clips copied so far")
                 }
 
                 if let next = state.nextItem {
@@ -720,10 +727,10 @@ struct CopiedStackView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep & Loop Queue")
+                        Text("Keep Clips and Repeat")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Keep clips in the stack and cycle continuously instead of removing after Copy Next.")
+                        Text("Clips stay in the stack after Copy Next, and it starts again at the end.")
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -742,10 +749,10 @@ struct CopiedStackView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Armed for Sequential Paste")
+                        Text("Keep Copying in Order")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Keeps the sequential paste session active between clips.")
+                        Text("Remembers your place in the stack. Come back and tap Copy Next for each clip.")
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -813,8 +820,8 @@ struct CopiedStackView: View {
                             Button("Clear Queue (Undoable)", systemImage: "trash", role: .destructive) {
                                 Task { await performClear(resetSession: false) }
                             }
-                            Button("Reset Session & Clear History", systemImage: "arrow.counterclockwise", role: .destructive) {
-                                Task { await performClear(resetSession: true) }
+                            Button("Empty Stack & Undo History", systemImage: "arrow.counterclockwise", role: .destructive) {
+                                confirmingReset = true
                             }
                         } label: {
                             compactActionLabel(title: "Clear", symbol: "trash")
@@ -1348,7 +1355,9 @@ struct CopiedStackView: View {
                     throw CopiedStackError.transport("This verification code has expired.")
                 }
                 previousChange = UIPasteboard.general.changeCount
-                store.writeLocalText(otp.normalizedCode, expirationDate: item.expiresAt, toastMessage: nil)
+                store.writeLocalText(
+                    otp.normalizedCode, expirationDate: item.clipboardExpiration(fullText: nil), toastMessage: nil
+                )
             } else {
                 try await store.writeClipboard(item, plainText: plainTextOnly, beforeWrite: {
                     try await validate()
@@ -1372,11 +1381,17 @@ struct CopiedStackView: View {
     }
 
     private func performJoinAll(separator: String, clear: Bool) async {
-        let response = await controller.joinAll(separator: separator, clear: clear) { text, ids in
+        // Joining can clear the stack, so read the expiry of its clips first.
+        let staged = controller.state.items
+        let response = await controller.joinAll(separator: separator, clear: clear) { text, ids, validate in
             #if canImport(UIKit)
+            let expiration = try await CopiedStackItem.earliestExpiry(of: ids, in: staged + controller.state.items) {
+                try await store.fullText(PasteItem(id: $0, text: ""))
+            }
+            try await validate()
             try requireClipboardAccess(ids: ids.compactMap(UUID.init(uuidString:)))
             let previousChange = UIPasteboard.general.changeCount
-            store.writeLocalText(text, toastMessage: nil)
+            store.writeLocalText(text, expirationDate: expiration, toastMessage: nil)
             guard UIPasteboard.general.changeCount != previousChange else {
                 throw CopiedStackError.transport("Couldn’t confirm the clipboard write.")
             }

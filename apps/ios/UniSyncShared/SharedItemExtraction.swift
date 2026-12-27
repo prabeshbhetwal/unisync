@@ -30,11 +30,24 @@ public enum SharedExtractionError: LocalizedError, Sendable {
 /// media items stream directly into the shared App Group staging directory instead of loading
 /// entire payloads into the Share Extension's ~120 MB memory budget.
 public enum SharedItemExtractor {
+    /// What could be read from a share, and how many attachments could not.
+    public struct Extraction: Sendable {
+        public let items: [SharedAttachmentItem]
+        public let unreadable: Int
+
+        public var notice: String? {
+            guard unreadable > 0 else { return nil }
+            let total = items.count + unreadable
+            return "\(items.count) of \(total) items added. "
+                + (unreadable == 1 ? "One couldn’t be read." : "\(unreadable) couldn’t be read.")
+        }
+    }
+
     @MainActor
     public static func extract(
         from extensionItems: [NSExtensionItem],
         stagingFilesDirectory: URL
-    ) async throws -> [SharedAttachmentItem] {
+    ) async throws -> Extraction {
         var providers: [NSItemProvider] = []
         var fallbackTexts: [String] = []
         for item in extensionItems {
@@ -48,17 +61,32 @@ public enum SharedItemExtractor {
 
         var results: [SharedAttachmentItem] = []
         var seenTextPayloads: Set<String> = []
+        var unreadable = 0
+        var firstError: Error?
 
         for provider in providers {
-            if let extracted = try await extractProvider(provider, into: stagingFilesDirectory) {
-                if extracted.kind == .text || extracted.kind == .url,
-                   let text = extracted.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !text.isEmpty {
-                    let key = extracted.kind.rawValue + ":" + text
-                    if !seenTextPayloads.insert(key).inserted { continue }
-                }
-                results.append(extracted)
+            let attempt: SharedAttachmentItem?
+            do {
+                attempt = try await extractProvider(provider, into: stagingFilesDirectory)
+            } catch {
+                try Task.checkCancellation()
+                // One unreadable attachment must not cost the person the others.
+                unreadable += 1
+                firstError = firstError ?? error
+                continue
             }
+            guard let extracted = attempt else {
+                // Nothing usable came back, so the person has to hear that this one is missing.
+                unreadable += 1
+                continue
+            }
+            if extracted.kind == .text || extracted.kind == .url,
+               let text = extracted.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                let key = extracted.kind.rawValue + ":" + text
+                if !seenTextPayloads.insert(key).inserted { continue }
+            }
+            results.append(extracted)
         }
 
         if results.isEmpty {
@@ -76,9 +104,9 @@ public enum SharedItemExtractor {
         }
 
         guard !results.isEmpty else {
-            throw SharedExtractionError.noSupportedItems
+            throw firstError ?? SharedExtractionError.noSupportedItems
         }
-        return results
+        return Extraction(items: results, unreadable: unreadable)
     }
 
     @MainActor

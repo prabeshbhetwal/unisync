@@ -50,20 +50,20 @@ enum TeamDispatchShieldPolicy: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .allowOverride: "Allow Override"
-        case .strict: "Strict Shield"
-        case .excludeBlocked: "Auto-Exclude"
+        case .allowOverride: "Ask Me"
+        case .strict: "Never Send"
+        case .excludeBlocked: "Leave Out"
         }
     }
 
     var subtitle: String {
         switch self {
         case .allowOverride:
-            "Auto-quarantines sensitive & personal items; allows 2-step override (15m TTL)."
+            "Holds back sensitive and personal clips. You can still send one; the send then expires after 15 minutes."
         case .strict:
-            "Blocks all shielded items; manual overrides are rejected."
+            "Sensitive and personal clips can’t be sent."
         case .excludeBlocked:
-            "Automatically drops non-overridden blocked items before sending."
+            "Sends the other clips without the sensitive and personal ones."
         }
     }
 }
@@ -92,10 +92,10 @@ enum TeamDispatchTTLOption: Int, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .ephemeral15m: "15m Ephemeral"
-        case .session4h: "Session 4h"
+        case .ephemeral15m: "15 minutes"
+        case .session4h: "4 hours"
         case .today: "Today"
-        case .persistent: "Persistent"
+        case .persistent: "Until deleted"
         }
     }
 
@@ -103,7 +103,7 @@ enum TeamDispatchTTLOption: Int, CaseIterable, Identifiable, Sendable {
         if let option = TeamDispatchTTLOption(rawValue: secs) {
             return option.label
         }
-        if secs <= 0 { return "Persistent" }
+        if secs <= 0 { return "Until deleted" }
         if secs < 3600 { return "\(max(1, secs / 60))m" }
         return "\(secs / 3600)h"
     }
@@ -198,6 +198,16 @@ enum TeamDispatchWireState: String, CaseIterable, Hashable, Sendable {
         case .declined: "nosign"
         case .failed: "exclamationmark.triangle.fill"
         case .cancelled: "xmark.circle.fill"
+        }
+    }
+
+    /// Green only for a delivery the recipient accepted.
+    var dotToken: String {
+        switch self {
+        case .acceptedVerified: "status.success.solid"
+        case .failed, .declined: "status.danger.solid"
+        case .offering, .awaitingConsent, .streaming: "signal.amber"
+        case .queuedOffline, .cancelled: "text.disabled"
         }
     }
 }
@@ -1295,6 +1305,28 @@ final class TeamDispatchViewModel: ObservableObject {
         }
     }
 
+    /// Selected clips the current filter does not show. They are still sent.
+    var hiddenSelectedSendCount: Int {
+        let visible = Set(filteredSendPool.map(\.id))
+        return sendSelectedClipIDs.filter { !visible.contains($0) }.count
+    }
+
+    /// What the confirmation names: how many clips leave this device, and who receives them.
+    var reviewSummary: (clips: Int, names: [String]) {
+        if activeTab == .splitRoute {
+            let entries = buildSplitRouteEntries()
+            let users = Set(entries.map(\.recipientUserID))
+            return (Set(entries.flatMap(\.itemIDs)).count, recipients.filter { users.contains($0.id) }.map(\.name))
+        }
+        let targets = recipients.filter { member in
+            switch sendRoutingScope {
+            case .wholeTeam: sendOnlineOnly ? member.onlineDeviceCount > 0 : !member.devices.isEmpty
+            case .individual: !(sendSelectedDevicesByUser[member.id] ?? []).isEmpty
+            }
+        }
+        return (sendEligibleClipCount, targets.map(\.name))
+    }
+
     var selectableSendIDs: [String] {
         filteredSendPool.filter(\.readyForDispatch).map(\.id)
     }
@@ -1360,7 +1392,7 @@ final class TeamDispatchViewModel: ObservableObject {
             return "Refresh Dispatch to verify the selected clips before sending."
         }
         if loadingWorkspace || screeningShield || !screenedItemIDs.isSuperset(of: sendSelectedClipIDs) {
-            return "Wait for Shield to finish or refresh Dispatch."
+            return "Wait for the clip check to finish, or refresh."
         }
         if sendRoutingScope == .individual {
             let validIDs = Set(selectedIndividualDeviceIDs)
@@ -1369,7 +1401,7 @@ final class TeamDispatchViewModel: ObservableObject {
             }
         }
         if sendEligibleClipCount == 0 {
-            return "Auto-Exclude leaves no clips to send. Review the shielded clips."
+            return "There is nothing left to send. Review the clips that were held back."
         }
         if sendSelectedClipIDs.count > TeamDispatchWireCodec.maxItemsPerSplitRoute {
             return "Each dispatch supports at most \(TeamDispatchWireCodec.maxItemsPerSplitRoute) clips."
@@ -1382,8 +1414,8 @@ final class TeamDispatchViewModel: ObservableObject {
         if shieldPolicy != .excludeBlocked && !quarantinedShieldClips.isEmpty {
             let count = quarantinedShieldClips.count
             return shieldPolicy == .strict
-                ? "\(count) shielded \(count == 1 ? "item" : "items") blocked by Strict Shield."
-                : "\(count) shielded \(count == 1 ? "item" : "items") require 2-step override, removal, or Auto-Exclude."
+                ? "\(count) sensitive \(count == 1 ? "clip" : "clips") can’t be sent. Remove \(count == 1 ? "it" : "them") first."
+                : "\(count) sensitive \(count == 1 ? "clip needs" : "clips need") your answer: send anyway, remove, or leave out."
         }
         return nil
     }
@@ -1467,11 +1499,11 @@ final class TeamDispatchViewModel: ObservableObject {
                 return "A routed clip is unavailable. Download it in Clipboard or clear the route."
             }
             guard screenedItemIDs.contains(id), let verdict = verdictsByItemID[id] else {
-                return "Wait for Shield to finish or refresh Dispatch."
+                return "Wait for the clip check to finish, or refresh."
             }
             if verdict.hasBlockingFinding && (shieldPolicy == .strict || !overriddenSecretIDs.contains(id)) {
                 if shieldPolicy == .excludeBlocked { continue }
-                return "Review the shielded clips or remove their assignments."
+                return "Review the clips that were held back, or remove their assignments."
             }
             guard reviewedVersions[id] != nil else {
                 return "Refresh Dispatch to verify the routed clips before sending."
@@ -1645,7 +1677,7 @@ final class TeamDispatchViewModel: ObservableObject {
             if (firstLoad || preselectOnRefresh) && activeTeam != nil {
                 let valid = initialIDs.filter { available.contains($0) }
                 sendSelectedClipIDs = valid
-                splitStagedClipIDs = initialIDs.isEmpty ? Array(clips.filter(\.readyForDispatch).prefix(12).map(\.id)) : valid
+                splitStagedClipIDs = valid
                 if valid.count > 1 { activeTab = .splitRoute }
                 if valid.count + missingInitialIDs.count < initialIDs.count {
                     circleSwitchNotice = "Some attachments need a local download. Download in Clipboard, then refresh Dispatch."
@@ -1801,7 +1833,7 @@ final class TeamDispatchViewModel: ObservableObject {
             }
             guard Set(nextMap.keys) == Set(screenableIDs) else {
                 verdictsByItemID = [:]
-                shieldError = "Shield could not verify every clip. Refresh and try again."
+                shieldError = "Couldn’t check every clip. Refresh and try again."
                 return
             }
             verdictsByItemID = nextMap
@@ -1812,14 +1844,14 @@ final class TeamDispatchViewModel: ObservableObject {
         } catch {
             guard revision == screeningRevision else { return }
             verdictsByItemID = [:]
-            shieldError = "Shield check failed: \(error.localizedDescription)"
+            shieldError = "Couldn’t check the clips: \(error.localizedDescription)"
         }
     }
 
     func handleOverrideTap(for clipID: String) {
         guard screenedItemIDs.contains(clipID), verdictsByItemID[clipID]?.hasBlockingFinding == true else { return }
         guard shieldPolicy != .strict else {
-            statusNotice = "Strict Shield rejects overrides. Switch policy to Allow Override to include."
+            statusNotice = "Sensitive clips are set to Never Send. Choose Ask Me to send this one."
             return
         }
         if confirmOverrideID != clipID {
@@ -1840,10 +1872,10 @@ final class TeamDispatchViewModel: ObservableObject {
         confirmOverrideTask = nil
         confirmOverrideID = nil
         overriddenSecretIDs.insert(clipID)
-        // Desktop parity (§6.4 / #8): narrow TTL to 15m Ephemeral (<= 900s) on override.
-        ttlOption = .ephemeral15m
+        // `effectiveTTLSecs` limits the send to 15 minutes while an override is active.
+        // The chosen expiry stays, so it applies again when the override is removed.
         hapticSuccessTrigger += 1
-        statusNotice = "Included with 15m Ephemeral TTL & sensitive warning tag."
+        statusNotice = "Included. This send now expires after 15 minutes."
     }
 
     func revokeOverride(for clipID: String) {
@@ -1976,10 +2008,9 @@ final class TeamDispatchViewModel: ObservableObject {
         sending = true
         errorMessage = nil
         statusNotice = nil
-        let receipt: TeamDispatchBatchReceipt
+        let payload: [String: Any]
         do {
-            let payload = try await transport(operation, args)
-            receipt = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
+            payload = try await transport(operation, args)
         } catch {
             sending = false
             // Never replay a rejected request. Re-read the pool and re-screen
@@ -1990,8 +2021,16 @@ final class TeamDispatchViewModel: ObservableObject {
         }
 
         sending = false
+        // The engine took the batch. Clear the draft so a second tap cannot send it again.
+        clearSentDraft(split: split)
         // Finish a queued reload before publishing the authoritative receipt.
         if refreshPending { await refreshAll() }
+        guard let receipt = try? TeamDispatchWireCodec.decodeBatchReceipt(payload) else {
+            activeTab = .receipts
+            await refreshReceipts(silent: true)
+            statusNotice = "Sent, but UniSync could not read the receipt. Check Receipts before sending again."
+            return
+        }
         guard teamID == activeTeam?.id, user == localUserID, device == localDeviceID else {
             statusNotice = "Dispatch accepted. Check Receipts before sending again."
             return
@@ -2003,13 +2042,29 @@ final class TeamDispatchViewModel: ObservableObject {
         activeTab = .receipts
         hapticSuccessTrigger += 1
         if split {
-            statusNotice = "Split-routed batch \(String(receipt.batchID.prefix(8))) across \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
+            statusNotice = "Sent to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
         } else if !receipt.excludedItemIDs.isEmpty {
-            statusNotice = "Dispatched to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices") · \(receipt.excludedItemIDs.count) shielded \(receipt.excludedItemIDs.count == 1 ? "item" : "items") auto-excluded."
+            statusNotice = "Sent to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices") · \(receipt.excludedItemIDs.count) sensitive \(receipt.excludedItemIDs.count == 1 ? "clip" : "clips") left out."
         } else {
             statusNotice = "Dispatched batch \(String(receipt.batchID.prefix(8))) to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
         }
         await refreshHistory(silent: true)
+    }
+
+    private func clearSentDraft(split: Bool) {
+        if split {
+            splitStagedClipIDs = []
+            splitRoutes = [:]
+            splitDeviceOnlyRoutes = [:]
+            splitNotesByUser = [:]
+            splitCheckedIDs = []
+            peekUserID = nil
+            openOverlapClipID = nil
+        } else {
+            sendSelectedClipIDs = []
+            sendNote = ""
+        }
+        overriddenSecretIDs = []
     }
 
     // MARK: Split & Route Actions
@@ -2221,8 +2276,7 @@ final class TeamDispatchViewModel: ObservableObject {
             }
         } catch {
             guard revision == receiptsRevision else { return }
-            batches = []
-            selectedBatchID = nil
+            // Keep the last receipts, so one failed read does not hide them or stop the polling.
             if !silent {
                 errorMessage = "Could not load receipts: \(error.localizedDescription)"
             }
@@ -2252,7 +2306,6 @@ final class TeamDispatchViewModel: ObservableObject {
             historyEntries = try TeamDispatchWireCodec.decodeHistoryList(payload)
         } catch {
             guard revision == historyRevision else { return }
-            historyEntries = []
             if !silent {
                 errorMessage = "Could not load dispatch history: \(error.localizedDescription)"
             }
@@ -2422,6 +2475,16 @@ struct TeamDispatchView: View {
     @State private var reviewTitle = ""
     @State private var multiTeamShare: WorkspaceSelection?
 
+    /// Leaving ends a send that is counting down. Say so, because the person already confirmed it.
+    private func cancelForLeaving() {
+        if countdown != nil {
+            let text = "Send cancelled because you left Dispatch. Nothing was sent."
+            viewModel.circleSwitchNotice = text
+            store.showToast(text, symbol: "xmark.circle", kind: .warning, duration: .seconds(8))
+        }
+        cancelPending()
+    }
+
     private func cancelPending() {
         countdown?.cancel()
         countdown = nil
@@ -2472,13 +2535,12 @@ struct TeamDispatchView: View {
             await send()
         }
         // A short preview can omit a key. Confirm all sends, including retries.
-        let name = team?.name ?? "this circle"
+        let name = team?.name ?? "this team"
         if retry {
             reviewTitle = "Retry for the original recipient?"
-        } else if tab == .teamSend && scope == .wholeTeam {
-            reviewTitle = onlineOnly ? "Send to everyone online in \(name)?" : "Send to everyone in \(name)?"
         } else {
-            reviewTitle = "Send to the selected recipients in \(name)?"
+            let summary = viewModel.reviewSummary
+            reviewTitle = TeamSendReview.title(clips: summary.clips, names: summary.names, team: name)
         }
         confirming = true
     }
@@ -2494,7 +2556,7 @@ struct TeamDispatchView: View {
                 remaining -= 1
             }
             guard !Task.isCancelled else { return }
-            guard scenePhase == .active, let send = pendingSend else {
+            guard scenePhase != .background, let send = pendingSend else {
                 cancelPending()
                 return
             }
@@ -2556,11 +2618,6 @@ struct TeamDispatchView: View {
                         multiTeamShare = WorkspaceSelection(stack: false, items: ids)
                     }
                     .disabled(viewModel.sending || pendingSend != nil || countdown != nil)
-                    .sheet(item: $multiTeamShare) { selection in
-                        NavigationStack { selection.destination }
-                            .presentationDetents([.medium, .large])
-                            .presentationDragIndicator(.visible)
-                    }
                 }
                 Picker("Undo send", selection: $undoSeconds) {
                     ForEach([5, 10, 15], id: \.self) { seconds in
@@ -2668,6 +2725,11 @@ struct TeamDispatchView: View {
         .refreshable {
             if pendingSend == nil { await viewModel.refreshAll() }
         }
+        .sheet(item: $multiTeamShare) { selection in
+            NavigationStack { selection.destination }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .task(id: poolRevision) {
             // Keep the reviewed draft in place. Native dispatch checks current
             // versions, safety findings and the roster when the timer ends.
@@ -2678,7 +2740,8 @@ struct TeamDispatchView: View {
             if phase == .active {
                 Task { await viewModel.refreshAll() }
             }
-            else { cancelPending() }
+            // Control Centre and alerts only make the app inactive. The countdown keeps running.
+            else if phase == .background { cancelForLeaving() }
         }
         .task(id: "\(viewModel.activeTab.rawValue)-\(viewModel.hasActiveReceipts)") {
             guard viewModel.activeTab == .receipts && viewModel.hasActiveReceipts else { return }
@@ -2727,7 +2790,7 @@ struct TeamDispatchView: View {
             }
         }
         .onDisappear {
-            cancelPending()
+            cancelForLeaving()
             viewModel.cancelPendingConfirmations()
         }
         .sheet(isPresented: $viewModel.showingPoolPicker) {
@@ -2751,13 +2814,14 @@ struct TeamDispatchView: View {
                         if viewModel.loadingWorkspace {
                             ProgressView()
                                 .controlSize(.small)
-                                .frame(minWidth: 36, minHeight: 36)
+                                .minimumTouchTarget()
                         } else {
                             Image(systemName: "arrow.clockwise")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                                 .frame(minWidth: 36, minHeight: 36)
                                 .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: Circle())
+                                .minimumTouchTarget()
                         }
                     }
                     .buttonStyle(.plain)
@@ -2895,11 +2959,11 @@ struct TeamDispatchView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Shield Policy")
+                        Text("Sensitive clips")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                         Spacer()
-                        Picker("Shield Policy", selection: $viewModel.shieldPolicy) {
+                        Picker("Sensitive clips", selection: $viewModel.shieldPolicy) {
                             ForEach(TeamDispatchShieldPolicy.allCases) { policy in
                                 Text(policy.title).tag(policy)
                             }
@@ -2931,13 +2995,13 @@ struct TeamDispatchView: View {
                         Spacer(minLength: 4)
 
                         HStack(spacing: 4) {
-                            Text("TTL")
+                            Text("Expires")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             if viewModel.hasActiveSecretOverride {
-                                UniSyncPill(text: "15m Forced", symbol: "lock.fill", variant: .status("attention"))
+                                UniSyncPill(text: "15 minutes", symbol: "lock.fill", variant: .status("attention"))
                             } else {
-                                Picker("Dispatch TTL", selection: $viewModel.ttlOption) {
+                                Picker("Expires", selection: $viewModel.ttlOption) {
                                     ForEach(TeamDispatchTTLOption.allCases) { opt in
                                         Text(opt.label).tag(opt)
                                     }
@@ -2968,10 +3032,10 @@ struct TeamDispatchView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("\(viewModel.shieldSummaryBreakdown.isEmpty ? "\(quarantinedCount) Shielded" : viewModel.shieldSummaryBreakdown) Quarantined")
+                        Text("\(viewModel.shieldSummaryBreakdown.isEmpty ? "\(quarantinedCount) Sensitive" : viewModel.shieldSummaryBreakdown) Held Back")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
-                        Text(viewModel.shieldExpanded ? "Tap to hide 6-Layer Shield details" : "Tap to inspect or override")
+                        Text(viewModel.shieldExpanded ? "Tap to hide details" : "Tap to review")
                             .font(.caption2)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -3002,13 +3066,13 @@ struct TeamDispatchView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(
                         viewModel.activeCandidateIDs.isEmpty
-                            ? "6-Layer Sensitive Shield Ready"
-                            : "\(viewModel.screenedItemIDs.count)/\(viewModel.activeCandidateIDs.count) screened"
+                            ? "Clips are checked before they are sent"
+                            : "\(viewModel.screenedItemIDs.count) of \(viewModel.activeCandidateIDs.count) checked"
                     )
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                     if viewModel.hasActiveSecretOverride {
-                        Text("\(viewModel.activeOverriddenIDs.count) manual override active · TTL locked to 15m")
+                        Text("\(viewModel.activeOverriddenIDs.count) sensitive included · expires after 15 minutes")
                             .font(.caption2)
                             .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
                     }
@@ -3019,8 +3083,8 @@ struct TeamDispatchView: View {
 
     private var shieldQuarantineDrawer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("6-LAYER SHIELD · 4-SECOND 2-STEP OVERRIDE")
-                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+            Text("Check before sending")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
 
             ForEach(viewModel.quarantinedShieldClips) { clip in
@@ -3046,12 +3110,12 @@ struct TeamDispatchView: View {
                                 .font(.system(.footnote, design: .monospaced).weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                 .lineLimit(1)
-                            Text(primary?.reason ?? "Sensitive item auto-excluded by Shield")
+                            Text(primary?.reason ?? "This looks sensitive.")
                                 .font(.caption)
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             HStack(spacing: 6) {
                                 UniSyncPill(
-                                    text: "L\(primary?.layer ?? 1) · \(primary?.label ?? "Shielded")",
+                                    text: primary?.label ?? "Sensitive",
                                     variant: isPersonal ? .status("online") : .status("attention")
                                 )
                                 Text("from \(clip.originDeviceName)")
@@ -3068,12 +3132,12 @@ struct TeamDispatchView: View {
                             } label: {
                                 Text(
                                     confirming
-                                        ? (isPersonal ? "Confirm: Share Personal?" : "Confirm: Send Secret?")
-                                        : "Include Anyway"
+                                        ? (isPersonal ? "Yes, Share Personal Clip" : "Yes, Send Sensitive Clip")
+                                        : "Send Anyway"
                                 )
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
-                                .frame(minHeight: 34)
+                                .frame(minHeight: 44)
                                 .foregroundStyle(
                                     confirming
                                         ? UniSyncTokens.color("status.danger.onSolid", effectiveScheme)
@@ -3097,7 +3161,7 @@ struct TeamDispatchView: View {
                             }
                             .buttonStyle(.plain)
                         } else {
-                            Text("Blocked by Strict Shield")
+                            Text("Set to Never Send")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                         }
@@ -3109,7 +3173,7 @@ struct TeamDispatchView: View {
                         }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                        .frame(minHeight: 34)
+                        .frame(minHeight: 44)
                     }
                 }
                 .padding(10)
@@ -3153,6 +3217,12 @@ struct TeamDispatchView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                     .disabled(viewModel.selectableSendIDs.isEmpty)
+                }
+                if viewModel.hiddenSelectedSendCount > 0 {
+                    Text("\(viewModel.sendSelectedClipIDs.count) selected, \(viewModel.hiddenSelectedSendCount) hidden by filter")
+                        .font(.caption)
+                        .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
+                        .accessibilityIdentifier("dispatch.hiddenSelection")
                 }
 
                 searchField(placeholder: "Filter clips…", text: $viewModel.sendSearch)
@@ -3364,12 +3434,12 @@ struct TeamDispatchView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .tint(appearance.accent.onSolid(for: effectiveScheme))
-                            Text("Dispatching…")
+                            Text("Sending…")
                         }
                         .frame(maxWidth: .infinity)
                     } else {
                         Label(
-                            "Beam \(viewModel.sendEligibleClipCount) \(viewModel.sendEligibleClipCount == 1 ? "Clip" : "Clips") → \(viewModel.sendTargetDeviceCount) \(viewModel.sendTargetDeviceCount == 1 ? "Device" : "Devices")",
+                            "Send \(viewModel.sendEligibleClipCount) \(viewModel.sendEligibleClipCount == 1 ? "Clip" : "Clips") to \(viewModel.sendTargetDeviceCount) \(viewModel.sendTargetDeviceCount == 1 ? "Device" : "Devices")",
                             systemImage: "paperplane.fill"
                         )
                         .frame(maxWidth: .infinity)
@@ -3443,7 +3513,7 @@ struct TeamDispatchView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
-                    .frame(minHeight: 36)
+                    .buttonStyle(MinimumTargetButtonStyle())
                     .disabled(viewModel.visibleSplitPool.isEmpty)
                 }
 
@@ -3475,7 +3545,7 @@ struct TeamDispatchView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
-                            Text("All \(viewModel.splitRoutableClips.count) clean clips are routed. Switch to All to inspect or tap Beam All below.")
+                            Text("All \(viewModel.splitRoutableClips.count) clips have a recipient. Switch to All to review them, or tap Send All below.")
                                 .font(.caption)
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                         }
@@ -3537,7 +3607,7 @@ struct TeamDispatchView: View {
                                         viewModel.unrouteClip(clipID: clip.id, memberID: userID)
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
+                                            .font(.caption2.weight(.bold))
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("Remove \(member.name)")
@@ -3720,7 +3790,7 @@ struct TeamDispatchView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("signal.teamInk", effectiveScheme))
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 44)
                             .background(UniSyncTokens.color("signal.team", effectiveScheme), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -3732,7 +3802,7 @@ struct TeamDispatchView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 44)
                             .background(UniSyncTokens.color("surface.raised", effectiveScheme), in: Capsule())
                             .overlay(Capsule().stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1))
                     }
@@ -3823,12 +3893,12 @@ struct TeamDispatchView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .tint(appearance.accent.onSolid(for: effectiveScheme))
-                                Text("Beaming…")
+                                Text("Sending…")
                             }
                             .frame(maxWidth: .infinity)
                         } else {
                             Label(
-                                "Beam All (\(totals.totalDevices) \(totals.totalDevices == 1 ? "Device" : "Devices"))",
+                                "Send All (\(totals.totalDevices) \(totals.totalDevices == 1 ? "Device" : "Devices"))",
                                 systemImage: "arrow.triangle.branch"
                             )
                             .frame(maxWidth: .infinity)
@@ -3859,7 +3929,7 @@ struct TeamDispatchView: View {
                         Text("Delivery status")
                             .font(.headline)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Independent push-only offers · zero cross-recipient leakage")
+                        Text("Each person sees only the clips you send to them.")
                             .font(.caption2)
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     }
@@ -3875,8 +3945,7 @@ struct TeamDispatchView: View {
                                 .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                         }
                     }
-                    .frame(minWidth: 36, minHeight: 36)
-                    .buttonStyle(.plain)
+                    .buttonStyle(MinimumTargetButtonStyle())
                     .accessibilityLabel("Refresh receipts")
                 }
 
@@ -3930,7 +3999,7 @@ struct TeamDispatchView: View {
                                 Image(systemName: "exclamationmark.shield.fill")
                                     .font(.caption)
                                     .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
-                                Text("\(batch.excludedItemIDs.count) shielded \(batch.excludedItemIDs.count == 1 ? "item was" : "items were") excluded from this batch.")
+                                Text("\(batch.excludedItemIDs.count) sensitive \(batch.excludedItemIDs.count == 1 ? "clip was" : "clips were") left out.")
                                     .font(.caption2)
                                     .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
                             }
@@ -3980,12 +4049,9 @@ struct TeamDispatchView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(
-                        dv.state == .queuedOffline
-                            ? UniSyncTokens.color("text.disabled", effectiveScheme)
-                            : UniSyncTokens.color("status.success.solid", effectiveScheme)
-                    )
+                    .fill(UniSyncTokens.color(dv.state.dotToken, effectiveScheme))
                     .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
                 Image(systemName: dv.platformSymbol)
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
@@ -4029,10 +4095,9 @@ struct TeamDispatchView: View {
                     }
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 32)
                     .background(UniSyncTokens.color("signal.roseSub", effectiveScheme), in: Capsule())
                     .overlay(Capsule().stroke(UniSyncTokens.color("signal.roseBdr", effectiveScheme), lineWidth: 1))
-                    .buttonStyle(.plain)
+                    .buttonStyle(MinimumTargetButtonStyle())
                     .disabled(isCancelling)
                     .accessibilityIdentifier("dispatch.cancel.\(dv.dispatchID)")
                 }
@@ -4050,10 +4115,9 @@ struct TeamDispatchView: View {
                     }
                     .foregroundStyle(UniSyncTokens.color("signal.team", effectiveScheme))
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 32)
                     .background(UniSyncTokens.color("signal.teamSub", effectiveScheme), in: Capsule())
                     .overlay(Capsule().stroke(UniSyncTokens.color("signal.teamBdr", effectiveScheme), lineWidth: 1))
-                    .buttonStyle(.plain)
+                    .buttonStyle(MinimumTargetButtonStyle())
                     .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace)
                     .accessibilityIdentifier("dispatch.retry.\(dv.dispatchID)")
                 }
@@ -4182,8 +4246,7 @@ struct TeamDispatchView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                     }
-                    .buttonStyle(.plain)
-                    .frame(minHeight: 32)
+                    .buttonStyle(MinimumTargetButtonStyle())
                 }
 
                 Spacer()
@@ -4201,9 +4264,8 @@ struct TeamDispatchView: View {
                     }
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 32)
                     .background(UniSyncTokens.color("signal.roseSub", effectiveScheme), in: Capsule())
-                    .buttonStyle(.plain)
+                    .buttonStyle(MinimumTargetButtonStyle())
                     .disabled(isCancelling)
                 }
 
@@ -4220,9 +4282,8 @@ struct TeamDispatchView: View {
                     }
                     .foregroundStyle(UniSyncTokens.color("signal.team", effectiveScheme))
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 32)
                     .background(UniSyncTokens.color("signal.teamSub", effectiveScheme), in: Capsule())
-                    .buttonStyle(.plain)
+                    .buttonStyle(MinimumTargetButtonStyle())
                     .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace)
                 }
             }
@@ -4278,7 +4339,7 @@ struct TeamDispatchView: View {
                             .font(.caption2)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
-                    .frame(minHeight: 36)
+                    .minimumTouchTarget()
                 }
                 .buttonStyle(.plain)
 
@@ -4302,7 +4363,7 @@ struct TeamDispatchView: View {
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
-                            .frame(minHeight: 32)
+                            .buttonStyle(MinimumTargetButtonStyle())
                         }
                     }
                 }
@@ -4373,8 +4434,8 @@ struct TeamDispatchView: View {
 
     private var activeOverridesStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("PRIVATE ITEMS · EXPIRE IN 15 MINUTES")
-                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+            Text("Sensitive clips included · this send expires after 15 minutes")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -4392,7 +4453,7 @@ struct TeamDispatchView: View {
                                     .font(.caption2)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Revoke override for \(title)")
+                            .accessibilityLabel("Don’t send \(title)")
                         }
                         .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
                         .padding(.horizontal, 9)
@@ -4453,9 +4514,9 @@ struct TeamDispatchView: View {
                 if isOverridden || isShielded || showPersonalTag {
                     HStack(spacing: 5) {
                         if isOverridden {
-                            UniSyncPill(text: "SECRET · 15m", symbol: "exclamationmark.shield", variant: .status("attention"))
+                            UniSyncPill(text: "Sensitive · 15 min", symbol: "exclamationmark.shield", variant: .status("attention"))
                         } else if isShielded {
-                            UniSyncPill(text: "Shielded", symbol: "lock.shield", variant: .status("attention"))
+                            UniSyncPill(text: "Held back", symbol: "lock.shield", variant: .status("attention"))
                         }
                         if showPersonalTag {
                             UniSyncPill(text: "Personal", symbol: "lock.fill", variant: .status("online"))
@@ -4549,7 +4610,7 @@ struct TeamDispatchView: View {
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 44)
                         }
                         .buttonStyle(.plain)
 
@@ -4561,7 +4622,7 @@ struct TeamDispatchView: View {
                                     .font(.caption2)
                                     .foregroundStyle(UniSyncTokens.color("signal.team", effectiveScheme))
                                     .padding(.trailing, 8)
-                                    .frame(minHeight: 34)
+                                    .frame(minHeight: 44)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Route checked clips exclusively to \(device.name)")
@@ -4701,12 +4762,12 @@ struct TeamDispatchView: View {
                         .font(.caption)
                         .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MinimumTargetButtonStyle())
                 .accessibilityLabel("Clear search")
             }
         }
         .padding(.horizontal, 10)
-        .frame(minHeight: 36)
+        .frame(minHeight: 44)
         .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -4776,7 +4837,7 @@ struct TeamDispatchView: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                    .frame(minWidth: 28, minHeight: 28)
+                    .minimumTouchTarget()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss message")

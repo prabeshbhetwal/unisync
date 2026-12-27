@@ -103,7 +103,10 @@ struct ShareSheetView: View {
                     if draft.destination == .clipboard, let problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
                     if ids.count == 1, let clip = clips.first, !clip.isOtp {
                         Button("Share with another app", systemImage: "square.and.arrow.up") { external = true }
-                            .sheet(isPresented: $external) { ClipboardShareView(item: clip) }
+                            .sheet(isPresented: $external) {
+                                ClipboardShareView(item: clip)
+                                    .modifier(SpaceChangeCover(itemID: clip.id, close: { external = false }))
+                            }
                     }
                 }
             }
@@ -243,9 +246,9 @@ struct ShareSheetView: View {
                 let existing = clips.first { $0.id == id }?.tags ?? []
                 let tags = ids.count == 1 ? draft.tags : existing + draft.tags.filter { !existing.contains($0) }
                 guard tags != existing else { continue }
-                let response: NativeUpdatedResult = try await Task.detached {
+                let response: NativeUpdatedResult = try await NativeCalls.run {
                     try SharedNativeCapture.decode(UniSyncIOSBridge.shared.setTags(id, tags: tags))
-                }.value
+                }
                 guard response.updated else { throw SharedBridgeError(message: "Tags weren’t updated.") }
             }
         }

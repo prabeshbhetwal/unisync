@@ -18,7 +18,7 @@ struct VaultBackupView: View {
     @State private var progress: String?
     @State private var operation: Task<Void, Never>?
     @State private var failure: String?
-    @State private var success: String?
+    @State private var success: (text: String, complete: Bool)?
     private enum Field { case passphrase, repeated }
     @FocusState private var focused: Field?
 
@@ -91,8 +91,10 @@ struct VaultBackupView: View {
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", colors))
                     .listRowBackground(UniSyncTokens.color("surface.raised", colors))
             } else if let success {
-                Label(success, systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(UniSyncTokens.color("status.success.fg", colors))
+                Label(success.text,
+                      systemImage: success.complete ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                    .foregroundStyle(UniSyncTokens.color(
+                        success.complete ? "status.success.fg" : "status.warning.fg", colors))
                     .listRowBackground(UniSyncTokens.color("surface.raised", colors))
             }
         }
@@ -142,7 +144,10 @@ struct VaultBackupView: View {
         }
         .sheet(item: $exporting) { archive in
             BackupSavePicker(archive: archive) { saved in
-                if saved { success = "Encrypted backup saved · \(archive.sizeLabel)" }
+                if saved {
+                    let text = "Encrypted backup saved · \(archive.sizeLabel)"
+                    success = (archive.leftOut.map { "\(text). \($0)" } ?? text, archive.leftOut == nil)
+                }
                 exporting = nil
             }
         }
@@ -233,7 +238,8 @@ struct VaultBackupView: View {
             guard let path = result["path"] as? String, let bytes = result["bytes"] as? Int else {
                 throw VaultFileError.invalid
             }
-            let file = VaultArchive(url: URL(fileURLWithPath: path), bytes: bytes)
+            let file = VaultArchive(url: URL(fileURLWithPath: path), bytes: bytes,
+                                    leftOut: BackupReport.leftOut(result, during: .export))
             try Task.checkCancellation()
             try file.protect()
             exporting = file
@@ -277,11 +283,8 @@ struct VaultBackupView: View {
             }
             guard let count = result["imported"] as? Int else { throw VaultFileError.invalid }
             selected = nil
-            switch count {
-            case 0: success = "No clips needed to be added or updated."
-            case 1: success = "Restored 1 clip."
-            default: success = "Restored \(count) clips."
-            }
+            let leftOut = BackupReport.leftOut(result, during: .restore)
+            success = (BackupReport.restored(count, leftOut: leftOut), leftOut == nil)
         }
     }
 }
@@ -293,12 +296,14 @@ private final class VaultArchive: Identifiable, Sendable {
     let id: String
     let url: URL
     let bytes: Int
+    let leftOut: String?
     var sizeLabel: String { ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file) }
 
-    init(id: String = UUID().uuidString, url: URL, bytes: Int) {
+    init(id: String = UUID().uuidString, url: URL, bytes: Int, leftOut: String? = nil) {
         self.id = id
         self.url = url
         self.bytes = bytes
+        self.leftOut = leftOut
     }
 
     deinit {

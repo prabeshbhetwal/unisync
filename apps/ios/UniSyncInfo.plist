@@ -41,8 +41,12 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan pairing QR codes shown on your other UniSync devices to connect them to your Circle.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Check it is you before showing Personal clips again.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find and connect to UniSync devices on your local network.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save images from your clips to Photos when you choose Save Image.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

@@ -21,9 +21,12 @@ struct CirclePairingView: View {
                 Section {
                     Text("Personal pairing shares clipboard history. For someone else, use Teams.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
+                        NearbyApprovalNotice(prompt: prompt)
+                    }
                     if let prompt = store.nearbyPairing, !prompt.incoming {
-                        if prompt.approved == true {
-                            Text("You approved code \(prompt.verification_code). Now approve on \(prompt.device_name).")
+                        if prompt.isWaitingForOtherDevice {
+                            Text(prompt.waitingText)
                                 .font(.subheadline.monospacedDigit())
                         } else {
                             Text("Does \(prompt.device_name) show the code \(prompt.verification_code)?")
@@ -53,7 +56,7 @@ struct CirclePairingView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Pair") { store.requestNearbyPairing(peer) }
+                            Button("Pair") { store.requestPairing(peer) }
                                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                                 .accessibilityLabel("Pair with \(peer.device_name)")
                                 .disabled(!store.nativeReady || store.requestingPairing || store.nearbyPairing != nil)
@@ -67,6 +70,7 @@ struct CirclePairingView: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.nearbyDevices.map(\.id))
 
                 Section("Pair a device") {
+                    DeviceNameRow()
                     Button {
                         showingOffer = true
                     } label: {
@@ -106,7 +110,7 @@ struct CirclePairingView: View {
                                 Button(role: .destructive) {
                                     peerToRevoke = peer
                                 } label: {
-                                    Label("Revoke Device", systemImage: "person.badge.minus")
+                                    Label("Remove This Device", systemImage: "person.badge.minus")
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .frame(minHeight: 44)
@@ -146,7 +150,7 @@ struct CirclePairingView: View {
             }
             .refreshable {
                 if store.nativeReady {
-                    await Task.detached { _ = UniSyncIOSBridge.shared.refreshConnectivity() }.value
+                    await NativeCalls.run { _ = UniSyncIOSBridge.shared.refreshConnectivity() }
                     try? await Task.sleep(for: .milliseconds(350))
                 }
                 store.refresh()
@@ -157,7 +161,7 @@ struct CirclePairingView: View {
                     .presentationCornerRadius(28)
             }
             .confirmationDialog(
-                "Revoke \(peerToRevoke?.name ?? "Device")?",
+                "Remove \(peerToRevoke?.name ?? "Device")?",
                 isPresented: Binding(
                     get: { peerToRevoke != nil },
                     set: { if !$0 { peerToRevoke = nil } }
@@ -165,7 +169,7 @@ struct CirclePairingView: View {
                 titleVisibility: .visible
             ) {
                 if let peer = peerToRevoke {
-                    Button("Revoke Device", role: .destructive) {
+                    Button("Remove Device", role: .destructive) {
                         store.revokeDevice(peer)
                         peerToRevoke = nil
                     }
@@ -192,6 +196,7 @@ private struct JoinCircleView: View {
     @State private var pin = ""
     @State private var address = ""
     @State private var showingScanner = false
+    @State private var scanned: String?
     @State private var cameraDenied = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -243,7 +248,7 @@ private struct JoinCircleView: View {
                         .focused($field, equals: .link)
                     Button("Join with Link") {
                         field = nil
-                        store.pairWithQr(trimmedLink)
+                        store.requestPairing(link: trimmedLink)
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                     .disabled(trimmedLink.isEmpty || store.joiningPairing)
@@ -265,7 +270,7 @@ private struct JoinCircleView: View {
                         .accessibilityIdentifier("circle.joinAddress")
                     Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
                         field = nil
-                        store.joinPairing(pin: pin, address: trimmedAddress)
+                        store.requestPairing(pin: pin, address: trimmedAddress)
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                     .disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
@@ -280,10 +285,15 @@ private struct JoinCircleView: View {
         .disabled(!store.nativeReady)
         .navigationTitle("Join a Circle")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showingScanner) {
-            QRScannerSheetView { scanned in
+        // The confirmation is presented after the scanner has gone, so the two sheets never overlap.
+        .sheet(isPresented: $showingScanner, onDismiss: {
+            guard let payload = scanned else { return }
+            scanned = nil
+            store.requestPairing(link: payload)
+        }) {
+            QRScannerSheetView { payload in
+                scanned = payload
                 showingScanner = false
-                handleScannedPayload(scanned)
             }
             .presentationDragIndicator(.visible)
         }
@@ -309,16 +319,6 @@ private struct JoinCircleView: View {
         }
     }
 
-    private func handleScannedPayload(_ payload: String) {
-        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = URL(string: trimmed), url.scheme?.lowercased() == "unisync" {
-            store.handleIncomingURL(url)
-        } else {
-            link = trimmed
-            useLink = true
-            store.pairWithQr(trimmed)
-        }
-    }
 }
 
 private struct PairingOfferView: View {
@@ -431,6 +431,10 @@ private struct PairingOfferView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+        // An invitation opened meanwhile needs an answer, and this sheet would cover it.
+        .onChange(of: store.pairingRequest?.id) { _, request in
+            if request != nil { dismiss() }
         }
         .onAppear {
             startingPeers = Set(store.circle.peers.map(\.id))
@@ -547,7 +551,7 @@ private struct PairingOfferView: View {
         store.writeLocalText(
             text,
             expirationDate: offer.expiresAt,
-            toastMessage: field == "pin" ? "PIN copied" : "Address copied"
+            toastMessage: field == "pin" ? "PIN copied" : field == "qr" ? "Pairing link copied" : "Address copied"
         )
         copied = field
     }

@@ -30,6 +30,8 @@ struct OnboardingView: View {
                                 .font(.subheadline)
                             Label("iOS asks before reading your clipboard. Capture happens only when you choose it.", systemImage: "doc.on.clipboard")
                                 .font(.subheadline)
+                            Label("iOS will ask to find devices on your network. UniSync needs this to pair and sync nearby.", systemImage: "network")
+                                .font(.subheadline)
                             Label("Sensitive items and unpaired devices are never synced.", systemImage: "lock")
                                 .font(.subheadline)
                         }

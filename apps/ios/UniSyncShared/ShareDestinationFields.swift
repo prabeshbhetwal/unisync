@@ -10,25 +10,26 @@ struct ShareDestinationFields: View {
     var teamStatus: String?
     var reloadingTeams = false
     var reloadTeams: () -> Void
+    var clipboardTitle = MultiTeamShareState.Destination.clipboard.rawValue
+    /// Keeps tags and the description closed until the person asks for them.
+    var collapsesDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Picker("Destination", selection: $draft.destination) {
                 ForEach(MultiTeamShareState.Destination.allCases, id: \.self) {
-                    Text($0.rawValue).tag($0)
+                    Text($0 == .clipboard ? clipboardTitle : $0.rawValue).tag($0)
                 }
             }
             .pickerStyle(.segmented)
             switch draft.destination {
             case .clipboard:
-                TextField("Tags (comma separated)", text: $draft.tagText)
-                    .textInputAutocapitalization(.never)
-                if canEditDescription {
-                    TextField("Description (optional)", text: $draft.clipboardDescription, axis: .vertical)
-                        .lineLimit(1...4)
-                } else if !descriptionUnavailable {
-                    if !draft.clipboardDescription.isEmpty { Text(draft.clipboardDescription) }
-                    Text("Descriptions can only be edited just after capture.").font(.footnote).foregroundStyle(.secondary)
+                if collapsesDetails {
+                    DisclosureGroup("Add tags or a description") {
+                        VStack(alignment: .leading, spacing: 12) { clipboardFields }.padding(.top, 8)
+                    }
+                } else {
+                    clipboardFields
                 }
             case .circle:
                 if peers.isEmpty {
@@ -103,6 +104,19 @@ struct ShareDestinationFields: View {
             }
         }
         .textFieldStyle(.roundedBorder)
+    }
+
+    @ViewBuilder
+    private var clipboardFields: some View {
+        TextField("Tags (comma separated)", text: $draft.tagText)
+            .textInputAutocapitalization(.never)
+        if canEditDescription {
+            TextField("Description (optional)", text: $draft.clipboardDescription, axis: .vertical)
+                .lineLimit(1...4)
+        } else if !descriptionUnavailable {
+            if !draft.clipboardDescription.isEmpty { Text(draft.clipboardDescription) }
+            Text("Descriptions can only be edited just after capture.").font(.footnote).foregroundStyle(.secondary)
+        }
     }
 
     private func check(_ name: String, selected: Bool, detail: String? = nil, action: @escaping () -> Void) -> some View {

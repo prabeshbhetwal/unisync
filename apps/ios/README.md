@@ -45,6 +45,6 @@ Both `UniSync` (`UniSync.entitlements`) and `UniSyncShareExtension` (`UniSyncSha
 - **Physical iPhone signing**: running on a physical iPhone requires a paid Apple Developer Team with provisioning profiles for BOTH `org.unisync.ios` and `org.unisync.ios.share` enabling App Group `group.org.unisync.shared`. LAN mDNS discovery on physical iOS devices also requires Apple's multicast networking entitlement (`com.apple.developer.networking.multicast`) per bundle ID; address-and-PIN joining and iroh/relay paths remain available over unicast. See [Apple's local network privacy notes](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
 - **Extension execution & memory limits**: iOS enforces a strict Share Extension memory ceiling (~120 MB) and terminates extensions shortly after dismissal. Large videos/files and transfers that exceed the brief Share Sheet window remain safely queued in the App Group container for the main app to finish when opened. Public Apple APIs do not allow a Share Extension to launch the containing app automatically.
 
-## Native Engine & Custom Keyboard
+## Native Engine
 
-`UniSync` and `UniSyncShareExtension` both link `UniSyncFFI.xcframework` (`crates/unisync-ffi/include/unisync_ffi.h`), `Network`, `Security`, `SystemConfiguration`, and `libresolv`. `KeyboardExtensionView` remains a host-ready SwiftUI component for a Custom Keyboard `UIInputViewController` target.
+`UniSync` and `UniSyncShareExtension` both link `UniSyncFFI.xcframework` (`crates/unisync-ffi/include/unisync_ffi.h`), `Network`, `Security`, `SystemConfiguration`, and `libresolv`.

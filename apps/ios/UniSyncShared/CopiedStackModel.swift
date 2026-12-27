@@ -37,15 +37,15 @@ public enum CopiedStackMode: String, CaseIterable, Codable, Identifiable, Equata
 
     public var title: String {
         switch self {
-        case .fifo: "FIFO"
-        case .lifo: "LIFO"
+        case .fifo: "Oldest first"
+        case .lifo: "Newest first"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .fifo: "First in, first out"
-        case .lifo: "Last in, first out"
+        case .fifo: "Copies clips in the order you added them"
+        case .lifo: "Copies the last clip you added first"
         }
     }
 
@@ -468,7 +468,7 @@ public struct CopiedStackState: Codable, Equatable, Sendable {
         case "reorder": return "Undo Reorder"
         case "reverse": return "Undo Reverse"
         case "set_mode": return "Undo Mode"
-        case "paste_next": return "Undo Pop"
+        case "paste_next": return "Undo Copy"
         case "clear": return "Undo Clear"
         case "join": return "Undo Join"
         case "prune": return "Undo Prune"
@@ -1003,7 +1003,6 @@ public final class CopiedStackController: ObservableObject {
             return state
         } catch {
             guard current == generation else { return state }
-            state = .empty
             handleError(error)
             return state
         }
@@ -1184,11 +1183,14 @@ public final class CopiedStackController: ObservableObject {
                 validated = true
             }
             guard validated else { throw CopiedStackError.transport("Clipboard write was not validated.") }
-            response.state = try await self.acknowledge(ticket)
-            if entryID != nil {
+            let warning = try await self.acknowledge(ticket)
+            response.state = self.state
+            if let warning {
+                self.notice = warning
+            } else if entryID != nil {
                 self.notice = "Copied again"
             } else if response.wrapped {
-                self.notice = "Staged next clip · Looped back to start"
+                self.notice = "Copied the last clip · Starting again from the top"
             } else if response.autoDisarmed {
                 self.notice = "Staged final clip · Stack complete"
             } else {
@@ -1211,7 +1213,9 @@ public final class CopiedStackController: ObservableObject {
     public func joinAll(
         separator: String = "\n",
         clear: Bool = true,
-        write: @MainActor (_ text: String, _ clipIDs: [String]) throws -> Void
+        write: @MainActor (
+            _ text: String, _ clipIDs: [String], _ beforeWrite: @MainActor () async throws -> Void
+        ) async throws -> Void
     ) async -> CopiedStackJoinResponse? {
         await mutate {
             let raw = try await self.request(
@@ -1227,10 +1231,16 @@ public final class CopiedStackController: ObservableObject {
             guard !self.state.locked, !response.joinedText.isEmpty, let ticket = raw["ticket"] as? String else {
                 throw CopiedStackError.invalidResponse("The joined clips are unavailable.")
             }
-            try await self.validate(ticket, generation: self.generation)
-            try write(response.joinedText, response.orderedClipIds)
-            response.state = try await self.acknowledge(ticket)
-            self.notice = "Joined \(response.joinedCount) clips"
+            let generation = self.generation
+            var validated = false
+            try await write(response.joinedText, response.orderedClipIds) {
+                try await self.validate(ticket, generation: generation)
+                validated = true
+            }
+            guard validated else { throw CopiedStackError.transport("Clipboard write was not validated.") }
+            let warning = try await self.acknowledge(ticket)
+            response.state = self.state
+            self.notice = warning ?? "Joined \(response.joinedCount) clips"
             return response
         }
     }
@@ -1244,10 +1254,16 @@ public final class CopiedStackController: ObservableObject {
         }
     }
 
-    private func acknowledge(_ ticket: String) async throws -> CopiedStackState {
-        let reply: CopiedStackStateResponse = try await invoke(.ack, args: ["ticket": ticket])
-        apply(reply.state)
-        return state
+    /// Returns what went wrong after the copy, if anything. The stack has moved on by then, so this must
+    /// not fail: the person would copy again and get the next clip.
+    private func acknowledge(_ ticket: String) async throws -> String? {
+        let raw = try await request(.ack, args: ["ticket": ticket])
+        if raw["committed"] as? Bool == true, raw["state"] == nil {
+            if let current: CopiedStackStateResponse = try? await invoke(.state, args: [:]) { apply(current.state) }
+        } else {
+            apply(try CopiedStackCodec.decode(CopiedStackStateResponse.self, from: raw).state)
+        }
+        return raw["warning"] as? String
     }
 
     @discardableResult

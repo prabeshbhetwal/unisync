@@ -224,7 +224,7 @@ enum MailCodes {
         guard result["verified"] as? Bool == true else {
             throw MailProblem(result["issue"] as? String ?? "Couldn’t verify the mailbox.")
         }
-        let mode = draft.idle && result["supports_idle"] as? Bool == true ? "IMAP IDLE ready" : "Polling"
+        let mode = draft.idle && result["supports_idle"] as? Bool == true ? "Checking continuously" : "Checking every 15 seconds"
         let unread = result["unseen_count"] as? Int ?? 0
         return try await ordered {
             guard attempt == revision else { throw MailProblem("Account settings changed. Try again.") }
@@ -268,7 +268,7 @@ struct MailCodesView: View {
         let active: Bool
         let workSafe: Bool
     }
-    private var canLoad: Bool { active && store.nativeReady && scenePhase == .active }
+    private var canLoad: Bool { active && store.nativeReady && scenePhase != .background }
     private var workSafe: Bool { store.workspaceSummary?.work_safe == true }
     private var pause: String? {
         workSafe ? "Paused while Work Safe is active." : status?.state.pause
@@ -277,6 +277,8 @@ struct MailCodesView: View {
     private enum Action { case load, test, save, forget }
     private enum Field: Hashable { case host, username, password, mailbox, port }
     @State private var form = MailForm()
+    /// The person changed the form, so reloading the saved account must not replace it.
+    @State private var formEdited = false
     @State private var password = ""
     @State private var status: MailStatus?
     @State private var pending: Action?
@@ -374,6 +376,7 @@ struct MailCodesView: View {
         .scrollContentBackground(.hidden)
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .scrollDismissesKeyboard(.interactively)
+        .redacted(reason: scenePhase == .active ? [] : .privacy)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -381,7 +384,7 @@ struct MailCodesView: View {
             }
         }
         .task(id: Access(active: canLoad, workSafe: workSafe)) {
-            reset()
+            if workSafe { reset() } else { stop() }
             if canLoad { perform(.load) }
         }
         .task(id: canLoad && pause == nil && status?.saved != nil) {
@@ -418,7 +421,12 @@ struct MailCodesView: View {
 
     private var accountSection: some View {
         Section {
-            TextField("IMAP server", text: editable($form.host))
+            Menu("Use Gmail or iCloud Settings", systemImage: "envelope") {
+                Button("Gmail") { usePreset("imap.gmail.com") }
+                Button("iCloud Mail") { usePreset("imap.mail.me.com") }
+            }
+            .accessibilityIdentifier("mail.preset")
+            TextField("Mail server", text: editable($form.host))
                 .keyboardType(.URL)
                 .focused($editing, equals: .host)
                 .accessibilityIdentifier("mail.host")
@@ -434,15 +442,20 @@ struct MailCodesView: View {
                 Text("Leave blank to keep your saved app password.").font(.footnote).foregroundStyle(.secondary)
             }
         } header: {
-            Label("IMAP account · Direct TLS", systemImage: "lock.fill")
+            Label("Mail account", systemImage: "lock.fill")
         } footer: {
-            Text("Use your provider’s app password and direct TLS, usually on port 993. STARTTLS on port 143 isn’t supported. The account stays in Keychain on this device.")
+            Text("Create an app password with your mail provider and use it here. The connection needs direct TLS, usually on port 993. The account stays in Keychain on this device.")
         }
         .privacySensitive()
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .disabled(pending != nil)
         .listRowBackground(raised)
+    }
+
+    private func usePreset(_ host: String) {
+        editable($form.host).wrappedValue = host
+        editable($form.port).wrappedValue = "993"
     }
 
     private var optionsSection: some View {
@@ -467,8 +480,8 @@ struct MailCodesView: View {
             }
             Toggle(isOn: editable($form.idle)) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Use IMAP IDLE")
-                    Text("Wait for new mail when supported. Otherwise check every 15 seconds.")
+                    Text("Check for codes continuously")
+                    Text("Waits for new mail when the provider supports it. Otherwise UniSync checks every 15 seconds.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -496,24 +509,32 @@ struct MailCodesView: View {
     private func editable<Value>(_ binding: Binding<Value>) -> Binding<Value> {
         Binding(get: { binding.wrappedValue }, set: { value in
             binding.wrappedValue = value
+            formEdited = true
             notice = nil
             issue = nil
         })
     }
 
-    private func reset() {
+    /// Ends the running check and forgets the password. The rest of the form stays, because getting
+    /// an app password usually means leaving UniSync.
+    private func stop() {
         generation &+= 1
         // Explicit removal must finish even if the view closes.
         if pending != .forget { actionTask?.cancel() }
         actionTask = nil
         pending = nil
         password = ""
-        form = MailForm()
         status = nil
         editing = nil
         issue = nil
         notice = nil
         confirmForget = false
+    }
+
+    private func reset() {
+        stop()
+        form = MailForm()
+        formEdited = false
     }
 
     private func perform(_ action: Action) {
@@ -552,7 +573,10 @@ struct MailCodesView: View {
             status = next
             if action != .test || next.state.pause != nil {
                 password = ""
-                form = next.saved ?? MailForm()
+                if action != .load || !formEdited {
+                    form = next.saved ?? MailForm()
+                    formEdited = false
+                }
             }
             if next.state.pause == nil || action == .forget { notice = message }
         } catch {
@@ -567,7 +591,6 @@ struct MailCodesView: View {
             status = latest
             if latest == nil || latest?.state.pause != nil {
                 password = ""
-                form = MailForm()
             }
             issue = (error as? MailProblem)?.explanation ?? "Can’t reach the sync engine. Open UniSync and try again."
         }

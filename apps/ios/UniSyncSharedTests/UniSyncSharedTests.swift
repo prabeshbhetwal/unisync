@@ -394,6 +394,8 @@ final class UniSyncSharedTests: XCTestCase {
 
         // Invalid color strings rejected cleanly
         XCTAssertNil(ParsedColor("not-a-color"))
+        XCTAssertNil(ParsedColor("123456"))
+        XCTAssertNil(ParsedColor("facade"))
         XCTAssertNil(ParsedColor("#12345"))
         XCTAssertNil(ParsedColor("rgb(300, 0, 0)"))
     }
@@ -742,7 +744,7 @@ final class UniSyncSharedTests: XCTestCase {
         let peers = [mac, pc, surface]
         let policy = ClipboardDownloadPolicy(mode: .sizeLimit, limitBytes: 10 * ClipboardDownloadPolicy.mib)
 
-        // 1. `.local` when no remote peers have acknowledged (and when Circle is empty).
+        // 1. `.waiting` names the devices that should get the clip; `.local` when there are none.
         let localItem = PasteItem(
             type: .plainText,
             text: "Local draft",
@@ -750,7 +752,12 @@ final class UniSyncSharedTests: XCTestCase {
             sourceDevice: "iPhone",
             ackedPeerIds: []
         )
-        XCTAssertEqual(localItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy), .local)
+        let waiting = localItem.deliveryReceiptState(peers: peers, localDeviceId: "ios-self", downloadPolicy: policy)
+        XCTAssertEqual(waiting, .waiting(["PraBookPro", "PrabeshPC", "Surface 7"]))
+        XCTAssertEqual(waiting.accessibilitySummary, "Waiting for PraBookPro and 2 more")
+        var received = localItem
+        received.originDeviceId = "mac-1"
+        XCTAssertEqual(received.deliveryReceiptState(peers: [mac], localDeviceId: "ios-self"), .local)
         XCTAssertEqual(localItem.deliveryReceiptState(peers: [], localDeviceId: "ios-self", downloadPolicy: policy), .local)
 
         // 2. `.online(acked:total:)` when online peers acked while sleeping peer remains queued.

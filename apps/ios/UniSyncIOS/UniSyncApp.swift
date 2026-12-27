@@ -40,20 +40,22 @@ private struct UniSyncScene: View {
     @AppStorage("workspace.contentHidden") private var contentHidden = false
 
     var body: some View {
-        Group {
-            if contentHidden {
-                ContentUnavailableView {
-                    Label("Content hidden", systemImage: "eye.slash")
-                } description: {
-                    Text("Capture, sync and notifications keep their current settings.")
-                } actions: {
-                    Button("Show content") { contentHidden = false }
-                        .buttonStyle(.borderedProminent)
+        RootTabView()
+            // The screens stay alive under the cover, so nobody loses their place.
+            .opacity(contentHidden ? 0 : 1)
+            .disabled(contentHidden)
+            .overlay {
+                if contentHidden {
+                    ContentUnavailableView {
+                        Label("Content hidden", systemImage: "eye.slash")
+                    } description: {
+                        Text("Capture, sync and notifications keep their current settings.")
+                    } actions: {
+                        Button("Show content") { contentHidden = false }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
-            } else {
-                RootTabView()
             }
-        }
         .environmentObject(appearance)
         .environmentObject(store)
         .preferredColorScheme(appearance.colorScheme)
