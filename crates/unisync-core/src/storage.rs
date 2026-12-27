@@ -3723,7 +3723,7 @@ impl Storage {
             while excess > 0 {
                 let Some(row) = rows.next()? else { break };
                 victims.push(row.get::<_, String>(0)?);
-                excess = excess.saturating_sub(row.get::<_, u64>(1)?);
+                excess = excess.saturating_sub(row.get::<_, i64>(1)?.max(0) as u64);
             }
             if excess == 0 {
                 for id in victims {
@@ -5264,7 +5264,7 @@ mod tests {
         let sender = Storage::open(&sender_path, &[1; 32]).unwrap();
         let receiver = Storage::open(&receiver_path, &[2; 32]).unwrap();
         let circle = replication_circle(&sender);
-        let circle = replication_circle(&receiver);
+        replication_circle(&receiver);
         let origin = DeviceId([1; 16]);
         let peer = DeviceId([2; 16]);
         let offline = DeviceId([3; 16]);
@@ -6407,7 +6407,7 @@ mod tests {
         let deleted = ReplicaState { scope: SharingScope::Circle, base: base.clone(), mutations: vec![delete] };
         let undone = ReplicaState { scope: SharingScope::Circle, base: base.clone(), mutations: vec![restore.clone()] };
         let receiver = Storage::open_in_memory(&[1; 32]).unwrap();
-        replication_circle(&receiver);
+        let circle = replication_circle(&receiver);
         receiver.accept_replica(&deleted, None).unwrap();
         receiver.run_gc(now + UNDO_GRACE_MS + 5000, u64::MAX, u64::MAX).unwrap();
         assert!(receiver.get_item(base.id).unwrap().unwrap().representations.is_empty());
