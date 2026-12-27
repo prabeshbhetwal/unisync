@@ -639,6 +639,133 @@ fn existing_item_id(engine: &Arc<UniSyncEngine>, raw: &str) -> Result<Uuid, Stri
     }
 }
 
+/// Saves text from MCP or the CLI through the engine's capture rules, so one-time codes,
+/// excluded apps and Work-Safe apply as they do to copied text, and reports what has
+/// actually reached other devices.
+pub async fn add_clipboard_text(
+    engine: &Arc<UniSyncEngine>,
+    text: String,
+    tags: Vec<String>,
+    sync_to_circle: bool,
+) -> Result<serde_json::Value, String> {
+    let size = text.len() as u64;
+    let probe = ClipboardProbe {
+        source_app_id: Some("org.unisync.mcp".into()),
+        source_app_name: Some("unisync-mcp".into()),
+        ..Default::default()
+    };
+    let saved = if sync_to_circle {
+        engine.capture_local_text(text, None, None, &probe).await
+    } else {
+        engine.capture_private_text(text, &probe).await
+    };
+    let rec = saved
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "clipboard item was suppressed by policy".to_string())?;
+    let tags_applied = tags.is_empty() || engine.set_tags(rec.id, tags).await.is_ok();
+    let (synced, queued) = if sync_to_circle {
+        delivery_state(engine, rec.id).await
+    } else {
+        (false, false)
+    };
+    let mut data = serde_json::json!({
+        "id": rec.id.to_string(),
+        "synced_to_circle": synced,
+        "queued": queued,
+        "size_bytes": size,
+    });
+    if !tags_applied {
+        data["tags_applied"] = serde_json::json!(false);
+    }
+    Ok(data)
+}
+
+/// `(synced, queued)`: synced once a device confirms it has the item, queued while a device
+/// that may receive it has not. Waits a few seconds for connected devices to answer.
+async fn delivery_state(engine: &Arc<UniSyncEngine>, item: Uuid) -> (bool, bool) {
+    for attempt in 0..=30 {
+        if engine
+            .clipboard_delivery_acks(item)
+            .is_ok_and(|acks| !acks.is_empty())
+        {
+            return (true, false);
+        }
+        let eligible = match engine.clipboard_delivery_audience(item) {
+            Ok((eligible, _)) => eligible,
+            Err(_) => return (false, false),
+        };
+        if eligible.is_empty() {
+            return (false, false);
+        }
+        let connected = engine.connected_peers().await;
+        if attempt == 30 || !connected.iter().any(|(peer, _)| eligible.contains(peer)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (false, true)
+}
+
+/// Output that is written inside a temporary folder beside its destination and then moved
+/// into place, so it never replaces something that already exists.
+pub struct StagedOutput {
+    folder: tempfile::TempDir,
+    path: PathBuf,
+    destination: PathBuf,
+}
+
+impl StagedOutput {
+    pub fn beside(destination: &Path) -> Result<Self, String> {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let folder = tempfile::Builder::new()
+            .prefix(".unisync-save-")
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?;
+        let name = destination
+            .file_name()
+            .ok_or_else(|| format!("{} is not a file path", destination.display()))?;
+        let path = folder.path().join(name);
+        Ok(Self {
+            folder,
+            path,
+            destination: destination.to_path_buf(),
+        })
+    }
+
+    /// Where to write before `publish`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn publish(self) -> Result<(), String> {
+        let exists = || already_exists(&self.destination);
+        if std::fs::symlink_metadata(&self.destination).is_ok() {
+            return Err(exists());
+        }
+        let staged = std::fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
+        if staged.is_dir() {
+            std::fs::rename(&self.path, &self.destination).map_err(|e| e.to_string())?;
+        } else {
+            tempfile::TempPath::try_from_path(&self.path)
+                .map_err(|e| e.to_string())?
+                .persist_noclobber(&self.destination)
+                .map_err(|e| {
+                    if e.error.kind() == io::ErrorKind::AlreadyExists {
+                        exists()
+                    } else {
+                        e.error.to_string()
+                    }
+                })?;
+        }
+        drop(self.folder);
+        Ok(())
+    }
+}
+
 /// Writes through a temporary file (owner-only on Unix) and replaces an existing file only
 /// when `force` is set.
 fn write_new_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), String> {
@@ -668,6 +795,76 @@ fn already_exists(path: &Path) -> String {
         "{} already exists; pass --force to replace it",
         path.display()
     )
+}
+
+/// Keeps a request without `force` from replacing anything, whichever version of UniSync owns
+/// the profile: an older owner ignores `force`, so it is given a temporary path to write to
+/// and the result is moved into place from here.
+pub async fn transact_without_overwrite(
+    data_dir: &Path,
+    mut request: IpcRequest,
+) -> Result<IpcResponse, i32> {
+    let destination = match &mut request {
+        IpcRequest::PullBlob {
+            out_path,
+            force: false,
+            ..
+        } => {
+            // A folder item only adds a new subfolder to an existing empty folder.
+            if out_path.is_dir() && !is_occupied(out_path) {
+                None
+            } else {
+                Some(out_path)
+            }
+        }
+        IpcRequest::ExportBackup {
+            path, force: false, ..
+        } => Some(path),
+        _ => None,
+    };
+    let Some(destination) = destination else {
+        return transact(data_dir, request).await;
+    };
+    let refused = |error: String| IpcResponse {
+        ok: false,
+        data: serde_json::Value::Null,
+        error: Some(error),
+    };
+    if std::fs::symlink_metadata(&*destination).is_ok() {
+        return Ok(refused(already_exists(destination)));
+    }
+    let staged = match StagedOutput::beside(destination) {
+        Ok(staged) => staged,
+        Err(e) => return Ok(refused(e)),
+    };
+    let real = std::mem::replace(destination, staged.path().to_path_buf());
+    let from = staged.path().to_string_lossy().into_owned();
+    let mut response = transact(data_dir, request).await?;
+    if response.ok {
+        if let Err(e) = staged.publish() {
+            return Ok(refused(e));
+        }
+        rename_paths(&mut response.data, &from, &real.to_string_lossy());
+    }
+    Ok(response)
+}
+
+/// Reports the final location instead of the temporary one.
+fn rename_paths(value: &mut serde_json::Value, from: &str, to: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(rest) = text.strip_prefix(from) {
+                *text = format!("{to}{rest}");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|v| rename_paths(v, from, to))
+        }
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(|v| rename_paths(v, from, to))
+        }
+        _ => {}
+    }
 }
 
 /// An existing empty folder may receive a folder item; anything else needs `--force`.
@@ -779,94 +976,9 @@ async fn dispatch_ipc(
             if size > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
                 return err_resp("clipboard text payload exceeds limit");
             }
-            if sync_to_circle {
-                match engine
-                    .capture_local_text(
-                        text,
-                        None,
-                        None,
-                        &ClipboardProbe {
-                            source_app_id: Some("org.unisync.mcp".into()),
-                            source_app_name: Some("unisync-mcp".into()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(Some(rec)) => {
-                        let tags_applied =
-                            tags.is_empty() || engine.set_tags(rec.id, tags).await.is_ok();
-                        // With no device connected the item waits for the next connection.
-                        let sent = !engine.connected_peers().await.is_empty();
-                        let mut data = serde_json::json!({
-                            "id": rec.id.to_string(),
-                            "synced_to_circle": sent,
-                            "queued": !sent,
-                            "size_bytes": size,
-                        });
-                        if !tags_applied {
-                            data["tags_applied"] = serde_json::json!(false);
-                        }
-                        ok_json(data)
-                    }
-                    Ok(None) => err_resp("clipboard item was suppressed by policy"),
-                    Err(e) => err_resp(e.to_string()),
-                }
-            } else {
-                let bytes = text.into_bytes();
-                let hash = *blake3::hash(&bytes).as_bytes();
-                let clock = match engine.storage().restored_clock(engine.device_id()) {
-                    Ok(c) => c,
-                    Err(e) => return err_resp(e.to_string()),
-                };
-                let hlc = clock.tick();
-                let rec = unisync_protocol::PasteRecord {
-                    id: Uuid::now_v7(),
-                    origin_device_id: engine.device_id(),
-                    created_hlc: hlc,
-                    updated_hlc: hlc,
-                    primary_type: PasteType::Text,
-                    content_hash: hash,
-                    representations: vec![unisync_protocol::PasteRepresentation {
-                        rep_type: PasteType::Text,
-                        mime_type: "text/plain; charset=utf-8".into(),
-                        inline_data: Some(bytes),
-                        blob_ref: None,
-                        size_bytes: size,
-                    }],
-                    source_app_id: Some("org.unisync.mcp".into()),
-                    source_app_name: Some("unisync-mcp".into()),
-                    is_code_snippet: false,
-                    code_language: None,
-                    color_info: None,
-                    is_pinned: false,
-                    is_deleted: false,
-                    tags,
-                    ocr_text: None,
-                    url_title: None,
-                    total_size_bytes: size,
-                    expires_at_ms: None,
-                    relay_seen: vec![engine.device_id()],
-                    otp_info: None,
-                };
-                match engine.storage().insert_scoped_paste(
-                    &rec,
-                    &[],
-                    true,
-                    unisync_protocol::SharingScope::Local,
-                ) {
-                    Ok(
-                        unisync_core::InsertOutcome::Inserted(saved)
-                        | unisync_core::InsertOutcome::PromotedExisting(saved),
-                    ) => ok_json(serde_json::json!({
-                        "id": saved.id.to_string(),
-                        "synced_to_circle": false,
-                        "queued": false,
-                        "size_bytes": size,
-                    })),
-                    Ok(_) => err_resp("clipboard item was not saved"),
-                    Err(e) => err_resp(e.to_string()),
-                }
+            match add_clipboard_text(&engine, text, tags, sync_to_circle).await {
+                Ok(data) => ok_json(data),
+                Err(e) => err_resp(e),
             }
         }
         IpcRequest::CopyFiles { paths } => {
@@ -991,9 +1103,22 @@ async fn dispatch_ipc(
             let Ok(id) = Uuid::parse_str(&item_id) else {
                 return err_resp("invalid UUID");
             };
+            // Deleted, expired and hidden items (Work-Safe) cannot be saved by id either.
+            let readable = engine
+                .storage()
+                .is_clipboard_item_visible(id)
+                .map_err(|e| e.to_string())
+                .and_then(|visible| {
+                    Ok(visible && engine.item_in_active_space(id).map_err(|e| e.to_string())?)
+                });
+            match readable {
+                Ok(true) => {}
+                Ok(false) => return err_resp("item not found"),
+                Err(e) => return err_resp(e),
+            }
             let rec = match engine.storage().get_item(id) {
-                Ok(Some(rec)) if !rec.is_deleted => rec,
-                Ok(_) => return err_resp("item not found"),
+                Ok(Some(rec)) => rec,
+                Ok(None) => return err_resp("item not found"),
                 Err(e) => return err_resp(e.to_string()),
             };
             // Save what the item is: a rich text clip also carries HTML and RTF blobs.
@@ -1043,24 +1168,43 @@ async fn dispatch_ipc(
                     Err(e) => err_resp(e.to_string()),
                 };
             }
-            if !force && std::fs::symlink_metadata(&out_path).is_ok() {
+            // The download replaces its target, so without `force` it goes to a temporary
+            // folder and is then moved into place only if nothing is there.
+            let staged = if force {
+                None
+            } else if std::fs::symlink_metadata(&out_path).is_ok() {
                 return err_resp(already_exists(&out_path));
-            }
+            } else {
+                match StagedOutput::beside(&out_path) {
+                    Ok(staged) => Some(staged),
+                    Err(e) => return err_resp(e),
+                }
+            };
+            let target = staged.as_ref().map_or(out_path.as_path(), StagedOutput::path);
             match engine
                 .pull_remote_blob_to_path(
                     id,
                     bref.blob_hash,
                     bref.total_size_bytes,
                     Some(rec.origin_device_id),
-                    &out_path,
+                    target,
                 )
                 .await
             {
-                Ok(saved) => ok_json(serde_json::json!({
-                    "saved_to": saved.to_string_lossy(),
-                    "bytes": bref.total_size_bytes,
-                    "blake3": hex::encode(bref.blob_hash),
-                })),
+                Ok(saved) => {
+                    let saved = match staged {
+                        Some(staged) => match staged.publish() {
+                            Ok(()) => out_path.clone(),
+                            Err(e) => return err_resp(e),
+                        },
+                        None => saved,
+                    };
+                    ok_json(serde_json::json!({
+                        "saved_to": saved.to_string_lossy(),
+                        "bytes": bref.total_size_bytes,
+                        "blake3": hex::encode(bref.blob_hash),
+                    }))
+                }
                 Err(e) => err_resp(e.to_string()),
             }
         }

@@ -397,6 +397,8 @@ impl SpacesRuntime {
 
 #[derive(Default)]
 pub(super) struct TextRoutingHints {
+    /// Keep the captured text on this device.
+    pub(super) local_only: bool,
     pub(super) space: Option<SpaceId>,
     pub(super) browser_profile: Option<String>,
     pub(super) tab_domain: Option<String>,

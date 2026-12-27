@@ -3675,8 +3675,22 @@ mod tests {
                 })
                 .unwrap();
         };
-        let older = Some(BatchId(Uuid::now_v7()));
-        let newer = Some(BatchId(Uuid::now_v7()));
+        let batch = |created_at_ms| {
+            let batch_id = BatchId(Uuid::now_v7());
+            storage
+                .create_dispatch_batch(&TeamDispatchBatchRow {
+                    batch_id,
+                    team_circle_id: team_id,
+                    total_unique_items: 1,
+                    total_recipients: 1,
+                    total_target_devices: 3,
+                    created_at_ms,
+                })
+                .unwrap();
+            Some(batch_id)
+        };
+        let older = batch(1_000);
+        let newer = batch(2_000);
         for _ in 0..3 {
             insert(TeamDispatchDirection::Outgoing, older, 1_000);
             insert(TeamDispatchDirection::Outgoing, newer, 2_000);

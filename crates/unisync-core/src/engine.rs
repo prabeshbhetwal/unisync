@@ -1759,6 +1759,22 @@ impl UniSyncEngine {
             .map(|saved| saved.map(|(rec, _)| rec))
     }
 
+    /// Saves text that stays on this device, classified and routed like any other capture.
+    /// Exclusion rules apply; a paused automatic capture does not block this explicit save.
+    pub async fn capture_private_text(
+        self: &Arc<Self>,
+        plain_text: String,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let hints = spaces::TextRoutingHints {
+            local_only: true,
+            ..Default::default()
+        };
+        self.capture_text_inner(plain_text, None, None, probe, true, hints)
+            .await
+            .map(|saved| saved.map(|(rec, _)| rec))
+    }
+
     /// Routes a CLI or browser copy using the classified record and its capture timestamp.
     pub async fn capture_local_text_with_hints(
         self: &Arc<Self>,
@@ -1769,6 +1785,7 @@ impl UniSyncEngine {
         space: Option<unisync_protocol::SpaceId>,
     ) -> Result<Option<(PasteRecord, crate::spaces::SpaceRoutingDecision)>, EngineError> {
         let hints = spaces::TextRoutingHints {
+            local_only: false,
             space,
             browser_profile,
             tab_domain,
@@ -1829,6 +1846,11 @@ impl UniSyncEngine {
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
         }
+        let decision = if hints.local_only {
+            CaptureDecision::CaptureLocalOnly
+        } else {
+            decision
+        };
 
         let total_raw_bytes = plain_text
             .len()

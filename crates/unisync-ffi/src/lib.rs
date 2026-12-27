@@ -165,23 +165,10 @@ fn erase_matching_legacy_file(legacy_path: &Path, stored: &StoredSecrets) {
     }
 }
 
-/// True when the platform vault holds a different identity from `identity.vault` and only the
-/// file's identity opens this profile's database.
-fn legacy_file_owns_database(data_dir: &Path, vault: &dyn SecretVault) -> bool {
-    let legacy_path = data_dir.join("identity.vault");
+/// True when there is no database yet, or `db_master_key` opens it.
+fn key_opens_database(data_dir: &Path, db_master_key: &[u8; 32]) -> bool {
     let database = data_dir.join("unisync.db");
-    if !legacy_path.is_file() || !database.is_file() {
-        return false;
-    }
-    let Ok(Some(stored)) = vault.load_secrets() else {
-        return false;
-    };
-    let Ok(Some(legacy)) = PlatformSecretVault::new(&legacy_path).load_secrets() else {
-        return false;
-    };
-    !same_secrets(&legacy, &stored)
-        && unisync_core::Storage::open(&database, &stored.db_master_key).is_err()
-        && unisync_core::Storage::open(&database, &legacy.db_master_key).is_ok()
+    !database.is_file() || unisync_core::Storage::open(&database, db_master_key).is_ok()
 }
 
 /// A mobile profile whose identity lives in the platform vault must not start without it:
@@ -191,32 +178,55 @@ fn platform_vault_required(data_dir: &Path) -> bool {
         || (data_dir.join("unisync.db").is_file() && !data_dir.join("identity.vault").is_file())
 }
 
-/// Performs a one-time, verified migration from a legacy plaintext `<data_dir>/identity.vault`
-/// into `vault`, scrubbing the legacy plaintext file only after `vault.load_secrets()` confirms
-/// persistence.
-fn migrate_legacy_identity_vault(
-    legacy_path: &Path,
-    vault: &dyn SecretVault,
-) -> Result<bool, CryptoError> {
-    if !legacy_path.is_file() {
-        return Ok(false);
-    }
-    if let Some(stored) = vault.load_secrets()? {
-        erase_matching_legacy_file(legacy_path, &stored);
-        return Ok(false);
-    }
-    let legacy = PlatformSecretVault::new(legacy_path);
-    let Some(secrets) = legacy.load_secrets()? else {
-        return Ok(false);
+/// Chooses the identity an existing profile opens with: `true` for the platform vault,
+/// `false` for `identity.vault`. A legacy identity moves into the vault only after it has
+/// opened the database, nothing is erased unless the vault holds the same identity, and a
+/// profile with no usable identity is an error rather than a reason to create a new one.
+fn select_identity(data_dir: &Path, vault: &dyn SecretVault) -> Result<bool, String> {
+    const MISMATCH: &str = "The saved identity does not open this clipboard history, so UniSync \
+                            did not start. Nothing was changed.";
+    let retry = |e: CryptoError| {
+        format!("Secure key storage could not be read ({e}). Unlock the device and try again.")
     };
-    vault.save_secrets(&secrets)?;
-    if vault.load_secrets()?.is_none() {
-        return Err(CryptoError::Vault(
-            "secret vault verification read returned empty after migration".into(),
-        ));
+    let legacy_path = data_dir.join("identity.vault");
+    let stored = vault.load_secrets().map_err(retry)?;
+    let legacy = if legacy_path.is_file() {
+        PlatformSecretVault::new(&legacy_path).load_secrets()
+    } else {
+        Ok(None)
+    };
+    if let Some(stored) = stored {
+        if !legacy_path.is_file() {
+            return Ok(true);
+        }
+        if key_opens_database(data_dir, &stored.db_master_key) {
+            erase_matching_legacy_file(&legacy_path, &stored);
+            return Ok(true);
+        }
+        return match legacy {
+            Ok(Some(legacy)) if key_opens_database(data_dir, &legacy.db_master_key) => {
+                tracing::warn!("using identity.vault: the platform vault holds another identity");
+                Ok(false)
+            }
+            _ => Err(MISMATCH.into()),
+        };
     }
-    secure_erase_file(legacy_path);
-    Ok(true)
+    match legacy.map_err(retry)? {
+        Some(legacy) => {
+            if !key_opens_database(data_dir, &legacy.db_master_key) {
+                return Err(MISMATCH.into());
+            }
+            vault.save_secrets(&legacy).map_err(retry)?;
+            match vault.load_secrets().map_err(retry)? {
+                Some(saved) if same_secrets(&saved, &legacy) => {}
+                _ => return Err(retry(CryptoError::Vault("the identity was not saved".into()))),
+            }
+            secure_erase_file(&legacy_path);
+            Ok(true)
+        }
+        None if data_dir.join("unisync.db").is_file() => Err(MISMATCH.into()),
+        None => Ok(true),
+    }
 }
 
 /// File-backed [`SecretVault`] whose payload is authenticated and encrypted by a platform
@@ -255,16 +265,20 @@ impl WrappedFileSecretVault {
 
 impl SecretVault for WrappedFileSecretVault {
     fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
+        let data_dir = self.legacy_path.parent().unwrap_or_else(|| Path::new("."));
         if self.sealed_path.is_file() {
             let secrets = self.read_sealed()?;
-            if self.legacy_path.is_file() {
+            if self.legacy_path.is_file() && key_opens_database(data_dir, &secrets.db_master_key) {
                 erase_matching_legacy_file(&self.legacy_path, &secrets);
             }
             return Ok(Some(secrets));
         }
         if self.legacy_path.is_file() {
             let legacy = PlatformSecretVault::new(&self.legacy_path);
-            if let Some(secrets) = legacy.load_secrets()? {
+            if let Some(secrets) = legacy
+                .load_secrets()?
+                .filter(|secrets| key_opens_database(data_dir, &secrets.db_master_key))
+            {
                 self.save_secrets(&secrets)?;
                 // Confirm the hardware-sealed file decrypts cleanly before erasing legacy plaintext.
                 let verified = self.read_sealed()?;
@@ -941,7 +955,6 @@ pub mod core_bridge {
         };
         let ios_clipboard_imports =
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
-        let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
         workspace::controls::apply_persisted_config(&mut cfg);
         cfg.enable_clipboard_download_worker = !low_memory;
@@ -978,12 +991,13 @@ pub mod core_bridge {
             );
         }
         if let Some(vault) = registered_vault.clone() {
-            if let Err(err) = migrate_legacy_identity_vault(&legacy_vault_path, vault.as_ref()) {
-                tracing::warn!("legacy identity.vault migration skipped/failed: {err}");
-            }
-            if legacy_file_owns_database(&cfg.data_dir, vault.as_ref()) {
-                tracing::warn!("using identity.vault: the platform vault holds another identity");
-                registered_vault = None;
+            match select_identity(&cfg.data_dir, vault.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => registered_vault = None,
+                Err(message) => {
+                    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                    return err_str(message);
+                }
             }
         }
         cfg.secret_vault = registered_vault;
@@ -1178,9 +1192,13 @@ pub mod core_bridge {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let custom_secrets = match custom_vault {
-                Some(vault) if legacy_file_owns_database(&shared, vault.as_ref()) => None,
-                Some(vault) => vault.load_secrets()?,
-                None => None,
+                Some(vault)
+                    if select_identity(&shared, vault.as_ref())
+                        .map_err(unisync_core::EngineError::State)? =>
+                {
+                    vault.load_secrets()?
+                }
+                _ => None,
             };
             let identity = match custom_secrets {
                 Some(secrets) => unisync_core::DeviceIdentity::from_secrets(secrets),
@@ -5029,8 +5047,10 @@ mod clipboard_tests {
         assert!(vault.load_secrets().is_err());
     }
 
+    /// The upgrade cases from 0.12.x: a secure vault, a legacy file, both the same and both
+    /// different. Nothing is erased unless the kept identity opens the database.
     #[test]
-    fn a_different_identity_file_is_kept_and_used_when_it_owns_the_database() {
+    fn upgrading_keeps_the_identity_that_opens_the_database() {
         struct PlainCipher;
         impl VaultCipher for PlainCipher {
             fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
@@ -5040,38 +5060,70 @@ mod clipboard_tests {
                 Ok(ciphertext.to_vec())
             }
         }
+        fn identity() -> StoredSecrets {
+            let dir = tempfile::tempdir().unwrap();
+            PlatformSecretVault::new(dir.path().join("identity.vault"))
+                .load_or_create_identity()
+                .unwrap()
+                .secrets()
+                .clone()
+        }
+        // A profile whose database belongs to `owner`, with the given secure and legacy copies.
+        fn profile(
+            owner: &StoredSecrets,
+            sealed: Option<&StoredSecrets>,
+            legacy: Option<&StoredSecrets>,
+        ) -> (tempfile::TempDir, WrappedFileSecretVault) {
+            let dir = tempfile::tempdir().unwrap();
+            let legacy_path = dir.path().join("identity.vault");
+            let vault = WrappedFileSecretVault::new(
+                dir.path().join("identity.vault.sealed"),
+                legacy_path.clone(),
+                Arc::new(PlainCipher),
+            );
+            drop(
+                unisync_core::Storage::open(dir.path().join("unisync.db"), &owner.db_master_key)
+                    .unwrap(),
+            );
+            if let Some(secrets) = sealed {
+                vault.save_secrets(secrets).unwrap();
+            }
+            if let Some(secrets) = legacy {
+                PlatformSecretVault::new(&legacy_path)
+                    .save_secrets(secrets)
+                    .unwrap();
+            }
+            (dir, vault)
+        }
+        let (mine, other) = (identity(), identity());
 
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("identity.vault");
-        let vault = WrappedFileSecretVault::new(
-            dir.path().join("identity.vault.sealed"),
-            legacy_path.clone(),
-            Arc::new(PlainCipher),
-        );
-        // A stale identity is already in the platform vault.
-        let other = tempfile::tempdir().unwrap();
-        let stale = PlatformSecretVault::new(other.path().join("identity.vault"))
-            .load_or_create_identity()
-            .unwrap();
-        vault.save_secrets(stale.secrets()).unwrap();
-        assert!(!platform_vault_required(other.path()));
+        let (_dir, vault) = profile(&mine, Some(&mine), None);
+        assert_eq!(select_identity(_dir.path(), &vault), Ok(true));
 
-        let current = PlatformSecretVault::new(&legacy_path)
-            .load_or_create_identity()
-            .unwrap();
-        drop(
-            unisync_core::Storage::open(dir.path().join("unisync.db"), current.db_master_key())
-                .unwrap(),
-        );
+        let (dir, vault) = profile(&mine, None, Some(&mine));
+        assert_eq!(select_identity(dir.path(), &vault), Ok(true));
+        assert!(!dir.path().join("identity.vault").is_file());
+        assert!(same_secrets(&vault.load_secrets().unwrap().unwrap(), &mine));
 
-        vault.load_secrets().unwrap();
-        migrate_legacy_identity_vault(&legacy_path, &vault).unwrap();
-        assert!(legacy_path.is_file(), "the only key to the database was erased");
-        assert!(legacy_file_owns_database(dir.path(), &vault));
+        let (dir, vault) = profile(&mine, Some(&mine), Some(&mine));
+        assert_eq!(select_identity(dir.path(), &vault), Ok(true));
+        assert!(!dir.path().join("identity.vault").is_file());
 
-        // Without the file, an existing database needs the platform vault.
-        std::fs::remove_file(&legacy_path).unwrap();
-        std::fs::remove_file(dir.path().join("identity.vault.sealed")).unwrap();
+        let (dir, vault) = profile(&mine, Some(&other), Some(&mine));
+        assert_eq!(select_identity(dir.path(), &vault), Ok(false));
+        assert!(dir.path().join("identity.vault").is_file());
+        assert!(dir.path().join("identity.vault.sealed").is_file());
+
+        // A legacy file that does not open the database is neither migrated nor erased.
+        let (dir, vault) = profile(&mine, None, Some(&other));
+        assert!(select_identity(dir.path(), &vault).is_err());
+        assert!(dir.path().join("identity.vault").is_file());
+        assert!(!dir.path().join("identity.vault.sealed").is_file());
+
+        // No identity at all: an error, not a new identity beside the old history.
+        let (dir, vault) = profile(&mine, None, None);
+        assert!(select_identity(dir.path(), &vault).is_err());
+        assert!(!dir.path().join("identity.vault.sealed").is_file());
         assert!(platform_vault_required(dir.path()));
     }
 

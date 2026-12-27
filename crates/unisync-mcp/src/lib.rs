@@ -29,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Semaphore};
 use tracing::warn;
 use unisync_core::{
-    BlobStore, ClipboardProbe, PlatformSecretVault, ShelfSearchFilter, Storage, UniSyncEngine,
+    BlobStore, PlatformSecretVault, ShelfSearchFilter, Storage, UniSyncEngine,
 };
 use unisync_protocol::{PasteRecord, PasteRepresentation, PasteType, SpaceId};
 use uuid::Uuid;
@@ -468,27 +468,8 @@ impl McpHandler {
         let size = text.len() as u64;
 
         match &self.backend {
-            McpBackend::Embedded { engine } if sync_to_circle => {
-                let probe = ClipboardProbe {
-                    source_app_id: Some("org.unisync.mcp".into()),
-                    source_app_name: Some("unisync-mcp".into()),
-                    ..Default::default()
-                };
-                let Some(rec) = engine
-                    .capture_local_text(text, None, None, &probe)
-                    .await
-                    .map_err(|e| e.to_string())?
-                else {
-                    return Err("clipboard item was suppressed by policy".into());
-                };
-                let tags_applied = tags.is_empty() || engine.set_tags(rec.id, tags).await.is_ok();
-                // With no device connected the item waits for the next connection.
-                let sent = !engine.connected_peers().await.is_empty();
-                let mut result = add_result(rec.id, size, sent, !sent);
-                if !tags_applied {
-                    result["tags_applied"] = json!(false);
-                }
-                return Ok(result);
+            McpBackend::Embedded { engine } => {
+                unisync_cli::add_clipboard_text(engine, text, tags, sync_to_circle).await
             }
             McpBackend::Standalone(s) => {
                 if let Some(dir) = s
@@ -515,19 +496,39 @@ impl McpHandler {
                         }
                     }
                 }
+                let handler = self.clone();
+                let args_owned = args.clone();
+                tokio::task::spawn_blocking(move || {
+                    handler.tool_add_to_clipboard_local(&args_owned)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("internal task error: {e}")))
             }
-            McpBackend::Embedded { .. } => {}
         }
-
-        let handler = self.clone();
-        let args_owned = args.clone();
-        tokio::task::spawn_blocking(move || handler.tool_add_to_clipboard_local(&args_owned))
-            .await
-            .unwrap_or_else(|e| Err(format!("internal task error: {e}")))
     }
 
     fn tool_add_to_clipboard_local(&self, args: &Value) -> Result<Value, String> {
         let (text, tags, sync_to_circle) = parse_add_args(args)?;
+        // Without the engine neither sharing rules nor Work-Safe routing can be applied.
+        if sync_to_circle {
+            return Err("UniSync is not running, so nothing can be shared with your devices; \
+                        start it, or use sync_to_circle=false to save on this device only"
+                .into());
+        }
+        if self.space_limit()?.is_some() {
+            return Err("Work-Safe is on; start UniSync to save new items".into());
+        }
+        let (primary_type, is_code_snippet, code_language, color_info) =
+            unisync_core::classify_text(&text);
+        let otp = if primary_type == PasteType::Text && !is_code_snippet {
+            self.detect_code(&text)
+        } else {
+            None
+        };
+        let (otp_info, expires_at_ms) = match otp {
+            Some(found) => (Some(found.otp_info), Some(found.expires_at_ms)),
+            None => (None, None),
+        };
         let bytes = text.into_bytes();
         let size = bytes.len() as u64;
         let hash = *blake3::hash(&bytes).as_bytes();
@@ -555,10 +556,13 @@ impl McpHandler {
             origin_device_id: device_id,
             created_hlc: hlc,
             updated_hlc: hlc,
-            primary_type: PasteType::Text,
+            primary_type,
             content_hash: hash,
             representations: vec![PasteRepresentation {
-                rep_type: PasteType::Text,
+                rep_type: match primary_type {
+                    PasteType::Url | PasteType::Color => primary_type,
+                    _ => PasteType::Text,
+                },
                 mime_type: "text/plain; charset=utf-8".into(),
                 inline_data: Some(bytes),
                 blob_ref: None,
@@ -566,28 +570,23 @@ impl McpHandler {
             }],
             source_app_id: Some("org.unisync.mcp".into()),
             source_app_name: Some("unisync-mcp".into()),
-            is_code_snippet: false,
-            code_language: None,
-            color_info: None,
+            is_code_snippet,
+            code_language,
+            color_info,
             is_pinned: false,
             is_deleted: false,
             tags,
             ocr_text: None,
             url_title: None,
             total_size_bytes: size,
-            expires_at_ms: None,
+            expires_at_ms,
             relay_seen: vec![device_id],
-            otp_info: None,
+            otp_info,
         };
 
-        let scope = if sync_to_circle {
-            unisync_protocol::SharingScope::Circle
-        } else {
-            unisync_protocol::SharingScope::Local
-        };
         let saved = match self
             .storage()
-            .insert_scoped_paste(&rec, &[], true, scope)
+            .insert_scoped_paste(&rec, &[], true, unisync_protocol::SharingScope::Local)
             .map_err(|e| e.to_string())?
         {
             unisync_core::InsertOutcome::Inserted(saved)
@@ -595,8 +594,33 @@ impl McpHandler {
             _ => return Err("clipboard item was not saved".into()),
         };
 
-        // Nothing has been sent from here: a shared item syncs when UniSync next runs.
-        Ok(add_result(saved.id, size, false, sync_to_circle))
+        Ok(add_result(saved.id, size, false, false))
+    }
+
+    /// One-time code detection with the profile's saved settings, as the engine applies it.
+    fn detect_code(&self, text: &str) -> Option<unisync_core::ExtractedOtp> {
+        let config = match &self.backend {
+            McpBackend::Standalone(s) => s.data_dir.as_deref(),
+            McpBackend::Embedded { .. } => None,
+        }
+        .and_then(|dir| std::fs::read(dir.join("otp_config.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<unisync_core::OtpConfig>(&raw).ok())
+        .unwrap_or_default();
+        if !config.enabled {
+            return None;
+        }
+        let input = unisync_core::OtpCaptureInput {
+            raw_text: text.to_string(),
+            title: None,
+            sender: None,
+            app_id: Some("org.unisync.mcp".into()),
+            app_name: Some("unisync-mcp".into()),
+            channel: unisync_protocol::OtpChannel::Clipboard,
+            received_at_ms: unisync_core::now_unix_ms(),
+        };
+        unisync_core::extract_otp(&input, &config).filter(|found| {
+            found.otp_info.confidence >= 80 || unisync_core::is_clean_single_token_otp(text)
+        })
     }
 }
 
@@ -1448,6 +1472,7 @@ async fn write_http(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unisync_core::ClipboardProbe;
     use tempfile::tempdir;
 
     #[test]
@@ -1484,17 +1509,22 @@ mod tests {
             .tool_add_to_clipboard_local(&json!({ "text": "same" }))
             .unwrap();
         let shared_args = json!({ "text": "same", "sync_to_circle": true });
-        let shared = handler.tool_add_to_clipboard_local(&shared_args).unwrap();
-        let duplicate = handler.tool_add_to_clipboard_local(&shared_args).unwrap();
-        assert_ne!(private["id"], shared["id"]);
-        // Without a running engine nothing has been sent; a shared item only waits.
-        assert_eq!(shared["synced_to_circle"], false);
-        assert_eq!(shared["queued"], true);
+        // Without a running engine nothing can be shared, and nothing is queued for later.
+        let refused = handler
+            .tool_add_to_clipboard_local(&shared_args)
+            .unwrap_err();
+        assert!(refused.contains("not running"), "{refused}");
         assert_eq!(private["queued"], false);
-        assert_eq!(shared["id"], duplicate["id"]);
-        let replay = handler.storage().items_newer_than(&[], 100).unwrap();
-        assert_eq!(replay.len(), 1);
-        assert_eq!(replay[0].id.to_string(), shared["id"].as_str().unwrap());
+        assert!(handler.storage().items_newer_than(&[], 100).unwrap().is_empty());
+
+        // A one-time code is stored as a code, so it is not handed back to MCP readers.
+        let code = handler
+            .tool_add_to_clipboard_local(&json!({ "text": "482910" }))
+            .unwrap();
+        let id = Uuid::parse_str(code["id"].as_str().unwrap()).unwrap();
+        let stored = handler.storage().get_item(id).unwrap().unwrap();
+        assert!(stored.otp_info.is_some() && stored.expires_at_ms.is_some());
+        assert!(handler.readable_item(id).is_err());
 
         // Validation guards: empty text & excessive tags rejected
         assert!(handler

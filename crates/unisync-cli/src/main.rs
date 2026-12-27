@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 use unisync_cli::{
     acquire_and_cleanup_stale_owner_endpoint, dispatch_ipc_local, has_owner_endpoint,
-    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact, DaemonEventMonitor,
+    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact,
+    transact_without_overwrite, DaemonEventMonitor,
     IpcRequest,
 };
 use unisync_core::{
@@ -22,10 +23,19 @@ use unisync_protocol::{OtpChannel, PlatformKind, SpaceId};
 /// `println!` that ends the command quietly when the reader goes away (`history | head`).
 macro_rules! out {
     ($($arg:tt)*) => {
-        if writeln!(io::stdout(), $($arg)*).is_err() {
-            std::process::exit(0);
+        if let Err(err) = writeln!(io::stdout(), $($arg)*) {
+            stdout_failed(&err);
         }
     };
+}
+
+/// A closed pipe is a normal end; any other output error (such as a full disk) is a failure.
+fn stdout_failed(err: &io::Error) -> ! {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("Error: could not write the output: {err}");
+    std::process::exit(1);
 }
 
 #[derive(Parser)]
@@ -885,7 +895,7 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         }
     };
 
-    let resp = transact(data_dir, req).await?;
+    let resp = transact_without_overwrite(data_dir, req).await?;
 
     if !resp.ok {
         eprintln!(
@@ -921,8 +931,8 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         } else {
             io::stdout().write_all(text.as_bytes())
         };
-        if written.and_then(|()| io::stdout().flush()).is_err() {
-            std::process::exit(0);
+        if let Err(err) = written.and_then(|()| io::stdout().flush()) {
+            stdout_failed(&err);
         }
         return Ok(());
     }
