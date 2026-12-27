@@ -1,5 +1,6 @@
 //! Lifetime of automatic clipboard work in native desktop services.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
 use unisync_core::{EngineEvent, ReliableEngineEvent, ReliableEventStream, UniSyncEngine};
@@ -12,6 +13,7 @@ pub struct AutomaticClipboardSync {
 pub struct ClipboardSyncSession {
     active: watch::Sender<bool>,
     events: Mutex<ReliableEventStream>,
+    urgent_skipped: AtomicU64,
 }
 
 impl AutomaticClipboardSync {
@@ -55,7 +57,13 @@ impl ClipboardSyncSession {
         Arc::new(Self {
             active: watch::channel(true).0,
             events: Mutex::new(engine.subscribe_reliable()),
+            urgent_skipped: AtomicU64::new(0),
         })
+    }
+
+    /// Urgent events that could not be recovered within this enabled interval.
+    pub fn urgent_skipped(&self) -> u64 {
+        self.urgent_skipped.load(Ordering::Relaxed)
     }
 
     pub fn is_active(&self) -> bool {
@@ -93,6 +101,12 @@ impl ClipboardSyncEvents {
                     .await;
                 match event {
                     Some(Some(ReliableEngineEvent::Event(event))) => return Some((*event, session)),
+                    Some(Some(ReliableEngineEvent::UrgentLagged { skipped })) => {
+                        // Continue at the next retained live arrival. A history scan could
+                        // write a local clip or one from a previous enabled interval.
+                        session.urgent_skipped.fetch_add(skipped, Ordering::Relaxed);
+                        continue;
+                    }
                     Some(Some(ReliableEngineEvent::NonUrgentLagged { .. })) => continue,
                     Some(None) => return None,
                     None => continue,
@@ -106,7 +120,7 @@ impl ClipboardSyncEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tempfile::tempdir;
     use unisync_core::{ClipboardProbe, EngineConfig};
