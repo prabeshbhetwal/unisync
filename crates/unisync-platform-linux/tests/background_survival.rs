@@ -41,7 +41,9 @@ fn xdg_autostart_desktop_entry_includes_background_tray_keys_and_rejects_bad_pat
 
     let escaped = render_xdg_autostart_desktop_entry("/opt/My Apps/UniSync 100%/$bin/unisync")
         .expect("special-char path should escape safely");
-    assert!(escaped.contains("Exec=\"/opt/My Apps/UniSync 100%%/\\$bin/unisync\" --minimized\n"));
+    assert!(escaped
+        .lines()
+        .any(|line| line == r#"Exec="/opt/My Apps/UniSync 100%%/\\$bin/unisync" --minimized"#));
 
     // Already-minimized exec path must not duplicate `--minimized`.
     let already_min = render_xdg_autostart_desktop_entry("/usr/bin/unisync --minimized")

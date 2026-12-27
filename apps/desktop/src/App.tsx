@@ -1722,8 +1722,11 @@ export default function App() {
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
       }),
-      api.onRemoteSettingsChanged(() => {
+      api.onRemoteSettingsChanged(change => {
         if (disposed) return;
+        if (change.controller_name) {
+          notify("Remote setting updated", `${change.controller_name} updated ${change.change}.`);
+        }
         scheduleRefresh();
         void refreshHotkeyPrefs(() => disposed);
         const spacesSeq = ++spacesReadSeqRef.current;

@@ -2161,6 +2161,8 @@ export function SettingsModal({
                                   {t.status}
                                 </span>
                               </div>
+                              {t.note && <p style={{ margin: 0, fontSize: 10, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{t.note}</p>}
+                              {t.error && <p style={{ margin: 0, fontSize: 10 }} role="status">{t.error}</p>}
                               {(t.status === "transferring" || t.status === "completed") && (
                                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                                   <div className="prog-track" style={{ flex: 1 }}>

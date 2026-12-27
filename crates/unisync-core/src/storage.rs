@@ -1874,6 +1874,19 @@ impl Storage {
         let target_space_i = space_override
             .map(|(s, _)| s.as_u8() as i64)
             .unwrap_or(SpaceId::Personal.as_u8() as i64);
+        let protected_record;
+        let record = if record.expires_at_ms.is_some()
+            && crate::otp::clipboard_otp_has_other_content(record)
+        {
+            protected_record = {
+                let mut record = record.clone();
+                crate::otp::protect_clipboard_otp(&mut record);
+                record
+            };
+            &protected_record
+        } else {
+            record
+        };
         record
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
@@ -1908,7 +1921,7 @@ impl Storage {
         //     same `normalized_code` exists within `otp_dedup_window_secs`, enrich that existing
         //     record's metadata (`service_name`, `domain_hint`, `sender_label`, `confidence`,
         //     `expires_at_ms`) instead of creating a duplicate!
-        if !record.is_deleted && otp_dedup_window_secs > 0 {
+        if !record.is_deleted && otp_dedup_window_secs > 0 && record.expires_at_ms.is_some() {
             if let Some(ref incoming_otp) = record.otp_info {
                 let ref_now_ms = record.updated_hlc.physical_ms;
                 let window_ms = otp_dedup_window_secs.saturating_mul(1_000);
@@ -1919,7 +1932,7 @@ impl Storage {
                          WHERE is_otp = 1 AND otp_normalized_code = ?1
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?4
-                           AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                           AND expires_at_ms > ?2
                            AND updated_phys_ms >= ?3
                          ORDER BY updated_phys_ms DESC, updated_logical DESC
                          LIMIT 1",
@@ -1974,7 +1987,7 @@ impl Storage {
                     }
                     existing.expires_at_ms = match (existing.expires_at_ms, record.expires_at_ms) {
                         (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
+                        _ => None,
                     };
                     if existing.source_app_name.is_none() && record.source_app_name.is_some() {
                         existing.source_app_name = record.source_app_name.clone();
@@ -2207,6 +2220,7 @@ impl Storage {
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
+                           AND (expires_at_ms IS NULL) = ?7
                            AND updated_phys_ms >= ?3 AND is_pinned = 0
                            AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                            AND origin_device_id = ?4
@@ -2223,6 +2237,7 @@ impl Storage {
                             record.origin_device_id.to_hex(),
                             replication::scope_value(scope),
                             target_space_i,
+                            record.expires_at_ms.is_none(),
                         ],
                         |r| r.get(0),
                     )
@@ -3150,6 +3165,35 @@ impl Storage {
         Ok(summary)
     }
 
+    /// Returns the clips whose OTP badge has expired. Their contents are retained.
+    pub(crate) fn expired_otp_badges(&self, now_ms: u64) -> Result<Vec<Uuid>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT record_cbor FROM paste_items
+             WHERE is_otp = 1 AND is_deleted = 0 AND local_only_deleted = 0
+               AND (expires_at_ms IS NULL OR expires_at_ms <= ?1)",
+        )?;
+        let mut rows = stmt.query([now_ms as i64])?;
+        let mut expired = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw = row
+                .get_ref(0)?
+                .as_blob()
+                .map_err(|error| StorageError::Corrupt(error.to_string()))?;
+            let mut record: PasteRecord = ciborium::from_reader(raw)
+                .map_err(|error| StorageError::Cbor(error.to_string()))?;
+            crate::otp::protect_clipboard_otp(&mut record);
+            if record
+                .otp_info
+                .and_then(|otp| otp.badge_expires_at_ms)
+                .is_some_and(|deadline| deadline <= now_ms)
+            {
+                expired.push(record.id);
+            }
+        }
+        Ok(expired)
+    }
+
     /// Purges all items whose `expires_at_ms <= now_ms` (including ephemeral OTPs) from SQLite,
     /// FTS5, and replication state, returning `(item_id, is_otp)` for each purged item.
     pub fn purge_expired_items(&self, now_ms: u64) -> Result<Vec<(Uuid, bool)>, StorageError> {
@@ -3158,7 +3202,10 @@ impl Storage {
         let expired_rows: Vec<(String, bool)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, is_otp != 0 FROM paste_items
-                 WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                 WHERE expires_at_ms <= ?1 AND is_pinned = 0
+                   AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = paste_items.id)
+                   AND NOT EXISTS (SELECT 1 FROM clipboard_downloads
+                                   WHERE item_id = paste_items.id AND kept_offline = 1)",
             )?;
             let rows = stmt.query_map(params![now_ms as i64], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
@@ -6376,6 +6423,7 @@ mod tests {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         });
         storage
             .insert_paste_in_space(&active_otp, SpaceId::Personal, false, &[], true)
@@ -7114,6 +7162,7 @@ mod tests {
             sender_label: Some("Stripe".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         });
         let d = make_text_record(dev, "chrono-D", now - 5_000, 5);
         for rec in [&a, &b, &c, &otp, &d] {

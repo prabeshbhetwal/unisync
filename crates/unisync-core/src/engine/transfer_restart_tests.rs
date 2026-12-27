@@ -57,7 +57,8 @@ async fn recover_install_intent(before_publish: bool) {
     assert_eq!(b.get_transfer(id).unwrap().completed_files, 0);
     if before_publish {
         // Restore the disk boundary immediately before the no-clobber rename.
-        std::fs::rename(file.parent().unwrap().join("report"), &file).unwrap();
+        let destination = b.get_transfer(id).unwrap().save_dir.unwrap().join("report");
+        std::fs::rename(destination, &file).unwrap();
     }
     b.shutdown();
     drop(b);

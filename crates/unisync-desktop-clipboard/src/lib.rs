@@ -1,9 +1,318 @@
 //! Lifetime of automatic clipboard work in native desktop services.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
 use unisync_core::{EngineEvent, ReliableEngineEvent, ReliableEventStream, UniSyncEngine};
+
+use unisync_protocol::{PasteRecord, PasteType, DEFAULT_MAX_INLINE_BYTES};
+
+/// Keep the complete plain text when optional rich formats exceed the capture budget.
+pub fn fit_rich_text_to_capture_limit(
+    plain: &str,
+    html: &mut Option<String>,
+    rtf: &mut Option<Vec<u8>>,
+) {
+    let with_html = plain
+        .len()
+        .saturating_add(html.as_ref().map_or(0, String::len));
+    if with_html.saturating_add(rtf.as_ref().map_or(0, Vec::len)) > DEFAULT_MAX_INLINE_BYTES {
+        *rtf = None;
+    }
+    if with_html > DEFAULT_MAX_INLINE_BYTES {
+        *html = None;
+    }
+}
+
+#[cfg(test)]
+mod rich_text_tests {
+    use super::*;
+
+    #[test]
+    fn large_rich_formats_keep_plain_text_and_drop_rtf_first() {
+        let plain = "copied text";
+        let mut html = Some("<b>copied text</b>".to_string());
+        let mut rtf = Some(vec![0; DEFAULT_MAX_INLINE_BYTES]);
+        fit_rich_text_to_capture_limit(plain, &mut html, &mut rtf);
+        assert!(html.is_some());
+        assert!(rtf.is_none());
+
+        let mut html = Some("x".repeat(DEFAULT_MAX_INLINE_BYTES));
+        fit_rich_text_to_capture_limit(plain, &mut html, &mut rtf);
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn automatic_staging_counts_nested_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        assert_eq!(staged_file_bytes(root.clone()).unwrap(), 0);
+
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(root.join("file"), b"abc").unwrap();
+        std::fs::write(bundle.join("nested"), b"defg").unwrap();
+
+        assert_eq!(staged_file_bytes(root).unwrap(), 7);
+    }
+
+    #[test]
+    fn automatic_staging_evicts_oldest_and_leaves_clipboard_files_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let automatic = temp.path().join("automatic-clipboard");
+        let older = automatic.join("a-older");
+        let newer = automatic.join("b-newer");
+        let published = automatic.join("c-published");
+        let manual = temp.path().join("manual");
+        for dir in [&older, &newer, &published, &manual] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file"), b"abc").unwrap();
+        }
+
+        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 6).unwrap();
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(published.exists());
+        assert!(manual.exists());
+
+        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 0).unwrap();
+        assert!(!newer.exists());
+        assert_eq!(std::fs::read(published.join("file")).unwrap(), b"abc");
+    }
+}
+
+/// Fetch complete text representations while allowing rich formats to be unavailable.
+pub async fn hydrate_clipboard_text(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    plain_text_only: bool,
+) -> Result<PasteRecord, unisync_core::EngineError> {
+    let mut hydrated = record.clone();
+    let mut rich_failure = None;
+    let mut has_text = false;
+    for rep in &mut hydrated.representations {
+        let rich = matches!(rep.rep_type, PasteType::Html | PasteType::Rtf);
+        if rich && plain_text_only {
+            continue;
+        }
+        if !rich && !matches!(rep.rep_type, PasteType::Text | PasteType::Url | PasteType::Color) {
+            continue;
+        }
+        if rep.blob_ref.is_some() {
+            match engine
+                .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
+                .await
+            {
+                Ok(bytes) => rep.inline_data = Some(bytes),
+                Err(error) if rich => {
+                    rich_failure = Some(error);
+                    // A spilled rich-format preview is incomplete markup.
+                    rep.inline_data = None;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        has_text |= rep.inline_data.as_ref().is_some_and(|bytes| !bytes.is_empty());
+    }
+    if let Some(error) = rich_failure {
+        if !has_text {
+            return Err(error);
+        }
+    }
+    Ok(hydrated)
+}
+
+/// Makes the existing text of a file clip available independently of its attachment.
+pub fn file_clipboard_text_fallback(record: &PasteRecord) -> Option<PasteRecord> {
+    if record.primary_type != PasteType::File {
+        return None;
+    }
+    let mut text = record.clone();
+    text.representations.retain(|rep| {
+        matches!(
+            rep.rep_type,
+            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+        ) && (rep.blob_ref.is_some() || rep.inline_data.as_ref().is_some_and(|data| !data.is_empty()))
+    });
+    if text.representations.is_empty() {
+        return None;
+    }
+    text.primary_type = text.representations[0].rep_type;
+    text.total_size_bytes = text
+        .representations
+        .iter()
+        .fold(0u64, |size, rep| size.saturating_add(rep.size_bytes));
+    Some(text)
+}
+
+const AUTOMATIC_FILE_STAGING_LIMIT: u64 = 512 * 1024 * 1024;
+static AUTOMATIC_STAGING: Mutex<()> = Mutex::const_new(());
+
+#[derive(Default)]
+struct ClipboardStagingRetention {
+    preparing: Vec<PathBuf>,
+    published: Vec<PathBuf>,
+}
+
+static STAGING_RETENTION: std::sync::LazyLock<std::sync::Mutex<ClipboardStagingRetention>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ClipboardStagingRetention::default()));
+
+pub struct AutomaticStagedFiles {
+    paths: Vec<PathBuf>,
+    bundle: PathBuf,
+}
+
+impl AutomaticStagedFiles {
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    pub fn mark_published(&self) {
+        let mut retention = STAGING_RETENTION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        retention
+            .published
+            .retain(|path| path.parent() != self.bundle.parent());
+        retention.published.push(self.bundle.clone());
+    }
+}
+
+impl Drop for AutomaticStagedFiles {
+    fn drop(&mut self) {
+        STAGING_RETENTION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .preparing
+            .retain(|path| path != &self.bundle);
+    }
+}
+
+/// Keep recently staged automatic offers within the budget while allowing
+/// the current and next policy-approved offers to coexist.
+pub async fn stage_automatic_clipboard_files(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    staging_root: &Path,
+) -> Result<AutomaticStagedFiles, unisync_core::EngineError> {
+    let requested = record
+        .representations
+        .iter()
+        .filter(|rep| rep.rep_type == PasteType::File)
+        .filter_map(|rep| rep.blob_ref.as_ref())
+        .fold(0u64, |total, blob| {
+            let manifest_size = blob
+                .file_manifest
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .fold(0u64, |bytes, entry| bytes.saturating_add(entry.size_bytes));
+            total.saturating_add(blob.total_size_bytes.max(manifest_size))
+        });
+    let _reservation = AUTOMATIC_STAGING.lock().await;
+    let root = staging_root.join("automatic-clipboard");
+    let cleanup_root = root.clone();
+    tokio::task::spawn_blocking(move || {
+        let protected: Vec<_> = {
+            let retention = STAGING_RETENTION
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            retention.preparing.iter().chain(&retention.published).cloned().collect()
+        };
+        evict_automatic_bundles(
+            &cleanup_root,
+            &protected,
+            AUTOMATIC_FILE_STAGING_LIMIT.saturating_sub(requested),
+        )
+    })
+    .await
+    .map_err(|error| {
+        unisync_core::EngineError::State(format!("staging cleanup task failed: {error}"))
+    })??;
+    let paths = engine.stage_file_bundle(record, &root).await?;
+    let bundle = paths
+        .first()
+        .and_then(|path| path.strip_prefix(&root).ok())
+        .and_then(|relative| relative.components().next())
+        .map(|name| root.join(name))
+        .ok_or_else(|| unisync_core::EngineError::State("File staging produced no bundle".into()))?;
+    STAGING_RETENTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .preparing
+        .push(bundle.clone());
+    Ok(AutomaticStagedFiles { bundle, paths })
+}
+
+fn evict_automatic_bundles(root: &Path, protected: &[PathBuf], target: u64) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let resolved_root = root.canonicalize()?;
+    let resolved_parent = root.parent().map(std::fs::canonicalize).transpose()?;
+    if resolved_root.parent() != resolved_parent.as_deref()
+        || resolved_root.file_name() != root.file_name()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "automatic staging directory redirects outside its expected path",
+        ));
+    }
+    let mut used = 0u64;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let size = staged_file_bytes(path.clone())?;
+        used = used.saturating_add(size);
+        if !protected.contains(&path) {
+            candidates.push((entry.metadata()?.modified()?, path, size));
+        }
+    }
+    candidates.sort_unstable();
+    for (_, path, size) in candidates {
+        if used <= target {
+            break;
+        }
+        let Ok(resolved) = path.canonicalize() else {
+            continue;
+        };
+        if resolved.parent() == Some(resolved_root.as_path())
+            && resolved.file_name() == path.file_name()
+            && std::fs::remove_dir_all(resolved).is_ok()
+        {
+            used = used.saturating_sub(size);
+        }
+    }
+    Ok(())
+}
+
+fn staged_file_bytes(root: PathBuf) -> std::io::Result<u64> {
+    let mut directories = vec![root];
+    let mut bytes = 0u64;
+    while let Some(directory) = directories.pop() {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                bytes = bytes.saturating_add(entry.metadata()?.len());
+            }
+        }
+    }
+    Ok(bytes)
+}
 
 pub struct AutomaticClipboardSync {
     engine: Arc<UniSyncEngine>,

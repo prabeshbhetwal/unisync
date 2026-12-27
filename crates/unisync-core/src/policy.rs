@@ -122,6 +122,15 @@ pub fn evaluate_capture_policy(
     }
 
     // 4. Remote desktop / Apple Universal Clipboard loop-avoidance rules
+    // The Windows reader includes this format only when its DWORD disallows sync.
+    if probe.platform == Some(PlatformKind::Windows)
+        && probe
+            .advertised_formats
+            .iter()
+            .any(|fmt| fmt == "CanUploadToCloudClipboard")
+    {
+        return CaptureDecision::CaptureLocalOnly;
+    }
     for fmt in &probe.advertised_formats {
         if fmt == "dyn.com.rustdesk.owner" {
             return CaptureDecision::CaptureLocalOnly;

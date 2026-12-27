@@ -175,6 +175,12 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
         PasteMutation::EditText {
             new_text, new_html, ..
         } => {
+            if rec.otp_info.as_ref().is_some_and(|otp| {
+                new_html.is_some() || new_text.trim() != otp.code
+            }) {
+                rec.otp_info = None;
+                rec.expires_at_ms = None;
+            }
             rec.representations
                 .retain(|rep| !matches!(rep.rep_type, PasteType::Html | PasteType::Rtf));
             set_text_representation(
@@ -235,6 +241,7 @@ fn materialize(state: &ReplicaState) -> PasteRecord {
     for mutation in &state.mutations {
         apply(&mut record, mutation);
     }
+    crate::otp::protect_clipboard_otp(&mut record);
     record
 }
 
@@ -330,10 +337,9 @@ pub(super) fn apply_pending(
 }
 
 // Use the stored Space, never the shelf's temporary cross-Space grants. Incoming
-// bridge copies are temporary as well. Keep the preview and write predicates identical.
+// bridge copies are temporary as well. Apply the clear to the IDs confirmed by the preview.
 const LOCAL_CLEAR_FILTER: &str = "space_id = ?1 AND received_bridge = 0
     AND is_deleted = 0 AND local_only_deleted = 0 AND is_pinned = 0
-    AND is_otp = 0 AND otp_normalized_code IS NULL
     AND (expires_at_ms IS NULL OR expires_at_ms > ?2)";
 
 fn stale_clear() -> StorageError {
@@ -373,7 +379,8 @@ fn local_clear_snapshot(
     digest.update(&[state.enabled as u8, space.as_u8()]);
     digest.update(state.active_scope.as_str().as_bytes());
     let mut stmt = tx.prepare(&format!(
-        "SELECT id, record_cbor FROM paste_items WHERE {LOCAL_CLEAR_FILTER} ORDER BY id"
+        "SELECT id, record_cbor, is_otp != 0 OR otp_normalized_code IS NOT NULL
+         FROM paste_items WHERE {LOCAL_CLEAR_FILTER} ORDER BY id"
     ))?;
     let mut rows = stmt.query(params![space.as_u8(), now])?;
     let mut ids = Vec::new();
@@ -381,6 +388,17 @@ fn local_clear_snapshot(
         let id = Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|_| stale_clear())?;
         let value = row.get_ref(1)?;
         let record = value.as_blob().map_err(|_| stale_clear())?;
+        if row.get::<_, bool>(2)? {
+            let item: PasteRecord = decode(record)?;
+            if item.expires_at_ms.is_some()
+                || !item.otp_info.is_some_and(|otp| {
+                    otp.channel == unisync_protocol::OtpChannel::Clipboard
+                        && otp.badge_expires_at_ms.is_some()
+                })
+            {
+                continue;
+            }
+        }
         digest.update(id.as_bytes());
         digest.update(&(record.len() as u64).to_le_bytes());
         digest.update(record);
@@ -423,24 +441,21 @@ impl Storage {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = super::now_unix_ms() as i64;
-        let (space, ids, current) = local_clear_snapshot(&tx, state, now)?;
+        let (_, ids, current) = local_clear_snapshot(&tx, state, now)?;
         if ids.is_empty() || current != token {
             return Err(stale_clear());
         }
-        // FTS item_id is unindexed. Delete the batch with one scan.
+        // FTS item_id is unindexed. Delete only the confirmed IDs in one scan.
+        let selected = serde_json::to_string(&ids).map_err(|_| stale_clear())?;
         tx.execute(
-            &format!(
-                "DELETE FROM paste_fts WHERE item_id IN
-                (SELECT id FROM paste_items WHERE {LOCAL_CLEAR_FILTER})"
-            ),
-            params![space.as_u8(), now],
+            "DELETE FROM paste_fts WHERE item_id IN (SELECT value FROM json_each(?1))",
+            [&selected],
         )?;
         let changed = tx.execute(
-            &format!(
-                "UPDATE paste_items SET local_only_deleted = 1,
-                deleted_at_ms = COALESCE(deleted_at_ms, ?2) WHERE {LOCAL_CLEAR_FILTER}"
-            ),
-            params![space.as_u8(), now],
+            "UPDATE paste_items SET local_only_deleted = 1,
+                deleted_at_ms = COALESCE(deleted_at_ms, ?2)
+             WHERE id IN (SELECT value FROM json_each(?1))",
+            params![selected, now],
         )?;
         if changed != ids.len() {
             return Err(stale_clear());

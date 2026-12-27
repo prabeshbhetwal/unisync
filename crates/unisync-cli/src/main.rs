@@ -1385,7 +1385,7 @@ async fn run_update_command(
                     let meta = std::fs::metadata(&path)?;
                     (None, meta.len(), None)
                 };
-                items.push(SparkleItem {
+                let mut item = SparkleItem {
                     title: format!("UniSync {version} ({os} {arch})"),
                     version: build.clone(),
                     short_version: version.clone(),
@@ -1405,8 +1405,13 @@ async fn run_update_command(
                         arch: Some(arch.to_string()),
                         ed_signature,
                         sha256,
+                        manifest_signature: None,
                     },
-                });
+                };
+                if let Some(key) = &priv_b64 {
+                    unisync_core::sign_sparkle_item_metadata(key, &mut item)?;
+                }
+                items.push(item);
             }
 
             let xml =
@@ -1549,6 +1554,102 @@ fn release_notes_for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn generated_appcast_updates_current_and_legacy_readers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("UniSync-x86_64.AppImage");
+        let artifact = b"synthetic package";
+        std::fs::write(&archive, artifact).unwrap();
+        let out = dir.path().join("appcast.xml");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let key = generate_sparkle_keypair();
+        run_update_command(
+            dir.path(),
+            UpdateCmd::GenerateAppcast {
+                version: "0.12.5".into(),
+                build: "125".into(),
+                base_url: base_url.clone(),
+                dist_dir: dir.path().to_owned(),
+                out: out.clone(),
+                private_key: Some(key.private_seed_b64),
+                notes: None,
+                notes_file: None,
+                changelog: None,
+            },
+        )
+        .await
+        .unwrap();
+        let xml = std::fs::read_to_string(out).unwrap();
+
+        // 0.12.x reads the item body and scans the enclosure's quoted attributes by name.
+        let old_item = xml
+            .split_once("<item>")
+            .unwrap()
+            .1
+            .split_once("</item>")
+            .unwrap()
+            .0;
+        assert!(
+            old_item.contains("<sparkle:shortVersionString>0.12.5</sparkle:shortVersionString>")
+        );
+        let old_attrs = old_item
+            .split_once("<enclosure ")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let attr = |name: &str| {
+            old_attrs
+                .split_once(&format!(" {name}=\""))
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+        };
+        assert_eq!(attr("sparkle:os"), "linux");
+        assert_eq!(attr("unisync:arch"), "x86_64");
+        assert_eq!(attr("length").parse::<usize>().unwrap(), artifact.len());
+        unisync_core::verify_sparkle_ed25519_bytes(
+            &key.public_key_b64,
+            attr("sparkle:edSignature"),
+            artifact,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(xml.as_bytes()).await.unwrap();
+        });
+        let target = UpdateTarget {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+        };
+        let result = check_sparkle_appcast(
+            &format!("{base_url}/appcast.xml"),
+            "0.12.4",
+            &target,
+            Some(&key.public_key_b64),
+        )
+        .await
+        .unwrap();
+        assert!(result.update_available);
+        assert_eq!(result.latest_version, "0.12.5");
+        server.await.unwrap();
+    }
 
     #[test]
     fn appcast_release_notes_use_html_only_for_macos() {
