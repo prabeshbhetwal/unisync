@@ -231,6 +231,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
     private var ownerLock: DataDirOwnerLock?
     private var preparingTransfers = 0
+    /// Shown while the chosen files are copied, before the batch exists.
+    @Published private(set) var preparingBatch: SendBatchState?
     private var queueDrainRequested = false
     private var queueObserver: ShareQueueDarwinObserver?
     private let runtimeSnapshotWriter = DispatchQueue(label: "org.unisync.ios.runtime-snapshot", qos: .utility)
@@ -958,6 +960,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             self.suspendTask = nil
             self.endBackgroundTaskIfNeeded()
         }
+    }
+
+    /// The screen stays on while this is true, because iOS pauses transfers when it locks.
+    var movingFiles: Bool {
+        preparingBatch != nil || transfers.contains { $0.status == "transferring" }
     }
 
     private var hasLiveBackgroundWork: Bool {
@@ -3264,6 +3271,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         urls: [URL],
         note: String? = nil
     ) async throws -> SendBatchState {
+        preparingBatch = SendBatchState(
+            fileNames: urls.map(\.lastPathComponent),
+            recipients: circle.peers.filter { peerIds.contains($0.deviceId) }.map {
+                SendRecipientState(peerId: $0.deviceId, peerName: $0.name, platform: $0.platform, totalFiles: urls.count)
+            }
+        )
+        defer { preparingBatch = nil }
         let offer = try await startFileTransferBatchOffer(
             toPeerIds: peerIds,
             urls: urls,

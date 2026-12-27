@@ -94,6 +94,9 @@ struct RootTabView: View {
             )) { Button("OK") { store.message = nil } }
             message: { Text(store.message ?? "") }
         }
+        .onChange(of: store.movingFiles, initial: true) { _, moving in
+            UIApplication.shared.isIdleTimerDisabled = moving
+        }
         .onChange(of: store.showCircle, initial: true) { _, show in
             if show {
                 navigation.open(.circle)

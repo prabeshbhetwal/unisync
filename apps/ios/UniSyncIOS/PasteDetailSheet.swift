@@ -86,7 +86,7 @@ struct PasteDetailSheet: View {
                                         .frame(maxWidth: .infinity, maxHeight: 240)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .accessibilityLabel("View image at actual size")
+                                .accessibilityLabel("View image full screen")
                             } else {
                                 Label("Image", systemImage: "photo")
                             }
@@ -123,8 +123,10 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                if !hasUnsavedChanges && operation == nil && store.nativeReady {
+                // Stays in place while the text loads, so the page does not move.
+                if store.nativeReady {
                     ClipSpaceControls(itemID: item.id) { dismiss() }
+                        .disabled(hasUnsavedChanges || operation != nil)
                     Section("Workspace") {
                         SyncClipMenu(itemID: item.id)
                         Button("Send to Team") { sharingWithTeam = true }
@@ -132,6 +134,7 @@ struct PasteDetailSheet: View {
                             CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")
                         }
                     }
+                    .disabled(hasUnsavedChanges || operation != nil)
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
@@ -154,7 +157,7 @@ struct PasteDetailSheet: View {
                             Button("Open", systemImage: "doc.text.magnifyingglass") { operation = .open }
                                 .accessibilityIdentifier("detail.openFile")
                         } else {
-                            Button("View Actual Size", systemImage: "arrow.up.left.and.arrow.down.right") { operation = .viewImage }
+                            Button("View Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") { operation = .viewImage }
                             Button("Extract Text", systemImage: "text.viewfinder") { operation = .recognise }
                         }
                         Button("Save to Files", systemImage: "folder") { operation = .save }
@@ -541,15 +544,17 @@ struct PasteDetailSheet: View {
     private func otpDetailContent(_ otp: OtpInfo) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let masked = store.isOtpMasked(liveItem)
-            let countdown = liveItem.formattedOtpCountdown(at: context.date) ?? "5:00"
+            let countdown = liveItem.formattedOtpCountdown(at: context.date)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(otp.displayServiceName)
                         .font(.headline)
                     Spacer()
-                    Label(countdown, systemImage: "timer")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
+                    if let countdown {
+                        Label(countdown, systemImage: "timer")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
+                    }
                 }
                 HStack {
                     Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)

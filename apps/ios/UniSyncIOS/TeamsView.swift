@@ -274,12 +274,21 @@ struct TeamsView: View {
         stealth = false
     }
 
+    /// How many characters to remove from the end until the name fits the byte limit.
+    private static func charactersOver(_ limit: Int, in name: String) -> Int {
+        var kept = name
+        while kept.utf8.count > limit { kept.removeLast() }
+        return name.count - kept.count
+    }
+
     private var createForm: some View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tooLong = Self.charactersOver(64, in: trimmed)
         return Section {
             TextField("Team name", text: $name)
-            if trimmed.utf8.count > 64 {
-                Text("Use up to 64 bytes for the name.").foregroundStyle(.red).font(.caption)
+            if tooLong > 0 {
+                Text("This name is too long. Remove about \(tooLong) \(tooLong == 1 ? "character" : "characters").")
+                    .foregroundStyle(.red).font(.caption)
             }
             TextField("Initials (optional)", text: $monogram)
                 .autocorrectionDisabled().textInputAutocapitalization(.characters)

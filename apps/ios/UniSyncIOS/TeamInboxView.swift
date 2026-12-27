@@ -599,7 +599,7 @@ private struct InboxDeliveryHeader: View {
             HStack {
                 Text(delivery.sender).font(.headline).lineLimit(1)
                 Spacer()
-                Text(delivery.date, style: .relative).font(.caption).foregroundStyle(.secondary)
+                ClipAge(date: delivery.date).font(.caption).foregroundStyle(.secondary)
             }
             Text("\(delivery.team) · \(delivery.device)").font(.subheadline).foregroundStyle(.tint)
             if let note = delivery.note, !note.isEmpty { Text(verbatim: note).font(.subheadline) }

@@ -252,6 +252,7 @@ struct QuickShelfView: View {
                             lineWidth: 1
                         )
                     )
+                    .minimumTouchTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("quickShelf.workSafeToggle")
@@ -271,7 +272,7 @@ struct QuickShelfView: View {
                             Text(scope.title)
                                 .font(.caption.weight(.semibold))
                         }
-                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(
                             isSelected
                                 ? spaceOnSolidColor(for: scope)
@@ -355,7 +356,7 @@ struct QuickShelfView: View {
                             Task { await controller.selectTab("all") }
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .accessibilityHidden(true)
                         }
                         .buttonStyle(.plain)
@@ -400,7 +401,7 @@ struct QuickShelfView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.subheadline)
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                            .frame(minWidth: 30, minHeight: 30)
+                            .minimumTouchTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear search")
@@ -516,7 +517,7 @@ struct QuickShelfView: View {
 
                     if controller.overflowDeviceCount > 0 {
                         Text("+\(controller.overflowDeviceCount)")
-                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .font(.caption2.weight(.bold).monospacedDigit())
                             .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
@@ -705,7 +706,7 @@ struct QuickShelfView: View {
 
                 if tab.isTeam, let monogram = tab.teamMonogram {
                     Text(monogram)
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .font(.system(.caption2, design: .monospaced).weight(.bold))
                         .foregroundStyle(
                             isSelected
                                 ? appearance.accent.onSolid(for: effectiveScheme)
@@ -734,7 +735,7 @@ struct QuickShelfView: View {
 
                 if tab.isPinnedTab {
                     Image(systemName: "pin.fill")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(
                             isSelected
                                 ? appearance.accent.onSolid(for: effectiveScheme).opacity(0.85)
@@ -1290,7 +1291,7 @@ struct QuickShelfView: View {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let masked = store.isOtpMasked(pasteItem)
                 let remaining = pasteItem.remainingOtpSeconds(at: context.date)
-                let countdown = pasteItem.formattedOtpCountdown(at: context.date) ?? "5:00"
+                let countdown = pasteItem.formattedOtpCountdown(at: context.date)
                 let expiringSoon = (remaining ?? 300) <= 60
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -1313,26 +1314,28 @@ struct QuickShelfView: View {
 
                         Spacer(minLength: 4)
 
-                        HStack(spacing: 4) {
-                            Image(systemName: "timer")
-                                .font(.caption2.weight(.semibold))
-                                .accessibilityHidden(true)
-                            Text(countdown)
-                                .font(.caption.weight(.semibold).monospacedDigit())
+                        if let countdown {
+                            HStack(spacing: 4) {
+                                Image(systemName: "timer")
+                                    .font(.caption2.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text(countdown)
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                            }
+                            .foregroundStyle(
+                                expiringSoon
+                                    ? UniSyncTokens.color("status.warning.fg", effectiveScheme)
+                                    : UniSyncTokens.color("status.success.fg", effectiveScheme)
+                            )
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                expiringSoon
+                                    ? UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
+                                    : UniSyncTokens.color("e2ee.online.bg", effectiveScheme),
+                                in: Capsule()
+                            )
                         }
-                        .foregroundStyle(
-                            expiringSoon
-                                ? UniSyncTokens.color("status.warning.fg", effectiveScheme)
-                                : UniSyncTokens.color("status.success.fg", effectiveScheme)
-                        )
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            expiringSoon
-                                ? UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)
-                                : UniSyncTokens.color("e2ee.online.bg", effectiveScheme),
-                            in: Capsule()
-                        )
                     }
 
                     HStack(spacing: 10) {
@@ -1651,7 +1654,7 @@ struct QuickShelfView: View {
                             )
                         if let ocr = clip.ocrText, !ocr.isEmpty {
                             Text("OCR")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .font(.system(.caption2, design: .monospaced).weight(.bold))
                                 .foregroundStyle(UniSyncTokens.color("signal.iris", effectiveScheme))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -2108,10 +2111,10 @@ struct QuickShelfView: View {
 
         return HStack(spacing: 3) {
             Image(systemName: isBridged ? "arrow.left.arrow.right" : space.symbol)
-                .font(.system(size: 8, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .accessibilityHidden(true)
             Text(isBridged ? "\(space.title) · Bridged" : space.title)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption2.weight(.semibold))
         }
         .foregroundStyle(fg)
         .padding(.horizontal, 6)

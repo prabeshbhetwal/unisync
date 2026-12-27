@@ -96,7 +96,7 @@ struct CirclePairingView: View {
                                 Button(role: .destructive) {
                                     peerToRevoke = peer
                                 } label: {
-                                    Label("Revoke Device", systemImage: "person.badge.minus")
+                                    Label("Remove This Device", systemImage: "person.badge.minus")
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .frame(minHeight: 44)
@@ -147,7 +147,7 @@ struct CirclePairingView: View {
                     .presentationCornerRadius(28)
             }
             .confirmationDialog(
-                "Revoke \(peerToRevoke?.name ?? "Device")?",
+                "Remove \(peerToRevoke?.name ?? "Device")?",
                 isPresented: Binding(
                     get: { peerToRevoke != nil },
                     set: { if !$0 { peerToRevoke = nil } }
@@ -155,7 +155,7 @@ struct CirclePairingView: View {
                 titleVisibility: .visible
             ) {
                 if let peer = peerToRevoke {
-                    Button("Revoke Device", role: .destructive) {
+                    Button("Remove Device", role: .destructive) {
                         store.revokeDevice(peer)
                         peerToRevoke = nil
                     }

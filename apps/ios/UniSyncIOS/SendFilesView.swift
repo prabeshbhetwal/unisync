@@ -1,3 +1,4 @@
+import PhotosUI
 import QuickLook
 import SwiftUI
 import UIKit
@@ -14,6 +15,8 @@ struct SendFilesView: View {
     @State private var files: [TransferDraftFile] = []
     @State private var note = ""
     @State private var pickingFiles = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var loadingPhotos = false
     @State private var showingOptions = false
     @State private var dropTargeted = false
     @State private var stackFanned = false
@@ -31,20 +34,27 @@ struct SendFilesView: View {
     private var allPeersSelected: Bool {
         !peers.isEmpty && selectedPeers.count == peers.count
     }
-    private var hasOfflineSelectedPeer: Bool {
-        selectedPeers.contains { !$0.online }
-    }
     private var canQueueOffline: Bool {
         !store.nativeReady && UniSyncSharedContainer.isAvailable
     }
     private var standaloneTransfers: [NativeFileTransfer] {
         let tracked = store.trackedBatchTransferIDs
-        return store.transfers.filter { !($0.direction == "outgoing" && tracked.contains($0.id)) }
+        return store.transfers.filter {
+            !($0.direction == "outgoing" && tracked.contains($0.id)) && !$0.awaitsAnswer
+        }
     }
+    private var requests: [NativeFileTransfer] { store.transfers.filter(\.awaitsAnswer) }
 
     var body: some View {
         NavigationStack {
             List {
+                if !requests.isEmpty {
+                    Section("Waiting for you") {
+                        ForEach(requests) { TransferRow(transfer: $0) }
+                    }
+                    .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+                }
+
                 if !store.transferQueueEntries.isEmpty {
                     Section("Queued files") {
                         ForEach(store.transferQueueEntries) { entry in
@@ -66,7 +76,7 @@ struct SendFilesView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("No paired devices yet")
                                     .font(.subheadline.weight(.semibold))
-                                Text("Pair a device in Circle to beam files directly over encrypted LAN or P2P.")
+                                Text("Pair a device in Circle to send files to it.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -87,7 +97,7 @@ struct SendFilesView: View {
                     }
                 } header: {
                     if peers.isEmpty {
-                        Text("Beam Target")
+                        Text("Send to")
                     } else {
                         HStack {
                             Text("Recipients · \(selectedPeers.count) selected")
@@ -172,6 +182,18 @@ struct SendFilesView: View {
                         }
                     }
 
+                    PhotosPicker(selection: $pickedPhotos, matching: .any(of: [.images, .videos])) {
+                        HStack {
+                            Label("Choose Photos or Videos", systemImage: "photo.on.rectangle")
+                            Spacer()
+                            if loadingPhotos { ProgressView().controlSize(.small) }
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .disabled(loadingPhotos)
+                    .accessibilityIdentifier("send.choosePhotos")
+                    .accessibilityValue(loadingPhotos ? "Loading" : "")
+
                     ForEach(files) { file in
                         HStack(spacing: 10) {
                             Image(systemName: "doc.fill")
@@ -227,7 +249,7 @@ struct SendFilesView: View {
                             }
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                        .disabled(selectedPeers.isEmpty || sending || (!store.nativeReady && !canQueueOffline))
+                        .disabled(selectedPeers.isEmpty || sending || loadingPhotos || (!store.nativeReady && !canQueueOffline))
                         .accessibilityIdentifier("send.submit")
 
                         if !store.nativeReady && canQueueOffline {
@@ -247,14 +269,17 @@ struct SendFilesView: View {
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
-                if !store.sendBatches.isEmpty {
+                if !store.sendBatches.isEmpty || store.preparingBatch != nil {
                     Section {
+                        if let preparing = store.preparingBatch {
+                            SendBatchCardRow(batch: preparing)
+                        }
                         ForEach(store.sendBatches) { batch in
                             SendBatchCardRow(batch: batch)
                         }
                     } header: {
                         HStack {
-                            Text("Send Batches")
+                            Text("Sent files")
                             Spacer()
                             Text("\(store.sendBatches.count)")
                                 .font(.caption.monospacedDigit())
@@ -262,7 +287,7 @@ struct SendFilesView: View {
                         }
                     } footer: {
                         if store.hasActiveTransfers && store.sendBatches.contains(where: { $0.activeCount > 0 }) {
-                            Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
+                            Text("Keep UniSync open until this finishes.")
                         }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -274,9 +299,9 @@ struct SendFilesView: View {
                             InterruptedTransferRow(record: interrupted)
                         }
                     } header: {
-                        Text("Interrupted by iOS")
+                        Text("Paused")
                     } footer: {
-                        Text("iOS suspends peer-to-peer sockets when UniSync leaves the foreground. Accepted transfers resume automatically on reconnect, or retry any unfinished recipient.")
+                        Text("Transfers pause when you leave UniSync. They continue when the devices reconnect, or you can retry.")
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
@@ -291,10 +316,10 @@ struct SendFilesView: View {
                             ForEach(standaloneTransfers) { TransferRow(transfer: $0) }
                         }
                     } header: {
-                        Text("Active & Recent Transfers")
+                        Text("Active and recent transfers")
                     } footer: {
                         if standaloneTransfers.contains(where: { $0.isActive }) {
-                            Text("Keep UniSync open until active transfers complete. iOS stops network transfers if the app is suspended.")
+                            Text("Keep UniSync open until this finishes.")
                         }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -336,6 +361,11 @@ struct SendFilesView: View {
                     }
                 }
             }
+            .onChange(of: pickedPhotos) { _, items in
+                guard !items.isEmpty else { return }
+                pickedPhotos = []
+                Task { await addPhotos(items) }
+            }
             .sheet(isPresented: $showingOptions) {
                 NavigationStack {
                     Form {
@@ -367,12 +397,10 @@ struct SendFilesView: View {
 
     private var sendLabel: String {
         if let recipient = singleRecipient {
-            return recipient.online ? "Beam to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
+            return recipient.online ? "Send to \(recipient.name)" : "Reconnect and send to \(recipient.name)"
         }
         guard !selectedPeers.isEmpty else { return "Choose a recipient" }
-        return hasOfflineSelectedPeer
-            ? "Send to \(selectedPeers.count) devices"
-            : "Beam to \(selectedPeers.count) devices"
+        return "Send to \(selectedPeers.count) devices"
     }
 
     private var primaryActionLabel: String {
@@ -398,7 +426,7 @@ struct SendFilesView: View {
                 Circle()
                     .fill(UniSyncTokens.color("text.disabled", effectiveScheme))
                     .frame(width: 6, height: 6)
-                Text("Select one or more devices to beam files.")
+                Text("Select one or more devices to send files.")
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
             }
@@ -413,7 +441,7 @@ struct SendFilesView: View {
                     .frame(width: 6, height: 6)
                 Text(
                     recipient.online
-                        ? "Ready to beam to \(recipient.name) via \(recipient.badgeTier.title)"
+                        ? "Ready to send to \(recipient.name) via \(recipient.badgeTier.title)"
                         : "\(recipient.name) is offline · UniSync will reconnect before sending"
                 )
                 .font(.caption)
@@ -432,7 +460,7 @@ struct SendFilesView: View {
                     .frame(width: 6, height: 6)
                 Text(
                     onlineCount == selectedPeers.count
-                        ? "Ready to beam to \(selectedPeers.count) devices · \(summary)"
+                        ? "Ready to send to \(selectedPeers.count) devices · \(summary)"
                         : onlineCount > 0
                             ? "\(onlineCount) of \(selectedPeers.count) online · UniSync will try to reconnect to offline devices"
                             : "Selected devices are offline · UniSync will try to reconnect before sending"
@@ -527,7 +555,7 @@ struct SendFilesView: View {
                     .lineLimit(1)
                     .frame(maxWidth: 82)
 
-                Text(peer.online ? peer.badgeTier.title : (peer.seenOnLan ? "Nearby" : "Sleep"))
+                Text(peer.online ? peer.badgeTier.title : (peer.seenOnLan ? "Nearby" : "Offline"))
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(
                         peer.online
@@ -601,6 +629,23 @@ struct SendFilesView: View {
             for file in selection where !files.contains(where: { $0.url == file.url }) {
                 files.append(file)
             }
+        }
+    }
+
+    @MainActor
+    private func addPhotos(_ items: [PhotosPickerItem]) async {
+        loadingPhotos = true
+        defer { loadingPhotos = false }
+        var missing = 0
+        for item in items {
+            if let file = try? await item.loadTransferable(type: TransferDraftFile.self) {
+                add([file])
+            } else {
+                missing += 1
+            }
+        }
+        if missing > 0 {
+            errorMessage = "Couldn’t load \(missing) of \(items.count) items from Photos. Try choosing them again."
         }
     }
 
@@ -730,9 +775,13 @@ private struct SendBatchCardRow: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
+    @State private var confirmingCancel = false
     let batch: SendBatchState
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
+    private var mostlySent: Bool {
+        batch.recipients.contains { $0.canCancel && $0.progressFraction > 0.5 }
+    }
 
     private var badgeText: String {
         if batch.totalTargets == 1, let only = batch.recipients.first, only.needsSources && !only.phase.isActive {
@@ -838,7 +887,13 @@ private struct SendBatchCardRow: View {
                 batch.cancellableTransferIds.count > 1 ? "Cancel All" : "Cancel",
                 role: .destructive
             ) {
-                store.cancelBatch(batch.id)
+                if mostlySent { confirmingCancel = true } else { store.cancelBatch(batch.id) }
+            }
+            .confirmationDialog("Cancel this transfer?", isPresented: $confirmingCancel, titleVisibility: .visible) {
+                Button("Cancel Transfer", role: .destructive) { store.cancelBatch(batch.id) }
+                Button("Keep Sending", role: .cancel) {}
+            } message: {
+                Text("More than half has been sent.")
             }
             .buttonStyle(.bordered)
             .frame(minHeight: 44)
@@ -856,6 +911,7 @@ private struct SendBatchCardRow: View {
     }
 
     private var aggregateSummaryLine: String {
+        if batch.aggregateTotalBytes == 0 && batch.activeCount > 0 { return "Preparing files…" }
         let transferred = ByteCountFormatter.string(fromByteCount: batch.aggregateTransferredBytes, countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: batch.aggregateTotalBytes, countStyle: .file)
         var parts = ["\(transferred) of \(total)"]
@@ -938,7 +994,7 @@ private struct SendBatchRecipientRow: View {
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
             } else if recipient.phase.isUnconfirmed {
-                Text("Check Active & Recent Transfers before retrying.")
+                Text("Check the other device before retrying.")
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
             } else if let error = recipient.errorMessage, !error.isEmpty, !recipient.phase.isCompleted {
@@ -1033,6 +1089,9 @@ private struct SendBatchRecipientRow: View {
         let totalFiles = max(recipient.totalFiles, batch.fileCount)
         let completedFiles = recipient.phase.isCompleted ? totalFiles : recipient.completedFiles
         let totalBytes = max(recipient.totalBytes, batch.totalBytesPerRecipient)
+        if recipient.phase == .preparing && totalBytes == 0 {
+            return "\(totalFiles) \(totalFiles == 1 ? "file" : "files")"
+        }
         let transferredBytes = recipient.phase.isCompleted ? totalBytes : recipient.transferredBytes
         let transferred = ByteCountFormatter.string(fromByteCount: transferredBytes, countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
@@ -1285,6 +1344,10 @@ private func transferPlatformSymbol(for platform: String) -> String {
     if lower.contains("win") { return "desktopcomputer" }
     if lower.contains("linux") { return "display" }
     return "laptopcomputer"
+}
+
+private extension NativeFileTransfer {
+    var awaitsAnswer: Bool { direction == "incoming" && status == "offered" }
 }
 
 private func formatTransferETA(_ seconds: Int64) -> String {

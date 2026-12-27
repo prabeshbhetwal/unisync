@@ -361,7 +361,7 @@ final class ShareExtensionModel: ObservableObject {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 self.phase = .finished(.queued(
                     title: "Queued for \(entry.recipientSummaryLabel ?? "your devices")",
-                    detail: "Open File Transfers in UniSync to review the recipients and send."
+                    detail: "Not sent yet. Open UniSync and tap Send files in Transfers."
                 ))
                 return
             }
@@ -729,10 +729,11 @@ private struct ShareExtensionRootView: View {
                     }
                     ShareDestinationFields(draft: $model.draft, peers: model.availablePeers,
                                            teams: model.teams, teamStatus: model.teamStatus,
-                                           reloadingTeams: model.loadingTeams, reloadTeams: model.loadTeams)
+                                           reloadingTeams: model.loadingTeams, reloadTeams: model.loadTeams,
+                                           clipboardTitle: "All my devices", collapsesDetails: true)
                     switch model.draft.destination {
                     case .clipboard:
-                        Text("Saved clips follow your personal sync rules. The description stays private.")
+                        Text("This is saved to your clipboard history and follows your personal sync rules. A description stays private.")
                     case .circle:
                         Text("Review in Transfers before sending. Shared text becomes a .txt file.")
                     case .teams:
@@ -771,8 +772,8 @@ private struct ShareExtensionRootView: View {
 
     private var actionTitle: String {
         switch model.draft.destination {
-        case .clipboard: "Save to Clipboard"
-        case .circle: "Queue for \(model.draft.devices.count) devices"
+        case .clipboard: "Send"
+        case .circle: "Queue for \(model.draft.devices.count) \(model.draft.devices.count == 1 ? "device" : "devices")"
         case .teams: "Review team send"
         }
     }

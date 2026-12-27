@@ -370,7 +370,7 @@ final class ClipboardAndCircleTests: XCTestCase {
             openDetails.tap()
         }
 
-        let view = app.buttons["View Actual Size"].firstMatch
+        let view = app.buttons["View Full Screen"].firstMatch
         scrollToHittable(view, in: app)
         view.tap()
         XCTAssertTrue(app.buttons["Fit to Screen"].waitForExistence(timeout: 5))

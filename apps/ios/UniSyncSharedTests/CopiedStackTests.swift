@@ -224,6 +224,26 @@ final class CopiedStackTests: XCTestCase {
         XCTAssertEqual(lockedBackend.recordedOps, ["stack.state"])
     }
 
+    @MainActor
+    func testFailedRefreshKeepsTheLastState() async {
+        @MainActor final class Connection { var fails = false }
+        let connection = Connection()
+        let clip = SyntheticClip.make(text: "Synthetic item")
+        let backend = SyntheticStackBackend(clips: [clip])
+        let transport = backend.makeTransport()
+        let controller = CopiedStackController { operation, args in
+            if connection.fails { throw CocoaError(.fileReadUnknown) }
+            return try await transport(operation, args)
+        }
+        await controller.bootstrap(initialIDs: [clip.id])
+        XCTAssertEqual(controller.state.count, 1)
+
+        connection.fails = true
+        await controller.refresh()
+        XCTAssertEqual(controller.state.items.map(\.clipId), [clip.id])
+        XCTAssertNotNil(controller.errorMessage)
+    }
+
     // MARK: - Paste Next Across Modes (FIFO, LIFO, Keep/Loop)
 
     @MainActor

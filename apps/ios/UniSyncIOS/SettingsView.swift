@@ -594,7 +594,7 @@ struct SettingsView: View {
                     Label("Test OTP Capture", systemImage: "key.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                 .accessibilityIdentifier("settings.otp.testCapture")
 
                 if let status = store.otpStatusMessage {
