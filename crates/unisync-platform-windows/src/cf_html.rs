@@ -167,9 +167,10 @@ fn retain_clipboard_context(html: &str) -> std::borrow::Cow<'_, str> {
         return html.into();
     };
     let Some(head_end) = lower[head_start..].find("</head>").map(|end| head_start + end) else {
-        let body = find_opening_tag(&lower[head_start..], "<body")
-            .map_or("", |start| &html[head_start + start..]);
-        return format!("{}{body}", &html[..head_start]).into();
+        return find_opening_tag(&lower[head_start..], "<body").map_or_else(
+            || html.into(),
+            |start| format!("{}{}", &html[..head_start], &html[head_start + start..]).into(),
+        );
     };
     let mut context = html[..head_start].to_owned();
     let mut remaining = head_start;

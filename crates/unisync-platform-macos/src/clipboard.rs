@@ -2147,7 +2147,7 @@ impl Drop for PasteboardBackupGuard {
 pub fn clean_staging_item(staging_root: &Path, item_id: Uuid) -> std::io::Result<()> {
     let dir = staging_root.join(item_id.to_string());
     if dir.exists() {
-        fs::remove_dir_all(dir)?;
+        std::fs::remove_dir_all(dir)?;
     }
     Ok(())
 }

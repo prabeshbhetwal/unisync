@@ -32,6 +32,7 @@ use unisync_core::{
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncSession};
 use unisync_protocol::{HlcTimestamp, PasteRecord, PasteType, PlatformKind};
+use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, SetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -2259,12 +2260,13 @@ fn apply_prepared_write_now(
         if passive_remote.is_none() {
             lock_unpoisoned(&state.remote_revision).note_explicit_write();
         }
-        if let Some(sequence) = read_our_clipboard_sequence(hwnd, marker) {
+        let sequence = read_our_clipboard_sequence(hwnd, marker);
+        if let Some(sequence) = sequence {
             lock_unpoisoned(&state.revision_tracker).mark_self_write(sequence);
-            if passive_remote.is_some() {
-                lock_unpoisoned(&state.remote_revision)
-                    .note_remote_applied(record.updated_hlc, sequence);
-            }
+        }
+        if passive_remote.is_some() && record.otp_info.is_none() {
+            lock_unpoisoned(&state.remote_revision)
+                .note_remote_applied(record.updated_hlc, sequence);
         }
         if complete {
             state.engine.note_clipboard_materialized(record, plain_text_only);
@@ -2290,7 +2292,7 @@ fn apply_prepared_write_now(
 }
 
 fn read_our_clipboard_sequence(hwnd: HWND, marker: Uuid) -> Option<u32> {
-    open_clipboard_with_retry_budget(hwnd, Duration::from_millis(40)).ok()?;
+    open_clipboard_with_retry_budget(hwnd, Duration::from_millis(150)).ok()?;
     let _guard = ClipboardCloseGuard;
     let bytes = read_raw_format(formats().origin)?;
     bytes.starts_with(marker.as_bytes())
@@ -2592,7 +2594,6 @@ mod tests {
     use tempfile::tempdir;
     use unisync_core::EngineConfig;
     use unisync_protocol::{BlobRef, DeviceId, HlcTimestamp, PasteRepresentation};
-    use uuid::Uuid;
 
     fn make_test_state(engine: Arc<UniSyncEngine>, staging_root: PathBuf) -> SharedHookState {
         SharedHookState {

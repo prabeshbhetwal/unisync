@@ -175,8 +175,8 @@ impl WindowsRemoteRevisionState {
     }
 
     /// Records the HLC of a remote item that was successfully written to the OS clipboard.
-    pub fn note_remote_applied(&mut self, hlc: HlcTimestamp, seq: u32) {
-        self.last_passive_remote_seq = Some(seq);
+    pub fn note_remote_applied(&mut self, hlc: HlcTimestamp, seq: Option<u32>) {
+        self.last_passive_remote_seq = seq;
         if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
             self.last_applied_remote_hlc = Some(hlc);
         }
@@ -480,11 +480,11 @@ mod tests {
             .can_commit_remote_paste(51, 52, false, remote_t3)
             .is_err());
 
-        rev.note_remote_applied(HlcTimestamp::new(2_500, 0, dev(2)), 52);
+        rev.note_remote_applied(HlcTimestamp::new(2_500, 0, dev(2)), Some(52));
         assert!(rev
             .can_commit_remote_paste(51, 52, false, remote_t3)
             .is_ok());
-        rev.note_remote_applied(remote_t3, 53);
+        rev.note_remote_applied(remote_t3, None);
 
         let remote_t2_5 = HlcTimestamp::new(2_500, 0, dev(2));
         assert!(rev
@@ -510,7 +510,7 @@ mod tests {
         assert_eq!(revision.can_accept_remote_paste(51, Some(51), false, false, a), Ok(()));
         assert_eq!(revision.can_accept_remote_paste(51, Some(51), false, false, b), Ok(()));
         assert_eq!(revision.can_commit_remote_paste(51, 51, false, a), Ok(()));
-        revision.note_remote_applied(a, 52);
+        revision.note_remote_applied(a, Some(52));
         assert_eq!(revision.can_commit_remote_paste(51, 52, false, b), Ok(()));
         assert!(revision.can_commit_remote_paste(51, 53, false, b).is_err());
         revision.note_explicit_write();
