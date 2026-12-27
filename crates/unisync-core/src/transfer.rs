@@ -1728,7 +1728,7 @@ mod tests {
             peer_device_name: "Peer".into(),
             entries: vec![TransferFileEntry {
                 file_index: 0,
-                relative_path: "Photos/secret.bin".into(),
+                relative_path: "Photos/sub/secret.bin".into(),
                 size_bytes: 1024,
                 is_dir: false,
                 mime_type: None,
@@ -1753,7 +1753,11 @@ mod tests {
         let accepted = store
             .decide_incoming(in_id, Some(save_dir.clone()), None)
             .unwrap();
-        assert_eq!(accepted.entries[0].relative_path, "Photos (2)/secret.bin");
+        assert_eq!(
+            accepted.entries[0].relative_path,
+            "Photos (2)/sub/secret.bin"
+        );
+        assert!(save_dir.join("Photos (2)/sub").is_dir());
         assert_eq!(
             std::fs::read(save_dir.join("Photos/existing.txt"))
                 .unwrap()

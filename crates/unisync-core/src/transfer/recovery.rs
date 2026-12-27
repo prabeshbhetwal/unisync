@@ -6,6 +6,7 @@ fn reserve_incoming_folders(
     created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let mut reserved = HashMap::new();
+    let mut prepared = HashSet::new();
     let mut used: HashSet<_> = snapshot
         .entries
         .iter()
@@ -57,8 +58,16 @@ fn reserve_incoming_folders(
             Some(tail) => format!("{folder}/{tail}"),
             None => folder.clone(),
         };
-        if entry.is_dir {
-            let directory = checked_destination(root, &entry.relative_path)?;
+        let parent = if entry.is_dir {
+            Some(entry.relative_path.as_str())
+        } else {
+            entry
+                .relative_path
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+        };
+        if let Some(parent) = parent.filter(|parent| prepared.insert((*parent).to_owned())) {
+            let directory = checked_destination(root, parent)?;
             let pending: Vec<_> = directory
                 .ancestors()
                 .take_while(|path| path.starts_with(root) && !path.exists())
