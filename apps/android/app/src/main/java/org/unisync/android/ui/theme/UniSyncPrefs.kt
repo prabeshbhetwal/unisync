@@ -168,6 +168,13 @@ object UniSyncPrefs {
         prefs(context).edit().putString(KEY_RELAY_URL, url.trim()).apply()
     }
 
+    fun tileAdded(context: Context): Boolean = prefs(context).getBoolean(KEY_TILE_REQUESTED, false)
+
+    /** Set by the tile service, which is told when the tile is added or removed. */
+    fun setTileAdded(context: Context, added: Boolean) {
+        prefs(context).edit().putBoolean(KEY_TILE_REQUESTED, added).apply()
+    }
+
     fun relayActive(context: Context): Boolean =
         prefs(context).getBoolean(KEY_RELAY_ACTIVE, false) && relayUrl(context).isNotBlank()
 

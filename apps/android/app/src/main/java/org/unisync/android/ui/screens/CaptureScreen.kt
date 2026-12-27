@@ -91,7 +91,6 @@ private fun requestAddTile(context: Context, prefs: UniSyncPrefsState, actions: 
             }
         )
     } else {
-        prefs.updateTileRequested(true)
         actions.message("Swipe down twice, tap Edit and drag “Sync Clipboard” into your tiles")
     }
 }
@@ -112,7 +111,7 @@ fun CaptureScreen(
         if (prefs.shizukuCapture) UniSyncForegroundService.checkShizuku()
     }
     val layers: CaptureLayers = remember(tick, prefs.tileRequested, LocalWindowInfo.current.isWindowFocused) {
-        readCaptureLayers(context, prefs.tileRequested)
+        readCaptureLayers(context)
     }
     val coverage = layers.coverage()
     val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()

@@ -45,6 +45,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -547,10 +549,11 @@ private fun MainScaffold(
 
     val releasePrefs = remember(context) { UniSyncPrefs.prefs(context) }
     var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
+
     var dismissedVersion by remember {
         mutableStateOf(releasePrefs.getString("dismissedUpdateVersion", null))
     }
-    var lastCheck by remember { mutableLongStateOf(0L) }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (UniSyncForegroundService.resumeIfAllowed(context)) {
             scope.launch(Dispatchers.IO) {
@@ -559,12 +562,15 @@ private fun MainScaffold(
                 }
             }
         }
+        // Kept in preferences so rotation or relaunch doesn't check again on the same day.
         val now = System.currentTimeMillis()
-        if (now - lastCheck >= 86_400_000L) {
-            lastCheck = now
+        if (now - releasePrefs.getLong("lastUpdateCheckMs", 0L) !in 0 until 86_400_000L) {
+            releasePrefs.edit().putLong("lastUpdateCheckMs", now).apply()
             scope.launch {
                 val info = withContext(Dispatchers.IO) { UniSyncBridge.checkForUpdates().getOrNull() }
                 if (info != null) updateInfo = info
+                // Look again next time if the check failed or there is an update still to offer.
+                if (info == null || info.updateAvailable) releasePrefs.edit().remove("lastUpdateCheckMs").apply()
             }
         }
     }
@@ -589,14 +595,20 @@ private fun MainScaffold(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Runs only while the app is on screen.
     // Gentle periodic presence refresh via shared debounced UniSyncBridge status flow.
     LaunchedEffect(Unit) {
-        UniSyncBridge.refreshStatus(force = true)
-        while (true) {
-            delay(5_000)
-            UniSyncBridge.refreshStatus(force = true)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                UniSyncBridge.refreshStatus(force = true)
+                delay(5_000)
+            }
         }
     }
+
+    LaunchedEffect(actions) { PendingDeletes.failures.collect { actions.message(it) } }
 
     // Remote arrival Snackbars (DESIGN.md §8.6): coalesce rapid bursts and offer one-tap Copy.
     LaunchedEffect(prefs.remoteArrivals, summary.space) {
@@ -622,7 +634,8 @@ private fun MainScaffold(
                 } else {
                     "↓ ${snapshot.size} items from $device"
                 }
-                snackbar.currentSnackbarData?.dismiss()
+                // An Undo offer stays until it times out; the arrival is shown after it.
+                snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel != "Undo" }?.dismiss()
                 val res = snackbar.showSnackbar(
                     message = message,
                     actionLabel = "Copy",

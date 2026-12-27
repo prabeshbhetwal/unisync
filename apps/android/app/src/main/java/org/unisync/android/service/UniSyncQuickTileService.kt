@@ -29,8 +29,20 @@ internal fun quickTileCaptureIntent(context: Context): Intent =
  */
 class UniSyncQuickTileService : TileService() {
 
+    override fun onTileAdded() {
+        super.onTileAdded()
+        UniSyncPrefs.setTileAdded(this, true)
+    }
+
+    override fun onTileRemoved() {
+        super.onTileRemoved()
+        UniSyncPrefs.setTileAdded(this, false)
+    }
+
     override fun onStartListening() {
         super.onStartListening()
+        // Android only calls this for a tile that is in Quick Settings.
+        UniSyncPrefs.setTileAdded(this, true)
         refreshTileState()
     }
 

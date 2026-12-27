@@ -33,27 +33,36 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
                 val copy = action == ACTION_COPY_OTP
                 val burn = !copy || UniSyncPrefs.otpBurnAfterPaste(appContext)
                 // An immutable notification can outlive a Space, the clip or the engine.
-                val item = UniSyncBridge.listActiveOtps().firstOrNull { it.id == itemId } ?: return@launch
-                if (!UniSyncBridge.visibleInWorkspace(itemId)) return@launch
-                if (copy && !withContext(Dispatchers.Main) { copyCode(appContext, item) }) return@launch
+                val codes = runCatching { UniSyncBridge.listActiveOtps() }.getOrNull()
+                val item = codes?.firstOrNull { it.id == itemId }
+                if (codes == null) return@launch say(appContext, "Couldn’t read this code. Open UniSync to try again.")
+                if (item == null) return@launch say(appContext, "This code has expired")
+                if (!runCatching { UniSyncBridge.visibleInWorkspace(itemId) }.getOrDefault(false)) {
+                    return@launch say(appContext, "This code isn’t available in the current Space")
+                }
+                if (copy && !withContext(Dispatchers.Main) { copyCode(appContext, item) }) {
+                    return@launch say(appContext, "This code has expired")
+                }
                 val success = runCatching {
                     UniSyncBridge.consumeOtp(itemId, burn = burn).optBoolean("ok")
                 }.getOrDefault(false)
-                withContext(Dispatchers.Main) {
-                    val text = when {
-                        !success && !copy -> "Couldn’t burn this code"
-                        !success && burn -> "Code copied but could not be burned"
-                        !copy -> "Verification code burned"
-                        burn -> "Code copied & burned"
-                        else -> "Verification code copied"
-                    }
-                    Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
+                val text = when {
+                    !success && !copy -> "Couldn’t burn this code"
+                    !success && burn -> "Code copied but could not be burned"
+                    !copy -> "Verification code burned"
+                    burn -> "Code copied & burned"
+                    else -> "Verification code copied"
                 }
+                say(appContext, text)
             } finally {
                 OtpNotificationManager.cancel(appContext, itemId, notifId)
                 pending?.finish()
             }
         }
+    }
+
+    private suspend fun say(context: Context, text: String) = withContext(Dispatchers.Main) {
+        Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
     }
 
     companion object {

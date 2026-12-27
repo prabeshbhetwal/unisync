@@ -2061,7 +2061,7 @@ internal class QuickShelfController(
         val willBeWorkSafe = workSafe ?: currentSpaces.workSafe
         val willBeEnabled = enabled ?: currentSpaces.enabled
         if (willBeEnabled && willBeWorkSafe && activeScope != null && activeScope != ShelfSpaceScope.WORK) {
-            onFeedback("Work Safe is ON · Unlock to view Personal Space", true)
+            onFeedback("Work Safe is on. Turn it off to view Personal Space.", true)
             return null
         }
         if (changingSpace) return null
@@ -2098,7 +2098,7 @@ internal class QuickShelfController(
         val spaces = _uiState.value.spaces
         if (!spaces.enabled) return null
         if (spaces.workSafe) {
-            onFeedback("Work Safe is ON · Personal Space locked", true)
+            onFeedback("Work Safe is on. Personal clips are hidden.", true)
             return null
         }
         val order = listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH)
@@ -2366,7 +2366,7 @@ internal fun QuickShelfContent(
         if (mode == ShelfCopyMode.DEFAULT && clip.pasteItem.isAttachment) {
             if (ui.spaces.enabled && ui.spaces.workSafe && clip.spaceId != ShelfSpaceId.WORK) {
                 actions.rejectFeedback()
-                actions.message("Work Safe is ON · Personal Space locked")
+                actions.message("Work Safe is on. Personal clips are hidden.")
                 return
             }
             actions.copy(clip.pasteItem)
@@ -3241,7 +3241,7 @@ private fun SpacesScopeBanner(
                     onClick = { onToggleWorkSafe(false) },
                     modifier = Modifier.heightIn(min = 40.dp)
                 ) {
-                    Text("Unlock", color = c.e2ee.attention.fg)
+                    Text("Show personal clips", color = c.e2ee.attention.fg)
                 }
             }
         }

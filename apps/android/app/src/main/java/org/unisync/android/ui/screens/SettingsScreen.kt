@@ -75,6 +75,8 @@ import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.UpdateDownload
+import androidx.compose.runtime.DisposableEffect
 import org.unisync.android.ui.state.clearRelay
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.openUrl
@@ -133,7 +135,7 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableLongStateOf(0L) }
     val updateInfo = initialUpdate
     var checkingUpdate by remember { mutableStateOf(false) }
-    var installingUpdate by remember { mutableStateOf(false) }
+    val installingUpdate = UpdateDownload.running
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingInstallVersion by rememberSaveable { mutableStateOf<String?>(null) }
     var editingDeviceName by remember { mutableStateOf(false) }
@@ -213,6 +215,22 @@ fun SettingsScreen(
             pendingInstallApkPath = null
             pendingInstallVersion = null
         }
+    }
+
+    DisposableEffect(Unit) {
+        UpdateDownload.settingsVisible = true
+        onDispose { UpdateDownload.settingsVisible = false }
+    }
+    LaunchedEffect(UpdateDownload.ready) {
+        val ready = UpdateDownload.ready ?: return@LaunchedEffect
+        UpdateDownload.ready = null
+        installVerifiedApkOrRequestPermission(ready.apk, ready.version)
+    }
+    LaunchedEffect(UpdateDownload.error) {
+        val error = UpdateDownload.error ?: return@LaunchedEffect
+        UpdateDownload.error = null
+        actions.rejectFeedback()
+        actions.message(error)
     }
 
     LaunchedEffect(Unit) {
@@ -631,31 +649,7 @@ fun SettingsScreen(
                                     ) {
                                         installVerifiedApkOrRequestPermission(File(cachedPath), info.latestVersion)
                                     } else {
-                                        installingUpdate = true
-                                        scope.launch(Dispatchers.IO) {
-                                            val updateDir = File(context.cacheDir, "updates").apply { mkdirs() }
-                                            val res = runCatching {
-                                                UniSyncBridge.downloadVerifiedUpdate(updateDir.absolutePath)
-                                            }.getOrNull()
-                                            withContext(Dispatchers.Main) {
-                                                installingUpdate = false
-                                                if (res?.optBoolean("ok", false) == true) {
-                                                    val apkPath = UniSyncBridge.parseVerifiedUpdatePath(res)
-                                                    if (!apkPath.isNullOrBlank()) {
-                                                        installVerifiedApkOrRequestPermission(File(apkPath), info.latestVersion)
-                                                    } else {
-                                                        actions.rejectFeedback()
-                                                        actions.message("Couldn't locate verified update package. Please try again.")
-                                                    }
-                                                } else {
-                                                    actions.rejectFeedback()
-                                                    actions.message(
-                                                        res?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
-                                                            ?: "Update verification failed"
-                                                    )
-                                                }
-                                            }
-                                        }
+                                        UpdateDownload.start(context, info.latestVersion)
                                     }
                                 },
                                 enabled = !installingUpdate,

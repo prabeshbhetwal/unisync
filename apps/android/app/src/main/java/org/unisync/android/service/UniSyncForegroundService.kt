@@ -197,6 +197,8 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    private val networkChanges = NetworkChanges()
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             refreshWifiState()
@@ -207,11 +209,15 @@ class UniSyncForegroundService : Service() {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             isOnWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
             updateMulticastLock()
+            val transports = TRANSPORTS.filter { networkCapabilities.hasTransport(it) }.toSet()
+            val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!networkChanges.matters(network, transports, validated)) return
             powerLocks?.pulseSyncBurst(scope)
             scheduleConnectivityRefresh()
         }
 
         override fun onLost(network: Network) {
+            networkChanges.lost(network)
             refreshWifiState()
             scheduleConnectivityRefresh()
         }
@@ -882,6 +888,12 @@ class UniSyncForegroundService : Service() {
     }
 
     companion object {
+        private val TRANSPORTS = intArrayOf(
+            NetworkCapabilities.TRANSPORT_WIFI,
+            NetworkCapabilities.TRANSPORT_CELLULAR,
+            NetworkCapabilities.TRANSPORT_ETHERNET,
+            NetworkCapabilities.TRANSPORT_VPN
+        )
         const val ACTION_STOP = "org.unisync.android.action.STOP_SERVICE"
         const val EXTRA_OPEN_TAB = "org.unisync.android.extra.OPEN_TAB"
         const val TAB_SEND = "send"

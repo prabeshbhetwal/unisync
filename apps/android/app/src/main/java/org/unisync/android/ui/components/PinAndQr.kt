@@ -102,6 +102,7 @@ private fun PinBox(
 /** Read-only 6-digit PIN display (acceptor side): wider 12 dp gap after digit 3. */
 @Composable
 fun PinDisplay(pin: String, modifier: Modifier = Modifier) {
+    SecureWindow()
     val digits = pin.filter { it.isDigit() }.take(PIN_LENGTH)
     Row(
         modifier = modifier
@@ -186,6 +187,7 @@ private fun encodeQr(text: String): BitMatrix? = runCatching {
  */
 @Composable
 fun QrCodeCard(content: String, modifier: Modifier = Modifier, size: Dp = 240.dp) {
+    SecureWindow()
     val context = LocalContext.current
     DisposableEffect(Unit) {
         val window = context.findActivity()?.window

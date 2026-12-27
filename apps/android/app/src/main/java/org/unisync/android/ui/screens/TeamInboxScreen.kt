@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import org.unisync.android.ui.components.SecureWindow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -502,6 +503,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         }
     }
 
+    if (inspected != null || detail != null) SecureWindow()
     detail?.let { shown ->
         val delivery = shown.delivery
         val item = shown.item

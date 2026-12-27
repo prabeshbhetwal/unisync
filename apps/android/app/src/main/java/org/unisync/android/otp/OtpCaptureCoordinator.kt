@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.nativebridge.OtpCaptureRequest
 import org.unisync.android.nativebridge.OtpChannel
 import org.unisync.android.nativebridge.OtpConfig
@@ -26,6 +27,7 @@ import java.security.SecureRandom
  */
 object OtpCaptureCoordinator {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val BROADCAST_LIMIT_MS = 9_000L
     private val random = SecureRandom()
 
     private val _redactionDetected = MutableStateFlow(false)
@@ -66,6 +68,26 @@ object OtpCaptureCoordinator {
         }
 
         scope.launch { capture(appContext, request) }
+    }
+
+    /** Android allows a broadcast about ten seconds. Work still running after that carries on. */
+    internal fun submitFromBroadcast(context: Context, requests: List<OtpCaptureRequest>, finish: () -> Unit) {
+        val appContext = context.applicationContext
+        captureDispatcherForTesting?.let { sink ->
+            requests.forEach(sink)
+            finish()
+            return
+        }
+        scope.launch {
+            val work = scope.launch {
+                requests.forEach { capture(appContext, it, announceBlockedStart = true) }
+            }
+            try {
+                withTimeoutOrNull(BROADCAST_LIMIT_MS) { work.join() }
+            } finally {
+                finish()
+            }
+        }
     }
 
     /**

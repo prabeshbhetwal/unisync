@@ -40,7 +40,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.remember
@@ -484,6 +486,9 @@ fun ClipDetailSheet(
             onDismiss()
         },
         sheetState = sheetState,
+        properties = ModalBottomSheetProperties(
+            securePolicy = if (item.isOtp) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+        ),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = c.surface.base,
         contentColor = c.text.primary,

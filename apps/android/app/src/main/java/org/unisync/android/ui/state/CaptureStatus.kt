@@ -2,6 +2,7 @@ package org.unisync.android.ui.state
 
 import android.content.ComponentName
 import android.content.Context
+import org.unisync.android.ui.theme.UniSyncPrefs
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import org.unisync.android.ime.UniSyncImeService
@@ -49,7 +50,7 @@ internal fun isUniSyncKeyboardDefault(context: Context): Boolean = runCatching {
     ComponentName.unflattenFromString(current) == keyboardComponent(context)
 }.getOrDefault(false)
 
-fun readCaptureLayers(context: Context, tileRequested: Boolean): CaptureLayers =
+fun readCaptureLayers(context: Context, tileRequested: Boolean = UniSyncPrefs.tileAdded(context)): CaptureLayers =
     CaptureLayers(
         tileAdded = tileRequested,
         imeEnabled = isImeEnabled(context),
