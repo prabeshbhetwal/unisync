@@ -675,7 +675,7 @@ export function RemotePhoneControlsCard({
       </div>
 
       {actionError && (
-        <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 11 }}>
+        <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 12 }}>
           {actionError}
         </small>
       )}
@@ -751,12 +751,12 @@ export function RemotePhoneControlsCard({
         >
           <SmartphoneIcon size={16} color="var(--ink-3)" />
           <div>
-            <div style={{ fontSize: 11.5, fontWeight: 590, color: "var(--ink-1)" }}>
+            <div style={{ fontSize: 12, fontWeight: 590, color: "var(--ink-1)" }}>
               {isStale
                 ? "Last verified: no paired personal phones (unverified)"
                 : "No paired personal phones yet"}
             </div>
-            <div style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+            <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
               {isStale
                 ? "Refresh failed — retry to confirm whether any personal phones are paired or authorized."
                 : "Pair your iOS or Android phone in Personal Circle Devices above to optionally grant scoped remote controls."}
@@ -816,7 +816,7 @@ export function RemotePhoneControlsCard({
                         </strong>
                         <span className="kbd">{formatMobilePlatformLabel(peer.platform)}</span>
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                      <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {statusText}
                       </div>
                     </div>
@@ -901,7 +901,7 @@ export function RemotePhoneControlsCard({
           {orphanedGrants.length > 0 && (
             <div className="remote-orphan-section" data-testid="remote-orphaned-grants">
               <div className="ws-section-head">
-                <strong style={{ fontSize: 11.5 }}>
+                <strong style={{ fontSize: 12 }}>
                   Other active grants ({orphanedGrants.length})
                 </strong>
                 <span className="ws-section-meta">
@@ -924,7 +924,7 @@ export function RemotePhoneControlsCard({
                         <strong style={{ fontSize: 12 }} className="trunc">
                           {displayLabel}
                         </strong>
-                        <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                        <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {grant.controller_device_id}
                         </div>
                       </div>

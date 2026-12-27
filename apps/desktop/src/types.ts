@@ -439,6 +439,8 @@ export interface TeamDispatchStudioProps {
   open: boolean;
   onClose: () => void;
   stagedItemIds: string[];
+  /** The person already chosen when the sender opens, if any. */
+  initialRecipientId?: string | null;
   items: PasteItemDto[];
   circles: TeamCircleDto[];
   activeCircleId: string | null;

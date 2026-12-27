@@ -39,6 +39,7 @@ let root: Root;
 let initialHidden: boolean | Promise<boolean>;
 let rejectReveal: boolean;
 let interruptApproval: boolean;
+let rejected: Record<string, string> = {};
 const calls: string[] = [];
 const callsWithArgs: { command: string; args: unknown }[] = [];
 const responses: unknown[] = [];
@@ -70,6 +71,7 @@ beforeEach(async () => {
       await emit("unisync://teams-changed");
       throw new Error("Guest disconnected");
     }
+    if (cmd in rejected) throw new Error(rejected[cmd]);
     if (cmd === "get_content_hidden") return initialHidden;
     if (cmd === "set_content_hidden") {
       if (rejectReveal && !args?.hidden) throw new Error("Reveal failed");
@@ -188,9 +190,9 @@ test("Work Safe invokes its own command and locks the Personal scope", async () 
     await mount(<App />);
     await clickButton("Work Safe");
     expect(callsWithArgs).toContainEqual({ command: "set_work_safe", args: { enabled: true } });
-    expect(document.body.textContent).toContain("Work Safe ON");
+    expect(document.body.textContent).toContain("Work Safe on");
     await clickButton("Personal");
-    expect(document.body.textContent).toContain("Personal Space is locked by Work Safe");
+    expect(document.body.textContent).toContain("Personal clips are hidden");
   } finally {
     replies.get_spaces_state = previous;
     delete replies.set_work_safe;
@@ -320,7 +322,7 @@ for (const role of ["host", "co_host", "member"]) {
     ] }];
     try {
       await mount(<App />);
-      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label^="Teams"]')!.click());
       await clickButton("People (3)");
       const counts = [...document.querySelectorAll(".inbox-bundle")].map(s =>
         [...s.querySelectorAll("button")].filter(b => b.textContent === "Remove device").length);
@@ -367,8 +369,8 @@ test("onboarding asks for a Team without calling personal pairing or syncing his
   replies.get_discovered_peers = [{ device_id: "mac", device_name: "Nearby Mac", platform: "macOS" }];
   try {
     await mount(<App />);
-    expect(document.body.textContent).toContain("Sync my devices");
-    await clickButton("Join or create a team");
+    await clickButton("Set up my devices");
+    await clickButton("Sharing with someone else? Use Teams");
     await clickButton("Ask to join");
     expect(calls).toContain("ask_to_join_team");
     expect(calls).not.toContain("request_nearby_pairing");
@@ -377,6 +379,94 @@ test("onboarding asks for a Team without calling personal pairing or syncing his
   } finally {
     replies.get_status = status;
     delete replies.get_discovered_peers;
+  }
+});
+
+async function type(selector: string, value: string) {
+  const input = document.querySelector<HTMLInputElement>(selector)!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  return input;
+}
+
+test("setup shows a failed PIN, and finishes only from the device step with what was chosen", async () => {
+  replies.get_status = { ...status, setup_completed: false };
+  rejected = { pair_with_pin: "Invalid PIN", complete_setup: "Database is locked" };
+  try {
+    await mount(<App />);
+    await clickButton("Set up my devices");
+    await clickButton("Can't find it? Use a PIN");
+    await type('.setup-pin input:not([inputmode="numeric"])', "192.0.2.10:4242");
+    await type('.setup-pin input[inputmode="numeric"]', "123456");
+    await act(async () => document.querySelector<HTMLButtonElement>('.setup-pin button[type="submit"]')!.click());
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("That PIN didn't work");
+    await clickButton("Back");
+    await clickButton("Just this device");
+    expect(calls).not.toContain("complete_setup");
+    await act(async () => document.querySelector<HTMLButtonElement>('form button[type="submit"]')!.click());
+    expect(callsWithArgs.find(call => call.command === "complete_setup")?.args).toMatchObject({ deviceName: "Test" });
+    expect(document.querySelector('.toast-host [role="alert"]')?.textContent).toContain("Couldn't finish setup");
+  } finally {
+    replies.get_status = status;
+    rejected = {};
+  }
+});
+
+test("Enter in search copies the first result, and Backspace never removes a clip", async () => {
+  replies.paste_item = clip;
+  await mount(<App />);
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
+  search.focus();
+  const press = (key: string, ctrlKey = false) => act(async () => {
+    search.dispatchEvent(new win.KeyboardEvent("keydown", { key, ctrlKey, bubbles: true, cancelable: true }) as unknown as Event);
+  });
+  await press("Backspace", true);
+  await press("Delete");
+  expect(document.getElementById("clip-sample")).not.toBeNull();
+  await press("Enter");
+  expect(callsWithArgs.find(call => call.command === "paste_item")?.args).toMatchObject({ itemId: "sample" });
+  delete replies.paste_item;
+});
+
+test("Delete leaves the clip alone while a toolbar button has focus", async () => {
+  await mount(<App />);
+  const button = document.querySelector<HTMLButtonElement>(".fchip")!;
+  button.focus();
+  await act(async () => {
+    button.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }) as unknown as Event);
+  });
+  expect(document.getElementById("clip-sample")).not.toBeNull();
+});
+
+test("a paused capture is shown in the main window and can be resumed there", async () => {
+  replies.get_status = { ...status, capture_enabled: false };
+  try {
+    await mount(<App />);
+    expect(document.querySelector("footer")?.textContent).toContain("Capture paused");
+    await clickButton("Resume");
+    expect(callsWithArgs).toContainEqual({ command: "set_capture_enabled", args: { enabled: true } });
+  } finally {
+    replies.get_status = status;
+  }
+});
+
+test("a verification code stays hidden in the list and heading until it is asked for", async () => {
+  const previous = replies.search_items_page;
+  const code = {
+    ...clip, id: "code", preview_text: "Your code is 392674", expires_at_ms: Date.now() + 60_000,
+    otp_info: { service_name: "Sample Bank", code: "392674", normalized_code: "392674", channel: "Sms", confidence: 1 },
+  };
+  replies.search_items_page = { items: [code], next_cursor: null, has_more: false, total_count: 1 };
+  replies.get_otp_config = { ...DEFAULT_OTP_CONFIG, mask_by_default: true };
+  try {
+    await mount(<App />);
+    expect(document.getElementById("clip-code")?.textContent).toContain("Sample Bank");
+    expect(document.body.textContent?.replace(/\s/g, "")).not.toContain("392674");
+  } finally {
+    replies.search_items_page = previous;
+    replies.get_otp_config = DEFAULT_OTP_CONFIG;
   }
 });
 
@@ -417,7 +507,7 @@ test("Teams includes empty circles, their people and devices, and only their own
   }] };
   try {
     await mount(<App />);
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label^="Teams"]')!.click());
     await clickButton("People (1)");
     expect(document.body.textContent).toContain("Ana’s phone");
     expect(document.body.textContent).not.toContain("Bill’s phone");
@@ -581,7 +671,7 @@ test("private incoming items require confirmation, and remain hidden until revea
   }];
   try {
     await mount(<App />);
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Teams"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label^="Teams"]')!.click());
     await clickButton("Accept into inbox");
     expect(responses).toEqual([]);
     await clickButton("Confirm receipt");

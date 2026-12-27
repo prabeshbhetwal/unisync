@@ -105,7 +105,7 @@ export function PasteStackHudPill({
       {justCompleted && stack.items.length === 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           <CheckDoubleIcon active size={13} color="var(--sig-em)" />
-          <span className="mono trunc" style={{ fontSize: 10.5, fontWeight: 620, color: "var(--sig-em)" }}>
+          <span className="mono trunc" style={{ fontSize: 12, fontWeight: 620, color: "var(--sig-em)" }}>
             Queue complete · Auto-disarmed
           </span>
         </div>
@@ -114,7 +114,7 @@ export function PasteStackHudPill({
           <button
             type="button"
             className="btn xs accent mono"
-            style={{ height: 22, padding: "0 6px", fontSize: 9.5 }}
+            style={{ height: 22, padding: "0 6px", fontSize: 12 }}
             title="Switch between FIFO and LIFO order"
             onClick={onToggleMode}
           >
@@ -124,7 +124,7 @@ export function PasteStackHudPill({
           </button>
 
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div className="mono trunc" style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-1)" }}>
+            <div className="mono trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
               {nextItem
                 ? `[1/${stack.items.length}] ${nextItem.preview_text.replace(/\s+/g, " ").trim()}`
                 : `${modeLabel} Armed · Copy to queue`}
@@ -281,7 +281,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
           style={{
             width: 26,
             height: 26,
-            fontSize: 10,
+            fontSize: 12,
             background: "var(--sig-cyan-sub)",
             color: "var(--sig-cyan)",
             border: "1px solid var(--sig-cyan-bdr)",
@@ -293,7 +293,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
           <div className="trunc" style={{ fontSize: 12, fontWeight: 620, color: "var(--ink-1)" }}>
             {offer.sender_display_name} · {offer.sender_device_name}
           </div>
-          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-2)" }}>
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
             {offer.items.length} item{offer.items.length === 1 ? "" : "s"} · {formatBytes(offer.total_bytes)}
             {offer.note ? ` · "${offer.note}"` : ""}
           </div>
@@ -313,7 +313,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
             gap: 8,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, color: "var(--sig-amber)", fontSize: 10.5 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, color: "var(--sig-amber)", fontSize: 12 }}>
             <ShieldWarningIcon active size={14} color="var(--sig-amber)" />
             <span className="trunc">Sensitive item flagged — previews blurred</span>
           </div>
@@ -351,7 +351,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
                   <span
                     className="mono"
                     style={{
-                      fontSize: 9,
+                      fontSize: 12,
                       color:
                         it.primary_type === "File"
                           ? "var(--sig-rose)"
@@ -393,11 +393,11 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
                   <span className={`row-chk${checked ? " on" : ""}`} style={{ width: 14, height: 14 }}>
                     {checked && <CheckIcon size={9} />}
                   </span>
-                  <span className="trunc" style={{ fontSize: 10.5, fontWeight: 560, color: "var(--ink-1)" }}>
+                  <span className="trunc" style={{ fontSize: 12, fontWeight: 560, color: "var(--ink-1)" }}>
                     {title}
                   </span>
                 </div>
-                <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)", flexShrink: 0 }}>
+                <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)", flexShrink: 0 }}>
                   {formatBytes(it.total_size_bytes)}
                 </span>
               </div>
@@ -449,7 +449,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
           display: "flex",
           alignItems: "center",
           gap: 6,
-          fontSize: 10,
+          fontSize: 12,
           color: "var(--ink-3)",
           cursor: "pointer",
         }}

@@ -23,7 +23,6 @@ import {
   type EditableTargetLike,
   type FocusedClipTargetLike,
 } from "../src/clip-context-menu";
-import { redactToastForPrivacyVeil } from "../src/App";
 import { ClipContextMenu } from "../src/ClipContextMenu";
 import {
   PENDING_UNDO_MS,
@@ -2002,46 +2001,6 @@ describe("Shared Pending Removal Safeguard, Privacy Redaction, Team Copy & Focus
 
     main.dispose();
     overlay.dispose();
-  });
-
-  test("Defect #4 Path 1: redactToastForPrivacyVeil strips path details, actions, and arrival titles while veiled and preserves them when unveiled", () => {
-    const downloadToast = {
-      title: "Saved to Downloads",
-      detail: "/Users/alice/Downloads/board-compensation-2026.pdf",
-      actionLabel: "Reveal in Finder",
-    };
-
-    const unveiledDownload = redactToastForPrivacyVeil(downloadToast, false);
-    expect(unveiledDownload).toEqual({
-      title: "Saved to Downloads",
-      detail: "/Users/alice/Downloads/board-compensation-2026.pdf",
-      showAction: true,
-    });
-
-    const veiledDownload = redactToastForPrivacyVeil(downloadToast, true);
-    expect(veiledDownload).toEqual({
-      title: "Saved to Downloads",
-      detail: undefined,
-      showAction: false,
-    });
-
-    const arrivalToast = {
-      title: "Copied secret token from Studio Mac",
-      detail: "sk_live_secret_value",
-      actionLabel: "Inspect",
-      arrival: { id: "clip-arrived-1" },
-    };
-
-    const unveiledArrival = redactToastForPrivacyVeil(arrivalToast, false);
-    expect(unveiledArrival.title).toBe("Copied secret token from Studio Mac");
-    expect(unveiledArrival.detail).toBe("sk_live_secret_value");
-    expect(unveiledArrival.showAction).toBe(true);
-
-    const veiledArrival = redactToastForPrivacyVeil(arrivalToast, true);
-    expect(veiledArrival.title).toBe("Clip synced (hidden by Privacy Veil)");
-    expect(veiledArrival.detail).toBeUndefined();
-    expect(veiledArrival.showAction).toBe(false);
-    expect(veiledArrival.title).not.toContain("secret");
   });
 
   // The mounted privacy-windows suite exercises cache refresh with content hidden.

@@ -529,7 +529,7 @@ export function OtpSettingsSection({
             {notifLabel}
           </span>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
           {captureStatus?.notification_detail ||
             "Watches incoming SMS and email OTP alerts locally without storing raw message bodies."}
         </small>
@@ -570,7 +570,7 @@ export function OtpSettingsSection({
               : "Not set up"}
           </span>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
           Registers <code className="mono">org.unisync.host</code> so the UniSync Chrome, Edge, Brave, and Firefox extension autofills active OTPs directly from this desktop app.
         </small>
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -591,7 +591,7 @@ export function OtpSettingsSection({
             {registeringHost ? "Registering…" : "Register Host"}
           </button>
         </div>
-        {nativeHostHint && <small style={{ color: "var(--ink-3)", fontSize: 10.5 }} role="status">{nativeHostHint}</small>}
+        {nativeHostHint && <small style={{ color: "var(--ink-3)", fontSize: 12 }} role="status">{nativeHostHint}</small>}
       </div>
 
       {/* Custom Regex Rules & Suppressed Senders */}
@@ -599,7 +599,7 @@ export function OtpSettingsSection({
         <div className="setting-row">
           <strong>Custom OTP extraction rules ({config.custom_rules.length})</strong>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
           Add custom regex rules with a capture group for regional banks or enterprise SSO formats.
         </small>
         {config.custom_rules.length > 0 && (
@@ -617,12 +617,12 @@ export function OtpSettingsSection({
                 />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <strong style={{ fontSize: 11.5 }}>{rule.name}</strong>
+                    <strong style={{ fontSize: 12 }}>{rule.name}</strong>
                     {rule.service_hint && (
                       <span className="kbd">{rule.service_hint}</span>
                     )}
                   </div>
-                  <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }} title={rule.pattern}>
+                  <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }} title={rule.pattern}>
                     {rule.pattern}
                   </div>
                 </div>
@@ -647,7 +647,7 @@ export function OtpSettingsSection({
           }}
         >
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Rule name</span>
               <input
                 style={{ width: "100%" }}
@@ -656,7 +656,7 @@ export function OtpSettingsSection({
                 placeholder="e.g. Regional Bank"
               />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Service hint (optional)</span>
               <input
                 style={{ width: "100%" }}
@@ -696,7 +696,7 @@ export function OtpSettingsSection({
 
         {(config.suppressed_senders.length > 0 || config.suppressed_apps.length > 0) && (
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
-            <strong style={{ fontSize: 11 }}>Suppressed senders &amp; apps</strong>
+            <strong style={{ fontSize: 12 }}>Suppressed senders &amp; apps</strong>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
               {config.suppressed_senders.map(sender => (
                 <button
@@ -743,7 +743,7 @@ export function OtpSettingsSection({
             {captureStatus?.imap_running ? "Watching" : imapEnabled ? "Configured" : "Off"}
           </span>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
           Connects directly over TLS using read-only <code className="mono">BODY.PEEK</code> — unread flags are never touched, zero email bodies are stored or synced, and credentials stay sealed in your OS credential vault.
         </small>
 
@@ -755,7 +755,7 @@ export function OtpSettingsSection({
           }}
         >
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>IMAP Host</span>
               <input
                 style={{ width: "100%" }}
@@ -764,7 +764,7 @@ export function OtpSettingsSection({
                 placeholder="imap.gmail.com"
               />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Port</span>
               <input
                 className="mono" style={{ flex: 1, minWidth: 0 }}
@@ -777,7 +777,7 @@ export function OtpSettingsSection({
             </label>
           </div>
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Email / Username</span>
               <input
                 style={{ width: "100%" }}
@@ -786,7 +786,7 @@ export function OtpSettingsSection({
                 placeholder="you@example.com"
               />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 App Password
                 {imapHasSavedPassword && (
@@ -811,7 +811,7 @@ export function OtpSettingsSection({
             </label>
           </div>
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Mailbox</span>
               <input
                 style={{ width: "100%" }}

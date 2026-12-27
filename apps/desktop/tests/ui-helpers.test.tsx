@@ -1,0 +1,244 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { Window } from "happy-dom";
+import { act, useRef } from "react";
+import type { Root } from "react-dom/client";
+import { chipsForWidth } from "../src/chip-room";
+import { createCoalescer } from "../src/coalesce";
+import { useDialog } from "../src/dialog";
+import { describeError, isFailureTitle } from "../src/errors";
+import { isRunnableName, opensAsProgram } from "../src/file-safety";
+import { resolveActiveId } from "../src/history";
+import { useOtpMasking, type OtpMasking } from "../src/otp-mask";
+import { describeOtherDevices } from "../src/presence";
+import { clampPreview } from "../src/preview-text";
+import { formatShortcut, isPrimaryModifier } from "../src/shortcuts";
+import { DEFAULT_OTP_CONFIG } from "../src/smart";
+import { moveClips } from "../src/space-moves";
+import { ToastHost, trimToasts, useToasts, type Notify, type Toast } from "../src/toasts";
+import type { PasteItemDto, PeerDto } from "../src/types";
+import { rowOffsets, visibleRange, type VirtualEntry } from "../src/useVirtualRows";
+
+describe("shortcuts", () => {
+  test("a binding is written the way each system writes it", () => {
+    expect(formatShortcut("Alt+Shift+V", "mac")).toBe("⌥⇧V");
+    expect(formatShortcut("Command+Shift+V", "mac")).toBe("⇧⌘V");
+    expect(formatShortcut("Shift+Ctrl+V", "windows")).toBe("Ctrl+Shift+V");
+    expect(formatShortcut("Super+Shift+V", "linux")).toBe("Super+Shift+V");
+    expect(formatShortcut("Mod+K", "mac")).toBe("⌘K");
+    expect(formatShortcut("Mod+K", "windows")).toBe("Ctrl+K");
+    expect(formatShortcut(null, "windows")).toBe("");
+  });
+
+  test("macOS keeps Ctrl+K for editing text and uses Command for the app", () => {
+    expect(isPrimaryModifier({ ctrlKey: true, metaKey: false }, "mac")).toBe(false);
+    expect(isPrimaryModifier({ ctrlKey: false, metaKey: true }, "mac")).toBe(true);
+    expect(isPrimaryModifier({ ctrlKey: true, metaKey: false }, "windows")).toBe(true);
+  });
+});
+
+test("a steady stream of events cannot postpone a refresh for ever", async () => {
+  let runs = 0;
+  const refresh = createCoalescer(() => { runs += 1; }, { waitMs: 40, maxWaitMs: 100 });
+  const stream = setInterval(refresh.schedule, 10);
+  await Bun.sleep(400);
+  clearInterval(stream);
+  refresh.cancel();
+  expect(runs).toBeGreaterThanOrEqual(1);
+  expect(runs).toBeLessThan(10);
+});
+
+describe("long lists", () => {
+  const entries: VirtualEntry[] = Array.from({ length: 5000 }, (_, index) => ({ key: `k${index}`, kind: index % 100 ? "row" : "header" }));
+  const offsets = rowOffsets(entries, { header: 28, row: 48 });
+
+  test("only the rows near the viewport are drawn, however long the list is", () => {
+    const [start, end] = visibleRange(offsets, 100_000, 600, 480);
+    expect(end - start).toBeLessThan(40);
+    expect(offsets[start]).toBeLessThanOrEqual(100_000 - 480);
+    expect(offsets[end]).toBeGreaterThanOrEqual(100_000 + 600 + 480);
+  });
+
+  test("the last row is reached at the end and an empty list draws nothing", () => {
+    expect(visibleRange(offsets, 10_000_000, 600)[1]).toBe(entries.length);
+    expect(visibleRange(rowOffsets([], { header: 28, row: 48 }), 0, 600)).toEqual([0, 0]);
+  });
+
+  test("filters keep their number between width steps", () => {
+    expect(chipsForWidth(760)).toBe(chipsForWidth(800));
+    expect(chipsForWidth(1400)).toBeGreaterThan(chipsForWidth(760));
+  });
+});
+
+test("when the selected clip goes, its neighbour is selected instead of the newest clip", () => {
+  const pick = (activeId: string | null, ids: string[], previousIds: string[]) => resolveActiveId({ activeId, ids, previousIds });
+  expect(pick("b", ["new", "a", "b", "c"], ["a", "b", "c"])).toBe("b");
+  expect(pick("b", ["new", "a", "c"], ["a", "b", "c"])).toBe("c");
+  expect(pick("c", ["new", "a", "b"], ["a", "b", "c"])).toBe("b");
+  expect(pick("b", ["x", "y"], [])).toBe("x");
+  expect(pick("b", [], ["a", "b"])).toBeNull();
+});
+
+test("other devices never include this one", () => {
+  const peer = (device_id: string, connected: boolean, is_self = false) => ({ device_id, device_name: device_id, connected, is_self }) as PeerDto;
+  expect(describeOtherDevices([peer("This PC", true, true)]).label).toBe("Only this device");
+  expect(describeOtherDevices([peer("This PC", true, true), peer("Phone", false)]).label).toBe("Phone offline");
+  expect(describeOtherDevices([peer("This PC", true, true), peer("Phone", true), peer("Mac", false)]).label).toBe("1 of 2 other devices online");
+});
+
+test("programs and scripts are recognised, documents and folders of files are not", () => {
+  for (const name of ["setup.exe", "RUN.BAT", "invoice.pdf.lnk", "tool.command", "install.sh", "macro.docm", "a.exe. "]) {
+    expect(isRunnableName(name)).toBe(true);
+  }
+  for (const name of ["photo.jpg", "report.pdf", "notes.txt", "README"]) expect(isRunnableName(name)).toBe(false);
+  const file = (paths: string[], name: string | null = null) => ({
+    file_name: name, file_entries: paths.map(relative_path => ({ relative_path })),
+  }) as unknown as PasteItemDto;
+  expect(opensAsProgram(file(["setup.exe"]))).toBe(true);
+  expect(opensAsProgram(file(["Photos/one.jpg", "Photos/two.jpg"]))).toBe(false);
+});
+
+test("a very long clip is cut for the screen and says so", () => {
+  expect(clampPreview("short")).toEqual({ text: "short", note: null });
+  const cut = clampPreview("x".repeat(250), 100);
+  expect(cut.text).toHaveLength(100);
+  expect(cut.note).toContain("Copy still copies everything");
+});
+
+test("known failures say what to do and keep the original text", () => {
+  expect(describeError("Error: Invalid PIN")).toEqual({
+    message: "That PIN didn't work. Check the code on the other device and try again.", raw: "Error: Invalid PIN",
+  });
+  expect(describeError(new Error("something odd")).message).toBe("something odd");
+  expect(describeError(undefined).message).toBe("Something went wrong. Try again.");
+  expect(isFailureTitle("Couldn't copy")).toBe(true);
+  expect(isFailureTitle("Copied")).toBe(false);
+});
+
+test("a passing message makes room before an unread error does", () => {
+  const toast = (id: number, tone: Toast["tone"]) => ({ id, title: `${id}`, tone });
+  expect(trimToasts([toast(1, "error"), toast(2, "em"), toast(3, "em"), toast(4, "em")]).map(item => item.id)).toEqual([1, 3, 4]);
+});
+
+describe("in a window", () => {
+  let win: Window;
+  let root: Root;
+  let ipc: Record<string, (args: Record<string, unknown>) => unknown>;
+  const original = new Map<string, PropertyDescriptor | undefined>();
+
+  beforeEach(async () => {
+    win = new Window({ url: "https://unisync.test/" });
+    const globals = {
+      window: win, document: win.document, localStorage: win.localStorage, HTMLElement: win.HTMLElement,
+      isTauri: true, IS_REACT_ACT_ENVIRONMENT: true,
+    };
+    for (const [name, value] of Object.entries(globals)) {
+      original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+      Object.defineProperty(globalThis, name, { value, configurable: true });
+    }
+    ipc = {};
+    mockWindows("main");
+    mockIPC((cmd, args) => ipc[cmd]?.(args as Record<string, unknown>), { shouldMockEvents: true });
+    const { createRoot } = await import("react-dom/client");
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    clearMocks();
+    await win.happyDOM.close();
+    for (const [key, descriptor] of original) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+
+  const press = (key: string, init = {}) => act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(
+      new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }) as unknown as Event,
+    );
+  });
+
+  test("errors stay until closed and can hand over the original text", async () => {
+    let notify!: Notify;
+    const copied: unknown[] = [];
+    ipc.copy_value = args => { copied.push(args); };
+    ipc.copy_text = ipc.copy_value;
+    function Harness() {
+      const toasts = useToasts(() => false);
+      notify = toasts.notify;
+      return <ToastHost toasts={toasts.toasts} onDismiss={toasts.dismiss} />;
+    }
+    await act(async () => root.render(<Harness />));
+    await act(async () => { notify("Copied"); notify("Couldn't send", "connection refused (os error 10061)"); });
+    await act(async () => { await Bun.sleep(3600); });
+    expect(document.body.textContent).not.toContain("Copied");
+    const alert = document.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain("can't be reached");
+    expect(alert.textContent).toContain("Copy details");
+    await act(async () => { alert.querySelector<HTMLButtonElement>('[aria-label="Dismiss"]')!.click(); });
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  test("no message is kept or shown while content is hidden", async () => {
+    let hidden = false;
+    let api!: ReturnType<typeof useToasts>;
+    function Harness() {
+      api = useToasts(() => hidden);
+      return <ToastHost toasts={api.toasts} onDismiss={api.dismiss} />;
+    }
+    await act(async () => root.render(<Harness />));
+    await act(async () => api.notify("Saved to Downloads", "/home/sample/private.pdf"));
+    expect(document.body.textContent).toContain("private.pdf");
+    hidden = true;
+    await act(async () => { api.clear(); api.notify("Copied from Laptop", "secret"); });
+    expect(document.body.textContent).toBe("");
+    hidden = false;
+    await act(async () => root.render(<Harness />));
+    expect(document.body.textContent).toBe("");
+  });
+
+  test("codes are hidden until the setting is known, and a shown code belongs to one clip", async () => {
+    let answer!: (config: typeof DEFAULT_OTP_CONFIG) => void;
+    ipc.get_otp_config = () => new Promise(resolve => { answer = resolve; });
+    let masking!: OtpMasking;
+    function Harness() { masking = useOtpMasking(); return null; }
+    await act(async () => root.render(<Harness />));
+    expect(masking.isMasked("a")).toBe(true);
+    await act(async () => { answer({ ...DEFAULT_OTP_CONFIG, mask_by_default: true }); });
+    await act(async () => masking.toggle("a"));
+    expect(masking.isMasked("a")).toBe(false);
+    expect(masking.isMasked("b")).toBe(true);
+  });
+
+  test("Escape closes only the dialog on top, and focus returns to what opened it", async () => {
+    const closed: string[] = [];
+    function Dialog({ name, children }: { name: string; children?: React.ReactNode }) {
+      const ref = useRef<HTMLDivElement>(null);
+      useDialog(ref, { onClose: () => closed.push(name) });
+      return <div ref={ref} role="dialog"><button data-autofocus id={name}>{name}</button>{children}</div>;
+    }
+    const opener = document.body.appendChild(document.createElement("button"));
+    opener.focus();
+    await act(async () => root.render(<Dialog name="outer" />));
+    expect(document.activeElement?.id).toBe("outer");
+    await act(async () => root.render(<Dialog name="outer"><Dialog name="inner" /></Dialog>));
+    await press("Escape");
+    expect(closed).toEqual(["inner"]);
+    await act(async () => root.render(<Dialog name="outer" />));
+    await press("Escape");
+    expect(closed).toEqual(["inner", "outer"]);
+    await act(async () => root.render(null));
+    expect(document.activeElement).toBe(opener);
+  });
+
+  test("a batch move reports only what moved", async () => {
+    ipc.set_clip_space = args => {
+      if (JSON.stringify(args).includes("bad")) throw new Error("Database is locked");
+      return null;
+    };
+    const result = await moveClips([{ id: "one" }, { id: "bad" }, { id: "two" }] as PasteItemDto[], "work");
+    expect(result.moved.map(item => item.id)).toEqual(["one", "two"]);
+    expect(String(result.error)).toContain("locked");
+  });
+});

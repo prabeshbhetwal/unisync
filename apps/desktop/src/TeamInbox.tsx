@@ -77,7 +77,7 @@ function inboxBadgeFor(item: TeamInboxItemDto) {
     const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4);
     return (
       <span className="kind-badge k-pdf">
-        {ext ? <span className="mono" style={{ fontSize: 8.5 }}>{ext}</span> : <FileIcon size={13} />}
+        {ext ? <span className="mono" style={{ fontSize: 12 }}>{ext}</span> : <FileIcon size={13} />}
       </span>
     );
   }
@@ -439,7 +439,7 @@ export function TeamInbox({
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                     <TeamDiamondMark size={9} color="var(--sig-cyan)" />
-                    <span style={{ fontSize: 11, fontWeight: 640, color: "var(--ink-1)" }} className="trunc">
+                    <span style={{ fontSize: 12, fontWeight: 640, color: "var(--ink-1)" }} className="trunc">
                       From {bundle.sender_display_name}
                     </span>
                   </div>
@@ -452,7 +452,7 @@ export function TeamInbox({
                     {allSaved ? "All Saved" : "Save All"}
                   </button>
                 </div>
-                <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-cyan)" }}>
+                <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-cyan)" }}>
                   {bundle.team_circle_name} · {bundle.items.length} {bundle.items.length === 1 ? "item" : "items"}
                   {bundle.note && !concealed ? ` · "${bundle.note}"` : ""}
                 </div>
@@ -491,7 +491,7 @@ export function TeamInbox({
                       >
                         {inboxBadgeFor(it)}
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontSize: 11.5, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
+                          <div style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
                             <span className="trunc">
                               {it.marked_sensitive && !revealedIds[it.team_item_id]
                                 ? "Private item"
@@ -501,7 +501,7 @@ export function TeamInbox({
                               <ShieldWarningIcon size={11} color="var(--sig-amber)" aria-label="Sensitive item" />
                             )}
                           </div>
-                          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                             {formatSize(it.total_size_bytes)} · {it.promoted_paste_id ? "Saved to My Clips" : "Only in Teams"}
                           </div>
                         </div>
@@ -535,12 +535,12 @@ export function TeamInbox({
               flexWrap: "wrap",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 11, fontWeight: 620 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 12, fontWeight: 620 }}>
               <TeamDiamondMark size={10} />
               <UsersGroupIcon size={13} active color="var(--sig-cyan)" />
               <span>TEAM INBOX · {selBundle.team_circle_name}</span>
             </div>
-            <span className="mono" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+            <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
               Stays here until you copy or save it
             </span>
           </div>
@@ -564,7 +564,7 @@ export function TeamInbox({
                 <strong style={{ fontSize: 12.5, color: "var(--sig-amber)" }}>
                   This item may contain private information
                 </strong>
-                <span style={{ fontSize: 11, color: "var(--ink-2)", maxWidth: 360 }}>
+                <span style={{ fontSize: 12, color: "var(--ink-2)", maxWidth: 360 }}>
                   Reveal it only when you’re ready to view it.
                 </span>
                 <button
@@ -583,7 +583,7 @@ export function TeamInbox({
                   style={{ width: "100%", maxHeight: 200, objectFit: "contain", borderRadius: 10, background: "var(--surface-well)" }}
                 />
                 {sel.ocr_text && (
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)", padding: 8, borderRadius: 8, background: "var(--surface-well)" }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", padding: 8, borderRadius: 8, background: "var(--surface-well)" }}>
                     {sel.ocr_text}
                   </div>
                 )}
@@ -593,7 +593,7 @@ export function TeamInbox({
                 <div style={{ width: 56, height: 56, borderRadius: 12, background: sel.color_info.hex, border: "1px solid var(--rim-hi)" }} />
                 <div>
                   <div className="mono" style={{ fontSize: 20, fontWeight: 700 }}>{sel.color_info.hex.toUpperCase()}</div>
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     <PaletteIcon size={11} /> rgb({sel.color_info.r}, {sel.color_info.g}, {sel.color_info.b})
                   </div>
                 </div>
@@ -612,7 +612,7 @@ export function TeamInbox({
                     justifyContent: "center",
                     color: "var(--sig-rose)",
                     fontFamily: "var(--font-mono)",
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: 700,
                     flexShrink: 0,
                   }}
@@ -621,13 +621,13 @@ export function TeamInbox({
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 620 }} className="trunc">{sel.file_name || "Shared File"}</div>
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)", marginTop: 2 }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                     {formatSize(sel.total_size_bytes)}
                   </div>
                 </div>
               </div>
             ) : sel.is_code_snippet ? (
-              <pre className="mono" style={{ padding: 10, borderRadius: 10, background: "var(--surface-well)", fontSize: 11, overflowX: "auto", whiteSpace: "pre-wrap" }}>
+              <pre className="mono" style={{ padding: 10, borderRadius: 10, background: "var(--surface-well)", fontSize: 12, overflowX: "auto", whiteSpace: "pre-wrap" }}>
                 {sel.preview_text}
               </pre>
             ) : (

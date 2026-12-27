@@ -33,6 +33,8 @@ export interface HistoryPagingState {
   refreshing: boolean;
   initialError: string | null;
   loadMoreError: string | null;
+  /** Set when the shown list could not be brought up to date. The older list stays visible. */
+  refreshError: string | null;
   consecutiveEmptyAutoFills: number;
   autoFillPaused: boolean;
 }
@@ -117,6 +119,7 @@ export function createInitialHistoryPagingState(scopeKey: string): HistoryPaging
     refreshing: false,
     initialError: null,
     loadMoreError: null,
+    refreshError: null,
     consecutiveEmptyAutoFills: 0,
     autoFillPaused: false,
   };
@@ -621,6 +624,7 @@ export class HistoryPagingController {
         refreshing: false,
         initialError: null,
         loadMoreError: null,
+        refreshError: null,
         consecutiveEmptyAutoFills: 0,
         autoFillPaused: false,
       });
@@ -637,6 +641,7 @@ export class HistoryPagingController {
         refreshing: false,
         initialError: String(error),
         loadMoreError: null,
+        refreshError: null,
         consecutiveEmptyAutoFills: 0,
         autoFillPaused: false,
       });
@@ -678,6 +683,7 @@ export class HistoryPagingController {
       ...this.state,
       status: "loading-more",
       loadMoreError: null,
+      refreshError: null,
       consecutiveEmptyAutoFills: auto ? this.state.consecutiveEmptyAutoFills : 0,
       autoFillPaused: auto ? this.state.autoFillPaused : false,
     });
@@ -725,6 +731,7 @@ export class HistoryPagingController {
         totalCount: merged.totalCount,
         status: "ready",
         loadMoreError: null,
+        refreshError: null,
         consecutiveEmptyAutoFills,
         autoFillPaused,
       });
@@ -807,17 +814,19 @@ export class HistoryPagingController {
         refreshing: false,
         initialError: null,
         loadMoreError: samePage ? this.state.loadMoreError : null,
+        refreshError: null,
         consecutiveEmptyAutoFills: samePage ? this.state.consecutiveEmptyAutoFills : 0,
         autoFillPaused: samePage && this.state.autoFillPaused,
       });
       return true;
-    } catch {
+    } catch (error) {
       if (capturedScopeGen !== this.scopeGen || capturedRefreshGen !== this.refreshGen) {
         return false;
       }
       this.commit({
         ...this.state,
         refreshing: false,
+        refreshError: String(error),
       });
       return false;
     }

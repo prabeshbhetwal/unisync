@@ -769,6 +769,30 @@ export function computeRangeSelection(params: {
   return out;
 }
 
+/**
+ * Keeps the selection on the clip the person chose. A new arrival never takes it, and when the
+ * chosen clip goes away its neighbour is selected instead of whatever is newest.
+ */
+export function resolveActiveId(params: {
+  activeId: string | null;
+  ids: readonly string[];
+  /** Row order while the active clip was last shown, or empty after a new search or filter. */
+  previousIds: readonly string[];
+}): string | null {
+  const { activeId, ids, previousIds } = params;
+  if (!ids.length) return null;
+  if (activeId === null) return ids[0];
+  const present = new Set(ids);
+  if (present.has(activeId)) return activeId;
+  const index = previousIds.indexOf(activeId);
+  if (index >= 0) {
+    const neighbour = previousIds.slice(index + 1).find(id => present.has(id)) ??
+      previousIds.slice(0, index).reverse().find(id => present.has(id));
+    if (neighbour) return neighbour;
+  }
+  return ids[0];
+}
+
 /** Promotes a re-copied clip into canonical history order (`is_pinned DESC, updated_ms DESC, id DESC`) without duplicates. */
 export function promoteClipInList(
   records: readonly PasteItemDto[],
@@ -797,16 +821,9 @@ export function historySectionFor(
   return item.updated_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
 }
 
-/** Infers deterministic Space for a clip when backend has not yet stamped `space_id` (CD-17). */
+/** The Space a clip belongs to. An unlabelled clip is Personal, as it is in the engine. */
 export function resolveClipSpace(item: PasteItemDto): SpaceId {
-  const override = getClipSpaceOverride(item.id);
-  if (override?.space_id) return override.space_id;
-  if (item.space_id) return item.space_id;
-  const app = `${item.source_app_name || ""} ${item.source_app_id || ""}`.toLowerCase();
-  if (/(code|vscode|slack|figma|linear|jira|notion|terminal|iterm|intellij|xcode|cursor|warp|github)/.test(app)) {
-    return "work";
-  }
-  return "personal";
+  return getClipSpaceOverride(item.id)?.space_id ?? item.space_id ?? "personal";
 }
 
 /** Sorts active unexpired 2FA OTPs to Slot 1 while preserving chronological recency (CD-14). */
@@ -1014,6 +1031,7 @@ export function useHistory({
   confirm,
   onBeforeLiveUpdate,
   onScopeReset,
+  pasteNextHint,
 }: {
   enabled: boolean;
   version: number;
@@ -1027,6 +1045,8 @@ export function useHistory({
   confirm: (value: Confirm) => void;
   onBeforeLiveUpdate?: () => void;
   onScopeReset?: () => void;
+  /** The shortcut that pastes the next queued clip, as it is shown to the person. */
+  pasteNextHint?: string;
 }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<ClipKind | null>(null);
@@ -1035,10 +1055,13 @@ export function useHistory({
   const [pinned, setPinned] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const [summary, setSummary] = useState<HistorySummary>();
+  const [summaryFailed, setSummaryFailed] = useState(false);
   const [active, setActive] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [now, setNow] = useState(() => Date.now());
   const [pasting, setPasting] = useState(false);
+  // Deleted clips stay hidden until a refreshed list arrives without them.
+  const [settledIds, setSettledIds] = useState<ReadonlySet<string>>(() => new Set());
   const [announcement, setAnnouncement] = useState<{ seq: number; text: string } | null>(null);
 
   const currentScope = useMemo<HistoryScope>(
@@ -1091,10 +1114,12 @@ export function useHistory({
   const pendingRemovals = usePendingRemovals({
     enabled,
     undoMs: PENDING_UNDO_MS,
-    onCommitted: () => {
+    onCommitted: ({ deletedIds }) => {
+      setSettledIds(current => new Set([...current, ...deletedIds]));
       refresh();
     },
     onRestored: ({ ids, fromBackend }) => {
+      setSettledIds(current => current.size ? new Set([...current].filter(id => !ids.includes(id))) : current);
       if (ids.length > 0) {
         const label = ids.length === 1 ? "Clip restored" : `${ids.length} clips restored`;
         notify(label);
@@ -1106,7 +1131,7 @@ export function useHistory({
     },
     onError: (phase, error) => {
       notify(
-        phase === "delete" ? "Some clips couldn't be removed" : "Couldn't restore clip",
+        phase === "delete" ? "Some clips couldn't be deleted" : "Couldn't restore clip",
         String(error),
       );
     },
@@ -1171,7 +1196,10 @@ export function useHistory({
     if (!enabled) return;
     let disposed = false;
     const timer = window.setTimeout(() => {
-      void api.historySummary().then(value => { if (!disposed) setSummary(value); }, () => {});
+      void api.historySummary().then(
+        value => { if (!disposed) { setSummary(value); setSummaryFailed(false); } },
+        () => { if (!disposed) setSummaryFailed(true); },
+      );
     }, 180);
     return () => {
       disposed = true;
@@ -1184,7 +1212,14 @@ export function useHistory({
     return () => window.clearInterval(timer);
   }, []);
 
-  const hidden = pendingRemovals.hiddenIds;
+  const hidden = useMemo<ReadonlySet<string>>(
+    () => settledIds.size ? new Set([...pendingRemovals.hiddenIds, ...settledIds]) : pendingRemovals.hiddenIds,
+    [pendingRemovals.hiddenIds, settledIds],
+  );
+  useEffect(() => {
+    const loaded = new Set(pagingState.records.map(record => record.id));
+    setSettledIds(current => [...current].every(id => loaded.has(id)) ? current : new Set([...current].filter(id => loaded.has(id))));
+  }, [pagingState.records]);
   const hiddenRef = useRef(hidden);
   const nowRef = useRef(now);
   hiddenRef.current = hidden;
@@ -1251,10 +1286,21 @@ export function useHistory({
     ],
   );
 
-  const activeItem = useMemo(
-    () => items.find(item => item.id === active) ?? items[0],
-    [items, active],
+  const shownOrder = useRef<{ scopeKey: string; ids: string[] }>({ scopeKey, ids: [] });
+  const activeId = useMemo(
+    () => resolveActiveId({
+      activeId: active,
+      ids: items.map(item => item.id),
+      previousIds: shownOrder.current.scopeKey === scopeKey ? shownOrder.current.ids : [],
+    }),
+    [items, active, scopeKey],
   );
+  const activeItem = useMemo(() => items.find(item => item.id === activeId), [items, activeId]);
+  useEffect(() => {
+    if (!items.length) return;
+    shownOrder.current = { scopeKey, ids: items.map(item => item.id) };
+    setActive(activeId);
+  }, [items, activeId, scopeKey]);
   const multi = useMemo(() => {
     const visibleIds = new Set(items.map(item => item.id));
     return selectedIds.filter(id => visibleIds.has(id));
@@ -1368,7 +1414,11 @@ export function useHistory({
     const schedule = async () => {
       try {
         if (cut) {
-          if (filtered.length > 1 && filtered.every(item => item.primary_type !== "Image" && item.primary_type !== "File")) {
+          if (filtered.length > 1) {
+            if (filtered.some(item => item.primary_type === "Image" || item.primary_type === "File")) {
+              notify("Couldn't cut these clips together", "Cut images and files one at a time.");
+              return;
+            }
             await api.copyValue(filtered.map(item => item.preview_text).join("\n"));
           } else {
             await api.pasteItem(filtered[0].id, false, false, false);
@@ -1385,7 +1435,7 @@ export function useHistory({
         announce(
           cut
             ? (count === 1 ? "Cut clip. Undo available for 60 seconds." : `Cut ${count} clips. Undo available for 60 seconds.`)
-            : (count === 1 ? "Removed clip. Undo available for 60 seconds." : `Removed ${count} clips. Undo available for 60 seconds.`),
+            : (count === 1 ? "Deleted clip. Undo available for 60 seconds." : `Deleted ${count} clips. Undo available for 60 seconds.`),
         );
       } catch (error) {
         notify("Couldn't cut clip", String(error));
@@ -1393,9 +1443,9 @@ export function useHistory({
     };
     if (filtered.some(item => item.is_pinned)) {
       confirm({
-        title: filtered.length === 1 ? "Remove pinned clip?" : "Remove selected clips?",
-        description: "The selection includes pinned clips. You can undo the removal for 60 seconds.",
-        action: cut ? "Cut" : "Remove",
+        title: filtered.length === 1 ? "Delete pinned clip?" : "Delete selected clips?",
+        description: "The selection includes pinned clips. You can undo this for 60 seconds.",
+        action: cut ? "Cut" : "Delete",
         confirm: () => { void schedule(); },
       });
     } else {
@@ -1404,20 +1454,25 @@ export function useHistory({
   }, [hidden, localOnly, confirm, notify, announce, pendingRemovals.enqueue]);
 
   const clearUnpinned = useCallback(() => {
+    // Clear only what the current Space shows, so clips hidden by Work Safe are never removed unseen.
+    const space = spacesEnabled && activeSpace !== "both" ? activeSpace : null;
+    const name = space === "work" ? "Work" : "Personal";
     confirm({
-      title: "Clear unpinned history?",
-      description: "All unpinned clips will be removed. You can undo the removal for 60 seconds.",
-      action: "Clear unpinned",
+      title: space ? `Delete unpinned ${name} clips?` : "Delete unpinned clips?",
+      description: space
+        ? `All unpinned ${name} clips will be deleted. ${space === "work" ? "Personal" : "Work"} clips stay. You can undo this for 60 seconds.`
+        : `All unpinned clips will be deleted${spacesEnabled ? ", both Personal and Work" : ""}. You can undo this for 60 seconds.`,
+      action: "Delete unpinned",
       confirm: () => {
         void (async () => {
           try {
             const unpinned: PasteItemDto[] = [];
             for (let offset = 0; ; offset += 250) {
               const page = await api.searchItems({ limit: 250, offset });
-              unpinned.push(...page.filter(item => !item.is_pinned));
+              unpinned.push(...page.filter(item => !item.is_pinned && (!space || resolveClipSpace(item) === space)));
               if (page.length < 250) break;
             }
-            if (!unpinned.length) notify("No unpinned clips");
+            if (!unpinned.length) notify(space ? `No unpinned ${name} clips` : "No unpinned clips");
             else queueRemove(unpinned);
           } catch (error) {
             notify("Couldn't clear history", String(error));
@@ -1425,9 +1480,9 @@ export function useHistory({
         })();
       },
     });
-  }, [confirm, notify, queueRemove]);
+  }, [confirm, notify, queueRemove, spacesEnabled, activeSpace]);
 
-  /** CD-07: Load selection into user-paced FIFO Paste Stack instead of legacy 920ms sleep loop. */
+  /** Loads the selection into the paste queue. Each clip is pasted when the person asks for the next one. */
   const loadSelectedToStack = useCallback(async (idsToLoad?: string[]) => {
     const targetIds = idsToLoad && idsToLoad.length > 0 ? idsToLoad : multi;
     if (pasting || targetIds.length < 1) return;
@@ -1439,17 +1494,17 @@ export function useHistory({
         .filter((item): item is PasteItemDto => Boolean(item));
       await api.loadPasteStack(targetIds, "fifo", selectedObjects);
       notify(
-        `Loaded ${targetIds.length} ${targetIds.length === 1 ? "clip" : "clips"} to Paste Stack`,
-        "Press Paste Next to insert sequentially without stealing focus",
+        `Queued ${targetIds.length} ${targetIds.length === 1 ? "clip" : "clips"} to paste in order`,
+        pasteNextHint ? `Press ${pasteNextHint} to paste each one` : undefined,
       );
       setSelectedIds([]);
       rangeBase.current = [];
     } catch (error) {
-      notify("Couldn't load Paste Stack", String(error));
+      notify("Couldn't queue clips", String(error));
     } finally {
       setPasting(false);
     }
-  }, [pasting, multi, items, notify]);
+  }, [pasting, multi, items, notify, pasteNextHint]);
 
   const pasteOrder = useCallback(async () => {
     await loadSelectedToStack(multi);
@@ -1501,7 +1556,7 @@ export function useHistory({
   const copyOtp = useCallback((item: PasteItemDto) => {
     void api.copyOtpItem(item.id).then(
       () => {
-        notify("Verification code copied", "Excluded from clipboard history");
+        notify("Verification code copied", "It isn't saved in your history");
         refresh();
       },
       error => notify("Couldn't copy verification code", String(error)),
@@ -1511,20 +1566,20 @@ export function useHistory({
   const burnOtp = useCallback((item: PasteItemDto) => {
     void api.consumeOtp(item.id, true).then(
       () => {
-        notify("Verification code burned across Circle");
+        notify("Code deleted on all your devices");
         refresh();
       },
-      error => notify("Couldn't burn verification code", String(error)),
+      error => notify("Couldn't delete verification code", String(error)),
     );
   }, [notify, refresh]);
 
   const dismissOtp = useCallback((item: PasteItemDto, suppressSender = false) => {
     void api.dismissOtp(item.id, suppressSender).then(
       () => {
-        notify(suppressSender ? "Dismissed & sender suppressed" : "Marked as not an OTP");
+        notify(suppressSender ? "UniSync won't detect codes from this sender" : "Marked as not a code");
         refresh();
       },
-      error => notify("Couldn't dismiss verification code", String(error)),
+      error => notify("Couldn't update verification code", String(error)),
     );
   }, [notify, refresh]);
 
@@ -1593,6 +1648,8 @@ export function useHistory({
     searching: pagingState.status === "loading-initial" || pagingState.refreshing,
     listError: pagingState.initialError ?? "",
     loadMoreError: pagingState.loadMoreError ?? "",
+    /** The list or its counts are out of date because the last refresh failed. */
+    stale: pagingState.refreshError !== null || summaryFailed,
     autoFillPaused: pagingState.autoFillPaused,
     loadMore,
     loadMoreAuto,

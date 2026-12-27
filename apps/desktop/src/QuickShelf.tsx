@@ -1987,7 +1987,7 @@ function VisibleQuickShelf({
       const mid = Math.ceil(digits.length / 2);
       return (
         <>
-          <div className="trunc" style={{ fontSize: 10.5, color: "var(--ink-2)", fontWeight: 570 }}>
+          <div className="trunc" style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 570 }}>
             {item.otp_info.service_name || "Verification Code"}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
@@ -2006,7 +2006,7 @@ function VisibleQuickShelf({
               ))}
             </div>
           </div>
-          <div className="mono trunc" style={{ fontSize: 9, color: "var(--sig-amber)" }}>
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
             {cd.label} · Slot 1 Auto-Pin
           </div>
         </>
@@ -2036,7 +2036,7 @@ function VisibleQuickShelf({
                 style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
               />
             ) : (
-              <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 Image
               </span>
             )}
@@ -2047,7 +2047,7 @@ function VisibleQuickShelf({
                   position: "absolute",
                   right: 5,
                   bottom: 4,
-                  fontSize: 8.5,
+                  fontSize: 12,
                   padding: "1px 5px",
                   borderRadius: 4,
                   background: "rgba(7,9,12,0.82)",
@@ -2058,7 +2058,7 @@ function VisibleQuickShelf({
               </span>
             )}
           </div>
-          <div className="trunc" style={{ fontSize: 11, fontWeight: 590 }}>
+          <div className="trunc" style={{ fontSize: 12, fontWeight: 590 }}>
             {item.file_name || "Screenshot"}
           </div>
         </>
@@ -2089,7 +2089,7 @@ function VisibleQuickShelf({
             <span
               className="mono"
               style={{
-                fontSize: 8.5,
+                fontSize: 12,
                 fontWeight: 700,
                 padding: "1.5px 5px",
                 borderRadius: 99,
@@ -2099,7 +2099,7 @@ function VisibleQuickShelf({
               {Math.round((item.color_info.a / 255) * 100)}%
             </span>
           </div>
-          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-2)" }}>
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
             rgb({item.color_info.r}, {item.color_info.g}, {item.color_info.b})
           </div>
         </>
@@ -2129,7 +2129,7 @@ function VisibleQuickShelf({
                 borderRadius: 6,
                 background: "var(--sig-rose-sub)",
                 color: "var(--sig-rose)",
-                fontSize: 9.5,
+                fontSize: 12,
                 fontWeight: 700,
                 flexShrink: 0,
               }}
@@ -2137,10 +2137,10 @@ function VisibleQuickShelf({
               {ext}
             </span>
             <div style={{ minWidth: 0 }}>
-              <div className="trunc" style={{ fontSize: 11, fontWeight: 600 }}>
+              <div className="trunc" style={{ fontSize: 12, fontWeight: 600 }}>
                 {item.file_name || item.preview_text || "File"}
               </div>
-              <div className="mono" style={{ fontSize: 9, color: "var(--ink-3)", marginTop: 1 }}>
+              <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 1 }}>
                 {formatBytes(item.total_size_bytes)}
               </div>
             </div>
@@ -2148,7 +2148,7 @@ function VisibleQuickShelf({
           <div
             className="mono trunc"
             style={{
-              fontSize: 9,
+              fontSize: 12,
               color: uncached ? "var(--sig-amber)" : "var(--sig-em)",
             }}
           >
@@ -2172,7 +2172,7 @@ function VisibleQuickShelf({
               borderRadius: 8,
               background: "var(--surface-well)",
               border: "1px solid var(--rim-lo)",
-              fontSize: 9.5,
+              fontSize: 12,
               lineHeight: 1.4,
               color: "var(--sig-violet)",
               overflow: "hidden",
@@ -2183,7 +2183,7 @@ function VisibleQuickShelf({
           >
             {item.preview_text}
           </div>
-          <div className="mono trunc" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
             {item.code_language || "Code snippet"}
           </div>
         </>
@@ -2206,7 +2206,7 @@ function VisibleQuickShelf({
         <>
           <div
             style={{
-              fontSize: 11.5,
+              fontSize: 12,
               fontWeight: 610,
               lineHeight: 1.3,
               display: "-webkit-box",
@@ -2217,11 +2217,11 @@ function VisibleQuickShelf({
           >
             {item.url_title || host}
           </div>
-          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
             {host}
           </div>
           {utms > 0 && (
-            <div className="mono trunc" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+            <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               -{utms} UTM tracker{utms === 1 ? "" : "s"} stripped
             </div>
           )}
@@ -2232,7 +2232,7 @@ function VisibleQuickShelf({
     return (
       <div
         style={{
-          fontSize: 11,
+          fontSize: 12,
           color: "var(--ink-1)",
           lineHeight: 1.42,
           display: "-webkit-box",
@@ -2340,7 +2340,7 @@ function VisibleQuickShelf({
                 }
                 style={{
                   flex: 1,
-                  fontSize: 11,
+                  fontSize: 12,
                   padding: "3px 6px",
                   borderRadius: 6,
                   background: "var(--surface-well)",
@@ -2667,7 +2667,7 @@ function VisibleQuickShelf({
                   <button
                     type="button"
                     className="btn xs"
-                    style={{ height: 18, padding: "0 5px", fontSize: 9 }}
+                    style={{ height: 18, padding: "0 5px", fontSize: 12 }}
                     title="Also found matches on other devices"
                     onClick={(e) => {
                       e.preventDefault();
@@ -2726,7 +2726,7 @@ function VisibleQuickShelf({
               <div className="qs-escape-rail">
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 620 }}>Team Inbox is clear</div>
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                     Accepted push-only LAN Team bundles appear here isolated from My Clips.
                   </div>
                 </div>
@@ -2773,7 +2773,7 @@ function VisibleQuickShelf({
                           {bundle.team_circle_name}
                         </span>
                       </div>
-                      <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+                      <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {formatBytes(item.total_size_bytes)}
                       </span>
                     </header>
@@ -2796,7 +2796,7 @@ function VisibleQuickShelf({
                               display: "flex",
                               alignItems: "center",
                               gap: 5,
-                              fontSize: 10.5,
+                              fontSize: 12,
                               fontWeight: 620,
                               color: "var(--sig-amber)",
                             }}
@@ -2804,14 +2804,14 @@ function VisibleQuickShelf({
                             <ShieldWarningIcon size={12} color="var(--sig-amber)" />
                             <span>Shielded team clip</span>
                           </div>
-                          <span className="mono" style={{ fontSize: 9, color: "var(--ink-2)" }}>
+                          <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                             Right-click to reveal
                           </span>
                         </div>
                       ) : (
                         <div
                           style={{
-                            fontSize: 11.5,
+                            fontSize: 12,
                             fontWeight: 600,
                             display: "-webkit-box",
                             WebkitLineClamp: 3,
@@ -2823,12 +2823,12 @@ function VisibleQuickShelf({
                         </div>
                       )}
                     </div>
-                    <footer className="qs-card-foot" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+                    <footer className="qs-card-foot" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                       <span className="trunc">{bundle.sender_display_name}</span>
                       <button
                         type="button"
                         className="btn xs cyan"
-                        style={{ height: 18, fontSize: 9, padding: "0 5px" }}
+                        style={{ height: 18, fontSize: 12, padding: "0 5px" }}
                         disabled={isShieldedPreview || Boolean(item.promoted_paste_id)}
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
@@ -2862,7 +2862,7 @@ function VisibleQuickShelf({
                     ? `No matches in ${activeDeviceObj.display_name}`
                     : "No clips match this view"}
                 </div>
-                <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+                <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                   {isDeviceTab && totalRemoteHitCount > 0
                     ? `Found ${totalRemoteHitCount} clip${totalRemoteHitCount === 1 ? "" : "s"} on ${remoteHits
                         .slice(0, 2)
@@ -3009,7 +3009,7 @@ function VisibleQuickShelf({
 
                   <div className="qs-card-body">{renderCardBody(item, !originOnline)}</div>
 
-                  <footer className="qs-card-foot" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+                  <footer className="qs-card-foot" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                     {isDeviceTab ? (
                       <>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
@@ -3161,7 +3161,7 @@ function VisibleQuickShelf({
                     <button
                       type="button"
                       className="btn xs"
-                      style={{ height: 18, padding: "0 6px", fontSize: 9.5, flexShrink: 0 }}
+                      style={{ height: 18, padding: "0 6px", fontSize: 12, flexShrink: 0 }}
                       onClick={toast.onAction}
                     >
                       {toast.actionLabel}
@@ -3185,7 +3185,7 @@ function VisibleQuickShelf({
               )}
             </div>
 
-            <div className="mono hide-md" style={{ color: "var(--ink-3)", fontSize: 10 }}>
+            <div className="mono hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
               {pasteFooterHint} · ⇧↵ Plain · ␣ Look · ⇧␣ Select
             </div>
 

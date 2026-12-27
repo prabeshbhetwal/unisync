@@ -1256,7 +1256,7 @@ function VisibleCopiedStack({
     }
     if (item.is_code_snippet) {
       return (
-        <span className="kind-badge k-code mono" style={{ ...baseStyle, fontSize: 8.5 }}>
+        <span className="kind-badge k-code mono" style={{ ...baseStyle, fontSize: 12 }}>
           {item.code_language ? shortCodeLang(item.code_language) : <CodeIcon size={13} color="var(--sig-violet)" />}
         </span>
       );
@@ -1271,14 +1271,14 @@ function VisibleCopiedStack({
     if (item.primary_type === "File") {
       const ext = item.file_name?.split(".").pop()?.toUpperCase();
       return (
-        <span className="kind-badge k-pdf mono" style={{ ...baseStyle, fontSize: 8.5 }}>
+        <span className="kind-badge k-pdf mono" style={{ ...baseStyle, fontSize: 12 }}>
           {ext && ext.length <= 4 ? ext : <FileIcon size={13} color="var(--sig-rose)" />}
         </span>
       );
     }
     if (item.primary_type === "Html" || item.primary_type === "Rtf") {
       return (
-        <span className="kind-badge" style={{ ...baseStyle, fontSize: 10.5, fontWeight: 700 }}>
+        <span className="kind-badge" style={{ ...baseStyle, fontSize: 12, fontWeight: 700 }}>
           Aa
         </span>
       );
@@ -1402,7 +1402,7 @@ function VisibleCopiedStack({
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
         {focusedItem.otp_info ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, padding: "8px 0" }}>
-            <span className="mono" style={{ fontSize: 10, color: "var(--sig-amber)" }}>
+            <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
               {focusedItem.otp_info.service_name || "Verification Code"}
             </span>
             <div style={{ display: "flex", gap: 6 }}>
@@ -1412,7 +1412,7 @@ function VisibleCopiedStack({
                 </span>
               ))}
             </div>
-            <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+            <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               {computeOtpCountdown(focusedItem.expires_at_ms, nowMs, focusedItem.created_ms).label}
             </span>
           </div>
@@ -1434,7 +1434,7 @@ function VisibleCopiedStack({
                   style={{ width: "100%", maxHeight: 180, objectFit: "contain", display: "block" }}
                 />
               ) : (
-                <div className="mono" style={{ padding: 20, textAlign: "center", fontSize: 10, color: "var(--ink-3)" }}>
+                <div className="mono" style={{ padding: 20, textAlign: "center", fontSize: 12, color: "var(--ink-3)" }}>
                   Image preview
                 </div>
               )}
@@ -1443,7 +1443,7 @@ function VisibleCopiedStack({
               <div
                 className="mono"
                 style={{
-                  fontSize: 9.5,
+                  fontSize: 12,
                   color: "var(--ink-2)",
                   padding: "6px 7px",
                   borderRadius: 7,
@@ -1466,10 +1466,10 @@ function VisibleCopiedStack({
                 border: "1px solid var(--rim)",
               }}
             />
-            <div className="mono" style={{ fontSize: 11, fontWeight: 650 }}>
+            <div className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
               {focusedItem.color_info.hex.toUpperCase()}
             </div>
-            <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+            <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               rgb({focusedItem.color_info.r}, {focusedItem.color_info.g}, {focusedItem.color_info.b})
             </div>
           </div>
@@ -1478,7 +1478,7 @@ function VisibleCopiedStack({
             className={focusedItem.is_code_snippet ? "mono" : undefined}
             style={{
               margin: 0,
-              fontSize: focusedItem.is_code_snippet ? 10 : 11,
+              fontSize: 12,
               lineHeight: 1.45,
               whiteSpace: "pre-wrap",
               wordBreak: "break-word",
@@ -1740,7 +1740,7 @@ function VisibleCopiedStack({
             }}
           >
             {visibleRows.length === 0 ? (
-              <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 11 }}>
+              <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
                 {query.trim()
                   ? `No Personal clips match "${query}"`
                   : "No clips in this Personal scope yet"}
@@ -1784,7 +1784,7 @@ function VisibleCopiedStack({
                       <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
                         {title}
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 9.5, color: subColor }}>
+                      <div className="mono trunc" style={{ fontSize: 12, color: subColor }}>
                         {sub}
                       </div>
                     </div>
@@ -1794,7 +1794,7 @@ function VisibleCopiedStack({
                         <button
                           type="button"
                           className={`btn xs${inQueue ? " accent" : ""}`}
-                          style={{ height: 19, padding: "0 5px", fontSize: 9 }}
+                          style={{ height: 19, padding: "0 5px", fontSize: 12 }}
                           title={inQueue ? `Dequeue (${modSymbol}E)` : `Enqueue to Paste Stack (${modSymbol}E)`}
                           onClick={(e) => {
                             if (isMacCtrlContextClick(e, isMac)) {
@@ -1809,7 +1809,7 @@ function VisibleCopiedStack({
                         </button>
                       )}
                       {!inQueue && (
-                        <span className="kbd" style={{ fontSize: 9 }}>
+                        <span className="kbd" style={{ fontSize: 12 }}>
                           {isMac ? `⌘${idx + 1}` : `^${idx + 1}`}
                         </span>
                       )}
@@ -1838,7 +1838,7 @@ function VisibleCopiedStack({
                 <button
                   type="button"
                   className="btn xs"
-                  style={{ height: 17, padding: "0 5px", fontSize: 9, flexShrink: 0 }}
+                  style={{ height: 17, padding: "0 5px", fontSize: 12, flexShrink: 0 }}
                   onClick={toast.onAction}
                 >
                   {toast.actionLabel}
@@ -1854,7 +1854,7 @@ function VisibleCopiedStack({
             <button
               type="button"
               className="mono"
-              style={{ fontSize: 9.5, color: "var(--ink-2)" }}
+              style={{ fontSize: 12, color: "var(--ink-2)" }}
               onClick={() => setPeekOpen((v) => !v)}
               title="Toggle 260px Mini-Peek (Space / ⌘Y)"
             >
@@ -1863,7 +1863,7 @@ function VisibleCopiedStack({
             <button
               type="button"
               className="mono"
-              style={{ fontSize: 9.5, color: "var(--ink-2)" }}
+              style={{ fontSize: 12, color: "var(--ink-2)" }}
               onClick={() => cycleDevice(1)}
               title="Cycle device filter (Tab)"
             >
@@ -1872,7 +1872,7 @@ function VisibleCopiedStack({
             <button
               type="button"
               className="mono"
-              style={{ fontSize: 9.5, color: "var(--us-accent-fg)" }}
+              style={{ fontSize: 12, color: "var(--us-accent-fg)" }}
               onClick={onSwitchToShelf}
               title="Swap to Quick Shelf (<4ms)"
             >

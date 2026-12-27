@@ -179,10 +179,10 @@ export function DeviceOverflowPicker({
           </span>
           <span className={`dot${d.online ? "" : " off"}`} aria-hidden="true" />
           <div style={{ minWidth: 0 }}>
-            <div className="trunc" style={{ fontSize: 11.5, fontWeight: 580, color: "var(--ink-1)" }}>
+            <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
               {d.display_name}
             </div>
-            <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+            <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               {subtitle}
             </div>
           </div>
@@ -337,7 +337,7 @@ export function DeviceOverflowPicker({
         )}
 
         {!hasAny && (
-          <div style={{ padding: "18px 8px", textAlign: "center", color: "var(--ink-3)", fontSize: 11 }}>
+          <div style={{ padding: "18px 8px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
             No devices match &ldquo;{search}&rdquo;
           </div>
         )}
@@ -449,7 +449,7 @@ function QuickLookMagnifierBody({
       const mid = Math.ceil(digits.length / 2);
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center", padding: "6px 0" }}>
-          <div className="mono" style={{ fontSize: 10.5, color: "var(--sig-amber)", fontWeight: 620 }}>
+          <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 620 }}>
             {item.otp_info.service_name || "Verification Code"} · {countdown.label}
           </div>
           <div className="split-flap-row" style={{ padding: 0 }}>
@@ -468,7 +468,7 @@ function QuickLookMagnifierBody({
               ))}
             </div>
           </div>
-          <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+          <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
             Read-only preview · {formatOtpDisplay(item.otp_info.code, false)}
           </div>
         </div>
@@ -499,7 +499,7 @@ function QuickLookMagnifierBody({
                 onError={handleImageError}
               />
             ) : (
-              <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 {loadingImage ? "Loading preview…" : "Image preview unavailable"}
               </span>
             )}
@@ -510,7 +510,7 @@ function QuickLookMagnifierBody({
                   position: "absolute",
                   right: 6,
                   bottom: 6,
-                  fontSize: 9,
+                  fontSize: 12,
                   padding: "2px 6px",
                   borderRadius: 5,
                   background: "rgba(7,9,12,0.82)",
@@ -521,7 +521,7 @@ function QuickLookMagnifierBody({
               </span>
             )}
           </div>
-          <div className="mono trunc" style={{ fontSize: 10, color: "var(--ink-2)" }}>
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
             {item.file_name || "Screenshot"}
             {item.image_width && item.image_height ? ` · ${item.image_width}×${item.image_height}` : ""}
             {item.total_size_bytes > 0 ? ` · ${formatSizeCompact(item.total_size_bytes)}` : ""}
@@ -550,7 +550,7 @@ function QuickLookMagnifierBody({
             <span className="mono" style={{ fontSize: 18, fontWeight: 700 }}>
               {tokens.hex}
             </span>
-            <span className="mono" style={{ fontSize: 10, opacity: 0.85 }}>
+            <span className="mono" style={{ fontSize: 12, opacity: 0.85 }}>
               Alpha {Math.round((item.color_info.a / 255) * 100)}%
             </span>
           </div>
@@ -592,7 +592,7 @@ function QuickLookMagnifierBody({
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
-                fontSize: 10,
+                fontSize: 12,
                 fontWeight: 700,
                 flexShrink: 0,
               }}
@@ -603,14 +603,14 @@ function QuickLookMagnifierBody({
               <div className="trunc" style={{ fontSize: 12.5, fontWeight: 620 }}>
                 {item.file_name || item.preview_text || "File Bundle"}
               </div>
-              <div className="mono" style={{ fontSize: 10, color: "var(--ink-2)", marginTop: 2 }}>
+              <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                 {formatSizeCompact(item.total_size_bytes)}
                 {entries.length > 0 ? ` · ${entries.length} item${entries.length === 1 ? "" : "s"}` : ""}
               </div>
               <div
                 className="mono"
                 style={{
-                  fontSize: 9.5,
+                  fontSize: 12,
                   marginTop: 2,
                   color: item.blob_cached_locally ? "var(--sig-em)" : "var(--sig-amber)",
                 }}
@@ -627,7 +627,7 @@ function QuickLookMagnifierBody({
               style={{
                 maxHeight: 92,
                 overflowY: "auto",
-                fontSize: 10,
+                fontSize: 12,
                 color: "var(--ink-2)",
                 display: "flex",
                 flexDirection: "column",
@@ -667,7 +667,7 @@ function QuickLookMagnifierBody({
           )}
           <div
             className="mono"
-            style={{ fontSize: 10.5, color: "var(--sig-em)", wordBreak: "break-all", lineHeight: 1.45 }}
+            style={{ fontSize: 12, color: "var(--sig-em)", wordBreak: "break-all", lineHeight: 1.45 }}
           >
             {item.preview_text}
           </div>
@@ -687,7 +687,7 @@ function QuickLookMagnifierBody({
           borderRadius: 10,
           background: "var(--surface-well)",
           border: "1px solid var(--rim-lo)",
-          fontSize: item.is_code_snippet ? 10.5 : 11.5,
+          fontSize: 12,
           lineHeight: 1.5,
           color: "var(--ink-1)",
           whiteSpace: "pre-wrap",
@@ -733,7 +733,7 @@ function QuickLookMagnifierBody({
           <span className="caps trunc" style={{ color: "var(--ink-2)" }}>
             Quick Look · {contentTypeLabel(item)}
           </span>
-          <span className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+          <span className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
             {item.origin_device_name}
           </span>
         </div>
@@ -946,7 +946,7 @@ export function ShelfPopoverWindow() {
         />
       ) : (
         <div className="qs-ql-pop shelf-popover-standalone">
-          <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)", textAlign: "center", padding: 18 }}>
+          <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center", padding: 18 }}>
             No item selected for Quick Look
           </div>
         </div>

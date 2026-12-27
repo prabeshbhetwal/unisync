@@ -262,7 +262,7 @@ function renderReleaseNotes(raw: string): ReactNode {
   const lines = clean.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 12);
   if (!lines.length) return null;
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
       {lines.map((line, idx) => (
         <div key={idx}>{line}</div>
       ))}
@@ -340,7 +340,7 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
           <VerificationMotif seed={prompt.verification_code} size={42} />
           <div>
             <strong style={{ fontSize: 14 }}>Is {prompt.device_name} your own device?</strong>
-            <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 2 }}>
+            <div style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
               {prompt.platform} · Compare the six digits. Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
             </div>
           </div>
@@ -354,7 +354,7 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
           </div>
         </div>
         {remainingSecs !== null && (
-          <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", textAlign: "center" }}>
+          <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center" }}>
             {remainingSecs > 0 ? `Expires in ${formatCountdown(remainingSecs)}` : "Approval window expired"}
           </div>
         )}
@@ -548,7 +548,7 @@ export function PairDeviceModal({
                 <WifiIcon size={18} color="var(--sig-em)" />
                 <div>
                   <div style={{ fontSize: 12, fontWeight: 600 }}>Listening for nearby UniSync devices…</div>
-                  <div style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+                  <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                     Open UniSync on another device on the same Wi-Fi, or switch to Show PIN / QR.
                   </div>
                 </div>
@@ -561,9 +561,9 @@ export function PairDeviceModal({
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 620, display: "flex", alignItems: "center", gap: 6 }}>
                         <span className="trunc">{peer.device_name}</span>
-                        <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{peer.platform}</span>
+                        <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>{peer.platform}</span>
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
+                      <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
                         {peer.supports_nearby_pairing ? "Approval required" : "Use a PIN"}
                       </div>
                     </div>
@@ -608,7 +608,7 @@ export function PairDeviceModal({
               </button>
             </div>
             {offerError && (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, color: "var(--sig-rose)", fontSize: 11 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, color: "var(--sig-rose)", fontSize: 12 }}>
                 <span>{offerError}</span>
                 {/lockout|locked/i.test(offerError) && (
                   <button
@@ -632,7 +632,7 @@ export function PairDeviceModal({
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     Rotates in {formatCountdown(expirySecs || PIN_ROTATION_DEFAULT_SECS)}
                   </span>
                   <button type="button" className="btn xs" onClick={() => copyValue(offer.pin6!, notify, "Pairing PIN copied")}>
@@ -652,7 +652,7 @@ export function PairDeviceModal({
                 )}
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
                   <strong style={{ fontSize: 12 }}>Scan with UniSync mobile or desktop</strong>
-                  <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     Expires in {formatCountdown(expirySecs || QR_OFFER_DEFAULT_SECS)}
                   </span>
                   {offer?.qr_uri && (
@@ -666,7 +666,7 @@ export function PairDeviceModal({
             <div className="dev-row">
               <div style={{ minWidth: 0 }}>
                 <div className="caps">This Device Address</div>
-                <div className="mono trunc" style={{ fontSize: 10.5 }}>{selfEndpoint}</div>
+                <div className="mono trunc" style={{ fontSize: 12 }}>{selfEndpoint}</div>
               </div>
               <button type="button" className="btn xs" onClick={() => copyValue(selfEndpoint, notify, "Address copied")}>
                 <CopyIcon size={11} /> Copy
@@ -1465,10 +1465,10 @@ export function SettingsModal({
                           <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                             <PlatformIcon platform={peer.platform} size={14} />
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 11.5, fontWeight: 590 }} className="trunc">
+                              <div style={{ fontSize: 12, fontWeight: 590 }} className="trunc">
                                 {peer.device_name} {peer.is_self ? "(This device)" : ""}
                               </div>
-                              <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{peer.platform}</div>
+                              <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>{peer.platform}</div>
                             </div>
                           </div>
                           <div className="seg">
@@ -1504,7 +1504,7 @@ export function SettingsModal({
                             {rule.target_space === "work" ? "■ Work" : "● Personal"}
                           </span>
                           <span className="kbd">{rule.match_kind}</span>
-                          <span className="mono trunc" style={{ fontSize: 11 }}>{rule.pattern}</span>
+                          <span className="mono trunc" style={{ fontSize: 12 }}>{rule.pattern}</span>
                         </div>
                         <input
                           className="switch"
@@ -1609,8 +1609,8 @@ export function SettingsModal({
                           }}
                           onClick={() => void applyHotkeyPreset(pid)}
                         >
-                          <strong style={{ fontSize: 11.5 }}>{p.name}</strong>
-                          <small style={{ fontSize: 10, color: "var(--ink-3)", marginTop: 2 }}>{p.subtitle}</small>
+                          <strong style={{ fontSize: 12 }}>{p.name}</strong>
+                          <small style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>{p.subtitle}</small>
                         </button>
                       );
                     })}
@@ -1706,7 +1706,7 @@ export function SettingsModal({
                     />
                   </label>
                   <div className="ws-settings-divider" />
-                  <div className="ws-field-grid" style={{ fontSize: 10.5, color: "var(--ink-2)" }}>
+                  <div className="ws-field-grid" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                     <div><span className="kbd">{IS_MAC ? "⌘K" : "Ctrl+K"}</span> Focus Search</div>
                     <div><span className="kbd">{IS_MAC ? "⌘⇧S" : "Ctrl+Shift+S"}</span> Split &amp; Route to Team</div>
                     <div><span className="kbd">{IS_MAC ? "⌘E / ⌘⇧E" : "Ctrl+E / Ctrl+Shift+E"}</span> Enqueue / Load Paste Stack</div>
@@ -1803,8 +1803,8 @@ export function SettingsModal({
                             onChange={() => void saveClipboardPolicy(false, mode)}
                           />
                           <div>
-                            <div style={{ fontSize: 11.5, fontWeight: 590 }}>{title}</div>
-                            <div style={{ fontSize: 10, color: "var(--ink-3)" }}>{desc}</div>
+                            <div style={{ fontSize: 12, fontWeight: 590 }}>{title}</div>
+                            <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{desc}</div>
                           </div>
                         </div>
                       </label>
@@ -1845,7 +1845,7 @@ export function SettingsModal({
                             aria-invalid={!draftPolicy.policy}
                             aria-label="Custom limit in MB"
                           />
-                          <span style={{ fontSize: 11, color: "var(--ink-3)" }}>MB per clipboard item</span>
+                          <span style={{ fontSize: 12, color: "var(--ink-3)" }}>MB per clipboard item</span>
                           <button type="submit" className="btn" disabled={!draftPolicy.policy || policySaving !== null}>Apply</button>
                         </form>
                       ) : (
@@ -1903,9 +1903,9 @@ export function SettingsModal({
                     />
                   </label>
                   <div className="ws-settings-divider" />
-                  <strong style={{ fontSize: 11.5 }}>Ignored apps ({status.excluded_apps.length})</strong>
+                  <strong style={{ fontSize: 12 }}>Ignored apps ({status.excluded_apps.length})</strong>
                   {status.wayland_exclusion_limited && (
-                    <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+                    <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
                       Wayland restricts foreground app inspection; exclusions may not match every compositor window.
                     </small>
                   )}
@@ -1971,8 +1971,8 @@ export function SettingsModal({
                             <PlatformIcon platform={peer.platform} size={15} color={tint.dark} active={peer.connected || peer.is_self} />
                             <span className={`dot ${summary.online ? "" : "off"}`} />
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 11.5, fontWeight: 590 }} className="trunc">{peer.device_name}</div>
-                              <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{summary.detail}</div>
+                              <div style={{ fontSize: 12, fontWeight: 590 }} className="trunc">{peer.device_name}</div>
+                              <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{summary.detail}</div>
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
@@ -2003,7 +2003,7 @@ export function SettingsModal({
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>Direct Any-Size File Transfers (QUIC BLAKE3)</strong>
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11 }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
                       <input
                         className="switch"
                         type="checkbox"
@@ -2015,7 +2015,7 @@ export function SettingsModal({
                     </label>
                   </div>
                   <div className="setting-row">
-                    <span className="mono trunc" style={{ fontSize: 10.5, color: "var(--ink-2)" }} title={status.download_dir}>
+                    <span className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }} title={status.download_dir}>
                       Save folder: {status.download_dir}
                     </span>
                     <div style={{ display: "flex", gap: 5 }}>
@@ -2087,7 +2087,7 @@ export function SettingsModal({
                     <>
                       <div className="ws-settings-divider" />
                       <div className="ws-section-head">
-                        <strong style={{ fontSize: 11.5 }}>Active &amp; Recent ({transfers.length})</strong>
+                        <strong style={{ fontSize: 12 }}>Active &amp; Recent ({transfers.length})</strong>
                         {finishedTransfers > 0 && (
                           <button type="button" className="btn xs" onClick={() => void run(() => api.clearFinishedTransfers())}>
                             Clear finished
@@ -2101,7 +2101,7 @@ export function SettingsModal({
                           return (
                             <div className="dev-row" key={t.transfer_id} style={{ flexDirection: "column", alignItems: "stretch", gap: 5 }}>
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                <div style={{ fontSize: 11.5, fontWeight: 590 }}>
+                                <div style={{ fontSize: 12, fontWeight: 590 }}>
                                   {t.direction === "outgoing" ? "To " : "From "}
                                   {t.peer_device_name} · {t.total_files} {t.total_files === 1 ? "file" : "files"} ({formatSize(t.total_bytes)})
                                 </div>
@@ -2114,7 +2114,7 @@ export function SettingsModal({
                                   <div className="prog-track" style={{ flex: 1 }}>
                                     <div className="prog-fill" style={{ width: `${pct}%` }} />
                                   </div>
-                                  <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                     {pct}%{t.status === "transferring" ? ` · ${formatRate(t.bytes_per_sec)} ${formatEta(t.eta_secs)}` : ""}
                                   </span>
                                 </div>
@@ -2182,7 +2182,7 @@ export function SettingsModal({
                       </label>
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                      <small style={{ color: "var(--ink-3)", fontSize: 10 }}>Personal Circle only · Never used for LAN Team Circles.</small>
+                      <small style={{ color: "var(--ink-3)", fontSize: 12 }}>Personal Circle only · Never used for LAN Team Circles.</small>
                       <div style={{ display: "flex", gap: 5 }}>
                         {status.relay_token_configured && (
                           <button
@@ -2198,7 +2198,7 @@ export function SettingsModal({
                     </div>
                   </form>
                   <div className="ws-settings-divider" />
-                  <div className="mono" style={{ fontSize: 10, color: "var(--ink-3)", wordBreak: "break-all" }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", wordBreak: "break-all" }}>
                     QUIC: {status.quic_addr} · Circle: {status.circle_id.slice(0, 12) || "—"} (epoch {status.circle_epoch})
                   </div>
                   {status.iroh_node_id && (
@@ -2207,7 +2207,7 @@ export function SettingsModal({
                     </button>
                   )}
                   {remotePeers.map(peer => (
-                    <div className="mono" key={peer.device_id} style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                    <div className="mono" key={peer.device_id} style={{ fontSize: 12, color: "var(--ink-3)" }}>
                       {peer.device_name}: {presenceDetail(peer)}
                     </div>
                   ))}
@@ -2248,7 +2248,7 @@ export function SettingsModal({
                   </label>
                   {status.mcp_running && status.mcp_addr && (
                     <div className="dev-row">
-                      <span className="mono" style={{ fontSize: 10.5 }}>{status.mcp_addr}</span>
+                      <span className="mono" style={{ fontSize: 12 }}>{status.mcp_addr}</span>
                       <button type="button" className="btn xs" onClick={() => copyValue(status.mcp_addr!, notify, "MCP endpoint copied")}>
                         <CopyIcon size={11} /> Copy URL
                       </button>
@@ -2256,7 +2256,7 @@ export function SettingsModal({
                   )}
                   {status.mcp_running && status.mcp_token && (
                     <div className="dev-row">
-                      <span className="mono" style={{ fontSize: 10.5 }}>Bearer {status.mcp_token.slice(0, 12)}…</span>
+                      <span className="mono" style={{ fontSize: 12 }}>Bearer {status.mcp_token.slice(0, 12)}…</span>
                       <button type="button" className="btn xs" onClick={() => copyValue(status.mcp_token!, notify, "MCP token copied")}>
                         <CopyIcon size={11} /> Copy Token
                       </button>
@@ -2284,15 +2284,15 @@ export function SettingsModal({
                     </button>
                   </div>
                   {plugins.length === 0 ? (
-                    <small style={{ color: "var(--ink-3)", fontSize: 11 }}>
+                    <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
                       Place plugin manifests in your UniSync plugins folder, then click Refresh to approve and run them from the Detail Stage.
                     </small>
                   ) : (
                     plugins.map(p => (
                       <div className="dev-row" key={p.id}>
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 11.5, fontWeight: 600 }}>{p.name} <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>v{p.version}</span></div>
-                          <div style={{ fontSize: 10, color: "var(--ink-3)" }}>{p.description}</div>
+                          <div style={{ fontSize: 12, fontWeight: 600 }}>{p.name} <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>v{p.version}</span></div>
+                          <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{p.description}</div>
                         </div>
                         {p.approved && !p.needs_reapproval ? (
                           <button
@@ -2368,7 +2368,7 @@ export function SettingsModal({
                       <div className="prog-track" style={{ width: "100%" }}>
                         <div className="prog-fill" style={{ width: `${dlPct}%` }} />
                       </div>
-                      <small className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                      <small className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {updateProgress.stage} · {dlPct}% ({formatSize(updateProgress.downloaded_bytes)} / {formatSize(updateProgress.total_bytes)})
                       </small>
                     </div>
@@ -2379,7 +2379,7 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <strong>Encrypted Vault Backup</strong>
                   </div>
-                  <small style={{ color: "var(--ink-3)", fontSize: 11 }}>
+                  <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
                     Export or restore your SQLCipher clipboard history as a passphrase-encrypted <code className="mono">.unisync</code> archive.
                   </small>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -2399,7 +2399,7 @@ export function SettingsModal({
                         void handleBackupAction();
                       }}
                     >
-                      <strong style={{ fontSize: 11.5 }}>
+                      <strong style={{ fontSize: 12 }}>
                         {backupMode === "export" ? "Choose encryption passphrase" : "Enter backup passphrase"}
                       </strong>
                       <input
@@ -2409,7 +2409,7 @@ export function SettingsModal({
                         onChange={e => setBackupPassphrase(e.target.value)}
                         placeholder="Passphrase…"
                       />
-                      {strength && <small style={{ color: strength.color, fontSize: 10.5 }}>{strength.label}</small>}
+                      {strength && <small style={{ color: strength.color, fontSize: 12 }}>{strength.label}</small>}
                       <div style={{ display: "flex", gap: 5, justifyContent: "flex-end" }}>
                         <button type="button" className="btn xs" onClick={() => setBackupMode(null)}>Cancel</button>
                         <button type="submit" className="btn xs pri" disabled={backupBusy || !backupPassphrase.trim()}>
@@ -2426,7 +2426,7 @@ export function SettingsModal({
                       <Brand size={20} />
                       <div>
                         <strong style={{ fontSize: 12 }}>UniSync Aether v5.1</strong>
-                        <div style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                        <div style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           Open Source GPL-3.0 · Solar Icons (CC BY 4.0) · Zero-Cloud E2EE
                         </div>
                       </div>

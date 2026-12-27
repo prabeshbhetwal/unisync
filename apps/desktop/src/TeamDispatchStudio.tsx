@@ -169,14 +169,14 @@ function renderItemBadge(item: PasteItemDto) {
   if (item.primary_type === "File") {
     const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4);
     return (
-      <span className="kind-badge k-pdf mono" style={{ fontSize: 8.5 }}>
+      <span className="kind-badge k-pdf mono" style={{ fontSize: 12 }}>
         {ext || <FileIcon size={13} color="var(--sig-rose)" />}
       </span>
     );
   }
   if (item.is_code_snippet) {
     return (
-      <span className="kind-badge k-code mono" style={{ fontSize: 8.5 }}>
+      <span className="kind-badge k-code mono" style={{ fontSize: 12 }}>
         {item.code_language ? item.code_language.slice(0, 3).toUpperCase() : <CodeIcon size={13} color="var(--sig-violet)" />}
       </span>
     );
@@ -1063,7 +1063,7 @@ function Sender({
             <div className="prog-track">
               <div className="prog-fill" style={{ width: `${pct}%` }} />
             </div>
-            <span className="mono" style={{ fontSize: 10, color: "var(--sig-cyan)" }}>
+            <span className="mono" style={{ fontSize: 12, color: "var(--sig-cyan)" }}>
               {pct}% · {formatBytes(dv.transferred_bytes)} / {formatBytes(dv.total_bytes)}
             </span>
           </div>
@@ -1234,7 +1234,7 @@ function Sender({
                           </span>
                           <span>{tc.name}</span>
                         </span>
-                        <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                        <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {tc.online_member_count} on
                         </span>
                       </button>
@@ -1243,7 +1243,7 @@ function Sender({
                 )}
               </div>
             ) : (
-              <span className="mono" style={{ fontSize: 10.5, color: "var(--sig-amber)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
                 Team unavailable
               </span>
             )}
@@ -1344,7 +1344,7 @@ function Sender({
                     ) : (
                       <ShieldWarningIcon active size={13} color="var(--sig-amber)" />
                     )}
-                    <span className="mono trunc" style={{ fontSize: 11, fontWeight: 650 }}>
+                    <span className="mono trunc" style={{ fontSize: 12, fontWeight: 650 }}>
                       {primary?.masked_preview || "Sensitive item"}
                     </span>
                     <span
@@ -1353,7 +1353,7 @@ function Sender({
                     >
                       {primary?.label || "Shielded"}
                     </span>
-                    <span className="mono hide-sm" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                    <span className="mono hide-sm" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                       from {q.origin_device_name}
                     </span>
                   </div>
@@ -1393,7 +1393,7 @@ function Sender({
                     <TeamDiamondMark size={11} />
                     <span>Delivery status</span>
                   </div>
-                  <div className="mono" style={{ fontSize: 10, color: "var(--ink-3)", marginTop: 2 }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                     {deliverySummary(receipt)}
                   </div>
                 </div>
@@ -1449,12 +1449,12 @@ function Sender({
                         <div>
                           <div style={{ fontSize: 12.5, fontWeight: 620 }}>
                             {group.name}{" "}
-                            <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
+                            <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                               · {group.devices.length} target device{group.devices.length === 1 ? "" : "s"}
                             </span>
                           </div>
                           {group.note && (
-                            <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                               Private note included
                             </div>
                           )}
@@ -1474,10 +1474,10 @@ function Sender({
                                 aria-hidden="true"
                               />
                               <PlatformIcon platform={dv.recipient_platform} size={13} />
-                              <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600 }}>
                                 {dv.recipient_device_name}
                               </span>
-                              <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                 {dv.item_count} item{dv.item_count === 1 ? "" : "s"}
                               </span>
                             </div>
@@ -1516,7 +1516,7 @@ function Sender({
             </div>
 
             <footer className="dispatch-foot">
-              <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                 {deliverySummary(receipt)}
               </span>
               <div style={{ display: "flex", gap: 6 }}>
@@ -1548,7 +1548,7 @@ function Sender({
                           key={tab.id}
                           type="button"
                           className={`fchip${poolFilter === tab.id ? " on" : ""}`}
-                          style={{ height: 23, padding: "0 7px", fontSize: 10 }}
+                          style={{ height: 23, padding: "0 7px", fontSize: 12 }}
                           onClick={() => { setPoolFilter(tab.id); setCheckedIds([]); }}
                         >
                           {tab.label}
@@ -1603,7 +1603,7 @@ function Sender({
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "space-between",
-                        fontSize: 10,
+                        fontSize: 12,
                         color: "var(--sig-cyan)",
                       }}
                     >
@@ -1626,7 +1626,7 @@ function Sender({
 
                 <div className="pool-list">
                   {visiblePool.length === 0 ? (
-                    <div style={{ padding: "24px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 11.5 }}>
+                    <div style={{ padding: "24px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
                       {poolFilter === "unassigned" && unassignedItems.length === 0 && analyzed.routable.length > 0 ? (
                         <>
                           <span style={{ color: "var(--sig-em)", fontWeight: 600 }}>
@@ -1672,7 +1672,7 @@ function Sender({
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div
                               style={{
-                                fontSize: 11.5,
+                                fontSize: 12,
                                 fontWeight: 580,
                                 display: "flex",
                                 alignItems: "center",
@@ -1683,7 +1683,7 @@ function Sender({
                               {isOverridden && (
                                 <span
                                   className="btn xs amb"
-                                  style={{ height: 16, fontSize: 8.5, padding: "0 4px", cursor: "default" }}
+                                  style={{ height: 16, fontSize: 12, padding: "0 4px", cursor: "default" }}
                                 >
                                   SECRET · 15m
                                 </span>
@@ -1695,7 +1695,7 @@ function Sender({
                             <div
                               className="mono trunc"
                               style={{
-                                fontSize: 9.5,
+                                fontSize: 12,
                                 color: "var(--ink-3)",
                                 display: "flex",
                                 alignItems: "center",
@@ -1835,7 +1835,7 @@ function Sender({
                         }}
                         onClick={() => setOfflineDrawerExpanded((v) => !v)}
                       >
-                        <span className="mono" style={{ fontSize: 10, color: "var(--sig-amber)", fontWeight: 600 }}>
+                        <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 600 }}>
                           ○ {analyzed.quarantinedOffline.length} item
                           {analyzed.quarantinedOffline.length === 1 ? "" : "s"} unavailable while offline
                         </span>
@@ -1850,7 +1850,7 @@ function Sender({
                               alignItems: "center",
                               justifyContent: "space-between",
                               gap: 8,
-                              fontSize: 10.5,
+                              fontSize: 12,
                             }}
                           >
                             <span className="trunc" style={{ color: "var(--ink-2)" }}>
@@ -1879,7 +1879,7 @@ function Sender({
                   <span className="caps">
                     Choose recipients ({recipients.length})
                   </span>
-                  <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     Choose a person or device
                   </span>
                 </div>
@@ -1892,7 +1892,7 @@ function Sender({
                       border: "1px dashed var(--rim-hi)",
                       textAlign: "center",
                       color: "var(--ink-3)",
-                      fontSize: 11.5,
+                      fontSize: 12,
                     }}
                   >
                     {activeCircle ? "Invite a teammate to share items." : "Choose or join a team to send items."}
@@ -1952,11 +1952,11 @@ function Sender({
                             <div style={{ minWidth: 0 }}>
                               <div style={{ fontSize: 12.5, fontWeight: 620, display: "flex", alignItems: "center", gap: 5 }}>
                                 <span className="trunc">{member.display_name}</span>
-                                <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)", textTransform: "uppercase" }}>
+                                <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textTransform: "uppercase" }}>
                                   {member.role === "co_host" ? "CoHost" : member.role}
                                 </span>
                               </div>
-                              <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                              <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                 {assigned.length} item{assigned.length === 1 ? "" : "s"}
                                 {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""} ·{" "}
                                 {member.fingerprint_short}
@@ -2035,7 +2035,7 @@ function Sender({
                                 <span className={`dot${dev.online ? "" : " off"}`} style={{ width: 5, height: 5 }} />
                                 <PlatformIcon platform={dev.platform} size={11} />
                                 <span>{dev.device_name}</span>
-                                <span className="mono" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+                                <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                   {dev.online
                                     ? dev.latency_ms != null
                                       ? `${dev.latency_ms.toFixed(1)}ms`
@@ -2048,10 +2048,10 @@ function Sender({
                         </div>
 
                         {pinnedOnly && (
-                          <span style={{ color: "var(--ink-3)", fontSize: 11 }}>Items assigned to specific devices. Drop them on the person to share across devices.</span>
+                          <span style={{ color: "var(--ink-3)", fontSize: 12 }}>Items assigned to specific devices. Drop them on the person to share across devices.</span>
                         )}
                         {assigned.length > 0 && !checkedDevs.size && (
-                          <span style={{ color: "var(--sig-amber)", fontSize: 11 }}>Choose a device for this person.</span>
+                          <span style={{ color: "var(--sig-amber)", fontSize: 12 }}>Choose a device for this person.</span>
                         )}
                         <input
                           type="text"
@@ -2065,7 +2065,7 @@ function Sender({
                           placeholder={`Private note for ${member.display_name.split(" ")[0]}…`}
                           aria-label={`Private note for ${member.display_name}`}
                           style={{
-                            fontSize: 10.5,
+                            fontSize: 12,
                             padding: "4px 8px",
                             borderRadius: 7,
                             background: "var(--surface-well)",
@@ -2083,7 +2083,7 @@ function Sender({
             {/* Recipients, expiry and Undo */}
             <footer className="dispatch-foot">
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)" }}>
+                <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                   {checkedIds.length ? "Choose who gets the checked items." :
                     !planRoutes ? "Choose a device for each recipient." : toastMsg ||
                     `${routedCount}/${analyzed.routable.length} items selected${
@@ -2095,7 +2095,7 @@ function Sender({
                     }`}
                 </span>
 
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 10.5, color: "var(--ink-3)" }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--ink-3)" }}>
                   <span>Expires</span>
                   <select
                     value={overriddenIds.length > 0 ? 900 : ttlSecs}
@@ -2107,7 +2107,7 @@ function Sender({
                       border: "1px solid var(--rim)",
                       borderRadius: 7,
                       padding: "2px 7px",
-                      fontSize: 10.5,
+                      fontSize: 12,
                       fontFamily: "var(--font-mono)",
                     }}
                   >
@@ -2118,7 +2118,7 @@ function Sender({
                     ))}
                   </select>
                 </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
                   Undo
                   <select value={undoSeconds} onChange={e => {
                     const seconds = undoChoices.find(value => value === Number(e.target.value)) ?? 10;

@@ -12,7 +12,7 @@ import {
 import { shouldPromptForUpdate } from "../src/App";
 import { OtpPillCard } from "../src/OtpPill";
 import { OtpSettingsSection } from "../src/OtpSettingsSection";
-import { computeBlake3DisplayHash, computeDeliveryReceipt, DeliveryReceiptBadge } from "../src/receipts";
+import { computeDeliveryReceipt, receiptMark } from "../src/receipts";
 import {
   buildClipboardPolicy,
   defaultLimitMibForPlatform,
@@ -254,9 +254,9 @@ describe("Smart Actions, History & Spaces Helpers", () => {
     expect(historySectionFor({ is_pinned: false, updated_ms: now - 24 * 3600_000 }, now)).toBe("Yesterday");
     expect(historySectionFor({ is_pinned: false, updated_ms: now - 5 * 24 * 3600_000 }, now)).toBe("Earlier");
 
-    // Deterministic Space resolution (CD-17)
+    // The Space is read from the clip and never guessed from the app it came from
     expect(resolveClipSpace(makeItem({ id: "sp-1", space_id: "work" }))).toBe("work");
-    expect(resolveClipSpace(makeItem({ id: "sp-2", source_app_name: "VS Code" }))).toBe("work");
+    expect(resolveClipSpace(makeItem({ id: "sp-2", source_app_name: "VS Code" }))).toBe("personal");
     expect(resolveClipSpace(makeItem({ id: "sp-3", source_app_name: "Safari" }))).toBe("personal");
 
     // OTP Slot-1 priority (CD-14)
@@ -298,7 +298,7 @@ describe("Smart Actions, History & Spaces Helpers", () => {
 });
 
 describe("Delivery Receipts & SettingsModal Helpers", () => {
-  test("computeDeliveryReceipt distinguishes local, online, all, and limit states plus BLAKE3 hash", () => {
+  test("computeDeliveryReceipt distinguishes local, online, all, and limit states", () => {
     const selfPeer = makePeer({ device_id: "dev-self", device_name: "PraBookPro", is_self: true });
     const remote1 = makePeer({ device_id: "dev-pc", device_name: "PrabeshPC", connected: true });
     const remote2 = makePeer({ device_id: "dev-phone", device_name: "Pixel", connected: false, transport_tier: null });
@@ -313,12 +313,33 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
         peers,
       ).state,
     ).toBe("limit");
+  });
 
-    const hash = computeBlake3DisplayHash(makeItem({ id: "clip-hash", updated_ms: 12345, total_size_bytes: 99 }));
-    expect(hash).toMatch(/^b3:[0-9a-f]{4}…[0-9a-f]{4}$/);
-    expect(hash).toBe(
-      computeBlake3DisplayHash(makeItem({ id: "clip-hash", updated_ms: 12345, total_size_bytes: 99 })),
-    );
+  test("receipts only claim what the acknowledgements prove", () => {
+    const self = makePeer({ device_id: "self", is_self: true });
+    const laptop = makePeer({ device_id: "laptop", device_name: "Laptop", connected: true });
+    const phone = makePeer({ device_id: "phone", device_name: "Phone", connected: false });
+    const text = (acked: string[]) => makeItem({ acked_peer_ids: acked });
+
+    expect(computeDeliveryReceipt(text([]), [self]).summaryText).toBe("Only on this device");
+    expect(computeDeliveryReceipt(text([]), [self, laptop]).summaryText).toBe("Waiting to reach Laptop");
+    expect(computeDeliveryReceipt(text(["laptop"]), [self, laptop]).summaryText).toBe("Delivered to Laptop");
+    expect(computeDeliveryReceipt(text(["laptop"]), [self, laptop, phone]).summaryText).toBe("Delivered to 1 of 2 other devices");
+    expect(computeDeliveryReceipt(text(["laptop", "phone"]), [self, laptop, phone]).summaryText).toBe("Delivered to all 2 other devices");
+    // An attachment acknowledgement covers its details only, so it never reads as delivered.
+    const file = makeItem({ primary_type: "File", blob_cached_locally: true, acked_peer_ids: ["laptop"] });
+    expect(computeDeliveryReceipt(file, [self, laptop]).summaryText).toBe("Details received by Laptop");
+  });
+
+  test("list marks appear only while something is still missing", () => {
+    const self = makePeer({ device_id: "self", is_self: true });
+    const laptop = makePeer({ device_id: "laptop", device_name: "Laptop" });
+    const mark = (item: PasteItemDto, peers: PeerDto[]) => receiptMark(computeDeliveryReceipt(item, peers));
+    expect(mark(makeItem({ acked_peer_ids: [] }), [self])).toBeNull();
+    expect(mark(makeItem({ acked_peer_ids: ["laptop"] }), [self, laptop])).toBeNull();
+    expect(mark(makeItem({ acked_peer_ids: [] }), [self, laptop])).toMatchObject({ kind: "waiting", label: "Waiting to reach Laptop" });
+    expect(mark(makeItem({ primary_type: "File", blob_cached_locally: false, acked_peer_ids: ["laptop"] }), [self, laptop]))
+      .toMatchObject({ kind: "remote", label: "Not downloaded yet" });
   });
 
   test("custom caps round-trip bytes and never interpret malformed input as unlimited", () => {
@@ -363,7 +384,7 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
     const item = makeItem({ origin_device_id: "self", acked_peer_ids: ["desktop"] });
     const pending = computeDeliveryReceipt(item, [self, desktop, phone]);
     expect(pending.countLabel).toBe("2/3");
-    expect(pending.summaryText).toContain("unconfirmed");
+    expect(pending.summaryText).toBe("Delivered to 1 of 2 other devices");
     expect(pending.rows.find(row => row.deviceId === "phone")?.connected).toBe(false);
     const connected = computeDeliveryReceipt(item, [self, desktop, { ...phone, connected: true }]);
     expect(connected.countLabel).toBe("2/3");
@@ -376,7 +397,7 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
     expect(work.countLabel).toBe("2/2");
     expect(work.rows.map(row => row.deviceId)).toEqual(["self", "desktop", "phone"]);
     expect(work.rows.find(row => row.deviceId === "phone")).toMatchObject({
-      gated: true, acked: false, statusLabel: "Not eligible",
+      gated: true, acked: false, statusLabel: "Not shared with this device",
     });
     const edited = computeDeliveryReceipt({ ...item, origin_device_id: "phone" }, [self, desktop, phone]);
     expect(edited.rows.find(row => row.deviceId === "phone")?.acked).toBe(false);
@@ -457,8 +478,8 @@ describe("Delivery Receipts & SettingsModal Helpers", () => {
   });
 });
 
-describe("Aether v5.1 SSR Component Smoke Renders", () => {
-  test("OtpPillCard, OtpSettingsSection, OtpCountdownBadge, Transport, and DeliveryReceiptBadge render cleanly", () => {
+describe("Component smoke renders", () => {
+  test("OtpPillCard, OtpSettingsSection, OtpCountdownBadge, and Transport render cleanly", () => {
     const now = 1_750_000_000_000;
     const otpItem = makeItem({
       id: "otp-ssr",
@@ -516,18 +537,5 @@ describe("Aether v5.1 SSR Component Smoke Renders", () => {
       React.createElement(Transport, { peer: makePeer({ transport_tier: "Lan" }), showTier: true }),
     );
     expect(transportHtml).toContain("Direct LAN");
-
-    const receiptSummary = computeDeliveryReceipt(
-      makeItem({ acked_peer_ids: ["dev-pc"] }),
-      [
-        makePeer({ device_id: "dev-self", is_self: true }),
-        makePeer({ device_id: "dev-pc", device_name: "PrabeshPC" }),
-      ],
-    );
-    const receiptHtml = renderToStaticMarkup(
-      React.createElement(DeliveryReceiptBadge, { receipt: receiptSummary }),
-    );
-    expect(receiptHtml).toContain('data-receipt-state="all"');
-    expect(receiptHtml).toContain("BLAKE3 verified");
   });
 });
