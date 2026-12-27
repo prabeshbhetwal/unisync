@@ -511,7 +511,8 @@ mod linux_bridge {
 
     pub fn capture_summon_context() -> CapturedPlatformSummon {
         let cursor = get_linux_cursor_anchor();
-        let can_auto_paste = cursor.capabilities.auto_paste.can_auto_paste;
+        let can_auto_paste =
+            cursor.active_window.is_some() && crate::paste_target::x11_paste_available();
         let target = cursor.active_window.as_ref().map(|win| TargetAppContext {
             app_name: Some(win.app_name.clone()),
             app_id: win.wm_class.clone().or_else(|| win.wm_instance.clone()),

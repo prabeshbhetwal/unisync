@@ -6669,6 +6669,7 @@ dependencies = [
  "unisync-protocol",
  "uuid",
  "windows",
+ "x11rb",
  "zeroize",
 ]
 

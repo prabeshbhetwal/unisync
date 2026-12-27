@@ -49,3 +49,4 @@ unisync-platform-macos = { path = "../../../crates/unisync-platform-macos" }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 unisync-platform-linux = { path = "../../../crates/unisync-platform-linux" }
+x11rb = { version = "0.13", default-features = false, features = ["xtest"] }

@@ -18,6 +18,10 @@ pub(crate) use self::windows::ForegroundTracker;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+pub(crate) use self::x11::x11_paste_available;
 
 pub(crate) fn capture_external() -> Option<PasteTarget> {
     #[cfg(windows)]
@@ -90,10 +94,9 @@ pub(super) async fn send(
     }
     #[cfg(target_os = "macos")]
     if target.is_none() && !unisync_platform_macos::is_accessibility_trusted(false) {
-        let _ = tokio::task::spawn_blocking(|| {
-            unisync_platform_macos::is_accessibility_trusted(true)
-        })
-        .await;
+        let _ =
+            tokio::task::spawn_blocking(|| unisync_platform_macos::is_accessibility_trusted(true))
+                .await;
         return Err(MAC_ACCESSIBILITY_REQUIRED.into());
     }
     let target = target.ok_or_else(|| COPY_ONLY.to_string())?;
@@ -114,24 +117,7 @@ pub(super) async fn send(
 
     tokio::task::spawn_blocking(move || match target {
         #[cfg(windows)]
-        PasteTarget::Windows { hwnd, pid } => {
-            use unisync_platform_windows::{
-                get_foreground_hwnd, restore_foreground_hwnd, simulate_paste_ctrl_v,
-            };
-            let focused = || get_foreground_hwnd() == Some(hwnd) && windows::window_pid(hwnd) == pid;
-            if windows::window_pid(hwnd) != pid
-                || (!focused() && !restore_foreground_hwnd(hwnd, std::time::Duration::from_millis(250)))
-            {
-                return Err(COPY_ONLY.into());
-            }
-            if !windows::wait_for_hotkey_release() {
-                return Err(COPY_ONLY.into());
-            }
-            send_if_focused(focused, || {
-                simulate_paste_ctrl_v()
-                    .map_err(|err| format!("Copied to the clipboard. Use Ctrl+V. {err}"))
-            })
-        }
+        PasteTarget::Windows { hwnd, pid } => windows::paste_to_focused(hwnd, pid),
         #[cfg(target_os = "macos")]
         PasteTarget::Mac(pid) => {
             use unisync_platform_macos::{
@@ -149,20 +135,7 @@ pub(super) async fn send(
             macos::paste_to_focused(pid).ok_or_else(|| COPY_ONLY.into())
         }
         #[cfg(target_os = "linux")]
-        PasteTarget::X11(xid) => {
-            use unisync_platform_linux::{
-                get_x11_active_window, restore_x11_active_window, simulate_paste_ctrl_v,
-            };
-            let focused = || get_x11_active_window().ok().flatten() == Some(xid);
-            if !focused() {
-                restore_x11_active_window(xid).map_err(|_| COPY_ONLY)?;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            send_if_focused(focused, || {
-                simulate_paste_ctrl_v()
-                    .map_err(|err| format!("Copied to the clipboard. Use Ctrl+V. {err}"))
-            })
-        }
+        PasteTarget::X11(xid) => x11::paste_to_focused(xid),
     })
     .await
     .map_err(|_| COPY_ONLY.to_string())?
@@ -174,7 +147,7 @@ const COPY_ONLY: &str =
 const MAC_ACCESSIBILITY_REQUIRED: &str =
     "Copied to the clipboard. Accessibility permission is needed for automatic paste. Use Command+V.";
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, test))]
 fn send_if_focused(
     focused: impl FnOnce() -> bool,
     inject: impl FnOnce() -> Result<(), String>,

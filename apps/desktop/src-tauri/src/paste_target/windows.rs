@@ -1,4 +1,4 @@
-use super::{lock_unpoisoned, AppState, PasteTarget};
+use super::{lock_unpoisoned, send_if_focused, AppState, PasteTarget, COPY_ONLY};
 use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -8,7 +8,9 @@ use windows::Win32::{
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
+            KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL,
+            VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
             GetClassNameW, GetWindowThreadProcessId, EVENT_SYSTEM_FOREGROUND,
@@ -91,13 +93,18 @@ impl Drop for ForegroundTracker {
     }
 }
 
-pub(super) fn wait_for_hotkey_release() -> bool {
+const MODIFIERS: [VIRTUAL_KEY; 5] = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
+
+fn modifiers_released() -> bool {
+    MODIFIERS
+        .into_iter()
+        .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0)
+}
+
+fn wait_for_hotkey_release() -> bool {
     let deadline = Instant::now() + Duration::from_millis(250);
     loop {
-        let released = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-            .into_iter()
-            .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0);
-        if released {
+        if modifiers_released() {
             return true;
         }
         if Instant::now() >= deadline {
@@ -105,4 +112,57 @@ pub(super) fn wait_for_hotkey_release() -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+pub(super) fn paste_to_focused(hwnd: isize, pid: u32) -> Result<(), String> {
+    use unisync_platform_windows::{
+        get_foreground_hwnd, is_foreground_window_elevated, restore_foreground_hwnd,
+    };
+
+    let focused = || get_foreground_hwnd() == Some(hwnd) && window_pid(hwnd) == pid;
+    if window_pid(hwnd) != pid
+        || (!focused() && !restore_foreground_hwnd(hwnd, Duration::from_millis(250)))
+        || !wait_for_hotkey_release()
+    {
+        return Err(COPY_ONLY.into());
+    }
+    if is_foreground_window_elevated() {
+        return Err(
+            "Copied to the clipboard. The target runs as Administrator. Use Ctrl+V.".into(),
+        );
+    }
+
+    let key = |virtual_key: VIRTUAL_KEY, release: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: virtual_key,
+                wScan: unsafe { MapVirtualKeyW(u32::from(virtual_key.0), MAPVK_VK_TO_VSC) } as u16,
+                dwFlags: if release {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let paste = [
+        key(VK_LCONTROL, false),
+        key(VK_V, false),
+        key(VK_V, true),
+        key(VK_LCONTROL, true),
+    ];
+    // Send one batch after the last foreground check. Do not release somebody else's modifiers.
+    send_if_focused(
+        || modifiers_released() && focused(),
+        || {
+            let sent = unsafe { SendInput(&paste, std::mem::size_of::<INPUT>() as i32) };
+            if sent == paste.len() as u32 {
+                Ok(())
+            } else {
+                Err(COPY_ONLY.into())
+            }
+        },
+    )
 }
