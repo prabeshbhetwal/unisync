@@ -1368,7 +1368,7 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
         }
         TeamCmd::Save { item, dest, json } => {
             let dest = std::path::absolute(dest).map_err(|e| {
-                eprintln!("Error: {e}");
+                eout!("Error: {e}");
                 1
             })?;
             let data = execute_ipc_or_offline(
@@ -1377,10 +1377,10 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
             )
             .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+                out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             } else {
                 for path in data.as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
-                    println!("Saved {path}");
+                    out!("Saved {path}");
                 }
             }
             Ok(())
