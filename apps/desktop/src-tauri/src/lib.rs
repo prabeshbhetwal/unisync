@@ -3789,7 +3789,8 @@ async fn test_imap_otp(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
     test_imap_connection(&merged)
         .await
         .map_err(|e| e.to_string())
@@ -3810,7 +3811,8 @@ async fn configure_imap_otp(
     .await
     .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
 
     if merged.enabled {
         merged.validate().map_err(|e| e.to_string())?;
@@ -3822,7 +3824,7 @@ async fn configure_imap_otp(
         if state.engine.otp_config().enabled {
             state
                 .engine
-                .start_imap_watcher(merged.clone())
+                .start_imap_watcher((*merged).clone())
                 .map_err(|e| e.to_string())?;
             state.imap_running.store(true, Ordering::Relaxed);
             *lock_unpoisoned(&state.imap_last_error) = None;

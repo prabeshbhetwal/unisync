@@ -31,7 +31,7 @@ use crate::otp::{
     extract_otp, has_explicit_code_context, is_clean_single_token_otp, validate_otp_regex,
     OtpCaptureInput, OtpConfig,
 };
-use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle, ImapWatcherStatus};
+use crate::otp_imap::{spawn_imap_watcher_with_checkpoint, ImapCheckpoint, ImapError, ImapOtpConfig, ImapOtpWatcherHandle, ImapWatcherStatus};
 use crate::pairing::{
     generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
     PairingInitiatorSession,
@@ -3137,7 +3137,7 @@ impl UniSyncEngine {
     /// Starts (or restarts) the opt-in local-only IMAP email OTP watcher.
     pub fn start_imap_watcher(
         self: &Arc<Self>,
-        config: ImapOtpConfig,
+        mut config: ImapOtpConfig,
     ) -> Result<(), EngineError> {
         let mut watcher = self.imap_watcher.lock().expect("imap watcher lock");
         // The full Spaces view also reads Circle membership. Never nest that
@@ -3146,18 +3146,25 @@ impl UniSyncEngine {
         if !self.otp_config().enabled || work_safe
             || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0
         {
+            zeroize::Zeroize::zeroize(&mut config);
             return Err(EngineError::State("Mail codes are paused".into()));
         }
         if let Some(mut previous) = watcher.take() {
             previous.stop();
         }
         let eng = Arc::clone(self);
-        let handle = spawn_imap_watcher(config, move |input| {
+        let checkpoint = ImapCheckpoint::new(&config, self.storage.clone(), self.identity.db_master_key());
+        let handle = spawn_imap_watcher_with_checkpoint(config, Some(checkpoint), move |input| {
             let eng = Arc::clone(&eng);
             async move {
-                if !eng.get_spaces_state().work_safe && eng.capture_otp(input).await.is_err() {
-                    warn!("Failed to capture a mail code");
+                if eng.get_spaces_state().work_safe {
+                    return false;
                 }
+                if eng.capture_otp(input).await.is_err() {
+                    warn!("Failed to capture a mail code");
+                    return false;
+                }
+                true
             }
         })?;
         *watcher = Some(handle);
@@ -6337,6 +6344,18 @@ fn load_otp_config_file(data_dir: &Path) -> OtpConfig {
             disabled()
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_otp_settings_pause_detection_and_preserve_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OTP_CONFIG_FILENAME);
+    let malformed = br#"{"enabled":true,"suppressed_senders":["#;
+    std::fs::write(&path, malformed).unwrap();
+    assert!(!load_otp_config_file(dir.path()).enabled);
+    assert_eq!(std::fs::read(path.with_extension("json.corrupt")).unwrap(), malformed);
+    assert!(!load_otp_config_file(dir.path()).enabled);
 }
 
 fn save_otp_config_file(data_dir: &Path, cfg: &OtpConfig) -> Result<(), EngineError> {

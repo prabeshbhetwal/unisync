@@ -11,6 +11,7 @@
 
 use crate::clock::now_unix_ms;
 use crate::otp::OtpCaptureInput;
+use crate::storage::Storage;
 use base64::Engine as _;
 use mail_parser::MessageParser;
 #[allow(deprecated)]
@@ -109,6 +110,12 @@ impl Default for ImapOtpConfig {
             use_idle: true,
             use_tls: true,
         }
+    }
+}
+
+impl zeroize::Zeroize for ImapOtpConfig {
+    fn zeroize(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
     }
 }
 
@@ -794,28 +801,49 @@ where
     F: Fn(OtpCaptureInput) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    struct WatcherConfig(ImapOtpConfig);
-    impl Drop for WatcherConfig {
-        fn drop(&mut self) {
-            zeroize::Zeroize::zeroize(&mut self.0.password);
+    spawn_imap_watcher_with_checkpoint(config, None, move |input| {
+        let future = on_capture(input);
+        async move {
+            future.await;
+            true
         }
-    }
-    let protected = WatcherConfig(config);
-    protected.0.validate()?;
+    })
+}
+
+pub(crate) fn spawn_imap_watcher_with_checkpoint<F, Fut>(
+    config: ImapOtpConfig,
+    checkpoint: Option<ImapCheckpoint>,
+    on_capture: F,
+) -> Result<ImapOtpWatcherHandle, ImapError>
+where
+    F: Fn(OtpCaptureInput) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    let config = zeroize::Zeroizing::new(config);
+    config.validate()?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (status_tx, status) = watch::channel(ImapWatcherStatus::default());
     let callback = Arc::new(on_capture);
 
     let task = tokio::spawn(async move {
-        let config = &protected.0;
-        let mut seen = SeenMessages::default();
+        let mut seen = checkpoint
+            .as_ref()
+            .map(ImapCheckpoint::load)
+            .unwrap_or_default();
         let poll_interval = config.effective_poll_interval();
         let mut delay = poll_interval;
 
         while !*stop_rx.borrow() {
             let last_success = status_tx.borrow().last_success_at_ms;
-            match run_imap_watch_session(config, &mut seen, &mut stop_rx, &status_tx, &callback)
-                .await
+            match run_imap_watch_session(
+                &config,
+                &mut seen,
+                checkpoint.as_ref(),
+                &mut stop_rx,
+                &status_tx,
+                &callback,
+            )
+            .await
             {
                 Ok(()) => break,
                 Err(error) => {
@@ -861,9 +889,57 @@ where
     })
 }
 
-#[derive(Default)]
+pub(crate) struct ImapCheckpoint {
+    storage: Arc<Storage>,
+    key: String,
+}
+
+impl ImapCheckpoint {
+    pub(crate) fn new(config: &ImapOtpConfig, storage: Arc<Storage>, key: &[u8; 32]) -> Self {
+        let mailbox = serde_json::to_vec(&(
+            "unisync-imap-mailbox-v1",
+            config.host.trim().to_ascii_lowercase(),
+            config.port,
+            &config.username,
+            &config.mailbox,
+        ))
+        .expect("serialize the IMAP mailbox identifier");
+        let hash = blake3::keyed_hash(key, &mailbox);
+        Self {
+            storage,
+            key: format!("imap-seen-v1/{hash}"),
+        }
+    }
+
+    fn load(&self) -> SeenMessages {
+        let mut seen = self
+            .storage
+            .read_config(&self.key)
+            .ok()
+            .flatten()
+            .filter(|raw| raw.len() < 8192)
+            .and_then(|raw| serde_json::from_str::<SeenMessages>(&raw).ok())
+            .unwrap_or_default();
+        seen.order.truncate(MAX_SEEN_UID_CACHE);
+        seen.uids.extend(seen.order.iter().copied());
+        seen
+    }
+
+    fn save(&self, seen: &SeenMessages) {
+        if seen.uid_validity.is_none() {
+            return;
+        }
+        let value = serde_json::to_string(seen).expect("serialize IMAP UID checkpoint");
+        if self.storage.write_config(&self.key, &value).is_err() {
+            warn!("Could not persist the local mail checkpoint");
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct SeenMessages {
     uid_validity: Option<u32>,
+    #[serde(skip)]
     uids: HashSet<u32>,
     order: VecDeque<u32>,
 }
@@ -871,13 +947,14 @@ struct SeenMessages {
 async fn run_imap_watch_session<F, Fut>(
     config: &ImapOtpConfig,
     seen: &mut SeenMessages,
+    checkpoint: Option<&ImapCheckpoint>,
     stop_rx: &mut watch::Receiver<bool>,
     status_tx: &watch::Sender<ImapWatcherStatus>,
     on_capture: &Arc<F>,
 ) -> Result<(), ImapError>
 where
     F: Fn(OtpCaptureInput) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
 {
     let (mut session, _) = connect_session(config).await?;
     session.login(&config.username, &config.password).await?;
@@ -905,7 +982,9 @@ where
 
         for uid in to_fetch.into_iter().rev() {
             if let Some(input) = session.uid_fetch_peek(uid).await? {
-                on_capture(input).await;
+                if !on_capture(input).await {
+                    continue;
+                }
             }
             seen.uids.insert(uid);
             seen.order.push_back(uid);
@@ -913,6 +992,9 @@ where
                 if let Some(oldest) = seen.order.pop_front() {
                     seen.uids.remove(&oldest);
                 }
+            }
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.save(seen);
             }
         }
         status_tx.send_modify(|status| {
