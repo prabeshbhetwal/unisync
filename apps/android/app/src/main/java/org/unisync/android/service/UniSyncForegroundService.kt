@@ -497,38 +497,14 @@ class UniSyncForegroundService : Service() {
                         powerLocks?.pulseSyncBurst(scope)
                     }
                     if (incomingOffers.isEmpty() || mainHasClipboardFocus.get()) {
-                        notifications.cancel(TRANSFER_NOTIFICATION_ID)
+                        notifications.cancel(TransferNotifications.OFFER_ID)
                     } else {
-                        val first = incomingOffers.first()
-                        val title = if (incomingOffers.size == 1) {
-                            "Incoming file from ${first.peerDeviceName}"
-                        } else {
-                            "${incomingOffers.size} incoming file transfers"
-                        }
-                        val body = if (incomingOffers.size == 1) {
-                            "${first.totalFiles} file(s) waiting for your approval"
-                        } else {
-                            "Open UniSync Transfers tab to accept or decline"
-                        }
-                        val openSend = PendingIntent.getActivity(
-                            this@UniSyncForegroundService,
-                            TRANSFER_NOTIFICATION_ID,
-                            Intent(this@UniSyncForegroundService, MainActivity::class.java).apply {
-                                putExtra(EXTRA_OPEN_TAB, TAB_SEND)
-                                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                            },
-                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                        )
-                        val notification = NotificationCompat.Builder(this@UniSyncForegroundService, TRANSFERS_CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_stat_unisync)
-                            .setContentTitle(title)
-                            .setContentText(body)
-                            .setContentIntent(openSend)
-                            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                            .setAutoCancel(true)
-                            .build()
-                        runCatching { notifications.notify(TRANSFER_NOTIFICATION_ID, notification) }
+                        val notification = TransferNotifications.offer(this@UniSyncForegroundService, incomingOffers)
+                        runCatching { notifications.notify(TransferNotifications.OFFER_ID, notification) }
                     }
+                    TransferNotifications.updateProgress(this@UniSyncForegroundService, transfers)
+                    // Copying a large file must not hold up the lock and offer updates above.
+                    scope.launch { TransferNotifications.settleEnded(applicationContext, transfers) }
                 }
         }
 
@@ -712,7 +688,7 @@ class UniSyncForegroundService : Service() {
         if (engineJob != null) nativeCleanupScope.launch { runCatching { UniSyncBridge.stop() } }
         getSystemService(NotificationManager::class.java)?.apply {
             cancel(PAIRING_NOTIFICATION_ID)
-            cancel(TRANSFER_NOTIFICATION_ID)
+            cancel(TransferNotifications.OFFER_ID)
         }
         super.onDestroy()
     }
@@ -997,7 +973,6 @@ class UniSyncForegroundService : Service() {
         private const val NOTIFICATION_ID = 14129
         private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"
         private const val PAIRING_NOTIFICATION_ID = 14130
-        private const val TRANSFER_NOTIFICATION_ID = 14131
         private const val CAPTURE_ACTION_REQUEST_CODE = 14132
         private const val STOP_ACTION_REQUEST_CODE = 14133
         internal const val RECOVERY_CHANNEL_ID = "unisync_sync_recovery"

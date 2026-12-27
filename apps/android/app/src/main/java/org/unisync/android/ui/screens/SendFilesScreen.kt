@@ -1,6 +1,7 @@
 package org.unisync.android.ui.screens
 
 import android.content.ActivityNotFoundException
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -47,7 +48,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -145,13 +149,16 @@ fun SendFilesScreen(
         }
     }
 
-    LaunchedEffect(model.sending, stateVersion) {
-        while (true) {
-            withContext(Dispatchers.IO) {
-                SendStageManager.refreshTransfers(context)
-            }?.let { transfers = it }
-            val active = transfers.any { it.status == "transferring" || it.status == "offered" }
-            delay(if (active) 400L else 1_800L)
+    // Every other change arrives through stateVersion, so only a running transfer needs polling.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(model.sending, stateVersion, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                withContext(Dispatchers.IO) {
+                    SendStageManager.refreshTransfers(context)
+                }?.let { transfers = it }
+                delay(400L)
+            } while (transfers.any { it.status == "transferring" })
         }
     }
 
@@ -330,7 +337,11 @@ fun SendFilesScreen(
             SettingsGroup("Receiving", UniSyncIcons.TypeFolder) {
                 SettingRow(
                     title = "Auto-accept from trusted Circle",
-                    subtitle = "Receives files into UniSync. Use Save as to choose where to keep a copy.",
+                    subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        "Received files go to Downloads/UniSync."
+                    } else {
+                        "Receives files into UniSync. Use Save as to choose where to keep a copy."
+                    },
                     modifier = Modifier.toggleable(
                         value = prefs.autoAcceptTransfers,
                         role = Role.Switch,
@@ -397,19 +408,19 @@ fun SendFilesScreen(
                             )
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.OPEN) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.OPEN) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Open") }
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.SAVE) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.SAVE) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Save as") }
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.SHARE) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.SHARE) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Share") }
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.COPY) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.COPY) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Copy") }
                             }

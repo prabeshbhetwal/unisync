@@ -173,5 +173,8 @@
         <receiver
             android:name=".clipboard.IncomingClipActionReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".service.TransferOfferActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>

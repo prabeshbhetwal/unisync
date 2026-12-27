@@ -14,6 +14,7 @@ import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.LocalAttachment
+import org.unisync.android.clipboard.ReceivedFiles
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.clipboard.openAttachment
 import org.unisync.android.clipboard.receivedAttachment
@@ -393,9 +394,11 @@ class ClipActions internal constructor(
         }
     }
 
-    internal fun transferFile(path: String, action: FileAction) {
+    internal fun transferFile(transferId: String, path: String, action: FileAction) {
         scope.launch {
-            val file = withContext(Dispatchers.IO) { runCatching { receivedAttachment(context, path) }.getOrNull() }
+            val file = withContext(Dispatchers.IO) {
+                runCatching { receivedAttachment(context, ReceivedFiles.locate(context, transferId, path)) }.getOrNull()
+            }
             if (file == null) {
                 hapticReject()
                 message("This file is unavailable")

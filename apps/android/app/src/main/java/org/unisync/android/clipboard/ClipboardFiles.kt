@@ -278,11 +278,13 @@ internal suspend fun Context.saveAttachment(path: String, target: Uri): Boolean 
     }.isSuccess
 }
 
+internal fun Context.viewIntent(file: LocalAttachment): Intent = Intent(Intent.ACTION_VIEW).apply {
+    setDataAndType(file.uri(this@viewIntent), file.mimeType)
+    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+}
+
 internal fun Context.openAttachment(file: LocalAttachment) {
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(file.uri(this@openAttachment), file.mimeType)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
+    val intent = viewIntent(file)
     try {
         startActivity(intent)
     } catch (e: ActivityNotFoundException) {
@@ -291,7 +293,9 @@ internal fun Context.openAttachment(file: LocalAttachment) {
     }
 }
 
-internal fun Context.shareAttachments(files: List<LocalAttachment>) {
+internal fun Context.shareAttachments(files: List<LocalAttachment>) = startActivity(shareIntent(files))
+
+internal fun Context.shareIntent(files: List<LocalAttachment>): Intent {
     val attachments = files.asClipData(this)
     val intent = Intent(if (files.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
         type = files.map { it.mimeType }.distinct().singleOrNull()
@@ -300,7 +304,7 @@ internal fun Context.shareAttachments(files: List<LocalAttachment>) {
         clipData = attachments
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         if (files.size == 1) putExtra(Intent.EXTRA_STREAM, attachments.getItemAt(0).uri)
-        else putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files.map { it.uri(this@shareAttachments) }))
+        else putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files.map { it.uri(this@shareIntent) }))
     }
-    startActivity(Intent.createChooser(intent, "Share files").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    return Intent.createChooser(intent, "Share files").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 }
