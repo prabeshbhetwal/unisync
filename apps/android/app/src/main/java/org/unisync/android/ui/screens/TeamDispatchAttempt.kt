@@ -6,7 +6,10 @@ package org.unisync.android.ui.screens
  */
 internal data class DispatchAttempt(val teamId: String?, val startedMs: Long, val knownBatchIds: Set<String>)
 
-/** The receipt [attempt] left behind, or null when it sent nothing. Throws when that can't be checked. */
+/**
+ * A receipt made after [attempt] started, or null. The engine gives no request id, so a match is
+ * only a hint: another send could have made it. Throws when that can't be checked.
+ */
 internal suspend fun TeamDispatchRepository.receiptOf(attempt: DispatchAttempt): BatchDispatchReceipt? =
     listReceipts(teamCircleId = attempt.teamId, limit = 20).firstOrNull {
         it.createdAtMs >= attempt.startedMs && it.batchId !in attempt.knownBatchIds
@@ -14,4 +17,5 @@ internal suspend fun TeamDispatchRepository.receiptOf(attempt: DispatchAttempt):
 
 internal const val SEND_UNCONFIRMED = "Couldn't confirm whether this was sent. UniSync checks its receipts before it sends again."
 internal const val EARLIER_SEND_UNKNOWN = "Couldn't check whether the last send went out. Try again."
-internal const val EARLIER_SEND_FOUND = "Your last send did go out. Check its receipt before you send again."
+internal const val SEND_POSSIBLY_FOUND =
+    "A new receipt appeared, but UniSync can't tell whether it is this send. Check it before you send again."

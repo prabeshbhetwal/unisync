@@ -26,7 +26,8 @@ internal data class ShareRosters(val teams: List<TeamRoster>, val selfUserId: St
 
 /**
  * Team recipients for content that is still only in memory. The team checks need a stored clip, and
- * a stored clip syncs with the user's own devices, so nothing is stored before [onContinue].
+ * a stored clip syncs with the user's own devices (the engine has no local-only save), so nothing is
+ * stored before [onContinue], which is the Send press itself.
  */
 @Composable
 internal fun UnsavedTeamsDestination(
@@ -80,8 +81,8 @@ internal fun UnsavedTeamsDestination(
             )
         }
         Text(
-            "Nothing has been saved or sent yet. Continuing saves this to UniSync, which also syncs it with your own " +
-                "devices, and checks it for private details. Your team gets it only when you press Send.",
+            "Nothing has been saved or sent yet. Sending saves this to UniSync, which also syncs it with your own " +
+                "devices, checks it for private details, and sends it to your team if nothing needs a look first.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.text.secondary
         )
@@ -94,8 +95,8 @@ internal fun UnsavedTeamsDestination(
                 when {
                     state.busy -> "Saving…"
                     recipients == 0 -> "Choose recipients"
-                    recipients == 1 -> "Save and review for 1 recipient"
-                    else -> "Save and review for $recipients recipients"
+                    recipients == 1 -> "Save, check and send to 1 recipient"
+                    else -> "Save, check and send to $recipients recipients"
                 }
             )
         }

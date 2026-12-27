@@ -270,6 +270,9 @@ internal class ShareDraftState(caption: String = "") {
     var undoDelaySecs by mutableIntStateOf(10)
 
     var busy by mutableStateOf(false)
+
+    /** Set when Send was pressed before the content was saved: the saved copy is checked, then sent. */
+    var sendAfterReview by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var notice by mutableStateOf<String?>(null)
     var pendingUndoId by mutableStateOf<String?>(null)

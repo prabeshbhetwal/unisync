@@ -65,11 +65,12 @@ private fun engineMayRun() = UniSyncForegroundService.engineState.value.let {
 /** Forgets the relay. When sync isn't running there is no engine left to tell. Blocking. */
 internal fun clearRelay(
     prefs: UniSyncPrefsState,
-    engineRunning: Boolean = engineMayRun(),
+    engineRunning: Boolean? = null,
     configure: (String, String) -> JSONObject = UniSyncBridge::configureRelay
 ): RelayResult = synchronized(relayLock) {
     prefs.updateRelay("", "")
-    val ok = !engineRunning || configured("", "", configure)
+    // Read under the lock: a start that is applying the relay must finish before this looks.
+    val ok = !(engineRunning ?: engineMayRun()) || configured("", "", configure)
     if (ok) prefs.updateRelayActive(false)
     RelayResult(
         ok,

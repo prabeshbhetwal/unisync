@@ -18,8 +18,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.unisync.android.ui.screens.EARLIER_SEND_FOUND
 import org.unisync.android.ui.screens.EARLIER_SEND_UNKNOWN
+import org.unisync.android.ui.screens.SEND_POSSIBLY_FOUND
 import org.unisync.android.ui.screens.SEND_UNCONFIRMED
 import org.unisync.android.ui.screens.ClipAvailability
 import org.unisync.android.ui.screens.ClipOcrStatus
@@ -963,12 +963,13 @@ class TeamDispatchLogicTest {
             }))
             controller.loadInitial(listOf(clipCleanId))
             val first = controller.submitTeamSend()
-            assertEquals(!receiptsFail, first.isSuccess)
+            assertTrue(first.isFailure)
+            if (!receiptsFail) assertEquals(SEND_POSSIBLY_FOUND, controller.state.dispatchError)
             if (receiptsFail) {
                 assertEquals(SEND_UNCONFIRMED, controller.state.dispatchError)
                 assertEquals(EARLIER_SEND_UNKNOWN, controller.submitTeamSend().exceptionOrNull()?.message)
                 receiptsDown = false
-                assertEquals(EARLIER_SEND_FOUND, controller.submitTeamSend().exceptionOrNull()?.message)
+                assertEquals(SEND_POSSIBLY_FOUND, controller.submitTeamSend().exceptionOrNull()?.message)
             }
             assertEquals(1, submissions)
             assertEquals(DispatchSection.RECEIPTS, controller.state.section)

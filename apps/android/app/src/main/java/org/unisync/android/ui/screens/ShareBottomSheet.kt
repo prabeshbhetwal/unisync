@@ -393,8 +393,11 @@ private fun SharePayload(
                 } else {
                     UnsavedTeamsDestination(state, repository) {
                         state.beginSend()
+                        state.sendAfterReview = true
                         scope.launch {
-                            state.stop(runCatching { saved() }.exceptionOrNull()?.message)
+                            val failure = runCatching { saved() }.exceptionOrNull()?.message
+                            if (failure != null) state.sendAfterReview = false
+                            state.stop(failure)
                         }
                     }
                 }
@@ -587,6 +590,15 @@ private fun TeamsDestination(
         mutableStateOf<Map<String, TeamShareSelection>?>(null)
     }
     val acknowledged = approvedTargets == state.teamSelections
+    LaunchedEffect(ready) {
+        if (!state.sendAfterReview) return@LaunchedEffect
+        state.sendAfterReview = false
+        if (ready.warnings.isEmpty() && ready.validTargets(state.teamSelections) && recipientCount > 0) {
+            session.send(itemIds, ready, null)
+        } else {
+            state.notice = "UniSync found something to review. It was not sent. Check the details, then press Send."
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (state.pendingUndoId != null) {

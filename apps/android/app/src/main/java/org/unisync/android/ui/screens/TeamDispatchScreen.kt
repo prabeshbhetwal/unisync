@@ -2162,7 +2162,8 @@ internal class TeamDispatchController(
 
     /**
      * Runs [submit] and returns its receipt. A failure can hide a send that did go out, so the
-     * receipts are checked before the error is reported and the draft is offered again.
+     * receipts are checked before the error is reported. A receipt found that way is shown, but the
+     * draft stays and the send is never reported as confirmed.
      */
     private suspend fun confirmed(teamId: String?, submit: suspend () -> BatchDispatchReceipt): BatchDispatchReceipt {
         val attempt = DispatchAttempt(teamId, System.currentTimeMillis(), state.batches.map { it.batchId }.toSet())
@@ -2179,8 +2180,11 @@ internal class TeamDispatchController(
             } catch (_: Exception) {
                 throw IllegalStateException(SEND_UNCONFIRMED, e)
             }
+            if (sent == null) throw e
+            // No request id ties a receipt to this send, so it is never reported as this send's result.
             unconfirmed = null
-            sent ?: throw e
+            showReceipt(sent)
+            throw IllegalStateException(SEND_POSSIBLY_FOUND, e)
         }
         unconfirmed = null
         return batch
@@ -2198,7 +2202,7 @@ internal class TeamDispatchController(
         unconfirmed = null
         if (sent != null) {
             showReceipt(sent)
-            error(EARLIER_SEND_FOUND)
+            error(SEND_POSSIBLY_FOUND)
         }
     }
 
