@@ -326,12 +326,21 @@ mod imap_seal {
 
     fn load_or_create_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
         let key_path = data_dir.join(IMAP_KEY_FILENAME);
-        if let Ok(bytes) = fs::read(&key_path) {
-            if bytes.len() == 32 {
+        match fs::read(&key_path) {
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
                 let mut key = Zeroizing::new([0u8; 32]);
+                if bytes.len() != key.len() {
+                    return Err("The IMAP credentials key is damaged.".into());
+                }
                 key.copy_from_slice(&bytes);
                 return Ok(key);
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Unable to read the IMAP credentials key: {err}")),
+        }
+        if data_dir.join(super::IMAP_VAULT_FILENAME).exists() {
+            return Err("The saved IMAP credentials key is missing.".into());
         }
         // Generate a fresh 256-bit key using two OS-backed UUIDv4s (Stage 3 can optionally
         // bind this 32-byte key into Apple Keychain on macOS).
@@ -352,6 +361,19 @@ mod imap_seal {
         let plain = chacha_open(&key, IMAP_VAULT_AAD, ciphertext).map_err(|e| e.to_string())?;
         Ok(Zeroizing::new(plain))
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn seal_windows_secret(data_dir: &Path, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    imap_seal::seal(data_dir, plaintext)
+}
+
+#[cfg(windows)]
+pub(crate) fn unseal_windows_secret(
+    data_dir: &Path,
+    bytes: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    imap_seal::unseal(data_dir, bytes)
 }
 
 pub(crate) fn save_sealed_imap_config(data_dir: &Path, cfg: &ImapOtpConfig) -> Result<(), String> {
@@ -846,10 +868,10 @@ fn unix_browser_manifest_targets() -> Vec<(&'static str, PathBuf, bool)> {
 pub(crate) fn register_browser_native_host(
     data_dir: &Path,
     chrome_extension_ids: &[String],
+    binary: &Path,
 ) -> Result<NativeHostRegistrationDto, String> {
     let normalized_ids = normalize_chrome_extension_ids(chrome_extension_ids)?;
-    let binary = resolve_unisync_cli_binary();
-    let launcher = write_native_host_launcher(data_dir, binary.as_deref())?;
+    let launcher = write_native_host_launcher(data_dir, Some(binary))?;
     let (chromium_manifest, firefox_manifest) =
         build_native_host_manifests(&launcher, &normalized_ids);
 
@@ -903,15 +925,9 @@ pub(crate) fn register_browser_native_host(
     }
 
     let mut warnings = Vec::new();
-    if binary.is_none() {
-        warnings.push(
-            "unisync CLI binary was not found alongside Desktop; launcher references 'unisync' on PATH."
-                .to_string(),
-        );
-    }
     if normalized_ids.is_empty() {
         warnings.push(
-            "Firefox is ready immediately. For Chrome/Edge/Brave, add your extension ID and re-register."
+            "For Chrome, Edge, or Brave, add the extension ID and re-register. Open the extension to verify its connection."
                 .to_string(),
         );
     }
@@ -920,7 +936,7 @@ pub(crate) fn register_browser_native_host(
         host_name: NATIVE_HOST_NAME.to_string(),
         registered: !registered_browsers.is_empty(),
         launcher_path: launcher.to_string_lossy().to_string(),
-        unisync_binary: binary.map(|p| p.to_string_lossy().to_string()),
+        unisync_binary: Some(binary.to_string_lossy().to_string()),
         registered_browsers,
         manifest_paths,
         chrome_extension_ids: normalized_ids,
@@ -932,13 +948,63 @@ pub(crate) fn register_browser_native_host(
     })
 }
 
+pub(crate) async fn verify_native_host(data_dir: &Path) -> Result<PathBuf, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let binary = resolve_unisync_cli_binary()
+        .ok_or("The UniSync browser integration executable is missing. Install a complete UniSync package before registering the extension.")?;
+    let mut command = tokio::process::Command::new(&binary);
+    command
+        .arg("native-host")
+        .env("UNISYNC_DATA_DIR", data_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+
+    let responsive = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut child = command.spawn().ok()?;
+        let mut input = child.stdin.take()?;
+        let mut output = child.stdout.take()?;
+        let request = br#"{"id":"registration","op":"ping"}"#;
+        input
+            .write_all(&(request.len() as u32).to_le_bytes())
+            .await
+            .ok()?;
+        input.write_all(request).await.ok()?;
+        drop(input);
+        let length = output.read_u32_le().await.ok()? as usize;
+        if length == 0 || length > 1_048_576 {
+            return None;
+        }
+        let mut body = vec![0; length];
+        output.read_exact(&mut body).await.ok()?;
+        let response: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let status = child.wait().await.ok()?;
+        Some(
+            status.success()
+                && response["id"] == "registration"
+                && response["ok"] == true
+                && response["data"]["desktop_active"] == true,
+        )
+    })
+    .await;
+    if matches!(responsive, Ok(Some(true))) {
+        Ok(binary)
+    } else {
+        Err("The browser integration executable could not connect to UniSync.".into())
+    }
+}
+
 pub(crate) fn inspect_native_host_status(
     data_dir: &Path,
     saved_extension_ids: &[String],
 ) -> (bool, Vec<String>, Option<String>) {
     let launcher = launcher_script_path(data_dir);
     let binary = resolve_unisync_cli_binary().map(|p| p.to_string_lossy().to_string());
-    if !launcher.is_file() {
+    if binary.is_none() || !launcher.is_file() {
         return (false, Vec::new(), binary);
     }
     let mut browsers = Vec::new();
@@ -965,6 +1031,17 @@ pub(crate) fn inspect_native_host_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unreadable_imap_key_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(IMAP_KEY_FILENAME);
+        fs::write(&key, b"corrupt key").unwrap();
+        fs::write(dir.path().join(IMAP_VAULT_FILENAME), b"saved credentials").unwrap();
+        assert!(load_sealed_imap_config(dir.path()).is_err());
+        assert_eq!(fs::read(key).unwrap(), b"corrupt key");
+    }
 
     #[test]
     fn imap_credential_vault_roundtrips_and_never_stores_plaintext_password() {
