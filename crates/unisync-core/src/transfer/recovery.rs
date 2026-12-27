@@ -112,6 +112,31 @@ pub(crate) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf
 }
 
 impl TransferRecord {
+    fn incoming_expired(&self, now_ms: u64) -> bool {
+        if self.snapshot.direction != TransferDirection::Incoming {
+            return false;
+        }
+        let age = now_ms.saturating_sub(self.snapshot.updated_at_ms);
+        match self.snapshot.status {
+            TransferStatus::Offered => age >= INCOMING_OFFER_RETENTION_MS,
+            TransferStatus::Transferring | TransferStatus::Failed => {
+                age >= INCOMING_PART_RETENTION_MS
+            }
+            _ => false,
+        }
+    }
+
+    fn staging_dir(&self) -> Option<PathBuf> {
+        let root = self.snapshot.save_dir.as_deref()?;
+        let key = self.partial_key?;
+        let directory = checked_destination(root, &format!(".unisync-staging-{key}")).ok()?;
+        if self.use_staging_dir && directory.canonicalize().ok().as_ref() == Some(&directory) {
+            Some(directory)
+        } else {
+            None
+        }
+    }
+
     fn needs_outgoing_sources(&self) -> bool {
         self.snapshot.direction == TransferDirection::Outgoing
             && (!self.snapshot.is_terminal()
@@ -129,6 +154,12 @@ impl TransferRecord {
 
     fn part_for(&self, entry: &TransferFileEntry) -> Option<PathBuf> {
         let key = self.partial_key?;
+        if self.use_staging_dir {
+            return Some(
+                self.staging_dir()?
+                    .join(format!("part-{}", entry.file_index)),
+            );
+        }
         let root = self.snapshot.save_dir.as_deref()?;
         let path = checked_destination(root, &entry.relative_path).ok()?;
         Some(path.with_file_name(format!(".unisync-part-{key}-{}.tmp", entry.file_index)))
@@ -136,6 +167,15 @@ impl TransferRecord {
 
     pub(super) fn discard_parts(&self) {
         if self.partial_key.is_none() {
+            return;
+        }
+        if self.use_staging_dir {
+            if let Some(dir) = self.staging_dir() {
+                for entry in self.snapshot.entries.iter().filter(|entry| !entry.is_dir) {
+                    let _ = std::fs::remove_file(dir.join(format!("part-{}", entry.file_index)));
+                }
+                let _ = std::fs::remove_dir(dir);
+            }
             return;
         }
         for entry in self
@@ -160,11 +200,16 @@ impl FileTransferStore {
         let mut store = Self::new(dir, auto);
         for mut record in journal.load()? {
             let id = record.snapshot.transfer_id;
-            if record.scope.is_none()
+            if record.incoming_expired(now_unix_ms())
+                || record.scope.is_none()
                 || journal.scope(record.snapshot.peer_device_id) != record.scope
             {
                 journal.forget(id)?;
+                record.discard_parts();
                 continue;
+            }
+            if record.snapshot.is_terminal() && record.snapshot.status != TransferStatus::Failed {
+                record.discard_parts();
             }
             record.snapshot.bytes_per_sec = 0;
             record.snapshot.eta_secs = None;
@@ -222,6 +267,31 @@ impl FileTransferStore {
             journal.save(record)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn prune_expired_incoming(&self) {
+        let now = now_unix_ms();
+        let mut discarded = Vec::new();
+        self.transfers
+            .write()
+            .expect("transfers")
+            .retain(|id, state| {
+                if !state.incoming_expired(now) || state.receive_lock.try_lock().is_err() {
+                    return true;
+                }
+                if self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.forget(*id).is_err())
+                {
+                    return true;
+                }
+                discarded.push(state.record.clone());
+                false
+            });
+        for record in discarded {
+            record.discard_parts();
+        }
     }
 
     pub(crate) fn stop(&self) {
@@ -396,7 +466,17 @@ impl FileTransferStore {
                 remove_empty_folders(created);
                 return Err(error);
             }
-            next.partial_key = Some(Uuid::new_v4());
+            if next.snapshot.total_files != 0 {
+                let key = Uuid::new_v4();
+                let staging = dir.join(format!(".unisync-staging-{key}"));
+                if let Err(error) = create_staging_dir(&staging) {
+                    remove_empty_folders(created);
+                    return Err(format!("could not prepare a transfer folder: {error}"));
+                }
+                created.push(staging);
+                next.partial_key = Some(key);
+                next.use_staging_dir = true;
+            }
             next.snapshot.save_dir = Some(dir);
             next.snapshot.status = if next.snapshot.total_files == 0 {
                 next.snapshot.eta_secs = Some(0);
@@ -502,6 +582,8 @@ impl FileTransferStore {
         next.snapshot.error = None;
         next.snapshot.current_file = None;
         next.snapshot.status = if next.snapshot.completed_files == next.snapshot.total_files {
+            next.snapshot.bytes_per_sec = 0;
+            next.snapshot.eta_secs = Some(0);
             TransferStatus::Completed
         } else {
             TransferStatus::Transferring
@@ -509,6 +591,11 @@ impl FileTransferStore {
         next.snapshot.updated_at_ms = now_unix_ms();
         next.installing = None;
         self.save(&next).map_err(|e| e.to_string())?;
+        if next.snapshot.status == TransferStatus::Completed {
+            if let Some(staging) = next.staging_dir() {
+                let _ = std::fs::remove_dir(staging);
+            }
+        }
         state.record = next;
         state.active_file_bytes = 0;
         Ok(state.snapshot.clone())
@@ -576,6 +663,31 @@ fn remove_empty_folders(created: Vec<PathBuf>) {
     for path in created.into_iter().rev() {
         let _ = std::fs::remove_dir(path);
     }
+}
+
+fn create_staging_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // The NUL-terminated path remains live for the Windows API call.
+        if unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) } == 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = std::fs::remove_dir(path);
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

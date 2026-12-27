@@ -913,15 +913,23 @@ impl UniSyncEngine {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_transfer_prune = Instant::now();
                 loop {
                     tokio::select! {
                         _ = stop.recv() => break,
                         _ = tick.tick() => {
+                            let prune_transfers = last_transfer_prune.elapsed().as_secs() >= 3600;
+                            if prune_transfers {
+                                last_transfer_prune = Instant::now();
+                            }
                             let sweep_eng = eng.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = sweep_eng.purge_expired_items();
                                 sweep_eng.purge_expired_bridges();
                                 sweep_eng.purge_expired_team_state();
+                                if prune_transfers {
+                                    sweep_eng.transfers.prune_expired_incoming();
+                                }
                             })
                             .await;
                         }
