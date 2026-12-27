@@ -1317,7 +1317,9 @@ impl AppState {
             media_ttl_days: prefs.media_ttl_days,
             max_storage_mb: prefs.max_storage_mb,
             sparkle_backend: sparkle_backend_label(),
-            native_sparkle_active: native_sparkle_active(),
+            native_sparkle_active: native_sparkle_active()
+                && effective_update_feed_url(Some(prefs.sparkle_feed_url.clone()))
+                    == default_feed_url(),
             sparkle_feed_url: prefs.sparkle_feed_url,
             auto_check_updates: prefs.auto_check_updates,
             mcp_running,
