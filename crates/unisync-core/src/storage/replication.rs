@@ -240,9 +240,6 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
 fn materialize(state: &ReplicaState) -> PasteRecord {
     let mut record = state.base.clone();
     for mutation in &state.mutations {
-        if matches!(mutation, PasteMutation::Delete { hlc, .. } if *hlc < state.base.updated_hlc) {
-            continue;
-        }
         apply(&mut record, mutation);
     }
     record

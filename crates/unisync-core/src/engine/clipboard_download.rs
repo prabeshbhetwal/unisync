@@ -532,6 +532,7 @@ impl UniSyncEngine {
         let (blob, bytes) = attachment(&record).ok_or_else(|| {
             EngineError::State("clipboard item has no downloadable attachment".into())
         })?;
+        let _blob_write = self.blob_lifecycle.read().await;
         self.cache_clipboard_attachment(&record, blob, true).await?;
         if !self.storage.finish_clipboard_download(item, true, bytes)? {
             return Err(EngineError::State("clipboard item is unavailable".into()));
@@ -704,6 +705,7 @@ impl UniSyncEngine {
             }
             // Stop in-flight automatic requests before applying a changed receiving-device policy
             // or yielding to an explicit user `keep_clipboard_item_offline` call.
+            let _blob_write = self.blob_lifecycle.read().await;
             let result = tokio::select! {
                 biased;
                 _ = preempt.changed() => return Ok(()),

@@ -3290,11 +3290,7 @@ impl Storage {
         &self, hash: &[u8; 32], delete: impl FnOnce() -> T,
     ) -> Result<Option<T>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
-        let used: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM item_blob_hashes WHERE blob_hash = ?1)",
-            [hash.as_slice()], |row| row.get(0),
-        )?;
-        Ok((!used).then(delete))
+        Ok((!has_blob_owner(&conn, hash)?).then(delete))
     }
 
     /// Returns per-origin highest observed HLC cursors for causal reconnect catch-up (`SyncSummary`).
@@ -3922,7 +3918,6 @@ impl Storage {
             .sum();
         let budget = max_storage_bytes as u128;
         let mut trimming_history = false;
-        let mut cache_victims = HashSet::new();
         for (id, automatic, size, protected) in costs {
             if total <= if trimming_history { budget * 4 / 5 } else { budget } {
                 break;
@@ -3940,7 +3935,6 @@ impl Storage {
                 }
             }
             if automatic {
-                cache_victims.insert(id.clone());
                 tx.execute(
                     "UPDATE clipboard_downloads SET cached_bytes = 0, next_attempt_ms = NULL
                      WHERE item_id = ?1 AND kept_offline = 0",
@@ -3955,19 +3949,9 @@ impl Storage {
 
         replication::prune_evicted_replicas(&tx)?;
 
-        // Only the specific items demoted above give up their references.
-        // A second local capture, offline copy or undoable row still owns the bytes.
         let mut orphaned = Vec::new();
         for hash in candidate_hashes {
-            let mut stmt = tx.prepare("SELECT item_id FROM item_blob_hashes WHERE blob_hash = ?1")?;
-            let mut still_used = false;
-            for owner in stmt.query_map([hash.as_slice()], |r| r.get::<_, String>(0))? {
-                if !cache_victims.contains(&owner?) {
-                    still_used = true;
-                    break;
-                }
-            }
-            if !still_used && !orphaned.contains(&hash) {
+            if !orphaned.contains(&hash) && !has_blob_owner(&tx, &hash)? {
                 orphaned.push(hash);
             }
         }
@@ -4220,6 +4204,22 @@ fn write_paste_row(
     local_ref_paths: &[(usize, PathBuf)],
 ) -> Result<(), StorageError> {
     write_paste_row_with_space(tx, rec, local_ref_paths, None)
+}
+
+fn has_blob_owner(conn: &Connection, hash: &[u8; 32]) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM item_blob_hashes h JOIN paste_items p ON p.id = h.item_id
+            LEFT JOIN clipboard_downloads d ON d.item_id = p.id
+            WHERE h.blob_hash = ?1 AND (
+                d.item_id IS NULL OR d.kept_offline = 1 OR d.cached_bytes > 0
+                OR p.is_deleted = 1 OR p.local_only_deleted = 1 OR p.is_pinned = 1
+                OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
+            )
+        )",
+        [hash.as_slice()],
+        |row| row.get(0),
+    )?)
 }
 
 fn clear_clipboard_expiry(rec: &PasteRecord) -> bool {
@@ -5211,6 +5211,24 @@ mod tests {
         assert!(storage.is_clipboard_download_kept(record.id).unwrap());
         assert!(storage.has_cached_clipboard_download(record.id).unwrap());
         assert!(storage.get_item(older.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn demoted_download_metadata_does_not_own_cached_bytes() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let local = DeviceId([2; 16]);
+        let item = make_file_record(origin, "automatic.bin", b"payload", false, 10, 0, None);
+        let hash = item.representations[0].blob_ref.as_ref().unwrap().blob_hash;
+        storage.insert_or_merge_paste(&item, &[], true).unwrap();
+        storage.finish_clipboard_download(item.id, false, 7).unwrap();
+        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), None);
+        let outcome = storage.run_gc_with_expirations(30, u64::MAX, 0, Some(local)).unwrap();
+        assert!(outcome.orphaned.contains(&hash));
+        assert!(storage.get_item(item.id).unwrap().is_some());
+        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), Some(()));
+        storage.finish_clipboard_download(item.id, true, 7).unwrap();
+        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), None);
     }
 
     #[test]
@@ -6349,18 +6367,30 @@ mod tests {
     }
 
     #[test]
-    fn older_delete_cannot_hide_a_more_recent_copy() {
+    fn pinning_cannot_undo_a_delete_and_a_more_recent_copy_can_restore_it() {
         let storage = Storage::open_in_memory(&[1; 32]).unwrap();
         replication_circle(&storage);
         let origin = DeviceId([1; 16]);
         let now = now_unix_ms();
         let mut base = make_text_record(origin, "synthetic clipboard sample", now, 0);
         base.updated_hlc = HlcTimestamp::new(now + 3, 0, origin);
-        let state = ReplicaState { scope: SharingScope::Circle, mutations: vec![PasteMutation::Delete {
-            item_id: base.id, hlc: HlcTimestamp::new(now + 2, 0, origin),
-        }], base };
-        storage.accept_replica(&state, None).unwrap();
-        assert!(!storage.get_item(state.base.id).unwrap().unwrap().is_deleted);
+        let deleted = ReplicaState {
+            scope: SharingScope::Circle,
+            mutations: vec![
+                PasteMutation::Delete { item_id: base.id, hlc: HlcTimestamp::new(now + 2, 0, origin) },
+                PasteMutation::SetPinned { item_id: base.id, pinned: true, hlc: base.updated_hlc },
+            ],
+            base: base.clone(),
+        };
+        storage.accept_replica(&deleted, None).unwrap();
+        assert!(storage.get_item(base.id).unwrap().unwrap().is_deleted);
+        let restored = ReplicaState {
+            scope: SharingScope::Circle,
+            mutations: vec![PasteMutation::Restore { item_id: base.id, hlc: HlcTimestamp::new(now + 4, 0, origin) }],
+            base,
+        };
+        storage.accept_replica(&restored, None).unwrap();
+        assert!(!storage.get_item(restored.base.id).unwrap().unwrap().is_deleted);
     }
 
     #[test]
