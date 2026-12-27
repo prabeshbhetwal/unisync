@@ -177,6 +177,24 @@ async function refreshStorageCount() {
 
 await initAppearance();
 
+// Chromium browsers need this ID registered by the desktop app. Firefox uses
+// the fixed ID from the manifest, which the desktop already knows.
+const extensionId = extension.runtime.id || "";
+const idNode = document.getElementById("extension-id");
+if (idNode) idNode.textContent = extensionId;
+const copyId = document.getElementById("copy-extension-id");
+if (copyId) {
+  copyId.onclick = async () => {
+    const status = document.getElementById("connect-status");
+    try {
+      await navigator.clipboard.writeText(extensionId);
+      status.textContent = "Extension ID copied.";
+    } catch {
+      status.textContent = "Couldn't copy. Select the ID and copy it by hand.";
+    }
+  };
+}
+
 document.getElementById("space-profile-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
   const input = document.getElementById("space-profile-hint");
@@ -230,6 +248,10 @@ document.getElementById("mute-domain-form")?.addEventListener("submit", async (e
   const input = document.getElementById("mute-domain-input");
   const domain = String(input?.value || "").trim();
   if (!domain) return;
+  if (!/^(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+[\p{L}\p{N}-]{2,}(?:[/?#:]|$)/u.test(domain) && domain !== "localhost") {
+    setOtpStatus("Enter a website address such as example.com.");
+    return;
+  }
   try {
     const res = await sendRuntimeMessage({ type: "mute_otp_domain", domain });
     if (res?.ok === false) {

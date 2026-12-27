@@ -1,11 +1,14 @@
+// Chrome runs this file as a service worker and loads the suffix list here;
+// Firefox lists both files under background.scripts.
+if (typeof importScripts === "function") importScripts("psl.js");
+
 const extension = globalThis.browser ?? globalThis.chrome;
 // Vault mutations serialize on `queue`; network update checks, OTP lookups, and desktop probes run independently so they never deadlock clipboard actions.
-const hosts = ["org.unisync.host", "org.unisync.desktop"];
+const NATIVE_HOST = "org.unisync.host";
 const limit = 250;
 const PROBE_TTL_MS = 10_000;
 const OTP_CACHE_TTL_MS = 3_000;
 const BG_ALARM_NAME = "unisync-bg-sync";
-const BG_ALARM_PERIOD_MIN = 1;
 const DEFAULT_APPCAST_URL =
   "https://github.com/prabeshbhetwal/unisync/releases/latest/download/appcast.xml";
 const DEFAULT_OTP_SETTINGS = Object.freeze({
@@ -346,7 +349,11 @@ function normalizeWireClipItem(raw, fromDesktop = true) {
     raw.source ||
     (fromDesktop ? "UniSync Desktop" : "Browser");
   const space = normalizeSpace(raw.space ?? raw.space_id ?? raw.spaceId, "personal");
-  const kind = raw.kind || raw.paste_type || undefined;
+  const wireType = String(raw.type || "").toLowerCase();
+  // Text, and rich text the list only carries as text, is classified from its content.
+  const rich = wireType === "html" || wireType === "rtf";
+  const kind =
+    raw.kind || raw.paste_type || (["url", "color", "image", "file"].includes(wireType) ? wireType : undefined);
   return {
     id: String(raw.id || crypto.randomUUID()),
     kind,
@@ -365,6 +372,10 @@ function normalizeWireClipItem(raw, fromDesktop = true) {
     space_id: space === "work" ? 1 : 0,
     smartLens: raw.smart_lens || raw.smartLens || undefined,
     fromDesktop: Boolean(fromDesktop),
+    // The desktop list carries text previews only, so images and files can be
+    // shown here but not copied.
+    desktopOnly: Boolean(fromDesktop) && (kind === "image" || kind === "file"),
+    richOnDesktop: Boolean(fromDesktop) && rich,
     otpInfo: otpNorm?.otpInfo,
     otp_info: otpNorm?.otp_info,
     expiresAtMs: otpNorm?.expiresAtMs ?? (Number(raw.expires_at_ms ?? raw.expiresAtMs ?? 0) || undefined),
@@ -397,31 +408,61 @@ function normalizeOtpChannel(raw) {
   return "clipboard";
 }
 
-function domainMatchScore(pageHostname, domainHint, serviceName) {
-  const host = normalizeHostname(pageHostname);
-  if (!host) return 0;
-  const hint = normalizeHostname(domainHint);
-  if (hint) {
-    if (host === hint) return 300;
-    if (host.endsWith("." + hint) || hint.endsWith("." + host)) return 200;
-    const hintStem = hint.split(".")[0];
-    if (hintStem && hintStem.length >= 3 && host.split(".").includes(hintStem)) {
-      return 120;
-    }
+// A code is offered on a page only when its sender matches that site. Anything
+// short of that is left for the user to pick from the popup.
+const SERVICE_ALIASES = { aws: "amazon", npm: "npmjs", steam: "steampowered", citi: "citibank" };
+
+function siteOf(hostname) {
+  return globalThis.unisyncRegistrableDomain?.(normalizeHostname(hostname)) || "";
+}
+
+function nameMatchesSite(name, site) {
+  const label = site.split(".")[0].replace(/[^a-z0-9]/g, "");
+  const words = String(name).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (!label || !words.length) return false;
+  return [...words, words.join("")].some(
+    (word) => word === label || SERVICE_ALIASES[word] === label,
+  );
+}
+
+function otpMatchesSite(info, hostname) {
+  const site = siteOf(hostname);
+  if (!site || siteOf(info?.domain_hint || info?.domainHint) !== site) return false;
+  // The domain hint can come from the message text, so the sender or the
+  // service named by the message has to agree with it.
+  let corroborated = false;
+  const sender = String(info.sender_label || info.senderLabel || "").trim();
+  const address = /[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})/i.exec(sender)?.[1];
+  if (address) {
+    if (siteOf(address) !== site) return false;
+    corroborated = true;
+  } else if ((sender.match(/\p{L}/gu) || []).length >= 2) {
+    if (!nameMatchesSite(sender, site)) return false;
+    corroborated = true;
   }
-  if (serviceName) {
-    const svc = String(serviceName)
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "");
-    if (svc.length >= 3) {
-      const hostCompact = host.replace(/[^a-z0-9.]/g, "");
-      if (hostCompact.split(".").some((part) => part === svc || part.includes(svc))) {
-        return 100;
-      }
-    }
+  const service = String(info.service_name || info.serviceName || "").trim();
+  if (service) {
+    if (!nameMatchesSite(service, site)) return false;
+    corroborated = true;
   }
-  return 0;
+  return corroborated;
+}
+
+// The host a content script runs on, taken from the browser rather than from the
+// message. Insecure pages get no code, except on the local machine.
+function pageHostOf(sender) {
+  try {
+    const url = new URL(sender?.url);
+    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+    if (url.protocol !== "https:" && !local) return "";
+    if (sender.tab?.url && sender.frameId) {
+      const top = new URL(sender.tab.url);
+      if (top.origin !== url.origin) return "";
+    }
+    return normalizeHostname(url.hostname);
+  } catch {
+    return "";
+  }
 }
 
 function sanitizeOtpSettings(raw) {
@@ -537,24 +578,30 @@ function normalizeWireOtpItem(raw, fromDesktop = false) {
   };
 }
 
+function isExactHost(item, hostname) {
+  const info = item.otp_info || item.otpInfo;
+  return normalizeHostname(info?.domain_hint || info?.domainHint) === normalizeHostname(hostname);
+}
+
+// Codes for the current site first, the exact host before the rest of the site,
+// then the newest.
 function rankOtpItems(items, hostname, now = Date.now()) {
-  const scored = [];
-  for (const item of items || []) {
-    const exp = item.expires_at_ms ?? item.expiresAtMs;
-    if (typeof exp === "number" && exp > 0 && exp <= now) continue;
-    const info = item.otp_info || item.otpInfo;
-    if (!info) continue;
-    const score = domainMatchScore(
-      hostname,
-      info.domain_hint || info.domainHint,
-      info.service_name || info.serviceName,
+  return (items || [])
+    .filter((item) => {
+      const exp = item.expires_at_ms ?? item.expiresAtMs;
+      if (typeof exp === "number" && exp > 0 && exp <= now) return false;
+      return Boolean(item.otp_info || item.otpInfo);
+    })
+    .map((item) => ({
+      ...item,
+      site_match: otpMatchesSite(item.otp_info || item.otpInfo, hostname),
+    }))
+    .sort(
+      (a, b) =>
+        Number(b.site_match) - Number(a.site_match) ||
+        Number(isExactHost(b, hostname)) - Number(isExactHost(a, hostname)) ||
+        (b.updated_ms ?? b.created_ms ?? 0) - (a.updated_ms ?? a.created_ms ?? 0),
     );
-    const ts = item.updated_ms ?? item.created_ms ?? 0;
-    const conf = Number(info.confidence) || 0;
-    scored.push({ item, score, ts, conf });
-  }
-  scored.sort((a, b) => b.score - a.score || b.ts - a.ts || b.conf - a.conf);
-  return scored.map((entry) => entry.item);
 }
 
 function scheduleOtpSessionOp(op) {
@@ -674,34 +721,16 @@ async function clearCachedProbe() {
   }
 }
 
-async function probeHosts(excludeSet = null) {
-  const candidates = excludeSet ? hosts.filter((h) => !excludeSet.has(h)) : hosts;
-  if (!candidates.length) return [];
-  const results = await Promise.all(
-    candidates.map(async (host) => ((await native(host, { op: "ping", type: "ping" }))?.ok ? host : null)),
-  );
-  return results.filter(Boolean);
-}
-
 async function probe(force = false) {
   if (!force) {
     const cached = await readCachedProbe();
     if (cached.fresh) return { ok: true, desktopActive: Boolean(cached.activeHost) };
   }
-  const healthy = await probeHosts();
-  const found = healthy[0] || undefined;
-  await saveCachedProbe(found);
-  return { ok: true, desktopActive: Boolean(found) };
-}
-
-async function resolveActiveHost(allowProbe = true, forceProbe = false) {
-  const cached = await readCachedProbe();
-  if (cached.activeHost) return cached.activeHost;
-  if ((forceProbe || !cached.fresh) && allowProbe) {
-    await probe(true);
-    return activeHost;
-  }
-  return undefined;
+  const reply = await native(NATIVE_HOST, { op: "ping", type: "ping" });
+  // The host answers even when UniSync is closed; only desktop_active says it is running.
+  const running = reply?.ok === true && reply.data?.desktop_active === true;
+  await saveCachedProbe(running ? NATIVE_HOST : undefined);
+  return { ok: true, desktopActive: running };
 }
 
 function isNativeReplyFailure(reply, message) {
@@ -716,54 +745,21 @@ function isNativeReplyFailure(reply, message) {
   return false;
 }
 
-async function nativeWithFailover(message, timeoutMs = 1200, { forceProbe = false } = {}) {
-  const initialHost = await resolveActiveHost(true, forceProbe);
-  if (!initialHost) {
-    return { host: null, reply: null, desktopActive: false, attemptedHosts: [] };
+// `host` is set only when the desktop carried out the request.
+async function nativeRequest(message, timeoutMs = 1200) {
+  const cached = await readCachedProbe();
+  if (!cached.fresh) await probe(true);
+  if (!activeHost) return { host: null, reply: null, desktopActive: false, attempted: false };
+  const reply = await native(NATIVE_HOST, message, timeoutMs);
+  if (!isNativeReplyFailure(reply, message)) {
+    return { host: NATIVE_HOST, reply, desktopActive: true, attempted: true };
   }
-
-  const triedHosts = new Set([initialHost]);
-  const initialReply = await native(initialHost, message, timeoutMs);
-  if (!isNativeReplyFailure(initialReply, message)) {
-    return {
-      host: initialHost,
-      reply: initialReply,
-      desktopActive: true,
-      attemptedHosts: [initialHost],
-    };
-  }
-
-  // Primary host failed (null/timeout/disconnect, { ok: false }, or op-level non-execution).
-  // Exclude already-failed hosts when probing alternates so a primary host that still answers `ping`
-  // cannot be re-picked instead of trying the alternate healthy host.
-  let lastErrorReply = initialReply && typeof initialReply === "object" ? initialReply : null;
-  await clearCachedProbe();
-  const alternateHealthy = await probeHosts(triedHosts);
-
-  for (const altHost of alternateHealthy) {
-    triedHosts.add(altHost);
-    const altReply = await native(altHost, message, timeoutMs);
-    if (!isNativeReplyFailure(altReply, message)) {
-      await saveCachedProbe(altHost);
-      return {
-        host: altHost,
-        reply: altReply,
-        desktopActive: true,
-        attemptedHosts: Array.from(triedHosts),
-      };
-    }
-    if (altReply && typeof altReply === "object") {
-      lastErrorReply = altReply;
-    }
-  }
-
-  // Every reachable host failed this operation; clear cached probe so we never pin a failing host.
   await clearCachedProbe();
   return {
     host: null,
-    reply: lastErrorReply,
+    reply: reply && typeof reply === "object" ? reply : null,
     desktopActive: false,
-    attemptedHosts: Array.from(triedHosts),
+    attempted: true,
   };
 }
 
@@ -843,7 +839,7 @@ async function decryptRow(row, cryptoKey) {
   return JSON.parse(new TextDecoder().decode(decrypted));
 }
 
-async function putEncryptedItems(items) {
+async function putEncryptedItems(items, unreadable = []) {
   const cryptoKey = await getKey();
   const rows = await Promise.all(items.map((item) => encryptItem(item, cryptoKey)));
   const db = await openVaultDb();
@@ -852,7 +848,7 @@ async function putEncryptedItems(items) {
       const tx = db.transaction("items", "readwrite");
       const store = tx.objectStore("items");
       store.clear();
-      for (const row of rows) store.put(row);
+      for (const row of [...unreadable, ...rows]) store.put(row);
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
     });
@@ -861,6 +857,7 @@ async function putEncryptedItems(items) {
   }
   invalidateOtpCache();
   await extension.storage.local.set({ unisync_vault_updated_at: Date.now() });
+  scheduleMaintenance(items);
 }
 
 async function migrateLegacyStorage(cryptoKey) {
@@ -891,7 +888,7 @@ async function migrateLegacyStorage(cryptoKey) {
 async function getItems() {
   const cryptoKey = await getKey();
   const migrated = await migrateLegacyStorage(cryptoKey);
-  if (migrated !== null) return { items: migrated, corrupted: 0 };
+  if (migrated !== null) return { items: migrated, corrupted: 0, unreadable: [] };
 
   const db = await openVaultDb();
   let rows;
@@ -905,20 +902,21 @@ async function getItems() {
   } finally {
     db.close();
   }
-  if (!rows.length) return { items: [], corrupted: 0 };
+  if (!rows.length) return { items: [], corrupted: 0, unreadable: [] };
   const settled = await Promise.allSettled(rows.map((row) => decryptRow(row, cryptoKey)));
   const items = [];
-  let corrupted = 0;
-  for (const res of settled) {
+  const unreadable = [];
+  settled.forEach((res, index) => {
     if (res.status === "fulfilled") items.push(res.value);
-    else corrupted += 1;
-  }
+    else unreadable.push(rows[index]);
+  });
+  const corrupted = unreadable.length;
   if (items.length === 0 && corrupted > 0) {
     const err = new Error("Encrypted browser vault key does not match stored clips.");
     err.vaultCorrupted = true;
     throw err;
   }
-  return { items, corrupted };
+  return { items, corrupted, unreadable };
 }
 
 async function resetVault() {
@@ -1105,7 +1103,7 @@ async function getActiveOtps(hostname = "", force = false) {
     const fetchNow = Date.now();
     const genAtStart = otpCacheGeneration;
     const fetchSeq = ++otpFetchSeq;
-    const { reply, desktopActive } = await nativeWithFailover({ op: "active_otps" }, 450);
+    const { reply, desktopActive } = await nativeRequest({ op: "active_otps" }, 450);
     const desktopItems = [];
     if (reply?.ok && Array.isArray(reply.data)) {
       for (const raw of reply.data) {
@@ -1179,7 +1177,7 @@ async function getActiveOtps(hostname = "", force = false) {
 
 async function dispatchVault(msg) {
   if (msg.type === "RESET_VAULT") return resetVault();
-  const { items: stored, corrupted } = await getItems();
+  const { items: stored, corrupted, unreadable } = await getItems();
   const now = Date.now();
   const items = stored.filter(
     (i) => (!i.removedUntil || i.removedUntil > now) && !isVaultItemExpiredOtp(i, now),
@@ -1293,7 +1291,7 @@ async function dispatchVault(msg) {
   const kept = items.filter(
     (i) => i.pinned || i.removedUntil || ++recent <= limit,
   );
-  if (changed) await putEncryptedItems(kept);
+  if (changed) await putEncryptedItems(kept, unreadable);
   const cachedProbe = await readCachedProbe();
   const extra = await extension.storage.local.get(["unisync_last_update_check"]);
   const normalizedKept = kept.map((entry) => ({
@@ -1366,7 +1364,7 @@ async function dispatchAsync(msg) {
     const explicitDesktop = Boolean(msg.fromDesktop ?? msg.from_desktop);
     invalidateOtpCache();
 
-    const { host, reply: desktopReply, attemptedHosts } = await nativeWithFailover(
+    const { host, reply: desktopReply, attempted: desktopAttempted } = await nativeRequest(
       { op: "consume_otp", item_id: itemId, burn },
       1200,
     );
@@ -1380,7 +1378,6 @@ async function dispatchAsync(msg) {
 
     const desktopSucceeded = Boolean(host);
     const localHandled = Boolean(localReply?.handledLocal);
-    const desktopAttempted = attemptedHosts.length > 0;
 
     if (explicitDesktop ? !desktopSucceeded : !desktopSucceeded && !localHandled) {
       return {
@@ -1413,7 +1410,7 @@ async function dispatchAsync(msg) {
     const explicitDesktop = Boolean(msg.fromDesktop ?? msg.from_desktop);
     invalidateOtpCache();
 
-    const { host, reply: desktopReply, attemptedHosts } = await nativeWithFailover(
+    const { host, reply: desktopReply, attempted: desktopAttempted } = await nativeRequest(
       { op: "dismiss_otp", item_id: itemId, suppress_sender: suppressSender },
       1200,
     );
@@ -1425,7 +1422,6 @@ async function dispatchAsync(msg) {
 
     const desktopSucceeded = Boolean(host);
     const localHandled = Boolean(localReply?.handledLocal);
-    const desktopAttempted = attemptedHosts.length > 0;
 
     if (explicitDesktop ? !desktopSucceeded : !desktopSucceeded && !localHandled) {
       return {
@@ -1454,7 +1450,7 @@ async function dispatchAsync(msg) {
     if (!rawText.trim()) return { ok: false, error: "missing raw_text" };
     invalidateOtpCache();
 
-    const { reply, desktopActive } = await nativeWithFailover(
+    const { reply, desktopActive } = await nativeRequest(
       {
         op: "capture_otp",
         raw_text: rawText,
@@ -1532,7 +1528,7 @@ async function dispatchAsync(msg) {
       space: explicitSpace || configuredSpace || undefined,
     });
     invalidateOtpCache();
-    const { reply, desktopActive } = await nativeWithFailover(payload, 1800);
+    const { reply, desktopActive } = await nativeRequest(payload, 1800);
     invalidateOtpCache();
     if (reply?.ok) {
       return { ok: true, handled: true, desktopActive: true, data: reply.data, payload };
@@ -1554,146 +1550,89 @@ async function dispatchAsync(msg) {
       limit: msg.limit ?? 50,
       space: msg.space ?? "all",
     });
-    const { reply, desktopActive } = await nativeWithFailover(payload, 1200);
+    let { reply, desktopActive, attempted } = await nativeRequest(payload, 1200);
+    let truncated = false;
+    if (!reply && (await probe(true)).desktopActive) {
+      desktopActive = true;
+      for (const smaller of [10, 3, 1]) {
+        if (smaller >= (payload.limit ?? 50)) continue;
+        reply = await native(NATIVE_HOST, { ...payload, limit: smaller }, 1200);
+        if (reply?.ok) {
+          truncated = true;
+          break;
+        }
+      }
+    }
     if (reply?.ok && Array.isArray(reply.data)) {
       const normalized = reply.data
         .map((entry) => normalizeWireClipItem(entry, true))
         .filter(Boolean);
-      return { ok: true, items: normalized, desktopActive: true, payload };
+      return { ok: true, items: normalized, desktopActive: true, truncated, payload };
     }
     return {
       ok: true,
       items: [],
       desktopActive,
+      listFailed: attempted,
       payload,
     };
   }
 
-  if (action === "CAPTURE_DESKTOP") {
-    const [spaceSettings, detectedDomain] = await Promise.all([
-      getSpaceSettings(),
-      msg.tab_domain || msg.tabDomain ? Promise.resolve(undefined) : getActiveTabDomain(),
-    ]);
-    const hint = String(
-      msg.browser_profile_hint ?? msg.browserProfileHint ?? spaceSettings.browserProfileHint ?? "",
-    ).trim();
-    const rawDom = msg.tab_domain ?? msg.tabDomain ?? detectedDomain;
-    const dom =
-      rawDom && String(rawDom).includes("://")
-        ? extractTabDomain(String(rawDom))
-        : normalizeHostname(rawDom);
-    const explicitSpace = normalizeSpace(msg.space, "");
-    const configuredSpace =
-      spaceSettings.defaultSpace === "personal" || spaceSettings.defaultSpace === "work"
-        ? spaceSettings.defaultSpace
-        : "";
-    const resolvedSpace = explicitSpace || configuredSpace || undefined;
-    const nativeMsg =
-      typeof msg.text === "string" && msg.text.length > 0
-        ? buildNativeCopyPayload({
-            text: msg.text,
-            browser_profile_hint: hint,
-            tab_domain: dom,
-            space: resolvedSpace,
-          })
-        : {
-            op: "capture_now",
-            type: "capture_now",
-            ...(hint ? { browser_profile_hint: hint.slice(0, 128) } : {}),
-            ...(dom ? { tab_domain: dom } : {}),
-            ...(resolvedSpace ? { space: resolvedSpace } : {}),
-          };
-
-    invalidateOtpCache();
-    const { reply, desktopActive } = await nativeWithFailover(nativeMsg, 1800, { forceProbe: true });
-    invalidateOtpCache();
-    if (reply?.ok) {
-      return { ok: true, handled: true, desktopActive: true, payload: nativeMsg };
-    }
-    return { ok: true, handled: false, desktopActive: Boolean(desktopActive) };
-  }
   if (action === "BACKGROUND_SYNC") {
-    return runBackgroundMaintenance(Boolean(msg.force));
+    return runBackgroundMaintenance();
   }
   return null;
 }
 
-function readExistingAlarm(name) {
-  if (typeof extension.alarms?.get !== "function") return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const maybePromise = extension.alarms.get(name, (alarm) => {
-        if (extension.runtime?.lastError) resolve(null);
-        else resolve(alarm || null);
-      });
-      if (maybePromise && typeof maybePromise.then === "function") {
-        maybePromise.then(
-          (alarm) => resolve(alarm || null),
-          () => resolve(null),
-        );
-      }
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-async function ensureBackgroundAlarm() {
+// Wake only when a stored code or removed clip is due to be erased.
+function scheduleMaintenance(items) {
   try {
-    if (typeof extension.alarms?.create !== "function") return;
-    // Check for an existing alarm before creating so frequent SW wakes never reset the 1-min schedule.
-    const existing = await readExistingAlarm(BG_ALARM_NAME);
-    if (existing) return;
-    extension.alarms.create(BG_ALARM_NAME, {
-      periodInMinutes: BG_ALARM_PERIOD_MIN,
-    });
+    const due = items
+      .flatMap((item) => [
+        item.removedUntil,
+        item.otpInfo && !item.otpDismissed ? (item.expiresAtMs ?? item.expires_at_ms) : 0,
+      ])
+      .filter((at) => typeof at === "number" && at > 0);
+    if (due.length) extension.alarms?.create?.(BG_ALARM_NAME, { when: Math.min(...due) });
+    else void extension.alarms?.clear?.(BG_ALARM_NAME);
   } catch {
     /* alarms permission optional in older environments/tests */
   }
 }
 
-async function runBackgroundMaintenance(force = false) {
+async function runBackgroundMaintenance() {
   if (maintenanceInFlight) return maintenanceInFlight;
   maintenanceInFlight = (async () => {
     let purged = false;
     try {
-      await enqueueVault({ type: "PURGE_EXPIRED" });
+      const state = await enqueueVault({ type: "PURGE_EXPIRED" });
       purged = true;
+      scheduleMaintenance(state.items);
     } catch {
       /* vault may be locked or unavailable during startup */
     }
-    const probeRes = await probe(force);
-    const otpRes = await getActiveOtps("", Boolean(force || probeRes.desktopActive));
-    return {
-      ok: true,
-      purged,
-      desktopActive: Boolean(probeRes.desktopActive),
-      activeOtpCount: Array.isArray(otpRes?.items) ? otpRes.items.length : 0,
-      checkedAt: Date.now(),
-    };
+    return { ok: true, purged, checkedAt: Date.now() };
   })().finally(() => {
     maintenanceInFlight = null;
   });
   return maintenanceInFlight;
 }
 
+// Also replaces the once-a-minute alarm that earlier versions registered.
 extension.runtime?.onInstalled?.addListener(() => {
-  void ensureBackgroundAlarm();
-  void runBackgroundMaintenance(true).catch(() => {});
+  void extension.alarms?.clear?.(BG_ALARM_NAME);
+  void runBackgroundMaintenance().catch(() => {});
 });
 
 extension.runtime?.onStartup?.addListener(() => {
-  void ensureBackgroundAlarm();
-  void runBackgroundMaintenance(true).catch(() => {});
+  void runBackgroundMaintenance().catch(() => {});
 });
 
 extension.alarms?.onAlarm?.addListener((alarm) => {
   if (alarm?.name === BG_ALARM_NAME) {
-    void runBackgroundMaintenance(false).catch(() => {});
+    void runBackgroundMaintenance().catch(() => {});
   }
 });
-
-void ensureBackgroundAlarm();
 
 extension.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
@@ -1708,7 +1647,6 @@ extension.storage?.onChanged?.addListener((changes, area) => {
 const ASYNC_ACTIONS = new Set([
   "CHECK_UPDATES",
   "PROBE_DESKTOP",
-  "CAPTURE_DESKTOP",
   "NATIVE_COPY",
   "native_copy",
   "NATIVE_LIST",
@@ -1734,8 +1672,50 @@ const ASYNC_ACTIONS = new Set([
   "BACKGROUND_SYNC",
 ]);
 
+function isContentScript(sender) {
+  const own = extension.runtime.getURL?.("") ?? "";
+  if (own && sender.url?.startsWith(own)) return false;
+  return Boolean(sender.tab || sender.url);
+}
+
+async function dispatchContentScript(msg, sender) {
+  const host = pageHostOf(sender);
+  const matching = async () =>
+    host ? (await getActiveOtps(host)).items.filter((item) => item.site_match) : [];
+  switch (msg?.type) {
+    case "get_active_otps": {
+      const reply = await getActiveOtps(host);
+      return { ...reply, items: host ? reply.items.filter((item) => item.site_match) : [] };
+    }
+    case "consume_otp":
+    case "dismiss_otp": {
+      const itemId = String(msg.item_id || "");
+      if (!(await matching()).some((item) => item.id === itemId)) {
+        return { ok: false, error: "That code does not belong to this site." };
+      }
+      return dispatchAsync({
+        type: msg.type,
+        item_id: itemId,
+        ...(msg.type === "consume_otp" ? { burn: Boolean(msg.burn) } : { suppress_sender: false }),
+      });
+    }
+    case "mute_otp_domain": {
+      const domain = normalizeHostname(new URL(sender.url).hostname);
+      return dispatchAsync({ type: "mute_otp_domain", domain });
+    }
+    default:
+      return { ok: false, error: "Not available to web pages." };
+  }
+}
+
 extension.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== extension.runtime.id) return false;
+  if (isContentScript(sender)) {
+    dispatchContentScript(msg, sender).then(respond, (e) =>
+      respond({ ok: false, error: e?.message || String(e) }),
+    );
+    return true;
+  }
   if (ASYNC_ACTIONS.has(msg?.type)) {
     dispatchAsync(msg).then(respond, (e) =>
       respond({ ok: false, error: e?.message || String(e) }),

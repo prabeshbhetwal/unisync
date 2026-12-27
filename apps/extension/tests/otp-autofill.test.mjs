@@ -425,6 +425,35 @@ test("detects explicit autocomplete='one-time-code' and heuristic OTP/2FA inputs
   assert.equal(otpApi.detectOtpTarget(labeledInput)?.reason, "heuristic");
 });
 
+test("split boxes need code wording, and a code that does not fit is not filled", () => {
+  const doc = createMockDocument();
+  const row = (attrs) => {
+    const grid = new MockElement("div", attrs, doc);
+    const boxes = Array.from({ length: 4 }, () => new MockInputElement({ maxlength: "1" }, doc));
+    grid.append(...boxes);
+    doc.body.append(grid);
+    return boxes;
+  };
+  for (const label of ["PIN", "Product licence key"]) {
+    assert.equal(otpApi.detectOtpTarget(row({ "aria-label": label })[0]), null, label);
+  }
+  const boxes = row({ "aria-label": "Verification code" });
+  const target = otpApi.detectOtpTarget(boxes[0]);
+  assert.equal(target.kind, "grid");
+  assert.equal(otpApi.fillOtpTarget(target, "482910").filled, false);
+  assert.deepEqual(boxes.map((box) => box.value), ["", "", "", ""]);
+});
+
+test("nothing starts inside a frame from another origin", () => {
+  const doc = createMockDocument();
+  const bridge = { getActiveOtps: async () => ({ items: [] }) };
+  const foreign = { ...doc.defaultView, location: { hostname: "a.example", origin: "https://a.example" } };
+  foreign.top = { location: { origin: "https://b.example" } };
+  assert.equal(otpApi.initContentOtp(doc, foreign, bridge), null);
+  const blocked = { ...foreign, top: {} };
+  assert.equal(otpApi.initContentOtp(doc, blocked, bridge), null);
+});
+
 test("strictly excludes password, credit card, CVV, postal, search, and phone inputs", () => {
   const doc = createMockDocument();
 
@@ -511,79 +540,27 @@ test("detects 4-box, 6-box, and 8-box split multi-box OTP grids and rejects non-
   assert.equal(otpApi.detectOtpTarget(threeBoxes[0]), null);
 });
 
-test("ranks active OTPs by exact/suffix domain_hint first, then recency, filtering expired codes", () => {
+test("the page offers only a code the background matched to its site, in its order", () => {
   const now = 1_750_000_000_000;
-  const items = [
-    {
-      id: "expired-github",
-      created_ms: now - 10_000,
-      expires_at_ms: now - 1_000,
-      otp_info: {
-        code: "111111",
-        normalized_code: "111111",
-        domain_hint: "github.com",
-        service_name: "GitHub",
-        confidence: 98,
-      },
-    },
-    {
-      id: "recent-stripe",
-      created_ms: now - 5_000,
-      expires_at_ms: now + 240_000,
-      otp_info: {
-        code: "222222",
-        normalized_code: "222222",
-        domain_hint: "stripe.com",
-        service_name: "Stripe",
-        confidence: 95,
-      },
-    },
-    {
-      id: "older-github",
-      created_ms: now - 40_000,
-      expires_at_ms: now + 200_000,
-      otp_info: {
-        code: "482910",
-        normalized_code: "482910",
-        domain_hint: "github.com",
-        service_name: "GitHub",
-        confidence: 92,
-      },
-    },
-    {
-      id: "sub-github",
-      created_ms: now - 60_000,
-      expires_at_ms: now + 200_000,
-      otp_info: {
-        code: "777888",
-        normalized_code: "777888",
-        domain_hint: "login.github.com",
-        service_name: "GitHub",
-        confidence: 92,
-      },
-    },
-  ];
+  const item = (id, extra) => ({
+    id,
+    created_ms: now - 5_000,
+    expires_at_ms: now + 200_000,
+    site_match: true,
+    otp_info: { code: "482910", normalized_code: "482910" },
+    ...extra,
+  });
+  const target = { kind: "single", length: 1 };
+  const grid4 = { kind: "grid", length: 4 };
 
-  // Exact match on login.github.com beats suffix match github.com beats recent stripe.com; expired excluded
-  const onLoginGithub = otpApi.rankOtpsForHostname(items, "login.github.com", now);
-  assert.deepEqual(
-    onLoginGithub.map((x) => x.id),
-    ["sub-github", "older-github", "recent-stripe"],
+  assert.equal(otpApi.pickOtp([item("unmatched", { site_match: false })], target, now), null);
+  assert.equal(otpApi.pickOtp([item("unmarked", { site_match: undefined })], target, now), null);
+  assert.equal(otpApi.pickOtp([item("expired", { expires_at_ms: now - 1 })], target, now), null);
+  assert.equal(
+    otpApi.pickOtp([item("unmatched", { site_match: false }), item("best"), item("next")], target, now).id,
+    "best",
   );
-
-  // Exact match on github.com beats suffix login.github.com
-  const onRootGithub = otpApi.rankOtpsForHostname(items, "www.github.com", now);
-  assert.deepEqual(
-    onRootGithub.map((x) => x.id),
-    ["older-github", "sub-github", "recent-stripe"],
-  );
-
-  // Unrelated hostname falls back to most recent unexpired OTP
-  const onOther = otpApi.rankOtpsForHostname(items, "example.org", now);
-  assert.deepEqual(
-    onOther.map((x) => x.id),
-    ["recent-stripe", "older-github", "sub-github"],
-  );
+  assert.equal(otpApi.pickOtp([item("six digits")], grid4, now), null);
 
   // Muted domain matches exact and subdomains
   assert.equal(otpApi.isDomainMuted("login.example.com", ["example.com"]), true);
@@ -615,7 +592,7 @@ test("framework-safe filling populates single inputs and 4/6-box split grids via
   assert.equal(single.dispatchedEvents[0].bubbles, true);
 
   // 6-box split OTP grid
-  const grid6 = new MockElement("div", {}, doc);
+  const grid6 = new MockElement("div", { "aria-label": "Verification code" }, doc);
   const boxes6 = Array.from({ length: 6 }, () => new MockInputElement({ maxlength: "1" }, doc));
   grid6.append(...boxes6);
   doc.body.append(grid6);
@@ -637,7 +614,7 @@ test("framework-safe filling populates single inputs and 4/6-box split grids via
   assert.equal(doc.activeElement, boxes6[5]);
 
   // 4-box split OTP grid
-  const grid4 = new MockElement("div", {}, doc);
+  const grid4 = new MockElement("div", { "aria-label": "Verification code" }, doc);
   const boxes4 = Array.from({ length: 4 }, () => new MockInputElement({ maxlength: "1" }, doc));
   grid4.append(...boxes4);
   doc.body.append(grid4);
@@ -652,7 +629,7 @@ test("framework-safe filling populates single inputs and 4/6-box split grids via
   assert.equal(doc.activeElement, boxes4[3]);
 
   // Paste-only custom grid fallback when box 1 rejects direct value assignment
-  const pasteGrid = new MockElement("div", {}, doc);
+  const pasteGrid = new MockElement("div", { "aria-label": "Verification code" }, doc);
   const pasteBoxes = Array.from({ length: 4 }, () => new MockInputElement({ maxlength: "1" }, doc));
   pasteBoxes[1].addEventListener("input", () => {
     pasteBoxes[1]._nativeValue = ""; // simulate framework reverting direct box set
@@ -690,7 +667,7 @@ test("a delayed countdown cannot fill an expired code", async () => {
   }
 });
 
-test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape, fills on Paste, and handles Dismiss/Mute", async (t) => {
+test("Shadow DOM floating inline chip renders isolated UI, leaves Enter to the page, fills on Paste, and handles Dismiss/Mute", async (t) => {
   const doc = createMockDocument("github.com");
   const input = new MockInputElement({ type: "text", autocomplete: "one-time-code" }, doc);
   doc.body.append(input);
@@ -701,6 +678,7 @@ test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape
 
   const otp = {
     id: "otp-gh-1",
+    site_match: true,
     origin_device_name: "Galaxy S24",
     expires_at_ms: Date.now() + 240_000,
     otp_info: {
@@ -740,23 +718,35 @@ test("Shadow DOM floating inline chip renders isolated UI, supports Enter/Escape
   const shadow = session.chip.getShadowRoot();
   assert.ok(shadow);
   assert.ok(shadow.textContent.includes("482 910"));
-  assert.ok(shadow.textContent.includes("GitHub · from Galaxy S24"));
+  assert.ok(shadow.textContent.includes("Code for github.com · GitHub · from Galaxy S24"));
 
   // Escape closes the chip cleanly
   doc.dispatchEvent({ type: "keydown", key: "Escape", target: input, preventDefault() {} });
   assert.equal(session.chip.isVisible(), false);
 
-  // Re-focus and press Enter on empty OTP input -> fills & consumes
+  // Enter in an empty code field belongs to the page's own form.
   await session.handleTargetInteraction(input);
   assert.equal(session.chip.isVisible(), true);
-  doc.dispatchEvent({ type: "keydown", key: "Enter", target: input, isTrusted: false, preventDefault() {} });
+  let prevented = false;
+  doc.dispatchEvent({ type: "keydown", key: "Enter", target: input, isTrusted: true, preventDefault() { prevented = true; } });
+  await Promise.resolve();
+  assert.equal(prevented, false);
   assert.equal(input.value, "");
   assert.deepEqual(consumed, []);
-  doc.dispatchEvent({ type: "keydown", key: "Enter", target: input, isTrusted: true, preventDefault() {} });
+
+  // The down arrow moves focus to the chip's Paste button.
+  const paste = session.chip
+    .getShadowRoot()
+    .querySelectorAll("button")
+    .find((b) => b.className === "paste-btn");
+  doc.dispatchEvent({ type: "keydown", key: "ArrowDown", target: input, preventDefault() {} });
+  assert.equal(doc.activeElement, paste);
+  paste.dispatchEvent({ type: "click", isTrusted: true });
   await Promise.resolve();
   assert.equal(input.value, "482910");
   assert.equal(session.chip.isVisible(), false);
   assert.deepEqual(consumed, [{ id: "otp-gh-1", burn: true }]);
+  input.value = "";
 
   // Mask mode + Not an OTP dismiss
   settings = { enabled: true, burnAfterPaste: false, maskByDefault: true, mutedDomains: [] };
@@ -808,7 +798,7 @@ test("background.js handles get_active_otps caching, domain ranking, consume_otp
       sendNativeMessage(host, msg, cb) {
         nativeCalls.push({ host, msg });
         if (msg.op === "ping" || msg.type === "ping") {
-          cb(host === "org.unisync.host" ? { ok: true, data: { pong: true } } : null);
+          cb(host === "org.unisync.host" ? { ok: true, data: { pong: true, desktop_active: true } } : null);
           return;
         }
         if (msg.op === "active_otps") {
@@ -919,6 +909,7 @@ test("background.js handles get_active_otps caching, domain ranking, consume_otp
     clearTimeout,
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(extDir, "psl.js"), "utf8"), sandbox);
   vm.runInNewContext(bgSource, sandbox, { filename: "background.js" });
 
   const invoke = (msg) =>
@@ -1074,7 +1065,7 @@ test("receipt badge state derivation covers local, online, limit, and all Circle
   const onlineReceipt = deriveReceiptState(partialAck);
   assert.equal(onlineReceipt.state, "online");
   assert.equal(onlineReceipt.shortLabel, "2/4 online");
-  assert.ok(onlineReceipt.detail.includes("2 sleeping queued"));
+  assert.ok(onlineReceipt.detail.includes("2 not yet confirmed"));
 
   // 3. Held above auto-sync limit (lazy metadata-only file)
   const lazyFile = {
@@ -1097,11 +1088,12 @@ test("receipt badge state derivation covers local, online, limit, and all Circle
   assert.equal(allReceipt.state, "all");
   assert.equal(allReceipt.shortLabel, "3/3 Circle");
 
-  // 5. Desktop/relay synced clip without explicit ack list promotes cleanly to 'all'
+  // 5. A clip read from the desktop is only known to be on the desktop
   const desktopOtp = {
     ...clip("Your GitHub verification code is 842910"),
     fromDesktop: true,
   };
   const deskReceipt = deriveReceiptState(desktopOtp, { desktopActive: true });
-  assert.equal(deskReceipt.state, "all");
+  assert.equal(deskReceipt.label, "Held by UniSync Desktop");
+  assert.equal(deskReceipt.state, "online");
 });

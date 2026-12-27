@@ -295,6 +295,7 @@ function createBackgroundHarness({
     fetch: async () => ({ ok: false, status: 404, text: async () => "" }),
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(extDir, "psl.js"), "utf8"), sandbox);
   vm.runInNewContext(bgSource, sandbox, { filename: "background.js" });
 
   return {
@@ -306,6 +307,11 @@ function createBackgroundHarness({
     sessionStore,
     advanceTime(ms) {
       fakeNow += ms;
+    },
+    invokeFrom(sender, msg) {
+      return new Promise((resolve) => {
+        messageListener(msg, { id: "unisync-e2e-ext", ...sender }, resolve);
+      });
     },
     invoke(msg) {
       return new Promise((resolve) => {
@@ -344,122 +350,38 @@ test("manifest.json declares alarms permission for MV3 service worker wake", () 
   assert.ok(manifest.permissions.includes("activeTab"));
 });
 
-test("MV3 background service worker schedules alarms, reconnects after idle TTL, and fails over dead native hosts", async () => {
-  let primaryAlive = true;
-  let desktopOtps = [];
+test("the worker reaches the desktop on demand and wakes only when something expires", async () => {
+  let alive = true;
   const harness = createBackgroundHarness({
     nativeHandler(host, msg) {
-      if (host === "org.unisync.host" && !primaryAlive) return null;
-      if (msg.op === "ping" || msg.type === "ping") {
-        if (host === "org.unisync.host" || host === "org.unisync.desktop") return { ok: true };
-        return null;
-      }
-      if (msg.op === "active_otps") {
-        return { ok: true, data: desktopOtps };
-      }
-      if (msg.op === "consume_otp") {
-        desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id || !msg.burn);
-        return { ok: true, data: { consumed: true, burned: Boolean(msg.burn) } };
-      }
-      if (msg.op === "dismiss_otp") {
-        desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
-        return { ok: true, data: { dismissed: true } };
-      }
-      if (msg.op === "capture_otp") {
-        return { ok: true, data: { id: "desk-otp-cap-1" } };
-      }
-      if (msg.op === "copy") {
-        return { ok: true, data: { id: "desk-copy-new" } };
-      }
-      if (msg.op === "list") {
-        return { ok: true, data: [] };
-      }
-      return { ok: false, error: "unsupported" };
+      assert.equal(host, "org.unisync.host");
+      if (!alive) return null;
+      if (msg.op === "ping") return { ok: true, data: { desktop_active: true } };
+      if (msg.op === "active_otps") return { ok: true, data: [] };
+      return { ok: false };
     },
   });
-
-  // Alarm is registered on boot (async get() -> create())
-  await harness.waitIdle(10);
-  assert.ok(harness.alarms.has("unisync-bg-sync"));
-  assert.equal(harness.alarms.get("unisync-bg-sync").periodInMinutes, 1);
-  assert.equal(harness.getAlarmCreateCount(), 1);
-
-  // Repeated onStartup / onInstalled wakes must NOT reset the existing alarm
-  harness.triggerStartup();
-  harness.triggerInstalled();
   await harness.waitIdle(20);
-  assert.equal(harness.getAlarmCreateCount(), 1, "existing alarm should not be recreated/reset");
-
-  // Incoming OTP appears after worker has been idle > PROBE_TTL_MS (10s) without explicit PROBE_DESKTOP!
-  desktopOtps = [
-    {
-      id: "wake-otp-1",
-      preview_text: "918273",
-      origin_device_name: "Pixel 9",
-      created_ms: Date.now(),
-      expires_at_ms: Date.now() + 240_000,
-      otp_info: {
-        code: "918273",
-        normalized_code: "918273",
-        service_name: "GitHub",
-        domain_hint: "github.com",
-        channel: "sms",
-        confidence: 97,
-      },
-    },
-  ];
-  harness.advanceTime(15_000);
-  const wakeRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
-  assert.equal(wakeRes.ok, true);
-  assert.equal(wakeRes.desktopActive, true);
-  assert.equal(wakeRes.items.length, 1);
-  assert.equal(wakeRes.items[0].id, "wake-otp-1");
-
-  // Primary host dies; ALL 6 native-host handlers (get_active_otps, consume_otp, dismiss_otp, capture_otp, NATIVE_COPY, NATIVE_LIST)
-  // must clear stale probe cache immediately (never negative-cache before probing) and fail over to org.unisync.desktop!
-  primaryAlive = false;
-  harness.advanceTime(4_000); // expire OTP cache (3s) while probe TTL (10s) is still fresh
-  const failoverRes = await harness.invoke({ type: "get_active_otps", hostname: "github.com" });
-  assert.equal(failoverRes.ok, true);
-  assert.equal(failoverRes.desktopActive, true);
-  assert.equal(failoverRes.items.length, 1);
-  assert.ok(
-    harness.nativeCalls.some((c) => c.host === "org.unisync.desktop" && c.msg.op === "active_otps"),
-    "expected seamless failover to org.unisync.desktop",
-  );
-
-  // Re-test failover on consume_otp, dismiss_otp, capture_otp, NATIVE_COPY, NATIVE_LIST when primary dies mid-TTL
-  for (const opCase of [
-    { msg: { type: "NATIVE_COPY", text: "hello failover", space: "work" }, expectedOp: "copy" },
-    { msg: { type: "NATIVE_LIST", space: "all", limit: 10 }, expectedOp: "list" },
-    { msg: { type: "capture_otp", raw_text: "Your code is 555666", sender: "Acme" }, expectedOp: "capture_otp" },
-    { msg: { type: "dismiss_otp", item_id: "wake-otp-2" }, expectedOp: "dismiss_otp" },
-  ]) {
-    primaryAlive = true;
-    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
-    primaryAlive = false;
-    const beforeLen = harness.nativeCalls.length;
-    await harness.invoke(opCase.msg);
-    const slice = harness.nativeCalls.slice(beforeLen);
-    assert.ok(
-      slice.some((c) => c.host === "org.unisync.desktop" && c.msg.op === opCase.expectedOp),
-      `expected ${opCase.msg.type} to fail over to org.unisync.desktop without 10s blackhole`,
-    );
-  }
-
-  // After TTL expires, consume_otp still probes & delivers burn to desktop host
-  harness.advanceTime(20_000);
-  const consRes = await harness.invoke({ type: "consume_otp", item_id: "wake-otp-1", burn: true });
-  assert.equal(consRes.ok, true);
-  assert.equal(consRes.burned, true);
-  assert.ok(consRes.desktop?.ok === true, "expected live desktop ack on burn");
-  assert.equal(desktopOtps.length, 0);
-
-  // Alarm wake runs maintenance cleanly
-  const prevNativeCount = harness.nativeCalls.length;
-  harness.triggerAlarm("unisync-bg-sync");
+  assert.equal(harness.getAlarmCreateCount(), 0, "no periodic alarm");
+  harness.triggerStartup();
   await harness.waitIdle(40);
-  assert.ok(harness.nativeCalls.length > prevNativeCount);
+  assert.equal(harness.nativeCalls.length, 0, "startup maintenance starts no native process");
+
+  const up = await harness.invoke({ type: "get_active_otps" });
+  assert.equal(up.desktopActive, true);
+  alive = false;
+  harness.advanceTime(20_000);
+  const down = await harness.invoke({ type: "get_active_otps", force: true });
+  assert.equal(down.desktopActive, false);
+
+  const saved = await harness.invoke({
+    type: "capture_otp",
+    raw_text: "Your verification code is: 824610",
+    sender: "GitHub",
+  });
+  assert.ok(saved.data.id);
+  assert.equal(harness.alarms.get("unisync-bg-sync").when, saved.data.expires_at_ms);
+  assert.equal(harness.alarms.get("unisync-bg-sync").periodInMinutes, undefined);
 });
 
 test("in-flight get_active_otps cannot re-cache a burned desktop OTP after concurrent consume_otp completes", async () => {
@@ -480,7 +402,7 @@ test("in-flight get_active_otps cannot re-cache a burned desktop OTP after concu
   const harness = createBackgroundHarness({
     async nativeHandler(host, msg) {
       if (host !== "org.unisync.host") return null;
-      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
       if (msg.op === "active_otps") {
         const snapshot = [...otps];
         await otpGate;
@@ -554,7 +476,7 @@ test("delayed storage.session.get resolving after consume_otp burn does not rest
     },
     nativeHandler(host, msg) {
       if (host !== "org.unisync.host") return null;
-      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
       if (msg.op === "active_otps") return { ok: true, data: [...desktopOtps] };
       if (msg.op === "consume_otp") {
         desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
@@ -612,7 +534,7 @@ test("overlapping get_active_otps fetches never let an older snapshot overwrite 
     const harness = createBackgroundHarness({
       async nativeHandler(host, msg) {
         if (host !== "org.unisync.host") return null;
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
         if (msg.op === "active_otps") {
           callNum += 1;
           if (callNum === 1) {
@@ -655,7 +577,7 @@ test("overlapping get_active_otps fetches never let an older snapshot overwrite 
     const harness = createBackgroundHarness({
       async nativeHandler(host, msg) {
         if (host !== "org.unisync.host") return null;
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
         if (msg.op === "active_otps") {
           callNum += 1;
           if (callNum === 1) {
@@ -756,7 +678,7 @@ test("delayed storage.session.get cannot clobber otpCache committed by an alread
     },
     async nativeHandler(host, msg) {
       if (host !== "org.unisync.host") return null;
-      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
       if (msg.op === "active_otps") {
         await nativeGate;
         return { ok: true, data: [freshOtp] };
@@ -843,7 +765,7 @@ test("delayed storage.session.set racing with consume_otp invalidation never lea
     },
     nativeHandler(host, msg) {
       if (host !== "org.unisync.host") return null;
-      if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+      if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
       if (msg.op === "active_otps") return { ok: true, data: [...desktopOtps] };
       if (msg.op === "consume_otp") {
         desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
@@ -899,124 +821,26 @@ test("delayed storage.session.set racing with consume_otp invalidation never lea
   assert.deepEqual(Array.from(harness.sessionStore.unisync_active_otps_cache?.items || []), []);
 });
 
-test("nativeWithFailover excludes failing host even when both hosts answer ping, and consume_otp/dismiss_otp surface desktop failures honestly", async () => {
-  // Case 1: Both hosts answer ping { ok: true }, primary drops consume_otp with null -> must fail over to org.unisync.desktop (never retry primary)
-  {
-    let desktopOtps = [
-      {
-        id: "desk-failover-1",
-        preview_text: "616161",
-        origin_device_name: "MacBook",
-        created_ms: Date.now(),
-        expires_at_ms: Date.now() + 240_000,
-        otp_info: { code: "616161", normalized_code: "616161", domain_hint: "github.com", service_name: "GitHub" },
-      },
-    ];
+test("consume_otp and dismiss_otp surface desktop failures honestly", async () => {
+  // A desktop that does not carry out the operation must not be reported as done
+  for (const reply of [
+    null,
+    { ok: false, error: "desktop daemon disconnected" },
+    { ok: true, data: { consumed: false, burned: false, dismissed: false } },
+  ]) {
     const harness = createBackgroundHarness({
-      nativeHandler(host, msg) {
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
-        if (msg.op === "consume_otp") {
-          if (host === "org.unisync.host") return null;
-          desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
-          return { ok: true, data: { consumed: true, burned: Boolean(msg.burn) } };
-        }
-        if (msg.op === "active_otps") {
-          return { ok: true, data: desktopOtps };
-        }
-        return { ok: false };
+      nativeHandler(_host, msg) {
+        if (msg.op === "ping") return { ok: true, data: { desktop_active: true } };
+        return reply;
       },
     });
-
     await harness.invoke({ type: "PROBE_DESKTOP", force: true });
-    const beforeLen = harness.nativeCalls.length;
-    const res = await harness.invoke({ type: "consume_otp", item_id: "desk-failover-1", burn: true });
-    assert.equal(res.ok, true);
-    assert.equal(res.consumed, true);
-    assert.equal(res.burned, true);
-    assert.equal(res.desktop?.ok, true);
-    assert.equal(desktopOtps.length, 0);
-
-    const calls = harness.nativeCalls.slice(beforeLen);
-    const primaryConsumeCalls = calls.filter((c) => c.host === "org.unisync.host" && c.msg.op === "consume_otp");
-    const altConsumeCalls = calls.filter((c) => c.host === "org.unisync.desktop" && c.msg.op === "consume_otp");
-    assert.equal(primaryConsumeCalls.length, 1, "failing primary host must NOT be retried on failover");
-    assert.equal(altConsumeCalls.length, 1, "alternate healthy host must receive failover retry");
-
-    // Subsequent call uses the updated cached alternate host directly
-    const beforeFollowup = harness.nativeCalls.length;
-    await harness.invoke({ type: "get_active_otps", hostname: "github.com", force: true });
-    const followup = harness.nativeCalls.slice(beforeFollowup);
-    assert.equal(followup[0].host, "org.unisync.desktop");
-  }
-
-  // Case 2: Both hosts answer ping { ok: true }, primary returns { ok: false, error: "transport disconnected" } -> fails over to alternate host (and reverse works too!)
-  {
-    let hostFailMode = "primary";
-    const harness = createBackgroundHarness({
-      nativeHandler(host, msg) {
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
-        if (msg.op === "consume_otp" || msg.op === "dismiss_otp") {
-          if (hostFailMode === "primary" && host === "org.unisync.host") {
-            return { ok: false, error: "transport disconnected" };
-          }
-          if (hostFailMode === "desktop" && host === "org.unisync.desktop") {
-            return { ok: false, error: "ipc pipe closed" };
-          }
-          return { ok: true, data: { consumed: true, burned: Boolean(msg.burn), dismissed: true } };
-        }
-        return { ok: true, data: [] };
-      },
-    });
-
-    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
-    const cons = await harness.invoke({ type: "consume_otp", item_id: "desk-failover-2", burn: true });
-    assert.equal(cons.ok, true);
-    assert.equal(cons.burned, true);
-    assert.equal(cons.desktop?.ok, true);
-
-    // Reverse failover: org.unisync.desktop (now cached active host) fails dismiss_otp -> fails over back to org.unisync.host
-    hostFailMode = "desktop";
-    const beforeReverse = harness.nativeCalls.length;
-    const dism = await harness.invoke({ type: "dismiss_otp", item_id: "desk-failover-2" });
-    assert.equal(dism.ok, true);
-    assert.equal(dism.dismissed, true);
-    const reverseCalls = harness.nativeCalls.slice(beforeReverse);
-    assert.ok(
-      reverseCalls.some((c) => c.host === "org.unisync.host" && c.msg.op === "dismiss_otp"),
-      "expected reverse failover from org.unisync.desktop back to org.unisync.host",
-    );
-  }
-
-  // Case 3: Both hosts answer ping { ok: true }, BOTH fail consume_otp / dismiss_otp for a desktop OTP -> MUST NOT fabricate ok:true / burned:true / dismissed:true
-  {
-    const harness = createBackgroundHarness({
-      nativeHandler(host, msg) {
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
-        if (msg.op === "consume_otp") {
-          return host === "org.unisync.host"
-            ? null
-            : { ok: false, error: "desktop daemon disconnected" };
-        }
-        if (msg.op === "dismiss_otp") {
-          return null;
-        }
-        return { ok: false };
-      },
-    });
-
-    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
-    const burnFail = await harness.invoke({ type: "consume_otp", item_id: "desk-only-otp-99", burn: true });
-    assert.equal(burnFail.ok, false);
-    assert.equal(burnFail.consumed, false);
-    assert.equal(burnFail.burned, false);
-    assert.equal(burnFail.desktop?.ok, false);
-    assert.match(burnFail.error, /desktop daemon disconnected/i);
-
-    const dismissFail = await harness.invoke({ type: "dismiss_otp", item_id: "desk-only-otp-99" });
-    assert.equal(dismissFail.ok, false);
-    assert.equal(dismissFail.dismissed, false);
-    assert.equal(dismissFail.desktop, null);
-    assert.ok(typeof dismissFail.error === "string" && dismissFail.error.length > 0);
+    const burn = await harness.invoke({ type: "consume_otp", item_id: "desk-only", burn: true });
+    assert.equal(burn.ok, false);
+    assert.equal(burn.burned, false);
+    const dismiss = await harness.invoke({ type: "dismiss_otp", item_id: "desk-only" });
+    assert.equal(dismiss.ok, false);
+    assert.equal(dismiss.dismissed, false);
   }
 
   // Case 4: Local-only OTPs still burn and dismiss cleanly with ok:true when no desktop host is available
@@ -1082,7 +906,7 @@ test("encrypted IndexedDB vault handles heavy incoming bursts without dropping O
       harness.invoke({
         type: "capture_otp",
         raw_text: `Your login code is #${code} @svc${i}.example.com #${code}`,
-        sender: `Svc${i}`,
+        sender: "Example",
         channel: "sms",
       }),
     );
@@ -1113,7 +937,6 @@ test("encrypted IndexedDB vault handles heavy incoming bursts without dropping O
   const bgSync = await harness.invoke({ type: "BACKGROUND_SYNC", force: true });
   assert.equal(bgSync.ok, true);
   assert.equal(bgSync.purged, true);
-  assert.equal(bgSync.activeOtpCount, 0);
 
   const afterPurge = await harness.invoke({ type: "GET_STATE" });
   assert.equal(afterPurge.items.length, 19); // 20 non-OTP clips minus 1 purged deleted clip
@@ -1489,7 +1312,7 @@ test("a stale session snapshot cannot survive a failed removal and a worker rest
         items = [];
         return { ok: true, data: { consumed: true, burned: true, dismissed: true } };
       }
-      return { ok: true };
+      return { ok: true, data: { desktop_active: true } };
     };
     const first = createBackgroundHarness({
       nativeHandler,
@@ -1551,7 +1374,7 @@ test("failed storage.session.remove and delayed session writes cannot restore ob
       },
       nativeHandler(host, msg) {
         if (host !== "org.unisync.host") return null;
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
         if (msg.op === "active_otps") return { ok: true, data: [...desktopOtps] };
         if (msg.op === "consume_otp") {
           desktopOtps = desktopOtps.filter((o) => o.id !== msg.item_id);
@@ -1598,7 +1421,7 @@ test("failed storage.session.remove and delayed session writes cannot restore ob
       },
       nativeHandler(host, msg) {
         if (host !== "org.unisync.host") return null;
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
+        if (msg.op === "ping" || msg.type === "ping") return { ok: true, data: { desktop_active: true } };
         if (msg.op === "active_otps") {
           activeCalls += 1;
           return { ok: true, data: activeCalls === 1 ? [otpOld] : [otpNew] };
@@ -1633,61 +1456,13 @@ test("desktop OTPs require a positive operation acknowledgement from a reachable
     ["dismiss_otp", {}],
   ]) {
     const h = createBackgroundHarness({
-      nativeHandler: (_host, msg) => msg.op === "ping" ? { ok: true } : { ok: true, data },
+      nativeHandler: (_host, msg) => msg.op === "ping" ? { ok: true, data: { desktop_active: true } } : { ok: true, data },
     });
     const result = await h.invoke({ type, burn: true, item_id: "desktop", fromDesktop: true });
     assert.equal(result.ok, false, JSON.stringify(data));
     assert.equal(result.burned ?? result.dismissed, false);
     assert.deepEqual(h.nativeCalls.filter(c => c.msg.op === type).map(c => c.host),
-      ["org.unisync.host", "org.unisync.desktop"]);
-  }
-});
-
-test("consume_otp and dismiss_otp fail over on negative operation acknowledgements", async () => {
-  // Primary returns { ok: true, data: { burned: false, consumed: false } } -> MUST fail over to org.unisync.desktop
-  {
-    const harness = createBackgroundHarness({
-      nativeHandler(host, msg) {
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
-        if (msg.op === "consume_otp") {
-          if (host === "org.unisync.host") return { ok: true, data: { burned: false, consumed: false } };
-          return { ok: true, data: { burned: true, consumed: true } };
-        }
-        if (msg.op === "dismiss_otp") {
-          if (host === "org.unisync.host") return { ok: true, data: { dismissed: false } };
-          return { ok: true, data: { dismissed: true } };
-        }
-        return { ok: false };
-      },
-    });
-    await harness.invoke({ type: "PROBE_DESKTOP", force: true });
-    const burnRes = await harness.invoke({ type: "consume_otp", item_id: "false-ok-1", burn: true, fromDesktop: true });
-    assert.equal(burnRes.ok, true);
-    assert.equal(burnRes.burned, true);
-    assert.equal(
-      harness.nativeCalls.some((c) => c.host === "org.unisync.desktop" && c.msg.op === "consume_otp"),
-      true,
-      "consume_otp must fail over when primary replies burned:false/consumed:false",
-    );
-
-    // Now test both hosts returning burned:false/consumed:false and dismissed:false -> MUST report ok:false
-    const harnessBothFail = createBackgroundHarness({
-      nativeHandler(_host, msg) {
-        if (msg.op === "ping" || msg.type === "ping") return { ok: true };
-        if (msg.op === "consume_otp") return { ok: true, data: { burned: false, consumed: false } };
-        if (msg.op === "dismiss_otp") return { ok: true, data: { dismissed: false } };
-        return { ok: false };
-      },
-    });
-    await harnessBothFail.invoke({ type: "PROBE_DESKTOP", force: true });
-    const badBurn = await harnessBothFail.invoke({ type: "consume_otp", item_id: "false-ok-2", burn: true, fromDesktop: true });
-    assert.equal(badBurn.ok, false);
-    assert.equal(badBurn.burned, false);
-    assert.equal(badBurn.consumed, false);
-
-    const badDismiss = await harnessBothFail.invoke({ type: "dismiss_otp", item_id: "false-ok-2", fromDesktop: true });
-    assert.equal(badDismiss.ok, false);
-    assert.equal(badDismiss.dismissed, false);
+      ["org.unisync.host"]);
   }
 });
 
@@ -1748,4 +1523,138 @@ test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-a
     assert.equal(run("all.some(i => i.id === 'other')"), true, action);
     assert.equal(run("all.some(i => i.id === item.id && i.otpDismissed)"), action === "dismissOtp");
   }
+});
+
+const SITE_OTPS = [
+  ["github", "GitHub", { service_name: "GitHub", domain_hint: "github.com", sender_label: "GitHub" }],
+  ["mail", "mail sender", { service_name: "GitHub", domain_hint: "github.com", sender_label: "noreply@github.com" }],
+  // The message named a merchant's site; the sender is the bank.
+  ["bank", "merchant in text", { service_name: "Chase", domain_hint: "shop.example", sender_label: "22395" }],
+  ["named", "other sender", { service_name: "Shop", domain_hint: "shop.example", sender_label: "My Bank" }],
+  ["pages", "shared host", { service_name: "Alice", domain_hint: "alice.github.io", sender_label: "Alice" }],
+  ["none", "no domain", { sender_label: "22395" }],
+].map(([id, , info], index) => ({
+  id,
+  created_ms: Date.now() - 1000 * (index + 1),
+  expires_at_ms: Date.now() + 240_000,
+  otp_info: { code: `10000${index}`, normalized_code: `10000${index}`, ...info },
+}));
+
+function siteHarness() {
+  return createBackgroundHarness({
+    nativeHandler(_host, msg) {
+      if (msg.op === "ping") return { ok: true, data: { desktop_active: true } };
+      if (msg.op === "active_otps") return { ok: true, data: SITE_OTPS };
+      if (msg.op === "consume_otp") return { ok: true, data: { consumed: true, burned: true } };
+      return { ok: false };
+    },
+  });
+}
+
+const page = (url, extra = {}) => ({ url, tab: { url }, frameId: 0, ...extra });
+
+test("a web page is given only codes whose sender matches its site", async () => {
+  const harness = siteHarness();
+  const offered = async (sender) =>
+    [...(await harness.invokeFrom(sender, { type: "get_active_otps", hostname: "github.com" })).items]
+      .map((item) => item.id)
+      .sort();
+
+  assert.deepEqual(await offered(page("https://github.com/login")), ["github", "mail"]);
+  assert.deepEqual(await offered(page("https://gist.github.com/")), ["github", "mail"]);
+  assert.deepEqual(await offered(page("https://alice.github.io/")), ["pages"]);
+  for (const url of [
+    "https://mallory.github.io/",
+    "https://github.com.evil.example/",
+    "https://github-login.evil.example/",
+    "https://evilgithub.com/",
+    "http://github.com/login",
+    "https://shop.example/pay",
+  ]) {
+    assert.deepEqual(await offered(page(url)), [], url);
+  }
+  // A frame from another origin than the tab gets nothing.
+  assert.deepEqual(
+    await offered(page("https://github.com/x", { frameId: 3, tab: { url: "https://news.example/" } })),
+    [],
+  );
+
+  // The popup still lists every code, so the user can pick one by hand.
+  const popup = await harness.invoke({ type: "get_active_otps" });
+  assert.equal(popup.items.length, SITE_OTPS.length);
+});
+
+test("web pages get a short action list, scoped to their own codes", async () => {
+  const harness = siteHarness();
+  const evil = page("https://evil.example/");
+  for (const type of ["GET_STATE", "RESET_VAULT", "CHECK_UPDATES", "NATIVE_LIST", "set_otp_settings", "capture_otp"]) {
+    const reply = await harness.invokeFrom(evil, { type, feedUrl: "https://evil.example/feed" });
+    assert.equal(reply.ok, false, type);
+    assert.equal(reply.items, undefined, type);
+  }
+  const stolen = await harness.invokeFrom(evil, { type: "consume_otp", item_id: "github", burn: true });
+  assert.equal(stolen.ok, false);
+  assert.equal(harness.nativeCalls.some((c) => c.msg.op === "consume_otp"), false);
+
+  const own = await harness.invokeFrom(page("https://github.com/"), { type: "consume_otp", item_id: "github" });
+  assert.equal(own.ok, true);
+
+  const muted = await harness.invokeFrom(evil, { type: "mute_otp_domain", domain: "github.com" });
+  assert.deepEqual([...muted.settings.mutedDomains], ["evil.example"]);
+});
+
+test("a host that says UniSync is closed is not shown as desktop active", async () => {
+  const harness = createBackgroundHarness({
+    nativeHandler: () => ({ ok: true, data: { pong: true, desktop_active: false } }),
+  });
+  assert.equal((await harness.invoke({ type: "PROBE_DESKTOP", force: true })).desktopActive, false);
+});
+
+test("desktop images and files are marked as not copyable, and large lists are retried smaller", async () => {
+  const harness = createBackgroundHarness({
+    nativeHandler(_host, msg) {
+      if (msg.op === "ping") return { ok: true, data: { desktop_active: true } };
+      // The real host exits instead of answering with more than 1 MiB.
+      if (msg.op === "list" && msg.limit > 10) return null;
+      return {
+        ok: true,
+        data: [
+          { id: "i", type: "Image", preview: "scan.png" },
+          { id: "f", type: "File", preview: "report.pdf" },
+          { id: "r", type: "Html", preview: "Bold words" },
+          { id: "u", type: "Url", preview: "https://example.com/" },
+        ],
+      };
+    },
+  });
+  const res = await harness.invoke({ type: "NATIVE_LIST" });
+  assert.equal(res.truncated, true);
+  assert.deepEqual(res.items.map((i) => [i.kind, i.desktopOnly, i.richOnDesktop]), [
+    ["image", true, false],
+    ["file", true, false],
+    [undefined, false, true],
+    ["url", false, false],
+  ]);
+  assert.equal(clipboard.getPrimaryQuickAction(res.items[0]).label, "On desktop");
+});
+
+test("an unreadable vault row survives later writes", async () => {
+  const harness = createBackgroundHarness({ nativeHandler: () => null });
+  await harness.invoke({ type: "SAVE_CLIP", text: "kept" });
+  const db = await new Promise((resolve) => {
+    const open = harness.sandbox.indexedDB.open("unisync-private", 2);
+    open.onsuccess = () => resolve(open.result);
+  });
+  const store = () => db.transaction("items", "readwrite").objectStore("items");
+  await new Promise((resolve) => {
+    store().put({ id: "broken", iv: new Uint8Array(12), data: new Uint8Array(32) }).onsuccess = resolve;
+  });
+  const after = await harness.invoke({ type: "SAVE_CLIP", text: "second" });
+  assert.equal(after.corrupted, 1);
+  assert.equal(after.items.length, 2);
+  const rows = await new Promise((resolve) => {
+    const req = store().getAll();
+    req.onsuccess = () => resolve(req.result);
+  });
+  assert.ok(rows.some((row) => row.id === "broken"), "row must not be deleted");
 });
