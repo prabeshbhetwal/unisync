@@ -1350,7 +1350,7 @@ mod tests {
         // Equivalent modifier spelling still matches canonical Standard on Windows.
         let mut alt_spelling =
             HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
-        alt_spelling.quick_shelf = "Shift+Control+v".into();
+        alt_spelling.quick_shelf = "Shift+Alt+s".into();
         alt_spelling.main_window = Some("Ctrl+Alt+Shift+U".into());
         assert!(matches_canonical_preset_bindings(
             &alt_spelling,
@@ -1361,7 +1361,7 @@ mod tests {
         // Any customized preset binding MUST NOT match canonical Standard.
         let mut custom_shelf =
             HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
-        custom_shelf.quick_shelf = "Ctrl+Shift+K".into();
+        custom_shelf.quick_shelf = "Ctrl+Shift+V".into();
         assert!(!matches_canonical_preset_bindings(
             &custom_shelf,
             HotkeyPresetId::Standard,
