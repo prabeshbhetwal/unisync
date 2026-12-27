@@ -2601,8 +2601,9 @@ export default function App() {
           onPaired={refresh}
           onComplete={(name, capture, auto, spaces) => run(async () => {
             // Before anything is saved, so the first clips already land in the right Space.
-            // Saved either way: a failed try may already have turned them on.
-            setSpacesState(await api.setSpacesEnabled(spaces));
+            // Off is saved too: a failed try may already have turned them on. A switch left alone
+            // changes nothing, as it may only be showing that the saved setting isn't known yet.
+            if (spaces !== null) setSpacesState(await api.setSpacesEnabled(spaces));
             await api.completeSetup(name, capture, auto);
           }, undefined, "Couldn't finish setup")}
         />

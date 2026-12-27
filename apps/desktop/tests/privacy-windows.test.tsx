@@ -444,6 +444,40 @@ test("unticking Spaces before trying setup again turns them off", async () => {
   }
 });
 
+test("setup leaves the saved Spaces setting alone unless its switch was used", async () => {
+  const saved = replies.get_spaces_state;
+  const finish = () => act(async () => { document.querySelector<HTMLButtonElement>('form button[type="submit"]')!.click(); await Bun.sleep(5); });
+  const setups = () => calls.filter(call => call === "complete_setup").length;
+  replies.get_status = { ...status, setup_completed: false };
+  replies.set_spaces_enabled = { active_scope: "all", enabled: false };
+  try {
+    // The saved setting can't be read, then hasn't been read yet.
+    rejected = { get_spaces_state: "Database is locked" };
+    await mount(<App />);
+    await clickButton("Just this device");
+    await finish();
+    expect(setups()).toBe(1);
+    rejected = {};
+    replies.get_spaces_state = new Promise(() => {});
+    await mount(<div />);
+    await mount(<App />);
+    await clickButton("Just this device");
+    await finish();
+    expect(setups()).toBe(2);
+    expect(calls).not.toContain("set_spaces_enabled");
+    // A choice made by the person is saved, even while the old one is unknown.
+    const spaces = [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Work and Personal Spaces"))!.querySelector("input")!;
+    await act(async () => spaces.click());
+    await finish();
+    expect(callsWithArgs.filter(call => call.command === "set_spaces_enabled").map(call => call.args)).toEqual([{ enabled: true }]);
+  } finally {
+    rejected = {};
+    replies.get_spaces_state = saved;
+    replies.get_status = status;
+    delete replies.set_spaces_enabled;
+  }
+});
+
 test("setup joins with the address and PIN that were reviewed", async () => {
   const answers: ((value: unknown) => void)[] = [];
   const details = { device_name: "Desk", expired: false, leaves_circle: false, other_circle_members: 0, circle: null };

@@ -13,7 +13,8 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   nearby: DiscoveredPeerDto[];
   onRefreshNearby: () => Promise<void>;
   /** Resolves to false when setup could not be saved. */
-  onComplete: (name: string, enableCapture: boolean, autostart: boolean, enableSpaces: boolean) => Promise<boolean>;
+  /** `spaces` is null when the person left that switch alone. */
+  onComplete: (name: string, enableCapture: boolean, autostart: boolean, spaces: boolean | null) => Promise<boolean>;
   onOpenTeamJoin: () => void;
   onPaired: () => void;
   teamReady: boolean;
@@ -106,7 +107,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
 
   async function finish() {
     setBusy(true);
-    await onComplete(deviceName.trim() || status.device_name, enableCapture, autostart, enableSpaces);
+    await onComplete(deviceName.trim() || status.device_name, enableCapture, autostart, spacesChoice);
     setBusy(false);
   }
 
