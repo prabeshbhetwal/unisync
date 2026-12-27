@@ -61,13 +61,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
-import org.unisync.android.clipboard.ShareBatch
-import org.unisync.android.clipboard.ShareCaptureDetails
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.ClipCard
@@ -153,9 +152,14 @@ fun ClipboardScreen(
     val fabExpanded by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     var detailId by rememberSaveable { mutableStateOf<String?>(null) }
     var receiptItemId by remember { mutableStateOf<String?>(null) }
-    // PRO-86 Wave 2: in-app sharing reuses the compact bottom share sheet (no capture ticket,
-    // so the Clipboard destination shows existing metadata read-only).
-    var shareSheetItems by remember { mutableStateOf(emptyList<PasteItem>()) }
+    // PRO-86 Wave 2: in-app sharing reuses the compact bottom share sheet.
+    val share = viewModel<InAppShare>()
+    LaunchedEffect(share.finished) {
+        share.finished?.let {
+            actions.message(it)
+            share.messageShown()
+        }
+    }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmPinned by remember { mutableStateOf(emptyList<PasteItem>()) }
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
@@ -223,7 +227,7 @@ fun ClipboardScreen(
                     clips = selectedClips,
                     peers = peers,
                     onCopy = { actions.copyTogether(selectedClips) },
-                    onShare = { shareSheetItems = selectedClips },
+                    onShare = { share.open(selectedClips) },
                     onSetPinned = { actions.pinTogether(selectedClips, it) },
                     onDelete = { requestDelete(selectedClips) },
                     onSendTo = onDrop,
@@ -396,7 +400,7 @@ fun ClipboardScreen(
                                         onCopy = { actions.copy(item) },
                                         onCopyPlain = { actions.copyAsPlainText(item) },
                                         onTogglePin = { actions.togglePin(item) },
-                                        onShare = { shareSheetItems = listOf(item) },
+                                        onShare = { share.open(listOf(item)) },
                                         onDelete = { requestDelete(listOf(item)) },
                                         onOpenDetail = { detailId = item.id },
                                         onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
@@ -541,7 +545,7 @@ fun ClipboardScreen(
             },
             onShare = {
                 detailId = null
-                shareSheetItems = listOf(detailItem)
+                share.open(listOf(detailItem))
             },
             onOpen = { actions.open(detailItem) },
             onSave = { actions.save(detailItem) },
@@ -605,7 +609,8 @@ fun ClipboardScreen(
         )
     }
 
-    shareSheetItems.takeIf { it.isNotEmpty() }?.let { shared ->
+    share.batch?.let { batch ->
+        val shared = batch.records.map { it.item }
         val item = shared.first()
         val several = "${shared.size} clips".takeIf { shared.size > 1 }
         val maskedCode = item.otpInfo?.takeIf { otpConfig.maskByDefault }?.let { maskOtpCode(it.code) }
@@ -614,14 +619,12 @@ fun ClipboardScreen(
                 ?: item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
                 ?: item.fileName?.takeIf { it.isNotBlank() } ?: "Clip",
             preview = if (several != null) "" else maskedCode ?: item.previewText,
-            batch = ShareBatch(shared.map { ShareCaptureDetails(it, null) }),
+            batch = batch,
             peers = peers,
-            repository = remember { ShareSheetRepository() },
-            onDone = { message ->
-                shareSheetItems = emptyList()
-                actions.message(message)
-            },
-            onDismiss = { shareSheetItems = emptyList() }
+            repository = share.repository,
+            onDone = {},
+            onDismiss = share::close,
+            retained = share.draft
         )
     }
 
