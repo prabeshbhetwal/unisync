@@ -42,7 +42,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestedTab = if (savedInstanceState == null) {
-            intent?.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
+            extractOpenTab(intent, ignoreLaunchedFromHistory = true)
         } else {
             savedInstanceState.getString(UniSyncForegroundService.EXTRA_OPEN_TAB)
         }
@@ -106,8 +106,20 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)?.let { tab ->
+        extractOpenTab(intent, ignoreLaunchedFromHistory = false)?.let { tab ->
             requestedTab = tab
+        }
+    }
+
+    companion object {
+        internal fun extractOpenTab(intent: Intent?, ignoreLaunchedFromHistory: Boolean): String? {
+            if (intent == null) return null
+            if (ignoreLaunchedFromHistory && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+                return null
+            }
+            return intent.getStringExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
         }
     }
 

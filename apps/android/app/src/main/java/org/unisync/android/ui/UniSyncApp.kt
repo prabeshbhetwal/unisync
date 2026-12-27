@@ -152,6 +152,25 @@ internal fun dockTabFor(tab: AppTab, filter: ClipFilter): DockTab? = when (tab) 
     AppTab.CIRCLE, AppTab.TEAMS -> null
 }
 
+internal data class RequestedTabRoute(
+    val tab: AppTab,
+    val workspacePage: WorkspacePage? = null,
+    val openCodes: Boolean = false
+)
+
+internal fun resolveRequestedTab(requestedTab: String?): RequestedTabRoute? = when (requestedTab) {
+    "shelf" -> RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.SHELF)
+    "inbox", "team_inbox" -> RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.INBOX)
+    "stack" -> RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.STACK)
+    "teams", "team_members" -> RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.MEMBERS)
+    "dispatch", "team_dispatch" -> RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.DISPATCH)
+    UniSyncForegroundService.TAB_CAPTURE -> RequestedTabRoute(AppTab.CAPTURE)
+    UniSyncForegroundService.TAB_SEND -> RequestedTabRoute(AppTab.SEND)
+    UniSyncForegroundService.TAB_CIRCLE -> RequestedTabRoute(AppTab.CIRCLE)
+    UniSyncForegroundService.TAB_CODES -> RequestedTabRoute(AppTab.CLIPBOARD, openCodes = true)
+    else -> null
+}
+
 /** Root composable: theme + onboarding gate + floating-dock scaffold. */
 @Composable
 fun UniSyncApp(
@@ -166,37 +185,16 @@ fun UniSyncApp(
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
         var openCodesRequested by remember { mutableStateOf(false) }
         var workspaceRequest by rememberSaveable { mutableStateOf<WorkspacePage?>(null) }
+        var deepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
         var contentHidden by rememberSaveable { mutableStateOf(false) }
 
         LaunchedEffect(requestedTab) {
-            when (requestedTab) {
-                "shelf", "inbox", "stack" -> {
-                    tabOrdinal = AppTab.CLIPBOARD.ordinal
-                    workspaceRequest = when (requestedTab) {
-                        "shelf" -> WorkspacePage.SHELF
-                        "inbox" -> WorkspacePage.INBOX
-                        else -> WorkspacePage.STACK
-                    }
-                    onConsumeRequestedTab()
-                }
-                UniSyncForegroundService.TAB_CAPTURE -> {
-                    tabOrdinal = AppTab.CAPTURE.ordinal
-                    onConsumeRequestedTab()
-                }
-                UniSyncForegroundService.TAB_SEND -> {
-                    tabOrdinal = AppTab.SEND.ordinal
-                    onConsumeRequestedTab()
-                }
-                UniSyncForegroundService.TAB_CIRCLE -> {
-                    tabOrdinal = AppTab.CIRCLE.ordinal
-                    onConsumeRequestedTab()
-                }
-                UniSyncForegroundService.TAB_CODES -> {
-                    tabOrdinal = AppTab.CLIPBOARD.ordinal
-                    openCodesRequested = true
-                    onConsumeRequestedTab()
-                }
-            }
+            val route = resolveRequestedTab(requestedTab) ?: return@LaunchedEffect
+            tabOrdinal = route.tab.ordinal
+            workspaceRequest = route.workspacePage
+            if (route.openCodes) openCodesRequested = true
+            deepLinkNonce++
+            onConsumeRequestedTab()
         }
 
         if (!profileReady || !prefs.onboardingDone) {
@@ -227,6 +225,7 @@ fun UniSyncApp(
                 prefs = prefs,
                 hideContent = { contentHidden = true },
                 workspaceRequest = workspaceRequest,
+                deepLinkNonce = deepLinkNonce,
                 consumeWorkspaceRequest = { workspaceRequest = null },
                 openTeamsMembers = {
                     tabOrdinal = AppTab.CLIPBOARD.ordinal
@@ -246,6 +245,7 @@ private fun MainScaffold(
     prefs: UniSyncPrefsState,
     hideContent: () -> Unit,
     workspaceRequest: WorkspacePage?,
+    deepLinkNonce: Int,
     consumeWorkspaceRequest: () -> Unit,
     openTeamsMembers: () -> Unit,
     tab: AppTab,
@@ -272,12 +272,20 @@ private fun MainScaffold(
     val teamsListState = rememberLazyListState()
     var page by rememberSaveable(tab) { mutableStateOf<WorkspacePage?>(null) }
     var sourceId by rememberSaveable(tab) { mutableStateOf<String?>(null) }
+    var handledDeepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
     var summary by remember { mutableStateOf(WorkspaceSummary()) }
-    LaunchedEffect(workspaceRequest) {
+    LaunchedEffect(deepLinkNonce, workspaceRequest) {
         if (workspaceRequest != null) {
+            showShelf = false
             sourceId = null
             page = workspaceRequest
+            handledDeepLinkNonce = deepLinkNonce
             consumeWorkspaceRequest()
+        } else if (deepLinkNonce != handledDeepLinkNonce) {
+            showShelf = false
+            sourceId = null
+            page = null
+            handledDeepLinkNonce = deepLinkNonce
         }
     }
     val settingsListState = rememberLazyListState()
@@ -401,6 +409,7 @@ private fun MainScaffold(
 
     LaunchedEffect(openCodesRequested) {
         if (openCodesRequested) {
+            showShelf = false
             page = null
             sourceId = null
             filterOrdinal = ClipFilter.CODES.ordinal

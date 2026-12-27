@@ -341,11 +341,22 @@ class OtpBridgeAndHealthTest {
         )
         val consumed = active.copy(id = "consumed")
         val expired = active.copy(id = "expired")
-        listOf(active, hidden, consumed, expired).forEach { OtpNotificationManager.postIncomingOtp(context, it) }
+        listOf(active, hidden, collision, consumed, expired).forEach {
+            OtpNotificationManager.postIncomingOtp(context, it)
+        }
+        val collidingAlerts = manager.activeNotifications.filter { it.tag == hidden.id || it.tag == collision.id }
+        assertEquals(2, collidingAlerts.size)
+        collidingAlerts.forEach { alert ->
+            alert.notification.actions.forEach { action ->
+                val intent = shadowOf(action.actionIntent).savedIntent
+                assertEquals(alert.tag, intent.getStringExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID))
+                assertEquals(alert.tag, intent.data?.lastPathSegment)
+            }
+        }
         val legacy = NotificationCompat.Builder(context, OtpNotificationManager.OTP_CHANNEL_ID).build()
         manager.notify(11, legacy)
         manager.notify(12, NotificationCompat.Builder(context, "other").build())
-        assertEquals(6, manager.activeNotifications.size)
+        assertEquals(7, manager.activeNotifications.size)
 
         OtpNotificationManager.reconcile(context) {
             listOf(
@@ -355,9 +366,11 @@ class OtpBridgeAndHealthTest {
             )
         }
         assertEquals(
-            setOf(12, OtpNotificationManager.notificationIdFor(active.id)),
-            manager.activeNotifications.map { it.id }.toSet()
+            setOf(null, active.id, collision.id),
+            manager.activeNotifications.map { it.tag }.toSet()
         )
+        OtpNotificationManager.cancel(context, hidden.id, OtpNotificationManager.notificationIdFor(hidden.id))
+        assertTrue(manager.activeNotifications.any { it.tag == collision.id })
         OtpNotificationManager.reconcile(context) { emptyList() }
         assertEquals(12, manager.activeNotifications.single().id)
         OtpNotificationManager.reconcile(context) { error("No native lookup without OTP alerts") }
