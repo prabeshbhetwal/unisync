@@ -730,7 +730,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                 </span>
                 <span className="inline-meta-r">
                   {smartLensLabels[lens]} ·{" "}
-                  {relayConnected ? "E2EE Relay" : "E2EE Local"}
+                  {relayConnected ? "Relay connected" : "This browser"}
                 </span>
               </div>
             </div>

@@ -1595,8 +1595,8 @@ export function deriveReceiptState(
       shortLabel: itemBytes > 0 ? `Lazy · ${bytes(itemBytes)}` : "Metadata only",
       detail:
         itemBytes > 0
-          ? `Metadata synced · ${bytes(itemBytes)} exceeds auto-sync limit`
-          : "Metadata synced · Payload held on origin device until downloaded",
+          ? `Metadata received · ${bytes(itemBytes)} exceeds auto-sync limit`
+          : "Metadata received · Payload held on origin device until downloaded",
       devices: [
         { name: originName, status: "Origin · Cached", state: "all" },
         { name: localName, status: "Lazy (> limit)", state: "limit" },

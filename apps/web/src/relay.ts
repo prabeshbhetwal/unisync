@@ -338,6 +338,7 @@ function formatUuid(rawHex: string) {
 export async function openClip(
   session: Session,
   envelope: Envelope,
+  onDelete?: (id: string) => void,
 ): Promise<Clip | undefined> {
   if (
     envelope.epoch !== session.epoch ||
@@ -352,9 +353,12 @@ export async function openClip(
   const decoded = decode(box.decrypt(Uint8Array.from(envelope.ciphertext)));
   const spaced = decoded?.SpacedPaste ?? decoded?.PushSpacedPaste;
   const r = spaced?.record ?? decoded?.PushPaste;
-  if (!r || r.is_deleted || (r.expires_at_ms && r.expires_at_ms <= Date.now()))
+  if (!r || !(r.id instanceof Uint8Array) || r.id.length !== 16) return;
+  if (r.is_deleted) {
+    onDelete?.(formatUuid(hex(r.id)));
     return;
-  if (!(r.id instanceof Uint8Array) || r.id.length !== 16) return;
+  }
+  if (r.expires_at_ms && r.expires_at_ms <= Date.now()) return;
   const captured = Number(r.created_hlc?.physical_ms);
   if (!Number.isFinite(new Date(captured).getTime())) return;
   const updatedRaw = Number(r.updated_hlc?.physical_ms);
@@ -504,6 +508,8 @@ export interface ReceiveResult {
   skipped: number;
   nextSeq: number;
   hasMore: boolean;
+  /** Ids of clips the sender deleted. */
+  deleted?: string[];
 }
 
 export async function receive(session: Session): Promise<ReceiveResult> {
@@ -511,6 +517,20 @@ export async function receive(session: Session): Promise<ReceiveResult> {
   let skipped = 0;
   let nextSeq = session.afterSeq ?? 0;
   let hasMore = false;
+  const deleted: string[] = [];
+  const open = async (envelope: Envelope) => {
+    let removal = false;
+    try {
+      const item = await openClip(session, envelope, (id) => {
+        removal = true;
+        deleted.push(id);
+      });
+      if (item) clips.push(item);
+      else if (!removal) skipped++;
+    } catch {
+      skipped++;
+    }
+  };
 
   // Prefer sequenced mailbox polling so refreshes only fetch newly arrived envelopes.
   const firstPath = `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`;
@@ -521,16 +541,8 @@ export async function receive(session: Session): Promise<ReceiveResult> {
     if (!legacyResp.ok) throw Error("Mailbox returned HTTP " + legacyResp.status);
     const envelopes = await parseJsonSafe(legacyResp, "Mailbox fetch");
     if (!Array.isArray(envelopes)) throw Error("Mailbox returned an unexpected payload.");
-    for (const envelope of envelopes) {
-      try {
-        const item = await openClip(session, envelope);
-        if (item) clips.push(item);
-        else skipped++;
-      } catch {
-        skipped++;
-      }
-    }
-    return { clips, skipped, nextSeq, hasMore: false };
+    for (const envelope of envelopes) await open(envelope);
+    return { clips, skipped, nextSeq, hasMore: false, deleted };
   }
 
   if (!firstResp.ok) throw Error("Mailbox returned HTTP " + firstResp.status);
@@ -544,14 +556,7 @@ export async function receive(session: Session): Promise<ReceiveResult> {
         nextSeq = seq;
         progressed = true;
       }
-      const envelope = entry?.envelope ?? entry;
-      try {
-        const item = await openClip(session, envelope);
-        if (item) clips.push(item);
-        else skipped++;
-      } catch {
-        skipped++;
-      }
+      await open(entry?.envelope ?? entry);
     }
     if (page.length < 100 || !progressed) break;
     if (round === 9) {
@@ -567,7 +572,7 @@ export async function receive(session: Session): Promise<ReceiveResult> {
     }
     page = await parseJsonSafe(more, "Mailbox fetch");
   }
-  return { clips, skipped, nextSeq, hasMore };
+  return { clips, skipped, nextSeq, hasMore, deleted };
 }
 
 export interface RelayReceiveSweepMeta {
@@ -698,6 +703,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       skipped: acc.skipped + next.skipped,
       nextSeq: Math.max(acc.nextSeq, next.nextSeq),
       hasMore: next.hasMore,
+      deleted: [...(acc.deleted ?? []), ...(next.deleted ?? [])],
     };
   };
 
