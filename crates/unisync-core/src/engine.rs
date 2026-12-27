@@ -5049,8 +5049,8 @@ impl UniSyncEngine {
         // All other ALPNs (Personal Pairing, Team Dispatch, Team Join, Team Nearby Join) pass
         // through the central Personal/Team firewall (`QuicTransport::classify_and_authorize_incoming`).
         match self.quic.classify_and_authorize_incoming(conn) {
-            Ok(IncomingConnection::PersonalPair { conn, .. }) => {
-                self.handle_incoming_pairing_quic(conn).await;
+            Ok(IncomingConnection::PersonalPair { conn, peer_id, .. }) => {
+                self.handle_incoming_pairing_quic(conn, peer_id).await;
             }
             Ok(IncomingConnection::PersonalNearbyPair { conn, .. }) => {
                 self.serve_nearby_pairing(conn).await;
@@ -5092,7 +5092,11 @@ impl UniSyncEngine {
         }
     }
 
-    async fn handle_incoming_pairing_quic(self: &Arc<Self>, conn: quinn::Connection) {
+    async fn handle_incoming_pairing_quic(
+        self: &Arc<Self>,
+        conn: quinn::Connection,
+        peer_id: DeviceId,
+    ) {
         let source = PairingSource::address(conn.remote_address().ip());
         let Some(_slot) = self.nearby_pairing.admit(source) else {
             return;
@@ -5105,8 +5109,8 @@ impl UniSyncEngine {
         let closed = async {
             conn.closed().await;
         };
-        self.serve_pairing_stream(PeerSendStream::Quic(send), PeerRecvStream::Quic(recv), closed)
-            .await;
+        let (send, recv) = (PeerSendStream::Quic(send), PeerRecvStream::Quic(recv));
+        self.serve_pairing_stream(peer_id, send, recv, closed).await;
     }
 
     /// Acceptor side of SPAKE2 pairing, identical for direct QUIC and iroh.
@@ -5118,13 +5122,15 @@ impl UniSyncEngine {
     /// Consent: once the secret is proved, the joining device is shown to this device's user and
     /// nothing is signed until they approve (see [`Self::offer_pairing`]).
     /// Atomicity: the new epoch is durably persisted BEFORE the Commit is sent.
+    /// `peer_id` is the identity that the connection itself has authenticated.
     async fn serve_pairing_stream(
         self: &Arc<Self>,
+        peer_id: DeviceId,
         mut send: PeerSendStream,
         mut recv: PeerRecvStream,
         closed: impl Future<Output = ()> + Send,
     ) {
-        let handshake = self.receive_pairing_proof(&mut send, &mut recv);
+        let handshake = self.receive_pairing_proof(peer_id, &mut send, &mut recv);
         let Ok(Some(proof)) = tokio::time::timeout(PAIRING_EXCHANGE_TIMEOUT, handshake).await else {
             return;
         };
@@ -5154,9 +5160,9 @@ impl UniSyncEngine {
                     JoinDecision::Expired => {
                         Some("Nobody approved pairing on the other device in time. Try again.")
                     }
-                    JoinDecision::TooSlow => Some(
-                        "Nobody approved pairing on the other device in time. Try again and \
-                         approve it sooner, or update UniSync on this device.",
+                    JoinDecision::NotYet => Some(
+                        "Nobody has approved this device yet. Approve it on the other device, \
+                         then join again here with the same code.",
                     ),
                     JoinDecision::Busy => {
                         Some("The other device is already handling a pairing request. Try again.")
@@ -5188,6 +5194,7 @@ impl UniSyncEngine {
     /// Answers the Intent and returns the Proof. A refusal has already been sent on `None`.
     async fn receive_pairing_proof(
         self: &Arc<Self>,
+        peer_id: DeviceId,
         send: &mut PeerSendStream,
         recv: &mut PeerRecvStream,
     ) -> Option<PairingProof> {
@@ -5198,7 +5205,7 @@ impl UniSyncEngine {
         };
         let session_id = intent.session_id;
 
-        let offer = match self.answer_pairing_intent(&intent) {
+        let offer = match self.answer_pairing_intent(peer_id, &intent) {
             Ok(offer) => offer,
             Err(reason) => {
                 send_pairing_cancel(send, session_id, reason).await;
@@ -5218,7 +5225,11 @@ impl UniSyncEngine {
         }
     }
 
-    fn answer_pairing_intent(&self, intent: &PairingIntent) -> Result<PairingOffer, String> {
+    fn answer_pairing_intent(
+        &self,
+        peer_id: DeviceId,
+        intent: &PairingIntent,
+    ) -> Result<PairingOffer, String> {
         if self.circle_key_freshness() == Some(KeyStatus::Stale) {
             return Err(STALE_CIRCLE_KEY.into());
         }
@@ -5235,7 +5246,20 @@ impl UniSyncEngine {
         if let Some(replayed) = table.lookup_intent(now, intent) {
             return replayed.map_err(|e| public_pairing_reason(&e));
         }
-        let Some((mode, secret, expires_at_ms, ask_first)) = pending else {
+        // A device that was told to join again may use its code once more, whatever code is on
+        // display now. That takes nothing from the single attempt of the displayed code.
+        let circle = membership_tag(self.circle.read().expect("circle lock").as_ref());
+        let mut own_attempt = PairingGuard::with_failures(guard.failures());
+        let earlier = self
+            .nearby_pairing
+            .take_join_code(peer_id, intent.mode, &circle)
+            .map(|secret| (intent.mode, secret, now.saturating_add(60_000), true));
+        let attempt = if earlier.is_some() {
+            &mut own_attempt
+        } else {
+            &mut *guard
+        };
+        let Some((mode, secret, expires_at_ms, ask_first)) = earlier.or(pending) else {
             return Err("Pairing is not open on the other device. Show a new code there.".into());
         };
         if now > expires_at_ms {
@@ -5249,14 +5273,17 @@ impl UniSyncEngine {
                 mode,
                 &secret,
                 expires_at_ms,
-                &mut guard,
+                attempt,
                 intent,
             )
             .map_err(|e| {
                 debug!("pairing intent refused: {e}");
                 public_pairing_reason(&e)
             })?;
-        if !ask_first {
+        if ask_first {
+            self.nearby_pairing
+                .remember_join_code(intent.session_id, mode, secret);
+        } else {
             let mut approved = self
                 .pre_approved_sessions
                 .lock()
@@ -5328,7 +5355,8 @@ impl UniSyncEngine {
 
         match outcome {
             Ok((o, info)) => {
-                if o.newly_joined.is_some() {
+                if let Some(joined) = &o.newly_joined {
+                    self.nearby_pairing.forget_joins(joined.device_id);
                     *self.pending_pairing.lock().expect("pairing lock") = None;
                 }
                 let _ = send
@@ -5444,8 +5472,9 @@ impl UniSyncEngine {
         let closed = async {
             conn.closed().await;
         };
-        self.serve_pairing_stream(PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv), closed)
-            .await;
+        let peer_id = DeviceId::from_ed25519_pub(conn.remote_id().as_bytes());
+        let (send, recv) = (PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv));
+        self.serve_pairing_stream(peer_id, send, recv, closed).await;
     }
 
     /// A code is on display, or a device that already used one may still need its reply.
