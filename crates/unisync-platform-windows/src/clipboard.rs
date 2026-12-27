@@ -773,7 +773,7 @@ impl WindowsClipboardService {
     /// explicit UI Copy / Auto-paste should use [`Self::enqueue_write_and_wait`] or
     /// [`Self::write_record_and_wait`] to receive real fetch/decode/clipboard completion status.
     pub fn write_record(&self, record: PasteRecord, plain_text_only: bool) {
-        self.enqueue_write_inner(record, plain_text_only, true, None);
+        self.enqueue_write_inner(record, plain_text_only, true, None, None);
     }
 
     /// Enqueues an explicit clipboard write (e.g. desktop `paste_item` / `copy_value`), eagerly
@@ -785,8 +785,19 @@ impl WindowsClipboardService {
         record: PasteRecord,
         plain_text_only: bool,
     ) -> oneshot::Receiver<Result<(), PlatformError>> {
+        self.enqueue_write_and_wait_with_queue_signal(record, plain_text_only, None)
+    }
+
+    /// Optionally signals when preparation has finished and the write is entering the HWND queue.
+    /// If preparation fails, the completion carries the error and the queue signal is dropped.
+    pub fn enqueue_write_and_wait_with_queue_signal(
+        &self,
+        record: PasteRecord,
+        plain_text_only: bool,
+        queued: Option<oneshot::Sender<tokio::time::Instant>>,
+    ) -> oneshot::Receiver<Result<(), PlatformError>> {
         let (tx, rx) = oneshot::channel();
-        self.enqueue_write_inner(record, plain_text_only, true, Some(tx));
+        self.enqueue_write_inner(record, plain_text_only, true, Some(tx), queued);
         rx
     }
 
@@ -823,6 +834,7 @@ impl WindowsClipboardService {
         plain_text_only: bool,
         eager_files: bool,
         completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
+        queued: Option<oneshot::Sender<tokio::time::Instant>>,
     ) {
         let shared = self.shared.clone();
         let explicit_generation = shared.explicit_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -854,14 +866,20 @@ impl WindowsClipboardService {
                         }
                         return;
                     }
-                    lock_unpoisoned(&shared.write_queue).push_back(QueuedWrite {
-                        record,
-                        plain_text_only,
-                        prepared,
-                        passive_remote: None,
-                        explicit_generation: Some(explicit_generation),
-                        completion,
-                    });
+                    {
+                        let mut queue = lock_unpoisoned(&shared.write_queue);
+                        if let Some(queued) = queued {
+                            let _ = queued.send(tokio::time::Instant::now());
+                        }
+                        queue.push_back(QueuedWrite {
+                            record,
+                            plain_text_only,
+                            prepared,
+                            passive_remote: None,
+                            explicit_generation: Some(explicit_generation),
+                            completion,
+                        });
+                    }
                     post_write_message(target_hwnd, &shared);
                 }
                 Err(err) => {
@@ -4350,7 +4368,7 @@ mod tests {
         };
 
         // Install delayed CF_HDROP for an unreachable remote file, then stop immediately.
-        svc.enqueue_write_inner(uncached_file, false, false, None);
+        svc.enqueue_write_inner(uncached_file, false, false, None, None);
         tokio::time::sleep(Duration::from_millis(80)).await;
         let started = Instant::now();
         svc.stop();

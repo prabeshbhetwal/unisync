@@ -75,7 +75,7 @@ use unisync_platform_windows::{
     disable_process_power_throttling, notification_access_status,
     request_notification_access as win_request_notification_access,
     set_autostart as platform_set_autostart, write_otp_item_to_clipboard, NotificationStatusReport,
-    WindowsClipboardService, WindowsNotificationWatcher,
+    PlatformError, WindowsClipboardService, WindowsNotificationWatcher,
 };
 
 #[cfg(target_os = "macos")]
@@ -94,6 +94,31 @@ use unisync_platform_linux::{
     is_wayland_exclusion_limited, open_path_in_os as linux_open_path,
     open_url_in_os as linux_open_url, set_autostart as linux_set_autostart, LinuxClipboardService,
 };
+
+#[cfg(windows)]
+async fn await_windows_clipboard_write(
+    completion: tokio::sync::oneshot::Receiver<Result<(), PlatformError>>,
+    queued: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(2);
+    let deadline = match queued {
+        Some(queued) => queued.await.ok().map(|queued_at| queued_at + timeout),
+        None => Some(tokio::time::Instant::now() + timeout),
+    };
+    let result = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, completion)
+            .await
+            .map_err(|_| {
+                "The clipboard did not respond. Try again when it is available.".to_string()
+            })?
+    } else {
+        // A failed preparation delivers its error and drops the queue signal.
+        completion.await
+    };
+    result
+        .map_err(|_| "The Windows clipboard service stopped".to_string())?
+        .map_err(|err| err.to_string())
+}
 
 fn default_true() -> bool {
     true
@@ -1398,26 +1423,20 @@ impl AppState {
         }
         #[cfg(windows)]
         {
-            let needs_preparation = write_needs_blob_preparation(&rec, plain_text_only);
-            let rx = {
+            let (queued_tx, queued_rx) = if write_needs_blob_preparation(&rec, plain_text_only) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let completion = {
                 let guard = lock_unpoisoned(&self.clipboard);
                 let Some(svc) = guard.as_ref() else {
                     return Err("The Windows clipboard service is unavailable".into());
                 };
-                svc.enqueue_write_and_wait(rec, plain_text_only)
+                svc.enqueue_write_and_wait_with_queue_signal(rec, plain_text_only, queued_tx)
             };
-            let result = if needs_preparation {
-                rx.await
-            } else {
-                tokio::time::timeout(Duration::from_secs(2), rx)
-                    .await
-                    .map_err(|_| {
-                        "The clipboard did not respond. Try again when it is available.".to_string()
-                    })?
-            };
-            result
-                .map_err(|_| "The Windows clipboard service stopped".to_string())?
-                .map_err(|e| e.to_string())
+            await_windows_clipboard_write(completion, queued_rx).await
         }
         #[cfg(target_os = "macos")]
         {
@@ -8563,6 +8582,48 @@ pub fn run() {
 mod tests {
     use super::*;
     use unisync_core::ClipboardDownloadMode;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clipboard_write_timeout_starts_at_queueing() {
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        let write = await_windows_clipboard_write(completion_rx, Some(queued_rx));
+        tokio::pin!(write);
+        assert!(tokio::time::timeout(Duration::ZERO, &mut write)
+            .await
+            .is_err());
+        assert!(!completion_tx.is_closed());
+
+        let queued_at = tokio::time::Instant::now() - Duration::from_secs(3);
+        queued_tx.send(queued_at).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .expect("the queue timestamp should count toward the write timeout")
+            .unwrap_err();
+        assert!(error.contains("The clipboard did not respond"));
+        assert!(completion_tx.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clipboard_write_reports_preparation_failure_without_queueing() {
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        completion_tx
+            .send(Err(PlatformError::Other("Attachment unavailable".into())))
+            .unwrap();
+        drop(queued_tx);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            await_windows_clipboard_write(completion_rx, Some(queued_rx)),
+        )
+        .await
+        .expect("a preparation failure should end the wait without a queue signal")
+        .unwrap_err();
+        assert!(error.contains("Attachment unavailable"));
+    }
 
     #[tokio::test]
     async fn plugin_input_hydrates_large_text_and_html_in_full() {
