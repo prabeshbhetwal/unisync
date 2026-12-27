@@ -409,7 +409,7 @@ impl WaylandChangeWatcher {
     }
 
     pub fn mark_pending(&mut self) {
-        self.changed.store(true, Ordering::Release);
+        self.initial_pending = true;
     }
 
     /// Returns `true` once `wl-paste --watch` has either delivered a real stdout change event
@@ -431,9 +431,8 @@ impl WaylandChangeWatcher {
         classify_wayland_watch_stderr(&stderr)
     }
 
-    /// Returns `Ok(true)` if `wl-paste --watch` reported a clipboard change, `Ok(false)` if idle,
-    /// or `Err(WaylandWatchExitKind)` if the watcher exited.
-    pub fn poll_changed(&mut self) -> Result<bool, WaylandWatchExitKind> {
+    /// Returns whether a read is needed and whether the watcher reported a real change.
+    pub fn poll_changed(&mut self) -> Result<(bool, bool), WaylandWatchExitKind> {
         if !self.alive.load(Ordering::Acquire) || matches!(self.child.try_wait(), Ok(Some(_))) {
             let wait_deadline = Instant::now() + Duration::from_millis(100);
             while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < wait_deadline {
@@ -448,11 +447,8 @@ impl WaylandChangeWatcher {
             }
             return Err(self.classify_exit());
         }
-        if self.initial_pending {
-            self.initial_pending = false;
-            return Ok(true);
-        }
-        Ok(self.changed.swap(false, Ordering::AcqRel))
+        let changed = self.changed.swap(false, Ordering::AcqRel);
+        Ok((std::mem::take(&mut self.initial_pending) || changed, changed))
     }
 
     pub(super) fn has_pending_change(&self) -> bool {

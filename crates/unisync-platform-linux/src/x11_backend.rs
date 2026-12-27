@@ -1382,8 +1382,8 @@ fn read_selection_target_raw(
     let mut sleep_ms = 1u64;
     let mut checks = 0u32;
 
-    // Only a matching SelectionNotify completes this request. On timeout the caller
-    // abandons this request window, so a late reply cannot become the next format.
+    // Only a matching SelectionNotify completes this request. A late reply for
+    // a timed-out format has its own target and property.
     let notified_prop = 'wait: loop {
         while let Some(ev) = conn
             .poll_for_event()
@@ -1502,6 +1502,19 @@ fn read_selection_target_raw(
     Ok(Some((final_type, final_format, accumulated)))
 }
 
+fn read_optional_selection_target(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    window: Window,
+    owner: Window,
+    target: Atom,
+) -> Result<Option<(Atom, u8, Vec<u8>)>, LinuxPlatformError> {
+    match read_selection_target_raw(conn, atoms, window, owner, target) {
+        Err(LinuxPlatformError::ReadTimedOut) => Ok(None),
+        result => result,
+    }
+}
+
 fn find_advertised_atom(
     advertised: &[(String, Atom)],
     candidates: &[&str],
@@ -1565,16 +1578,12 @@ impl X11ChangeWatcher {
         self.initial_pending = true;
     }
 
-    /// Returns `Ok(true)` if a non-self X11 clipboard change occurred since the last check.
-    pub fn poll_changed(&mut self) -> Result<bool, LinuxPlatformError> {
+    /// Returns whether a read is needed and whether the watcher reported a non-self change.
+    pub fn poll_changed(&mut self) -> Result<(bool, bool), LinuxPlatformError> {
         if self.display_key != current_display_key() {
             return Err(LinuxPlatformError::BackendUnavailable(
                 "X11 DISPLAY changed".into(),
             ));
-        }
-        if self.initial_pending {
-            self.initial_pending = false;
-            return Ok(true);
         }
         let mut changed = false;
         let our_win = our_owner_window_id();
@@ -1590,7 +1599,7 @@ impl X11ChangeWatcher {
                 }
             }
         }
-        Ok(changed)
+        Ok((std::mem::take(&mut self.initial_pending) || changed, changed))
     }
 }
 
@@ -1660,15 +1669,12 @@ fn read_selection_timestamp(
     window: Window,
     owner: Window,
 ) -> Result<Option<u32>, LinuxPlatformError> {
-    match read_selection_target_raw(conn, atoms, window, owner, atoms.timestamp)? {
-        Some((kind, 32, bytes)) if kind == u32::from(AtomEnum::INTEGER) => {
-            let bytes = bytes.try_into().map_err(|_| {
-                LinuxPlatformError::InvalidPayload("invalid X11 selection timestamp".into())
-            })?;
-            Ok(Some(u32::from_ne_bytes(bytes)))
+    match read_optional_selection_target(conn, atoms, window, owner, atoms.timestamp) {
+        Ok(Some((kind, 32, bytes))) if kind == u32::from(AtomEnum::INTEGER) => {
+            Ok(bytes.try_into().ok().map(u32::from_ne_bytes))
         }
-        Some(_) => Err(LinuxPlatformError::InvalidPayload("invalid X11 TIMESTAMP format".into())),
-        None => Ok(None),
+        Ok(_) | Err(LinuxPlatformError::InvalidPayload(_)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -1825,26 +1831,7 @@ fn read_x11_snapshot_with_window(
         };
     }
 
-    // 3. Read RichText (HTML / RTF) and PlainText FIRST so rich-text selections with companion
-    //    bitmaps (LibreOffice/Firefox/Chrome) skip unnecessary multi-MB INCR image transfers.
-    let html = if let Some((_, atom)) =
-        find_advertised_atom(&advertised, &["text/html", "text/html;charset=utf-8"])
-    {
-        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-            .and_then(|(_, _, bytes)| decode_html_bytes(&bytes))
-    } else {
-        None
-    };
-
-    let rtf = if let Some((_, atom)) =
-        find_advertised_atom(&advertised, &["text/rtf", "application/rtf"])
-    {
-        read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-            .and_then(|(_, _, bytes)| trim_rtf_nul_padding(bytes))
-    } else {
-        None
-    };
-
+    // 3. Read plain text first so optional rich formats can time out safely.
     let mut plain_text = None;
     for text_target in [
         "UTF8_STRING",
@@ -1866,6 +1853,24 @@ fn read_x11_snapshot_with_window(
             }
         }
     }
+
+    let html = if let Some((_, atom)) =
+        find_advertised_atom(&advertised, &["text/html", "text/html;charset=utf-8"])
+    {
+        read_optional_selection_target(conn, atoms, req_win, owner_before, atom)?
+            .and_then(|(_, _, bytes)| decode_html_bytes(&bytes))
+    } else {
+        None
+    };
+
+    let rtf = if let Some((_, atom)) =
+        find_advertised_atom(&advertised, &["text/rtf", "application/rtf"])
+    {
+        read_optional_selection_target(conn, atoms, req_win, owner_before, atom)?
+            .and_then(|(_, _, bytes)| trim_rtf_nul_padding(bytes))
+    } else {
+        None
+    };
 
     // 4. Only read Image targets (PNG > JPEG > TIFF > BMP) if rich text didn't preempt image capture.
     let mut image = None;

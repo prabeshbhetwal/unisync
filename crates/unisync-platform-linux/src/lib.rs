@@ -209,7 +209,22 @@ mod platform {
         privacy_policy: &RwLock<PrivacyPolicyConfig>,
     ) -> Result<Option<[u8; 32]>, LinuxPlatformError> {
         let policy = read_unpoisoned(privacy_policy).clone();
-        Ok(read_clipboard_snapshot_for_capture(&policy)?.and_then(|snap| snap.fingerprint()))
+        if !policy.capture_enabled {
+            return Ok(None);
+        }
+        for attempt in 0..=MAX_TORN_READ_RETRIES {
+            match read_clipboard_snapshot_for_capture(&policy) {
+                Ok(snapshot) => return Ok(snapshot.and_then(|snap| snap.fingerprint())),
+                Err(LinuxPlatformError::ReadTimedOut | LinuxPlatformError::TornRead)
+                    if attempt < MAX_TORN_READ_RETRIES =>
+                {
+                    std::thread::sleep(TORN_READ_RETRY_DELAY);
+                }
+                Err(LinuxPlatformError::TornRead) => return Err(LinuxPlatformError::TornRead),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// Returns `true` when running on Wayland with per-app exclusions configured (where Wayland
@@ -856,6 +871,7 @@ mod platform {
         let mut wayland_watcher: Option<wayland_backend::WaylandChangeWatcher> = None;
         let mut wayland_watch_policy = WaylandWatchPolicy::new();
         let mut baseline_needed = true;
+        let mut selection_changed = false;
         // Dispatch captured snapshots via a FIFO worker so slow network broadcasts to offline
         // circle peers (e.g. ~2s QUIC dial timeouts) never stall clipboard event monitoring.
         let (capture_tx, mut capture_rx) =
@@ -894,6 +910,7 @@ mod platform {
             {
                 previous_session = Some(session.clone());
                 baseline_needed = true;
+                selection_changed = false;
                 x11_watcher = None;
                 wayland_watcher = None;
             }
@@ -916,13 +933,13 @@ mod platform {
                     }
                     if let Some(watcher) = x11_watcher.as_mut() {
                         match watcher.poll_changed() {
-                            Ok(false) if !baseline_needed => {
+                            Ok((false, _)) if !baseline_needed => {
                                 tokio::select! {
                                     _ = shutdown_rx.changed() => break,
                                     _ = session.while_active(tokio::time::sleep(EVENT_WATCH_POLL_INTERVAL)) => continue,
                                 }
                             }
-                            Ok(_) => {}
+                            Ok((_, changed)) => selection_changed |= changed,
                             Err(_) => {
                                 x11_watcher = None;
                             }
@@ -953,7 +970,7 @@ mod platform {
                     }
                     if let Some(watcher) = wayland_watcher.as_mut() {
                         match watcher.poll_changed() {
-                            Ok(false) if !baseline_needed => {
+                            Ok((false, _)) if !baseline_needed => {
                                 if watcher.is_proven_healthy() {
                                     wayland_watch_policy.record_healthy_event();
                                 }
@@ -962,7 +979,8 @@ mod platform {
                                     _ = session.while_active(tokio::time::sleep(EVENT_WATCH_POLL_INTERVAL)) => continue,
                                 }
                             }
-                            Ok(_) => {
+                            Ok((_, changed)) => {
+                                selection_changed |= changed;
                                 if watcher.is_proven_healthy() {
                                     wayland_watch_policy.record_healthy_event();
                                 }
@@ -998,6 +1016,10 @@ mod platform {
                 poll_res = Err(LinuxPlatformError::TornRead);
             }
             let saw_torn_read = matches!(poll_res, Err(LinuxPlatformError::TornRead));
+            if poll_res.is_ok() {
+                lock_unpoisoned(&revision_guard).note_readable_selection();
+                selection_changed = false;
+            }
             if saw_torn_read {
                 // Re-arm event watcher so a copy from a slow X11/Wayland app is retried instead of dropped!
                 if let Some(w) = x11_watcher.as_mut() {
@@ -1019,7 +1041,8 @@ mod platform {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
-                    lock_unpoisoned(&revision_guard).note_ignored_local_change(now_ms);
+                    lock_unpoisoned(&revision_guard)
+                        .note_ignored_selection(std::mem::take(&mut selection_changed), now_ms);
                     (Ok(None), None)
                 }
                 Err(LinuxPlatformError::TornRead) => (Ok(None), None),

@@ -381,6 +381,28 @@ async fn native_linux_capture_dedup_write_and_two_peer_sync() {
         "Peer B must only have its own +2 items (image + file) with ZERO echo back from Linux"
     );
 
+    // A protected local selection must allow a newer remote clip without capturing the secret.
+    let protected_text = "synthetic clipboard password";
+    copy_external("x-kde-passwordManagerHint", protected_text.as_bytes());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let newer_text = "Remote text after a protected copy";
+    engine_b
+        .capture_local_text(newer_text.into(), None, None, &Default::default())
+        .await
+        .expect("capture newer remote text");
+    wait_for_item(&engine_a, Duration::from_secs(5), |record| {
+        record.plain_text_preview().as_deref() == Some(newer_text)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(read_external(text_mime, true), newer_text.as_bytes());
+    let history = engine_a
+        .search(&SearchFilter { limit: 50, ..Default::default() })
+        .expect("search local clipboard history");
+    assert!(history
+        .iter()
+        .all(|record| record.plain_text_preview().as_deref() != Some(protected_text)));
+
     // 7. Explicit `write_record_and_wait` for Text, Image, and File
     svc_a
         .write_record_and_wait(rec_text.clone(), false)

@@ -129,6 +129,8 @@ pub struct LinuxRemoteRevisionGuard {
     latest_local_hlc: Option<HlcTimestamp>,
     last_applied_remote_hlc: Option<HlcTimestamp>,
     last_ignored_local_change_ms: Option<u64>,
+    #[cfg(any(target_os = "linux", test))]
+    ignored_selection_seen: bool,
 }
 
 impl LinuxRemoteRevisionGuard {
@@ -174,6 +176,19 @@ impl LinuxRemoteRevisionGuard {
         {
             self.last_ignored_local_change_ms = Some(observed_at_ms);
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn note_ignored_selection(&mut self, changed: bool, observed_at_ms: u64) {
+        if changed || !self.ignored_selection_seen {
+            self.note_ignored_local_change(observed_at_ms);
+        }
+        self.ignored_selection_seen = true;
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn note_readable_selection(&mut self) {
+        self.ignored_selection_seen = false;
     }
 
     /// Records UniSync's own clipboard write so subsequent live probes recognize it as our own
@@ -1118,6 +1133,29 @@ pub fn classify_wayland_watch_stderr(stderr: &str) -> WaylandWatchExitKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_selection_blocks_older_remote_until_a_newer_clip_arrives() {
+        let mut guard = LinuxRemoteRevisionGuard::new();
+        let device = DeviceId::from_ed25519_pub(&[9; 32]);
+        let older = HlcTimestamp::new(900, 0, device);
+        let newer = HlcTimestamp::new(1100, 0, device);
+
+        guard.note_ignored_selection(false, 1000);
+        let generation = guard.local_generation();
+        guard.note_ignored_selection(false, 1200);
+        assert_eq!(guard.local_generation(), generation);
+        assert!(guard.can_accept_remote_paste(None, older).is_err());
+        assert_eq!(guard.can_accept_remote_paste(None, newer), Ok(generation));
+        assert_eq!(guard.can_commit_remote_paste(generation, None, newer), Ok(()));
+
+        guard.note_ignored_selection(true, 1300);
+        assert!(guard.can_commit_remote_paste(generation, None, newer).is_err());
+        let generation = guard.local_generation();
+        guard.note_readable_selection();
+        guard.note_ignored_selection(false, 1400);
+        assert_ne!(guard.local_generation(), generation);
+    }
 
     #[test]
     fn explicit_clipboard_write_advances_local_revision() {
