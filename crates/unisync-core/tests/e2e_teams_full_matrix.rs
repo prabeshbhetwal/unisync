@@ -3418,15 +3418,20 @@ async fn pro124_restarted_sender_announces_new_port_before_second_offer_without_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_queued_offer_reaches_restarted_receiver_on_a_fresh_port_without_mdns() {
-    exercise_fresh_port(false).await;
+    exercise_fresh_port(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_restarted_receiver_retries_fresh_port_when_sender_returns_later() {
-    exercise_fresh_port(true).await;
+    exercise_fresh_port(true, false).await;
 }
 
-async fn exercise_fresh_port(sender_returns_later: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_successive_port_changes_reuse_only_the_authenticated_team_route() {
+    exercise_fresh_port(true, true).await;
+}
+
+async fn exercise_fresh_port(sender_returns_later: bool, change_sender_port: bool) {
     let host_dir = tempdir().unwrap();
     let guest_dir = tempdir().unwrap();
     let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
@@ -3520,13 +3525,27 @@ async fn exercise_fresh_port(sender_returns_later: bool) {
     }).await;
     assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
     if sender_returns_later {
-        // The sender has learned the receiver's current port. Restart it
-        // to lose that route, keeping the obsolete port occupied throughout.
+        // Drop the in-memory routes. In the two-port case both signed
+        // admission endpoints stay occupied and cannot establish a link.
         let sender_addr = host.engine.local_quic_addr();
         let (sender_cfg, sender_vault) = (host.config.clone(), host.vault.clone());
         host.shutdown();
         drop(host);
-        let host = restart_live_node(sender_cfg, sender_vault, sender_addr).await;
+        let _previous_sender = if change_sender_port {
+            Some(timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(socket) = std::net::UdpSocket::bind(sender_addr) {
+                        break socket;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("previous sender socket drained"))
+        } else {
+            None
+        };
+        let target = if change_sender_port { SocketAddr::new(sender_addr.ip(), 0) } else { sender_addr };
+        let host = restart_live_node(sender_cfg, sender_vault, target).await;
+        assert_eq!(host.engine.local_quic_addr().port() != sender_addr.port(), change_sender_port);
         let next = host.engine.capture_manual_text("after a second boot".into(), None, None, &probe())
             .await.unwrap().unwrap();
         let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
@@ -3541,7 +3560,7 @@ async fn exercise_fresh_port(sender_returns_later: bool) {
             }],
         }).await.unwrap();
         let second = batch.device_receipts[0].dispatch_id;
-        eventually("receiver reannounces its port after the sender loses its route", || async {
+        eventually("delivery reaches the new receiver port after the sender restarts", || async {
             guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == second)
         }).await;
         guest.engine.respond_team_offer(second, TeamOfferAction::AcceptAll, None, false).await.unwrap();

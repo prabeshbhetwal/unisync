@@ -83,6 +83,7 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             ed25519_pub BLOB NOT NULL,
             auto_accept_sender INTEGER NOT NULL DEFAULT 0,
             last_seen_ms INTEGER,
+            last_team_endpoint TEXT,
             PRIMARY KEY (team_circle_id, device_id)
         );
 
@@ -256,6 +257,12 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
         "#,
     )?;
 
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_member_devices') WHERE name='last_team_endpoint')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE team_member_devices ADD COLUMN last_team_endpoint TEXT", [])?;
+    }
     if !conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_pending_receipts') WHERE name='verified_at_ms')",
         [], |row| row.get::<_, bool>(0),
@@ -1112,9 +1119,11 @@ impl Storage {
             // Preserve existing per-sender auto_accept_sender & per-device last_seen_ms
             let mut prev_user_auto: HashMap<String, bool> = HashMap::new();
             let mut prev_device_seen: HashMap<String, Option<i64>> = HashMap::new();
+            let mut routes = HashMap::new();
             {
                 let mut stmt = tx.prepare(
-                    "SELECT user_id, device_id, auto_accept_sender != 0, last_seen_ms
+                    "SELECT user_id, device_id, auto_accept_sender != 0, last_seen_ms,
+                            ed25519_pub, last_team_endpoint
                      FROM team_member_devices WHERE team_circle_id = ?1",
                 )?;
                 let rows = stmt.query_map(params![&tid_hex], |r| {
@@ -1123,10 +1132,19 @@ impl Storage {
                         r.get::<_, String>(1)?,
                         r.get::<_, bool>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?;
                 for row in rows {
-                    let (uid, did, auto_acc, seen) = row?;
+                    let (uid, did, auto_acc, seen, key, endpoint) = row?;
+                    // Never transfer a prior address across a new admission,
+                    // device key change, user reassignment or roster removal.
+                    if !install {
+                        if let Some(endpoint) = endpoint {
+                            routes.insert((uid.clone(), did.clone(), key), endpoint);
+                        }
+                    }
                     if auto_acc {
                         prev_user_auto.insert(uid, true);
                     }
@@ -1143,8 +1161,9 @@ impl Storage {
                 let mut stmt = tx.prepare(
                     "INSERT INTO team_member_devices (
                         team_circle_id, user_id, user_display_name, avatar_seed, user_role,
-                        device_id, device_name, platform, ed25519_pub, auto_accept_sender, last_seen_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        device_id, device_name, platform, ed25519_pub, auto_accept_sender, last_seen_ms,
+                        last_team_endpoint
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
                 for user in &body.users {
                     let uid_hex = user.profile.user_id.to_hex();
@@ -1164,6 +1183,7 @@ impl Storage {
                             dev.profile.ed25519_pub.as_slice(),
                             auto_acc as i64,
                             last_seen,
+                            routes.get(&(uid_hex.clone(), did_hex.clone(), dev.profile.ed25519_pub.to_vec())),
                         ])?;
                     }
                 }
@@ -1298,6 +1318,37 @@ impl Storage {
                 ],
             )?;
             Ok(changed)
+        })
+    }
+
+    // Only an authenticated Team hello may populate this hint. Keeping it
+    // on the member row makes revocation and circle cleanup remove it too.
+    pub(crate) fn save_team_endpoint(
+        &self, tid: TeamCircleId, peer: DeviceId, key: &[u8; 32], addr: std::net::SocketAddr,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute(
+                "UPDATE team_member_devices SET last_team_endpoint=?4
+                 WHERE team_circle_id=?1 AND device_id=?2 AND ed25519_pub=?3
+                   AND last_team_endpoint IS NOT ?4",
+                params![tid.to_hex(), peer.to_hex(), key.as_slice(), addr.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn team_endpoint(
+        &self, tid: TeamCircleId, peer: DeviceId, key: &[u8; 32],
+    ) -> Result<Option<std::net::SocketAddr>, StorageError> {
+        self.with_conn(|db| {
+            let addr: Option<String> = db.query_row(
+                "SELECT last_team_endpoint FROM team_member_devices
+                 WHERE team_circle_id=?1 AND device_id=?2 AND ed25519_pub=?3
+                   AND last_team_endpoint IS NOT NULL",
+                params![tid.to_hex(), peer.to_hex(), key.as_slice()],
+                |r| r.get(0),
+            ).optional()?;
+            Ok(addr.and_then(|value| value.parse().ok()))
         })
     }
 
@@ -1768,6 +1819,7 @@ impl Storage {
                      error_reason='Offer predates this upgrade. Review and send again.'
                  WHERE d.direction='outgoing' AND d.sender_device_id=?1
                    AND d.status IN ('offering','queued_offline','awaiting_consent')
+                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?2)
                    AND NOT EXISTS (SELECT 1 FROM team_dispatch_consents c WHERE c.dispatch_id=d.dispatch_id)
                    AND NOT EXISTS (SELECT 1 FROM team_dispatch_payloads p WHERE p.dispatch_id=d.dispatch_id)",
                 params![sender.to_hex(), now as i64],
@@ -3219,6 +3271,31 @@ mod tests {
             team_secret_epoch_key: [0xAB; 32],
             key_epoch_hash: epoch_hash,
         }
+    }
+
+    #[test]
+    fn authenticated_team_route_is_scoped_to_the_same_membership() {
+        let storage = Storage::open_in_memory(&[0x5A; 32]).unwrap();
+        let tid = TeamCircleId([1; 16]);
+        let other = TeamCircleId([2; 16]);
+        let peer = DeviceId([3; 16]);
+        let key = [0x11; 32];
+        let endpoint = "127.0.0.1:14159".parse().unwrap();
+        let snapshot = |id| make_test_snapshot(
+            id, UserId([1; 16]), DeviceId([2; 16]), UserId([3; 16]), peer, None,
+        );
+        for id in [tid, other] {
+            storage.save_team_circle_snapshot(&snapshot(id), TeamRole::Host).unwrap();
+        }
+        storage.save_team_endpoint(tid, peer, &key, endpoint).unwrap();
+        storage.save_team_circle_snapshot(&snapshot(tid), TeamRole::Host).unwrap();
+        assert_eq!(storage.team_endpoint(tid, peer, &key).unwrap(), Some(endpoint));
+        assert_eq!(storage.team_endpoint(other, peer, &key).unwrap(), None);
+        assert_eq!(storage.team_endpoint(tid, peer, &[0x22; 32]).unwrap(), None);
+        storage.wipe_team_circle_credentials(tid, TeamCircleStatus::Revoked, 2_000).unwrap();
+        storage.save_team_endpoint(tid, peer, &key, endpoint).unwrap();
+        storage.install_team_snapshot(&snapshot(tid), TeamRole::Host, None).unwrap();
+        assert_eq!(storage.team_endpoint(tid, peer, &key).unwrap(), None);
     }
 
     #[test]

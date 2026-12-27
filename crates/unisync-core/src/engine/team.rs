@@ -346,6 +346,7 @@ enum NearbyApproval {
 // A reasonless cancellation is also sent by pre-recovery peers for a
 // completed offer. Only use this explicit marker for a confirmed cancellation.
 const TEAM_RECOVERY_CANCELLED: &str = "Recipient cancelled this delivery";
+const TEAM_RECOVERY_EXPIRED: &str = "Recipient expired this delivery";
 const TEAM_RECOVERY_REJECTED: &str = "Recipient rejected delivery recovery";
 
 enum OfferReply {
@@ -543,6 +544,8 @@ pub(super) struct TeamRuntime {
     receipt_handlers: RwLock<()>,
     #[cfg(test)]
     receipt_pause: Mutex<Option<ReceiptPause>>,
+    #[cfg(test)]
+    lose_expiry_reset: AtomicBool,
     user_keys: RwLock<UserIdentityKeys>,
     user_profile: RwLock<TeamUserProfile>,
     user_updated_at_ms: RwLock<u64>,
@@ -834,6 +837,8 @@ impl TeamRuntime {
             receipt_handlers: RwLock::new(()),
             #[cfg(test)]
             receipt_pause: Mutex::new(None),
+            #[cfg(test)]
+            lose_expiry_reset: AtomicBool::new(false),
             team_links: AsyncRwLock::new(HashMap::new()),
             team_dials: Mutex::new(HashMap::new()),
             retrying: Mutex::new(HashMap::new()),
@@ -3942,6 +3947,12 @@ impl UniSyncEngine {
                 }
                 Err(TeamOfferAttemptError::StreamFailed(_)) => return,
                 Ok(TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: Some(reason) })
+                    if id == dispatch_id && reason == TEAM_RECOVERY_EXPIRED =>
+                {
+                    let _ = self.transition_team_dispatch(id, TeamDispatchStatus::Expired, None);
+                    return;
+                }
+                Ok(TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: Some(reason) })
                     if id == dispatch_id && reason == TEAM_RECOVERY_CANCELLED =>
                 {
                     self.finish_recovered_receipt(
@@ -5259,7 +5270,7 @@ impl UniSyncEngine {
             row.team_circle_id,
             row.sender_user_id,
             row.sender_device_id,
-        ) || row.expires_at_ms.is_some_and(|exp| exp <= now_unix_ms())
+        ) || (recovery.is_none() && row.expires_at_ms.is_some_and(|exp| exp <= now_unix_ms()))
         {
             return Ok(OfferReply::Reject);
         }
@@ -5361,6 +5372,24 @@ impl UniSyncEngine {
         decision: TeamConsentDecision,
     ) -> Result<OfferReply, EngineError> {
         let dispatch_id = row.dispatch_id;
+        // Reconciliation has already matched the original peer, manifest
+        // and decision. Expiry cannot authorize another inline batch.
+        let expired = row.status == TeamDispatchStatus::Expired
+            || (row.status == TeamDispatchStatus::Streaming
+                && row.expires_at_ms.is_some_and(|limit| limit <= now_unix_ms()));
+        if expired {
+            if row.status == TeamDispatchStatus::Streaming {
+                if !self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Expired, None)? {
+                    return Err(EngineError::State("Team dispatch changed during reconciliation".into()));
+                }
+                self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock")
+                    .remove(&dispatch_id);
+            }
+            return Ok(OfferReply::Recovery(Box::new(TeamWireMessage::TeamDispatchCancel {
+                dispatch_id,
+                reason: Some(TEAM_RECOVERY_EXPIRED.into()),
+            })));
+        }
         let reply = match row.status {
             TeamDispatchStatus::Cancelled => TeamWireMessage::TeamDispatchCancel {
                 dispatch_id,
@@ -5938,6 +5967,14 @@ impl UniSyncEngine {
                 .get(&(peer_id, team_circle_id))
                 .cloned()
                 .unwrap_or_default();
+            // The admission snapshot can predate both peers' most recent
+            // restarts. Try the last authenticated address before that snapshot.
+            // It still passes the same route policy and TLS/Team hello checks.
+            if let Ok(Some(addr)) = self.storage.team_endpoint(team_circle_id, peer_id, &dev.profile.ed25519_pub) {
+                if !candidates.contains(&addr) {
+                    candidates.push(addr);
+                }
+            }
             for ep in &dev.profile.endpoints {
                 if let Ok(ip) = ep.ip.parse::<IpAddr>() {
                     let sock = SocketAddr::new(ip, ep.port);
@@ -6147,6 +6184,23 @@ impl UniSyncEngine {
         .await;
     }
 
+    fn remember_team_endpoint(&self, team: TeamCircleId, peer: DeviceId, key: &[u8; 32], addr: SocketAddr) {
+        let registry = self.team_circles.read().expect("team_circles lock");
+        if registry.verify_peer_for_circle(team, key) != Some(peer) {
+            return;
+        }
+        {
+            let mut routes = self.team_runtime.team_peer_addrs.lock().expect("team peer addrs lock");
+            let addrs = routes.entry((peer, team)).or_default();
+            addrs.retain(|old| *old != addr);
+            addrs.insert(0, addr);
+            addrs.truncate(12);
+        }
+        if let Err(err) = self.storage.save_team_endpoint(team, peer, key, addr) {
+            warn!("Could not save authenticated Team return address: {err}");
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn register_team_link_and_spawn_reader<'a>(
         self: &'a Arc<Self>,
@@ -6200,11 +6254,7 @@ impl UniSyncEngine {
         // The authenticated Team hello establishes a dialable return route
         // even when multicast discovery is disabled. Retain a bounded set.
         if fallback.is_none() {
-            let mut routes = self.team_runtime.team_peer_addrs.lock().expect("team peer addrs lock");
-            let addrs = routes.entry((peer_id, team_circle_id)).or_default();
-            addrs.retain(|addr| *addr != remote_addr);
-            addrs.insert(0, remote_addr);
-            addrs.truncate(12);
+            self.remember_team_endpoint(team_circle_id, peer_id, &peer_ed25519, remote_addr);
         }
         let _ = self.touch_team_member_last_seen(team_circle_id, peer_id, now_unix_ms());
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
@@ -6331,6 +6381,7 @@ impl UniSyncEngine {
                     previous.superseded.notify_one();
                 }
                 drop(links);
+                eng.remember_team_endpoint(team_circle_id, peer_id, &peer_ed25519, remote_addr);
                 eng.flush_queued_team_dispatches_for(peer_id, team_circle_id).await;
                 eng.request_team_epoch_sync(peer_id, team_circle_id).await;
             });
@@ -7162,6 +7213,12 @@ impl UniSyncEngine {
                             return;
                         }
                         collectors.remove(&dispatch_id);
+                        #[cfg(test)]
+                        if reset == TEAM_DISPATCH_EXPIRED && self.team_runtime.lose_expiry_reset.swap(false, Ordering::AcqRel) {
+                            // Simulate losing the reason before it reaches the sender.
+                            let _ = send.reset(1u32.into());
+                            return;
+                        }
                         let _ = send.reset(reset.into());
                         return;
                     }
@@ -8782,6 +8839,8 @@ async fn exercise_late_team_decisions() {
         ("finite focus", TeamDispatchStatus::Failed),
         ("finite expiry", TeamDispatchStatus::Expired),
         ("finite in transit", TeamDispatchStatus::Expired),
+        ("finite lost reset", TeamDispatchStatus::Expired),
+        ("expired legacy", TeamDispatchStatus::Expired),
         ("gone", TeamDispatchStatus::Declined),
         ("legacy", TeamDispatchStatus::Failed),
         ("receipt", TeamDispatchStatus::AcceptedVerified),
@@ -8809,6 +8868,20 @@ async fn exercise_late_team_decisions() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
+        if label == "expired legacy" {
+            let now = now_unix_ms();
+            host.storage.with_conn(|db| {
+                db.execute("DELETE FROM team_dispatch_payloads WHERE dispatch_id=?1", [id.0.to_string()])?;
+                db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                    rusqlite::params![id.0.to_string(), now as i64])?;
+                Ok(())
+            }).unwrap();
+            host.storage.retire_unbound_team_offers(host.device_id(), now).unwrap();
+            host.purge_expired_team_state();
+            assert_eq!(status(), TeamDispatchStatus::Expired);
+            peer.cancel_team_dispatch(id).await.unwrap();
+            continue;
+        }
         if label == "legacy" {
             // Start with a displayed offer. A closure must trigger a new
             // snapshot after removing it even if the link stays connected.
@@ -8862,7 +8935,7 @@ async fn exercise_late_team_decisions() {
                 }).unwrap();
                 TeamOfferAction::AcceptAll
             }
-            "finite focus" | "finite expiry" | "finite in transit" => {
+            "finite focus" | "finite expiry" | "finite in transit" | "finite lost reset" => {
                 assert_eq!(host.storage.get_item_space(item.id).unwrap().unwrap().0, SpaceId::Personal);
                 // Occupy the only blocking worker before consent. On this
                 // single-thread runtime, observing the reservation means
@@ -8907,7 +8980,8 @@ async fn exercise_late_team_decisions() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }).await.unwrap();
-            if label == "finite in transit" {
+            if matches!(label, "finite in transit" | "finite lost reset") {
+                peer.team_runtime.lose_expiry_reset.store(label == "finite lost reset", Ordering::Release);
                 // Advance the receiver clock for this collector only, after
                 // accepting and before the blocked sender can send inline.
                 let mut collectors = peer.team_runtime.incoming_collectors.lock().unwrap();
@@ -9046,7 +9120,8 @@ async fn exercise_late_team_decisions() {
             // Disabling the lock keeps Work selected. Restore the fixture's
             // original capture destination for the next decision.
             host.set_active_space_scope(super::spaces::SpaceScope::Personal).unwrap();
-        } else if label == "finite in transit" {
+        } else if matches!(label, "finite in transit" | "finite lost reset") {
+            assert!(!peer.team_runtime.lose_expiry_reset.load(Ordering::Acquire));
             for engine in [&host, &peer] {
                 let expired = engine.storage.get_team_dispatch(id).unwrap().unwrap();
                 assert_eq!(expired.status, TeamDispatchStatus::Expired);
