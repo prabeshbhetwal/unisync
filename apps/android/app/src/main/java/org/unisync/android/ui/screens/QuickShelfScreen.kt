@@ -2360,7 +2360,7 @@ internal fun QuickShelfContent(
         }
     }
 
-    fun handleCopyClip(clip: ShelfClip, mode: ShelfCopyMode = ShelfCopyMode.DEFAULT, burnOtp: Boolean = false) {
+    fun handleCopyClip(clip: ShelfClip, mode: ShelfCopyMode = ShelfCopyMode.DEFAULT, burnOtp: Boolean? = null) {
         if (clip.id !in visibleIds) return
         if (mode == ShelfCopyMode.DEFAULT && clip.pasteItem.isAttachment) {
             if (ui.spaces.enabled && ui.spaces.workSafe && clip.spaceId != ShelfSpaceId.WORK) {
@@ -2370,7 +2370,8 @@ internal fun QuickShelfContent(
             }
             actions.copy(clip.pasteItem)
         } else {
-            scope.launch { controller.copyClip(clip, mode = mode, burnOtp = burnOtp || (clip.isOtp && otpConfig.burnAfterPaste)) }
+            val shouldBurn = burnOtp ?: (clip.isOtp && otpConfig.burnAfterPaste)
+            scope.launch { controller.copyClip(clip, mode = mode, burnOtp = shouldBurn) }
         }
     }
 
@@ -2717,7 +2718,7 @@ internal fun QuickShelfContent(
                                                         handleCopyClip(
                                                             clip,
                                                             mode = ShelfCopyMode.DEFAULT,
-                                                            burnOtp = otpConfig.burnAfterPaste
+                                                            burnOtp = false
                                                         )
                                                     },
                                                     onCopyAndBurnOtp = {
@@ -2871,7 +2872,7 @@ internal fun QuickShelfContent(
     }
 
     // 2. Delivery Receipts Sheet
-    val receiptClip = receiptClipId?.let { id -> ui.visibleClips.firstOrNull { it.id == id } }
+    val receiptClip = receiptClipId?.let { id -> visibleClips.firstOrNull { it.id == id } }
     if (receiptClip != null) {
         val item = receiptClip.pasteItem
         val sheetReceiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)

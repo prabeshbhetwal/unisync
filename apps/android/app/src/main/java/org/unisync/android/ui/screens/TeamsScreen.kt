@@ -56,12 +56,14 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONObject
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.QrCodeCard
 import org.unisync.android.ui.components.SectionLabel
@@ -75,17 +77,9 @@ import org.unisync.android.ui.theme.UniSyncTheme
 import java.text.DateFormat
 import java.util.Date
 
-private val teamDurations = linkedMapOf("session" to "4 hours", "today" to "12 hours", "persistent" to "Until dissolved")
-private val teamAccess = linkedMapOf(
-    "code_and_nearby" to "Code, QR or nearby approval",
-    "code_or_qr_only" to "Code or QR only",
-    "locked" to "Locked"
-)
-private val deliveryRules = linkedMapOf(
-    "ask_every_time" to "Ask every time",
-    "auto_accept_under_10mb" to "Auto-accept up to 10 MB",
-    "auto_accept_all" to "Auto-accept all"
-)
+private val teamDurations = TeamPolicyCatalog.durations
+private val teamAccess = TeamPolicyCatalog.joinPolicies
+private val deliveryRules = TeamPolicyCatalog.deliveryRules
 
 private fun JSONObject.rows(key: String): List<JSONObject> {
     val array = optJSONArray(key) ?: return emptyList()
@@ -119,6 +113,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val foreground = lifecycleState == Lifecycle.State.RESUMED
     val busy = model.busy
     val revision = model.revision
+    val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     var requests by remember { mutableStateOf(emptyList<JSONObject>()) }
     val pending = requests.firstOrNull { !it.getBoolean("incoming") }
 
@@ -149,7 +144,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         if (feedback.success) actions.confirmFeedback() else actions.rejectFeedback()
         if (feedback.text.isNotBlank()) actions.message(feedback.text)
     }
-    LaunchedEffect(foreground, busy, revision) {
+    LaunchedEffect(foreground, busy, revision, stateVersion) {
         if (!foreground || busy) return@LaunchedEffect
         while (isActive) {
             try {
@@ -321,12 +316,13 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 item("policy") {
                     UniSyncCard(Modifier.fillMaxWidth()) {
                         TeamChoice("Team Inbox on this device", deliveryRules, team.getString("policy"), enabled) { policy ->
-                            if (policy != team.getString("policy")) {
-                                val automatic = policy != "ask_every_time"
-                                submit(TeamCommand("policy", team.target().put("policy", policy), "Inbox setting saved",
-                                    if (automatic) deliveryRules[policy] else null,
-                                    "This setting applies to everyone in ${team.titleText}. Flagged sensitive items still require approval."))
-                            }
+                            TeamPolicyCatalog.policyCommand(
+                                teamId = team.teamKey,
+                                teamName = team.titleText,
+                                epoch = team.getLong("epoch"),
+                                currentPolicy = team.getString("policy"),
+                                nextPolicy = policy
+                            )?.let(submit)
                         }
                         TeamNote("Trusted senders bypass this rule. Flagged sensitive items always need approval.")
                     }
@@ -469,8 +465,7 @@ private fun TeamCreation(enabled: Boolean, submit: (TeamCommand) -> Unit) {
                 Switch(mesh, { mesh = it }, enabled = enabled)
             }
             Button(onClick = {
-                val args = JSONObject().put("name", name.trim()).put("monogram", monogram)
-                    .put("ttl", lifetime).put("joinPolicy", access).put("mesh", mesh).put("stealth", stealth)
+                val args = TeamPolicyCatalog.createTeamArgs(name, monogram, lifetime, access, mesh, stealth)
                 submit(TeamCommand("create", args, "Team created"))
             }, enabled = enabled && name.isNotBlank() && !tooLong, modifier = Modifier.fillMaxWidth()) {
                 Text("Create team")
