@@ -280,7 +280,8 @@ export async function sealClip(session: Session, item: Clip) {
     ttl_secs: 86400,
   };
 }
-export async function send(session: Session, item: Clip) {
+/** Uploads one clip. `dropped` counts older items the relay removed to make room. */
+export async function send(session: Session, item: Clip): Promise<{ dropped: number }> {
   const body = JSON.stringify(await sealClip(session, item));
   if (body.length > 2 * 1024 * 1024)
     throw Error("Encrypted clip exceeds the relay upload limit.");
@@ -290,6 +291,7 @@ export async function send(session: Session, item: Clip) {
   const ack = await parseJsonSafe(response, "Relay upload");
   if (!ack?.accepted)
     throw Error("Relay did not accept the clip.");
+  return { dropped: Number(ack.dropped) || 0 };
 }
 type Envelope = Awaited<ReturnType<typeof sealClip>>;
 function toByteArray(value: unknown): Uint8Array<ArrayBuffer> | null {
@@ -603,6 +605,8 @@ export interface RelaySyncControllerOptions {
   onSyncingChange?: (syncing: boolean) => void;
   visibleIntervalMs?: number;
   hiddenIntervalMs?: number;
+  /** Longest wait between checks of a mailbox that stays empty. */
+  idleIntervalMs?: number;
   receiveImpl?: (session: Session) => Promise<ReceiveResult>;
   isHidden?: () => boolean;
   now?: () => number;
@@ -627,6 +631,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     onSyncingChange,
     visibleIntervalMs = 5_000,
     hiddenIntervalMs = 15_000,
+    idleIntervalMs = 20_000,
     receiveImpl = receive,
     isHidden = () =>
       typeof document !== "undefined" && document.visibilityState === "hidden",
@@ -673,8 +678,14 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     }
   };
 
-  const activeIntervalMs = () =>
-    isHidden() ? hiddenIntervalMs : visibleIntervalMs;
+  // After six empty checks the wait doubles, then doubles again, to spare the
+  // relay's request quota. Anything received restores the normal pace.
+  let emptyChecks = 0;
+  const activeIntervalMs = () => {
+    const base = isHidden() ? hiddenIntervalMs : visibleIntervalMs;
+    const backedOff = base * 2 ** Math.floor(emptyChecks / 6);
+    return Math.max(base, Math.min(backedOff, idleIntervalMs));
+  };
 
   const isPollOverdue = () => now() - lastPollAtMs >= activeIntervalMs();
 
@@ -723,6 +734,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       if (result.hasMore) {
         catchUpPending = true;
       }
+      emptyChecks = result.clips.length || result.deleted?.length ? 0 : emptyChecks + 1;
       return result;
     } finally {
       lastPollAtMs = now();

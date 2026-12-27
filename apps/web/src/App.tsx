@@ -264,7 +264,7 @@ export interface RelaySessionRuntimeDeps {
   ) => void;
   onSyncingChange: (syncing: boolean) => void;
   onClockBump: (nowMs: number) => void;
-  sendImpl?: (session: Session, item: Clip) => Promise<void>;
+  sendImpl?: (session: Session, item: Clip) => Promise<void | { dropped: number }>;
   receiveImpl?: (session: Session) => Promise<ReceiveResult>;
   visibleIntervalMs?: number;
   hiddenIntervalMs?: number;
@@ -511,13 +511,18 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       if (item) {
         const upload = async (sessionForUpload: Session) => {
           if (!isStillActive()) return;
-          await sendFn(sessionForUpload, item);
+          const ack = await sendFn(sessionForUpload, item);
           if (!isStillActive()) return;
           await deps.transaction(
             updateStoredClip(item, { syncedViaRelay: true }, deps.saveClips),
             isStillActive,
           );
-          if (isStillActive()) deps.notify("Uploaded to the relay");
+          if (isStillActive())
+            deps.notify(
+              ack?.dropped
+                ? `Uploaded to the relay. It was full, so ${ack.dropped} older ${ack.dropped === 1 ? "item was" : "items were"} removed.`
+                : "Uploaded to the relay",
+            );
         };
         if (activeController) {
           await activeController.runExclusive(upload);
