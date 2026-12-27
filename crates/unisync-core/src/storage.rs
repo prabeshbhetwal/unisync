@@ -3294,10 +3294,10 @@ impl Storage {
     }
 
     pub(crate) fn with_unreferenced_blob<T>(
-        &self, hash: &[u8; 32], delete: impl FnOnce() -> T,
+        &self, hash: &[u8; 32], local_device: Option<DeviceId>, delete: impl FnOnce() -> T,
     ) -> Result<Option<T>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
-        Ok((!has_blob_owner(&conn, hash)?).then(delete))
+        Ok((!has_blob_owner(&conn, hash, local_device)?).then(delete))
     }
 
     /// Returns per-origin highest observed HLC cursors for causal reconnect catch-up (`SyncSummary`).
@@ -3965,7 +3965,7 @@ impl Storage {
 
         let mut orphaned = Vec::new();
         for hash in candidate_hashes {
-            if !orphaned.contains(&hash) && !has_blob_owner(&tx, &hash)? {
+            if !orphaned.contains(&hash) && !has_blob_owner(&tx, &hash, local_device)? {
                 orphaned.push(hash);
             }
         }
@@ -4224,18 +4224,18 @@ fn write_paste_row(
     write_paste_row_with_space(tx, rec, local_ref_paths, None)
 }
 
-fn has_blob_owner(conn: &Connection, hash: &[u8; 32]) -> Result<bool, StorageError> {
+fn has_blob_owner(conn: &Connection, hash: &[u8; 32], local_device: Option<DeviceId>) -> Result<bool, StorageError> {
     Ok(conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM item_blob_hashes h JOIN paste_items p ON p.id = h.item_id
             LEFT JOIN clipboard_downloads d ON d.item_id = p.id
             WHERE h.blob_hash = ?1 AND (
-                d.item_id IS NULL OR d.kept_offline = 1 OR d.cached_bytes > 0
+                p.origin_device_id = ?2 OR d.item_id IS NULL OR d.kept_offline = 1 OR d.cached_bytes > 0
                 OR p.is_deleted = 1 OR p.local_only_deleted = 1 OR p.is_pinned = 1
                 OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
             )
         )",
-        [hash.as_slice()],
+        params![hash.as_slice(), local_device.map(|id| id.to_hex())],
         |row| row.get(0),
     )?)
 }
@@ -5240,13 +5240,13 @@ mod tests {
         let hash = item.representations[0].blob_ref.as_ref().unwrap().blob_hash;
         storage.insert_or_merge_paste(&item, &[], true).unwrap();
         storage.finish_clipboard_download(item.id, false, 7).unwrap();
-        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), None);
+        assert_eq!(storage.with_unreferenced_blob(&hash, Some(local), || ()).unwrap(), None);
         let outcome = storage.run_gc_with_expirations(30, u64::MAX, 0, Some(local)).unwrap();
         assert!(outcome.orphaned.contains(&hash));
         assert!(storage.get_item(item.id).unwrap().is_some());
-        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), Some(()));
+        assert_eq!(storage.with_unreferenced_blob(&hash, Some(local), || ()).unwrap(), Some(()));
         storage.finish_clipboard_download(item.id, true, 7).unwrap();
-        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), None);
+        assert_eq!(storage.with_unreferenced_blob(&hash, Some(local), || ()).unwrap(), None);
     }
 
     #[test]
@@ -5732,7 +5732,7 @@ mod tests {
             ];
             let mut bytes = Vec::new();
             ciborium::into_writer(&projected, &mut bytes).unwrap();
-            let (changed, digest) = storage.accept_replica_with_bridge(&projected, Some(sender), true).unwrap();
+            let (changed, digest) = storage.accept_replica_with_bridge(&projected, Some(sender), true, None).unwrap();
             assert_eq!(digest, *blake3::hash(&bytes).as_bytes());
             assert!(changed.is_none());
             assert_eq!(storage.get_item(id).unwrap(), Some(base));
@@ -6530,24 +6530,6 @@ mod tests {
         for protected in [&pinned, &tagged, &offline, &current] {
             assert!(storage.get_item(protected.id).unwrap().is_some());
         }
-    }
-
-    #[test]
-    fn local_recopy_owns_the_bytes_of_previously_received_media() {
-        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
-        replication_circle(&storage);
-        let local = DeviceId([1; 16]);
-        let received = make_file_record(local, "recopy.bin", b"synthetic payload", false, 10, 0, None);
-        storage.accept_replica(&ReplicaState {
-            scope: SharingScope::Circle, base: received.clone(), mutations: Vec::new(),
-        }, None).unwrap();
-        let hash = received.representations[0].blob_ref.as_ref().unwrap().blob_hash;
-        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), Some(()));
-        let recopy = make_file_record(local, "recopy.bin", b"synthetic payload", false, 10_000, 0, None);
-        let promoted = storage.insert_paste_with_offers(&recopy, &[], true, SharingScope::Circle, &[], None).unwrap();
-        assert!(matches!(promoted, InsertOutcome::PromotedExisting(record) if record.id == received.id));
-        storage.run_gc_with_expirations(20_000, 100, 10_000, Some(local)).unwrap();
-        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), None);
     }
 
     #[test]

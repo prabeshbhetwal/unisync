@@ -4778,7 +4778,7 @@ impl UniSyncEngine {
     fn delete_unreferenced_blobs(&self, hashes: Vec<[u8; 32]>) -> Result<usize, EngineError> {
         let mut count = 0;
         for hash in hashes.into_iter().collect::<HashSet<_>>() {
-            if let Some(result) = self.storage.with_unreferenced_blob(&hash, || self.blob_store.delete_blob(&hash))? {
+            if let Some(result) = self.storage.with_unreferenced_blob(&hash, Some(self.device_id()), || self.blob_store.delete_blob(&hash))? {
                 result?;
                 count += 1;
             }

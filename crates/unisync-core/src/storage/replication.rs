@@ -851,7 +851,7 @@ impl Storage {
         incoming: &ReplicaState,
         live_from: Option<DeviceId>,
     ) -> Result<AcceptedReplica, StorageError> {
-        self.accept_replica_with_bridge(incoming, live_from, false)
+        self.accept_replica_with_bridge(incoming, live_from, false, None)
     }
 
     pub(crate) fn accept_replica_with_bridge(
@@ -859,6 +859,7 @@ impl Storage {
         incoming: &ReplicaState,
         live_from: Option<DeviceId>,
         bridged: bool,
+        local_device: Option<DeviceId>,
     ) -> Result<AcceptedReplica, StorageError> {
         let bridged = bridged || legacy_work_bridge(incoming);
         incoming
@@ -1016,6 +1017,7 @@ impl Storage {
             super::write_paste_row_with_space(&tx, &rec, &[], space)?;
             if !rec.is_deleted
                 && !local_only_deleted
+                && local_device != Some(rec.origin_device_id)
                 && matches!(rec.primary_type, PasteType::File | PasteType::Image)
             {
                 tx.execute(

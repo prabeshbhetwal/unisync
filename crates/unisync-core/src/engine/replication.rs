@@ -208,7 +208,7 @@ impl UniSyncEngine {
             && state.base.content_hash == [0; 32]
             && !self.revision_capable_peers.lock().expect("revision peers lock").contains(&peer.device_id)
         {
-            return Err(());
+            state.base.updated_hlc = state.base.created_hlc;
         }
         let (allowed, grant) = self.can_replicate_item_to_peer(id, peer, supports_spaces);
         if !allowed || !state.scope.allows(peer.platform) {
@@ -709,7 +709,7 @@ impl UniSyncEngine {
             self.revision_capable_peers.lock().expect("revision peers lock").insert(from_peer);
         }
         let (changed, local_digest) = match self.storage.accept_replica_with_bridge(
-            &state, live.then_some(from_peer), bridge_source.is_some(),
+            &state, live.then_some(from_peer), bridge_source.is_some(), Some(self.device_id()),
         ) {
             Ok(result) => result,
             Err(StorageError::ReplicaEvicted) if revision_digest.is_none() => {
