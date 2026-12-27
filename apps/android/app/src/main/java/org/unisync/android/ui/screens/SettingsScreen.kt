@@ -75,8 +75,11 @@ import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.clearRelay
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.openUrl
+import org.unisync.android.ui.state.sameRelayServer
+import org.unisync.android.ui.state.saveRelay
 import org.unisync.android.ui.theme.EdgeTimelineSide
 import org.unisync.android.ui.theme.ThemeMode
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -694,7 +697,7 @@ fun SettingsScreen(
             SettingsGroup("Advanced", UniSyncIcons.Settings) {
                 SettingRow(
                     title = "Custom Relay Server",
-                    subtitle = if (prefs.relayActive) "Connected to your self-hosted relay." else "Optional self-hosted relay for offline syncing.",
+                    subtitle = if (prefs.relayActive) "Your self-hosted relay is set up." else "Optional self-hosted relay for offline syncing.",
                     onClick = { advancedExpanded = !advancedExpanded },
                     trailing = {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -727,12 +730,16 @@ fun SettingsScreen(
                             colors = uniSyncFieldColors(),
                             modifier = Modifier.fillMaxWidth()
                         )
+                        val reusesToken = prefs.hasRelayToken && sameRelayServer(prefs.relayUrl, relayUrlDraft)
                         OutlinedTextField(
                             value = relayToken,
                             onValueChange = { relayToken = it },
                             label = { Text("Access token (optional)") },
-                            placeholder = if (prefs.hasRelayToken) {
+                            placeholder = if (reusesToken) {
                                 { Text("Token saved") }
+                            } else null,
+                            supportingText = if (prefs.hasRelayToken && !reusesToken && relayUrlDraft.isNotBlank()) {
+                                { Text("This is a different server. Enter its token if it needs one.") }
                             } else null,
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
@@ -747,34 +754,12 @@ fun SettingsScreen(
                                     val enteredToken = relayToken.trim()
                                     scope.launch {
                                         val saved = withContext(Dispatchers.IO) {
-                                            if (trimmedUrl.isEmpty()) {
-                                                prefs.updateRelayUrl("")
-                                                prefs.updateRelayToken("")
-                                                val ok = runCatching {
-                                                    UniSyncBridge.configureRelay("", "").optBoolean("ok", true)
-                                                }.getOrDefault(false)
-                                                prefs.updateRelayActive(false)
-                                                ok to "Relay disabled"
-                                            } else {
-                                                val effectiveToken = if (enteredToken.isNotEmpty()) {
-                                                    if (!prefs.updateRelayToken(enteredToken)) {
-                                                        return@withContext false to "Couldn't save relay token securely"
-                                                    }
-                                                    enteredToken
-                                                } else {
-                                                    prefs.readRelayToken()
-                                                }
-                                                prefs.updateRelayUrl(trimmedUrl)
-                                                val ok = runCatching {
-                                                    UniSyncBridge.configureRelay(trimmedUrl, effectiveToken).optBoolean("ok", true)
-                                                }.getOrDefault(false)
-                                                prefs.updateRelayActive(ok)
-                                                ok to if (ok) "Relay saved" else "Couldn't apply relay"
-                                            }
+                                            if (trimmedUrl.isEmpty()) clearRelay(prefs)
+                                            else saveRelay(prefs, trimmedUrl, enteredToken)
                                         }
                                         relayToken = ""
-                                        if (saved.first) actions.confirmFeedback() else actions.rejectFeedback()
-                                        actions.message(saved.second)
+                                        if (saved.ok) actions.confirmFeedback() else actions.rejectFeedback()
+                                        actions.message(saved.message)
                                     }
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
@@ -786,13 +771,9 @@ fun SettingsScreen(
                                         relayUrlDraft = ""
                                         relayToken = ""
                                         scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                prefs.updateRelayUrl("")
-                                                prefs.updateRelayToken("")
-                                                prefs.updateRelayActive(false)
-                                                runCatching { UniSyncBridge.configureRelay("", "") }
-                                            }
-                                            actions.message("Relay cleared")
+                                            val cleared = withContext(Dispatchers.IO) { clearRelay(prefs) }
+                                            if (!cleared.ok) actions.rejectFeedback()
+                                            actions.message(cleared.message)
                                         }
                                     },
                                     modifier = Modifier.heightIn(min = 48.dp)

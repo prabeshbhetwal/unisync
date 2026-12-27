@@ -45,7 +45,6 @@ import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.security.AndroidKeystoreVault
-import org.unisync.android.security.VaultKeyProvider
 import org.unisync.android.service.BootReceiver
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.AppTab
@@ -58,26 +57,12 @@ import org.unisync.android.ui.theme.defaultDeviceName
 import java.io.File
 import java.security.GeneralSecurityException
 import java.util.concurrent.TimeUnit
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class HardeningAndPrefsTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val clipboard: ClipboardManager get() = clipboardManager(context)
-
-    private class InMemoryAesKeyProvider : VaultKeyProvider {
-        private val keys = HashMap<String, SecretKey>()
-        override fun getOrCreateKey(alias: String): SecretKey = keys.getOrPut(alias) {
-            KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-        }
-
-        override fun hasKey(alias: String): Boolean = keys.containsKey(alias)
-        override fun deleteKey(alias: String) {
-            keys.remove(alias)
-        }
-    }
 
     @Before
     fun setUp() {
