@@ -68,6 +68,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.viewmodel.compose.viewModel
+import org.unisync.android.ui.components.findActivity
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1212,7 +1217,7 @@ internal object TeamDispatchLogic {
             return DispatchValidationResult(false, "Download attachments in Clipboard, then refresh Dispatch.")
         }
         if (selectedClips.any { it.id !in verdicts }) {
-            return DispatchValidationResult(false, "Wait for Shield to finish or refresh Dispatch.")
+            return DispatchValidationResult(false, "Wait for the safety check to finish, or refresh.")
         }
         if (selectedClips.size > MAX_ITEMS_PER_ROUTE) {
             return DispatchValidationResult(false, "Select at most $MAX_ITEMS_PER_ROUTE clips per dispatch.")
@@ -1226,7 +1231,7 @@ internal object TeamDispatchLogic {
                 if (blocked.isNotEmpty()) {
                     return DispatchValidationResult(
                         false,
-                        "Strict Shield blocked ${blocked.size} sensitive clip(s). Deselect them or change Shield policy."
+                        "${blocked.size} clip(s) look private and are blocked. Deselect them or change the safety check."
                     )
                 }
                 selectedClips.map { it.id }
@@ -1235,7 +1240,7 @@ internal object TeamDispatchLogic {
                 if (blocked.isNotEmpty()) {
                     return DispatchValidationResult(
                         false,
-                        "${blocked.size} selected clip(s) are Shield-quarantined. Deselect or confirm 2-step override."
+                        "${blocked.size} selected clip(s) are blocked: looks private. Deselect them or include them anyway."
                     )
                 }
                 selectedClips.map { it.id }
@@ -1245,7 +1250,7 @@ internal object TeamDispatchLogic {
                 if (clean.isEmpty()) {
                     return DispatchValidationResult(
                         false,
-                        "All selected clips are blocked by Shield — 0 clean clips remain."
+                        "All selected clips are blocked because they look private."
                     )
                 }
                 clean
@@ -1347,7 +1352,7 @@ internal object TeamDispatchLogic {
                 return DispatchValidationResult(false, "A routed clip is unavailable. Download it in Clipboard or clear the route.")
             }
             if (id !in verdicts) {
-                return DispatchValidationResult(false, "Wait for Shield to finish or refresh Dispatch.")
+                return DispatchValidationResult(false, "Wait for the safety check to finish, or refresh.")
             }
             if (!memberIds.containsAll(assigned)) {
                 return DispatchValidationResult(false, "A teammate left. Clear the routes and review recipients.")
@@ -1371,7 +1376,7 @@ internal object TeamDispatchLogic {
                     if (blockedForMember.isNotEmpty()) {
                         return DispatchValidationResult(
                             false,
-                            "Strict Shield blocked ${blockedForMember.size} routed clip(s) for ${member.name}."
+                            "${blockedForMember.size} clip(s) for ${member.name} look private and are blocked."
                         )
                     }
                     assigned
@@ -1380,7 +1385,7 @@ internal object TeamDispatchLogic {
                     if (blockedForMember.isNotEmpty()) {
                         return DispatchValidationResult(
                             false,
-                            "${blockedForMember.size} routed clip(s) for ${member.name} are Shield-quarantined. Unroute or confirm override."
+                            "${blockedForMember.size} routed clip(s) for ${member.name} are blocked: looks private. Remove them or confirm override."
                         )
                     }
                     assigned
@@ -1430,7 +1435,7 @@ internal object TeamDispatchLogic {
             return DispatchValidationResult(
                 false,
                 if (shieldPolicy == DispatchShieldPolicy.EXCLUDE_BLOCKED && routesByClip.values.any { it.isNotEmpty() }) {
-                    "All routed clips are blocked by Shield — 0 clean routes remain."
+                    "All assigned clips are blocked because they look private."
                 } else {
                     "Assign at least one clip to a teammate and select a target device."
                 }
@@ -1666,6 +1671,10 @@ internal class TeamDispatchController(
     var state by mutableStateOf(TeamDispatchUiState())
         private set
 
+    /** The last dispatch sent from here. Its draft is offered again on its receipt only. */
+    var lastSent by mutableStateOf<SentDraft?>(null)
+        private set
+
     private var hasLoaded = false
     private var initialClipIds = emptyList<String>()
     private var loadedVersions = emptyMap<String, String?>()
@@ -1695,15 +1704,15 @@ internal class TeamDispatchController(
         initialClipIds = initialIds.toList()
         val revision = ++loadRevision
         invalidateRequests()
-        state = state.copy(
-            loading = true, loadError = null, clips = emptyList(),
-            screening = false, screenResult = null, screenError = null,
-            confirmOverrideClipId = null, overriddenClipIds = emptySet(),
-            batches = emptyList(), history = emptyList()
-        )
-        // Invalidate previews and approvals immediately. Coalesce changes while the engine
-        // is mutating dispatches, then read the latest workspace when the last one finishes.
+        // Invalidate approvals immediately; nothing can be sent while loading. Coalesce changes
+        // while the engine is mutating dispatches, then read the latest workspace when the last
+        // one finishes. Otherwise the clips on screen stay until the new ones arrive.
         refreshPending = mutationInFlight()
+        state = state.copy(
+            loading = true, loadError = null, clips = if (refreshPending) emptyList() else state.clips,
+            screening = false, screenResult = null, screenError = null,
+            confirmOverrideClipId = null, overriddenClipIds = emptySet()
+        )
         if (refreshPending) return
         try {
             val teams = repository.listTeams()
@@ -1805,9 +1814,11 @@ internal class TeamDispatchController(
         } catch (e: Exception) {
             if (revision != loadRevision) return
             invalidateRequests()
-            state = TeamDispatchUiState(
+            // Keep the draft for a retry. Clips are hidden until they have been read again.
+            state = state.copy(
                 loading = false,
-                loadError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't load Team Dispatch data."
+                clips = emptyList(),
+                loadError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't load your teams and clips."
             )
         }
     }
@@ -1837,7 +1848,7 @@ internal class TeamDispatchController(
             if (revision != screenRevision) return
             state = state.copy(
                 screening = false,
-                screenError = e.message?.takeIf { it.isNotBlank() } ?: "Shield screening failed."
+                screenError = e.message?.takeIf { it.isNotBlank() } ?: "The safety check failed."
             )
         }
     }
@@ -1920,16 +1931,11 @@ internal class TeamDispatchController(
             state = state.copy(confirmOverrideClipId = clipId)
             return false
         }
-        val nextOverrides = state.overriddenClipIds + clipId
-        val cappedTtl = TeamDispatchLogic.effectiveTtlSecs(
-            requestedTtlSecs = state.ttlSecs,
-            overriddenItemIds = nextOverrides,
-            recommendedOverrideTtlSecs = state.recommendedOverrideTtlSecs
-        )
+        // The shorter limit applies while an override is active (effectiveTtlSecs). The user's own
+        // choice stays, so removing the override brings it back.
         state = state.copy(
             confirmOverrideClipId = null,
-            overriddenClipIds = nextOverrides,
-            ttlSecs = cappedTtl,
+            overriddenClipIds = state.overriddenClipIds + clipId,
             dispatchError = null
         )
         return true
@@ -2135,7 +2141,8 @@ internal class TeamDispatchController(
             val batch = submit()
             ++receiptsRevision
             val updatedBatches = listOf(batch) + state.batches.filterNot { it.batchId == batch.batchId }
-            state = state.copy(
+            lastSent = state.sentDraft(batch.batchId)
+            state = state.withoutDraft().copy(
                 receiptsLoading = false,
                 dispatching = false,
                 dispatchError = null,
@@ -2155,6 +2162,13 @@ internal class TeamDispatchController(
             loadInitial(initialClipIds)
             Result.failure(e)
         }
+    }
+
+    /** Brings the last sent draft back for review. */
+    fun composeAgain() {
+        val draft = lastSent ?: return
+        if (state.loading || mutationInFlight() || draft.teamId != state.selectedTeamId) return
+        state = state.restore(draft)
     }
 
     private suspend fun refreshAfterMutation(includeReceipts: Boolean) {
@@ -2190,8 +2204,8 @@ internal class TeamDispatchController(
             throw e
         } catch (e: Exception) {
             if (revision != receiptsRevision) return
+            // The last known receipts stay, so the screen keeps checking deliveries under way.
             state = state.copy(
-                batches = emptyList(), focusedBatchId = null,
                 receiptsLoading = false,
                 receiptsError = e.message?.takeIf { it.isNotBlank() } ?: "Couldn't load dispatch receipts."
             )
@@ -2293,7 +2307,12 @@ fun TeamDispatchScreen(
     modifier: Modifier = Modifier,
     initialIds: List<String> = emptyList(),
 ) {
-    val controller = remember(initialIds) { TeamDispatchController() }
+    val holder = viewModel<TeamDispatchHolder>()
+    val controller = holder.controllerFor(initialIds)
+    val activity = LocalContext.current.findActivity()
+    DisposableEffect(holder, activity) {
+        onDispose { if (activity?.isChangingConfigurations != true) holder.screenLeft() }
+    }
     val state = controller.state
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -2309,6 +2328,8 @@ fun TeamDispatchScreen(
     var remaining by remember(controller) { mutableStateOf(0) }
     var confirming by remember(controller) { mutableStateOf(false) }
     var reviewTitle by remember(controller) { mutableStateOf("") }
+    var reviewText by remember(controller) { mutableStateOf("") }
+    var leftBeforeSending by remember(controller) { mutableStateOf(false) }
     var submitting by remember(controller) { mutableStateOf(false) }
 
     fun cancelPending() {
@@ -2328,6 +2349,7 @@ fun TeamDispatchScreen(
                 if (reviewed.sendOnlineOnly) "Send to everyone online in $name?" else "Send to everyone in $name?"
             else -> "Send to the selected recipients in $name?"
         }
+        reviewText = if (retry) "The same clips are offered again." else reviewed.reviewSummary()
         confirming = true
         remaining = 0
         pending = {
@@ -2351,8 +2373,13 @@ fun TeamDispatchScreen(
     }
     LaunchedEffect(lifecycle, pending, confirming) {
         if (lifecycle != Lifecycle.State.RESUMED) {
+            if (pending != null) leftBeforeSending = true
             cancelPending()
             return@LaunchedEffect
+        }
+        if (leftBeforeSending) {
+            leftBeforeSending = false
+            actions.message("Not sent: you left UniSync")
         }
         val action = pending ?: return@LaunchedEffect
         if (confirming) return@LaunchedEffect
@@ -2375,8 +2402,12 @@ fun TeamDispatchScreen(
         AlertDialog(
             onDismissRequest = { cancelPending() },
             title = { Text(if (confirming) reviewTitle else "Sending in $remaining seconds") },
-            text = { Text(if (confirming) "Check the recipients and any codes, keys or private details before sending."
-                else "Nothing has been sent yet.") },
+            text = {
+                Text(
+                    if (confirming) reviewText else "Nothing has been sent yet.",
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
             dismissButton = { TextButton(onClick = { cancelPending() }) { Text(if (confirming) "Cancel" else "Undo") } },
             confirmButton = {
                 if (confirming) TextButton(onClick = { remaining = undoSeconds; confirming = false }) { Text("Confirm send") }
@@ -2393,23 +2424,15 @@ fun TeamDispatchScreen(
         controller.loadInitial(initialIds)
     }
 
-    // 4-second auto-reset for 2-step Shield override confirmation (desktop CD-15/CD-19 parity).
-    LaunchedEffect(state.confirmOverrideClipId) {
-        val armedId = state.confirmOverrideClipId ?: return@LaunchedEffect
-        delay(4_000L)
-        if (controller.state.confirmOverrideClipId == armedId) {
-            controller.updateState { it.copy(confirmOverrideClipId = null) }
-        }
-    }
-
-    // Poll receipts while any dispatch in the active team is still non-terminal.
-    LaunchedEffect(state.section, state.activeDispatchCount, state.activeTeam?.id) {
-        if (state.section == DispatchSection.RECEIPTS && state.activeDispatchCount > 0) {
-            while (true) {
-                delay(2_500L)
-                controller.refreshReceipts()
-                if (controller.state.activeDispatchCount == 0) break
-            }
+    // Poll receipts while the screen is visible and a dispatch in the active team is not finished.
+    val polling = lifecycle.isAtLeast(Lifecycle.State.STARTED) &&
+        state.section == DispatchSection.RECEIPTS && state.activeDispatchCount > 0
+    LaunchedEffect(controller, polling, state.activeTeam?.id) {
+        var wait = RECEIPT_POLL_MS
+        while (polling) {
+            delay(wait)
+            controller.refreshReceipts()
+            wait = if (controller.state.receiptsError == null) RECEIPT_POLL_MS else minOf(wait * 2, RECEIPT_POLL_MAX_MS)
         }
     }
 
@@ -2638,12 +2661,12 @@ fun TeamDispatchScreen(
                                 val confirmed = controller.tapShieldOverride(clipId)
                                 if (confirmed) {
                                     actions.confirmFeedback()
-                                    actions.message("Included with 15m Ephemeral TTL & SECRET warning")
+                                    actions.message("Included. It is marked private and expires in 15 minutes.")
                                 }
                             },
                             onRevokeOverride = { clipId ->
                                 controller.revokeShieldOverride(clipId)
-                                actions.message("Clip returned to Shield quarantine")
+                                actions.message("Clip blocked again")
                             },
                             onRescreen = {
                                 scope.launch { controller.runScreen() }
@@ -2697,12 +2720,14 @@ fun TeamDispatchScreen(
                         item(key = "empty-clip-pool") {
                             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                                 val message = when {
-                                    state.clips.isEmpty() -> "No clips available to dispatch yet. Copy something first."
+                                    state.loadError != null -> "Your draft is kept. Tap Retry above to load your clips."
+                                    state.loading -> "Loading clips…"
+                                    state.clips.isEmpty() -> "No clips available to send yet. Copy something first."
                                     state.mode == DispatchMode.SPLIT_ROUTE &&
                                         state.poolFilter == DispatchPoolFilter.UNASSIGNED &&
                                         unassignedSplitClips.isEmpty() &&
                                         routableClips.isNotEmpty() ->
-                                        "All ${routableClips.size} routable clip(s) are assigned. Switch to All to review or tap Beam All."
+                                        "All ${routableClips.size} clip(s) are assigned. Switch to All to review or tap Send all."
                                     else -> "No clips match the current filter."
                                 }
                                 Text(
@@ -2944,7 +2969,7 @@ fun TeamDispatchScreen(
                                         if (result.isSuccess) {
                                             actions.confirmFeedback()
                                             val batch = result.getOrThrow()
-                                            actions.message("Beamed to ${batch.totalDevices} device(s)")
+                                            actions.message("Sent to ${batch.totalDevices} device(s)")
                                         } else {
                                             actions.rejectFeedback()
                                             actions.message(result.exceptionOrNull()?.message ?: "Split & Route failed")
@@ -2968,6 +2993,13 @@ fun TeamDispatchScreen(
                             },
                             onRefresh = {
                                 scope.launch { controller.refreshReceipts() }
+                            },
+                            onSendAgain = if (!state.loading && controller.lastSent?.batchId == state.activeBatch?.batchId &&
+                                controller.lastSent?.teamId == state.selectedTeamId && controller.lastSent != null
+                            ) {
+                                { controller.composeAgain() }
+                            } else {
+                                null
                             }
                         )
                     }
@@ -2982,14 +3014,7 @@ fun TeamDispatchScreen(
                                 retryingIds = state.retryingDispatchIds,
                                 onCancel = { dv ->
                                     scope.launch {
-                                        val result = controller.cancelDispatch(dv.dispatchId)
-                                        if (result.isSuccess) {
-                                            actions.confirmFeedback()
-                                            actions.message("Dispatch cancelled (${dv.recipientDeviceName})")
-                                        } else {
-                                            actions.rejectFeedback()
-                                            actions.message(result.exceptionOrNull()?.message ?: "Cancel failed")
-                                        }
+                                        actions.reportCancel(controller.cancelDispatch(dv.dispatchId), dv.recipientDeviceName)
                                     }
                                 },
                                 onRetry = { dv ->
@@ -3072,14 +3097,10 @@ fun TeamDispatchScreen(
                                 },
                                 onCancel = {
                                     scope.launch {
-                                        val result = controller.cancelDispatch(entry.dispatchId)
-                                        if (result.isSuccess) {
-                                            actions.confirmFeedback()
-                                            actions.message("Dispatch cancelled")
-                                        } else {
-                                            actions.rejectFeedback()
-                                            actions.message(result.exceptionOrNull()?.message ?: "Cancel failed")
-                                        }
+                                        actions.reportCancel(
+                                            controller.cancelDispatch(entry.dispatchId),
+                                            entry.recipientDeviceName
+                                        )
                                     }
                                 },
                                 onRetry = {
@@ -3101,6 +3122,16 @@ fun TeamDispatchScreen(
             }
         }
     }
+}
+
+private const val RECEIPT_POLL_MS = 2_500L
+private const val RECEIPT_POLL_MAX_MS = 40_000L
+
+private fun ClipActions.reportCancel(result: Result<CancelDispatchResult>, deviceName: String) {
+    val (stopped, text) = result.map { cancelMessage(it, deviceName) }
+        .getOrElse { false to (it.message ?: "Cancel failed") }
+    if (stopped) confirmFeedback() else rejectFeedback()
+    message(text)
 }
 
 // =============================================================================
@@ -3226,6 +3257,7 @@ private fun TeamCircleSelectorCard(
                 icon = UniSyncIcons.Warning,
                 text = loadError
             )
+            TextButton(onClick = onRefresh, modifier = Modifier.heightIn(min = 48.dp)) { Text("Retry") }
         }
 
         if (!circleSwitchNotice.isNullOrBlank()) {
@@ -3281,7 +3313,7 @@ private fun ShieldPolicyAndTtlCard(
         recommendedOverrideTtlSecs = state.recommendedOverrideTtlSecs
     )
 
-    SettingsGroup("6-Layer Shield & Policy", UniSyncIcons.E2eeOnline) {
+    SettingsGroup("Safety check", UniSyncIcons.E2eeOnline) {
         Column(
             modifier = Modifier.padding(vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -3296,14 +3328,20 @@ private fun ShieldPolicyAndTtlCard(
                     state.screening -> {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = c.accent.solid)
                         Text(
-                            "Screening clips with 6-Layer Shield…",
+                            "Checking clips for private details…",
                             style = MaterialTheme.typography.bodySmall,
                             color = c.text.secondary,
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    state.loading || state.screenResult == null && state.screenError == null -> Text(
+                        if (state.loading) "Checking…" else "Nothing to check yet",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.text.secondary,
+                        modifier = Modifier.weight(1f)
+                    )
                     state.screenError != null -> {
-                        UniSyncPill("Shield Error", style = PillStyle.DANGER, icon = UniSyncIcons.Warning, uppercase = false)
+                        UniSyncPill("Check failed", style = PillStyle.DANGER, icon = UniSyncIcons.Warning, uppercase = false)
                         Text(
                             state.screenError,
                             style = UniSyncCaption,
@@ -3316,7 +3354,7 @@ private fun ShieldPolicyAndTtlCard(
                     }
                     quarantinedClips.isNotEmpty() -> {
                         UniSyncPill(
-                            text = "${routableCount - quarantinedClips.size} Clean · ${quarantinedClips.size} Shielded",
+                            text = "${quarantinedClips.size} of $routableCount blocked: looks private",
                             style = PillStyle.WARNING,
                             icon = UniSyncIcons.Warning,
                             uppercase = false
@@ -3328,7 +3366,7 @@ private fun ShieldPolicyAndTtlCard(
                     }
                     else -> {
                         UniSyncPill(
-                            text = "Shield Clear · $routableCount screened",
+                            text = "No private details found",
                             style = PillStyle.SUCCESS,
                             icon = UniSyncIcons.E2eeOnline,
                             uppercase = false
@@ -3355,7 +3393,7 @@ private fun ShieldPolicyAndTtlCard(
 
             // Shield Policy Chips
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Shield policy", style = UniSyncCaption, color = c.text.tertiary)
+                Text("Private clips", style = UniSyncCaption, color = c.text.tertiary)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -3394,7 +3432,7 @@ private fun ShieldPolicyAndTtlCard(
             // Target Space Selector (Layer 6 PersonalSpaceGuard)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    if (state.spacesEnabled) "Target space (Layer 6 Guard active)" else "Target space",
+                    if (state.spacesEnabled) "Target space (personal clips are checked)" else "Target space",
                     style = UniSyncCaption,
                     color = c.text.tertiary
                 )
@@ -3478,7 +3516,7 @@ private fun ShieldPolicyAndTtlCard(
             if ((state.shieldDrawerExpanded || hasOverrides) && allShielded.isNotEmpty()) {
                 SettingsDivider()
                 Text(
-                    "Shielded clips (${allShielded.size})",
+                    "Blocked: looks private (${allShielded.size})",
                     style = MaterialTheme.typography.labelLarge,
                     color = c.e2ee.attention.fg
                 )
@@ -3518,7 +3556,7 @@ private fun ShieldPolicyAndTtlCard(
                                 modifier = Modifier.weight(1f)
                             )
                             UniSyncPill(
-                                text = "L${primary?.layer ?: 1} · ${primary?.label ?: "Shielded"}",
+                                text = "Looks like: ${primary?.label ?: "private details"}",
                                 style = PillStyle.WARNING,
                                 uppercase = false
                             )
@@ -3627,7 +3665,7 @@ private fun ClipPoolControlsCard(
                 if (mode == DispatchMode.TEAM_SEND) {
                     "Clips to Send (${selectedIds.size} selected)"
                 } else {
-                    "Staging Pool (${selectedIds.size} checked)"
+                    "Clips (${selectedIds.size} checked)"
                 }
             )
             if (visibleCount > 0) {
@@ -3768,7 +3806,7 @@ private fun DispatchClipRowCard(
             if (isOverridden) {
                 UniSyncPill("SECRET · 15m", style = PillStyle.WARNING)
             } else if (isBlocked) {
-                UniSyncPill("Shielded", style = PillStyle.WARNING, icon = UniSyncIcons.Warning, uppercase = false)
+                UniSyncPill("Looks private", style = PillStyle.WARNING, icon = UniSyncIcons.Warning, uppercase = false)
             }
             if (spacesEnabled && clip.spaceId == DispatchTargetSpace.PERSONAL) {
                 UniSyncPill("Personal", style = PillStyle.INFO, uppercase = false)
@@ -4304,9 +4342,9 @@ private fun SplitRouteActionCard(
                     if (state.dispatching) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = c.accent.onSolid)
                         Spacer(Modifier.width(8.dp))
-                        Text("Beaming…")
+                        Text("Sending…")
                     } else {
-                        Text("Beam All (${validation.targetDeviceCount} Device${if (validation.targetDeviceCount == 1) "" else "s"})")
+                        Text("Send all (${validation.targetDeviceCount} Device${if (validation.targetDeviceCount == 1) "" else "s"})")
                     }
                 }
             }
@@ -4322,7 +4360,8 @@ private fun ReceiptsOverviewCard(
     loading: Boolean,
     error: String?,
     onSelectBatch: (String) -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onSendAgain: (() -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     UniSyncCard(modifier = Modifier.fillMaxWidth()) {
@@ -4414,7 +4453,7 @@ private fun ReceiptsOverviewCard(
                     UniSyncPill(DispatchTtlPreset.labelFor(activeBatch.ttlSecs), style = PillStyle.NEUTRAL, uppercase = false)
                     if (activeBatch.excludedItemIds.isNotEmpty()) {
                         UniSyncPill(
-                            "${activeBatch.excludedItemIds.size} Shield-dropped",
+                            "${activeBatch.excludedItemIds.size} not sent: looked private",
                             style = PillStyle.WARNING,
                             uppercase = false
                         )
@@ -4430,6 +4469,9 @@ private fun ReceiptsOverviewCard(
                     style = UniSyncCaption,
                     color = c.text.tertiary
                 )
+                if (onSendAgain != null) {
+                    TextButton(onClick = onSendAgain, modifier = Modifier.heightIn(min = 48.dp)) { Text("Send again") }
+                }
             }
         }
     }
@@ -4615,8 +4657,8 @@ private fun HistoryControlsCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Dispatch Ledger ($count)", style = MaterialTheme.typography.titleMedium, color = c.text.primary)
-                    Text("Persisted SQLCipher audit history", style = UniSyncCaption, color = c.text.tertiary)
+                    Text("Sent and received ($count)", style = MaterialTheme.typography.titleMedium, color = c.text.primary)
+                    Text("History on this phone", style = UniSyncCaption, color = c.text.tertiary)
                 }
                 UniSyncIconButton(
                     icon = UniSyncIcons.Syncing,

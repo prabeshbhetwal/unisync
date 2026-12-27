@@ -559,9 +559,9 @@ private fun InlineExpandedDrawer(
                     text = if (attachmentRequest != null) {
                         "Downloading from your Circle…"
                     } else if (onRaiseDownloadLimit == null) {
-                        "Metadata synced · Available on demand"
+                        "Not downloaded"
                     } else {
-                        "Metadata synced · Held above auto-sync limit (${formatBytes(item.totalSizeBytes)})"
+                        "Not downloaded · ${formatBytes(item.totalSizeBytes)}"
                     },
                     style = UniSyncCaption,
                     color = c.receipt.limit.ink

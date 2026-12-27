@@ -5142,7 +5142,7 @@ private fun ClipQuickActionsSheet(
             }
 
             if (onlinePeers.isNotEmpty()) {
-                SectionLabel("Beam to device")
+                SectionLabel("Send to device")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)

@@ -417,7 +417,8 @@ class TeamDispatchLogicTest {
         // Second tap confirms override and forces TTL to 900s (never Persistent 0!).
         assertTrue(controller.tapShieldOverride(clipSecretId))
         assertEquals(setOf(clipSecretId), controller.state.overriddenClipIds)
-        assertEquals(900L, controller.state.ttlSecs)
+        assertEquals(DispatchTtlPreset.PERSISTENT.secs, controller.state.ttlSecs)
+        assertEquals(900L, controller.state.validateTeamSend().effectiveTtlSecs)
 
         // Switching to STRICT clears overrides and blocks send.
         controller.setShieldPolicy(DispatchShieldPolicy.STRICT)

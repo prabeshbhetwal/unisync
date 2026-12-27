@@ -237,7 +237,7 @@ private suspend fun verifyMail(context: Context, form: MailForm, password: Strin
             throw MailProblem("Device profile changed. Reopen email codes.")
         }
         if (!result.getBoolean("verified")) throw MailProblem(result.getString("issue"))
-        val mode = if (form.idle && result.getBoolean("supports_idle")) "IMAP IDLE ready" else "Polling"
+        val mode = if (form.idle && result.getBoolean("supports_idle")) "Checks for new mail automatically" else "Checks for new mail every so often"
         if (!save) return@withLock "Connected · ${result.getInt("unseen_count")} unread · $mode"
         if (!latest.getBoolean("otp_enabled")) throw MailProblem("Turn on OTP Sync before saving.")
         currentCoroutineContext().ensureActive()
@@ -473,7 +473,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     }
                 }
                 SettingRow(
-                    title = "Use IMAP IDLE",
+                    title = "Check for new mail automatically",
                     subtitle = "Wait for new mail when supported. Otherwise check every 15 seconds.",
                     modifier = Modifier.toggleable(
                         value = form.idle, enabled = ready, role = Role.Switch,

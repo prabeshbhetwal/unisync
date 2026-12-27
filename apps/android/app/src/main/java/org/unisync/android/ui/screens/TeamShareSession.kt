@@ -25,7 +25,7 @@ internal class TeamShareSession(
             return
         }
         if (review.warnings.isNotEmpty() && approvedTargets != selections) {
-            state.error = "Review Shield warnings for these recipients before sending."
+            state.error = "Review the privacy warnings for these recipients before sending."
             return
         }
         if (!review.validTargets(selections) || !review.reviewVersions.keys.containsAll(itemIds)) {

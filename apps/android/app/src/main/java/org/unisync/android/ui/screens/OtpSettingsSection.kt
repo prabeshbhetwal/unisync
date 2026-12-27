@@ -381,7 +381,7 @@ fun OtpSettingsSection(
         )
 
         SettingRow(
-            title = "Notification Access (Layer 1)",
+            title = "Read codes from notifications",
             subtitle = "Reads SMS, Gmail, Outlook, and authenticator alerts locally without logging message bodies.",
             onClick = { runCatching { context.startActivity(OtpHealthChecker.notificationAccessIntent()) } },
             trailing = {
@@ -394,11 +394,11 @@ fun OtpSettingsSection(
         )
 
         SettingRow(
-            title = "Optional SMS Fallback (Layer 2)",
+            title = "Read codes from SMS",
             subtitle = if (health.smsFallbackActive) {
-                "Active · direct RECEIVE_SMS fallback handles Android 15+ notification redaction."
+                "On. Codes are read from SMS when Android hides them in notifications."
             } else {
-                "Opt-in direct APK fallback for SMS verification codes when Android 15+ hides sensitive notifications."
+                "Use this if Android 15 or later hides codes in notifications."
             },
             modifier = Modifier
                 .fillMaxWidth()

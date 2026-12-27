@@ -90,7 +90,7 @@ internal object ShareSheetLogic {
             val version = clip.reviewVersion
             check(version != null && version.matches(Regex("[0-9a-fA-F]{64}"))) { "Missing clip review version." }
             versions[id] = version
-            val verdict = checkNotNull(screen.verdicts[id]) { "Shield review incomplete." }
+            val verdict = checkNotNull(screen.verdicts[id]) { "The safety check is not finished." }
             check(screen.pendingOcrCount == 0 && clip.ocrStatus != ClipOcrStatus.PENDING && !verdict.pendingOcrAdvisory) {
                 "OCR is still scanning. Review again after scanning finishes."
             }
@@ -101,9 +101,9 @@ internal object ShareSheetLogic {
                 warnings += "Layer ${finding.layer} · ${finding.label} — ${finding.reason}"
             }
             if (verdict.excludedByDefault) {
-                check(verdict.isOverridable) { "Shield blocked this clip. It cannot be shared." }
+                check(verdict.isOverridable) { "This clip looks private and can't be shared." }
                 overrides += id
-                warnings += "Overriding Shield limits availability to 15 minutes."
+                warnings += "Sharing it anyway limits availability to 15 minutes."
             }
         }
         return TeamShareReview(rosters, clips.localUserId, versions, warnings.toList(), overrides)
@@ -179,7 +179,7 @@ internal object ShareSheetLogic {
         undoDelaySecs: Int,
         overrideIds: Set<String> = emptySet()
     ): JSONObject {
-        require(messageFits(teamMessage)) { "Message exceeds $MAX_MESSAGE_BYTES UTF-8 bytes" }
+        require(messageFits(teamMessage)) { "This message is too long" }
         require(itemIds.isNotEmpty() && itemIds.size <= 256 && reviewVersions.keys.containsAll(itemIds)) {
             "Review every clip before sending."
         }
@@ -204,7 +204,7 @@ internal object ShareSheetLogic {
 
     /** Builds `share.setMetadata` args; blank descriptions clear via explicit null. */
     fun buildSetMetadataRequest(itemId: String, ticket: String, description: String): JSONObject {
-        require(messageFits(description)) { "Description exceeds $MAX_MESSAGE_BYTES UTF-8 bytes" }
+        require(messageFits(description)) { "This description is too long" }
         return JSONObject()
             .put("item_id", itemId)
             .put("ticket", ticket)

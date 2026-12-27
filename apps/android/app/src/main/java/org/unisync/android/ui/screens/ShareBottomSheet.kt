@@ -112,7 +112,7 @@ internal class ShareSheetRepository(
         targets: List<PeerInfo>,
         note: String
     ): String = withContext(Dispatchers.IO) {
-        require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
+        require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
         val item = batch.records.singleOrNull()?.item
         if (item?.isAttachment == true) {
             // Resolve the scoped record, then keep transfer-owned copies until Rust finishes.
@@ -153,7 +153,7 @@ internal class ShareSheetRepository(
         targets: List<PeerInfo>,
         note: String
     ): String = withContext(Dispatchers.IO) {
-        require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
+        require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
         check(UniSyncForegroundService.awaitEngine()) { CaptureResult.UNAVAILABLE.message }
         offerFiles(context, targets, note, { true }) { share.stageAttachments(context) }
     }
@@ -560,7 +560,10 @@ private fun ShareTextField(text: String, onChange: (String) -> Unit, label: Stri
         minLines = 2,
         enabled = enabled,
         isError = bytes > ShareSheetLogic.MAX_MESSAGE_BYTES,
-        supportingText = { Text("$bytes / ${ShareSheetLogic.MAX_MESSAGE_BYTES} UTF-8 bytes") },
+        // Counted in bytes, so say how close it is instead of a character count.
+        supportingText = if (bytes * 10 < ShareSheetLogic.MAX_MESSAGE_BYTES * 9) null else {
+            { Text(if (bytes > ShareSheetLogic.MAX_MESSAGE_BYTES) "Too long. Shorten it to send." else "Almost at the limit") }
+        },
         modifier = Modifier.fillMaxWidth()
     )
 }
@@ -593,7 +596,7 @@ private fun TeamsDestination(
     }
     if (ready == null || !ready.reviewVersions.keys.containsAll(itemIds)) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
-        Text("Checking recipients and running 6-Layer Shield…")
+        Text("Checking recipients and looking for private details…")
         return
     }
     val busy = state.busy
@@ -692,7 +695,7 @@ private fun TeamsDestination(
         }
 
         if (ready.warnings.isNotEmpty()) {
-            Text("6-Layer Shield review", style = MaterialTheme.typography.titleSmall)
+            Text("Safety check", style = MaterialTheme.typography.titleSmall)
             ready.warnings.forEach { Text(it, color = colors.status.warning.fg) }
             FilterChip(
                 selected = acknowledged,
