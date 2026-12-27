@@ -136,11 +136,14 @@ final class ClipboardAndCircleTests: XCTestCase {
                 if picker.value as? String != option && !picker.label.contains(option) {
                     picker.tap()
                     let choice = app.buttons[option].firstMatch
+                    XCTAssertTrue(choice.waitForExistence(timeout: 5))
+                    // SwiftUI menu buttons can expose a frame before XCTest exposes a hit point.
+                    XCTAssertTrue(app.frame.contains(choice.frame))
+                    choice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                     expectation(for: NSPredicate { _, _ in
-                        choice.exists && choice.isHittable
-                    }, evaluatedWith: choice)
+                        picker.value as? String == option || picker.label.contains(option)
+                    }, evaluatedWith: picker)
                     waitForExpectations(timeout: 5)
-                    choice.tap()
                 }
             }
             let submit = app.buttons["teams.submitCreate"].firstMatch

@@ -513,12 +513,16 @@ jobs:
       - name: Run clipboard and pairing tests on iOS Simulator
         run: |
           cargo build --locked --release -p unisync-cli
-          UNISYNC_QA_RESULT_PATH="$PWD/ios-test-results.xcresult" bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$(pwd)/target/release/unisync"
+          export UNISYNC_QA_DERIVED_DATA="$PWD/ios-test-build"
+          peer_test=UniSyncUITests/ClipboardAndCircleTests/testPeerFileDownloadsAndSyncCatchesUpAfterBackgrounding
+          UNISYNC_QA_RESULT_PATH="$PWD/ios-test-results.xcresult" bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$PWD/target/release/unisync" "-skip-testing:$peer_test"
+          # Start the paired fixture with a fresh PIN for the peer test.
+          UNISYNC_QA_RESULT_PATH="$PWD/ios-peer-test-results.xcresult" bash apps/ios/test-simulator.sh ios-stage/UniSync.xcodeproj "$PWD/target/release/unisync" "-only-testing:$peer_test"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: ci-ios-ui-test-results
-          path: ios-test-results.xcresult
+          path: ios-*-results.xcresult
           if-no-files-found: ignore
 
   browser-extension:
