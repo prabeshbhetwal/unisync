@@ -746,6 +746,8 @@ private fun MainScaffold(
                     hideContent = hideContent,
                     onCaptureNow = actions::captureNow
                 )
+                // Capture has its own Start and Stop control.
+                if (tab != AppTab.CAPTURE) SyncOffBar { actions.message("Couldn't start background sync") }
                 updateInfo?.takeIf {
                     tab != AppTab.SETTINGS && it.shouldPrompt(dismissedVersion)
                 }?.let { info ->

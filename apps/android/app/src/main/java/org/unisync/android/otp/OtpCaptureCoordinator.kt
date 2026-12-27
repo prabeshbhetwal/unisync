@@ -65,12 +65,22 @@ object OtpCaptureCoordinator {
             return
         }
 
-        scope.launch {
-            if (!UniSyncForegroundService.hasProfile(appContext)) return@launch
-            if (!UniSyncForegroundService.start(appContext)) return@launch
-            if (!UniSyncForegroundService.awaitEngine()) return@launch
-            runCatching { UniSyncBridge.captureOtp(request) }
-        }
+        scope.launch { capture(appContext, request) }
+    }
+
+    /**
+     * Resumes sync when needed, unless the user stopped it, then hands the text to the engine.
+     * [announceBlockedStart] tells the user when Android refuses to start sync from the background.
+     */
+    internal suspend fun capture(
+        context: Context,
+        request: OtpCaptureRequest,
+        announceBlockedStart: Boolean = false
+    ) {
+        if (!UniSyncForegroundService.hasProfile(context)) return
+        if (!UniSyncForegroundService.resumeIfAllowed(context, announceBlockedStart)) return
+        if (!UniSyncForegroundService.awaitEngine()) return
+        withContext(Dispatchers.IO) { runCatching { UniSyncBridge.captureOtp(request) } }
     }
 
     /**
@@ -82,8 +92,8 @@ object OtpCaptureCoordinator {
         if (!UniSyncForegroundService.hasProfile(appContext)) {
             return@withContext Result.failure(IllegalStateException("UniSync profile is not initialized yet."))
         }
-        if (!UniSyncForegroundService.start(appContext) || !UniSyncForegroundService.awaitEngine()) {
-            return@withContext Result.failure(IllegalStateException("UniSync sync engine is not running."))
+        if (!UniSyncForegroundService.resumeIfAllowed(appContext) || !UniSyncForegroundService.awaitEngine()) {
+            return@withContext Result.failure(IllegalStateException("Sync is off. Start it, then try again."))
         }
         val code = (100_000 + random.nextInt(900_000)).toString()
         val request = OtpCaptureRequest(

@@ -490,8 +490,13 @@ class BackgroundSurvivalTest {
         receiver.onReceive(context, restartIntent)
         assertNull(app.nextStartedService)
 
-        // Fresh process / not stopped by user -> restarts foreground service
+        // A new process still honours Stop
         UniSyncForegroundService.resetLifecycleForTesting()
+        receiver.onReceive(context, restartIntent)
+        assertNull(app.nextStartedService)
+
+        // Not stopped by user -> restarts foreground service
+        UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, false)
         receiver.onReceive(context, restartIntent)
         val started = app.nextStartedService
         assertNotNull(started)

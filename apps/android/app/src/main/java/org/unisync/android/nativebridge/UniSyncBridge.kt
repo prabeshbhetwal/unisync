@@ -371,7 +371,9 @@ object UniSyncBridge {
 
     fun start(dataDir: String, deviceName: String, port: Int = 14129): JSONObject {
         ensureLoaded()
-        runCatching { registerKeystoreVault(dataDir) }
+        val vault = runCatching { registerKeystoreVault(dataDir) }
+            .getOrElse { JSONObject().put("error", it.message ?: "Keystore vault unavailable") }
+        secureStorageFailure(vault)?.let { return it }
         val cb = object : NativeCallback {
             override fun onRemotePasteReceived(itemJson: String) {
                 dispatchRemotePasteJson(itemJson)
@@ -388,6 +390,14 @@ object UniSyncBridge {
         }
         return result
     }
+
+    /** Without the Keystore the engine would keep its identity key unencrypted, so don't start it. */
+    internal fun secureStorageFailure(registration: JSONObject): JSONObject? =
+        if (registration.optBoolean("ok")) null
+        else JSONObject()
+            .put("ok", false)
+            .put("error", registration.optString("error", "Keystore vault unavailable"))
+            .put("user_message", "Secure storage isn't available on this phone")
 
     fun stop() {
         synchronized(statusRefreshLock) {

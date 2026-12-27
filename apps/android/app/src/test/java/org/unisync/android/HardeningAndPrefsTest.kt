@@ -489,11 +489,17 @@ class HardeningAndPrefsTest {
         assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
         assertNull(app.nextStartedService)
 
-        // With profile present, MY_PACKAGE_REPLACED starts UniSyncForegroundService.
+        // Stop outlives a restart of the phone or an app update.
         assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
         UniSyncForegroundService.stop(context)
+        UniSyncForegroundService.resetLifecycleForTesting()
         assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
         assertNull(app.nextStartedService)
+
+        // With profile present and sync on, MY_PACKAGE_REPLACED starts UniSyncForegroundService.
+        UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, false)
         receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
         val started = app.nextStartedService
         assertNotNull(started)

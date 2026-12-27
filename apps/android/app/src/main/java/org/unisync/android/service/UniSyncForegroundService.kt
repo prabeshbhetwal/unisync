@@ -129,7 +129,7 @@ class UniSyncForegroundService : Service() {
             active.refresh(requestPermission)
         } else {
             shizuku = ShizukuCapture(applicationContext, scope, mutableShizukuStatus, engineReady = {
-                !destroyed.get() && !stoppedByUser.get() && engineState.value == EngineState.READY
+                !destroyed.get() && !isStoppedByUser(this) && engineState.value == EngineState.READY
             }).also { it.start(requestPermission) }
         }
     }
@@ -179,7 +179,7 @@ class UniSyncForegroundService : Service() {
     }
 
     private fun canObserveCopies(): Boolean =
-        !destroyed.get() && !stoppedByUser.get() && canAutoCaptureInService(this)
+        !destroyed.get() && !isStoppedByUser(this) && canAutoCaptureInService(this)
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         emptyClipboardRetry?.cancel()
@@ -265,7 +265,7 @@ class UniSyncForegroundService : Service() {
         if (!promoted) {
             synchronized(UniSyncForegroundService) {
                 clearPendingStart()
-                if (!stoppedByUser.get()) mutableEngineState.value = EngineState.FAILED
+                if (!isStoppedByUser(this)) mutableEngineState.value = EngineState.FAILED
                 stopSelf()
             }
             return
@@ -573,13 +573,14 @@ class UniSyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            setStoppedByUser(this, true)
             markStopped()
             cancelTaskRemovedRecovery(applicationContext)
             stopSelf(startId)
             return START_NOT_STICKY
         }
         if (!promoted) return START_NOT_STICKY
-        val attempt = acceptStart(engineReady)
+        val attempt = acceptStart(this, engineReady)
         if (attempt == null) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -599,6 +600,7 @@ class UniSyncForegroundService : Service() {
                             val res = UniSyncBridge.start(dataDir.absolutePath, deviceName)
                             val ok = res.optBoolean("ok")
                             if (!ok) {
+                                startError = res.optString("user_message").takeIf { it.isNotBlank() }
                                 Log.e(
                                     LOG_TAG,
                                     "UniSyncBridge.start failed: ${res.optString("error", res.toString())}"
@@ -672,7 +674,7 @@ class UniSyncForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        if (stoppedByUser.get() || destroyed.get() || !hasProfile(this)) return
+        if (isStoppedByUser(this) || destroyed.get() || !hasProfile(this)) return
         // Keep START_STICKY service running AND schedule a bounded AlarmManager safety net
         // in case an aggressive OEM ROM tears down the process after swiping from Recents.
         scheduleTaskRemovedRecovery(applicationContext)
@@ -951,7 +953,6 @@ class UniSyncForegroundService : Service() {
         private val clipboardAccessVersion = MutableStateFlow(0L)
         private val mainHasClipboardFocus = AtomicBoolean(false)
         private val mainForeground = MutableStateFlow(false)
-        private val stoppedByUser = AtomicBoolean(false)
 
         @Volatile
         internal var connectivityRefreshHookForTesting: (() -> Unit)? = null
@@ -964,7 +965,17 @@ class UniSyncForegroundService : Service() {
         internal val observingClipboard: Boolean
             get() = clipboardObservers > 0 && mutableEngineState.value != EngineState.FAILED
 
-        internal fun isStoppedByUser(): Boolean = stoppedByUser.get()
+        /** Stored, so a phone restart, a rotation or a new code can't undo the user's Stop. */
+        internal fun isStoppedByUser(context: Context): Boolean =
+            UniSyncPrefs.getBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, false)
+
+        private fun setStoppedByUser(context: Context, stopped: Boolean) =
+            UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, stopped)
+
+        /** Why the engine couldn't start, when it can be said in plain words. */
+        @Volatile
+        internal var startError: String? = null
+            private set
 
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
             if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return
@@ -1011,9 +1022,10 @@ class UniSyncForegroundService : Service() {
         }
 
         @Synchronized
-        private fun acceptStart(engineReady: Boolean): Long? {
+        private fun acceptStart(context: Context, engineReady: Boolean): Long? {
             clearPendingStart()
-            if (stoppedByUser.get()) return null
+            if (isStoppedByUser(context)) return null
+            startError = null
             mutableEngineState.value = if (engineReady) EngineState.READY else EngineState.STARTING
             return stopGeneration
         }
@@ -1029,7 +1041,6 @@ class UniSyncForegroundService : Service() {
         @Synchronized
         private fun markStopped() {
             stopGeneration++
-            stoppedByUser.set(true)
             clearPendingStart()
             mutableEngineState.value = EngineState.STOPPED
         }
@@ -1037,7 +1048,7 @@ class UniSyncForegroundService : Service() {
         @Synchronized
         internal fun resetLifecycleForTesting() {
             markStopped()
-            stoppedByUser.set(false)
+            startError = null
             mainHasClipboardFocus.set(false)
             mainForeground.value = false
             connectivityRefreshHookForTesting = null
@@ -1048,7 +1059,7 @@ class UniSyncForegroundService : Service() {
 
         @Synchronized
         fun start(context: Context): Boolean {
-            stoppedByUser.set(false)
+            setStoppedByUser(context, false)
             return requestStart(context, postRecoveryOnBlock = false)
         }
 
@@ -1058,7 +1069,7 @@ class UniSyncForegroundService : Service() {
          */
         @Synchronized
         internal fun startFromBootOrUpdate(context: Context): Boolean {
-            stoppedByUser.set(false)
+            if (isStoppedByUser(context)) return false
             return requestStart(context, postRecoveryOnBlock = true)
         }
 
@@ -1068,21 +1079,22 @@ class UniSyncForegroundService : Service() {
          */
         @Synchronized
         internal fun restartFromBackgroundRecovery(context: Context): Boolean {
-            if (stoppedByUser.get() || !hasProfile(context)) return false
+            if (isStoppedByUser(context) || !hasProfile(context)) return false
             if (engineState.value == EngineState.STARTING || engineState.value == EngineState.READY) return true
             return requestStart(context, postRecoveryOnBlock = true)
         }
 
         // Resume a lost service only while the activity is visible. Honour notification Stop.
         @Synchronized
-        internal fun resumeIfAllowed(context: Context): Boolean =
-            !stoppedByUser.get() && requestStart(context, postRecoveryOnBlock = false)
+        internal fun resumeIfAllowed(context: Context, postRecoveryOnBlock: Boolean = false): Boolean =
+            !isStoppedByUser(context) && requestStart(context, postRecoveryOnBlock)
 
         internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
             if (explicit) start(context) else resumeIfAllowed(context)
 
         @Synchronized
         internal fun stop(context: Context) {
+            setStoppedByUser(context, true)
             markStopped()
             cancelTaskRemovedRecovery(context)
             cancelRecoveryNotification(context)
@@ -1107,7 +1119,7 @@ class UniSyncForegroundService : Service() {
             context: Context,
             delayMs: Long = TASK_REMOVED_RECOVERY_DELAY_MS
         ): Boolean {
-            if (stoppedByUser.get() || !hasProfile(context)) return false
+            if (isStoppedByUser(context) || !hasProfile(context)) return false
             val alarmManager = context.applicationContext.getSystemService(AlarmManager::class.java) ?: return false
             val pi = taskRemovedRecoveryPendingIntent(context, create = true) ?: return false
             val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(500L)
