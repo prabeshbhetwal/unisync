@@ -807,6 +807,8 @@ export const api = {
   // ===========================================================================
 
   getStatus: () => invoke<StatusDto>("get_status"),
+  /** What went wrong before the window opened. Each notice is handed over once. */
+  takeStartupNotices: () => invoke<string[]>("take_startup_notices"),
   getAppearance: () => invoke<Appearance>("get_appearance"),
 
   searchItems: (params: {

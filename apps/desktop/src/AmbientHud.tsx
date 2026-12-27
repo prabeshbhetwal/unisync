@@ -3,7 +3,7 @@ import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
 import { describeError } from "./errors";
 import { useOtpMasking } from "./otp-mask";
-import { copyQueueAsOneText, queueInOrder, queueItemTitle, queueOrderLabel, queuePasteNotice } from "./paste-queue";
+import { copyQueueAsOneText, queueInOrder, queueItemTitle, queueExpired, queueOrderLabel, queuePasteNotice } from "./paste-queue";
 import { useContentPrivacy } from "./privacy";
 import { detectOs, formatShortcut } from "./shortcuts";
 import {
@@ -39,7 +39,8 @@ function formatBytes(bytes: number): string {
 
 export interface PasteStackHudPillProps {
   stack: PasteStackStateDto;
-  justCompleted?: boolean;
+  /** What to say once the queue has emptied, for a moment. */
+  justCompleted?: "finished" | "expired" | null;
   menuPlacement?: "up" | "down";
   onPasteNext: () => void;
   onToggleMode: () => void;
@@ -52,7 +53,7 @@ export interface PasteStackHudPillProps {
 
 export function PasteStackHudPill({
   stack,
-  justCompleted = false,
+  justCompleted = null,
   menuPlacement = "up",
   onPasteNext,
   onToggleMode,
@@ -99,9 +100,9 @@ export function PasteStackHudPill({
       <span className="dot accent" aria-hidden="true" />
       {justCompleted && stack.items.length === 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-          <CheckDoubleIcon active size={13} color="var(--sig-em)" />
-          <span className="mono trunc" style={{ fontSize: 12, fontWeight: 620, color: "var(--sig-em)" }}>
-            Queue finished
+          {justCompleted === "finished" && <CheckDoubleIcon active size={13} color="var(--sig-em)" />}
+          <span className="mono trunc" style={{ fontSize: 12, fontWeight: 620, color: justCompleted === "expired" ? "var(--sig-amber)" : "var(--sig-em)" }}>
+            {justCompleted === "expired" ? "Those codes have expired" : "Queue finished"}
           </span>
         </div>
       ) : (
@@ -501,7 +502,7 @@ export function AmbientHudWindow() {
   const [otpBusy, setOtpBusy] = useState<"paste" | "copy" | "burn" | "dismiss" | null>(null);
   const [otpCopiedId, setOtpCopiedId] = useState<string | null>(null);
   const [pasteStack, setPasteStack] = useState<PasteStackStateDto>(EMPTY_STACK);
-  const [stackJustDone, setStackJustDone] = useState(false);
+  const [stackJustDone, setStackJustDone] = useState<"finished" | "expired" | null>(null);
   const [pendingOffers, setPendingOffers] = useState<TeamArrivalOfferDto[]>([]);
   const [privacyVeil, setPrivacyVeil] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -529,10 +530,10 @@ export function AmbientHudWindow() {
     setActiveOtps(valid.filter((item) => !closedOtpIdsRef.current.has(item.id)));
   }, []);
 
-  const triggerStackJustDone = useCallback(() => {
-    setStackJustDone(true);
+  const triggerStackJustDone = useCallback((reason: "finished" | "expired" = "finished") => {
+    setStackJustDone(reason);
     window.clearTimeout(doneTimer.current);
-    doneTimer.current = window.setTimeout(() => setStackJustDone(false), 1200);
+    doneTimer.current = window.setTimeout(() => setStackJustDone(null), reason === "expired" ? 3000 : 1200);
   }, []);
 
   const refreshState = useCallback(async () => {
@@ -584,10 +585,10 @@ export function AmbientHudWindow() {
         pasteStackRef.current = next;
         setPasteStack(next);
         if (prev.items.length > 0 && next.items.length === 0 && !next.armed) {
-          triggerStackJustDone();
+          triggerStackJustDone(queueExpired(prev, next) ? "expired" : "finished");
         } else if (next.armed || next.items.length > 0) {
           window.clearTimeout(doneTimer.current);
-          setStackJustDone(false);
+          setStackJustDone(null);
         }
       }),
       api.onPasteStackResult((result) => {
@@ -636,7 +637,7 @@ export function AmbientHudWindow() {
 
   if (hidden || privacyVeil) return null;
   const showOtp = Boolean(currentOtp);
-  const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone;
+  const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone !== null;
   const visibleOffers = pendingOffers.slice(0, 2);
   const remainingOffers = pendingOffers.length - visibleOffers.length;
 
@@ -777,7 +778,8 @@ export function AmbientHudWindow() {
             void api.pasteStackNext(false).then((res) => {
               applyStack(res?.state);
               showQueueResult(res);
-              if (res?.state && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
+              // Nothing pasted means the queue emptied for another reason, already said above.
+              if (res?.popped && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
             }, report("queue", "Couldn't paste"));
           }}
           onToggleMode={() => {
@@ -790,7 +792,7 @@ export function AmbientHudWindow() {
             window.clearTimeout(doneTimer.current);
             void api.clearPasteStack().then((next) => {
               applyStack(next ?? EMPTY_STACK);
-              setStackJustDone(false);
+              setStackJustDone(null);
             }, report("queue", "Couldn't clear the queue"));
           }}
         />

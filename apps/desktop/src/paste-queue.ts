@@ -62,3 +62,9 @@ export function queuePasteNotice(result: PasteStackResultDto | null | undefined)
   const { title, detail } = pasteProblem(result.message);
   return { title: result.outcome === "copied_only" ? "Copied, paste it yourself" : title, detail };
 }
+
+/** True when the queue emptied because every code left in it ran out, not because it was pasted. */
+export function queueExpired(before: PasteStackStateDto, after: PasteStackStateDto, now = Date.now()): boolean {
+  return before.items.length > 0 && after.items.length === 0 &&
+    before.items.every(item => item.is_otp && item.expires_at_ms != null && item.expires_at_ms <= now);
+}

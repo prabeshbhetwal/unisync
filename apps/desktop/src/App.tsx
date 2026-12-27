@@ -755,6 +755,17 @@ export default function App() {
     }
   }, [privacyVeil, privacy.loading, status?.setup_completed, clearToasts]);
 
+  // Waits until content may be shown, because reading the notices also clears them.
+  const startupNoticesRead = useRef(false);
+  const windowReady = !privacyVeil && !privacy.loading && status !== null;
+  useEffect(() => {
+    if (!windowReady || startupNoticesRead.current) return;
+    startupNoticesRead.current = true;
+    void api.takeStartupNotices().then(notices => {
+      for (const notice of notices ?? []) notify("While UniSync was starting", notice, { tone: "error" });
+    }, () => {});
+  }, [windowReady, notify]);
+
   const refresh = useCallback(() => setVersion(c => c + 1), []);
 
   const captureLiveScrollAnchor = useCallback(() => {

@@ -548,3 +548,32 @@ test("a queue paste that was refused says the clip was copied and keeps the queu
   await act(async () => { await emit("unisync://paste-stack-result", refused); });
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(notice);
 });
+
+test("a queue whose codes ran out says so instead of finished", async () => {
+  const base = { armed: true, mode: "fifo", can_undo_last_pop: false, auto_pop_experimental: false };
+  const code = (expires: number) => ({ item_id: "a", preview_text: "", is_otp: true, expires_at_ms: expires });
+  let queue: unknown = { ...base, items: [code(Date.now() - 1_000)] };
+  const empty = { ...base, armed: false, items: [] };
+  mockWindows("ambient-hud");
+  mockIPC(async command => {
+    if (command === "list_active_otps") return [];
+    if (command === "get_paste_stack_state") return queue;
+    if (command === "paste_stack_next") {
+      await emit("unisync://paste-stack-changed", empty);
+      return { popped: null, state: empty, outcome: "empty", message: null };
+    }
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+  await render(<AmbientHudWindow />);
+  await clickText("Paste next");
+  expect(document.body.textContent).toContain("Those codes have expired");
+  expect(document.body.textContent).not.toContain("Queue finished");
+  // A code that was still good left the queue because it was pasted.
+  await render(<div />);
+  queue = { ...base, items: [code(Date.now() + 60_000)] };
+  await render(<AmbientHudWindow />);
+  await act(async () => { await emit("unisync://paste-stack-changed", empty); });
+  expect(document.body.textContent).toContain("Queue finished");
+});

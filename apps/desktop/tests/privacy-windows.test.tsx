@@ -865,3 +865,28 @@ test("the delete question starts on Cancel", async () => {
     replies.list_items = [clip];
   }
 });
+
+test("the main window reads startup notices once, shows each one and lets it be dismissed", async () => {
+  replies.take_startup_notices = ["Your settings were restored from a backup.", "The Quick Shelf shortcut is in use by another app."];
+  try {
+    await mount(<App />);
+    const notices = () => [...document.querySelectorAll('.toast-host [role="alert"]')];
+    expect(notices().map(notice => notice.textContent).join(" ")).toContain("restored from a backup");
+    expect(notices().map(notice => notice.textContent).join(" ")).toContain("in use by another app");
+    await act(() => emit("unisync://picker-shown", "standard"));
+    await act(async () => { await Bun.sleep(20); });
+    expect(calls.filter(call => call === "take_startup_notices")).toHaveLength(1);
+    const before = notices().length;
+    await act(async () => document.querySelector<HTMLButtonElement>('.toast-host button[aria-label^="Dismiss"]')!.click());
+    await act(async () => { await Bun.sleep(400); });
+    expect(notices().length).toBe(before - 1);
+  } finally {
+    delete replies.take_startup_notices;
+  }
+});
+
+test("startup notices wait until hidden content is shown", async () => {
+  initialHidden = true;
+  await mount(<App />);
+  expect(calls).not.toContain("take_startup_notices");
+});
