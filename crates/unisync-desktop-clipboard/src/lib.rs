@@ -1,5 +1,6 @@
 //! Lifetime of automatic clipboard work in native desktop services.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
@@ -40,6 +41,20 @@ mod rich_text_tests {
         let mut html = Some("x".repeat(DEFAULT_MAX_INLINE_BYTES));
         fit_rich_text_to_capture_limit(plain, &mut html, &mut rtf);
         assert!(html.is_none());
+    }
+
+    #[test]
+    fn automatic_staging_counts_nested_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        assert_eq!(staged_file_bytes(root.clone()).unwrap(), 0);
+
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(root.join("file"), b"abc").unwrap();
+        std::fs::write(bundle.join("nested"), b"defg").unwrap();
+
+        assert_eq!(staged_file_bytes(root).unwrap(), 7);
     }
 }
 
@@ -82,6 +97,93 @@ pub async fn hydrate_clipboard_text(
         }
     }
     Ok(hydrated)
+}
+
+/// Makes the existing text of a file clip available independently of its attachment.
+pub fn file_clipboard_text_fallback(record: &PasteRecord) -> Option<PasteRecord> {
+    if record.primary_type != PasteType::File {
+        return None;
+    }
+    let mut text = record.clone();
+    text.representations.retain(|rep| {
+        matches!(
+            rep.rep_type,
+            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+        ) && (rep.blob_ref.is_some() || rep.inline_data.as_ref().is_some_and(|data| !data.is_empty()))
+    });
+    if text.representations.is_empty() {
+        return None;
+    }
+    text.primary_type = text.representations[0].rep_type;
+    text.total_size_bytes = text
+        .representations
+        .iter()
+        .fold(0u64, |size, rep| size.saturating_add(rep.size_bytes));
+    Some(text)
+}
+
+const AUTOMATIC_FILE_STAGING_LIMIT: u64 = 512 * 1024 * 1024;
+static AUTOMATIC_STAGING: Mutex<()> = Mutex::const_new(());
+
+/// Stages a passive offer within the disk budget of the desktop staging root.
+/// The desktop's existing staging sweep expires these directories.
+pub async fn stage_automatic_clipboard_files(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    staging_root: &Path,
+    bundle_root: &Path,
+) -> Result<Vec<PathBuf>, unisync_core::EngineError> {
+    let requested = record
+        .representations
+        .iter()
+        .filter(|rep| rep.rep_type == PasteType::File)
+        .filter_map(|rep| rep.blob_ref.as_ref())
+        .fold(0u64, |total, blob| {
+            let manifest_size = blob
+                .file_manifest
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .fold(0u64, |bytes, entry| bytes.saturating_add(entry.size_bytes));
+            total.saturating_add(blob.total_size_bytes.max(manifest_size))
+        });
+    let _reservation = AUTOMATIC_STAGING.lock().await;
+    let root = staging_root.to_path_buf();
+    let used = tokio::task::spawn_blocking(move || staged_file_bytes(root))
+        .await
+        .map_err(|error| {
+            unisync_core::EngineError::State(format!("staging size check failed: {error}"))
+        })??;
+    if used.saturating_add(requested) > AUTOMATIC_FILE_STAGING_LIMIT {
+        return Err(unisync_core::EngineError::State(
+            "Automatic clipboard file staging is at its size limit".into(),
+        ));
+    }
+    engine.stage_file_bundle(record, bundle_root).await
+}
+
+fn staged_file_bytes(root: PathBuf) -> std::io::Result<u64> {
+    let mut directories = vec![root];
+    let mut bytes = 0u64;
+    while let Some(directory) = directories.pop() {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                bytes = bytes.saturating_add(entry.metadata()?.len());
+                if bytes >= AUTOMATIC_FILE_STAGING_LIMIT {
+                    return Ok(bytes);
+                }
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 pub struct AutomaticClipboardSync {

@@ -650,27 +650,46 @@ async fn stage_lazy_file_offer(
 }
 
 fn publish_staged_file_urls(offer: &LazyFileOffer, paths: &[PathBuf]) -> bool {
-    let expected = offer.change_count.load(Ordering::Acquire);
-    if expected < 0 {
-        return false;
+    write_staged_file_urls(
+        &offer.record.id.to_string(),
+        paths,
+        offer.change_count.load(Ordering::Acquire),
+    )
+    .is_ok()
+}
+
+fn write_staged_file_urls(
+    origin: &str,
+    paths: &[PathBuf],
+    expected_change_count: i64,
+) -> Result<i64, PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::Pasteboard("No staged files are available".into()));
     }
     let mut urls = Vec::new();
     for path in paths {
-        let Ok(url) = url::Url::from_file_path(path) else {
-            return false;
-        };
+        let url = url::Url::from_file_path(path)
+            .map_err(|_| PlatformError::Pasteboard("Invalid staged file URL".into()))?;
         urls.extend_from_slice(url.as_str().as_bytes());
         urls.push(0);
     }
-    let origin = offer.record.id.to_string();
-    unsafe {
+    let result = unsafe {
         ffi::unisync_macos_pb_write_file_urls(
             origin.as_ptr(),
             origin.len(),
             urls.as_ptr(),
             urls.len(),
-            expected,
-        ) >= 0
+            expected_change_count,
+        )
+    };
+    match result {
+        -2 => Err(PlatformError::Pasteboard(
+            "The clipboard changed while the files were being prepared".into(),
+        )),
+        status if status < 0 => Err(PlatformError::Pasteboard(
+            "Could not publish the prepared files on the clipboard".into(),
+        )),
+        count => Ok(count),
     }
 }
 
@@ -847,8 +866,15 @@ pub async fn write_record_to_pasteboard_with_staging(
     let record = file_image.as_ref().unwrap_or(record);
     let change_count = match record.primary_type {
         PasteType::File => {
+            let expected_change_count = current_change_count();
+            engine.register_staging_root(&staging_root);
+            let paths = engine.stage_file_bundle(record, &staging_root).await?;
             let _commit = lock_explicit_write(generation).await?;
-            Ok(register_lazy_remote_files(engine, record, staging_root)?.change_count)
+            tokio::task::spawn_blocking(move || {
+                write_staged_file_urls(&origin_tag, &paths, expected_change_count)
+            })
+            .await
+            .map_err(|e| PlatformError::Pasteboard(format!("file clipboard write failed: {e}")))?
         }
         PasteType::Image => {
             let img_rep = record
@@ -892,9 +918,7 @@ pub async fn write_record_to_pasteboard_with_staging(
         }
     }?;
 
-    if record.primary_type != PasteType::File {
-        engine.note_clipboard_materialized(record, false);
-    }
+    engine.note_clipboard_materialized(record, false);
     Ok(change_count)
 }
 
@@ -1568,7 +1592,7 @@ fn compress_tiff_capture(mut captured: CapturedImage) -> CapturedImage {
 }
 
 enum PreparedMacosRemoteWrite {
-    File,
+    Files(Vec<PathBuf>),
     Image {
         bytes: Vec<u8>,
         mime_type: String,
@@ -1584,6 +1608,7 @@ enum PreparedMacosRemoteWrite {
 async fn prepare_passive_macos_remote_write(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
+    staging_root: &Path,
 ) -> Result<PreparedMacosRemoteWrite, PlatformError> {
     if record.otp_info.is_some() {
         return Err(PlatformError::InvalidArgument(
@@ -1595,7 +1620,18 @@ async fn prepare_passive_macos_remote_write(
             record
                 .validate_file_paths()
                 .map_err(PlatformError::InvalidArgument)?;
-            Ok(PreparedMacosRemoteWrite::File)
+            // Advertise the file URLs only after the bundle is ready for its first paste.
+            let paths = unisync_desktop_clipboard::stage_automatic_clipboard_files(
+                engine,
+                record,
+                staging_root,
+                staging_root,
+            )
+            .await?;
+            if paths.is_empty() {
+                return Err(PlatformError::Pasteboard("No staged files are available".into()));
+            }
+            Ok(PreparedMacosRemoteWrite::Files(paths))
         }
         PasteType::Image => {
             let img_rep = record
@@ -1631,18 +1667,18 @@ async fn prepare_passive_macos_remote_write(
                 mime_type: img_rep.mime_type.clone(),
             })
         }
-        PasteType::Text | PasteType::Url | PasteType::Html | PasteType::Rtf | PasteType::Color => {
-            let (plain, url, html, rtf) =
-                extract_hydrated_text_parts(engine, record, false).await?;
-
-            Ok(PreparedMacosRemoteWrite::Text {
-                plain,
-                url,
-                html,
-                rtf,
-            })
+        PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf => {
+            prepare_macos_remote_text(engine, record).await
         }
     }
+}
+
+async fn prepare_macos_remote_text(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+) -> Result<PreparedMacosRemoteWrite, PlatformError> {
+    let (plain, url, html, rtf) = extract_hydrated_text_parts(engine, record, false).await?;
+    Ok(PreparedMacosRemoteWrite::Text { plain, url, html, rtf })
 }
 
 // A download can finish before, during, or after a live fetch fails. Remember only
@@ -1864,18 +1900,17 @@ async fn run_remote_paste_applier(
             );
             continue;
         }
-        // 1. A history-only arrival must not abort a permitted in-flight paste.
-        if let RemotePastePolicyDecision::HistoryOnly { reason } =
-            evaluate_engine_remote_policy(&engine, &record)
-        {
-            debug!(
-                item_id = %record.id,
-                primary_type = ?record.primary_type,
-                reason,
-                "kept remote clipboard item in history only under current macOS policy"
-            );
-            continue;
-        }
+        // A history-only arrival leaves the clipboard alone unless it also has allowed text.
+        let record = if evaluate_engine_remote_policy(&engine, &record).should_apply() {
+            record
+        } else {
+            let Some(text) = unisync_desktop_clipboard::file_clipboard_text_fallback(&record)
+                .filter(|text| evaluate_engine_remote_policy(&engine, text).should_apply())
+            else {
+                continue;
+            };
+            text
+        };
 
         // 2. Settle any native commit before recording the next baseline.
         let baseline_cc = match active_prepare
@@ -1933,16 +1968,29 @@ async fn run_remote_paste_applier(
         let prep_retry_tx = retry_tx.clone();
         let prep_task = tokio::spawn(async move {
             let native_record = file_image.as_ref().unwrap_or(&record);
-            let Some(prepared) = session
-                .while_active(prepare_passive_macos_remote_write(
-                    &prep_engine,
-                    native_record,
-                ))
+            let Some((fallback, prepared)) = session
+                .while_active(async {
+                    let prepared =
+                        prepare_passive_macos_remote_write(&prep_engine, native_record, &prep_staging)
+                            .await;
+                    if prepared.is_err() {
+                        if let Some(text) =
+                            unisync_desktop_clipboard::file_clipboard_text_fallback(&record)
+                                .filter(|text| evaluate_engine_remote_policy(&prep_engine, text).should_apply())
+                        {
+                            let prepared = prepare_macos_remote_text(&prep_engine, &text).await;
+                            return (Some(text), prepared);
+                        }
+                    }
+                    (None, prepared)
+                })
                 .await
             else {
                 lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                 return;
             };
+            let record = fallback.as_ref().unwrap_or(&record);
+            let native_record = fallback.as_ref().unwrap_or(native_record);
             let prepared = match prepared {
                 Ok(prepared) => {
                     if !lock_unpoisoned(&prep_pending).can_commit_generation(prep_gen) {
@@ -2026,14 +2074,9 @@ async fn run_remote_paste_applier(
 
                 let origin_tag = record.id.to_string();
                 let write_res = match prepared {
-                    PreparedMacosRemoteWrite::File => register_lazy_remote_files_inner(
-                        &prep_engine,
-                        native_record,
-                        prep_staging,
-                        Some(session.clone()),
-                        Some(current_cc),
-                    )
-                    .map(|reg| reg.change_count),
+                    PreparedMacosRemoteWrite::Files(paths) => {
+                        write_staged_file_urls(&origin_tag, &paths, current_cc)
+                    }
                     PreparedMacosRemoteWrite::Image { bytes, mime_type } => {
                         write_image_if_unchanged(&origin_tag, &bytes, &mime_type, Some(current_cc))
                     }
@@ -2054,9 +2097,7 @@ async fn run_remote_paste_applier(
 
                 match write_res {
                     Ok(change_count) => {
-                        if native_record.primary_type != PasteType::File {
-                            prep_engine.note_clipboard_materialized(&record, false);
-                        }
+                        prep_engine.note_clipboard_materialized(&record, false);
                         lock_unpoisoned(&prep_poller)
                             .record_remote_applied(change_count, record.updated_hlc);
                     }

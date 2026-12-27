@@ -625,7 +625,7 @@ impl WindowsClipboardService {
                             continue;
                         }
                         // 1. Local sequence/revision check FIRST (before any size-gate text
-                        //    collection, image blob pull, or delayed file preparation).
+                        //    collection, image blob pull, or file staging).
                         let baseline_seq = match check_passive_remote_accept(&sub_shared, &record) {
                             Ok(seq) => seq,
                             Err(reason) => {
@@ -638,33 +638,43 @@ impl WindowsClipboardService {
                             }
                         };
 
-                        // 2. Receiving-device policy check BEFORE pulling any remote image or
-                        //    registering delayed CF_HDROP.
-                        if let RemotePastePolicyDecision::HistoryOnly { reason } =
-                            evaluate_engine_remote_policy(&sub_shared, &record)
-                        {
-                            debug!(
-                                item_id = %record.id,
-                                primary_type = ?record.primary_type,
-                                reason,
-                                "kept remote clipboard item in history only under current Windows policy"
-                            );
-                            continue;
-                        }
+                        // Apply a file clip's independent text when attachment downloads are disallowed.
+                        let record = if evaluate_engine_remote_policy(&sub_shared, &record).should_apply() {
+                            record
+                        } else {
+                            let Some(text) = unisync_desktop_clipboard::file_clipboard_text_fallback(&record)
+                                .filter(|text| evaluate_engine_remote_policy(&sub_shared, text).should_apply())
+                            else {
+                                continue;
+                            };
+                            text
+                        };
 
                         // 3. Prepare asynchronously without blocking `events.recv()`, superseding
                         //    any older in-flight passive remote prepare cleanly.
                         let prep_shared = sub_shared.clone();
                         let prep_hlc = record.updated_hlc;
                         let prep_task = sub_shared.runtime.spawn(async move {
-                            let Some(prepared) = session
-                                .while_active(prepare_clipboard_write_async(
-                                    &prep_shared,
-                                    &record,
-                                    false,
-                                    false,
-                                    true,
-                                ))
+                            let Some((record, prepared)) = session
+                                .while_active(async {
+                                    let prepared = prepare_clipboard_write_async(
+                                        &prep_shared, &record, false, true, true,
+                                    )
+                                    .await;
+                                    if prepared.is_err() {
+                                        if let Some(text) =
+                                            unisync_desktop_clipboard::file_clipboard_text_fallback(&record)
+                                                .filter(|text| evaluate_engine_remote_policy(&prep_shared, text).should_apply())
+                                        {
+                                            let prepared = prepare_clipboard_write_async(
+                                                &prep_shared, &text, false, true, true,
+                                            )
+                                            .await;
+                                            return (text, prepared);
+                                        }
+                                    }
+                                    (record, prepared)
+                                })
                                 .await
                             else {
                                 return;
@@ -760,7 +770,7 @@ impl WindowsClipboardService {
     /// explicit UI Copy / Auto-paste should use [`Self::enqueue_write_and_wait`] or
     /// [`Self::write_record_and_wait`] to receive real fetch/decode/clipboard completion status.
     pub fn write_record(&self, record: PasteRecord, plain_text_only: bool) {
-        self.enqueue_write_inner(record, plain_text_only, false, None);
+        self.enqueue_write_inner(record, plain_text_only, true, None);
     }
 
     /// Enqueues an explicit clipboard write (e.g. desktop `paste_item` / `copy_value`), eagerly
@@ -2099,9 +2109,7 @@ async fn prepare_clipboard_write_async(
 
     let file_image = UniSyncEngine::large_image_file(rec);
     let rec = file_image.as_ref().unwrap_or(rec);
-    // File record: passive remote arrivals keep delayed CF_HDROP so zero bytes transfer until Ctrl+V;
-    // explicit user Copy/Auto-paste eagerly stages the verified file bundle so failures report
-    // accurately and Auto-paste never races delayed rendering.
+    // Automatic clipboard sync and acknowledged Copy/Paste stage files before publishing CF_HDROP.
     if !plain_text_only && rec.primary_type == PasteType::File {
         if !rec.representations.iter().any(|rep| rep.blob_ref.is_some()) {
             return Err(PlatformError::Other(format!(
@@ -2111,10 +2119,17 @@ async fn prepare_clipboard_write_async(
         }
         let staging_dir = state.staging_root.join(rec.id.to_string());
         if eager_files {
-            let paths = state
-                .engine
-                .stage_file_bundle(rec, &staging_dir)
-                .await?;
+            let paths = if is_passive_remote {
+                unisync_desktop_clipboard::stage_automatic_clipboard_files(
+                    &state.engine,
+                    rec,
+                    &state.staging_root,
+                    &staging_dir,
+                )
+                .await?
+            } else {
+                state.engine.stage_file_bundle(rec, &staging_dir).await?
+            };
             if paths.is_empty() {
                 return Err(PlatformError::Other(format!(
                     "file record {} produced no staged paths",
@@ -2949,12 +2964,35 @@ mod tests {
             otp_info: None,
         };
 
-        // Passive remote write keeps lazy delayed CF_HDROP without eagerly pulling bytes
+        assert!(unisync_desktop_clipboard::file_clipboard_text_fallback(&missing_file_rec).is_none());
+        let mut file_with_text = missing_file_rec.clone();
+        let text = b"Companion text";
+        file_with_text.representations.push(PasteRepresentation {
+            rep_type: PasteType::Text,
+            mime_type: "text/plain".into(),
+            inline_data: Some(text.to_vec()),
+            blob_ref: None,
+            size_bytes: text.len() as u64,
+        });
+        let fallback =
+            unisync_desktop_clipboard::file_clipboard_text_fallback(&file_with_text).unwrap();
+        assert_eq!(fallback.primary_type, PasteType::Text);
+        assert_eq!(fallback.representations.len(), 1);
+        assert_eq!(fallback.plain_text_preview().as_deref(), Some("Companion text"));
+
+        // The optional delayed mode can still create an offer without staging bytes.
         let passive =
             prepare_clipboard_write_async(&state, &missing_file_rec, false, false, true)
                 .await
-                .expect("passive remote file should prepare DelayedFile");
+                .expect("delayed file mode should prepare an offer");
         assert!(matches!(passive, PreparedClipboardWrite::DelayedFile(_)));
+
+        assert!(
+            prepare_clipboard_write_async(&state, &missing_file_rec, false, true, true)
+                .await
+                .is_err(),
+            "automatic clipboard sync must not publish an unstaged file"
+        );
 
         // Explicit eager write (desktop Copy / Auto-paste) MUST fail if the file cannot be staged
         let eager_missing =
@@ -2981,9 +3019,9 @@ mod tests {
             .insert_or_merge_paste(&cached_rec, &[], false)
             .expect("persist cached file record in storage");
         let eager_ok =
-            prepare_clipboard_write_async(&state, &cached_rec, false, true, false)
+            prepare_clipboard_write_async(&state, &cached_rec, false, true, true)
                 .await
-                .expect("cached file should prepare EagerFiles");
+                .expect("automatic sync should prepare ready file paths");
         match eager_ok {
             PreparedClipboardWrite::EagerFiles(paths) => {
                 assert_eq!(paths.len(), 1);
@@ -3067,7 +3105,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn native_windows_clipboard_captures_explorer_readme_burst_once_and_verifies_lazy_and_eager_paste()
+    async fn native_windows_clipboard_captures_explorer_readme_burst_and_verifies_first_paste()
     {
         let _lock = win32_clipboard_test_mutex().lock().await;
         let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
@@ -3152,24 +3190,14 @@ mod tests {
 
         sender_svc.stop();
 
-        // 2. Start receiver's WindowsClipboardService and test passive lazy CF_HDROP fulfillment
-        //    (zero bytes downloaded until Ctrl+V triggers WM_RENDERFORMAT) + no recapture loop!
+        // 2. Verify the first paste sees the staged file after passive clipboard publication.
         let receiver_svc =
             WindowsClipboardService::start(receiver.clone(), receiver_dir.path().join("staging"))
                 .expect("start receiver WindowsClipboardService");
 
-        let file_hash = first_remote.representations[0]
-            .blob_ref
-            .as_ref()
-            .unwrap()
-            .blob_hash;
-        assert!(
-            !receiver.blob_store().has_blob(&file_hash),
-            "receiver must not eagerly pull remote file bytes before paste"
-        );
 
         receiver_svc.write_record(first_remote.clone(), false);
-        // Wait for passive write to install UniSyncOrigin + delayed CF_HDROP on the OS clipboard
+        // Wait for the ready path list to be published with the origin marker.
         tokio::time::timeout(Duration::from_secs(3), async {
             let fmts = formats();
             loop {
@@ -3183,31 +3211,16 @@ mod tests {
             }
         })
         .await
-        .expect("passive remote write should advertise UniSyncOrigin + delayed CF_HDROP");
+        .expect("passive remote write should advertise staged CF_HDROP");
 
-        // Still zero bytes pulled prior to reading CF_HDROP!
-        assert!(!receiver.blob_store().has_blob(&file_hash));
-
-        // The first data request triggers staging and releases the clipboard promptly.
-        // Once staging finishes, subsequent paste requests see the hydrated file list.
-        let rendered_paths = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
-                    open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(200))?;
-                    let _guard = ClipboardCloseGuard;
-                    Ok(read_hdrop_files())
-                })
-                .await
-                .unwrap()
-                .expect("clipboard remains available during delayed staging");
-                if !paths.is_empty() {
-                    break paths;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+        let rendered_paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
+            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(200))?;
+            let _guard = ClipboardCloseGuard;
+            Ok(read_hdrop_files())
         })
         .await
-        .expect("staged file list should become available");
+        .unwrap()
+        .expect("file paths must be readable on the first request");
         assert_eq!(rendered_paths.len(), 1);
         assert_eq!(std::fs::read(&rendered_paths[0]).unwrap(), readme_bytes);
 
@@ -3223,7 +3236,7 @@ mod tests {
         .await;
         assert!(
             echo.is_err(),
-            "materialized lazy CF_HDROP must never echo back to sender"
+            "materialized CF_HDROP must never echo back to sender"
         );
         assert_eq!(receiver.storage().all_visible_items().unwrap().len(), 1);
 
@@ -3864,7 +3877,20 @@ mod tests {
             }
         })
         .await
-        .expect("Under-limit file should apply delayed CF_HDROP to Windows clipboard");
+        .expect("Under-limit file should publish staged CF_HDROP to Windows clipboard");
+        let staged_paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
+            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(200))?;
+            let _guard = ClipboardCloseGuard;
+            Ok(read_hdrop_files())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(&staged_paths[0]).unwrap(),
+            b"small 40-byte file fits inside 128B cap"
+        );
         assert_eq!(sent_small.primary_type, PasteType::File);
 
         // 4. Newer local copy guard: if local clipboard sequence moved before/while passive write
@@ -4172,7 +4198,7 @@ mod tests {
         };
 
         // Install delayed CF_HDROP for an unreachable remote file, then stop immediately.
-        svc.write_record(uncached_file, false);
+        svc.enqueue_write_inner(uncached_file, false, false, None);
         tokio::time::sleep(Duration::from_millis(80)).await;
         let started = Instant::now();
         svc.stop();
