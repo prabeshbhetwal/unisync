@@ -1,0 +1,273 @@
+use super::files::*;
+use super::*;
+use tempfile::tempdir;
+
+async fn start(dir: &Path, name: &str) -> Arc<UniSyncEngine> {
+    let mut cfg = EngineConfig::default_for(dir.join(name), name.into(), PlatformKind::Linux);
+    cfg.bind_addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+    UniSyncEngine::start(cfg).await.unwrap()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+async fn team_of_two(dir: &Path) -> (Arc<UniSyncEngine>, Arc<UniSyncEngine>, TeamCircleId, String) {
+    let host = start(dir, "Host").await;
+    let guest = start(dir, "Guest").await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        name: "Studio".into(),
+        ..Default::default()
+    }).unwrap();
+    let code = team.room_code.unwrap();
+    guest.join_team_circle_room_code(team.team_circle_id, host.local_quic_addr(), &code).await.unwrap();
+    (host, guest, team.team_circle_id, code)
+}
+
+async fn copy_text(engine: &Arc<UniSyncEngine>, text: &str) -> PasteRecord {
+    engine.capture_manual_text(text.into(), None, None, &ClipboardProbe::default())
+        .await.unwrap().unwrap()
+}
+
+fn plan_for(tid: TeamCircleId, to: &UniSyncEngine, items: &[Uuid], reviewed: &[Uuid]) -> TeamDispatchPlan {
+    TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 0,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: to.user_identity().user_id,
+            recipient_device_ids: vec![to.device_id()],
+            item_ids: items.to_vec(),
+            note: None,
+            overridden_secret_item_ids: reviewed.to_vec(),
+        }],
+    }
+}
+
+fn text_payload(text: &str) -> TeamItemPayload {
+    TeamItemPayload {
+        item_index: 0,
+        team_item_id: Uuid::now_v7(),
+        primary_type: PasteType::Text,
+        content_hash: *blake3::hash(text.as_bytes()).as_bytes(),
+        representations: vec![PasteRepresentation {
+            rep_type: PasteType::Text,
+            mime_type: "text/plain".into(),
+            size_bytes: text.len() as u64,
+            inline_data: Some(text.into()),
+            blob_ref: None,
+        }],
+        is_code_snippet: false,
+        code_language: None,
+        color_info: None,
+        ocr_text: None,
+        total_size_bytes: text.len() as u64,
+    }
+}
+
+#[test]
+fn size_limits_use_the_received_content() {
+    const MB: u64 = 1024 * 1024;
+    assert!(within_limits(&[MAX_TEAM_ITEM_BYTES, MAX_TEAM_ITEM_BYTES]));
+    assert!(!within_limits(&[MAX_TEAM_ITEM_BYTES + 1]));
+    assert!(!within_limits(&[MAX_TEAM_ITEM_BYTES, MAX_TEAM_ITEM_BYTES, 1]));
+    assert!(!within_limits(&[u64::MAX, u64::MAX]));
+    assert!(matches_offered_size(&[(10, 10)]));
+    assert!(!matches_offered_size(&[(5 * MB, 10)]));
+    // The allowance applies once to the whole delivery.
+    assert!(!matches_offered_size(&[(MB, 0), (MB, 0)]));
+    // A small declared total does not hide what the text really weighs.
+    let mut payload = text_payload(&"x".repeat(3 * MB as usize));
+    payload.total_size_bytes = 1;
+    assert_eq!(payload_bytes(&payload), 3 * MB);
+}
+
+#[test]
+fn receipts_name_the_content_that_arrived() {
+    assert!(inline_content_matches(&text_payload("hello")));
+
+    let mut changed = text_payload("hello");
+    changed.representations[0].inline_data = Some(b"hullo".to_vec());
+    assert!(!inline_content_matches(&changed));
+
+    let mut empty = text_payload("hello");
+    empty.representations.clear();
+    assert!(!inline_content_matches(&empty));
+
+    let mut code = text_payload("482-910");
+    code.content_hash = *blake3::hash(b"482910").as_bytes();
+    assert!(inline_content_matches(&code));
+
+    let html = b"<b>hello</b>".to_vec();
+    let mut rich = text_payload("hello");
+    rich.content_hash = crate::storage::text_content_hash(b"hello", [(PasteType::Html, &html)]);
+    assert!(!inline_content_matches(&rich));
+    rich.representations.insert(0, PasteRepresentation {
+        rep_type: PasteType::Html,
+        mime_type: "text/html".into(),
+        size_bytes: html.len() as u64,
+        inline_data: Some(html),
+        blob_ref: None,
+    });
+    assert!(inline_content_matches(&rich));
+}
+
+#[test]
+fn local_network_means_a_directly_attached_one() {
+    let on = |ip: &str, local: &str, prefix| in_subnet(ip.parse().unwrap(), local.parse().unwrap(), prefix);
+    assert!(on("192.168.1.77", "192.168.1.5", 24));
+    assert!(!on("192.168.2.77", "192.168.1.5", 24));
+    assert!(on("10.9.0.1", "10.0.0.1", 8));
+    assert!(on("fd00::9", "fd00::1", 64));
+    assert!(!on("fd00:0:0:1::9", "fd00::1", 64));
+    assert!(!on("192.168.1.77", "fd00::1", 64));
+    // A point-to-point link without a mask is not a network.
+    assert!(!on("8.8.8.8", "10.0.0.1", 0));
+}
+
+#[tokio::test]
+async fn a_removed_member_needs_a_new_decision_by_the_host() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, old_code) = team_of_two(dir.path()).await;
+    let person = guest.user_identity().user_id;
+    host.revoke_team_member(tid, person, None, Some("no longer here".into())).await.unwrap();
+    until("the guest learns about the removal", || guest.list_team_circles().unwrap().is_empty()).await;
+
+    // Removal withdraws the code that the member already knows.
+    let new_code = host.list_team_circles().unwrap()[0].room_code.clone().unwrap();
+    assert_ne!(new_code, old_code);
+    let addr = host.local_quic_addr();
+    assert!(guest.join_team_circle_room_code(tid, addr, &old_code).await.is_err());
+    // Knowing the current code is not enough either.
+    assert!(guest.join_team_circle_room_code(tid, addr, &new_code).await.is_err());
+    assert_eq!(host.list_team_circles().unwrap()[0].users.len(), 1);
+
+    // Somebody else can still use it.
+    let other = start(dir.path(), "Other").await;
+    other.join_team_circle_room_code(tid, addr, &new_code).await.unwrap();
+
+    other.shutdown();
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn sensitive_clips_need_a_review_and_stay_out_of_the_offer() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let plain = copy_text(&host, "Lunch at noon").await;
+    let key = copy_text(&host, "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE").await;
+    // Long text is stored as a file next to a short preview.
+    let long = format!("{}\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "meeting notes\n".repeat(2_000));
+    let long = copy_text(&host, &long).await;
+    let linked = host.capture_manual_text(
+        "click here".into(),
+        Some("<a href=\"https://example.org/?k=AKIAIOSFODNN7EXAMPLE\">click here</a>".into()),
+        None,
+        &ClipboardProbe::default(),
+    ).await.unwrap().unwrap();
+
+    for id in [key.id, long.id, linked.id] {
+        // One refused clip stops the whole batch.
+        let err = host.dispatch_team_batch(plan_for(tid, &guest, &[plain.id, id], &[])).await.unwrap_err();
+        assert!(err.to_string().contains("may be sensitive"), "{err}");
+    }
+    assert!(host.list_recent_team_receipts(Some(tid)).is_empty());
+
+    host.dispatch_team_batch(plan_for(tid, &guest, &[key.id], &[key.id])).await.unwrap();
+    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+    let offer = guest.list_pending_team_offers().remove(0);
+    assert!(offer.has_sensitive_items);
+    assert_eq!(offer.items[0].title_preview, "Sensitive text");
+
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn a_batch_reaches_every_recipient_or_nobody() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let clip = copy_text(&host, "Agenda").await;
+    let mut plan = plan_for(tid, &guest, &[clip.id], &[]);
+    let mut stranger = plan.routes[0].clone();
+    stranger.recipient_user_id = UserId([9; 16]);
+    plan.routes.push(stranger);
+    assert!(host.dispatch_team_batch(plan).await.is_err());
+    assert!(host.storage.recent_team_batches(0, 10).unwrap().is_empty());
+    assert!(host.list_recent_team_receipts(Some(tid)).is_empty());
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn received_files_are_sealed_and_removed_with_their_item() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let content = b"quarterly figures, for the team only";
+    let source = dir.path().join("figures.txt");
+    std::fs::write(&source, content).unwrap();
+    let clip = host.capture_manual_files(vec![source], &ClipboardProbe::default())
+        .await.unwrap().unwrap();
+    host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+    let offer = guest.list_pending_team_offers().remove(0);
+    guest.respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    until("the file arrives", || !guest.list_team_inbox(Some(tid)).unwrap().is_empty()).await;
+
+    let data = guest.config.data_dir.clone();
+    let hash = *blake3::hash(content).as_bytes();
+    let sealed = || std::fs::read_dir(data.join("team-blobs")).into_iter().flatten().flatten()
+        .filter_map(|shard| std::fs::read_dir(shard.path()).ok()).flatten().flatten()
+        .map(|f| f.path()).collect::<Vec<_>>();
+    assert!(!data.join("team-inbox").exists());
+    assert_eq!(sealed().len(), 1);
+    let stored = std::fs::read(&sealed()[0]).unwrap();
+    assert!(!stored.windows(9).any(|w| w == b"quarterly"));
+    assert_eq!(guest.get_team_inbox_blob(&hash).unwrap().unwrap(), content);
+
+    let item = guest.list_team_inbox(Some(tid)).unwrap()[0].items[0].row.team_item_id;
+    guest.request_team_file_cleanup();
+    guest.clean_up_team_files();
+    assert_eq!(sealed().len(), 1, "a visible item keeps its file");
+    guest.dismiss_team_inbox_item(item).unwrap();
+    guest.clean_up_team_files();
+    until("the unused file is removed", || sealed().is_empty()).await;
+
+    // Readable copies made by an earlier release go away at the next start.
+    let old = data.join("team-inbox").join("copy");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("figures.txt"), content).unwrap();
+    clean_up_after_restart(&guest.storage, &data);
+    assert!(!data.join("team-inbox").exists());
+    guest.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn delivery_results_return_after_a_restart() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let clip = copy_text(&host, "Agenda").await;
+    let sent = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+    guest.respond_team_offer(sent.device_receipts[0].dispatch_id, TeamOfferAction::AcceptAll, None, false)
+        .await.unwrap();
+    let verified = |engine: &UniSyncEngine| engine.list_recent_team_receipts(Some(tid)).iter()
+        .any(|b| b.batch_id == sent.batch_id
+            && b.device_receipts[0].status == TeamDispatchStatus::AcceptedVerified);
+    until("the receipt arrives", || verified(&host)).await;
+    host.shutdown();
+    drop(host);
+    let host = start(dir.path(), "Host").await;
+    assert!(verified(&host));
+    host.shutdown();
+    guest.shutdown();
+}

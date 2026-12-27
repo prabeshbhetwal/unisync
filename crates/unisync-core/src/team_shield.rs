@@ -25,7 +25,10 @@ use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use unisync_protocol::{OtpChannel, PasteRecord, PasteType, SpaceId};
+use unisync_protocol::{
+    BlobRef, DeviceId, HlcTimestamp, OtpChannel, PasteRecord, PasteRepresentation, PasteType, SpaceId,
+    TeamItemPayload, TeamOfferItemSummary,
+};
 use uuid::Uuid;
 
 /// Maximum UTF-8 byte prefix inspected per text/OCR buffer (64 KiB, matching `smart.rs`).
@@ -300,6 +303,21 @@ pub fn screen_item(record: &PasteRecord, ctx: &ShieldContext) -> ShieldVerdict {
         }
     }
 
+    // Formatted copies travel along with the plain text and can carry more
+    // than it shows, for example in a link target.
+    for rep in &record.representations {
+        if !matches!(rep.rep_type, PasteType::Html | PasteType::Rtf) {
+            continue;
+        }
+        let Some(markup) = rep.inline_data.as_deref() else { continue };
+        let markup = String::from_utf8_lossy(&markup[..markup.len().min(MAX_SHIELD_INSPECT_BYTES)]);
+        let mut found = Vec::new();
+        scan_jwt_or_bearer(&markup, &mut found);
+        scan_secret_credentials(&markup, &mut found);
+        found.retain(|m| !matches.iter().any(|known| known.label == m.label));
+        matches.extend(found);
+    }
+
     // ── Layer 4 (Part B): Password-Manager Source App Check ─────────────────────
     if let Some(pm_label) = detect_password_manager_source(record) {
         matches.push(ShieldMatch {
@@ -351,6 +369,80 @@ pub fn screen_item(record: &PasteRecord, ctx: &ShieldContext) -> ShieldVerdict {
         pending_ocr_advisory,
         recommended_ttl_ms,
     }
+}
+
+/// Whether what an offer already shows suggests sensitive content.
+pub(crate) fn offer_looks_sensitive(item: &TeamOfferItemSummary) -> bool {
+    content_looks_sensitive(item.primary_type, Some(item.title_preview.as_bytes().to_vec()), None, &item.file_names)
+}
+
+/// Screens received content on this device.
+pub(crate) fn payload_looks_sensitive(payload: &TeamItemPayload) -> bool {
+    let mut files = Vec::new();
+    for blob in payload.representations.iter().filter_map(|r| r.blob_ref.as_ref()) {
+        files.extend(blob.file_name.clone());
+        files.extend(blob.file_manifest.iter().map(|f| f.relative_path.clone()));
+    }
+    let text = payload.representations.iter()
+        .filter(|r| !matches!(r.rep_type, PasteType::Html | PasteType::Rtf))
+        .find_map(|r| r.inline_data.clone());
+    content_looks_sensitive(payload.primary_type, text, payload.ocr_text.clone(), &files)
+}
+
+fn content_looks_sensitive(
+    primary_type: PasteType,
+    text: Option<Vec<u8>>,
+    ocr_text: Option<String>,
+    files: &[String],
+) -> bool {
+    let nobody = DeviceId([0; 16]);
+    let hlc = HlcTimestamp::new(0, 0, nobody);
+    let mut representations = vec![PasteRepresentation {
+        rep_type: PasteType::Text,
+        mime_type: "text/plain".into(),
+        size_bytes: text.as_ref().map_or(0, Vec::len) as u64,
+        inline_data: text,
+        blob_ref: None,
+    }];
+    representations.extend(files.iter().map(|name| PasteRepresentation {
+        rep_type: PasteType::File,
+        mime_type: String::new(),
+        inline_data: None,
+        blob_ref: Some(BlobRef {
+            blob_hash: [0; 32],
+            total_size_bytes: 0,
+            file_name: Some(name.clone()),
+            image_width: None,
+            image_height: None,
+            thumbnail_bytes: None,
+            file_manifest: Vec::new(),
+        }),
+        size_bytes: 0,
+    }));
+    let record = PasteRecord {
+        id: Uuid::nil(),
+        origin_device_id: nobody,
+        created_hlc: hlc,
+        updated_hlc: hlc,
+        primary_type,
+        content_hash: [0; 32],
+        representations,
+        source_app_id: None,
+        source_app_name: None,
+        is_code_snippet: false,
+        code_language: None,
+        color_info: None,
+        is_pinned: false,
+        is_deleted: false,
+        tags: Vec::new(),
+        ocr_text,
+        url_title: None,
+        total_size_bytes: 0,
+        expires_at_ms: None,
+        relay_seen: Vec::new(),
+        otp_info: None,
+    };
+    screen_item(&record, &ShieldContext::work_item()).excluded_by_default
 }
 
 /// Screens a batch of staged items locally and summarizes clean, excluded, and pending-OCR counts.

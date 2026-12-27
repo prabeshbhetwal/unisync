@@ -463,8 +463,13 @@ async fn personal_revocation_then_team_join_keeps_history_private_and_delivers()
     assert_eq!(inbox[0].items.len(), 2);
     assert!(inbox[0].items.iter().any(|item| item.row.title_preview == "selected text"));
     let received = inbox[0].items.iter().find(|item| item.row.primary_type == PasteType::File).unwrap();
-    let directory = received.row.saved_file_dir.as_ref().unwrap();
-    assert_eq!(std::fs::read(Path::new(directory).join("report.txt")).unwrap(), b"synthetic attachment");
+    assert!(received.row.saved_file_dir.is_none());
+    let copies = tempfile::tempdir().unwrap();
+    for name in ["report.txt", "report (2).txt"] {
+        let saved = guest.save_team_item_files(received.row.team_item_id, copies.path()).unwrap();
+        assert_eq!(saved, [copies.path().join(name)]);
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), b"synthetic attachment");
+    }
     let hash = *blake3::hash(b"synthetic attachment").as_bytes();
     assert_eq!(guest.get_team_inbox_blob(&hash).unwrap().unwrap(), b"synthetic attachment");
     assert!(!guest.blob_store().has_blob(&hash));

@@ -2831,9 +2831,11 @@ async fn split_and_route_multi_recipient_batch_mixed_types_shield_outcomes_and_b
         .iter()
         .find(|i| i.row.primary_type == PasteType::File)
         .expect("accepted file in subset inbox");
-    let sub_file_dir = sub_file.row.saved_file_dir.as_ref().unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let saved = r_subset.engine.save_team_item_files(sub_file.row.team_item_id, copies.path()).unwrap();
+    assert_eq!(saved, [copies.path().join("release_notes.txt")]);
     assert_eq!(
-        std::fs::read(Path::new(sub_file_dir).join("release_notes.txt")).unwrap(),
+        std::fs::read(&saved[0]).unwrap(),
         file_bytes
     );
     assert_eq!(
@@ -2871,9 +2873,10 @@ async fn split_and_route_multi_recipient_batch_mixed_types_shield_outcomes_and_b
         .iter()
         .find(|i| i.row.primary_type == PasteType::File)
         .unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let saved = r_all.engine.save_team_item_files(all_file.row.team_item_id, copies.path()).unwrap();
     assert_eq!(
-        std::fs::read(Path::new(all_file.row.saved_file_dir.as_ref().unwrap()).join("release_notes.txt"))
-            .unwrap(),
+        std::fs::read(&saved[0]).unwrap(),
         file_bytes
     );
 
@@ -3842,11 +3845,11 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
         .iter()
         .find(|i| i.row.primary_type == PasteType::File)
         .unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let saved = guest_restarted.engine.save_team_item_files(file_item.row.team_item_id, copies.path()).unwrap();
+    assert_eq!(saved, [copies.path().join("pro124_design_spec.bin")]);
     assert_eq!(
-        std::fs::read(
-            Path::new(file_item.row.saved_file_dir.as_ref().unwrap()).join("pro124_design_spec.bin")
-        )
-        .unwrap(),
+        std::fs::read(&saved[0]).unwrap(),
         file_bytes
     );
 
