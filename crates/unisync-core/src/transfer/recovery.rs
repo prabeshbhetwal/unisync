@@ -435,24 +435,25 @@ impl FileTransferStore {
         reason: Option<String>,
     ) -> Result<TransferSnapshot, String> {
         let mut map = self.transfers.write().expect("transfers");
-        let reserved = map
-            .values()
-            .filter(|state| {
-                state.snapshot.direction == TransferDirection::Incoming
-                    && state.snapshot.save_dir.is_some()
-                    && matches!(
-                        state.snapshot.status,
-                        TransferStatus::Transferring | TransferStatus::Failed
+        let reserved = destination.as_deref().map_or(0, |dir| {
+            let volume = transfer_volume(dir);
+            map.values()
+                .filter(|state| {
+                    state.snapshot.direction == TransferDirection::Incoming
+                        && matches!(
+                            state.snapshot.status,
+                            TransferStatus::Transferring | TransferStatus::Failed
+                        )
+                        && state.snapshot.save_dir.as_deref().is_some_and(|other_dir| {
+                            shares_transfer_volume(volume, transfer_volume(other_dir))
+                        })
+                })
+                .fold(0u64, |reserved, state| {
+                    reserved.saturating_add(
+                        state.snapshot.total_bytes.saturating_sub(state.snapshot.transferred_bytes),
                     )
-            })
-            .fold(0u64, |reserved, state| {
-                reserved.saturating_add(
-                    state
-                        .snapshot
-                        .total_bytes
-                        .saturating_sub(state.snapshot.transferred_bytes),
-                )
-            });
+                })
+        });
         let state = map.get_mut(&id).ok_or("transfer not found")?;
         if state.snapshot.direction != TransferDirection::Incoming
             || state.snapshot.status != TransferStatus::Offered
@@ -466,7 +467,7 @@ impl FileTransferStore {
         let mut created = Vec::new();
         if let Some(dir) = destination {
             if next.snapshot.total_bytes > MAX_TRANSFER_BYTES {
-                return Err("file offer exceeds the transfer size limit".into());
+                return Err(TRANSFER_SIZE_LIMIT_MESSAGE.into());
             }
             if next.snapshot.total_bytes != 0 {
                 check_transfer_space(&dir, next.snapshot.total_bytes.saturating_add(reserved))?;

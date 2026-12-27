@@ -113,6 +113,52 @@ pub(crate) fn check_transfer_space(path: &Path, needed: u64) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(unix)]
+fn transfer_volume(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    path.metadata().ok().map(|metadata| metadata.dev())
+}
+
+#[cfg(windows)]
+fn transfer_volume(path: &Path) -> Option<u64> {
+    use std::{
+        mem::MaybeUninit,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the open directory supplies a live handle, and the documented success return
+    // means GetFileInformationByHandle initialized the output buffer.
+    let serial = unsafe {
+        if GetFileInformationByHandle(directory.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return None;
+        }
+        info.assume_init().dwVolumeSerialNumber
+    };
+    (serial != 0).then_some(u64::from(serial))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn transfer_volume(_: &Path) -> Option<u64> {
+    None
+}
+
+fn shares_transfer_volume(destination: Option<u64>, existing: Option<u64>) -> bool {
+    // Keep the reservation if a volume could not be identified, as for some shares.
+    destination
+        .zip(existing)
+        .is_none_or(|(left, right)| left == right)
+}
+
 pub(crate) fn requires_transfer_confirmation(entry: &TransferFileEntry) -> bool {
     if entry.is_dir {
         return entry.relative_path.to_ascii_lowercase().ends_with(".app");
@@ -1635,6 +1681,14 @@ fn file_unix_mode(_meta: &std::fs::Metadata) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservations_apply_to_the_same_or_unknown_volume() {
+        assert!(shares_transfer_volume(Some(1), Some(1)));
+        assert!(!shares_transfer_volume(Some(1), Some(2)));
+        assert!(shares_transfer_volume(Some(1), None));
+        assert!(shares_transfer_volume(None, Some(2)));
+    }
 
     #[test]
     fn transfer_rate_counts_bytes_across_small_files() {
