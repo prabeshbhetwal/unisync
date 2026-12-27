@@ -3355,7 +3355,8 @@ impl Storage {
             let mut stmt = tx.prepare(
                 "SELECT id, is_otp != 0 FROM paste_items
                  WHERE expires_at_ms <= ?1 AND is_pinned = 0
-                   AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = paste_items.id)
+                   AND ((is_otp != 0 AND received_bridge = 0)
+                        OR NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = paste_items.id))
                    AND NOT EXISTS (SELECT 1 FROM clipboard_downloads
                                    WHERE item_id = paste_items.id AND kept_offline = 1)",
             )?;
@@ -3877,7 +3878,8 @@ impl Storage {
                            AND NOT EXISTS (
                                SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
                            )
-                           AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
+                           AND ((p.is_otp != 0 AND p.received_bridge = 0 AND p.expires_at_ms <= ?2)
+                                OR NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id))
                            AND (
                                (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1 AND p.origin_device_id != ?4)
                                OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
@@ -3954,7 +3956,8 @@ impl Storage {
             params![undo_cutoff],
         )?;
 
-        // 3. Delete expired unpinned/untagged visible media & files
+        // 3. Expire unpinned records. Tags protect ordinary clipboard history from
+        //    retention, but a passive code still has its deliberate expiry.
         tx.execute(
             "DELETE FROM paste_fts WHERE item_id IN (
                 SELECT p.id FROM paste_items p
@@ -3962,7 +3965,8 @@ impl Storage {
                   AND NOT EXISTS (
                       SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1
                   )
-                  AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
+                  AND ((p.is_otp != 0 AND p.received_bridge = 0 AND p.expires_at_ms <= ?2)
+                       OR NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id))
                   AND (
                       (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1 AND p.origin_device_id != ?3)
                       OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
@@ -3980,7 +3984,8 @@ impl Storage {
                AND NOT EXISTS (
                    SELECT 1 FROM clipboard_downloads d WHERE d.item_id = paste_items.id AND d.kept_offline = 1
                )
-               AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
+               AND ((is_otp != 0 AND received_bridge = 0 AND expires_at_ms <= ?2)
+                    OR NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id))
                AND (
                    (primary_type IN (3, 4) AND updated_phys_ms < ?1 AND origin_device_id != ?3)
                    OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?2)
@@ -4338,11 +4343,15 @@ fn has_blob_owner(conn: &Connection, hash: &[u8; 32], local_device: Option<Devic
 }
 
 fn clear_clipboard_expiry(rec: &mut PasteRecord) -> bool {
-    let protect = rec.expires_at_ms.is_some() && (rec.is_pinned || !rec.tags.is_empty() || rec.otp_info.as_ref().is_some_and(|otp| {
-        otp.channel == unisync_protocol::OtpChannel::Clipboard && (
-            otp.confidence < 85 || !rec.plain_text_preview().is_some_and(|text| crate::otp::has_explicit_code_context(&text, &otp.code))
-        )
-    }));
+    let can_keep_tagged = rec.otp_info.as_ref()
+        .is_none_or(|otp| otp.channel == unisync_protocol::OtpChannel::Clipboard);
+    let has_uncertain_clipboard_code = rec.otp_info.as_ref().is_some_and(|otp| {
+        otp.channel == unisync_protocol::OtpChannel::Clipboard
+            && (otp.confidence < 85 || !rec.plain_text_preview()
+                .is_some_and(|text| crate::otp::has_explicit_code_context(&text, &otp.code)))
+    });
+    let protect = rec.expires_at_ms.is_some()
+        && (rec.is_pinned || (can_keep_tagged && !rec.tags.is_empty()) || has_uncertain_clipboard_code);
     if protect {
         let deadline = rec.expires_at_ms.take();
         if let Some(otp) = rec.otp_info.as_mut() {
@@ -5624,6 +5633,57 @@ mod tests {
         assert_eq!(pending[0].1.base.id, retained.id);
         assert!(matches!(storage.accept_replica(&stale, Some(origin)), Err(StorageError::ReplicaEvicted)));
         assert!(storage.get_item(expired.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn tagged_message_codes_expire_in_both_cleanup_paths() {
+        use unisync_protocol::{OtpChannel, OtpInfo};
+
+        let origin = DeviceId([1; 16]);
+        let expiry = 200;
+        for run_retention in [false, true] {
+            let storage = Storage::open_in_memory(&[9; 32]).unwrap();
+            let mut ids = Vec::new();
+            for (channel, code) in [
+                (OtpChannel::Sms, "482910"),
+                (OtpChannel::Email, "482911"),
+                (OtpChannel::Imap, "482912"),
+            ] {
+                let mut record = make_text_record(origin, code, 100, 0);
+                record.expires_at_ms = Some(expiry);
+                record.otp_info = Some(OtpInfo {
+                    code: code.into(),
+                    normalized_code: code.into(),
+                    service_name: None,
+                    domain_hint: None,
+                    channel,
+                    sender_label: None,
+                    confidence: 95,
+                    consumed_at_ms: None,
+                    badge_expires_at_ms: None,
+                });
+                storage.insert_scoped_paste(&record, &[], true, SharingScope::Local).unwrap();
+                assert!(storage.apply_mutation(&PasteMutation::SetTags {
+                    item_id: record.id,
+                    tags: vec!["tagged".into()],
+                    hlc: HlcTimestamp::new(150, 0, origin),
+                }, false).unwrap());
+                let stored = storage.get_item(record.id).unwrap().unwrap();
+                assert_eq!(stored.expires_at_ms, Some(expiry));
+                assert_eq!(stored.tags, ["tagged"]);
+                ids.push(record.id);
+            }
+            let expired = if run_retention {
+                storage.run_gc_with_expirations(expiry, 1_000, u64::MAX, Some(origin)).unwrap().expired
+            } else {
+                storage.purge_expired_items(expiry).unwrap()
+            };
+            assert_eq!(expired.len(), ids.len());
+            for id in ids {
+                assert!(expired.contains(&(id, true)));
+                assert!(storage.get_item(id).unwrap().is_none());
+            }
+        }
     }
 
     #[test]
