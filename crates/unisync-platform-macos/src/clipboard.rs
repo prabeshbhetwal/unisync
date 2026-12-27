@@ -789,16 +789,37 @@ async fn extract_hydrated_text_parts(
     Ok((plain, url, html, rtf))
 }
 
+static EXPLICIT_WRITE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static EXPLICIT_WRITE_COMMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn begin_explicit_write() -> u64 {
+    EXPLICIT_WRITE_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+async fn lock_explicit_write(
+    generation: u64,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, PlatformError> {
+    let guard = EXPLICIT_WRITE_COMMIT.lock().await;
+    if generation != EXPLICIT_WRITE_GENERATION.load(Ordering::Acquire) {
+        return Err(PlatformError::Pasteboard(
+            "A newer clipboard copy superseded this request".into(),
+        ));
+    }
+    Ok(guard)
+}
+
 /// Writes only the hydrated plain-text representation of `record` onto `NSPasteboard.general`,
 /// hydrating spilled (>64 KiB) text via `engine.load_representation_bytes(...)` when needed.
 pub async fn write_record_plain_text_to_pasteboard(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
 ) -> Result<i64, PlatformError> {
+    let generation = begin_explicit_write();
     let (plain, _, _, _) = extract_hydrated_text_parts(engine, record, true).await?;
     let plain = plain.ok_or_else(|| {
         PlatformError::InvalidArgument("No plain text is available".into())
     })?;
+    let _commit = lock_explicit_write(generation).await?;
     let cc = write_text_with_origin(&record.id.to_string(), Some(&plain), None, None)?;
     engine.note_clipboard_materialized(record, true);
     Ok(cc)
@@ -819,12 +840,14 @@ pub async fn write_record_to_pasteboard_with_staging(
     record: &PasteRecord,
     staging_root: PathBuf,
 ) -> Result<i64, PlatformError> {
+    let generation = begin_explicit_write();
     let origin_tag = record.id.to_string();
 
     let file_image = UniSyncEngine::large_image_file(record);
     let record = file_image.as_ref().unwrap_or(record);
     let change_count = match record.primary_type {
         PasteType::File => {
+            let _commit = lock_explicit_write(generation).await?;
             Ok(register_lazy_remote_files(engine, record, staging_root)?.change_count)
         }
         PasteType::Image => {
@@ -847,6 +870,7 @@ pub async fn write_record_to_pasteboard_with_staging(
 
             let origin_clone = origin_tag.clone();
             let mime_clone = img_rep.mime_type.clone();
+            let _commit = lock_explicit_write(generation).await?;
             tokio::task::spawn_blocking(move || {
                 write_image_with_origin(&origin_clone, &bytes, &mime_clone)
             })
@@ -857,6 +881,7 @@ pub async fn write_record_to_pasteboard_with_staging(
             let (plain, url, html, rtf) =
                 extract_hydrated_text_parts(engine, record, false).await?;
 
+            let _commit = lock_explicit_write(generation).await?;
             write_text_with_origin_and_url(
                 &origin_tag,
                 plain.as_deref(),
@@ -867,7 +892,9 @@ pub async fn write_record_to_pasteboard_with_staging(
         }
     }?;
 
-    engine.note_clipboard_materialized(record, false);
+    if record.primary_type != PasteType::File {
+        engine.note_clipboard_materialized(record, false);
+    }
     Ok(change_count)
 }
 
@@ -959,7 +986,6 @@ pub struct MacosClipboardService {
     shutdown_tx: watch::Sender<bool>,
     poller_task: Option<JoinHandle<()>>,
     remote_task: Option<JoinHandle<()>>,
-    _activity_guard: Option<BackgroundActivityGuard>,
     _wake_observer: Option<WakeObserverGuard>,
 }
 
@@ -1056,7 +1082,6 @@ impl MacosClipboardService {
         let shutdown_rx_remote = shutdown_tx.subscribe();
         let automatic_sync = Arc::new(AutomaticClipboardSync::new(engine.clone(), enabled));
         let privacy_policy = Arc::new(RwLock::new(engine.privacy_config()));
-        let activity_guard = BackgroundActivityGuard::begin("UniSync background clipboard sync");
         let wake_observer = WakeObserverGuard::register(&engine);
 
         let initial_change_count = if enabled { current_change_count() } else { -1 };
@@ -1105,7 +1130,6 @@ impl MacosClipboardService {
             shutdown_tx,
             poller_task: Some(poller_task),
             remote_task: Some(remote_task),
-            _activity_guard: Some(activity_guard),
             _wake_observer: Some(wake_observer),
         })
     }
@@ -1163,7 +1187,6 @@ impl MacosClipboardService {
             let _ = h.await;
         }
         self._wake_observer.take();
-        self._activity_guard.take();
     }
 }
 
@@ -1177,7 +1200,6 @@ impl Drop for MacosClipboardService {
             h.abort();
         }
         self._wake_observer.take();
-        self._activity_guard.take();
     }
 }
 
@@ -1190,12 +1212,14 @@ async fn run_pasteboard_poller(
 ) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut activity_guard = None;
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
         if automatic_sync.session().is_none() {
+            activity_guard.take();
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -1206,6 +1230,9 @@ async fn run_pasteboard_poller(
             }
             continue;
         }
+        activity_guard.get_or_insert_with(|| {
+            BackgroundActivityGuard::begin("UniSync background clipboard sync")
+        });
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -1467,7 +1494,16 @@ async fn dispatch_snapshot_to_engine(
             }
         },
         MacosCaptureSelection::Image => {
-            if let Some(img) = snapshot.image {
+            if let Some(mut img) = snapshot.image {
+                if img.mime_type == "image/tiff" {
+                    match tokio::task::spawn_blocking(move || compress_tiff_capture(img)).await {
+                        Ok(compressed) => img = compressed,
+                        Err(error) => {
+                            warn!(%error, "clipboard image preparation failed");
+                            return DispatchOutcome::Failed;
+                        }
+                    }
+                }
                 match engine
                     .capture_local_image(
                         img.bytes,
@@ -1509,6 +1545,26 @@ async fn dispatch_snapshot_to_engine(
         }
         MacosCaptureSelection::Empty => DispatchOutcome::Empty,
     }
+}
+
+fn compress_tiff_capture(mut captured: CapturedImage) -> CapturedImage {
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+
+    let mut reader = ImageReader::with_format(Cursor::new(&captured.bytes), ImageFormat::Tiff);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    if let Ok(image) = reader.decode() {
+        let mut png = Cursor::new(Vec::new());
+        if image.write_to(&mut png, ImageFormat::Png).is_ok()
+            && png.get_ref().len() < captured.bytes.len()
+        {
+            captured.bytes = png.into_inner();
+            captured.mime_type = "image/png".into();
+        }
+    }
+    captured
 }
 
 enum PreparedMacosRemoteWrite {
@@ -1998,7 +2054,9 @@ async fn run_remote_paste_applier(
 
                 match write_res {
                     Ok(change_count) => {
-                        prep_engine.note_clipboard_materialized(&record, false);
+                        if native_record.primary_type != PasteType::File {
+                            prep_engine.note_clipboard_materialized(&record, false);
+                        }
                         lock_unpoisoned(&prep_poller)
                             .record_remote_applied(change_count, record.updated_hlc);
                     }

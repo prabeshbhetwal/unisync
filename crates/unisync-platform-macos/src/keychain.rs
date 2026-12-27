@@ -2,7 +2,7 @@ use crate::ffi;
 use std::fs;
 use std::path::Path;
 use unisync_core::{CryptoError, DeviceIdentity, PlatformSecretVault, SecretVault, StoredSecrets};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const ERR_SEC_SUCCESS: i32 = 0;
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
@@ -117,7 +117,7 @@ impl KeychainSecretVault {
 
 impl SecretVault for KeychainSecretVault {
     fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
-        let (status, buf) = ffi::call_swift_buf(|out_ptr, out_len| unsafe {
+        let (status, mut buf) = ffi::call_swift_buf(|out_ptr, out_len| unsafe {
             ffi::unisync_macos_keychain_get(
                 self.service.as_ptr(),
                 self.service.len(),
@@ -130,11 +130,10 @@ impl SecretVault for KeychainSecretVault {
 
         match status {
             ERR_SEC_SUCCESS => {
-                let mut plain = buf.to_vec();
                 let res: Result<StoredSecrets, CryptoError> =
-                    ciborium::from_reader(plain.as_slice())
+                    ciborium::from_reader(buf.as_slice())
                         .map_err(|e| CryptoError::Serialization(e.to_string()));
-                plain.zeroize();
+                buf.zeroize();
                 Ok(Some(res?))
             }
             ERR_SEC_ITEM_NOT_FOUND => Ok(None),
@@ -145,8 +144,8 @@ impl SecretVault for KeychainSecretVault {
     }
 
     fn save_secrets(&self, secrets: &StoredSecrets) -> Result<(), CryptoError> {
-        let mut plain = Vec::new();
-        ciborium::into_writer(secrets, &mut plain)
+        let mut plain = Zeroizing::new(Vec::new());
+        ciborium::into_writer(secrets, &mut *plain)
             .map_err(|e| CryptoError::Serialization(e.to_string()))?;
 
         let status = unsafe {
@@ -159,7 +158,6 @@ impl SecretVault for KeychainSecretVault {
                 plain.len(),
             )
         };
-        plain.zeroize();
 
         if status == ERR_SEC_SUCCESS {
             Ok(())

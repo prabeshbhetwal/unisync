@@ -197,6 +197,13 @@ impl SwiftBuffer {
         self.as_slice().to_vec()
     }
 
+    pub(crate) fn zeroize(&mut self) {
+        if !self.ptr.is_null() && self.len != 0 {
+            use zeroize::Zeroize;
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }.zeroize();
+        }
+    }
+
     pub fn to_string_lossy(&self) -> String {
         String::from_utf8_lossy(self.as_slice()).into_owned()
     }

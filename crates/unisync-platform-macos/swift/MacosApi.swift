@@ -471,16 +471,24 @@ public func unisync_macos_pb_read_snapshot(
         let beforeCount = Int64(pb.changeCount)
         let types = collectAdvertisedTypes(pb)
         let (bundleId, appName) = resolveSourceApp(pb)
+        let maxPayloadBytes = 64 * 1024 * 1024
 
-        let plainTextData = decodePlainTextFallback(pb).map { Data($0.utf8) }
+        func bounded(_ data: Data?) -> Data? {
+            guard let data, !data.isEmpty, data.count <= maxPayloadBytes else { return nil }
+            return data
+        }
+
+        let plainTextData = decodePlainTextFallback(pb).flatMap { text in
+            text.utf8.count <= maxPayloadBytes ? Data(text.utf8) : nil
+        }
 
         let htmlData: Data? = {
             if let s = pb.string(forType: htmlPasteboardType) ?? pb.string(forType: .html), !s.isEmpty {
-                return Data(s.utf8)
+                return s.utf8.count <= maxPayloadBytes ? Data(s.utf8) : nil
             }
-            return pb.data(forType: htmlPasteboardType) ?? pb.data(forType: .html)
+            return bounded(pb.data(forType: htmlPasteboardType) ?? pb.data(forType: .html))
         }()
-        let rtfData: Data? = pb.data(forType: rtfPasteboardType) ?? pb.data(forType: .rtf)
+        let rtfData = bounded(pb.data(forType: rtfPasteboardType) ?? pb.data(forType: .rtf))
 
         // Deduplicated image UTIs in fidelity priority order (PNG -> JPEG -> TIFF -> BMP -> HEIC/HEIF/WebP/GIF).
         let imageCandidates: [NSPasteboard.PasteboardType] = [
@@ -495,10 +503,15 @@ public func unisync_macos_pb_read_snapshot(
             gifPasteboardType,
         ]
         var blobs: [Data] = []
-        for candidateType in imageCandidates {
-            if let candidate = pb.data(forType: candidateType), !candidate.isEmpty {
+        var remainingImageBytes = maxPayloadBytes
+        let advertised = Set(types)
+        for candidateType in imageCandidates where advertised.contains(candidateType.rawValue) {
+            if let candidate = bounded(pb.data(forType: candidateType)),
+               candidate.count <= remainingImageBytes {
                 blobs.append(candidate)
+                remainingImageBytes -= candidate.count
             }
+            if remainingImageBytes == 0 { break }
         }
 
         let filePaths = collectLocalFilePaths(pb)
@@ -1033,6 +1046,12 @@ public func unisync_macos_pb_write_lazy_files(
 
         LazyProviderRegistry.shared.insert(newProviders)
 
+        if expectedChangeCount >= 0 && Int64(pb.changeCount) != expectedChangeCount {
+            for provider in newProviders {
+                provider.releaseOnce()
+            }
+            return -2
+        }
         if expectedChangeCount >= 0 {
             _ = pb.prepareForNewContents(with: .currentHostOnly)
         } else {
@@ -1071,6 +1090,7 @@ public func unisync_macos_pb_write_file_urls(
             item.setString(value, forType: .fileURL)
             return item
         }
+        guard Int64(pb.changeCount) == expectedChangeCount else { return -2 }
         _ = pb.prepareForNewContents(with: .currentHostOnly)
         return pb.writeObjects(items) ? Int64(pb.changeCount) : -1
     }
@@ -2807,14 +2827,24 @@ public func unisync_macos_simulate_paste_cmd_v() -> Int32 {
     }
 
     let selfPID = ProcessInfo.processInfo.processIdentifier
-    let isSelfFrontmost: Bool = runOnMainIfAppRunning {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID
+    guard let targetPID = PreviousAppTracker.shared.getPID(), targetPID != selfPID else {
+        return 2
     }
-    if isSelfFrontmost {
-        if unisync_macos_deactivate_and_activate_previous() == 0 {
-            usleep(35_000)
+    func frontmostPID() -> pid_t? {
+        runOnMainIfAppRunning { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    }
+    if frontmostPID() == selfPID {
+        guard unisync_macos_deactivate_and_activate_previous() == 0 else { return 2 }
+        // AppKit must get a chance to activate the target. Main-thread callers
+        // can only proceed if activation has already taken effect.
+        if !Thread.isMainThread {
+            for _ in 0..<12 {
+                if frontmostPID() == targetPID { break }
+                usleep(15_000)
+            }
         }
     }
+    guard frontmostPID() == targetPID else { return 2 }
 
     guard let source = CGEventSource(stateID: .combinedSessionState) else {
         return -1
@@ -2828,6 +2858,7 @@ public func unisync_macos_simulate_paste_cmd_v() -> Int32 {
     keyDown.flags = .maskCommand
     keyUp.flags = .maskCommand
 
+    guard frontmostPID() == targetPID else { return 2 }
     keyDown.post(tap: .cghidEventTap)
     keyUp.post(tap: .cghidEventTap)
     return 0
@@ -2846,10 +2877,7 @@ private final class BackgroundActivityRegistry: @unchecked Sendable {
     func begin(reason: String) -> UInt64 {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveReason = trimmed.isEmpty ? Self.defaultReason : String(trimmed.prefix(512))
-        let options: ProcessInfo.ActivityOptions = [
-            .userInitiatedAllowingIdleSystemSleep,
-            .latencyCritical,
-        ]
+        let options: ProcessInfo.ActivityOptions = [.userInitiatedAllowingIdleSystemSleep]
         let token = ProcessInfo.processInfo.beginActivity(
             options: options,
             reason: effectiveReason
@@ -2973,15 +3001,17 @@ public func unisync_macos_keychain_set(
           var data = dataFromBytes(dataPtr, dataLen) else {
         return errSecParam
     }
-    defer { zeroizeData(&data) }
-
-    let addQuery: [String: Any] = [
+    var addQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
         kSecAttrAccount as String: account,
         kSecValueData as String: data,
         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
     ]
+    defer {
+        addQuery.removeValue(forKey: kSecValueData as String)
+        zeroizeData(&data)
+    }
 
     let status = SecItemAdd(addQuery as CFDictionary, nil)
     if status == errSecDuplicateItem {
@@ -2990,10 +3020,11 @@ public func unisync_macos_keychain_set(
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let updateAttrs: [String: Any] = [
+        var updateAttrs: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
+        defer { updateAttrs.removeValue(forKey: kSecValueData as String) }
         return SecItemUpdate(searchQuery as CFDictionary, updateAttrs as CFDictionary)
     }
     return status
@@ -3029,6 +3060,7 @@ public func unisync_macos_keychain_get(
     guard var data = item as? Data else {
         return errSecInternalError
     }
+    item = nil
     defer { zeroizeData(&data) }
     return allocateCBytes(from: data, outPtr: outPtr, outLen: outLen) ? errSecSuccess : errSecAllocate
 }

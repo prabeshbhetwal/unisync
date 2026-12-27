@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
@@ -297,6 +297,7 @@ struct QueuedWrite {
     plain_text_only: bool,
     prepared: PreparedClipboardWrite,
     passive_remote: Option<PassiveRemoteGuard>,
+    explicit_generation: Option<u64>,
     completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
 }
 
@@ -330,6 +331,7 @@ struct SharedHookState {
     hwnd: AtomicIsize,
     runtime: Handle,
     write_queue: Mutex<VecDeque<QueuedWrite>>,
+    explicit_generation: AtomicU64,
     delayed_offer: Mutex<Option<Arc<DelayedFileOffer>>>,
     revision_tracker: Mutex<WindowsRevisionTracker>,
     remote_revision: Mutex<WindowsRemoteRevisionState>,
@@ -536,6 +538,7 @@ impl WindowsClipboardService {
             hwnd: AtomicIsize::new(0),
             runtime: runtime.clone(),
             write_queue: Mutex::new(VecDeque::new()),
+            explicit_generation: AtomicU64::new(0),
             delayed_offer: Mutex::new(None),
             revision_tracker: Mutex::new(WindowsRevisionTracker::new(
                 initial_seq,
@@ -701,6 +704,7 @@ impl WindowsClipboardService {
                                                 baseline_seq,
                                                 session,
                                             }),
+                                            explicit_generation: None,
                                             completion: None,
                                         },
                                     );
@@ -808,6 +812,7 @@ impl WindowsClipboardService {
         completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
     ) {
         let shared = self.shared.clone();
+        let explicit_generation = shared.explicit_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.shared.runtime.spawn(async move {
             if shared.stop_flag.load(Ordering::Relaxed) {
                 if let Some(tx) = completion {
@@ -841,6 +846,7 @@ impl WindowsClipboardService {
                         plain_text_only,
                         prepared,
                         passive_remote: None,
+                        explicit_generation: Some(explicit_generation),
                         completion,
                     });
                     post_write_message(target_hwnd, &shared);
@@ -2031,14 +2037,26 @@ fn resolve_owner_app_name(owner: HWND) -> Option<String> {
 // -----------------------------------------------------------------------------
 
 fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
-    while let Some(req) = lock_unpoisoned(&state.write_queue).pop_front() {
+    loop {
+        let Some(req) = lock_unpoisoned(&state.write_queue).pop_front() else {
+            break;
+        };
         let QueuedWrite {
             record,
             plain_text_only,
             prepared,
             passive_remote,
+            explicit_generation,
             completion,
         } = req;
+        if explicit_generation.is_some_and(|generation| {
+            generation != state.explicit_generation.load(Ordering::Acquire)
+        }) {
+            if let Some(tx) = completion {
+                let _ = tx.send(Err(PlatformError::Other("A newer clipboard copy superseded this request".into())));
+            }
+            continue;
+        }
         let res = apply_prepared_write_now(
             hwnd,
             state,
@@ -2268,6 +2286,7 @@ fn write_to_open_clipboard(
         write_ephemeral_otp_markers(fmts)?;
     }
 
+    let delayed = matches!(prepared, PreparedClipboardWrite::DelayedFile(_));
     match prepared {
         PreparedClipboardWrite::DelayedFile(offer) => {
             *lock_unpoisoned(&state.delayed_offer) = Some(Arc::from(offer));
@@ -2352,15 +2371,13 @@ fn write_to_open_clipboard(
     if is_passive_remote {
         lock_unpoisoned(&state.remote_revision).note_remote_applied(record.updated_hlc);
     }
-    state
-        .engine
-        .note_clipboard_materialized(record, plain_text_only);
+    if !delayed {
+        state.engine.note_clipboard_materialized(record, plain_text_only);
+    }
     Ok(())
 }
 
-/// Triggered lazily by Windows (`WM_RENDERFORMAT` for `CF_HDROP`) ONLY when the user presses Ctrl+V!
-/// Streams the file directly to disk in constant RAM via `stage_file_bundle`, bounded by a strict
-/// timeout so slow/offline peers can never freeze Explorer or lock the OS clipboard indefinitely.
+/// Publishes completed files while the hidden window still owns the clipboard.
 fn publish_ready_delayed_files(hwnd: HWND, state: &Arc<SharedHookState>) {
     let offer = lock_unpoisoned(&state.delayed_offer).clone();
     if state.stop_flag.load(Ordering::Acquire)
@@ -2529,6 +2546,7 @@ mod tests {
             engine,
             runtime: Handle::current(),
             write_queue: Mutex::new(VecDeque::new()),
+            explicit_generation: AtomicU64::new(0),
             delayed_offer: Mutex::new(None),
             revision_tracker: Mutex::new(WindowsRevisionTracker::new(
                 1,
@@ -3170,15 +3188,26 @@ mod tests {
         // Still zero bytes pulled prior to reading CF_HDROP!
         assert!(!receiver.blob_store().has_blob(&file_hash));
 
-        // Simulate target app pressing Ctrl+V -> GetClipboardData(CF_HDROP) invokes WM_RENDERFORMAT
-        let rendered_paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
-            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(1000))?;
-            let _guard = ClipboardCloseGuard;
-            Ok(read_hdrop_files())
+        // The first data request triggers staging and releases the clipboard promptly.
+        // Once staging finishes, subsequent paste requests see the hydrated file list.
+        let rendered_paths = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
+                    open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(200))?;
+                    let _guard = ClipboardCloseGuard;
+                    Ok(read_hdrop_files())
+                })
+                .await
+                .unwrap()
+                .expect("clipboard remains available during delayed staging");
+                if !paths.is_empty() {
+                    break paths;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         })
         .await
-        .unwrap()
-        .expect("reading delayed CF_HDROP should succeed via WM_RENDERFORMAT");
+        .expect("staged file list should become available");
         assert_eq!(rendered_paths.len(), 1);
         assert_eq!(std::fs::read(&rendered_paths[0]).unwrap(), readme_bytes);
 
@@ -4000,6 +4029,7 @@ mod tests {
             plain_text_only: true,
             prepared: PreparedClipboardWrite::Text(prepared),
             passive_remote: None,
+            explicit_generation: None,
             completion: Some(done_tx),
         });
         unsafe {

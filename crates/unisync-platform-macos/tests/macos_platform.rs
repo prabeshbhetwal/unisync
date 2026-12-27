@@ -398,11 +398,16 @@ fn keychain_migrate_from_file_moves_secrets_and_erases_legacy_file() {
         .migrate_from_file(&legacy_path)
         .expect("second migration"));
 
-    // If a stale file reappears while Keychain already holds secrets, it is scrubbed without clobbering Keychain
-    std::fs::write(&legacy_path, b"stale-bytes").unwrap();
-    assert!(!vault
-        .migrate_from_file(&legacy_path)
-        .expect("scrub stale legacy file"));
+    // A different valid identity must survive a subsequent migration attempt.
+    let different = DeviceIdentity::generate();
+    let mut different_bytes = Vec::new();
+    ciborium::into_writer(different.secrets(), &mut different_bytes).unwrap();
+    std::fs::write(&legacy_path, &different_bytes).unwrap();
+    assert!(vault.migrate_from_file(&legacy_path).is_err());
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), different_bytes);
+
+    std::fs::write(&legacy_path, &raw).unwrap();
+    assert!(!vault.migrate_from_file(&legacy_path).expect("remove verified duplicate"));
     assert!(!legacy_path.exists());
 
     vault.delete_secrets().expect("cleanup keychain");

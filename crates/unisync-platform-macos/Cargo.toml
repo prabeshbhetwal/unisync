@@ -10,6 +10,7 @@ description = "Native macOS platform bridge for UniSync (NSPasteboard, lazy file
 unisync-protocol = { path = "../unisync-protocol" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 unisync-core = { path = "../unisync-core" }
 unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 tokio = { version = "1.43", features = ["full"] }
