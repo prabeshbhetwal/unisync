@@ -1,5 +1,6 @@
 //! Direct personal-session RPC. No offline queue, replica, relay, or Team handler.
 use super::*;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 const REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const REMOTE_GRANT_LIFETIME_MS: u64 = 90 * 24 * 60 * 60 * 1000;
