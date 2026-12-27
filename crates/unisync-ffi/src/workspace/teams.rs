@@ -781,13 +781,22 @@ mod tests {
         assert_eq!(state["lastJoinedRequest"], json!({
             "requestId":pending.request_id, "teamId":team.team_circle_id.to_hex()
         }));
+        // The restarted device calls the host again by itself. Leaving over that
+        // connection returns once the host has recorded it.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !peer.list_team_circles().unwrap()[0].members.iter()
+                .flat_map(|m| &m.devices)
+                .any(|d| d.device_id == host.device_id() && d.online)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
         peer.leave_team_circle(team.team_circle_id, false).await.unwrap();
         let state = handle(peer.clone(), "state", json!({})).await.unwrap();
         assert!(state["lastJoinedRequest"].is_null());
         let tid = team.team_circle_id;
-        if host.team_circles_registry().read().unwrap().get(&tid).unwrap().is_active_device(&peer.device_id()) {
-            host.revoke_team_member(tid, peer.user_identity().user_id, Some(peer.device_id()), None).await.unwrap();
-        }
+        // Somebody who left may return with a new code. A removal needs the host.
+        assert!(!host.team_circles_registry().read().unwrap().get(&tid).unwrap().is_active_device(&peer.device_id()));
         let (code, _) = host.rotate_team_join_credentials(tid, 3600).unwrap();
         peer.join_team_circle_room_code(tid, host.local_quic_addr(), &code).await.unwrap();
         peer.shutdown();
