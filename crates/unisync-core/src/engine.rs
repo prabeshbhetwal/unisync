@@ -14,7 +14,7 @@ pub use nearby_pairing::{NearbyPairingPrompt, PairingRoute};
 pub use spaces::*;
 pub use team::*;
 pub use team_mdns::{build_team_mdns_records, DiscoveredTeamRoom, TeamMdnsRecordSpec};
-use nearby_pairing::{JoinDecision, NearbyPairing, PairingSource};
+use nearby_pairing::{JoinApproval, NearbyPairing, PairingSource};
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
@@ -1440,12 +1440,17 @@ impl UniSyncEngine {
             }
         };
 
-        *self.pending_pairing.lock().expect("pairing lock") = Some(PendingAcceptorSecret {
-            ask_first,
-            mode,
-            secret_bytes,
-            expires_at_ms,
-        });
+        {
+            // Under the sessions lock, so no request can keep the replaced code meanwhile.
+            let _table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            *self.pending_pairing.lock().expect("pairing lock") = Some(PendingAcceptorSecret {
+                ask_first,
+                mode,
+                secret_bytes,
+                expires_at_ms,
+            });
+            self.nearby_pairing.forget_join_codes();
+        }
 
         Ok(ActivePairingOffer {
             mode,
@@ -5143,31 +5148,16 @@ impl UniSyncEngine {
             self.save_pairing_failures(&guard);
             checked
         };
-        let mut approved_circle = None;
+        let mut approval = None;
         let refusal = match checked {
             Ok(ProofCheck::Verified { profile, mode }) if !self.is_pre_approved(&session_id) => {
-                let (decision, circle) = tokio::select! {
+                let (decision, join) = tokio::select! {
                     decision = self.approve_join(session_id, mode, &profile) => decision,
                     // The joining device may come back on another route with the same session.
                     () = closed => return,
                 };
-                match decision {
-                    JoinDecision::Approved => {
-                        approved_circle = Some(circle);
-                        None
-                    }
-                    JoinDecision::Denied => Some("The other device declined to pair."),
-                    JoinDecision::Expired => {
-                        Some("Nobody approved pairing on the other device in time. Try again.")
-                    }
-                    JoinDecision::NotYet => Some(
-                        "Nobody has approved this device yet. Approve it on the other device, \
-                         then join again here with the same code.",
-                    ),
-                    JoinDecision::Busy => {
-                        Some("The other device is already handling a pairing request. Try again.")
-                    }
-                }
+                approval = Some(join);
+                decision.refusal()
             }
             Ok(_) => None,
             Err(error) => {
@@ -5180,7 +5170,7 @@ impl UniSyncEngine {
             send_pairing_cancel(&mut send, session_id, reason.into()).await;
             return;
         }
-        self.commit_pairing(&mut send, &proof, approved_circle.as_deref())
+        self.commit_pairing(&mut send, &proof, approval.as_ref())
             .await;
     }
 
@@ -5246,13 +5236,17 @@ impl UniSyncEngine {
         if let Some(replayed) = table.lookup_intent(now, intent) {
             return replayed.map_err(|e| public_pairing_reason(&e));
         }
-        // A device that was told to join again may use its code once more, whatever code is on
-        // display now. That takes nothing from the single attempt of the displayed code.
+        // A device that was told to join again may use its code once more, until a new one is
+        // shown. That takes nothing from the single attempt of the displayed code, but a failure
+        // counts like any other. The connection must belong to the device named in the request.
         let circle = membership_tag(self.circle.read().expect("circle lock").as_ref());
         let mut own_attempt = PairingGuard::with_failures(guard.failures());
-        let earlier = self
-            .nearby_pairing
-            .take_join_code(peer_id, intent.mode, &circle)
+        let earlier = (peer_id == intent.initiator_device_id)
+            .then(|| {
+                self.nearby_pairing
+                    .take_join_code(intent.session_id, peer_id, intent.mode, &circle)
+            })
+            .flatten()
             .map(|secret| (intent.mode, secret, now.saturating_add(60_000), true));
         let attempt = if earlier.is_some() {
             &mut own_attempt
@@ -5265,21 +5259,24 @@ impl UniSyncEngine {
         if now > expires_at_ms {
             return Err("The pairing code expired. Show a new code on the other device.".into());
         }
-        let offer = table
-            .handle_intent(
-                now,
-                &self.identity,
-                self.local_profile(),
-                mode,
-                &secret,
-                expires_at_ms,
-                attempt,
-                intent,
-            )
-            .map_err(|e| {
-                debug!("pairing intent refused: {e}");
-                public_pairing_reason(&e)
-            })?;
+        let offer = table.handle_intent(
+            now,
+            &self.identity,
+            self.local_profile(),
+            mode,
+            &secret,
+            expires_at_ms,
+            attempt,
+            intent,
+        );
+        for _ in guard.failures()..own_attempt.failures() {
+            guard.record_failure();
+        }
+        self.save_pairing_failures(&guard);
+        let offer = offer.map_err(|e| {
+            debug!("pairing intent refused: {e}");
+            public_pairing_reason(&e)
+        })?;
         if ask_first {
             self.nearby_pairing
                 .remember_join_code(intent.session_id, mode, secret);
@@ -5295,12 +5292,12 @@ impl UniSyncEngine {
     }
 
     /// Signs the joining device into the circle (once per session) and sends it the result.
-    /// `approved_circle` is the Circle this device's user was looking at when they approved.
+    /// `approval` is this device's user's answer, unless the code was shown for unattended use.
     async fn commit_pairing(
         self: &Arc<Self>,
         send: &mut PeerSendStream,
         proof: &PairingProof,
-        approved_circle: Option<&str>,
+        approval: Option<&JoinApproval>,
     ) {
         let session_id = proof.session_id;
         let outcome = {
@@ -5315,12 +5312,9 @@ impl UniSyncEngine {
                 if current.key_status() == KeyStatus::Stale {
                     return Err(PairingError::Rejected(STALE_CIRCLE_KEY.into()));
                 }
-                if approved_circle.is_some_and(|circle| circle != current.membership_tag()) {
-                    return Err(PairingError::Rejected(
-                        "The Circle on the other device changed during pairing. Show a new code \
-                         there and try again."
-                            .into(),
-                    ));
+                let decision = approval.map(|join| join.for_commit(&current.membership_tag()));
+                if let Some(reason) = decision.and_then(|decision| decision.refusal()) {
+                    return Err(PairingError::Rejected(reason.into()));
                 }
                 let mut next = current.clone();
                 self.connectivity
@@ -5337,6 +5331,7 @@ impl UniSyncEngine {
                         ))
                     })?;
                 *circle_guard = Some(next.clone());
+                self.nearby_pairing.use_joins(profile.device_id);
                 Ok(next)
             });
             self.save_pairing_failures(&pguard);
@@ -5355,8 +5350,7 @@ impl UniSyncEngine {
 
         match outcome {
             Ok((o, info)) => {
-                if let Some(joined) = &o.newly_joined {
-                    self.nearby_pairing.forget_joins(joined.device_id);
+                if o.newly_joined.is_some() {
                     *self.pending_pairing.lock().expect("pairing lock") = None;
                 }
                 let _ = send
