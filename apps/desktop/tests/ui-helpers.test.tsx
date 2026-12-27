@@ -102,6 +102,13 @@ test("when the selected clip goes, its neighbour is selected instead of the newe
   expect(pick("c", ["new", "a", "b"], ["a", "b", "c"])).toBe("b");
   expect(pick("b", ["x", "y"], [])).toBe("x");
   expect(pick("b", [], ["a", "b"])).toBeNull();
+  // An expired code is never picked in place of another clip.
+  const beside = (activeId: string | null, ids: string[]) =>
+    resolveActiveId({ activeId, ids, previousIds: ["a", "b", "old-code", "c"], expiredIds: new Set(["old-code"]) });
+  expect(beside(null, ["old-code", "c"])).toBe("c");
+  expect(beside("b", ["a", "old-code", "c"])).toBe("c");
+  expect(beside("old-code", ["old-code", "c"])).toBe("old-code");
+  expect(beside(null, ["old-code"])).toBeNull();
 });
 
 test("other devices never include this one", () => {

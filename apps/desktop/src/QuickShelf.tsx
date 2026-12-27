@@ -595,8 +595,10 @@ function VisibleQuickShelf({
     [activeTab, visibleTeamItems, visiblePersonalCards],
   );
   const { chosenId: focusedId, choose: setFocusedId, noteFocus } = useListChoice(
-    cardIds, JSON.stringify([query, activeTab, typeFilter, sessionNonce]), sessionNonce,
+    cardIds, JSON.stringify([query, activeTab, typeFilter, effectiveSpace, sessionNonce]), sessionNonce,
   );
+  // Tab reaches the first card while nothing is chosen.
+  const tabStopId = focusedId ?? cardIds[0];
 
   // Cross-tab multi-select stats & live Shield exclusion check (CD-06 / CD-19)
   const selectionMeta = useMemo(() => {
@@ -1786,10 +1788,8 @@ function VisibleQuickShelf({
         if (activeTab === "team") {
           if (visibleTeamItems.length === 0) return;
           e.preventDefault();
-          const idx = Math.max(
-            0,
-            visibleTeamItems.findIndex((t) => t.item.team_item_id === focusedId),
-          );
+          // -1 while nothing is chosen, so the first step takes the first item.
+          const idx = visibleTeamItems.findIndex((t) => t.item.team_item_id === focusedId);
           const delta = step;
           const nextIdx = Math.max(0, Math.min(visibleTeamItems.length - 1, idx + delta));
           const nextTeam = visibleTeamItems[nextIdx];
@@ -1801,7 +1801,7 @@ function VisibleQuickShelf({
         }
         if (visiblePersonalCards.length === 0) return;
         e.preventDefault();
-        const idx = Math.max(0, visiblePersonalCards.findIndex((c) => c.id === focusedId));
+        const idx = visiblePersonalCards.findIndex((c) => c.id === focusedId);
         const delta = step;
         const nextIdx = Math.max(0, Math.min(visiblePersonalCards.length - 1, idx + delta));
         const nextCard = visiblePersonalCards[nextIdx];
@@ -2755,7 +2755,7 @@ function VisibleQuickShelf({
                       if (node) teamCardRefs.current.set(item.team_item_id, node);
                       else teamCardRefs.current.delete(item.team_item_id);
                     }}
-                    tabIndex={focusedId === item.team_item_id ? 0 : -1}
+                    tabIndex={tabStopId === item.team_item_id ? 0 : -1}
                     className={`qs-card${focusedId === item.team_item_id ? " focused" : ""}${
                       isCtxTarget ? " ctx-target" : ""
                     }`}
@@ -2922,7 +2922,7 @@ function VisibleQuickShelf({
                     if (node) cardRefs.current.set(item.id, node);
                     else cardRefs.current.delete(item.id);
                   }}
-                  tabIndex={focusedId === item.id ? 0 : -1}
+                  tabIndex={tabStopId === item.id ? 0 : -1}
                   className={`qs-card${focusedId === item.id ? " focused" : ""}${
                     isSelected ? " selected" : ""
                   }${isCtxTarget ? " ctx-target" : ""}`}

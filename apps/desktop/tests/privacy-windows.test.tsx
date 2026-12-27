@@ -589,6 +589,33 @@ test("Enter straight after typing in the main window never copies a clip from th
   }
 });
 
+test("the main window copies a code only through the check for expired codes", async () => {
+  const previous = replies.search_items_page;
+  const code = { ...clip, id: "code", preview_text: "Your code is 482913", expires_at_ms: Date.now() + 60_000,
+    otp_info: { code: "482913", normalized_code: "482913", service_name: "GitHub", channel: "sms", confidence: 1 } };
+  replies.search_items_page = { items: [code], next_cursor: null, has_more: false, total_count: 1 };
+  rejected = { copy_otp_item: "Verification code is no longer available" };
+  try {
+    await mount(<App />);
+    const search = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
+    search.focus();
+    const enter = (shiftKey = false) => act(async () => {
+      search.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }) as unknown as Event);
+      await Bun.sleep(5);
+    });
+    await enter();
+    expect(callsWithArgs.filter(call => call.command === "copy_otp_item").map(call => call.args)).toEqual([{ itemId: "code" }]);
+    expect(document.body.textContent).toContain("Couldn't copy verification code");
+    expect(document.body.textContent).not.toContain("Verification code copied");
+    await enter(true);
+    expect(calls.filter(call => call === "copy_otp_item")).toHaveLength(2);
+    expect(calls).not.toContain("paste_item");
+  } finally {
+    replies.search_items_page = previous;
+    rejected = {};
+  }
+});
+
 test("holding Enter or Delete acts once and never reaches the next clip", async () => {
   const previous = replies.search_items_page;
   replies.search_items_page = { items: [clip, { ...clip, id: "next" }, { ...clip, id: "third" }], next_cursor: null, has_more: false, total_count: 3 };
@@ -1202,6 +1229,39 @@ for (const mode of ["shelf", "stack"] as const) {
     } finally {
       replies.list_items = [clip];
       replies.search_items = [clip];
+      delete replies.paste_item;
+    }
+  });
+
+  test(`${mode}: the chosen clip keeps its place in view, and Enter does nothing once it is gone`, async () => {
+    const many = Array.from({ length: 8 }, (_, i) => ({ ...clip, id: `c${i}`, preview_text: `clip ${i}`, updated_ms: 1000 - i }));
+    const arrive = (list: unknown[]) => act(async () => {
+      replies.list_items = list;
+      await emit("unisync://changed");
+      await Bun.sleep(150);
+    });
+    replies.list_items = many;
+    replies.paste_item = clip;
+    try {
+      await openOverlay(mode);
+      for (let i = 0; i < 7; i++) await press("ArrowDown");
+      // Newer clips push the chosen one past the last row.
+      const added = [1, 2, 3].map(i => ({ ...clip, id: `n${i}`, preview_text: `new ${i}`, updated_ms: 2000 + i }));
+      await arrive([...added, ...many]);
+      expect(document.body.textContent).toContain("new 3");
+      expect(document.body.textContent).toContain("clip 7");
+      await press("Enter");
+      expect(pasted()).toEqual(["c7"]);
+      await arrive([...added, ...many.slice(0, 7)]);
+      expect(document.body.textContent).not.toContain("clip 7");
+      await press("Enter");
+      expect(pasted()).toEqual(["c7"]);
+      // Choosing again starts at the first row.
+      await press("ArrowDown");
+      await press("Enter");
+      expect(pasted()).toEqual(["c7", "n3"]);
+    } finally {
+      replies.list_items = [clip];
       delete replies.paste_item;
     }
   });

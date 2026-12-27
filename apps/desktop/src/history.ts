@@ -778,12 +778,15 @@ export function resolveActiveId(params: {
   ids: readonly string[];
   /** Row order while the active clip was last shown, or empty after a new search or filter. */
   previousIds: readonly string[];
+  /** Codes that have expired. They stay selected if they were, but are never picked instead. */
+  expiredIds?: ReadonlySet<string>;
 }): string | null {
-  const { activeId, ids, previousIds } = params;
+  const { activeId, previousIds, expiredIds } = params;
+  if (activeId !== null && params.ids.includes(activeId)) return activeId;
+  const ids = expiredIds?.size ? params.ids.filter(id => !expiredIds.has(id)) : params.ids;
   if (!ids.length) return null;
   if (activeId === null) return ids[0];
   const present = new Set(ids);
-  if (present.has(activeId)) return activeId;
   const index = previousIds.indexOf(activeId);
   if (index >= 0) {
     const neighbour = previousIds.slice(index + 1).find(id => present.has(id)) ??
@@ -1292,6 +1295,7 @@ export function useHistory({
       activeId: active,
       ids: items.map(item => item.id),
       previousIds: shownOrder.current.scopeKey === scopeKey ? shownOrder.current.ids : [],
+      expiredIds: new Set(items.filter(item => item.otp_info && item.expires_at_ms && item.expires_at_ms <= Date.now()).map(item => item.id)),
     }),
     [items, active, scopeKey],
   );
@@ -1399,6 +1403,16 @@ export function useHistory({
     if (copying.current) return;
     copying.current = true;
     try {
+      if (item.otp_info) {
+        // These check that the code can still be used. The list may show it a little longer.
+        if (auto && nativeClipboard) await api.pasteOtpItem(item.id);
+        else {
+          await api.copyOtpItem(item.id);
+          notify("Verification code copied", "It isn't saved in your history");
+        }
+        refresh();
+        return;
+      }
       const scope = controller.generation;
       const promoted = await api.pasteItem(item.id, plain, auto && nativeClipboard, true);
       if (promoted && scope === controller.generation) {
@@ -1409,7 +1423,9 @@ export function useHistory({
       refresh();
       if (!auto || !nativeClipboard) notify(plain ? "Copied plain text" : "Copied to clipboard");
     } catch (error) {
-      notify(auto ? "Couldn't paste clip" : "Couldn't copy clip", String(error));
+      const what = item.otp_info ? "verification code" : "clip";
+      notify(auto ? `Couldn't paste ${what}` : `Couldn't copy ${what}`, String(error));
+      if (item.otp_info) refresh();
     } finally {
       copying.current = false;
     }
@@ -1427,6 +1443,8 @@ export function useHistory({
               return;
             }
             await api.copyValue(filtered.map(item => item.preview_text).join("\n"));
+          } else if (filtered[0].otp_info) {
+            await api.copyOtpItem(filtered[0].id);
           } else {
             await api.pasteItem(filtered[0].id, false, false, false);
           }

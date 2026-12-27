@@ -104,6 +104,7 @@ function inferAppSpace(
   return fallbackScope === "work" ? "work" : "personal";
 }
 
+const MAX_ROWS = 8;
 /** Most text a row or Peek reads. Clips can be megabytes long. */
 const PREVIEW_CHARS = 4000;
 
@@ -374,8 +375,8 @@ function VisibleCopiedStack({
     ).length;
   }, [spacesEnabled, workSafe, effectiveSpace, personalPool, nowMs]);
 
-  // Filtered 8 rows with active unexpired 2FA auto-pinned to Slot 1 (CD-14)
-  const visibleRows = useMemo(() => {
+  // Every match, with an active unexpired 2FA code first (CD-14)
+  const matches = useMemo(() => {
     let list = personalPool;
     if (spacesEnabled) {
       list = list.filter((it) => resolveClipSpace(it) === effectiveSpace);
@@ -398,15 +399,21 @@ function VisibleCopiedStack({
       const [otp] = sorted.splice(otpIdx, 1);
       sorted.unshift(otp);
     }
-    return sorted.slice(0, 8);
+    return sorted;
   }, [personalPool, spacesEnabled, effectiveSpace, activeCycleOpt.id, query, nowMs]);
 
-  const rowIds = useMemo(() => visibleRows.map((row) => row.id), [visibleRows]);
+  const matchIds = useMemo(() => matches.map((match) => match.id), [matches]);
   const { chosenId: focusedId, choose: setFocusedId, noteFocus } = useListChoice(
-    rowIds, JSON.stringify([query, activeDeviceId, effectiveSpace, sessionNonce]), sessionNonce,
+    matchIds, JSON.stringify([query, activeDeviceId, effectiveSpace, sessionNonce]), sessionNonce,
   );
-  const safeFocusIdx = Math.max(0, visibleRows.findIndex((row) => row.id === focusedId));
-  const focusedItem = visibleRows[safeFocusIdx] ?? null;
+  // The chosen clip keeps a row when newer clips push it past the last one.
+  const visibleRows = useMemo(() => {
+    const idx = matches.findIndex((match) => match.id === focusedId);
+    return idx < MAX_ROWS ? matches.slice(0, MAX_ROWS) : [...matches.slice(0, MAX_ROWS - 1), matches[idx]];
+  }, [matches, focusedId]);
+  // -1 when the chosen clip is gone. Nothing is chosen then, and the arrows start again.
+  const focusedIdx = visibleRows.findIndex((row) => row.id === focusedId);
+  const focusedItem = visibleRows[focusedIdx] ?? null;
 
   // Execute paste + auto-revert Cross-Space Peek (CD-18)
   const triggerPaste = useCallback(
@@ -1111,18 +1118,18 @@ function VisibleCopiedStack({
       if (e.key === "ArrowDown") {
         e.preventDefault();
         if (visibleRows.length > 0) {
-          focusRowByIndex((safeFocusIdx + 1) % visibleRows.length);
+          focusRowByIndex((focusedIdx + 1) % visibleRows.length);
         }
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
         if (visibleRows.length > 0) {
-          if (!inInput && safeFocusIdx === 0 && searchInputRef.current) {
+          if (!inInput && focusedIdx === 0 && searchInputRef.current) {
             searchInputRef.current.focus();
             return;
           }
-          focusRowByIndex((safeFocusIdx - 1 + visibleRows.length) % visibleRows.length);
+          focusRowByIndex((Math.max(focusedIdx, 0) - 1 + visibleRows.length) % visibleRows.length);
         }
         return;
       }
@@ -1191,7 +1198,7 @@ function VisibleCopiedStack({
     pasteStack.armed,
     pasteStack.items.length,
     focusedItem,
-    safeFocusIdx,
+    focusedIdx,
     visibleRows,
     bareDigitsFastPaste,
     privacyVeil,
@@ -1742,7 +1749,7 @@ function VisibleCopiedStack({
                   pasteStack.mode === "fifo" ? qIdx + 1 : pasteStack.items.length - qIdx;
                 const isNext = inQueue && qPos === 1;
                 const { title, sub, subColor, otpProgress } = renderRowTitleAndSub(item);
-                const isFocused = idx === safeFocusIdx;
+                const isFocused = idx === focusedIdx;
                 const isCtxTarget = resolvedClipMenu?.anchorItemId === item.id;
 
                 return (
@@ -1753,7 +1760,7 @@ function VisibleCopiedStack({
                       if (node) rowRefs.current.set(item.id, node);
                       else rowRefs.current.delete(item.id);
                     }}
-                    tabIndex={isFocused ? 0 : -1}
+                    tabIndex={isFocused || (focusedIdx < 0 && idx === 0) ? 0 : -1}
                     className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}${isCtxTarget ? " ctx-target" : ""}`}
                     role="option"
                     aria-selected={isFocused}
