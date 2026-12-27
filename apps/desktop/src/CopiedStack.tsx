@@ -460,29 +460,37 @@ function VisibleCopiedStack({
     void api.setPasteStackMode(nextMode).then(onPasteStackChange, failed("Couldn't reverse the queue"));
   }, [pasteStack.mode, onPasteStackChange, failed]);
 
-  // One press pastes or joins once, however often it is pressed while that runs.
+  // While a paste or copy runs, the queue buttons are off and a shortcut says why nothing happened.
   const queueBusyRef = useRef(false);
-  const popNext = useCallback(() => {
-    if (queueBusyRef.current) return;
+  const [queueBusy, setQueueBusy] = useState(false);
+  const withQueue = useCallback((task: () => Promise<unknown>) => {
+    if (queueBusyRef.current) {
+      showToast("Still working on the last one. Try again in a moment.");
+      return;
+    }
     queueBusyRef.current = true;
-    void api.pasteStackNext(false).then((result) => {
+    setQueueBusy(true);
+    void task().finally(() => {
+      queueBusyRef.current = false;
+      setQueueBusy(false);
+    });
+  }, [showToast]);
+  const popNext = useCallback(() => withQueue(() =>
+    api.pasteStackNext(false).then((result) => {
       onPasteStackChange(result.state);
       const notice = queuePasteNotice(result);
       if (notice) showToast(notice.title, { detail: notice.detail });
-    }, failed("Couldn't paste the next clip")).finally(() => { queueBusyRef.current = false; });
-  }, [onPasteStackChange, showToast, failed]);
+    }, failed("Couldn't paste the next clip"))), [withQueue, onPasteStackChange, showToast, failed]);
 
   const copyJoined = useCallback(
     (separator: string) => {
       setJoinMenuOpen(false);
-      if (queueBusyRef.current) return;
-      queueBusyRef.current = true;
-      void copyQueueAsOneText(pasteStack, separator).then((result) => {
+      withQueue(() => copyQueueAsOneText(separator).then((result) => {
         onPasteStackChange(result.state);
         showToast(joinedMessage(result));
-      }, failed("Couldn't join the queued clips")).finally(() => { queueBusyRef.current = false; });
+      }, failed("Couldn't join the queued clips")));
     },
-    [pasteStack, onPasteStackChange, showToast, failed],
+    [withQueue, onPasteStackChange, showToast, failed],
   );
 
   const handleRequestDelete = useCallback(
@@ -1658,7 +1666,7 @@ function VisibleCopiedStack({
               <button
                 type="button"
                 className="btn xs pri"
-                disabled={pasteStack.items.length === 0}
+                disabled={queueBusy || pasteStack.items.length === 0}
                 onClick={popNext}
               >
                 Paste next
@@ -1683,6 +1691,7 @@ function VisibleCopiedStack({
                   title="Copy all as one text"
                   aria-label="Copy all as one text"
                   aria-expanded={joinMenuOpen}
+                  disabled={queueBusy}
                   onClick={() => setJoinMenuOpen((v) => !v)}
                 >
                   <MoreHorizontalIcon size={10} />
@@ -1690,13 +1699,13 @@ function VisibleCopiedStack({
               )}
               {joinMenuOpen && (
                 <div className="dropdown-menu" style={{ top: "calc(100% + 4px)", right: 0 }}>
-                  <button type="button" className="dropdown-item" onClick={() => copyJoined("\n")}>
+                  <button type="button" className="dropdown-item" disabled={queueBusy} onClick={() => copyJoined("\n")}>
                     <span>Copy all, one per line</span>
                   </button>
-                  <button type="button" className="dropdown-item" onClick={() => copyJoined("\t")}>
+                  <button type="button" className="dropdown-item" disabled={queueBusy} onClick={() => copyJoined("\t")}>
                     <span>Copy all, split by tabs</span>
                   </button>
-                  <button type="button" className="dropdown-item" onClick={() => copyJoined(", ")}>
+                  <button type="button" className="dropdown-item" disabled={queueBusy} onClick={() => copyJoined(", ")}>
                     <span>Copy all, split by commas</span>
                   </button>
                 </div>

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { Brand } from "./brand";
 import { describeError } from "./errors";
@@ -8,7 +8,7 @@ import { JoinReview, sortNearbyPeers } from "./SettingsModal";
 import type { DiscoveredPeerDto, PairingJoinDetails, StatusDto } from "./types";
 
 /** First run: find the person's other devices, then confirm how this one behaves. */
-export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, onOpenTeamJoin, onPaired, teamReady }: {
+export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, onOpenTeamJoin, onPaired, teamReady, spacesEnabled }: {
   status: StatusDto;
   nearby: DiscoveredPeerDto[];
   onRefreshNearby: () => Promise<void>;
@@ -17,6 +17,8 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   onOpenTeamJoin: () => void;
   onPaired: () => void;
   teamReady: boolean;
+  /** The saved setting, shown until the person chooses. */
+  spacesEnabled: boolean;
 }) {
   const [step, setStep] = useState<"welcome" | "pair" | "device">("welcome");
   const [pairError, setPairError] = useState("");
@@ -25,14 +27,21 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [enableCapture, setEnableCapture] = useState(true);
   const [autostart, setAutostart] = useState(false);
-  const [enableSpaces, setEnableSpaces] = useState(false);
+  const [spacesChoice, setSpacesChoice] = useState<boolean | null>(null);
+  const enableSpaces = spacesChoice ?? spacesEnabled;
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [requestingId, setRequestingId] = useState<string | null>(null);
   const [showAddress, setShowAddress] = useState(false);
   const [address, setAddress] = useState("");
   const [pin, setPin] = useState("");
-  const [review, setReview] = useState<PairingJoinDetails | null>(null);
+  // What was typed is kept with the answer about it, so only what was reviewed can be joined.
+  const [review, setReview] = useState<{ details: PairingJoinDetails; address: string; pin: string } | null>(null);
+  const reviewRequest = useRef(0);
+  useLayoutEffect(() => {
+    reviewRequest.current += 1;
+    setReview(null);
+  }, [step, showAddress, address, pin]);
 
   const pairedIds = useMemo(() => new Set(status.peers.map(peer => peer.device_id)), [status.peers]);
   const unpaired = useMemo(() => sortNearbyPeers(nearby, pairedIds), [nearby, pairedIds]);
@@ -66,21 +75,24 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   // Nothing is sent to the other device before the person has read what joining changes.
   async function reviewJoin() {
     if (busy || !address.trim() || pin.length !== 6) return;
+    const request = ++reviewRequest.current;
+    const input = { address: address.trim(), pin };
     setBusy(true);
     setPinError("");
     try {
-      setReview(await api.pairingJoinDetails());
+      const details = await api.pairingJoinDetails();
+      if (request === reviewRequest.current) setReview({ details, ...input });
     } catch (error) {
-      setPinError(describeError(error).message);
+      if (request === reviewRequest.current) setPinError(describeError(error).message);
     } finally {
       setBusy(false);
     }
   }
 
-  async function pairWithPin(agreed: PairingJoinDetails) {
+  async function pairWithPin(agreed: { details: PairingJoinDetails; address: string; pin: string }) {
     setBusy(true);
     try {
-      const name = await api.pairWithPin(address.trim(), pin, agreed);
+      const name = await api.pairWithPin(agreed.address, agreed.pin, agreed.details);
       setAddress("");
       setPin("");
       paired(name);
@@ -164,7 +176,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                 Can&apos;t find it? Use a PIN
               </button>
               {showAddress && review && (
-                <JoinReview details={review} address={address.trim()} joining={busy}
+                <JoinReview details={review.details} address={review.address} joining={busy}
                   onBack={() => setReview(null)} onJoin={() => void pairWithPin(review)} />
               )}
               {showAddress && !review && (
@@ -224,7 +236,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                   <span>Use Work and Personal Spaces</span>
                   <small>Keeps work clips apart from personal ones.</small>
                 </span>
-                <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={event => setEnableSpaces(event.target.checked)} />
+                <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={event => setSpacesChoice(event.target.checked)} />
               </label>
               {status.native_clipboard && (
                 <label className="setting-row">

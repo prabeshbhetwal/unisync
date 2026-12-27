@@ -49,6 +49,12 @@ describe("shortcuts", () => {
     expect(held("1", true, { ctrlKey: true })).toBe(true);
     expect(held("Backspace", false, { metaKey: true })).toBe(true);
     expect(held("V", true, { ctrlKey: true, altKey: true, shiftKey: true })).toBe(true);
+    expect(held("V", true, { altKey: true, shiftKey: true })).toBe(true);
+    expect(held("i", true, { ctrlKey: true, shiftKey: true })).toBe(true);
+    // AltGr and Option write characters in a text box.
+    expect(held("@", true, { ctrlKey: true, altKey: true, getModifierState: (name: string) => name === "AltGraph" })).toBe(false);
+    expect(held("é", true, { altKey: true })).toBe(false);
+    expect(held("ArrowLeft", true, { ctrlKey: true, shiftKey: true })).toBe(false);
     expect(isHeldAction({ key: "Enter", repeat: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }, false)).toBe(false);
   });
 });

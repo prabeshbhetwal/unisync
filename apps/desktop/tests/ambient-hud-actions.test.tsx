@@ -507,29 +507,33 @@ test("joining the queue copies whole text clips and leaves codes and files queue
   const items = [queued("a", {}), queued("code", { is_otp: true, preview_text: "482913" }), queued("b", {}), queued("file", { primary_type: "File" })];
   const stack = { ...quietStack, armed: true, items } as PasteStackStateDto;
   const added = queued("new", { enqueued_at_ms: 2 });
-  const calls = await openHud({ get_paste_stack_state: stack, copy_paste_stack_joined: { ...stack, items: [items[1], items[3], added] } }, {});
-  const { copyQueueAsOneText } = await import("../src/paste-queue");
-  const result = await copyQueueAsOneText(stack, "\n");
+  const calls = await openHud({ get_paste_stack_state: stack, copy_paste_stack_joined: { copied: 3, state: { ...stack, items: [items[1], items[3], added] } } }, {});
+  const { copyQueueAsOneText, joinedMessage } = await import("../src/paste-queue");
+  const result = await copyQueueAsOneText("\n");
   // The program reads the whole clips and removes only those. A clip added meanwhile stays.
   expect(calls.find(call => call.command === "copy_paste_stack_joined")?.args).toEqual({ separator: "\n" });
   expect(calls.some(call => ["copy_value", "clear_paste_stack", "dequeue_paste_stack"].includes(call.command))).toBe(false);
-  expect(result).toMatchObject({ copied: 2, left: 3 });
+  // The number is what the program copied, even when this window had not seen every clip yet.
+  expect(result).toMatchObject({ copied: 3, left: 3 });
+  expect(joinedMessage(result)).toContain("Copied 3 clips");
+  expect(joinedMessage({ copied: 0, left: 0 })).toBe("The queue is empty");
   expect(result.state.items.map(item => item.item_id)).toEqual(["code", "file", "new"]);
   await render(<PasteStackHudPill stack={{ ...stack, items: [items[1]] } as PasteStackStateDto} onPasteNext={mock()} onToggleMode={mock()} onUndo={mock()} onDisarm={mock()} />);
   expect(document.body.textContent).toContain("Verification code");
   expect(document.body.textContent).not.toContain("482913");
 });
 
-test("pressing Paste next again while it runs does not paste the clip after it", async () => {
+test("Paste next is off while a paste runs and works again afterwards", async () => {
   const items = ["a", "b"].map(item_id => ({ item_id, preview_text: item_id, primary_type: "Text", enqueued_at_ms: 1 }));
   const stack = { ...quietStack, armed: true, items } as unknown as PasteStackStateDto;
   let finish!: (value: unknown) => void;
   const calls = await openHud({ get_paste_stack_state: stack, paste_stack_next: new Promise(resolve => { finish = resolve; }) }, {});
   const next = () => [...document.querySelectorAll("button")].find(b => b.textContent?.includes("Paste next"))!;
   await act(async () => { next().click(); next().click(); });
-  await act(async () => next().click());
+  expect(next().disabled).toBe(true);
   expect(calls.filter(call => call.command === "paste_stack_next")).toHaveLength(1);
   await act(async () => finish({ popped: items[0], state: { ...stack, items: [items[1]] }, outcome: "pasted" }));
+  expect(next().disabled).toBe(false);
   await act(async () => next().click());
   expect(calls.filter(call => call.command === "paste_stack_next")).toHaveLength(2);
 });

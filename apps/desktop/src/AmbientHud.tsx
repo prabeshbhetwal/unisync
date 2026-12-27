@@ -49,6 +49,8 @@ export interface PasteStackHudPillProps {
   onDisarm: () => void;
   /** Why the last action failed. */
   problem?: string | null;
+  /** A paste or copy from the queue is still running. */
+  busy?: boolean;
 }
 
 export function PasteStackHudPill({
@@ -61,6 +63,7 @@ export function PasteStackHudPill({
   onCopyJoined,
   onDisarm,
   problem = null,
+  busy = false,
 }: PasteStackHudPillProps) {
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -131,7 +134,7 @@ export function PasteStackHudPill({
           <button
             type="button"
             className="btn xs pri"
-            disabled={stack.items.length === 0}
+            disabled={busy || stack.items.length === 0}
             onClick={onPasteNext}
             title={`Paste the next clip (${nextShortcut})`}
           >
@@ -159,6 +162,7 @@ export function PasteStackHudPill({
                 aria-label="More queue actions"
                 aria-expanded={isMenuOpen}
                 aria-haspopup="menu"
+                disabled={busy}
                 onClick={() => setMenuOpen((v) => !v)}
               >
                 <MoreHorizontalIcon size={11} />
@@ -172,6 +176,7 @@ export function PasteStackHudPill({
                   <button
                     type="button"
                     className="dropdown-item"
+                    disabled={busy}
                     onClick={() => {
                       setMenuOpen(false);
                       onCopyJoined("\n");
@@ -182,6 +187,7 @@ export function PasteStackHudPill({
                   <button
                     type="button"
                     className="dropdown-item"
+                    disabled={busy}
                     onClick={() => {
                       setMenuOpen(false);
                       onCopyJoined("\t");
@@ -192,6 +198,7 @@ export function PasteStackHudPill({
                   <button
                     type="button"
                     className="dropdown-item"
+                    disabled={busy}
                     onClick={() => {
                       setMenuOpen(false);
                       onCopyJoined(", ");
@@ -608,8 +615,18 @@ export function AmbientHudWindow() {
     };
   }, [applyBackendOtps, refreshState, triggerStackJustDone]);
 
-  // One press pastes or joins once, however often it is pressed while that runs.
+  // While a paste or copy runs, the queue buttons are off, so no press is lost without a sign.
   const queueBusyRef = useRef(false);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const withQueue = (task: () => Promise<unknown>) => {
+    if (queueBusyRef.current) return;
+    queueBusyRef.current = true;
+    setQueueBusy(true);
+    void task().finally(() => {
+      queueBusyRef.current = false;
+      setQueueBusy(false);
+    });
+  };
 
   // 1Hz OTP countdown & auto-expiry pruning
   useEffect(() => {
@@ -708,15 +725,11 @@ export function AmbientHudWindow() {
   };
 
   const handleCopyJoined = async (separator: string) => {
-    if (queueBusyRef.current) return;
-    queueBusyRef.current = true;
     try {
-      const { state } = await copyQueueAsOneText(pasteStack, separator);
+      const { state } = await copyQueueAsOneText(separator);
       applyStack(state);
     } catch (error) {
       report("queue", "Couldn't join the clips")(error);
-    } finally {
-      queueBusyRef.current = false;
     }
   };
 
@@ -773,22 +786,19 @@ export function AmbientHudWindow() {
           justCompleted={stackJustDone}
           menuPlacement={!showOtp && visibleOffers.length > 0 ? "down" : "up"}
           problem={problemFor("queue")}
-          onPasteNext={() => {
-            if (queueBusyRef.current) return;
-            queueBusyRef.current = true;
-            void api.pasteStackNext(false).then((res) => {
-              applyStack(res?.state);
-              showQueueResult(res);
-              // Nothing pasted means the queue emptied for another reason, already said above.
-              if (res?.popped && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
-            }, report("queue", "Couldn't paste")).finally(() => { queueBusyRef.current = false; });
-          }}
+          busy={queueBusy}
+          onPasteNext={() => withQueue(() => api.pasteStackNext(false).then((res) => {
+            applyStack(res?.state);
+            showQueueResult(res);
+            // Nothing pasted means the queue emptied for another reason, already said above.
+            if (res?.popped && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
+          }, report("queue", "Couldn't paste")))}
           onToggleMode={() => {
             void api.setPasteStackMode(pasteStack.mode === "fifo" ? "lifo" : "fifo")
               .then(applyStack, report("queue", "Couldn't reverse the queue"));
           }}
           onUndo={() => void api.undoPasteStackPop().then(applyStack, report("queue", "Couldn't put it back"))}
-          onCopyJoined={(sep) => void handleCopyJoined(sep)}
+          onCopyJoined={(sep) => withQueue(() => handleCopyJoined(sep))}
           onDisarm={() => {
             window.clearTimeout(doneTimer.current);
             void api.clearPasteStack().then((next) => {

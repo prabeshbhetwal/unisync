@@ -5,7 +5,8 @@
 
 use crate::overlay_windows;
 use crate::paste_stack::{
-    now_unix_ms, PasteStackMode, PasteStackPasteOutcome, PasteStackPopResultDto, PasteStackStateDto,
+    now_unix_ms, PasteStackItemDto, PasteStackMode, PasteStackPasteOutcome, PasteStackPopResultDto,
+    PasteStackState, PasteStackStateDto,
 };
 use crate::AppState;
 use std::sync::Arc;
@@ -288,12 +289,42 @@ fn can_join(primary_type: PasteType, is_code: bool) -> bool {
     !is_code && !matches!(primary_type, PasteType::Image | PasteType::File)
 }
 
+/// What a joined copy did. `copied` counts the clips in the text, whatever the queue holds now.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JoinedCopyDto {
+    pub copied: usize,
+    pub state: PasteStackStateDto,
+}
+
+/// Takes the copied entries out of the queue. Entries queued again meanwhile stay, and an emptied
+/// queue is turned off but keeps its undo entry.
+fn remove_copied(
+    stack: &mut PasteStackState,
+    copied: &[PasteStackItemDto],
+    now_ms: i64,
+) -> PasteStackStateDto {
+    let current = stack.to_state_dto(now_ms);
+    for item in copied {
+        if current.items.iter().any(|queued| {
+            queued.item_id == item.item_id && queued.enqueued_at_ms == item.enqueued_at_ms
+        }) {
+            if let Ok(id) = Uuid::parse_str(&item.item_id) {
+                stack.dequeue(id);
+            }
+        }
+    }
+    if stack.is_empty() {
+        stack.disarm();
+    }
+    stack.to_state_dto(now_ms)
+}
+
 #[tauri::command]
 pub async fn copy_paste_stack_joined(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     separator: String,
-) -> Result<PasteStackStateDto, String> {
+) -> Result<JoinedCopyDto, String> {
     if !matches!(separator.as_str(), "\n" | "\t" | ", ") {
         return Err("Choose a newline, tab, or comma separator.".into());
     }
@@ -301,7 +332,10 @@ pub async fn copy_paste_stack_joined(
     state.overlays.require_visible_content()?;
     let mut snapshot = state.overlays.paste_stack_state_dto();
     if snapshot.items.is_empty() {
-        return Ok(snapshot);
+        return Ok(JoinedCopyDto {
+            copied: 0,
+            state: snapshot,
+        });
     }
     if snapshot.mode == PasteStackMode::Lifo {
         snapshot.items.reverse();
@@ -332,24 +366,14 @@ pub async fn copy_paste_stack_joined(
     let record = crate::plain_clipboard_record(state.engine.device_id(), texts.join(&separator));
     state.write_to_os_clipboard(record, true).await?;
     let now = now_unix_ms();
-    let dto = state.overlays.with_paste_stack(|stack| {
-        let current = stack.to_state_dto(now);
-        for item in &copied {
-            if current.items.iter().any(|queued| {
-                queued.item_id == item.item_id && queued.enqueued_at_ms == item.enqueued_at_ms
-            }) {
-                if let Ok(id) = Uuid::parse_str(&item.item_id) {
-                    stack.dequeue(id);
-                }
-            }
-        }
-        if stack.peek_next().is_none() {
-            stack.clear();
-        }
-        stack.to_state_dto(now)
-    });
+    let dto = state
+        .overlays
+        .with_paste_stack(|stack| remove_copied(stack, &copied, now));
     notify_stack_changed(&app, state.inner(), &dto);
-    Ok(dto)
+    Ok(JoinedCopyDto {
+        copied: copied.len(),
+        state: dto,
+    })
 }
 
 #[tauri::command]
@@ -426,6 +450,53 @@ pub async fn paste_sequential_via_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paste_stack::{PasteStackEntry, UndoOutcome};
+
+    fn entry(label: &str) -> PasteStackEntry {
+        PasteStackEntry {
+            item_id: Uuid::now_v7(),
+            preview_label: label.into(),
+            is_otp: false,
+            expires_at_ms: None,
+            is_concealed: false,
+        }
+    }
+
+    #[test]
+    fn joining_the_last_entry_turns_the_queue_off_and_keeps_undo() {
+        let mut stack = PasteStackState::new();
+        let first = entry("first");
+        stack.enqueue(first.clone(), 1_000);
+        stack.enqueue(entry("second"), 1_000);
+        stack.pop_next(2_000);
+        let copied = stack.to_state_dto(2_500).items;
+        assert_eq!(copied.len(), 1);
+
+        let state = remove_copied(&mut stack, &copied, 3_000);
+
+        assert!(state.items.is_empty());
+        assert!(!state.armed);
+        assert!(state.can_undo_last_pop);
+        assert!(matches!(
+            stack.undo_last_pop(3_500),
+            UndoOutcome::Restored { entry, .. } if entry.item_id == first.item_id
+        ));
+    }
+
+    #[test]
+    fn an_entry_queued_again_during_the_copy_stays() {
+        let mut stack = PasteStackState::new();
+        let clip = entry("clip");
+        stack.enqueue(clip.clone(), 1_000);
+        let copied = stack.to_state_dto(1_000).items;
+        stack.dequeue(clip.item_id);
+        stack.enqueue(clip, 2_000);
+
+        let state = remove_copied(&mut stack, &copied, 2_500);
+
+        assert_eq!(state.items.len(), 1);
+        assert!(state.armed);
+    }
 
     #[test]
     fn only_text_that_is_not_a_code_can_be_joined() {

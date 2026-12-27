@@ -22,16 +22,15 @@ export function queueItemTitle(item: PasteStackItemDto): string {
  * copied ones out of the queue. Codes, images and files can't be joined, so they stay in it.
  */
 export async function copyQueueAsOneText(
-  stack: PasteStackStateDto,
   separator: string,
 ): Promise<{ copied: number; left: number; state: PasteStackStateDto }> {
-  const state = await api.copyPasteStackJoined(separator);
-  const queued = new Set(state.items.map(item => `${item.item_id} ${item.enqueued_at_ms}`));
-  const copied = stack.items.filter(item => !queued.has(`${item.item_id} ${item.enqueued_at_ms}`)).length;
+  // The program counts what it copied. The queue may have changed since this window last saw it.
+  const { copied, state } = await api.copyPasteStackJoined(separator);
   return { copied, left: state.items.length, state };
 }
 
 export function joinedMessage({ copied, left }: { copied: number; left: number }): string {
+  if (copied === 0) return "The queue is empty";
   return `Copied ${copied} ${copied === 1 ? "clip" : "clips"} as one text${left ? ` · ${left} still queued` : ""}`;
 }
 

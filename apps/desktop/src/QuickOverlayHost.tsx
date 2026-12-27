@@ -545,6 +545,8 @@ export function QuickOverlayHost() {
 
   const handleSwitchMode = useCallback(
     (nextMode: OverlayMode) => {
+      // A paste still running belongs to the view being left, so it must not bring that view back.
+      sessionRef.current += 1;
       setPendingDeleteConfirm(null);
       setMode(nextMode);
       void api.switchQuickOverlayMode(nextMode, {

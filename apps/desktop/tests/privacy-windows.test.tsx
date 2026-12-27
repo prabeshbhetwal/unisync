@@ -422,6 +422,106 @@ test("setup shows a failed PIN, and finishes only from the device step with what
   }
 });
 
+test("unticking Spaces before trying setup again turns them off", async () => {
+  replies.get_status = { ...status, setup_completed: false };
+  replies.set_spaces_enabled = { active_scope: "all", enabled: true };
+  rejected = { complete_setup: "Database is locked" };
+  try {
+    await mount(<App />);
+    await clickButton("Just this device");
+    const spaces = () => [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Work and Personal Spaces"))!.querySelector("input")!;
+    const finish = () => act(async () => { document.querySelector<HTMLButtonElement>('form button[type="submit"]')!.click(); await Bun.sleep(5); });
+    await act(async () => spaces().click());
+    await finish();
+    expect(spaces().checked).toBe(true);
+    await act(async () => spaces().click());
+    await finish();
+    expect(callsWithArgs.filter(call => call.command === "set_spaces_enabled").map(call => call.args)).toEqual([{ enabled: true }, { enabled: false }]);
+  } finally {
+    delete replies.set_spaces_enabled;
+    replies.get_status = status;
+    rejected = {};
+  }
+});
+
+test("setup joins with the address and PIN that were reviewed", async () => {
+  const answers: ((value: unknown) => void)[] = [];
+  const details = { device_name: "Desk", expired: false, leaves_circle: false, other_circle_members: 0, circle: null };
+  replies.get_status = { ...status, setup_completed: false };
+  replies.pair_with_pin = "Desk";
+  Object.defineProperty(replies, "pairing_join_details", { configurable: true, enumerable: true, get: () => new Promise(resolve => answers.push(resolve)) });
+  try {
+    await mount(<App />);
+    await clickButton("Set up my devices");
+    await clickButton("Can't find it? Use a PIN");
+    const address = '.setup-pin input:not([inputmode="numeric"])';
+    await type(address, "192.0.2.10:4242");
+    await type('.setup-pin input[inputmode="numeric"]', "123456");
+    const submit = () => act(async () => document.querySelector<HTMLButtonElement>('.setup-pin button[type="submit"]')!.click());
+    await submit();
+    // The answer is about what was typed before this change, so it is dropped.
+    await type(address, "192.0.2.20:4242");
+    await act(async () => { answers[0](details); await Bun.sleep(5); });
+    expect(document.body.textContent).not.toContain("Join the device at");
+    await submit();
+    await act(async () => { answers[1](details); await Bun.sleep(5); });
+    expect(document.body.textContent).toContain("Join the device at 192.0.2.20:4242?");
+    await clickButton("Join");
+    expect(JSON.stringify(callsWithArgs.filter(call => call.command === "pair_with_pin").map(call => call.args))).toContain("192.0.2.20:4242");
+  } finally {
+    delete replies.pairing_join_details;
+    delete replies.pair_with_pin;
+    replies.get_status = status;
+  }
+});
+
+test("holding a shortcut opens or switches once, in the main window and in the Shelf", async () => {
+  const press = (key: string, repeat: boolean, more: object) => act(async () => {
+    const target = document.activeElement ?? document.body;
+    target.dispatchEvent(new win.KeyboardEvent("keydown", { key, repeat, bubbles: true, cancelable: true, ...more }) as unknown as Event);
+  });
+  await mount(<App />);
+  // The Team Inbox and the clip list each have a button that shows which one is open.
+  const pressed = () => [...document.querySelectorAll('[aria-pressed="true"]')].map(button => button.textContent?.trim()).join("|");
+  const closed = pressed();
+  const teamInbox = { ctrlKey: true, shiftKey: true };
+  await press("I", false, teamInbox);
+  const opened = pressed();
+  expect(opened).not.toBe(closed);
+  for (let i = 0; i < 3; i++) await press("I", true, teamInbox);
+  expect(pressed()).toBe(opened);
+
+  await mount(<QuickOverlayHost />);
+  await act(() => emit("unisync://overlay-open", { mode: "shelf", privacy_veil: false }));
+  await act(async () => { await Bun.sleep(20); });
+  const swap = { altKey: true, shiftKey: true };
+  for (let i = 0; i < 3; i++) await press("V", true, swap);
+  expect(calls).not.toContain("switch_quick_overlay_mode");
+  await press("V", false, swap);
+  expect(calls.filter(call => call === "switch_quick_overlay_mode")).toHaveLength(1);
+});
+
+test("a paste that fails after switching view does not bring the old view back", async () => {
+  let fail!: (error: unknown) => void;
+  replies.paste_item = new Promise((_, reject) => { fail = reject; });
+  try {
+    await mount(<QuickOverlayHost />);
+    await act(() => emit("unisync://overlay-open", { mode: "shelf", privacy_veil: false }));
+    await act(async () => { await Bun.sleep(20); });
+    const press = (key: string, more: object = {}) => act(async () => {
+      win.dispatchEvent(new win.KeyboardEvent("keydown", { key, cancelable: true, ...more }));
+    });
+    await press("Enter");
+    expect(calls).toContain("paste_item");
+    await press("V", { altKey: true, shiftKey: true });
+    expect(calls).toContain("switch_quick_overlay_mode");
+    await act(async () => { fail(new Error("no target")); await Bun.sleep(5); });
+    expect(calls).not.toContain("open_quick_overlay");
+  } finally {
+    delete replies.paste_item;
+  }
+});
+
 test("Enter in search copies the first result, and Backspace never removes a clip", async () => {
   replies.paste_item = clip;
   await mount(<App />);
@@ -757,6 +857,48 @@ test("a pairing link is joined only after the device and the change are confirme
     await clickButton("Leave and join");
     expect(callsWithArgs.find(c => c.command === "pair_with_qr_uri")?.args)
       .toEqual({ uri: "unisync://pair/v1/x", replaceCircle: true, circle: "abc" });
+  } finally {
+    delete replies.pairing_join_details;
+    delete replies.pair_with_qr_uri;
+  }
+});
+
+test("only the pairing link that was reviewed is joined, and a changed or closed form drops the review", async () => {
+  const answers: ((value: unknown) => void)[] = [];
+  const details = (device_name: string) => ({ device_name, expired: false, leaves_circle: false, other_circle_members: 0, circle: null });
+  Object.defineProperty(replies, "pairing_join_details", { configurable: true, enumerable: true, get: () => new Promise(resolve => answers.push(resolve)) });
+  replies.pair_with_qr_uri = "Desk";
+  const modal = (open: boolean) => <PairDeviceModal open={open} onClose={() => {}} status={status as unknown as StatusDto} nearby={[]}
+    onRefreshNearby={async () => {}} onOpenTeamJoin={() => {}} notify={() => {}}
+    run={async task => { await task(); return true; }} />;
+  const answer = (index: number, name: string) => act(async () => { answers[index](details(name)); await Bun.sleep(5); });
+  const reviewing = () => Boolean(document.body.textContent?.includes("Join “"));
+  const link = '[aria-label="Pairing link"]';
+  try {
+    await mount(modal(true));
+    await clickButton("Enter PIN / Link");
+    await clickButton("Pairing Link");
+    await type(link, "unisync://pair/v1/first");
+    await clickButton("Continue");
+    await type(link, "unisync://pair/v1/second");
+    await answer(0, "First");
+    expect(reviewing()).toBe(false);
+    await clickButton("Continue");
+    await mount(modal(false));
+    await answer(1, "Second");
+    await mount(modal(true));
+    expect(reviewing()).toBe(false);
+    if (!document.querySelector(link)) {
+      await clickButton("Enter PIN / Link");
+      await clickButton("Pairing Link");
+    }
+    await type(link, "unisync://pair/v1/second");
+    await clickButton("Continue");
+    await answer(2, "Second");
+    expect(document.body.textContent).toContain("Join “Second”?");
+    await clickButton("Join");
+    expect(callsWithArgs.filter(call => call.command === "pair_with_qr_uri").map(call => (call.args as { uri: string }).uri))
+      .toEqual(["unisync://pair/v1/second"]);
   } finally {
     delete replies.pairing_join_details;
     delete replies.pair_with_qr_uri;

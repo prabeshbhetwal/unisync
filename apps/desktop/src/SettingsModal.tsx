@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import { api, getDeviceTintSlot } from "./api";
@@ -460,6 +460,8 @@ export function JoinReview({ details, address, joining, onBack, onJoin }: {
   );
 }
 
+type JoinInput = { mode: "pin"; address: string; pin: string } | { mode: "qr"; uri: string };
+
 export function PairDeviceModal({
   open: isOpen,
   onClose,
@@ -493,7 +495,13 @@ export function PairDeviceModal({
   const [pin, setPin] = useState("");
   const [uri, setUri] = useState("");
   const [joining, setJoining] = useState(false);
-  const [review, setReview] = useState<PairingJoinDetails | null>(null);
+  // What was typed is kept with the answer about it, so only what was reviewed can be joined.
+  const [review, setReview] = useState<{ details: PairingJoinDetails; input: JoinInput } | null>(null);
+  const reviewRequest = useRef(0);
+  useLayoutEffect(() => {
+    reviewRequest.current += 1;
+    setReview(null);
+  }, [isOpen, tab, joinMode, addr, pin, uri]);
 
   const dialog = useRef<HTMLDivElement>(null);
   useDialog(dialog, { open: isOpen, onClose });
@@ -577,20 +585,29 @@ export function PairDeviceModal({
 
   // Nothing is sent to the other device before the user has read who it is and what changes.
   async function reviewJoin() {
+    const request = ++reviewRequest.current;
+    const input: JoinInput = joinMode === "pin"
+      ? { mode: "pin", address: addr.trim(), pin: pin.trim() }
+      : { mode: "qr", uri: uri.trim() };
     await run(async () => {
-      const details = await api.pairingJoinDetails(joinMode === "pin" ? undefined : uri.trim());
-      if (details.expired) throw new Error("This pairing link has expired. Create a new one on the other device.");
-      setReview(details);
+      try {
+        const details = await api.pairingJoinDetails(input.mode === "qr" ? input.uri : undefined);
+        if (request !== reviewRequest.current) return;
+        if (details.expired) throw new Error("This pairing link has expired. Create a new one on the other device.");
+        setReview({ details, input });
+      } catch (error) {
+        // Nobody is waiting for an answer about something that has changed since.
+        if (request === reviewRequest.current) throw error;
+      }
     });
   }
 
-  async function handleJoinSubmit(agreed: PairingJoinDetails) {
+  async function handleJoinSubmit({ details, input }: { details: PairingJoinDetails; input: JoinInput }) {
     setJoining(true);
     await run(async () => {
-      const name =
-        joinMode === "pin"
-          ? await api.pairWithPin(addr.trim(), pin.trim(), agreed)
-          : await api.pairWithQrUri(uri.trim(), agreed);
+      const name = input.mode === "pin"
+        ? await api.pairWithPin(input.address, input.pin, details)
+        : await api.pairWithQrUri(input.uri, details);
       notify("Device paired", name);
       setAddr("");
       setPin("");
@@ -781,7 +798,7 @@ export function PairDeviceModal({
         )}
 
         {tab === "join" && review && (
-          <JoinReview details={review} address={joinMode === "pin" ? addr.trim() : undefined} joining={joining}
+          <JoinReview details={review.details} address={review.input.mode === "pin" ? review.input.address : undefined} joining={joining}
             onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />
         )}
 

@@ -76,15 +76,19 @@ const TEXT_REPEATS = ["backspace", "delete", "a", "c", "v", "x", "y", "z"];
  * Pasting, copying, deleting and switching happen once for each press.
  */
 export function isHeldAction(
-  event: Pick<KeyboardEvent, "repeat" | "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
+  event: Pick<KeyboardEvent, "repeat" | "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & Partial<Pick<KeyboardEvent, "getModifierState">>,
   editing: boolean,
 ): boolean {
   if (!event.repeat || /^(Arrow|Page|Home|End|Tab)/.test(event.key)) return false;
   const key = event.key.toLowerCase();
   if (key === "enter") return true;
+  // AltGr writes characters such as @, and Windows reports it as Ctrl+Alt.
+  if (editing && key.length === 1 && key !== "v" && event.getModifierState?.("AltGraph")) return false;
   if (event.ctrlKey || event.metaKey) {
     return !editing || event.altKey || (event.shiftKey && key === "v") || !TEXT_REPEATS.includes(key);
   }
+  // In a text box Alt writes accents and symbols, which may repeat.
+  if (event.altKey) return !editing || (event.shiftKey && key === "v");
   return !editing && ["backspace", "delete", " "].includes(key);
 }
 

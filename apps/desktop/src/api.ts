@@ -1870,14 +1870,15 @@ export const api = {
 
   /** Copies the whole text of the queued clips as one, and takes those clips out of the queue. */
   copyPasteStackJoined: (separator: string) =>
-    invokeWithFallback<PasteStackStateDto>(
+    invokeWithFallback<{ copied: number; state: PasteStackStateDto }>(
       "copy_paste_stack_joined",
       { separator },
       () => {
         const joinable = (item: PasteStackItemDto) => !item.is_otp && item.primary_type !== "Image" && item.primary_type !== "File";
+        const copied = fallbackState.pasteStack.items.filter(joinable).length;
         fallbackState.pasteStack = { ...fallbackState.pasteStack, items: fallbackState.pasteStack.items.filter(item => !joinable(item)) };
         emitLocalEvent("unisync://paste-stack-changed", fallbackState.pasteStack);
-        return { ...fallbackState.pasteStack };
+        return { copied, state: { ...fallbackState.pasteStack } };
       },
     ),
 

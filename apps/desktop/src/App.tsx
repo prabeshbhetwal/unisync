@@ -1701,6 +1701,12 @@ export default function App() {
     const bare = !event.metaKey && !event.ctrlKey && !event.altKey;
     const key = event.key.toLowerCase();
 
+    // A shortcut runs once for each press. Text boxes still repeat their own editing keys.
+    if ((mod || event.altKey) && isHeldAction(event, inInput)) {
+      event.preventDefault();
+      return;
+    }
+
     // ⌘K / Ctrl+K or / focuses Search
     if ((mod && !event.shiftKey && !event.altKey && (key === "k" || key === "f")) || (!inInput && bare && key === "/")) {
       event.preventDefault();
@@ -2587,6 +2593,7 @@ export default function App() {
         )}
         <OnboardingFlow
           teamReady={circles.length > 0}
+          spacesEnabled={spacesState.enabled}
           status={status}
           nearby={nearby}
           onRefreshNearby={refreshNearby}
@@ -2594,7 +2601,8 @@ export default function App() {
           onPaired={refresh}
           onComplete={(name, capture, auto, spaces) => run(async () => {
             // Before anything is saved, so the first clips already land in the right Space.
-            if (spaces) setSpacesState(await api.setSpacesEnabled(true));
+            // Saved either way: a failed try may already have turned them on.
+            setSpacesState(await api.setSpacesEnabled(spaces));
             await api.completeSetup(name, capture, auto);
           }, undefined, "Couldn't finish setup")}
         />
