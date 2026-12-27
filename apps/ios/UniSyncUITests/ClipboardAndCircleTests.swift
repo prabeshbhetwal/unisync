@@ -106,7 +106,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testCreatesTeamsWithEachDurationAndJoinPolicy() {
-        let app = launchApp()
+        let app = launchApp(skipAnimations: false)
         app.buttons["dock.shelf"].tap()
         let members = app.buttons["Teams & members"].firstMatch
         scrollToHittable(members, in: app)
@@ -136,7 +136,10 @@ final class ClipboardAndCircleTests: XCTestCase {
                 if picker.value as? String != option && !picker.label.contains(option) {
                     picker.tap()
                     let choice = app.buttons[option].firstMatch
-                    XCTAssertTrue(choice.waitForExistence(timeout: 5))
+                    expectation(for: NSPredicate { _, _ in
+                        choice.exists && choice.isHittable
+                    }, evaluatedWith: choice)
+                    waitForExpectations(timeout: 5)
                     choice.tap()
                 }
             }
