@@ -506,6 +506,9 @@ final class ClipboardAndCircleTests: XCTestCase {
         let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
         scrollToHittable(applyCircle, in: app)
         applyCircle.tap()
+        let confirmApply = app.buttons["Apply to All"].firstMatch
+        XCTAssertTrue(confirmApply.waitForExistence(timeout: 10))
+        confirmApply.tap()
         XCTAssertTrue(app.staticTexts["Applied rule to all paired devices."].firstMatch.waitForExistence(timeout: 10))
 
         app.buttons["dock.Clips"].tap()

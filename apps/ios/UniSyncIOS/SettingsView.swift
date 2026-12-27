@@ -22,6 +22,7 @@ struct SettingsView: View {
     @State private var hostProblem: String?
     @State private var loadingHosts = false
     @State private var refreshNumber = 0
+    @State private var confirmingApplyToAll = false
     @State private var search = ""
     @AppStorage(TimelineSide.key) private var timelineSide = TimelineSide.right
     @State private var savingPreviewPreference = false
@@ -80,7 +81,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        let settings = IOSSetting.allCases.filter { $0.matches(search, hostnames: hosts.map(\.host_name)) }
+        let settings = IOSSetting.available.filter { $0.matches(search, hostnames: hosts.map(\.host_name)) }
         NavigationStack {
             List {
                 ForEach(settings, id: \.self) { setting in
@@ -157,7 +158,7 @@ struct SettingsView: View {
             case .codes: otpAndShortcutsSection
             case .shortcuts:
                 Section {
-                    NavigationLink("Shortcuts & Keyboard") { shortcuts }
+                    NavigationLink("Shortcuts") { shortcuts }
                 }
             case .device:
                 Section("Device") {
@@ -182,8 +183,6 @@ struct SettingsView: View {
             case .privacy:
                 Section("Spaces & Privacy") {
                     NavigationLink("Visible spaces & Work Safe") { SpacesView().navigationTitle("Spaces") }
-                    Text("Ignored Apps is unavailable because iOS hides the foreground app’s identity.")
-                        .font(.footnote).foregroundStyle(.secondary)
                     Toggle(isOn: $store.localOnlyDeletes) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Local-only deletes")
@@ -306,11 +305,13 @@ struct SettingsView: View {
                 Section("About UniSync") {
                     LabeledContent("License", value: "GPL-3.0")
                     LabeledContent("Privacy", value: "Encrypted · No tracking")
+                    #if !UNISYNC_APP_STORE
                     if let supportURL = URL(string: "https://github.com/prabeshbhetwal/unisync") {
                         Link(destination: supportURL) {
                             Label("Source Code & Support", systemImage: "safari")
                         }
                     }
+                    #endif
                 }
         }
     }
@@ -349,10 +350,6 @@ struct SettingsView: View {
                 if let url = URL(string: "shortcuts://") { Link("Open Shortcuts", destination: url) }
             }
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-            Section("UniSync Keyboard") {
-                Text("This build doesn’t include a keyboard extension. If your build includes one, add it under Settings → General → Keyboard → Keyboards.")
-            }
-            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
             Section("Background transfers") {
                 LabeledContent("Background grace", value: "Automatic on background")
                 Text("iOS limits how long transfers can continue after you leave. Keep UniSync open for longer transfers.")
@@ -361,7 +358,7 @@ struct SettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-        .navigationTitle("Shortcuts & Keyboard")
+        .navigationTitle("Shortcuts")
     }
 
     @ViewBuilder
@@ -469,7 +466,7 @@ struct SettingsView: View {
                         }
                         .disabled(store.savingPolicy || (store.nativeMode && !store.nativeReady))
                         if draftPolicy == nil {
-                            Text("Enter a positive size in MB, at least 1 byte and below 8 PB.")
+                            Text("Enter a size above 0 MB.")
                                 .font(.footnote)
                                 .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                         }
@@ -616,7 +613,7 @@ struct SettingsView: View {
 
     private var applyCircleButton: some View {
         Button {
-            if let draftPolicy { store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: true) }
+            confirmingApplyToAll = true
         } label: {
             Text("Apply to all paired devices")
                 .multilineTextAlignment(.center)
@@ -624,6 +621,14 @@ struct SettingsView: View {
         }
         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
         .accessibilityIdentifier("settings.policy.applyCircle")
+        .confirmationDialog("Change this rule on all your devices?", isPresented: $confirmingApplyToAll, titleVisibility: .visible) {
+            Button("Apply to All") {
+                if let draftPolicy { store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: true) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Paired devices that follow the shared rule will use: \(draftPolicy?.summaryText ?? "")")
+        }
     }
 
     private func syncDraftFromStore() {

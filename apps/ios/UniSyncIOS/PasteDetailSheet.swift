@@ -45,7 +45,7 @@ struct PasteDetailSheet: View {
         return textChanged || tagsChanged || !typedTag.isEmpty
     }
     private var typedTag: String { tag.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeError: String? { errorText ?? store.itemErrors[item.id] }
+    private var activeError: String? { errorText ?? store.itemErrors[item.id] ?? store.message }
 
     var body: some View {
         NavigationStack {
@@ -146,7 +146,7 @@ struct PasteDetailSheet: View {
                         }
                         if liveItem.isHeldAboveSizeLimit(localDeviceId: store.currentLocalDeviceID, downloadPolicy: store.activeClipboardPolicy) {
                             let suggested = ClipboardDownloadPolicy.formatLimit(liveItem.nextSuggestedSizeLimitBytes)
-                            Button("Raise Auto-Sync Limit to \(suggested)", systemImage: "arrow.up.circle") {
+                            Button("Raise Download Limit to \(suggested)", systemImage: "arrow.up.circle") {
                                 store.raiseAutoSyncLimit(to: liveItem.nextSuggestedSizeLimitBytes)
                             }
                         }
@@ -225,13 +225,11 @@ struct PasteDetailSheet: View {
                                 }
                                 .frame(minHeight: 44)
                             }
-                        } else if let prettyJSON = item.prettyPrintedJSON() {
+                        } else if let json = ClipJSON.parsed(item) {
                             VStack(alignment: .leading, spacing: 6) {
-                                if let summary = item.jsonStructureSummary() {
-                                    LabeledContent("JSON Structure", value: summary)
-                                        .font(.footnote)
-                                }
-                                Text(prettyJSON)
+                                LabeledContent("JSON Structure", value: json.summary)
+                                    .font(.footnote)
+                                Text(json.pretty)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
                                     .textSelection(.enabled)
@@ -242,7 +240,7 @@ struct PasteDetailSheet: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                 Button("Copy Pretty JSON", systemImage: "curlybraces") {
-                                    copyText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
+                                    copyText(json.pretty, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
                                 }
                                 .frame(minHeight: 44)
                             }
@@ -290,7 +288,7 @@ struct PasteDetailSheet: View {
                             store.copyAndBurnOtp(liveItem)
                             dismiss()
                         } label: {
-                            Label("Auto-Fill & Burn", systemImage: "bolt.fill")
+                            Label("Copy & Burn", systemImage: "bolt.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
@@ -305,9 +303,11 @@ struct PasteDetailSheet: View {
                             store.burnOtp(liveItem)
                             dismiss()
                         }
-                        Button("Not an OTP (Suppress Sender)", systemImage: "hand.raised.slash") {
-                            store.dismissOtp(liveItem, suppressSender: true)
-                            dismiss()
+                        Menu("Not a Code", systemImage: "hand.raised.slash") {
+                            NotACodeButtons {
+                                store.dismissOtp(liveItem, suppressSender: $0)
+                                dismiss()
+                            }
                         }
                     } else {
                         Button {
@@ -350,7 +350,7 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                Section("Delivery Receipts") {
+                Section("Delivered to") {
                     let breakdown = store.peerReceiptBreakdown(for: liveItem)
                     ForEach(breakdown) { entry in
                         HStack(spacing: 10) {
@@ -438,6 +438,7 @@ struct PasteDetailSheet: View {
                 if let original { ImageDetailView(image: original) }
             }
         }
+        .modifier(ToastOverlay())
         .interactiveDismissDisabled(hasUnsavedChanges)
     }
 

@@ -624,7 +624,7 @@ final class MobileOverhaulTests: XCTestCase {
     func testIOSSearchIsLimitedToImplementedSettings() {
         func find(_ query: String) -> [IOSSetting] { IOSSetting.allCases.filter { $0.matches(query) } }
         XCTAssertEqual(find("   "), IOSSetting.allCases)
-        XCTAssertEqual(find("KEYBOARD"), [.shortcuts])
+        XCTAssertEqual(find("AUTOMATION"), [.shortcuts])
         XCTAssertEqual(find("IMAP"), [.codes])
         XCTAssertEqual(find("work safe"), [.privacy])
         XCTAssertEqual(find("graphite"), [.appearance])

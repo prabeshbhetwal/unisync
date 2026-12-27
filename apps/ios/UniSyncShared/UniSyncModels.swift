@@ -773,13 +773,15 @@ public enum DeliveryReceiptKind: String, CaseIterable, Codable, Equatable, Hasha
 
 public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
     case local
+    /// Nothing has confirmed the clip yet, although these devices should get it.
+    case waiting([String])
     case online(acked: Int, total: Int)
     case sizeLimit
     case allDevices(total: Int)
 
     public var kind: DeliveryReceiptKind {
         switch self {
-        case .local: .local
+        case .local, .waiting: .local
         case .online: .online
         case .sizeLimit: .limit
         case .allDevices: .all
@@ -790,6 +792,8 @@ public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
         switch self {
         case .local:
             return "Local"
+        case .waiting:
+            return "Waiting"
         case .online(let acked, let total):
             return "\(acked)/\(total)"
         case .sizeLimit:
@@ -802,7 +806,10 @@ public enum DeliveryReceiptState: Equatable, Hashable, Sendable {
     public var accessibilitySummary: String {
         switch self {
         case .local:
-            return "Saved locally on this device only"
+            return "Saved on this device"
+        case .waiting(let names):
+            guard let first = names.first else { return "Waiting for your devices" }
+            return names.count == 1 ? "Waiting for \(first)" : "Waiting for \(first) and \(names.count - 1) more"
         case .online(let acked, let total):
             return "Confirmed on \(acked) of \(total) eligible devices"
         case .sizeLimit:
@@ -824,12 +831,12 @@ public enum PeerReceiptStatus: Equatable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .origin: "Origin"
-        case .cached: "Cached"
+        case .origin: "From"
+        case .cached: "Delivered"
         case .sleepingQueued: "Offline · Unconfirmed"
         case .gated: "Not eligible"
         case .unconfirmed: "Online · Unconfirmed"
-        case .metadata: "Metadata confirmed"
+        case .metadata: "Details received"
         case .onDemand: "On demand"
         }
     }
@@ -1003,7 +1010,9 @@ public extension PasteItem {
         if !confirmed.isEmpty {
             return .online(acked: confirmed.count + 1, total: remotePeers.count + 1)
         }
-        return .local
+        // The device a clip came from already has it, so there is nothing to wait for there.
+        let waiting = remotePeers.filter { $0.deviceId != originDeviceId }.map(\.name)
+        return waiting.isEmpty ? .local : .waiting(waiting)
     }
 
     /// Builds the per-device breakdown shown in the delivery receipt popover (`Origin`, `Cached`,
@@ -1118,8 +1127,9 @@ public extension PasteItem {
 
     func decodedJWT(now: Date = Date()) -> DecodedJWTInfo? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("eyJ") else { return nil }
         let parts = trimmed.split(separator: ".")
-        guard parts.count == 3, trimmed.hasPrefix("eyJ"), !trimmed.contains(where: \.isWhitespace) else {
+        guard parts.count == 3, !trimmed.contains(where: \.isWhitespace) else {
             return nil
         }
 
@@ -1166,7 +1176,7 @@ public extension PasteItem {
         downloadPolicy: ClipboardDownloadPolicy? = nil
     ) -> String {
         if isOtp {
-            return "Auto-Fill & Burn"
+            return "Copy & Burn"
         }
         switch type {
         case .file:
@@ -1464,7 +1474,9 @@ public struct ParsedColor: Equatable, Sendable {
     }
 
     private static func parseHex(_ text: String) -> ParsedColor? {
-        let raw = text.hasPrefix("#") ? String(text.dropFirst()) : text
+        // Without the "#", words and numbers such as "facade" and "123456" would count as colours.
+        guard text.hasPrefix("#") else { return nil }
+        let raw = String(text.dropFirst())
         guard raw.allSatisfy(\.isHexDigit) else { return nil }
         switch raw.count {
         case 3:

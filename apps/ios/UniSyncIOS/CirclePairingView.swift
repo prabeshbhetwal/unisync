@@ -56,6 +56,7 @@ struct CirclePairingView: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.nearbyDevices.map(\.id))
 
                 Section("Pair a device") {
+                    DeviceNameRow()
                     Button {
                         showingOffer = true
                     } label: {

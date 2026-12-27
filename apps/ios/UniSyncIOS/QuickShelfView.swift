@@ -1395,12 +1395,14 @@ struct QuickShelfView: View {
                     HStack(spacing: 6) {
                         Text(clip.originDeviceName)
                         Text("·")
-                        Text("Slot 1 Auto-Pin")
+                        Text("Kept at the top")
                         Spacer()
-                        Button("Not an OTP") {
-                            Task {
-                                _ = await controller.performClipAction(.dismissOtp, itemId: clip.id, suppressSender: true)
-                                store.refresh()
+                        Menu("Not a Code") {
+                            NotACodeButtons { suppressSender in
+                                Task {
+                                    _ = await controller.performClipAction(.dismissOtp, itemId: clip.id, suppressSender: suppressSender)
+                                    store.refresh()
+                                }
                             }
                         }
                         .font(.caption.weight(.medium))
@@ -1486,8 +1488,7 @@ struct QuickShelfView: View {
                                         ? UniSyncTokens.color("signal.amber", effectiveScheme)
                                         : UniSyncTokens.color("text.tertiary", effectiveScheme)
                                 )
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
+                                .minimumTouchTarget()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(clip.isPinned ? "Unpin clip" : "Pin clip")
@@ -1503,7 +1504,7 @@ struct QuickShelfView: View {
                                 .background(appearance.accent.color("subtle", for: effectiveScheme), in: Capsule())
                                 .overlay(Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MinimumTargetButtonStyle())
                         .accessibilityLabel("Copy \(clip.typeDisplayLabel)")
                     }
                 }
@@ -1534,14 +1535,7 @@ struct QuickShelfView: View {
                         .opacity(originOnline ? 1.0 : 0.5)
                         .accessibilityHidden(true)
 
-                    Circle()
-                        .fill(
-                            originOnline
-                                ? UniSyncTokens.color("status.success.solid", effectiveScheme)
-                                : UniSyncTokens.color("text.disabled", effectiveScheme)
-                        )
-                        .frame(width: 5, height: 5)
-                        .accessibilityHidden(true)
+                    PresenceDot(online: originOnline, size: 6, scheme: effectiveScheme)
 
                     Text(originDev?.displayName ?? clip.originDeviceName)
                         .font(.caption.weight(.medium))
@@ -1557,7 +1551,7 @@ struct QuickShelfView: View {
 
                     Spacer(minLength: 4)
 
-                    Text(clip.updatedAt, style: .relative)
+                    ClipAge(date: clip.updatedAt)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                         .lineLimit(1)
@@ -1927,7 +1921,7 @@ struct QuickShelfView: View {
             .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: Capsule())
             .overlay(Capsule().stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MinimumTargetButtonStyle())
     }
 
     @ViewBuilder

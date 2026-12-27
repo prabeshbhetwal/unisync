@@ -84,6 +84,7 @@ struct RootTabView: View {
                         .presentationDragIndicator(.visible)
                 }
             }
+            .modifier(ToastOverlay())
             .tint(appearance.accent.fg(for: effectiveScheme))
             .modifier(pairingAlert(inPanel: true))
             .modifier(pairingConfirmation(inPanel: true))
@@ -102,7 +103,9 @@ struct RootTabView: View {
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .tint(appearance.accent.fg(for: effectiveScheme))
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active, initial: true) { _, ready in
+            #if !UNISYNC_APP_STORE
             if ready { store.checkForUpdates(automatic: true) }
+            #endif
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if navigation.tab != .settings, let update = store.updateInfo, update.update_available,
@@ -133,49 +136,14 @@ struct RootTabView: View {
         .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
             incomingPairing = prompt?.incoming == true ? prompt : nil
         }
-        .overlay(alignment: .top) {
-            VStack(spacing: 8) {
-                if remoteArrivals, let arrival = store.arrival {
-                    ToastBanner(
-                        text: "From \(arrival.item.sourceDevice) · \(arrival.item.type.title)",
-                        symbol: "arrow.down.circle.fill",
-                        kind: .info,
-                        actionTitle: "Copy",
-                        action: {
-                            store.copy(arrival.item)
-                            store.dismissArrival()
-                        },
-                        onDismiss: { store.dismissArrival() }
-                    )
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
-                if let deletion = store.visibleDeleteToast {
-                    ToastBanner(
-                        text: "Item removed · Undo available",
-                        symbol: "trash.slash",
-                        kind: .warning,
-                        actionTitle: "Undo",
-                        action: { store.undo(deletion) },
-                        onDismiss: { store.dismissDeleteToast() }
-                    )
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
-                if let toast = store.statusToast {
-                    ToastBanner(
-                        text: toast.text,
-                        symbol: toast.symbol,
-                        kind: toast.kind,
-                        actionTitle: nil,
-                        action: nil,
-                        onDismiss: { store.dismissStatusToast() }
-                    )
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
+        .modifier(ToastOverlay())
+        .overlay {
+            if store.movingProfile {
+                ProgressView("Moving your clips to shared storage…")
+                    .controlSize(.large)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             }
-            .padding(.top, 8)
-            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.arrival?.id)
-            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.visibleDeleteToast?.id)
-            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.statusToast?.id)
         }
         .fullScreenCover(isPresented: Binding(
             get: { !onboardingComplete }, set: { if !$0 { onboardingComplete = true } }
@@ -328,6 +296,7 @@ struct RootTabView: View {
                     .foregroundStyle(active ? AnyShapeStyle(pill.foreground) : AnyShapeStyle(.secondary))
                     .contentShape(Capsule())
                 }
+                .keyboardShortcut(KeyEquivalent(Character("\((DockTab.allCases.firstIndex(of: tab) ?? 0) + 1)")), modifiers: .command)
                 .accessibilityIdentifier("dock.\(tab.rawValue)")
                 .accessibilityLabel(tab.rawValue)
                 .accessibilityValue(badge > 0 ? "\(badge) pending" : "")
@@ -385,7 +354,7 @@ private struct VerificationCodesView: View {
                         onToggleMask: { store.toggleRevealOtp(item) },
                         onCopy: { store.copyOtp(item) }, onBurn: { store.burnOtp(item) },
                         onAutoFillAndBurn: { store.copyAndBurnOtp(item) },
-                        onDismissNotOtp: { store.dismissOtp(item, suppressSender: true) },
+                        onDismissNotOtp: { store.dismissOtp(item, suppressSender: $0) },
                         onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) },
                         onOpenDetails: { detail = item })
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
@@ -404,7 +373,11 @@ private struct VerificationCodesView: View {
             .navigationTitle("Codes")
             .sheet(item: $detail) { PasteDetailSheet(item: $0) }
             .onChange(of: store.activeOtps.map(\.id)) { _, ids in
-                if let detail, !ids.contains(detail.id) { self.detail = nil }
+                guard let open = detail, !ids.contains(open.id) else { return }
+                Task {
+                    let gone = await store.isRemoved(open.id)
+                    if gone, detail?.id == open.id { detail = nil }
+                }
             }
         }
     }

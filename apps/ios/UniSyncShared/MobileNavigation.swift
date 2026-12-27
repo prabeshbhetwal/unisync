@@ -66,15 +66,25 @@ struct ClipDrag: Equatable {
 
 enum IOSSetting: CaseIterable {
     case appearance, device, computers, clipboard, privacy, codes, shortcuts, storage, relay, updates, about
+
+    /// An App Store build is updated by the App Store, so it is compiled with `UNISYNC_APP_STORE`.
+    static var available: [IOSSetting] {
+        #if UNISYNC_APP_STORE
+        allCases.filter { $0 != .updates }
+        #else
+        allCases
+        #endif
+    }
+
     private var keywords: String {
         switch self {
         case .appearance: "Appearance theme system paper graphite accent colour color edge timeline left right " + UniSyncTokens.accentLabels.values.joined(separator: " ")
         case .device: "Device name rename"
         case .computers: "Paired computers remote Mac Windows PC Linux startup hotkeys sync policy automatic clips login permissions display session hotkey presets"
         case .clipboard: "Clipboard & sync automatic download size limit circle rule text links attachments Unlimited MB custom history only off paste incoming"
-        case .privacy: "Spaces & privacy visible spaces work safe local-only deletes fetch link titles arrival banners background arrival notifications ignored apps encryption E2EE keys iCloud backups"
+        case .privacy: "Spaces & privacy visible spaces work safe local-only deletes fetch link titles arrival banners background arrival notifications encryption E2EE keys iCloud backups"
         case .codes: "Verification codes & email OTP mask burn after paste expiration rules IMAP SMS share shortcuts sender mail autofill auto-fill expiry"
-        case .shortcuts: "Shortcuts & keyboard automation Share Extension background transfer grace shared storage capture automation"
+        case .shortcuts: "Shortcuts automation Share Extension background transfer grace shared storage capture automation"
         case .storage: "Storage transfers encrypted backup restore Retention Vault Passphrase archive export cache disk"
         case .relay: "Custom relay server URL token"
         case .updates: "Software updates version release notes"
