@@ -129,6 +129,8 @@ pub struct LinuxRemoteRevisionGuard {
     latest_local_hlc: Option<HlcTimestamp>,
     last_applied_remote_hlc: Option<HlcTimestamp>,
     last_ignored_local_change_ms: Option<u64>,
+    #[cfg(any(target_os = "linux", test))]
+    ignored_selection_seen: bool,
 }
 
 impl LinuxRemoteRevisionGuard {
@@ -176,6 +178,19 @@ impl LinuxRemoteRevisionGuard {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn note_ignored_selection(&mut self, changed: bool, observed_at_ms: u64) {
+        if changed || !self.ignored_selection_seen {
+            self.note_ignored_local_change(observed_at_ms);
+        }
+        self.ignored_selection_seen = true;
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn note_readable_selection(&mut self) {
+        self.ignored_selection_seen = false;
+    }
+
     /// Records UniSync's own clipboard write so subsequent live probes recognize it as our own
     /// write rather than an unpolled local user copy.
     pub fn note_self_write(
@@ -191,6 +206,9 @@ impl LinuxRemoteRevisionGuard {
             if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
                 self.last_applied_remote_hlc = Some(hlc);
             }
+        } else {
+            // Explicit app copies suppress echo and supersede remote writes already preparing.
+            self.local_generation = self.local_generation.wrapping_add(1);
         }
     }
 
@@ -388,10 +406,13 @@ pub fn escape_xdg_desktop_exec(exec_path: &str) -> String {
     for ch in unquoted.chars() {
         match ch {
             '%' => escaped.push_str("%%"),
-            '\\' | '"' | '`' | '$' if needs_quotes => {
-                escaped.push('\\');
+            '\\' if needs_quotes => escaped.push_str(r"\\\\"),
+            '"' | '`' | '$' if needs_quotes => {
+                // The desktop-entry string parser consumes one level before Exec quoting.
+                escaped.push_str(r"\\");
                 escaped.push(ch);
             }
+            '\t' => escaped.push_str(r"\t"),
             _ => escaped.push(ch),
         }
     }
@@ -1112,6 +1133,37 @@ pub fn classify_wayland_watch_stderr(stderr: &str) -> WaylandWatchExitKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_selection_blocks_older_remote_until_a_newer_clip_arrives() {
+        let mut guard = LinuxRemoteRevisionGuard::new();
+        let device = unisync_protocol::DeviceId::from_ed25519_pub(&[9; 32]);
+        let older = HlcTimestamp::new(900, 0, device);
+        let newer = HlcTimestamp::new(1100, 0, device);
+
+        guard.note_ignored_selection(false, 1000);
+        let generation = guard.local_generation();
+        guard.note_ignored_selection(false, 1200);
+        assert_eq!(guard.local_generation(), generation);
+        assert!(guard.can_accept_remote_paste(None, older).is_err());
+        assert_eq!(guard.can_accept_remote_paste(None, newer), Ok(generation));
+        assert_eq!(guard.can_commit_remote_paste(generation, None, newer), Ok(()));
+
+        guard.note_ignored_selection(true, 1300);
+        assert!(guard.can_commit_remote_paste(generation, None, newer).is_err());
+        let generation = guard.local_generation();
+        guard.note_readable_selection();
+        guard.note_ignored_selection(false, 1400);
+        assert_ne!(guard.local_generation(), generation);
+    }
+
+    #[test]
+    fn explicit_clipboard_write_advances_local_revision() {
+        let mut guard = LinuxRemoteRevisionGuard::new();
+        let baseline = guard.local_generation();
+        guard.note_self_write(vec![[1; 32]], None);
+        assert_ne!(guard.local_generation(), baseline);
+    }
     use crate::media::{fingerprint_files, fingerprint_image};
     use std::path::PathBuf;
 
@@ -1503,7 +1555,11 @@ mod tests {
         );
         assert_eq!(
             escape_xdg_desktop_exec("/opt/My Apps/UniSync 100%/$bin/unisync"),
-            "\"/opt/My Apps/UniSync 100%%/\\$bin/unisync\" --minimized"
+            r#""/opt/My Apps/UniSync 100%%/\\$bin/unisync" --minimized"#
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec(r"/opt/a\b"),
+            r#""/opt/a\\\\b" --minimized"#
         );
         assert_eq!(
             escape_xdg_desktop_exec("/usr/bin/unisync --minimized"),
