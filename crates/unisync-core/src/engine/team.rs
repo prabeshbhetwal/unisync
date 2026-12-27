@@ -59,7 +59,7 @@ mod files;
 mod tests;
 use files::{
     free_space, has_room_for, inline_content_matches, matches_offered_size, payload_bytes, reserve_space,
-    total_size, within_limits,
+    total_size,
 };
 
 const LOCAL_USER_SECRET_KV_KEY: &str = "team_user_identity_secret_v1";
@@ -3638,12 +3638,6 @@ impl UniSyncEngine {
                 return Err(EngineError::State(format!(
                     "An item may be sensitive ({label}). Review it before sending."
                 )));
-            }
-            let sizes: Vec<u64> = records.iter().map(|r| r.total_size_bytes).collect();
-            if !within_limits(&sizes) {
-                return Err(EngineError::State(
-                    "These items are too large to send to a team (2 GB per item, 4 GB in total)".into(),
-                ));
             }
             let has_overridden = records.iter().any(|r| overridden_set.contains(&r.id));
 
@@ -7290,9 +7284,7 @@ impl UniSyncEngine {
                     let _ = send.finish();
                     return;
                 }
-                let offered: Vec<u64> = items.iter().map(|i| i.total_size_bytes).collect();
-                let total_bytes = total_size(offered.iter().copied());
-                let fits = within_limits(&offered);
+                let total_bytes = total_size(items.iter().map(|i| i.total_size_bytes));
                 // Normal offers end at FIN. Only a copy of the recorded decision
                 // on this same authenticated stream requests reconciliation.
                 // Bound the trailer to one decision (at most 256 u32 indices)
@@ -7418,13 +7410,13 @@ impl UniSyncEngine {
                 let snapshot =
                     build_arrival_offer_snapshot(&incoming_row, team_name, team_monogram, &items);
                 let is_recovery = recovery.is_some();
-                let action = match if fits { self.register_incoming_offer(
+                let action = match self.register_incoming_offer(
                     &incoming_row,
                     &item_rows,
                     PendingIncomingTeamOffer { snapshot, items },
                     should_auto_accept,
                     recovery,
-                ) } else { Ok(OfferReply::Reject) } {
+                ) {
                     Ok(action) => action,
                     Err(err) => {
                         warn!(%dispatch_id, "could not register Team offer: {err}");

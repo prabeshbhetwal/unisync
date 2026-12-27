@@ -73,12 +73,10 @@ fn text_payload(text: &str) -> TeamItemPayload {
 }
 
 #[test]
-fn size_limits_use_the_received_content() {
+fn deliveries_may_be_large_but_not_larger_than_offered() {
     const MB: u64 = 1024 * 1024;
-    assert!(within_limits(&[MAX_TEAM_ITEM_BYTES, MAX_TEAM_ITEM_BYTES]));
-    assert!(!within_limits(&[MAX_TEAM_ITEM_BYTES + 1]));
-    assert!(!within_limits(&[MAX_TEAM_ITEM_BYTES, MAX_TEAM_ITEM_BYTES, 1]));
-    assert!(!within_limits(&[u64::MAX, u64::MAX]));
+    const GB: u64 = 1024 * MB;
+    assert!(matches_offered_size(&[(5 * GB, 5 * GB), (3 * GB, 3 * GB)]));
     assert!(matches_offered_size(&[(10, 10)]));
     assert!(!matches_offered_size(&[(5 * MB, 10)]));
     // The allowance applies once to the whole delivery.

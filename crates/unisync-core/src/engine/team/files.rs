@@ -6,9 +6,6 @@
 //! release made in `<data_dir>/team-inbox` stay where they are.
 use super::*;
 
-/// Limits apply to what actually arrives, not to what the sender declares.
-pub(super) const MAX_TEAM_ITEM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub(super) const MAX_TEAM_DISPATCH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Room for text recognized in images and for formatting. Earlier releases do
 /// not always count them.
 const TEAM_SIZE_ALLOWANCE: u64 = 1024 * 1024;
@@ -31,17 +28,11 @@ pub(super) fn payload_bytes(payload: &TeamItemPayload) -> u64 {
     total_size(files).max(total_size(inline))
 }
 
-pub(super) fn within_limits(sizes: &[u64]) -> bool {
-    sizes.iter().all(|&s| s <= MAX_TEAM_ITEM_BYTES)
-        && total_size(sizes.iter().copied()) <= MAX_TEAM_DISPATCH_BYTES
-}
-
-/// Whether the accepted payloads are no larger than what was offered.
+/// Whether the accepted payloads are no larger than what was offered. This looks
+/// at what actually arrives. How much may arrive depends on the free space.
 pub(super) fn matches_offered_size(items: &[(u64, u64)]) -> bool {
-    let actual: Vec<u64> = items.iter().map(|(actual, _)| *actual).collect();
-    within_limits(&actual)
-        && items.iter().all(|(actual, offered)| *actual <= offered.saturating_add(TEAM_SIZE_ALLOWANCE))
-        && total_size(actual)
+    items.iter().all(|(actual, offered)| *actual <= offered.saturating_add(TEAM_SIZE_ALLOWANCE))
+        && total_size(items.iter().map(|(actual, _)| *actual))
             <= total_size(items.iter().map(|(_, offered)| *offered)).saturating_add(TEAM_SIZE_ALLOWANCE)
 }
 
