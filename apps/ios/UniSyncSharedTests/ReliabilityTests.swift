@@ -99,6 +99,17 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertFalse(PasteItem(text: "note").burningKeepsClip)
     }
 
+    func testTheReportedDeletionWinsOverTheMissingExpiry() throws {
+        let copied = PasteItem(text: "482910", otpInfo: OtpInfo(code: "482910", channel: .clipboard))
+        func deleted(_ reply: String, burn: Bool) throws -> Bool {
+            try JSONDecoder().decode(NativeOtpConsumeResult.self, from: Data(reply.utf8)).deleted(copied, burn: burn)
+        }
+        XCTAssertTrue(try deleted(#"{"consumed":true,"burned":true}"#, burn: true))
+        XCTAssertTrue(try deleted(#"{"consumed":true,"burned":true}"#, burn: false))
+        XCTAssertFalse(try deleted(#"{"consumed":true,"burned":false}"#, burn: true))
+        XCTAssertFalse(try deleted(#"{"consumed":true}"#, burn: true))
+    }
+
     func testAShortenedPreviewDoesNotHideASecret() {
         let now = Date(timeIntervalSince1970: 1_000)
         let token = "eyJhbGciOiJIUzI1NiJ9." + String(repeating: "a", count: 600) + ".c2lnbmF0dXJl"

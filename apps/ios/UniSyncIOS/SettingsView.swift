@@ -238,6 +238,12 @@ struct SettingsView: View {
 
             case .relay:
                 Section("Relay") {
+                    if let warning = store.relayWarning {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+                            .accessibilityIdentifier("settings.relay.warning")
+                    }
                     DisclosureGroup("Custom Relay Server") {
                         Text("Connect a self-hosted relay for offline syncing. The relay only sees encrypted data.")
                             .font(.footnote)

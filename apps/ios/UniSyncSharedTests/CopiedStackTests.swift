@@ -517,14 +517,32 @@ final class CopiedStackTests: XCTestCase {
 
     @MainActor
     func testACopyIsNotReportedAsFailedWhenTheStackCannotBeReadBack() async {
-        let clip = SyntheticClip.make(text: "Synthetic item")
-        let backend = SyntheticStackBackend(clips: [clip])
-        backend.ackLosesState = true
+        let clips = ["First", "Second", "Third"].map { SyntheticClip.make(text: $0) }
+        let backend = SyntheticStackBackend(clips: clips)
         let controller = CopiedStackController(transport: backend.makeTransport())
-        await controller.bootstrap(initialIDs: [clip.id])
-        let copied = await controller.pasteNext { _, validate in try await validate() }
-        XCTAssertNotNil(copied)
+        await controller.bootstrap(initialIDs: clips.map(\.id))
+        XCTAssertEqual(controller.state.count, 3)
+        var written: [String] = []
+        func copyNext() async -> CopiedStackPasteNextResponse? {
+            await controller.pasteNext { record, validate in
+                try await validate()
+                written.append(try XCTUnwrap(record["id"] as? String))
+            }
+        }
+
+        backend.ackLosesState = true
+        let first = await copyNext()
+        XCTAssertNotNil(first)
+        XCTAssertNil(controller.lastError)
         XCTAssertEqual(controller.notice, "Copied, but the stack could not be reloaded.")
+        XCTAssertFalse(backend.ackLosesState, "The refresh after the copy must have been tried and failed.")
+
+        let second = await copyNext()
+        XCTAssertEqual(second?.state.count, 1)
+        XCTAssertEqual(written.count, 2)
+        XCTAssertEqual(Set(written).count, 2, "The next copy must not repeat a clip.")
+        XCTAssertEqual(controller.state.items.map(\.normalizedClipId),
+                       clips.map { $0.id.lowercased() }.filter { !written.map { $0.lowercased() }.contains($0) })
     }
 
     @MainActor
@@ -648,7 +666,7 @@ private struct SyntheticClip {
 
 @MainActor
 private final class SyntheticStackBackend {
-    /// The engine copied and moved on, but could not read the stack back.
+    /// The next acknowledgement commits, but its reply has no state and the following read fails once.
     var ackLosesState = false
     private struct Entry {
         let entryId: String
@@ -717,6 +735,10 @@ private final class SyntheticStackBackend {
 
         switch operation {
         case "stack.state":
+            if ackLosesState {
+                ackLosesState = false
+                throw WireError(message: "storage_error: the stack could not be read")
+            }
             return ["state": stateDict()]
 
         case "stack.load":
@@ -859,10 +881,6 @@ private final class SyntheticStackBackend {
             }
             return ["state": stateDict()]
 
-        case "stack.ack" where ackLosesState:
-            pending = nil
-            return ["committed": true, "warning": "Copied, but the stack could not be reloaded."]
-
         case "stack.validate", "stack.ack":
             guard let pending, args["ticket"] as? String == "test" else {
                 throw WireError(message: "Invalid ticket")
@@ -872,6 +890,9 @@ private final class SyntheticStackBackend {
             if pending.undo { pushUndo(label: pending.snapshot.label) }
             restore(pending.snapshot)
             lastStagedAtMs = pending.stagedAt
+            if ackLosesState {
+                return ["committed": true, "warning": "Copied, but the stack could not be reloaded."]
+            }
             return ["state": stateDict()]
 
         case "stack.paste_next":

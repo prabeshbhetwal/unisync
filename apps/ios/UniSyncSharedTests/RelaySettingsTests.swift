@@ -27,6 +27,9 @@ final class RelaySettingsTests: XCTestCase {
         let sent = try tokensSent(to: "http://relay.example", reply: refused)
         XCTAssertEqual(sent.tokens, [nil])
         XCTAssertEqual(sent.warning, "Not encrypted.")
+        XCTAssertEqual(RelaySettings.notice(warning: "Not encrypted.", hasToken: true),
+                       "Your access token isn’t sent to this relay. Not encrypted.")
+        XCTAssertEqual(RelaySettings.notice(warning: "Not encrypted.", hasToken: false), "Not encrypted.")
     }
 
     func testOnlyWebAddressesAreAccepted() {

@@ -18,7 +18,7 @@ enum RelaySettings {
         return try SharedNativeCapture.decode(configure(address, token))
     }
 
-    static func savedMessage(warning: String, hasToken: Bool) -> String {
-        "Offline relay saved\(hasToken ? ", but its access token won’t be sent" : ""). \(warning)"
+    static func notice(warning: String, hasToken: Bool) -> String {
+        hasToken ? "Your access token isn’t sent to this relay. \(warning)" : warning
     }
 }

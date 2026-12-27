@@ -26,6 +26,8 @@ if [[ -z "$simulator_id" ]]; then
     exit 1
 fi
 simulator="platform=iOS Simulator,id=$simulator_id"
+simulator_name=$(xcrun simctl list devices --json | jq -er --arg id "$simulator_id" '
+    first(.devices[][] | select(.udid == $id) | .name)')
 simulator_was_booted=0
 if xcrun simctl list devices booted --json 2>/dev/null | python3 -c '
 import json
@@ -164,12 +166,29 @@ PY
 
     (
         peer_id=
-        for ((attempt = 0; attempt < 450; attempt++)); do
+        approved=0
+        refused=
+        for ((attempt = 0; attempt < 1800; attempt++)); do
             if peer_id=$("$cli" --data-dir "$data_dir" status 2>/dev/null | jq -er '.connected_peers[0].device_id'); then
                 "$cli" --data-dir "$data_dir" copy --file "$original"
                 break
             fi
-            sleep 2
+            # The peer's owner has to let the joining device in. Approve only this simulator, joining with the PIN.
+            # iOS can report the simulator's full name or only "iPhone" or "iPad".
+            if [[ "$approved" -eq 0 ]] &&
+                request=$("$cli" --data-dir "$data_dir" pair request 2>/dev/null | jq -ce '.request | select(. != null)'); then
+                if request_id=$(printf '%s' "$request" | jq -er --arg name "$simulator_name" 'select(
+                    .incoming and (.approved | not) and .route == "pin" and .platform == "iOS"
+                    and (.device_name == $name or .device_name == ($name | split(" ")[0]))
+                ) | .request_id'); then
+                    if "$cli" --data-dir "$data_dir" pair approve "$request_id" > /dev/null; then approved=1; fi
+                elif [[ "$request" != "$refused" ]]; then
+                    refused=$request
+                    printf 'A pairing request was not approved, because it is not from %s: %s\n' "$simulator_name" \
+                        "$(printf '%s' "$request" | jq -c '{device_name, platform, route, incoming, approved}')" >&2
+                fi
+            fi
+            sleep 0.5
         done
         test -n "$peer_id" || { printf 'The iOS simulator never connected to the test peer.\n' >&2; exit 1; }
 

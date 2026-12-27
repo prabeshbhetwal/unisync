@@ -158,6 +158,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published private(set) var deviceName: String
     @Published private(set) var relayURL: String
     @Published private(set) var hasRelayToken: Bool
+    /// Why the saved relay can't be used as it is. Shown in the relay settings.
+    @Published private(set) var relayWarning: String?
     @Published var otpConfig: OtpConfig = .default {
         didSet {
             if otpConfig.maskByDefault != oldValue.maskByDefault {
@@ -762,7 +764,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             }
             guard !Task.isCancelled else { return }
 
-            let startup = Task.detached(priority: .userInitiated) { () -> Result<(DataDirOwnerLock, NativeStart), Error> in
+            let startup = Task.detached(priority: .userInitiated) { () -> Result<(DataDirOwnerLock, NativeStart, String?), Error> in
                 do {
                     // Wait briefly if the Share Extension is currently finishing a short P2P push and releasing the lock.
                     var acquired: DataDirOwnerLock?
@@ -810,6 +812,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     let response = bridge.start(dataDir: directory.path, deviceName: activeDeviceName)
                     do {
                         let startResult: NativeStart = try Self.decode(response)
+                        var relayWarning: String?
                         if !savedRelayURL.isEmpty {
                             let storedToken: String?
                             if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
@@ -818,8 +821,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                             } else {
                                 storedToken = nil
                             }
-                            _ = try? RelaySettings.apply(savedRelayURL, token: storedToken) {
-                                bridge.configureRelay(url: $0, token: $1)
+                            do {
+                                relayWarning = try RelaySettings.apply(savedRelayURL, token: storedToken) {
+                                    bridge.configureRelay(url: $0, token: $1)
+                                }.warning.map { RelaySettings.notice(warning: $0, hasToken: storedToken != nil) }
+                            } catch {
+                                relayWarning = "This relay isn’t in use. \(error.localizedDescription)"
                             }
                         }
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
@@ -831,7 +838,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                             // pending/resumable outgoing offers (`needs_sources`) across restarts.
                             // SendStageManager sweeps orphaned directories only after a confirmed idle snapshot.
                         }
-                        return .success((lock, startResult))
+                        return .success((lock, startResult, relayWarning))
                     } catch {
                         lock.release()
                         throw error
@@ -859,6 +866,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             switch outcome {
             case .success(let pair):
                 self.ownerLock = pair.0
+                self.relayWarning = pair.2
                 #if DEBUG && targetEnvironment(simulator)
                 self.engineStartsForUITests += 1
                 #endif
@@ -2058,20 +2066,19 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 #else
                 return
                 #endif
+                var deleted = burn
                 if nativeReady {
                     let response = await NativeCalls.run {
                         UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
                     }
-                    let _: NativeOtpConsumeResult = try Self.decode(response)
+                    let result: NativeOtpConsumeResult = try Self.decode(response)
+                    deleted = result.deleted(item, burn: burn)
                     refresh()
                 }
-                let kept = nativeReady && item.burningKeepsClip
-                if burn, !kept {
-                    removeOtp(item.id)
-                }
-                showToast(burn ? (kept ? "Copied. The clip stays in your history" : "Copied & burned code")
-                              : "Copied verification code",
-                          symbol: burn && !kept ? "flame.fill" : "key.fill", kind: .success)
+                if deleted { removeOtp(item.id) }
+                let toast = deleted ? "Copied & burned code"
+                    : burn ? "Copied. The clip stays in your history" : "Copied verification code"
+                showToast(toast, symbol: deleted ? "flame.fill" : "key.fill", kind: .success)
             } catch {
                 refresh()
                 message = "Could not complete the code action. Check the current Space and code expiry."
@@ -2081,11 +2088,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
 
     func burnOtp(_ item: PasteItem) {
-        let kept = item.burningKeepsClip
-        endOtp(item, failure: "Couldn't burn this code", keepsClip: kept) {
+        endOtp(item, failure: "Couldn't burn this code") {
             let result: NativeOtpConsumeResult = try Self.decode(UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true))
-            guard result.burned else { throw NativeError(message: "The code is still in your history.") }
-            return kept ? "Code marked as used. The clip stays in your history" : "Verification code burned"
+            return result.deleted(item, burn: true)
+                ? ("Verification code burned", true) : ("Code marked as used. The clip stays in your history", false)
         }
     }
 
@@ -2095,13 +2101,14 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 UniSyncIOSBridge.shared.dismissOtp(item.id, suppressSender: suppressSender)
             )
             guard result.dismissed else { throw NativeError(message: "The code is still in your history.") }
-            return result.suppressed ? "Dismissed. Codes from this sender will be ignored" : "Marked as not a code"
+            return (result.suppressed ? "Dismissed. Codes from this sender will be ignored" : "Marked as not a code", true)
         }
     }
 
     /// Removes a code from the screen only after the engine confirms, so a failure never looks like success.
     private func endOtp(
-        _ item: PasteItem, failure: String, keepsClip: Bool = false, _ call: @escaping @Sendable () throws -> String
+        _ item: PasteItem, failure: String,
+        _ call: @escaping @Sendable () throws -> (confirmation: String, removed: Bool)
     ) {
         guard nativeMode else {
             removeOtp(item.id)
@@ -2113,9 +2120,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
         Task { [weak self] in
             do {
-                let confirmation = try await NativeCalls.run(call)
+                let (confirmation, removed) = try await NativeCalls.run(call)
                 guard let self else { return }
-                if !keepsClip { self.removeOtp(item.id) }
+                if removed { self.removeOtp(item.id) }
                 self.hapticWarningCount += 1
                 self.showToast(confirmation, symbol: "key.slash", kind: .info)
             } catch {
@@ -3181,9 +3188,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 }
                 guard let self else { return }
                 self.relayConfigured = !cleanURL.isEmpty
-                if let warning = result.warning {
+                self.relayWarning = result.warning.map {
+                    RelaySettings.notice(warning: $0, hasToken: effectiveToken != nil)
+                }
+                if let notice = self.relayWarning {
                     self.hapticWarningCount += 1
-                    self.message = RelaySettings.savedMessage(warning: warning, hasToken: effectiveToken != nil)
+                    self.message = "Offline relay saved. \(notice)"
                 } else {
                     self.hapticSuccessCount += 1
                     self.showToast(

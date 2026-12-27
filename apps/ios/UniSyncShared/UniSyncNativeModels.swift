@@ -381,7 +381,10 @@ struct NativeUpdateCheck: Decodable, Sendable {
 
 struct NativeOtpConsumeResult: Decodable, Sendable {
     let consumed: Bool
-    let burned: Bool
+    /// Whether the clip was really deleted. Missing from replies that don't report it.
+    let burned: Bool?
+
+    func deleted(_ item: PasteItem, burn: Bool) -> Bool { burned ?? (burn && !item.burningKeepsClip) }
 }
 
 struct NativeOtpDismissResult: Decodable, Sendable {
