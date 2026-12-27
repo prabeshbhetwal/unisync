@@ -176,9 +176,15 @@ function createBackgroundHarness({
       },
       sendNativeMessage(host, msg, cb) {
         nativeCalls.push({ host, msg: { ...msg } });
-        Promise.resolve(nativeHandler ? nativeHandler(host, msg) : null).then(
+        const runtime = this;
+        new Promise((resolve) => resolve(nativeHandler ? nativeHandler(host, msg) : null)).then(
           (res) => cb(res),
-          () => cb(null),
+          (error) => {
+            // As the browser does: the reason is readable during the callback only.
+            runtime.lastError = error;
+            cb(undefined);
+            delete runtime.lastError;
+          },
         );
       },
     },
@@ -1674,4 +1680,19 @@ test("a shortened desktop list reports how many items were left out", async () =
   extra = {};
   const full = await harness.invoke({ type: "NATIVE_LIST" });
   assert.deepEqual([full.truncated, full.omitted], [false, 0]);
+});
+
+test("a missing or broken native host is named, so the popup can say what to install", async () => {
+  for (const [message, expected] of [
+    ["Specified native messaging host not found.", "unregistered"],
+    ["Native host has exited.", "not-started"],
+  ]) {
+    const harness = createBackgroundHarness({
+      nativeHandler() {
+        throw new Error(message);
+      },
+    });
+    const res = await harness.invoke({ type: "PROBE_DESKTOP", force: true });
+    assert.deepEqual([res.desktopActive, res.hostProblem], [false, expected]);
+  }
 });

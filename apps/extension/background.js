@@ -643,6 +643,16 @@ function invalidateOtpCache() {
   });
 }
 
+// Why the last native call failed: "unregistered", "not-started", "" or unknown (null).
+let hostProblem = null;
+
+function classifyHostError(error) {
+  const text = String(error?.message ?? error ?? "");
+  if (/not found|no such native|forbidden/i.test(text)) return "unregistered";
+  if (/exited|communicating|disconnected/i.test(text)) return "not-started";
+  return "";
+}
+
 function native(host, message, timeoutMs = 900) {
   return new Promise((resolve) => {
     let settled = false;
@@ -657,13 +667,20 @@ function native(host, message, timeoutMs = 900) {
       if (typeof globalThis.browser?.runtime?.sendNativeMessage === "function") {
         globalThis.browser.runtime
           .sendNativeMessage(host, message)
-          .then((reply) => finish(reply ?? null))
-          .catch(() => finish(null));
+          .then((reply) => {
+            hostProblem = "";
+            finish(reply ?? null);
+          })
+          .catch((error) => {
+            hostProblem = classifyHostError(error);
+            finish(null);
+          });
         return;
       }
       if (typeof extension?.runtime?.sendNativeMessage === "function") {
         extension.runtime.sendNativeMessage(host, message, (reply) => {
           const failed = extension.runtime.lastError;
+          hostProblem = failed ? classifyHostError(failed) : "";
           finish(failed ? null : (reply ?? null));
         });
         return;
@@ -724,13 +741,16 @@ async function clearCachedProbe() {
 async function probe(force = false) {
   if (!force) {
     const cached = await readCachedProbe();
-    if (cached.fresh) return { ok: true, desktopActive: Boolean(cached.activeHost) };
+    // After a worker restart the reason for a missing host is unknown: ask again.
+    if (cached.fresh && (cached.activeHost || hostProblem !== null)) {
+      return { ok: true, desktopActive: Boolean(cached.activeHost), hostProblem: hostProblem || "" };
+    }
   }
   const reply = await native(NATIVE_HOST, { op: "ping", type: "ping" });
   // The host answers even when UniSync is closed; only desktop_active says it is running.
   const running = reply?.ok === true && reply.data?.desktop_active === true;
   await saveCachedProbe(running ? NATIVE_HOST : undefined);
-  return { ok: true, desktopActive: running };
+  return { ok: true, desktopActive: running, hostProblem: hostProblem || "" };
 }
 
 function isNativeReplyFailure(reply, message) {

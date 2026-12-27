@@ -388,6 +388,17 @@ async function refreshDesktopOtps(force = false) {
   }
 }
 
+function showHostProblem(probeRes) {
+  notice(
+    "host-notice",
+    probeRes?.hostProblem === "unregistered"
+      ? "UniSync Desktop isn't connected to this browser. Install the unisync command-line tool from the UniSync release, then press Register Host in UniSync Desktop. Options has the steps."
+      : probeRes?.hostProblem === "not-started"
+        ? "UniSync's browser helper didn't start. Install the unisync command-line tool from the UniSync release on your PATH, then press Register Host again."
+        : "",
+  );
+}
+
 async function refreshDesktopClips(force = false) {
   const request = ++desktopListRequest;
   if (!linked && !force) {
@@ -1398,6 +1409,7 @@ $("capture").onclick = guard(async () => {
   const ctx = resolveCaptureContext();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
+  showHostProblem(probeRes);
   status();
   if (linked) {
     let clipboardText = "";
@@ -1680,6 +1692,7 @@ void guard(async () => {
   status();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
+  showHostProblem(probeRes);
   status();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();

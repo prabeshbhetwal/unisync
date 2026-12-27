@@ -145,7 +145,11 @@ async function check(force = false) {
     const active = Boolean(reply?.desktopActive);
     result.textContent = active
       ? "Desktop active · Capture hands off to UniSync Desktop with browser Space context."
-      : "Local only · Capture uses the encrypted browser vault.";
+      : reply?.hostProblem === "unregistered"
+        ? "Not connected. Install the unisync command-line tool from the UniSync release, then press Register Host in UniSync Desktop (steps below)."
+        : reply?.hostProblem === "not-started"
+          ? "The browser helper didn't start. Install the unisync command-line tool from the UniSync release on your PATH, then press Register Host again."
+          : "Local only · Capture uses the encrypted browser vault.";
     if (statusChip) {
       statusChip.textContent = active ? "Desktop active" : "Local only";
       statusChip.classList.toggle("linked", active);
