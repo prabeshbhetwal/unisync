@@ -3563,7 +3563,10 @@ async fn exercise_fresh_port(sender_returns_later: bool, change_sender_port: boo
         eventually("delivery reaches the new receiver port after the sender restarts", || async {
             guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == second)
         }).await;
-        guest.engine.respond_team_offer(second, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+        if let Err(err) = guest.engine.respond_team_offer(second, TeamOfferAction::AcceptAll, None, false).await {
+            let row = host.engine.storage().get_team_dispatch(second).unwrap().unwrap();
+            panic!("second offer acceptance failed: {err}; sender status {:?}, reason {:?}", row.status, row.error_reason);
+        }
         eventually("second delivery verified by both peers", || async {
             [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(second)
                 .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified))
