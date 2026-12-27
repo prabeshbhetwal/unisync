@@ -2006,9 +2006,26 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     func copyDerivedText(_ value: String, from item: PasteItem, toast: String) {
-        whenVisible(item.id) {
-            self.writeLocalText(value, expirationDate: item.clipboardExpiration(), toastMessage: toast, promoteItemID: item.id)
+        Task {
+            do {
+                let expiration = try await clipboardExpiration(of: item)
+                whenVisible(item.id) {
+                    self.writeLocalText(value, expirationDate: expiration, toastMessage: toast, promoteItemID: item.id)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                message = "Copy failed: \(error.localizedDescription)"
+            }
         }
+    }
+
+    /// Judges a clip by its whole stored text, because the list holds only a preview of a large clip.
+    func clipboardExpiration(of item: PasteItem) async throws -> Date? {
+        guard item.expiresAt == nil, item.type != .file, item.type != .image else {
+            return item.clipboardExpiration(fullText: nil)
+        }
+        return item.clipboardExpiration(fullText: try await fullText(item))
     }
 
     /// Copies something worked out from the whole clip. The list holds only a preview of a large clip,
@@ -2695,18 +2712,22 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private func writeClipboard(_ copies: [PasteItem], for copy: UUID) async throws -> String {
         let onlyText = copies.allSatisfy { $0.type != .file && $0.type != .image }
         var texts: [String] = []
+        var expirations: [Date?] = []
         var providers: [NSItemProvider] = []
         for item in copies {
             try await requireVisible(item.id)
             switch item.type {
             case .file:
                 providers += try await prepareAttachments(item).map(ClipboardProvider.fileProvider)
+                expirations.append(item.clipboardExpiration(fullText: nil))
             case .image:
                 let image = try await imageRepresentation(item)
                 providers.append(ClipboardProvider.dataProvider(image.bytes, type: image.type))
+                expirations.append(item.clipboardExpiration(fullText: nil))
             default:
                 let text = try await fullText(item)
                 texts.append(text)
+                expirations.append(item.clipboardExpiration(fullText: text))
                 providers.append(ClipboardProvider.dataProvider(Data(text.utf8), type: .utf8PlainText))
             }
         }
@@ -2715,7 +2736,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         // A newer copy replaces this one, even when this one finishes loading later.
         try Task.checkCancellation()
         guard userCopy == copy else { throw CancellationError() }
-        let expiration = copies.compactMap { $0.clipboardExpiration() }.min()
+        let expiration = expirations.compactMap { $0 }.min()
         let pasteboard = UIPasteboard.general
         if onlyText {
             var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
@@ -2746,7 +2767,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     ) async throws {
         try await requireVisible(item.id)
         let pasteboard = UIPasteboard.general
-        let expiration = item.clipboardExpiration()
+        let expiration = item.clipboardExpiration(fullText: nil)
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         options[.expirationDate] = expiration
         switch item.type {
@@ -2777,6 +2798,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 if let html = content.html { values[UTType.html.identifier] = Data(html.utf8) }
                 if let rtf = content.rtf_b64 { values[UTType.rtf.identifier] = rtf }
             }
+            options[.expirationDate] = item.clipboardExpiration(fullText: text)
             guard values.count > 1 else { throw NativeError(message: "No text representation is available.") }
             try await requireVisible(item.id)
             try await beforeWrite()

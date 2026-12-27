@@ -2070,7 +2070,11 @@ struct QuickShelfView: View {
         let shouldBurn = clip.isOtp && (burnOtp || store.otpConfig.burnAfterPaste)
         Task {
             _ = await controller.copyToClipboard(clip, mode: mode, burnOtp: shouldBurn) { response in
-                do { try await store.requireVisible(pasteItem.id) } catch { return false }
+                var expiration = clip.expiresAt
+                do {
+                    if expiration == nil { expiration = try await store.clipboardExpiration(of: pasteItem) }
+                    try await store.requireVisible(pasteItem.id)
+                } catch { return false }
                 guard controller.isVisible(clip) else { return false }
                 if mode == .default && clip.isAttachment {
                     store.copy(pasteItem)
@@ -2082,7 +2086,7 @@ struct QuickShelfView: View {
                 store.writeLocalText(
                     response.text,
                     html: response.clipboardHTML(for: mode, isOtp: clip.isOtp),
-                    expirationDate: clip.expiresAt ?? pasteItem.clipboardExpiration(),
+                    expirationDate: expiration,
                     toastMessage: nil,
                     promoteItemID: nil
                 )

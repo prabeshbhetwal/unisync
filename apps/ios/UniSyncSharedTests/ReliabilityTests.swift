@@ -31,10 +31,10 @@ final class ReliabilityTests: XCTestCase {
 
     func testCopiedSecretsLeaveTheClipboardAndOrdinaryClipsStay() {
         let now = Date(timeIntervalSince1970: 1_000)
-        XCTAssertNil(PasteItem(text: "Lunch at noon").clipboardExpiration(now: now))
+        XCTAssertNil(PasteItem(text: "Lunch at noon").clipboardExpiration(fullText: "Lunch at noon", now: now))
         let token = PasteItem(text: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVlLWhlcmU")
         XCTAssertEqual(
-            token.clipboardExpiration(now: now),
+            token.clipboardExpiration(fullText: nil, now: now),
             now.addingTimeInterval(PasteItem.sensitiveClipboardLifetime)
         )
     }
@@ -87,7 +87,40 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(MobileWorkspace.visibility(reply: ""), .unknown)
     }
 
-    func testJoinedTextLeavesTheClipboardWithItsFirstExpiringClip() {
+    func testAShortenedPreviewDoesNotHideASecret() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let token = "eyJhbGciOiJIUzI1NiJ9." + String(repeating: "a", count: 600) + ".c2lnbmF0dXJl"
+        let shortened = PasteItem(text: String(token.prefix(500)))
+        XCTAssertNil(shortened.clipboardExpiration(fullText: nil, now: now))
+        XCTAssertEqual(
+            shortened.clipboardExpiration(fullText: token, now: now),
+            now.addingTimeInterval(PasteItem.sensitiveClipboardLifetime)
+        )
+    }
+
+    func testAClipShowsOnlyAfterAPositiveAnswerForItsSpace() {
+        var gate = ClipVisibilityGate<String?>()
+        XCTAssertFalse(gate.shows(in: nil))
+        let first = gate.ask()
+        XCTAssertFalse(gate.shows(in: "work"))
+        XCTAssertTrue(gate.answer(.visible, to: first, in: "work"))
+        XCTAssertTrue(gate.shows(in: "work"))
+        XCTAssertFalse(gate.shows(in: "personal"))
+        XCTAssertFalse(gate.shows(in: nil))
+
+        // Going back to the first Space needs a new answer, and the old question no longer counts.
+        let second = gate.ask()
+        XCTAssertFalse(gate.shows(in: "work"))
+        XCTAssertFalse(gate.answer(.visible, to: first, in: "work"))
+        XCTAssertFalse(gate.shows(in: "work"))
+        XCTAssertTrue(gate.answer(.unknown, to: second, in: "work"))
+        XCTAssertFalse(gate.shows(in: "work"))
+        XCTAssertTrue(gate.answer(.visible, to: second, in: nil))
+        XCTAssertTrue(gate.shows(in: nil))
+    }
+
+    @MainActor
+    func testJoinedTextLeavesTheClipboardWithItsFirstExpiringClip() async throws {
         func clip(_ id: String, expiresAtMs: Int64? = nil) -> CopiedStackItem {
             CopiedStackItem(
                 entryId: "entry-\(id)", clipId: id, position: 0, isNext: false, enqueuedAtMs: 0,
@@ -98,10 +131,20 @@ final class ReliabilityTests: XCTestCase {
         let items = [
             clip(plain), clip(late, expiresAtMs: 90_000), clip(soon, expiresAtMs: 60_000), clip(other, expiresAtMs: 1_000),
         ]
-        XCTAssertEqual(
-            CopiedStackItem.earliestExpiry(of: [plain, late, soon], in: items), Date(timeIntervalSince1970: 60)
-        )
-        XCTAssertNil(CopiedStackItem.earliestExpiry(of: [plain], in: items))
+        let now = Date(timeIntervalSince1970: 1_000)
+        let secret = now.addingTimeInterval(PasteItem.sensitiveClipboardLifetime)
+        func expiry(_ ids: [String], text: String = "Lunch at noon") async throws -> Date? {
+            try await CopiedStackItem.earliestExpiry(of: ids, in: items, now: now) { _ in text }
+        }
+        let first = try await expiry([plain, late, soon])
+        XCTAssertEqual(first, Date(timeIntervalSince1970: 60))
+        let ordinary = try await expiry([plain])
+        XCTAssertNil(ordinary)
+        // The preview looks ordinary. Only the whole text shows the access token.
+        let token = try await expiry([plain], text: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl")
+        XCTAssertEqual(token, secret)
+        let unlisted = try await expiry([UUID().uuidString])
+        XCTAssertEqual(unlisted, secret)
     }
 
     @MainActor

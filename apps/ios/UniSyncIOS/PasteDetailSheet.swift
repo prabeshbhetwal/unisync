@@ -23,6 +23,8 @@ struct PasteDetailSheet: View {
     @State private var recognition: String?
     @State private var attachments: [URL] = []
     @State private var previewURL: URL?
+    /// The system share or export screen, which SwiftUI does not know about.
+    @State private var systemScreen: UIViewController?
     @State private var richFormatMode: RichDisplayMode = .formatted
 
     private enum RichDisplayMode: String, CaseIterable, Identifiable {
@@ -445,6 +447,8 @@ struct PasteDetailSheet: View {
             showingImage = false
             previewURL = nil
             sharingWithTeam = false
+            systemScreen?.dismiss(animated: false)
+            systemScreen = nil
         }, close: { dismiss() }))
         .modifier(ToastOverlay())
         .interactiveDismissDisabled(hasUnsavedChanges)
@@ -663,9 +667,10 @@ struct PasteDetailSheet: View {
     private func copyText(_ value: String, toastMessage: String = "Copied", promoteItemID: UUID? = nil) {
         Task {
             do {
+                let expiration = try await store.clipboardExpiration(of: item)
                 try await store.requireVisible(item.id)
                 store.writeLocalText(
-                    value, expirationDate: item.clipboardExpiration(),
+                    value, expirationDate: expiration,
                     toastMessage: toastMessage, promoteItemID: promoteItemID
                 )
             } catch {
@@ -679,6 +684,7 @@ struct PasteDetailSheet: View {
         guard let host = Self.topViewController() else { return }
         let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
         host.present(picker, animated: true)
+        systemScreen = picker
         #endif
     }
 
@@ -692,6 +698,7 @@ struct PasteDetailSheet: View {
             popover.permittedArrowDirections = []
         }
         host.present(activity, animated: true)
+        systemScreen = activity
         #endif
     }
 

@@ -58,8 +58,16 @@ has_only_filter=0
 peer_selected=0
 peer_skipped=0
 others_selected=0
+caller_iterates=0
+# The caller's other xcodebuild arguments also belong to the separate peer run.
+peer_arguments=()
 for argument in "$@"; do
     case "$argument" in
+        -only-testing:* | -skip-testing:*) ;;
+        *) peer_arguments+=("$argument") ;;
+    esac
+    case "$argument" in
+        -test-iterations) caller_iterates=1 ;;
         -only-testing:*)
             has_only_filter=1
             selector=${argument#-only-testing:}
@@ -240,7 +248,8 @@ run_tests() {
 if [[ "$others_selected" -eq 1 ]]; then
     # Hosted runners are slow and shared. A failed test runs again up to twice; every assertion stays.
     if [[ "$peer_skipped" -eq 0 ]]; then set -- "$@" "-skip-testing:$peer_test"; fi
-    run_tests "$test_run" "$results" "$@" -retry-tests-on-failure -test-iterations 3
+    if [[ "$caller_iterates" -eq 0 ]]; then set -- "$@" -retry-tests-on-failure -test-iterations 3; fi
+    run_tests "$test_run" "$results" "$@"
 fi
 if [[ "$peer_selected" -eq 0 ]]; then exit 0; fi
 
@@ -259,7 +268,8 @@ for peer_attempt in 1 2 3; do
     fi
     start_peer "$peer_attempt"
     peer_status=0
-    run_tests "$fixture_run" "$peer_results" "-only-testing:$peer_test" || peer_status=$?
+    run_tests "$fixture_run" "$peer_results" "-only-testing:$peer_test" \
+        ${peer_arguments[@]+"${peer_arguments[@]}"} || peer_status=$?
     if [[ "$peer_status" -eq 0 ]]; then break; fi
 done
 if [[ "$peer_status" -ne 0 ]]; then exit "$peer_status"; fi

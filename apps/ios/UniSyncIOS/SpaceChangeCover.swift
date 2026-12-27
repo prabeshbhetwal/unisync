@@ -1,34 +1,29 @@
 import SwiftUI
 
-/// Covers an open clip as soon as the Space changes, and closes it unless it is still allowed there.
+/// Covers an open clip until UniSync confirms that it may be shown in the current Space, and again
+/// each time the Space changes. Closes the clip when it is not allowed there.
 struct SpaceChangeCover: ViewModifier {
     @EnvironmentObject private var store: UniSyncStore
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
     let itemID: UUID
     /// Closes anything the clip opened on top of itself, which this cover cannot reach.
-    let onCover: () -> Void
+    var onCover: () -> Void = {}
     let close: () -> Void
 
-    /// The Space in which the clip was last known to be allowed.
-    @State private var confirmed: WorkspaceSummary.Access?
+    @State private var gate = ClipVisibilityGate<WorkspaceSummary.Access?>()
 
-    init(itemID: UUID, onCover: @escaping () -> Void = {}, close: @escaping () -> Void) {
-        self.itemID = itemID
-        self.onCover = onCover
-        self.close = close
-    }
-
-    private var current: WorkspaceSummary.Access? { store.workspaceSummary?.access }
-    private var covered: Bool { confirmed != nil && confirmed != current }
+    private var space: WorkspaceSummary.Access? { store.workspaceSummary?.access }
+    private var covered: Bool { store.nativeMode && !gate.shows(in: space) }
 
     func body(content: Content) -> some View {
         content
             .opacity(covered ? 0 : 1)
+            .hiddenFromAccessibility(while: covered)
             .overlay {
                 if covered {
                     VStack(spacing: 16) {
-                        ProgressView("The Space changed. Checking this clip…")
+                        ProgressView("Checking this clip…")
                         Button("Close", action: close).buttonStyle(.bordered)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -40,23 +35,39 @@ struct SpaceChangeCover: ViewModifier {
             .onChange(of: covered) { _, covered in
                 if covered { onCover() }
             }
-            .task(id: current) {
-                guard store.nativeMode, let current else { return }
-                guard confirmed != nil else {
-                    confirmed = current
-                    return
-                }
-                while !Task.isCancelled, confirmed != current {
-                    switch await MobileWorkspace.visibility(of: itemID) {
-                    case .visible: confirmed = current
-                    case .hidden:
-                        close()
-                        return
-                    case .unknown:
-                        // Stay covered. A failed read is no permission to show the clip again.
-                        try? await Task.sleep(for: .seconds(2))
-                    }
-                }
+            .task(id: space) { await check(in: space) }
+    }
+
+    private func check(in space: WorkspaceSummary.Access?) async {
+        guard store.nativeMode else { return }
+        let question = gate.ask()
+        while !Task.isCancelled {
+            let answer = await MobileWorkspace.visibility(of: itemID)
+            // The Space can change while the read is under way. Its reply is then no answer for the new Space.
+            guard !Task.isCancelled, gate.answer(answer, to: question, in: space) else { return }
+            switch answer {
+            case .visible: return
+            case .hidden:
+                store.showToast("Clip unavailable in this Space", symbol: "lock.fill", kind: .warning)
+                close()
+                return
+            case .unknown:
+                // Stay covered. A failed read is no permission to show the clip.
+                try? await Task.sleep(for: .seconds(2))
             }
+        }
+    }
+}
+
+private extension View {
+    /// Leaves the content's own accessibility settings alone while `hidden` is false. A plain
+    /// `accessibilityHidden(false)` on the outside can override them, and iOS 17 has no other choice.
+    @ViewBuilder
+    func hiddenFromAccessibility(while hidden: Bool) -> some View {
+        if #available(iOS 18, *) {
+            accessibilityHidden(true, isEnabled: hidden)
+        } else {
+            accessibilityHidden(hidden)
+        }
     }
 }

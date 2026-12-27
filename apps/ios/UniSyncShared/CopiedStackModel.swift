@@ -1210,7 +1210,9 @@ public final class CopiedStackController: ObservableObject {
     public func joinAll(
         separator: String = "\n",
         clear: Bool = true,
-        write: @MainActor (_ text: String, _ clipIDs: [String]) throws -> Void
+        write: @MainActor (
+            _ text: String, _ clipIDs: [String], _ beforeWrite: @MainActor () async throws -> Void
+        ) async throws -> Void
     ) async -> CopiedStackJoinResponse? {
         await mutate {
             let raw = try await self.request(
@@ -1226,8 +1228,13 @@ public final class CopiedStackController: ObservableObject {
             guard !self.state.locked, !response.joinedText.isEmpty, let ticket = raw["ticket"] as? String else {
                 throw CopiedStackError.invalidResponse("The joined clips are unavailable.")
             }
-            try await self.validate(ticket, generation: self.generation)
-            try write(response.joinedText, response.orderedClipIds)
+            let generation = self.generation
+            var validated = false
+            try await write(response.joinedText, response.orderedClipIds) {
+                try await self.validate(ticket, generation: generation)
+                validated = true
+            }
+            guard validated else { throw CopiedStackError.transport("Clipboard write was not validated.") }
             response.state = try await self.acknowledge(ticket)
             self.notice = "Joined \(response.joinedCount) clips"
             return response

@@ -1225,7 +1225,7 @@ private struct TransferRow: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(transfer.resolvedSavedPaths, id: \.self) { path in
-                    ReceivedFileActions(path: path)
+                    ReceivedFileActions(path: path, receivedBy: transfer.updatedAt)
                 }
             } else if transfer.direction == "incoming" && transfer.status == "offered" {
                 HStack(spacing: 10) {
@@ -1278,6 +1278,7 @@ private struct ReceivedFileActions: View {
     @State private var preview: URL?
     @State private var export: ReceivedFileExport?
     let path: String
+    let receivedBy: Date?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1311,7 +1312,8 @@ private struct ReceivedFileActions: View {
     private func resolve() -> URL? {
         let profile = store.profileResolution.directory
         let url = ReceivedFile.resolve(
-            path, profileDirectory: profile, legacyProfiles: UniSyncSharedContainer.legacyProfiles(for: profile)
+            path, receivedBy: receivedBy, profileDirectory: profile,
+            legacyProfiles: UniSyncSharedContainer.legacyProfiles(for: profile)
         )
         if url == nil {
             store.showToast("This received file is unavailable.", symbol: "exclamationmark.triangle", kind: .warning)

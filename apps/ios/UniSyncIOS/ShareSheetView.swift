@@ -103,7 +103,10 @@ struct ShareSheetView: View {
                     if draft.destination == .clipboard, let problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
                     if ids.count == 1, let clip = clips.first, !clip.isOtp {
                         Button("Share with another app", systemImage: "square.and.arrow.up") { external = true }
-                            .sheet(isPresented: $external) { ClipboardShareView(item: clip) }
+                            .sheet(isPresented: $external) {
+                                ClipboardShareView(item: clip)
+                                    .modifier(SpaceChangeCover(itemID: clip.id, close: { external = false }))
+                            }
                     }
                 }
             }

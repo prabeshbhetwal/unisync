@@ -373,7 +373,8 @@ final class CopiedStackTests: XCTestCase {
 
         // Undo back to [A, B], then test Join All
         _ = await controller.undo()
-        let joined = await controller.joinAll(separator: ", ", clear: true) { text, _ in
+        let joined = await controller.joinAll(separator: ", ", clear: true) { text, _, validate in
+            try await validate()
             XCTAssertEqual(text, "Line One, Line Two")
             XCTAssertEqual(controller.state.count, 2)
         }

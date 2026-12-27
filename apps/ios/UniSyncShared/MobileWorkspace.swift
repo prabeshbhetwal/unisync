@@ -1,5 +1,27 @@
 import Foundation
 
+/// Lets a clip show only after a positive answer for the Space it is shown in.
+struct ClipVisibilityGate<Space: Equatable> {
+    private var question = 0
+    private var allowed: Space?
+
+    /// Starts a new question and withdraws the last answer.
+    mutating func ask() -> Int {
+        allowed = nil
+        question += 1
+        return question
+    }
+
+    /// Returns `false` for a late reply to an older question, which changes nothing.
+    mutating func answer(_ visibility: MobileWorkspace.Visibility, to question: Int, in space: Space) -> Bool {
+        guard question == self.question else { return false }
+        allowed = visibility == .visible ? .some(space) : nil
+        return true
+    }
+
+    func shows(in space: Space) -> Bool { allowed.map { $0 == space } ?? false }
+}
+
 /// Only the encoded request and reply cross the actor boundary. Native operations
 /// can wait for peer responses and must never block SwiftUI's main actor.
 @MainActor
