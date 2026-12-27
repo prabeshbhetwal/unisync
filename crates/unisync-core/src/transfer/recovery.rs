@@ -1,5 +1,84 @@
 use super::*;
 
+fn reserve_incoming_folders(
+    snapshot: &mut TransferSnapshot,
+    root: &Path,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut reserved = HashMap::new();
+    let mut used: HashSet<_> = snapshot
+        .entries
+        .iter()
+        .filter_map(|entry| Some(entry.relative_path.split('/').next()?.to_lowercase()))
+        .collect();
+    let mut renamed = Vec::new();
+    for entry in &mut snapshot.entries {
+        let (first, tail) = entry
+            .relative_path
+            .split_once('/')
+            .map_or((entry.relative_path.as_str(), None), |(first, tail)| {
+                (first, Some(tail))
+            });
+        if tail.is_none() && !entry.is_dir {
+            continue;
+        }
+        let folder = match reserved.entry(first.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(cell) => cell.into_mut(),
+            std::collections::hash_map::Entry::Vacant(cell) => {
+                let mut candidate = first.to_owned();
+                loop {
+                    let path = checked_destination(root, &candidate);
+                    let path = match path {
+                        Ok(path) => path,
+                        Err(_) if std::fs::symlink_metadata(root.join(&candidate)).is_ok() => {
+                            candidate = disambiguate_root_name(first, true, &mut used);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => {
+                            created.push(path);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            candidate = disambiguate_root_name(first, true, &mut used);
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                if candidate != first && renamed.len() < 5 {
+                    renamed.push(format!("{first:?} → {candidate:?}"));
+                }
+                cell.insert(candidate)
+            }
+        };
+        entry.relative_path = match tail {
+            Some(tail) => format!("{folder}/{tail}"),
+            None => folder.clone(),
+        };
+        if entry.is_dir {
+            let directory = checked_destination(root, &entry.relative_path)?;
+            let pending: Vec<_> = directory
+                .ancestors()
+                .take_while(|path| path.starts_with(root) && !path.exists())
+                .map(Path::to_path_buf)
+                .collect();
+            for directory in pending.into_iter().rev() {
+                match std::fs::create_dir(&directory) {
+                    Ok(()) => created.push(directory),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+    }
+    snapshot.note =
+        append_transfer_note(snapshot.note.take(), "Created separate folders", &renamed);
+    Ok(())
+}
+
 // A restored path is usable only while the selected directory and each existing
 // component still resolve inside the original destination.
 pub(crate) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -230,7 +309,6 @@ impl FileTransferStore {
         self.save(&next).map_err(|e| e.to_string())?;
         state.record = next;
         state.restart_worker = false;
-        state.started_at = Instant::now();
         state.cancel_flag = Arc::new(AtomicBool::new(false));
         state.cancel_notify = Arc::new(Notify::new());
         let (tx, rx) = oneshot::channel();
@@ -278,6 +356,24 @@ impl FileTransferStore {
         reason: Option<String>,
     ) -> Result<TransferSnapshot, String> {
         let mut map = self.transfers.write().expect("transfers");
+        let reserved = map
+            .values()
+            .filter(|state| {
+                state.snapshot.direction == TransferDirection::Incoming
+                    && state.snapshot.save_dir.is_some()
+                    && matches!(
+                        state.snapshot.status,
+                        TransferStatus::Transferring | TransferStatus::Failed
+                    )
+            })
+            .fold(0u64, |reserved, state| {
+                reserved.saturating_add(
+                    state
+                        .snapshot
+                        .total_bytes
+                        .saturating_sub(state.snapshot.transferred_bytes),
+                )
+            });
         let state = map.get_mut(&id).ok_or("transfer not found")?;
         if state.snapshot.direction != TransferDirection::Incoming
             || state.snapshot.status != TransferStatus::Offered
@@ -288,7 +384,18 @@ impl FileTransferStore {
         let mut next = state.record.clone();
         next.snapshot.updated_at_ms = now_unix_ms();
         next.snapshot.error = reason;
+        let mut created = Vec::new();
         if let Some(dir) = destination {
+            if next.snapshot.total_bytes > MAX_TRANSFER_BYTES {
+                return Err("file offer exceeds the transfer size limit".into());
+            }
+            if next.snapshot.total_bytes != 0 {
+                check_transfer_space(&dir, next.snapshot.total_bytes.saturating_add(reserved))?;
+            }
+            if let Err(error) = reserve_incoming_folders(&mut next.snapshot, &dir, &mut created) {
+                remove_empty_folders(created);
+                return Err(error);
+            }
             next.partial_key = Some(Uuid::new_v4());
             next.snapshot.save_dir = Some(dir);
             next.snapshot.status = if next.snapshot.total_files == 0 {
@@ -300,9 +407,11 @@ impl FileTransferStore {
         } else {
             next.snapshot.status = TransferStatus::Declined;
         }
-        self.save(&next).map_err(|e| e.to_string())?;
+        if let Err(error) = self.save(&next) {
+            remove_empty_folders(created);
+            return Err(error.to_string());
+        }
         state.record = next;
-        state.started_at = Instant::now();
         state.cancel_flag.store(
             state.snapshot.status == TransferStatus::Declined,
             Ordering::Release,
@@ -353,6 +462,8 @@ impl FileTransferStore {
             .ok_or("offer not accepted")?;
         checked_destination(dir, &entry.relative_path)?;
         let path = resolve_collision_safe_path(dir, &entry.relative_path)?;
+        quarantine_part(part)
+            .map_err(|e| format!("could not mark the received file as downloaded: {e}"))?;
         let receipt = InstallReceipt {
             index,
             path: path.clone(),
@@ -459,4 +570,36 @@ impl FileTransferStore {
         }
         Ok(())
     }
+}
+
+fn remove_empty_folders(created: Vec<PathBuf>) {
+    for path in created.into_iter().rev() {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+#[cfg(windows)]
+fn quarantine_part(path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine_part(path: &Path) -> std::io::Result<()> {
+    let value = format!("0081;{:x};UniSync;", now_unix_ms() / 1000);
+    let status = std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", &value])
+        .arg(path)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("xattr failed"))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn quarantine_part(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }

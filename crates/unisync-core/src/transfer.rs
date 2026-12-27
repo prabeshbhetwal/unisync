@@ -1,9 +1,9 @@
-//! Unlimited-size direct P2P file & folder transfer manager (SendAnywhere / LocalSend style)
+//! Direct P2P file & folder transfer manager
 //! riding over UniSync's existing E2EE TLS 1.3 mTLS QUIC / Tailscale / Tier 3 `iroh` links.
 //!
 //! Architecture highlights:
-//! - **Unlimited file size (bytes to 100+ GB):** streams 256 KiB raw chunks directly from
-//!   `tokio::fs::File` -> QUIC stream -> `tokio::fs::File` in constant < 1 MiB RAM.
+//! - **Bounded streams:** transfers use 256 KiB chunks. Manifest and journal storage
+//!   grow with the number of files.
 //! - **Zero pre-send hashing delay:** enumerates file sizes via `metadata()` immediately,
 //!   computes streaming BLAKE3-256 on the fly during transfer, and verifies cryptographically
 //!   at EOF before atomically renaming `.unisync-part` into the collision-safe destination path.
@@ -13,14 +13,13 @@
 //!   from either sender or receiver at any moment.
 
 mod recovery;
-pub(crate) use recovery::checked_destination;
 use crate::clock::now_unix_ms;
-use crate::storage::{transfers::TransferJournal, StorageError};
 #[cfg(feature = "iroh-transport")]
 use crate::iroh_transport::{read_iroh_message, write_iroh_message};
 use crate::network::{read_wire_message, write_wire_message, NetworkError};
+use crate::storage::{transfers::TransferJournal, StorageError};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -92,6 +91,191 @@ impl TransferSnapshot {
 /// Strictly preempts lower-priority lazy blob pulls and multi-MB bulk file transfers on the
 /// same QUIC connection so large transfers never head-of-line block incoming arrivals.
 pub(crate) const STREAM_PRIORITY_URGENT: i32 = 10;
+pub(crate) const MAX_TRANSFER_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+pub(crate) const MAX_AUTO_ACCEPT_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_TRANSFER_ENTRIES: usize = 10_000;
+const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn check_transfer_space(path: &Path, needed: u64) -> Result<(), String> {
+    let available = fs2::available_space(path)
+        .map_err(|_| "could not check the download folder's free space".to_owned())?;
+    if available < needed.saturating_add(DISK_RESERVE_BYTES) {
+        return Err("not enough free space in the download folder".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn requires_transfer_confirmation(entry: &TransferFileEntry) -> bool {
+    if entry.is_dir {
+        return entry.relative_path.to_ascii_lowercase().ends_with(".app");
+    }
+    entry.unix_mode.is_some_and(|mode| mode & 0o111 != 0)
+        || Path::new(&entry.relative_path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe"
+                        | "msi"
+                        | "msix"
+                        | "msp"
+                        | "com"
+                        | "dll"
+                        | "scr"
+                        | "cpl"
+                        | "bat"
+                        | "cmd"
+                        | "ps1"
+                        | "vbs"
+                        | "vbe"
+                        | "js"
+                        | "jse"
+                        | "wsf"
+                        | "wsh"
+                        | "lnk"
+                        | "url"
+                        | "reg"
+                        | "hta"
+                        | "jar"
+                        | "appimage"
+                        | "apk"
+                        | "pkg"
+                        | "dmg"
+                        | "deb"
+                        | "rpm"
+                        | "sh"
+                        | "bash"
+                        | "zsh"
+                        | "command"
+                        | "desktop"
+                        | "py"
+                )
+            })
+}
+
+/// Maps each incoming component once so sibling collisions cannot merge two folders.
+/// Wire file indices stay unchanged for acknowledgements and resume.
+pub(crate) fn prepare_incoming_names(
+    entries: &mut [TransferFileEntry],
+    windows: bool,
+) -> Result<Vec<String>, &'static str> {
+    let mut paths = HashMap::new();
+    for entry in entries.iter() {
+        let path = entry.relative_path.as_str();
+        if path.len() > 4096
+            || path.contains(['\\', '\0'])
+            || path.as_bytes().get(1) == Some(&b':')
+            || path.split('/').count() > 64
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || paths.insert(path, entry.is_dir).is_some()
+        {
+            return Err("invalid relative path in file offer");
+        }
+    }
+    let mut mapped = HashMap::<String, String>::new();
+    let mut siblings = HashMap::<String, HashSet<String>>::new();
+    let mut renamed = Vec::new();
+    let mut sorted: Vec<_> = entries.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    for entry in sorted {
+        let original = entry.relative_path.as_str();
+        let mut input = String::new();
+        let mut output = String::new();
+        for part in original.split('/') {
+            if paths.get(input.as_str()) == Some(&false) {
+                return Err("a file is listed as a parent folder");
+            }
+            let used = siblings.entry(input.clone()).or_default();
+            let safe = if windows {
+                windows_transfer_component(part)
+            } else {
+                part.to_owned()
+            };
+            if !input.is_empty() {
+                input.push('/');
+            }
+            input.push_str(part);
+            let name = mapped.entry(input.clone()).or_insert_with(|| {
+                let name =
+                    disambiguate_root_name(&safe, paths.get(input.as_str()) != Some(&false), used);
+                if output.is_empty() {
+                    name
+                } else {
+                    format!("{output}/{name}")
+                }
+            });
+            output.clone_from(name);
+        }
+        validate_relative_path(&output)
+            .map_err(|_| "could not use a filename in the file offer")?;
+        if original != output && renamed.len() < 5 {
+            let original = &original[..original.floor_char_boundary(256)];
+            let output = &output[..output.floor_char_boundary(256)];
+            renamed.push(format!("{original:?} → {output:?}"));
+        }
+    }
+    for entry in entries {
+        if let Some(path) = mapped.remove(&entry.relative_path) {
+            entry.relative_path = path;
+        }
+    }
+    Ok(renamed)
+}
+
+fn windows_transfer_component(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut name = mapped.trim_end_matches([' ', '.']).to_owned();
+    let max_bytes = name.floor_char_boundary(240);
+    name.truncate(max_bytes);
+    name.truncate(name.trim_end_matches([' ', '.']).len());
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let number = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    if name.is_empty()
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || matches!(
+            number,
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+    {
+        name.insert(0, '_');
+    }
+    name
+}
+
+pub(crate) fn append_transfer_note(
+    note: Option<String>,
+    label: &str,
+    paths: &[String],
+) -> Option<String> {
+    if paths.is_empty() {
+        return note;
+    }
+    let details = format!("{label}: {}", paths.join(", "));
+    Some(match note {
+        Some(note) if !note.is_empty() => format!("{note}\n{details}"),
+        _ => details,
+    })
+}
 /// QUIC stream priority for lazy clipboard attachment / blob chunk pulls.
 pub(crate) const STREAM_PRIORITY_BLOB: i32 = -5;
 /// QUIC stream priority for multi-MB direct file and Team blob bulk streams.
@@ -261,7 +445,6 @@ pub(crate) struct TransferEntryState {
     record: TransferRecord,
     pub cancel_flag: Arc<AtomicBool>,
     pub cancel_notify: Arc<Notify>,
-    pub started_at: Instant,
     pub receive_lock: Arc<tokio::sync::Mutex<()>>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
     pub active_file_bytes: u64,
@@ -289,7 +472,6 @@ impl TransferEntryState {
             ))),
             cancel_notify: Arc::new(Notify::new()),
             record,
-            started_at: Instant::now(),
             receive_lock: Default::default(),
             response_tx: None,
             active_file_bytes: 0,
@@ -416,6 +598,22 @@ impl FileTransferStore {
             .and_then(|j| j.scope(snapshot.peer_device_id));
 
         let mut map = self.transfers.write().expect("transfers");
+        if snapshot.direction == TransferDirection::Incoming
+            && map
+                .values()
+                .filter(|state| {
+                    state.snapshot.direction == TransferDirection::Incoming
+                        && state.snapshot.peer_device_id == snapshot.peer_device_id
+                        && !state.snapshot.is_terminal()
+                })
+                .take(32)
+                .count()
+                >= 32
+        {
+            return Err(StorageError::Corrupt(
+                "too many pending file offers from this device".into(),
+            ));
+        }
         let std::collections::hash_map::Entry::Vacant(slot) = map.entry(snapshot.transfer_id)
         else {
             return Ok(None);
@@ -571,14 +769,23 @@ impl FileTransferStore {
         id: Uuid,
         f: impl FnOnce(&mut TransferEntryState),
     ) -> Option<TransferSnapshot> {
+        self.progress_if(id, true, f)
+    }
+
+    pub(crate) fn progress_if(
+        &self,
+        id: Uuid,
+        snapshot: bool,
+        f: impl FnOnce(&mut TransferEntryState),
+    ) -> Option<TransferSnapshot> {
         let mut map = self.transfers.write().expect("transfers");
         let entry = map.get_mut(&id)?;
-        if !self.authorized(entry) {
+        if !self.authorized(entry) || entry.cancel_flag.load(Ordering::Acquire) {
             return None;
         }
         f(entry);
         entry.snapshot.updated_at_ms = now_unix_ms();
-        Some(entry.snapshot.clone())
+        snapshot.then(|| entry.snapshot.clone())
     }
 }
 
@@ -589,7 +796,7 @@ pub(crate) fn disambiguate_root_name(
     is_dir: bool,
     used_lower: &mut HashSet<String>,
 ) -> String {
-    if used_lower.insert(base.to_ascii_lowercase()) {
+    if used_lower.insert(base.to_lowercase()) {
         return base.to_string();
     }
     let (stem, ext) = if is_dir {
@@ -609,143 +816,155 @@ pub(crate) fn disambiguate_root_name(
             Some(e) => format!("{stem} ({n}).{e}"),
             None => format!("{stem} ({n})"),
         };
-        if used_lower.insert(candidate.to_ascii_lowercase()) {
+        if used_lower.insert(candidate.to_lowercase()) {
             return candidate;
         }
     }
     let fallback = format!("{stem}-{}", Uuid::now_v7());
-    used_lower.insert(fallback.to_ascii_lowercase());
+    used_lower.insert(fallback.to_lowercase());
     fallback
 }
 
-/// Recursively collects files and folders into validated [`TransferFileEntry`] items
-/// WITHOUT reading/hashing file bytes (so even a 100 GB file starts transferring in < 1 ms!).
+/// Recursively collects files and folders into validated entries without reading file contents.
 pub fn collect_transfer_entries(
     paths: &[PathBuf],
 ) -> std::io::Result<(Vec<TransferFileEntry>, HashMap<u32, PathBuf>, u64)> {
-    let mut entries = Vec::new();
-    let mut source_map = HashMap::new();
-    let mut used_roots = HashSet::new();
-    let mut total_bytes = 0u64;
-    let mut next_index = 0u32;
-
-    for root_path in paths {
-        if !root_path.exists() {
-            continue;
-        }
-        let raw_root_name = root_path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty() && s != "." && s != "..")
-            .unwrap_or_else(|| format!("item-{next_index}"));
-
-        if root_path.is_file() {
-            let meta = std::fs::metadata(root_path)?;
-            let size = meta.len();
-            if validate_relative_path(&raw_root_name).is_err() {
-                continue;
-            }
-            let root_name = disambiguate_root_name(&raw_root_name, false, &mut used_roots);
-            let idx = next_index;
-            next_index += 1;
-            entries.push(TransferFileEntry {
-                file_index: idx,
-                relative_path: root_name,
-                size_bytes: size,
-                is_dir: false,
-                mime_type: guess_mime_from_path(root_path),
-                unix_mode: file_unix_mode(&meta),
-            });
-            source_map.insert(idx, root_path.clone());
-            total_bytes = total_bytes.saturating_add(size);
-        } else if root_path.is_dir() {
-            if validate_relative_path(&raw_root_name).is_err() {
-                continue;
-            }
-            let root_name = disambiguate_root_name(&raw_root_name, true, &mut used_roots);
-            walk_directory_recursive(
-                root_path,
-                &root_name,
-                &mut entries,
-                &mut source_map,
-                &mut total_bytes,
-                &mut next_index,
-            )?;
-        }
-    }
-
-    Ok((entries, source_map, total_bytes))
+    let manifest = collect_transfer_manifest(paths)?;
+    Ok((manifest.entries, manifest.sources, manifest.total_bytes))
 }
 
-fn walk_directory_recursive(
-    dir_path: &Path,
-    rel_prefix: &str,
-    entries: &mut Vec<TransferFileEntry>,
-    source_map: &mut HashMap<u32, PathBuf>,
-    total_bytes: &mut u64,
-    next_index: &mut u32,
-) -> std::io::Result<()> {
-    if validate_relative_path(rel_prefix).is_err() {
-        return Ok(());
-    }
-    let dir_idx = *next_index;
-    *next_index += 1;
-    entries.push(TransferFileEntry {
-        file_index: dir_idx,
-        relative_path: rel_prefix.to_string(),
-        size_bytes: 0,
-        is_dir: true,
-        mime_type: None,
-        unix_mode: None,
-    });
+#[derive(Default)]
+pub(crate) struct CollectedTransfer {
+    pub entries: Vec<TransferFileEntry>,
+    pub sources: HashMap<u32, PathBuf>,
+    pub total_bytes: u64,
+    pub skipped: Vec<String>,
+    pub skipped_count: usize,
+}
 
-    let mut children: Vec<PathBuf> = std::fs::read_dir(dir_path)?
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .collect();
-    children.sort();
-
-    for child in children {
-        let Some(name_os) = child.file_name() else {
-            continue;
-        };
-        let name = name_os.to_string_lossy();
-        if name.is_empty() || name == "." || name == ".." {
-            continue;
-        }
-        let rel = format!("{rel_prefix}/{name}");
-        if validate_relative_path(&rel).is_err() {
-            continue;
-        }
-        // Use symlink_metadata to avoid symlink escape loops
-        let Ok(sym_meta) = std::fs::symlink_metadata(&child) else {
-            continue;
-        };
-        if sym_meta.file_type().is_symlink() {
-            continue;
-        }
-        if sym_meta.is_dir() {
-            walk_directory_recursive(&child, &rel, entries, source_map, total_bytes, next_index)?;
-        } else if sym_meta.is_file() {
-            let size = sym_meta.len();
-            let idx = *next_index;
-            *next_index += 1;
-            entries.push(TransferFileEntry {
-                file_index: idx,
-                relative_path: rel,
-                size_bytes: size,
-                is_dir: false,
-                mime_type: guess_mime_from_path(&child),
-                unix_mode: file_unix_mode(&sym_meta),
-            });
-            source_map.insert(idx, child);
-            *total_bytes = total_bytes.saturating_add(size);
+impl CollectedTransfer {
+    fn skip(&mut self, path: &str, reason: &str) {
+        self.skipped_count += 1;
+        if self.skipped.len() < 5 {
+            let end = path.floor_char_boundary(256);
+            self.skipped.push(format!("{:?} ({reason})", &path[..end]));
         }
     }
-    Ok(())
+
+    fn walk(
+        &mut self,
+        path: &Path,
+        relative: &str,
+        meta: &std::fs::Metadata,
+    ) -> std::io::Result<()> {
+        if relative.len() > 4096
+            || relative.split('/').count() > 64
+            || validate_relative_path(relative).is_err()
+        {
+            self.skip(relative, "unsupported name");
+            return Ok(());
+        }
+        if !meta.is_dir() && !meta.is_file() {
+            self.skip(relative, "not a regular file or directory");
+            return Ok(());
+        }
+        let children = if meta.is_dir() {
+            match std::fs::read_dir(path) {
+                Ok(children) => Some(children),
+                Err(_) => {
+                    self.skip(relative, "folder could not be read");
+                    return Ok(());
+                }
+            }
+        } else {
+            if std::fs::File::open(path).is_err() {
+                self.skip(relative, "file could not be read");
+                return Ok(());
+            }
+            None
+        };
+        if self.entries.len() >= MAX_TRANSFER_ENTRIES {
+            return Err(std::io::Error::other(
+                "transfer exceeds the file count limit",
+            ));
+        }
+        let index = self.entries.len() as u32;
+        let size_bytes = if meta.is_dir() { 0 } else { meta.len() };
+        self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+        if self.total_bytes > MAX_TRANSFER_BYTES {
+            return Err(std::io::Error::other("transfer exceeds the size limit"));
+        }
+        self.entries.push(TransferFileEntry {
+            file_index: index,
+            relative_path: relative.into(),
+            size_bytes,
+            is_dir: meta.is_dir(),
+            mime_type: meta.is_file().then(|| guess_mime_from_path(path)).flatten(),
+            unix_mode: meta.is_file().then(|| file_unix_mode(meta)).flatten(),
+        });
+        if let Some(children) = children {
+            let mut paths = Vec::new();
+            for child in children {
+                match child {
+                    Ok(child) => {
+                        if paths.len() >= MAX_TRANSFER_ENTRIES {
+                            return Err(std::io::Error::other(
+                                "folder exceeds the file count limit",
+                            ));
+                        }
+                        paths.push(child);
+                    }
+                    Err(_) => self.skip(relative, "could not list a folder entry"),
+                }
+            }
+            paths.sort_unstable_by_key(std::fs::DirEntry::file_name);
+            for child in paths {
+                let name = child.file_name();
+                let name_display = format!("{relative}/{}", name.to_string_lossy());
+                if name.to_str().is_none() {
+                    self.skip(&name_display, "filename is not valid Unicode");
+                    continue;
+                }
+                match std::fs::symlink_metadata(child.path()) {
+                    Ok(meta) => self.walk(&child.path(), &name_display, &meta)?,
+                    Err(_) => self.skip(&name_display, "item could not be read"),
+                }
+            }
+        } else {
+            self.sources.insert(index, path.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn collect_transfer_manifest(paths: &[PathBuf]) -> std::io::Result<CollectedTransfer> {
+    let mut manifest = CollectedTransfer::default();
+    let mut used_roots = HashSet::new();
+
+    for root_path in paths {
+        let Some(name) = root_path.file_name().and_then(|name| name.to_str()) else {
+            manifest.skip(
+                "selected item",
+                "filename is missing or is not valid Unicode",
+            );
+            continue;
+        };
+        match std::fs::symlink_metadata(root_path) {
+            Ok(meta) => {
+                let name = disambiguate_root_name(name, meta.is_dir(), &mut used_roots);
+                manifest.walk(root_path, &name, &meta)?;
+            }
+            Err(_) => manifest.skip(name, "item could not be read"),
+        }
+    }
+    Ok(manifest)
 }
 
 /// Resolves a collision-safe destination file path inside `save_dir` for a validated `relative_path`.
-pub fn resolve_collision_safe_path(save_dir: &Path, relative_path: &str) -> Result<PathBuf, String> {
+pub fn resolve_collision_safe_path(
+    save_dir: &Path,
+    relative_path: &str,
+) -> Result<PathBuf, String> {
     validate_relative_path(relative_path)?;
     let mut candidate = save_dir.to_path_buf();
     for seg in relative_path.split('/') {
@@ -927,8 +1146,9 @@ pub(crate) async fn stream_open_file<F: FnMut(u64)>(
                 Some(WireMessage::FileTransferAck {
                     ok: false, error, ..
                 }) => {
-                    return Err(error
-                        .unwrap_or_else(|| "receiver rejected the resume prefix".into()));
+                    return Err(
+                        error.unwrap_or_else(|| "receiver rejected the resume prefix".into())
+                    );
                 }
                 _ => return Err("invalid file resume progress".into()),
             }
@@ -1004,12 +1224,15 @@ struct ResumeProgress<'a> {
 
 impl ResumeProgress<'_> {
     async fn report(&mut self, verified_bytes: u64, ready: bool) -> Result<(), String> {
-        self.send.write_wire(&WireMessage::FileTransferResumeReady {
-            transfer_id: self.transfer_id,
-            file_index: self.file_index,
-            verified_bytes,
-            ready,
-        }).await.map_err(|error| error.to_string())
+        self.send
+            .write_wire(&WireMessage::FileTransferResumeReady {
+                transfer_id: self.transfer_id,
+                file_index: self.file_index,
+                verified_bytes,
+                ready,
+            })
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -1092,10 +1315,8 @@ where
             .map_err(|e| format!("failed creating dir {}: {e}", parent.display()))?;
     }
 
-    let part_path = final_path.with_file_name(format!(
-        ".unisync-part-{}-{}.tmp",
-        transfer_id, file_index
-    ));
+    let part_path =
+        final_path.with_file_name(format!(".unisync-part-{}-{}.tmp", transfer_id, file_index));
 
     if let Err(error) = receive_file_part(
         send,
@@ -1201,7 +1422,15 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
             transfer_id,
             file_index,
         });
-        hash_prefix(&mut file, start_offset, &mut hasher, &mut buf, cancel_flag, progress).await?;
+        hash_prefix(
+            &mut file,
+            start_offset,
+            &mut hasher,
+            &mut buf,
+            cancel_flag,
+            progress,
+        )
+        .await?;
         file
     } else {
         let mut options = OpenOptions::new();
@@ -1312,7 +1541,7 @@ pub(crate) async fn receive_file_part<F: FnMut(u64)>(
     Ok(actual_hash)
 }
 
-/// Computes smoothed speed (bytes/sec) and ETA (seconds) for a transfer snapshot.
+/// Computes the average speed and ETA for bytes transferred since `started_at`.
 pub fn compute_speed_and_eta(
     transferred: u64,
     total: u64,
@@ -1329,6 +1558,28 @@ pub fn compute_speed_and_eta(
         None
     };
     (bytes_per_sec, eta)
+}
+
+/// Recent throughput from one active stream. Resume offsets never enter the sample window.
+#[derive(Default)]
+pub(crate) struct TransferRate(VecDeque<(Instant, u64)>);
+
+impl TransferRate {
+    pub(crate) fn sample(&mut self, bytes: u64, remaining: u64) -> (u64, Option<u64>) {
+        let now = Instant::now();
+        while self.0.len() > 1
+            && self
+                .0
+                .get(1)
+                .is_some_and(|(time, _)| now.duration_since(*time).as_secs() >= 3)
+        {
+            self.0.pop_front();
+        }
+        let (started, baseline) = *self.0.front().unwrap_or(&(now, bytes));
+        self.0.push_back((now, bytes));
+        let delta = bytes.saturating_sub(baseline);
+        compute_speed_and_eta(delta, delta.saturating_add(remaining), started)
+    }
 }
 
 fn guess_mime_from_path(path: &Path) -> Option<String> {
@@ -1398,13 +1649,9 @@ mod tests {
         std::fs::write(a.join("shared/inner.txt"), b"inner-a").unwrap();
         std::fs::write(b.join("shared/inner.txt"), b"inner-b").unwrap();
 
-        let (entries, sources, total_bytes) = collect_transfer_entries(&[
-            file_a,
-            file_b,
-            a.join("shared"),
-            b.join("shared"),
-        ])
-        .unwrap();
+        let (entries, sources, total_bytes) =
+            collect_transfer_entries(&[file_a, file_b, a.join("shared"), b.join("shared")])
+                .unwrap();
 
         let file_rels: Vec<&str> = entries
             .iter()
@@ -1413,7 +1660,10 @@ mod tests {
             .collect();
         assert_eq!(file_rels.len(), 4);
         assert_eq!(sources.len(), 4);
-        assert_eq!(total_bytes, (b"first".len() + b"second".len() + b"inner-a".len() + b"inner-b".len()) as u64);
+        assert_eq!(
+            total_bytes,
+            (b"first".len() + b"second".len() + b"inner-a".len() + b"inner-b".len()) as u64
+        );
         let unique: HashSet<&str> = file_rels.iter().copied().collect();
         assert_eq!(unique.len(), 4, "duplicate relative paths: {file_rels:?}");
         assert!(unique.contains("doc.txt"));
