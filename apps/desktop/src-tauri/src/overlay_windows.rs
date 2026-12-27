@@ -1057,9 +1057,11 @@ pub fn open_quick_overlay(
         payload.privacy_veil = Some(true);
         return Ok(payload);
     }
-    let paste_target = crate::paste_target::capture_external();
-    *lock_unpoisoned(&runtime.paste_target) = paste_target;
+    let initial_target = crate::paste_target::capture_external();
     let summon = capture_platform_summon(app);
+    let paste_target =
+        initial_target.filter(|target| crate::paste_target::capture_external() == Some(*target));
+    *lock_unpoisoned(&runtime.paste_target) = paste_target;
     *lock_unpoisoned(&runtime.summon_anchor) = Some((summon.anchor, summon.override_work_area));
     let mut captured_target = summon.target.unwrap_or_default();
     captured_target.can_auto_paste &= paste_target.is_some();

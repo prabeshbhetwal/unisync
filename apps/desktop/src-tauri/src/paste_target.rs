@@ -1,7 +1,7 @@
 use crate::{lock_unpoisoned, overlay_windows, AppState};
 use tauri::{AppHandle, Manager};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PasteTarget {
     #[cfg(windows)]
     Windows { hwnd: isize, pid: u32 },
