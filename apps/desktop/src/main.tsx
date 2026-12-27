@@ -8,10 +8,12 @@ import { AmbientHudWindow } from "./AmbientHud";
 import { hydrateAppearanceBeforeRender } from "./appearance";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { OtpPillWindow } from "./OtpPill";
+import { detectOs } from "./shortcuts";
 import { QuickOverlayHost } from "./QuickOverlayHost";
 import { ShelfPopoverWindow } from "./ShelfPopover";
 
 hydrateAppearanceBeforeRender();
+document.documentElement.dataset.os = detectOs();
 
 const params = new URLSearchParams(window.location.search);
 const windowRoute = params.get("window");
