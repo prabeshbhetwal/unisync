@@ -58,6 +58,7 @@ import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.otp.OtpHealthChecker
+import org.unisync.android.service.BatteryOptimizationHelper
 import org.unisync.android.otp.OtpHealthOverallStatus
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.PillStyle
@@ -455,13 +456,17 @@ fun OtpSettingsSection(
         SettingRow(
             title = if (health.isSamsungDevice) "Samsung Battery Unrestricted" else "Battery optimization",
             subtitle = if (health.batteryUnrestricted) {
-                "Unrestricted · background OTP capture stays awake."
+                "Unrestricted · Android allows background network access during Doze."
             } else if (health.isSamsungDevice) {
                 health.samsungBatteryGuidance
             } else {
-                "Set UniSync to Unrestricted so Android doesn't sleep OTP capture in the background."
+                "Open App battery usage and choose Unrestricted to reduce delays during Doze."
             },
-            onClick = { runCatching { context.startActivity(OtpHealthChecker.batteryOptimizationIntent(context)) } },
+            onClick = {
+                if (!BatteryOptimizationHelper.launchExemptionFlow(context)) {
+                    actions.message("Open Android Settings → Apps → UniSync → App battery usage.")
+                }
+            },
             trailing = {
                 UniSyncPill(
                     text = if (health.batteryUnrestricted) "Unrestricted" else "Configure",
