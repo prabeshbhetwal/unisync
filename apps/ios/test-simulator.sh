@@ -196,9 +196,12 @@ PY
 fi
 
 test_log="$fixture_dir/xcodebuild-test.log"
+# Hosted runners are slow and shared. A failed test runs again up to twice; every assertion stays.
+# The live peer fixture answers once, so a failed peer test still fails after its retries.
 set +e
 xcodebuild test-without-building -xctestrun "$test_run" -destination "$simulator" \
-    -parallel-testing-enabled NO -resultBundlePath "$results" "$@" > "$test_log" 2>&1
+    -parallel-testing-enabled NO -retry-tests-on-failure -test-iterations 3 \
+    -resultBundlePath "$results" "$@" > "$test_log" 2>&1
 test_status=$?
 set -e
 if [[ "$test_status" -ne 0 ]]; then

@@ -127,34 +127,23 @@ final class ClipboardAndCircleTests: XCTestCase {
             let name = app.textFields["Team name"].firstMatch
             scrollToHittable(name, in: app)
             let title = "QA \(label) \(suffix)"
-            name.tap()
+            focus(name)
             name.typeText(title + "\n")
 
             for (identifier, option) in [("teams.duration", duration), ("teams.joinPolicy", policy)] {
                 let picker = app.buttons[identifier].firstMatch
                 scrollToHittable(picker, in: app)
-                if picker.value as? String != option && !picker.label.contains(option) {
-                    picker.tap()
-                    let choice = app.buttons[option].firstMatch
-                    XCTAssertTrue(choice.waitForExistence(timeout: 5))
-                    // SwiftUI menu buttons can expose a frame before XCTest exposes a hit point.
-                    XCTAssertTrue(app.frame.contains(choice.frame))
-                    choice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                    expectation(for: NSPredicate { _, _ in
-                        picker.value as? String == option || picker.label.contains(option)
-                    }, evaluatedWith: picker)
-                    waitForExpectations(timeout: 5)
-                }
+                choose(option, from: picker, in: app)
             }
             let submit = app.buttons["teams.submitCreate"].firstMatch
             scrollToHittable(submit, in: app)
-            waitForEnabled(submit, timeout: 5)
+            waitForEnabled(submit, timeout: 15)
             submit.tap()
             let current = app.buttons["teams.current"].firstMatch
             expectation(for: NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", title, title), evaluatedWith: current)
-            waitForExpectations(timeout: 12)
+            waitForExpectations(timeout: 30)
             let persistedPolicy = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", policy)).firstMatch
-            XCTAssertTrue(persistedPolicy.waitForExistence(timeout: 5))
+            XCTAssertTrue(persistedPolicy.waitForExistence(timeout: 15))
             XCTAssertEqual(app.buttons["Show invite"].firstMatch.exists, policy != "Locked")
             if duration == "Until dissolved" {
                 XCTAssertTrue(app.staticTexts[duration].exists)
@@ -186,13 +175,14 @@ final class ClipboardAndCircleTests: XCTestCase {
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         XCTAssertLessThan(search.frame.maxY, app.buttons["dock.Clips"].frame.minY)
-        search.tap()
+        focus(search)
         search.typeText("AbsentFixture" + UUID().uuidString.prefix(8))
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: clip)
-        waitForExpectations(timeout: 5)
+        waitForExpectations(timeout: 15)
         app.buttons["Clear text"].firstMatch.tap()
+        focus(search)
         search.typeText(fixture)
-        XCTAssertTrue(clip.waitForExistence(timeout: 8))
+        XCTAssertTrue(clip.waitForExistence(timeout: 20))
     }
 
     @MainActor
@@ -222,17 +212,11 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         let enabled = app.switches["settings.otp.enabled"].firstMatch
         scrollToSettingsControl(enabled, in: app)
-        if enabled.value as? String != "1" {
-            tapSwitchControl(enabled)
-            waitForSwitchValue(enabled, expected: "1", timeout: 5)
-        }
+        setSwitch(enabled, to: "1")
         let maskSetting = app.switches["settings.otp.maskByDefault"].firstMatch
         scrollToSettingsControl(maskSetting, in: app)
         let expected = maskByDefault ? "1" : "0"
-        if maskSetting.value as? String != expected {
-            tapSwitchControl(maskSetting)
-            waitForSwitchValue(maskSetting, expected: expected, timeout: 5)
-        }
+        setSwitch(maskSetting, to: expected)
         let testCapture = app.buttons["settings.otp.testCapture"].firstMatch
         scrollToSettingsControl(testCapture, in: app)
         testCapture.tap()
@@ -245,7 +229,8 @@ final class ClipboardAndCircleTests: XCTestCase {
         let hidden = NSPredicate(format: "label == %@", "Hidden verification code")
         let revealed = NSPredicate(format: "label MATCHES %@", "Verification code [0-9]{6}")
         let initial = maskByDefault ? hidden : revealed
-        XCTAssertTrue(initial.evaluate(with: otpCode))
+        expectation(for: initial, evaluatedWith: otpCode)
+        waitForExpectations(timeout: 10)
         let initialLabel = otpCode.label
 
         // Exercise both transitions on the captured card, including the async visibility check.
@@ -308,7 +293,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         XCTAssertLessThan(search.frame.maxY, app.buttons["dock.Settings"].frame.minY)
-        search.tap()
+        focus(search)
         search.typeText("background arrival notifications")
 
         let notifications = app.switches["settings.backgroundArrivals"].firstMatch
@@ -327,12 +312,8 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         let setting = app.switches["settings.automaticClipboardSync"].firstMatch
         scrollToSettingsControl(setting, in: app)
-        if setting.value as? String != "1" {
-            tapSwitchControl(setting)
-            waitForSwitchValue(setting, expected: "1", timeout: 5)
-        }
-        tapSwitchControl(setting)
-        waitForSwitchValue(setting, expected: "0", timeout: 5)
+        setSwitch(setting, to: "1")
+        setSwitch(setting, to: "0")
 
         // Press Home and settle briefly so cfprefsd flushes UserDefaults and SQLite WAL checkpoints cleanly.
         XCUIDevice.shared.press(.home)
@@ -348,7 +329,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         relaunchedSettings.tap()
         let relaunchedSetting = app.switches["settings.automaticClipboardSync"].firstMatch
         scrollToSettingsControl(relaunchedSetting, in: app)
-        waitForSwitchValue(relaunchedSetting, expected: "0", timeout: 5)
+        waitForSwitchValue(relaunchedSetting, expected: "0", timeout: 15)
 
         let clipboardTab = app.buttons["dock.Clips"]
         XCTAssertTrue(clipboardTab.waitForExistence(timeout: 10))
@@ -362,8 +343,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         relaunchedSettings.tap()
         scrollToSettingsControl(relaunchedSetting, in: app)
-        tapSwitchControl(relaunchedSetting)
-        waitForSwitchValue(relaunchedSetting, expected: "1", timeout: 5)
+        setSwitch(relaunchedSetting, to: "1")
     }
 
     @MainActor
@@ -453,8 +433,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         transferSettings.tap()
         let autoAccept = app.switches["transfers.autoAccept"].firstMatch
         XCTAssertTrue(autoAccept.waitForExistence(timeout: 5))
-        if autoAccept.value as? String != "0" { tapSwitchControl(autoAccept) }
-        waitForSwitchValue(autoAccept, expected: "0", timeout: 5)
+        setSwitch(autoAccept, to: "0")
         app.navigationBars["Transfer settings"].buttons["Done"].tap()
         app.buttons["dock.Clips"].tap()
 
@@ -466,15 +445,15 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         let pin = app.textFields["6-digit PIN"].firstMatch
         XCTAssertTrue(pin.waitForExistence(timeout: 10))
-        pin.tap()
+        focus(pin)
         pin.typeText(code)
         let addressField = app.descendants(matching: .any)["circle.joinAddress"].firstMatch
         if addressField.waitForExistence(timeout: 5) {
-            addressField.tap()
+            focus(addressField)
             addressField.typeText(address)
         } else {
             let fallbackField = app.descendants(matching: .any)["Device address"].firstMatch
-            fallbackField.tap()
+            focus(fallbackField)
             fallbackField.typeText(address)
         }
         let submit = app.buttons["Join with PIN"].firstMatch
@@ -520,8 +499,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         transferSettings.tap()
         XCTAssertTrue(autoAccept.waitForExistence(timeout: 5))
         XCTAssertEqual(autoAccept.value as? String, "0")
-        tapSwitchControl(autoAccept)
-        waitForSwitchValue(autoAccept, expected: "1", timeout: 5)
+        setSwitch(autoAccept, to: "1")
         app.navigationBars["Transfer settings"].buttons["Done"].tap()
 
         app.buttons["dock.Settings"].tap()
@@ -620,6 +598,65 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(control.isHittable, file: file, line: line)
     }
 
+    /// A slow runner can drop a tap while the list still settles, so tap again if nothing changed.
+    /// The final check still requires the exact value.
+    @MainActor
+    private func setSwitch(
+        _ setting: XCUIElement,
+        to expected: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        for _ in 0..<3 {
+            if setting.value as? String == expected { break }
+            tapSwitchControl(setting)
+            if hasSwitchValue(setting, expected: expected, timeout: 10) { break }
+        }
+        waitForSwitchValue(setting, expected: expected, timeout: 5, file: file, line: line)
+    }
+
+    /// The first keyboard on a cold simulator can take seconds to load and drop the field's focus.
+    @MainActor
+    private func focus(_ field: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        let focused = NSPredicate(format: "hasKeyboardFocus == true")
+        for _ in 0..<3 {
+            if focused.evaluate(with: field) { return }
+            field.tap()
+            let wait = XCTNSPredicateExpectation(predicate: focused, object: field)
+            if XCTWaiter().wait(for: [wait], timeout: 15) == .completed { return }
+        }
+        XCTAssertTrue(focused.evaluate(with: field), "The field never received the keyboard", file: file, line: line)
+    }
+
+    /// Picks a menu option and waits for the picker to show it. The menu can still be opening
+    /// when its items first appear, so an item that is still on screen is tapped again.
+    @MainActor
+    private func choose(
+        _ option: String,
+        from picker: XCUIElement,
+        in app: XCUIApplication,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        func isChosen() -> Bool { picker.value as? String == option || picker.label.contains(option) }
+        if isChosen() { return }
+        picker.tap()
+        // The picker's own label is not the option yet, so this can only match the open menu.
+        let choice = app.buttons[option].firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: 15), file: file, line: line)
+        for _ in 0..<3 {
+            guard choice.exists, !isChosen() else { break }
+            XCTAssertTrue(app.frame.contains(choice.frame), file: file, line: line)
+            // SwiftUI menu buttons can expose a frame before XCTest exposes a hit point.
+            choice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline, !(picker.exists && isChosen()) {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            }
+        }
+        XCTAssertTrue(isChosen(), "\(option) was not selected", file: file, line: line)
+    }
+
     @MainActor
     private func tapSwitchControl(_ setting: XCUIElement) {
         let innerSwitch = setting.switches.firstMatch
@@ -638,14 +675,19 @@ final class ClipboardAndCircleTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
+        if !hasSwitchValue(element, expected: expected, timeout: timeout) {
+            XCTAssertEqual(element.value as? String, expected, file: file, line: line)
+        }
+    }
+
+    @MainActor
+    private func hasSwitchValue(_ element: XCUIElement, expected: String, timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if (element.value as? String) == expected {
-                return
-            }
+            if (element.value as? String) == expected { return true }
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }
-        XCTAssertEqual(element.value as? String, expected, file: file, line: line)
+        return false
     }
 
     @MainActor
