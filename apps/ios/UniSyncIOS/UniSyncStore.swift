@@ -1513,7 +1513,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
 
         guard nativeReady else {
-            let error = NativeError(message: "The native engine is not ready.")
+            let error = NativeError(message: "Sync isn’t running yet. Try again in a moment.")
             itemErrors[item.id] = error.localizedDescription
             throw error
         }
@@ -1985,7 +1985,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func requireVisible(_ id: UUID) async throws {
         if nativeMode {
-            guard nativeReady else { throw NativeError(message: "The native engine is not ready.") }
+            guard nativeReady else { throw NativeError(message: "Sync isn’t running yet. Try again in a moment.") }
             let result = try await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
             guard nativeReady, result["visible"] as? Bool == true, deletionWrites[id] == nil else {
                 throw NativeError(message: "Clip unavailable in this Space.")
@@ -2327,7 +2327,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private func canBeginCapture() -> Bool {
         guard appActive, !capturing else { return false }
         guard !nativeMode || nativeReady || nativeState == .starting else {
-            message = "The native engine is not ready."
+            message = "Sync isn’t running yet. Try again in a moment."
             return false
         }
         return true
@@ -2340,10 +2340,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             defer { self.capturing = false }
 
             // If a user taps Paste immediately after launch while the engine is still starting,
-            // wait cleanly for startEngineTask rather than failing with "The native engine is not ready."
+            // wait cleanly for startEngineTask rather than failing at once
             await self.awaitEngineReadyIfStarting()
             guard !self.nativeMode || self.nativeReady else {
-                self.message = "The native engine is not ready."
+                self.message = "Sync isn’t running yet. Try again in a moment."
                 return
             }
 
@@ -2751,7 +2751,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     #endif
 
     private func textRepresentations(_ item: PasteItem) async throws -> NativeItemText {
-        guard !nativeMode || nativeReady else { throw NativeError(message: "The native engine is not ready.") }
+        guard !nativeMode || nativeReady else { throw NativeError(message: "Sync isn’t running yet. Try again in a moment.") }
         if !nativeReady { return NativeItemText(text: item.text, html: item.clipboardHTML, rtf_b64: item.clipboardRTF) }
         let id = item.id
         return try await NativeCalls.run { try Self.decode(UniSyncIOSBridge.shared.itemText(id)) }
@@ -2815,7 +2815,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             guard !task.isCancelled else { throw CancellationError() }
             return urls
         }
-        guard !nativeMode || nativeReady else { throw NativeError(message: "The native engine is not ready.") }
+        guard !nativeMode || nativeReady else { throw NativeError(message: "Sync isn’t running yet. Try again in a moment.") }
         let native = nativeReady
         let directory = ClipboardMaterializationCache(cacheDirectory: cacheDirectory).directory(for: item.id)
         let purge = materializationPurge
@@ -2911,7 +2911,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         guard nativeReady else {
-            message = "The native engine is not ready."
+            message = "Sync isn’t running yet. Try again in a moment."
             return
         }
 
@@ -2992,7 +2992,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             guard let self else { return }
             await self.awaitEngineReadyIfStarting()
             guard self.nativeReady else {
-                self.message = "The native engine is not ready."
+                self.message = "Sync isn’t running yet. Try again in a moment."
                 return
             }
             let response = await NativeCalls.run {
@@ -3021,7 +3021,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         guard nativeReady else {
-            message = "The native engine is not ready."
+            message = "Sync isn’t running yet. Try again in a moment."
             return
         }
         let targetID = peer.deviceId
@@ -3096,7 +3096,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         guard nativeReady else {
-            message = "The native engine is not ready."
+            message = "Sync isn’t running yet. Try again in a moment."
             return
         }
         Task { [weak self] in
@@ -3125,7 +3125,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func delete(_ item: PasteItem) {
         guard !nativeMode || nativeReady else {
-            message = "The native engine is not ready."
+            message = "Sync isn’t running yet. Try again in a moment."
             return
         }
         guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil else { return }
@@ -3300,7 +3300,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         recordBatchOnAllFailed: Bool,
         queueClaim: SharedQueueEntry? = nil
     ) async throws -> SendBatchOfferResult {
-        guard nativeReady else { throw NativeError(message: "Sending files requires the native engine.") }
+        guard nativeReady else { throw NativeError(message: "Sync isn’t running yet. Try again in a moment.") }
         guard !urls.isEmpty else { throw NativeError(message: "Choose files or folders to send.") }
         var seenPeerIDs = Set<String>()
         let uniquePeerIDs = peerIds.filter { !$0.isEmpty && seenPeerIDs.insert($0).inserted }

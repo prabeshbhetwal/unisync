@@ -2535,7 +2535,7 @@ struct TeamDispatchView: View {
             await send()
         }
         // A short preview can omit a key. Confirm all sends, including retries.
-        let name = team?.name ?? "this circle"
+        let name = team?.name ?? "this team"
         if retry {
             reviewTitle = "Retry for the original recipient?"
         } else {

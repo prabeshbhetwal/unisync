@@ -286,7 +286,7 @@ struct SendFilesView: View {
                                 .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                         }
                     } footer: {
-                        if store.hasActiveTransfers && store.sendBatches.contains(where: { $0.activeCount > 0 }) {
+                        if store.preparingBatch != nil || (store.hasActiveTransfers && store.sendBatches.contains(where: { $0.activeCount > 0 })) {
                             Text("Keep UniSync open until this finishes.")
                         }
                     }

@@ -156,7 +156,7 @@ final class CopiedStackTests: XCTestCase {
         XCTAssertTrue(decodedState.canUndo)
         XCTAssertFalse(decodedState.canRedo)
         XCTAssertEqual(decodedState.undoLabel, "paste_next")
-        XCTAssertEqual(decodedState.formattedUndoAction, "Undo Pop")
+        XCTAssertEqual(decodedState.formattedUndoAction, "Undo Copy")
 
         let pastePayload: [String: Any] = [
             "state": stateDict,

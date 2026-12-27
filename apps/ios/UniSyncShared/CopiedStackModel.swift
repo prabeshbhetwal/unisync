@@ -468,7 +468,7 @@ public struct CopiedStackState: Codable, Equatable, Sendable {
         case "reorder": return "Undo Reorder"
         case "reverse": return "Undo Reverse"
         case "set_mode": return "Undo Mode"
-        case "paste_next": return "Undo Pop"
+        case "paste_next": return "Undo Copy"
         case "clear": return "Undo Clear"
         case "join": return "Undo Join"
         case "prune": return "Undo Prune"

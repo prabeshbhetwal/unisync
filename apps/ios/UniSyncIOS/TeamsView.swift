@@ -76,7 +76,7 @@ private struct NewCircleApproval: View {
 
     var body: some View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        TextField("New circle name", text: $name)
+        TextField("New team name", text: $name)
         Button("Create and add") { approve(trimmed) }
             .disabled(trimmed.isEmpty || trimmed.utf8.count > 64)
     }
@@ -242,7 +242,7 @@ struct TeamsView: View {
                 .disabled(busy || loadFailed)
         } else if !waiting && data.requests.isEmpty {
             ContentUnavailableView("No teams yet", systemImage: "person.3",
-                description: Text("Tap Join team to choose a nearby device or use an invite. The other person can create a circle when they approve."))
+                description: Text("Tap Join team to choose a nearby device or use an invite. The other person can create a team when they approve."))
                 .listRowBackground(Color.clear)
         }
     }
@@ -340,7 +340,7 @@ struct TeamsView: View {
             ? (data.rooms.count == 1 ? data.rooms.first : nil)
             : data.rooms.first { $0.id == roomID }
         Section {
-            Text("Choose someone on the same network. They can select a circle or create one when they approve. Your personal clipboard history stays private.")
+            Text("Choose someone on the same network. They can choose a team or create one when they approve. Your personal clipboard history stays private.")
                 .font(.footnote).foregroundStyle(.secondary)
                 .accessibilityIdentifier("teams.join.nearby")
             if data.nearbyDevices.isEmpty {
@@ -390,13 +390,13 @@ struct TeamsView: View {
             Button { requestCamera() } label: { Label("Scan team QR", systemImage: "qrcode.viewfinder") }
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
             if !link && (!data.rooms.isEmpty || !roomID.isEmpty) {
-                Picker("Room for this code", selection: $roomID) {
-                    Text(data.rooms.count == 1 ? (data.rooms.first?.label ?? "Choose a room") : "Choose a room").tag("")
+                Picker("Team for this code", selection: $roomID) {
+                    Text(data.rooms.count == 1 ? (data.rooms.first?.label ?? "Choose a team") : "Choose a team").tag("")
                     ForEach(data.rooms) { room in
                         Text(room.label).tag(room.id)
                     }
                     if !roomID.isEmpty && !data.rooms.contains(where: { $0.id == roomID }) {
-                        Text("Room unavailable").tag(roomID)
+                        Text("Team unavailable").tag(roomID)
                     }
                 }
             }
@@ -481,7 +481,7 @@ struct TeamsView: View {
                 .font(.footnote).foregroundStyle(.secondary)
             if request.incoming {
                 if request.hostChooses {
-                    Text("Choose a circle below or create a new one. Your clipboard history stays private.")
+                    Text("Choose a team below or create a new one. Your clipboard history stays private.")
                     ForEach((snapshot?.teams ?? []).filter { $0.canInvite && $0.joinPolicy == "code_and_nearby" }) { circle in
                         Button("Add to " + circle.name) {
                             confirm("Codes match", "Only add \(request.name) to \(circle.name) if their device shows \(request.code).", requestID: request.id) {
@@ -514,7 +514,7 @@ struct TeamsView: View {
             }
         } header: {
             if request.hostChooses {
-                Text(request.incoming ? "Request to join a circle" : "Waiting for \(request.device) to choose a circle")
+                Text(request.incoming ? "Request to join a team" : "Waiting for \(request.device) to choose a team")
             } else {
                 Text(request.incoming ? "Join request · \(title)" : "Waiting for \(title)")
             }
@@ -672,7 +672,7 @@ struct TeamsView: View {
         let whom = device.map { "\($0.name) (\($0.platform)) belonging to \(person.name)" }
             ?? "\(person.name) and all their devices"
         let label = device == nil ? "Revoke member" : "Revoke device"
-        confirm(label, "Remove \(whom) from \(team.name)? They will lose access to this circle.", destructive: true) {
+        confirm(label, "Remove \(whom) from \(team.name)? They will lose access to this team.", destructive: true) {
             var args = team.target
             args["userId"] = person.id
             args["scope"] = device == nil ? "person" : "device"
@@ -768,7 +768,7 @@ struct TeamsView: View {
                         store.selectedTeamID = id
                         store.showToast(notice.text, kind: .success)
                     } else {
-                        store.showToast("That circle is no longer available. Check with the host.", kind: .warning)
+                        store.showToast("That team is no longer available. Check with the host.", kind: .warning)
                     }
                 } else {
                     store.showToast(notice.text, kind: notice.success ? .success : .warning)
@@ -827,7 +827,7 @@ private extension UniSyncStore {
                     teamNotice = (message, true, nil)
                 default:
                     guard let id = reply["id"] as? String, !id.isEmpty, id != TeamJoinState.hostChooses else {
-                        teamNotice = ("Couldn’t confirm the circle. Check Teams & members.", false, nil)
+                        teamNotice = ("Couldn’t confirm the team. Check Teams & members.", false, nil)
                         return
                     }
                     teamNotice = (message, true, id)
