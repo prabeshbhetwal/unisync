@@ -81,7 +81,10 @@ fun CircleScreen(
 ) {
     val scope = rememberCoroutineScope()
     var requesting by remember { mutableStateOf(false) }
+    val join = remember { JoinCircleDraft() }
     var showScanner by rememberSaveable { mutableStateOf(false) }
+    // Coming back to this tab must not start the camera.
+    LaunchedEffect(active) { if (!active) showScanner = false }
     val shownNearby = remember { mutableSetOf<String>() }
     val nearby = status?.nearby.orEmpty()
 
@@ -128,7 +131,7 @@ fun CircleScreen(
             Text("Nearby on this network", style = MaterialTheme.typography.titleMedium)
         }
         if (nearby.isEmpty()) {
-            item {
+            item(key = "nearby-empty") {
                 Text(
                     "No nearby devices found yet.",
                     color = UniSyncTheme.colors.text.secondary,
@@ -187,10 +190,12 @@ fun CircleScreen(
                 OutgoingNearbyPairingCard(prompt = prompt, actions = actions)
             }
         }
-        item { CircleHeaderCard() }
-        item { DevicesSection(status, actions) }
+        item(key = "circle-header") { CircleHeaderCard() }
+        item(key = "devices") { DevicesSection(status, actions) }
         item(key = "add-device") { AddDeviceCard(status, actions, active = active) }
-        item { JoinCircleCard(actions = actions, onOpenScanner = { showScanner = true }) }
+        item(key = "join-circle") {
+            JoinCircleCard(actions = actions, draft = join, onOpenScanner = { showScanner = true })
+        }
     }
 }
 
@@ -253,11 +258,16 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
             onClick = {
                 cancelling = true
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve = false) }
-                    }
+                    }.getOrNull()
                     cancelling = false
-                    actions.message("Pairing request cancelled")
+                    if (result?.optBoolean("ok") == true) {
+                        actions.message("Pairing request cancelled")
+                    } else {
+                        actions.rejectFeedback()
+                        actions.message("Couldn't cancel. Decline it on ${prompt.deviceName}.")
+                    }
                 }
             }
         ) {

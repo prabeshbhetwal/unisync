@@ -11,12 +11,14 @@ import org.unisync.android.ui.state.ClipFilter
 
 /** One search and its opaque keyset cursor. Filters must run before the engine cuts the page. */
 internal class ClipboardHistory(
-    private val query: String,
+    query: String,
     private val filter: ClipFilter,
     private val peerId: String?,
     private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport
 ) {
+    private var query = query
     private var page by mutableStateOf<ShelfQueryResponse?>(null)
+    private var pageQuery = query
     private var generation = 0L
     var loading by mutableStateOf(true)
         private set
@@ -31,12 +33,21 @@ internal class ClipboardHistory(
             .map { it.pasteItem }
     }
 
+    private class ScopeChanged : IllegalStateException()
+
     private fun ShelfQueryResponse.scope() = ShelfSpacesInfo(
         enabled = spacesEnabled, effectiveScope = effectiveSpace, workSafe = workSafe
     )
 
+    /** Shows results for [text]. The current results stay until the new ones arrive. */
+    suspend fun search(text: String) {
+        query = text
+        load()
+    }
+
     suspend fun load(append: Boolean = false) {
-        if (append && (loading || !hasMore)) return
+        if (append && (loading || !hasMore || query != pageQuery)) return
+        val text = query
         val request = ++generation
         val previous = page.takeIf { append }
         loading = true
@@ -53,12 +64,12 @@ internal class ClipboardHistory(
                 var batch: ShelfQueryResponse
                 do {
                     val args = QuickShelfCodec.encodeQueryArgs(
-                        query = query, tab = peerId ?: TAB_ALL, smartLens = filter.smartLens,
+                        query = text, tab = peerId ?: TAB_ALL, smartLens = filter.smartLens,
                         pinnedOnly = filter == ClipFilter.PINNED, sortOrder = "pinned_first",
                         cursor = cursor, limit = remaining.coerceAtMost(500), includeHits = false
                     )
                     batch = QuickShelfCodec.parseQueryResponse(transport.request("shelf.query", args))
-                    check(scope == null || scope == batch.scope())
+                    if (scope != null && scope != batch.scope()) throw ScopeChanged()
                     scope = batch.scope()
                     check(batch.nextCursor == null || batch.nextCursor != cursor)
                     items.addAll(batch.items.filter { seen.add(it.id) })
@@ -67,13 +78,18 @@ internal class ClipboardHistory(
                 } while (cursor != null && remaining > 0 && batch.items.isNotEmpty() && !append)
                 batch.copy(items = items)
             }
-            if (generation == request) page = result
+            if (generation == request) {
+                page = result
+                pageQuery = text
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             if (e !is Exception && e !is UnsatisfiedLinkError) throw e
             if (generation == request) {
-                page = null
+                // A brief failure keeps the clips on screen. Clips from another Space, or for
+                // another search, must not stay.
+                if (e is ScopeChanged || text != pageQuery) page = null
                 failed = true
             }
         } finally {

@@ -77,6 +77,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -2633,15 +2634,17 @@ internal fun QuickShelfContent(
                                         c.isDark
                                     )
 
+                                    // The swipe state keeps its first callback, so read the clip as it is now.
+                                    val latest by rememberUpdatedState(clip)
                                     val dismissState = rememberSwipeToDismissBoxState(
                                         confirmValueChange = { value ->
                                             when (value) {
                                                 SwipeToDismissBoxValue.StartToEnd -> {
-                                                    scope.launch { controller.togglePinClip(clip) }
+                                                    scope.launch { controller.togglePinClip(latest) }
                                                     false
                                                 }
                                                 SwipeToDismissBoxValue.EndToStart -> {
-                                                    requestDeleteClip(clip)
+                                                    requestDeleteClip(latest)
                                                     false
                                                 }
                                                 SwipeToDismissBoxValue.Settled -> false

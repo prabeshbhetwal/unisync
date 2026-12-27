@@ -421,18 +421,25 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
     }
 }
 
+/** The PIN and link are secrets: held by the screen, never in saved instance state. */
+internal class JoinCircleDraft {
+    var pin by mutableStateOf("")
+    var uri by mutableStateOf("")
+}
+
 /** Join a circle: scan QR via CameraX, enter 6-digit PIN + Host:Port / iroh NodeId, or paste link. */
 @Composable
 internal fun JoinCircleCard(
     actions: ClipActions,
+    draft: JoinCircleDraft,
     onOpenScanner: (() -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pin by remember { mutableStateOf("") }
-    var addr by remember { mutableStateOf("") }
-    var uri by remember { mutableStateOf("") }
+    var pin by draft::pin
+    var addr by rememberSaveable { mutableStateOf("") }
+    var uri by draft::uri
     var busyPin by remember { mutableStateOf(false) }
     var busyUri by remember { mutableStateOf(false) }
 

@@ -137,7 +137,7 @@ fun ClipboardScreen(
 ) {
     val c = UniSyncTheme.colors
     val fabExpanded by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
-    var detailId by remember { mutableStateOf<String?>(null) }
+    var detailId by rememberSaveable { mutableStateOf<String?>(null) }
     var receiptItemId by remember { mutableStateOf<String?>(null) }
     // PRO-86 Wave 2: in-app sharing reuses the compact bottom share sheet (no capture ticket,
     // so the Clipboard destination shows existing metadata read-only).
@@ -249,27 +249,30 @@ fun ClipboardScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
                 ) {
+                    if (loadFailed && sections.isNotEmpty()) {
+                        item(key = "clipboard-refresh-failed") {
+                            TextButton(
+                                onClick = onLoadMore,
+                                enabled = !loading,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            ) { Text("Couldn’t refresh · Retry") }
+                        }
+                    }
                     sections.forEach { section ->
                         item(key = "header-${section.title}") { SectionLabel(section.title) }
                         items(section.items, key = { it.id }) { item ->
+                            // The swipe state keeps its first callback, so read the clip as it is now.
+                            val latest by rememberUpdatedState(item)
                             val dismissState = rememberSwipeToDismissBoxState(
                                 confirmValueChange = { value ->
                                     when (value) {
-                                        SwipeToDismissBoxValue.StartToEnd -> {
-                                            actions.togglePin(item)
-                                            false // snap back cleanly after toggling pin
-                                        }
-                                        SwipeToDismissBoxValue.EndToStart -> {
-                                            if (item.isPinned) {
-                                                confirmPinned = item
-                                                false
-                                            } else {
-                                                actions.delete(item)
-                                                true
-                                            }
-                                        }
-                                        SwipeToDismissBoxValue.Settled -> false
+                                        SwipeToDismissBoxValue.StartToEnd -> actions.togglePin(latest)
+                                        SwipeToDismissBoxValue.EndToStart ->
+                                            if (latest.isPinned) confirmPinned = latest else actions.delete(latest)
+                                        SwipeToDismissBoxValue.Settled -> Unit
                                     }
+                                    // The card always returns; the list removes it when the clip goes.
+                                    false
                                 }
                             )
                             val selectable = selectionActive && !item.isOtp
@@ -417,8 +420,12 @@ fun ClipboardScreen(
                             }
                         }
                     }
-                    if (hasMore || loadFailed || (loading && sections.isEmpty())) {
+                    if (hasMore || (loadFailed || loading) && sections.isEmpty()) {
                         item(key = "clipboard-page") {
+                            // Reaching the end loads the next page. The button stays for a retry.
+                            LaunchedEffect(hasMore, loading, loadFailed) {
+                                if (hasMore && !loading && !loadFailed) onLoadMore()
+                            }
                             TextButton(
                                 onClick = onLoadMore,
                                 enabled = !loading,

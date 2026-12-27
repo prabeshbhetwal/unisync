@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -570,12 +571,13 @@ private fun MainScaffold(
 
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     val peerId = selectedPeerId?.takeIf { id -> status?.peers?.any { it.deviceId == id } == true }
-    val history = remember(query, filter, peerId, summary.space, status?.deviceId) {
+    val tabStates = rememberSaveableStateHolder()
+    val history = remember(filter, peerId, summary.space, status?.deviceId) {
         ClipboardHistory(query, filter, peerId)
     }
-    LaunchedEffect(history, stateVersion) {
+    LaunchedEffect(history, query, stateVersion) {
         if (query.isNotBlank()) delay(120)
-        history.load()
+        history.search(query)
     }
     LaunchedEffect(stateVersion) {
         val loadedOtpConfig = withContext(Dispatchers.IO) {
@@ -822,7 +824,8 @@ private fun MainScaffold(
                     modifier = Modifier.fillMaxSize(),
                     label = "tab"
                 ) { current ->
-                    when (current) {
+                    // Drafts, choices and searches in a tab come back when the tab does.
+                    tabStates.SaveableStateProvider(current) { when (current) {
                         AppTab.CLIPBOARD -> ClipboardScreen(
                             items = visibleItems,
                             status = status,
@@ -835,7 +838,7 @@ private fun MainScaffold(
                             loading = history.loading,
                             loadFailed = history.failed,
                             hasMore = history.hasMore,
-                            onLoadMore = { scope.launch { history.load(append = history.hasMore) } },
+                            onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
                             pendingRemovalCount = pending.size,
                             pendingSecondsLeft = secondsLeft,
                             nowMs = nowMs,
@@ -884,7 +887,7 @@ private fun MainScaffold(
                             onUpdateChecked = { updateInfo = it },
                             listState = settingsListState
                         )
-                    }
+                    } }
                 }
             }
 

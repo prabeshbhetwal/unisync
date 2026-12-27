@@ -40,7 +40,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -444,31 +446,43 @@ fun ClipDetailSheet(
     val kind = item.kind()
     val editable = kind == ClipKind.TEXT || kind == ClipKind.CODE || kind == ClipKind.RICH || kind == ClipKind.URL
     val supportsPlainCopy = !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
-    var editing by remember(item.id, item.updatedMs) { mutableStateOf(false) }
+    val edit = viewModel<ClipEditDraft>()
+    val editing = editable && edit.isEditing(item.id)
     val needsFullText = remember(item.id, item.updatedMs) {
         !item.isAttachment && item.totalSizeBytes > item.previewText.encodeToByteArray().size
     }
-    var fullTextReady by remember(item.id, item.updatedMs) { mutableStateOf(!needsFullText) }
-    var fullText by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
-    var draft by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
+    // Keyed on the clip only, so a pin or tag from another device doesn't close an edit.
+    var fullTextReady by remember(item.id) { mutableStateOf(!needsFullText) }
+    var fullTextFailed by remember(item.id) { mutableStateOf(false) }
+    var fullTextRetry by remember(item.id) { mutableIntStateOf(0) }
+    var fullText by remember(item.id) { mutableStateOf(item.displayText()) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
 
-    LaunchedEffect(item.id, item.updatedMs) {
-        if (needsFullText) {
+    LaunchedEffect(item.id, item.updatedMs, fullTextRetry) {
+        fullTextFailed = false
+        if (!needsFullText) {
+            fullText = item.displayText()
+            fullTextReady = true
+        } else {
             val hydrated = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.itemText(item.id)?.text }.getOrNull()
             }
             if (!hydrated.isNullOrEmpty()) {
                 fullText = hydrated
-                draft = hydrated
                 fullTextReady = true
+            } else {
+                fullTextReady = false
+                fullTextFailed = true
             }
         }
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            edit.stop()
+            onDismiss()
+        },
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = c.surface.base,
@@ -513,11 +527,24 @@ fun ClipDetailSheet(
                 resolvedText = fullText,
                 kind = kind,
                 editing = editing,
-                draft = draft,
-                onDraftChange = { draft = it },
+                draft = edit.text,
+                onDraftChange = { edit.text = it },
                 onViewImage = onViewImage,
                 onCopyValue = onCopyValue
             )
+
+            if (fullTextFailed) {
+                TextButton(
+                    onClick = { fullTextRetry++ },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) { Text("Couldn't load the full text · Retry") }
+            }
+            if (editing && fullTextReady && edit.conflictsWith(fullText)) {
+                ClipEditConflict(
+                    onKeepMine = { edit.keepMine(fullText) },
+                    onUseTheirs = { edit.start(item.id, fullText) }
+                )
+            }
 
             if (!editing) {
                 org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
@@ -541,10 +568,10 @@ fun ClipDetailSheet(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            onSaveEdit(draft)
-                            editing = false
+                            onSaveEdit(edit.text)
+                            edit.stop()
                         },
-                        enabled = draft.isNotBlank() && draft != fullText,
+                        enabled = edit.text.isNotBlank() && edit.text != fullText,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
@@ -555,10 +582,7 @@ fun ClipDetailSheet(
                         )
                     ) { Text("Save changes") }
                     OutlinedButton(
-                        onClick = {
-                            editing = false
-                            draft = fullText
-                        },
+                        onClick = edit::stop,
                         modifier = Modifier.heightIn(min = 48.dp),
                         shape = CircleShape
                     ) { Text("Cancel") }
@@ -641,7 +665,7 @@ fun ClipDetailSheet(
                         }
                     } else if (editable) {
                         OutlinedButton(
-                            onClick = { editing = true },
+                            onClick = { edit.start(item.id, fullText) },
                             enabled = fullTextReady,
                             modifier = Modifier
                                 .weight(1f)
