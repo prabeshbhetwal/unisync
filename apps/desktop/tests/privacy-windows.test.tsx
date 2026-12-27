@@ -572,6 +572,23 @@ test("Enter in search copies the first result, and Backspace never removes a cli
   delete replies.paste_item;
 });
 
+test("Enter straight after typing in the main window never copies a clip from the list before", async () => {
+  await mount(<App />);
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
+  search.focus();
+  try {
+    Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: false, configurable: true });
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(search, "meeting");
+    search.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+    await Promise.resolve();
+    search.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as unknown as Event);
+    await Bun.sleep(20);
+    expect(calls).not.toContain("paste_item");
+  } finally {
+    Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true });
+  }
+});
+
 test("holding Enter or Delete acts once and never reaches the next clip", async () => {
   const previous = replies.search_items_page;
   replies.search_items_page = { items: [clip, { ...clip, id: "next" }, { ...clip, id: "third" }], next_cursor: null, has_more: false, total_count: 3 };
@@ -1141,6 +1158,50 @@ for (const mode of ["shelf", "stack"] as const) {
       expect(pasted()).toEqual(["meeting", "older"]);
     } finally {
       replies.list_items = [clip];
+      delete replies.paste_item;
+    }
+  });
+
+  test(`${mode}: Enter straight after typing pastes a match, never a clip from the list before`, async () => {
+    replies.list_items = clips;
+    replies.paste_item = clip;
+    try {
+      const search = await openOverlay(mode);
+      search.focus();
+      // Without act, only the work React does before the next key has been done when Enter comes.
+      Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: false, configurable: true });
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(search, "meeting");
+      search.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      await Promise.resolve();
+      search.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as unknown as Event);
+      await Bun.sleep(20);
+      expect(pasted()).toEqual(["meeting"]);
+    } finally {
+      Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true });
+      replies.list_items = [clip];
+      delete replies.paste_item;
+    }
+  });
+
+  test(`${mode}: search results that arrive late don't move the row chosen with the arrows`, async () => {
+    let answer!: (items: unknown) => void;
+    replies.list_items = clips;
+    replies.paste_item = clip;
+    replies.search_items = new Promise(resolve => { answer = resolve; });
+    try {
+      const search = await openOverlay(mode);
+      await type('input[type="text"], input[type="search"]', "meeting");
+      search.focus();
+      await press("ArrowDown");
+      for (let i = 0; i < 100 && !calls.includes("search_items"); i++) await act(async () => { await Bun.sleep(5); });
+      expect(calls).toContain("search_items");
+      await act(async () => { answer([{ ...clip, id: "archived", preview_text: "archived meeting", updated_ms: 1 }]); await Bun.sleep(5); });
+      expect(document.body.textContent).toContain("archived meeting");
+      await press("Enter");
+      expect(pasted()).toEqual(["older"]);
+    } finally {
+      replies.list_items = [clip];
+      replies.search_items = [clip];
       delete replies.paste_item;
     }
   });

@@ -9,6 +9,7 @@ import {
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { useListChoice } from "./list-choice";
 import {
   api,
   DEVICE_TINTS,
@@ -182,9 +183,6 @@ function clipSizeLabel(item: PasteItemDto): string {
   return item.total_size_bytes > 0 ? formatBytes(item.total_size_bytes) : "";
 }
 
-/** How long after opening the choice still follows the newest clip while the list loads. */
-const OPENING_MS = 700;
-
 /** How many device tabs fit in the first row without scrolling. */
 function computeDeviceTabCap(viewportW: number, showTeamTab: boolean, eligibleCount: number): number {
   if (viewportW >= 1360) return showTeamTab ? 5 : 6;
@@ -328,7 +326,6 @@ function VisibleQuickShelf({
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [overflowSearch, setOverflowSearch] = useState("");
   const [ephemeralDevId, setEphemeralDevId] = useState<string | null>(null);
-  const [focusedId, setFocusedId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [quickLookId, setQuickLookId] = useState<string | null>(null);
   const [isDraggingOut, setIsDraggingOut] = useState(false);
@@ -593,23 +590,13 @@ function VisibleQuickShelf({
     [remoteHits],
   );
 
-  // A new search, tab or opening starts at the first card.
-  const openedAtRef = useRef(0);
-  useEffect(() => { openedAtRef.current = Date.now(); }, [sessionNonce]);
-  useEffect(() => { setFocusedId(null); }, [query, activeTab, typeFilter, sessionNonce]);
-
-  // Otherwise the choice stays where the person put it
-  useEffect(() => {
-    if (activeTab !== "team" && visiblePersonalCards[0] && Date.now() - openedAtRef.current < OPENING_MS) {
-      setFocusedId(visiblePersonalCards[0].id);
-    } else if (activeTab === "team") {
-      if (!visibleTeamItems.some((x) => x.item.team_item_id === focusedId)) {
-        setFocusedId(visibleTeamItems[0]?.item.team_item_id ?? null);
-      }
-    } else if (!visiblePersonalCards.some((c) => c.id === focusedId)) {
-      setFocusedId(visiblePersonalCards[0]?.id ?? null);
-    }
-  }, [activeTab, visiblePersonalCards, visibleTeamItems, focusedId === null]);
+  const cardIds = useMemo(
+    () => activeTab === "team" ? visibleTeamItems.map((entry) => entry.item.team_item_id) : visiblePersonalCards.map((card) => card.id),
+    [activeTab, visibleTeamItems, visiblePersonalCards],
+  );
+  const { chosenId: focusedId, choose: setFocusedId, noteFocus } = useListChoice(
+    cardIds, JSON.stringify([query, activeTab, typeFilter, sessionNonce]), sessionNonce,
+  );
 
   // Cross-tab multi-select stats & live Shield exclusion check (CD-06 / CD-19)
   const selectionMeta = useMemo(() => {
@@ -2772,7 +2759,7 @@ function VisibleQuickShelf({
                     className={`qs-card${focusedId === item.team_item_id ? " focused" : ""}${
                       isCtxTarget ? " ctx-target" : ""
                     }`}
-                    onFocus={() => setFocusedId(item.team_item_id)}
+                    onFocus={() => noteFocus(item.team_item_id)}
                     onContextMenu={(e) => openTeamContextMenuForPointer(e, item)}
                     onClick={(e) => {
                       if (isMacCtrlContextClick(e, isMac)) {
@@ -2942,7 +2929,7 @@ function VisibleQuickShelf({
                   aria-label={`${clipTypeLabel(item)}: ${title}`}
                   aria-current={focusedId === item.id ? "true" : undefined}
                   draggable
-                  onFocus={() => setFocusedId(item.id)}
+                  onFocus={() => noteFocus(item.id)}
                   onDragStart={(e) => handleCardDragStart(e, item)}
                   onDragEnd={handleCardDragEnd}
                   onContextMenu={(e) => openClipContextMenuForPointer(e, item)}

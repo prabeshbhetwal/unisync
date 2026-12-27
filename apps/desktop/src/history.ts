@@ -1295,7 +1295,9 @@ export function useHistory({
     }),
     [items, active, scopeKey],
   );
-  const activeItem = useMemo(() => items.find(item => item.id === activeId), [items, activeId]);
+  // Until the list for a new search has replaced the old one, no clip in it is chosen.
+  const listed = pagingState.scopeKey === scopeKey;
+  const activeItem = useMemo(() => listed ? items.find(item => item.id === activeId) : undefined, [listed, items, activeId]);
   useEffect(() => {
     if (!items.length) return;
     shownOrder.current = { scopeKey, ids: items.map(item => item.id) };

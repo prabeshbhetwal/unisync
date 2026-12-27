@@ -27,6 +27,7 @@ import { openClipFile } from "./file-actions";
 import { resolveClipSpace } from "./history";
 import { useOtpMasking } from "./otp-mask";
 import { useOverlayMessage } from "./OverlayMessage";
+import { useListChoice } from "./list-choice";
 import { copyQueueAsOneText, joinedMessage, queueOrderLabel, queuePasteNotice } from "./paste-queue";
 import { detectOs, formatShortcut, isComposing, isFocusedControl, isHeldAction, isPrimaryModifier } from "./shortcuts";
 import { useModifierHeld } from "./useModifierHeld";
@@ -103,8 +104,6 @@ function inferAppSpace(
   return fallbackScope === "work" ? "work" : "personal";
 }
 
-/** How long after opening the newest clip still takes the choice. */
-const OPENING_MS = 700;
 /** Most text a row or Peek reads. Clips can be megabytes long. */
 const PREVIEW_CHARS = 4000;
 
@@ -284,7 +283,6 @@ function VisibleCopiedStack({
   onDismiss,
   onRefresh,
 }: CopiedStackProps) {
-  const [focusedId, setFocusedId] = useState<string | null>(null);
   const [peekOpen, setPeekOpen] = useState(false);
   const [peekOtherSpace, setPeekOtherSpace] = useState(false);
   const [joinMenuOpen, setJoinMenuOpen] = useState(false);
@@ -403,15 +401,10 @@ function VisibleCopiedStack({
     return sorted.slice(0, 8);
   }, [personalPool, spacesEnabled, effectiveSpace, activeCycleOpt.id, query, nowMs]);
 
-  // The choice belongs to a clip, not a position, so a clip arriving can't move it. A new search,
-  // filter or opening starts at the first row.
-  const openedAtRef = useRef(0);
-  useEffect(() => { openedAtRef.current = Date.now(); }, [sessionNonce]);
-  useEffect(() => { setFocusedId(null); }, [query, activeDeviceId, effectiveSpace, sessionNonce]);
-  useEffect(() => {
-    const opening = Date.now() - openedAtRef.current < OPENING_MS;
-    if (opening || !visibleRows.some((row) => row.id === focusedId)) setFocusedId(visibleRows[0]?.id ?? null);
-  }, [visibleRows, focusedId === null]);
+  const rowIds = useMemo(() => visibleRows.map((row) => row.id), [visibleRows]);
+  const { chosenId: focusedId, choose: setFocusedId, noteFocus } = useListChoice(
+    rowIds, JSON.stringify([query, activeDeviceId, effectiveSpace, sessionNonce]), sessionNonce,
+  );
   const safeFocusIdx = Math.max(0, visibleRows.findIndex((row) => row.id === focusedId));
   const focusedItem = visibleRows[safeFocusIdx] ?? null;
 
@@ -1764,7 +1757,7 @@ function VisibleCopiedStack({
                     className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}${isCtxTarget ? " ctx-target" : ""}`}
                     role="option"
                     aria-selected={isFocused}
-                    onFocus={() => setFocusedId(item.id)}
+                    onFocus={() => noteFocus(item.id)}
                     onContextMenu={(e) => openRowContextMenu(e, item)}
                     onClick={(e) => {
                       if (isMacCtrlContextClick(e, isMac)) return;
