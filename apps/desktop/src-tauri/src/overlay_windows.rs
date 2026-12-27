@@ -57,6 +57,30 @@ pub const ALL_WINDOW_LABELS: [&str; 4] = [
     SHELF_POPOVER_LABEL,
 ];
 
+/// Transparent overlay routes that must mark `<html>` transparent before render-blocking CSS paints.
+#[allow(dead_code)]
+pub const TRANSPARENT_OVERLAY_WINDOW_ROUTES: [&str; 4] = [
+    QUICK_OVERLAY_LABEL,
+    AMBIENT_HUD_LABEL,
+    SHELF_POPOVER_LABEL,
+    "otp-pill",
+];
+
+/// Builds a document-start initialization script attached via
+/// `WebviewWindowBuilder::initialization_script` for all transparent overlay windows.
+///
+/// Sets `document.documentElement.dataset.window` and
+/// `document.documentElement.dataset.surface = "transparent"` before render-blocking production
+/// stylesheets (`body { background: var(--void); }`) can paint an opaque rectangle on WKWebView /
+/// WebView2 while deferred ES modules are still loading.
+pub fn transparent_window_init_script(window_route: &str) -> String {
+    let route_json =
+        serde_json::to_string(window_route).expect("window route serializes to JSON string");
+    format!(
+        "(function(){{var route={route_json};var apply=function(){{var root=document.documentElement;if(!root)return false;root.dataset.window=route;root.dataset.surface=\"transparent\";return true;}};if(!apply()){{var mo=typeof MutationObserver===\"function\"?new MutationObserver(function(){{if(apply())mo.disconnect();}}):null;if(mo)mo.observe(document,{{childList:true}});document.addEventListener(\"DOMContentLoaded\",function(){{apply();if(mo)mo.disconnect();}},{{once:true}});}}}})();"
+    )
+}
+
 pub const EVENT_OVERLAY_OPEN: &str = "unisync://overlay-open";
 pub const EVENT_AMBIENT_HUD: &str = "unisync://ambient-hud";
 pub const EVENT_SHELF_POPOVER: &str = "unisync://shelf-popover";
@@ -177,16 +201,24 @@ impl AmbientHudStateDto {
 
     /// Estimates the logical height needed by active satellites in the right-edge HUD stack.
     pub fn estimated_logical_height(&self) -> f64 {
-        let mut h = 16.0; // vertical outer padding
+        let mut h: f64 = 16.0; // vertical outer padding
         if !self.privacy_veil && !self.active_otps.is_empty() {
-            h += 136.0;
+            // Reserve room for the three card rows, progress track and shadow bleed.
+            h += 160.0;
         }
         if !self.privacy_veil && (self.paste_stack.armed || !self.paste_stack.items.is_empty()) {
             h += 50.0;
+            if self.active_otps.is_empty() && self.pending_team_offers.is_empty() {
+                // Keep space above the solo queue for its upwards-opening menu.
+                h = h.max(180.0);
+            }
         }
         if !self.privacy_veil && !self.pending_team_offers.is_empty() {
             let visible_blades = self.pending_team_offers.len().min(2) as f64;
-            h += visible_blades * 196.0;
+            h += visible_blades * 244.0;
+            if self.pending_team_offers.len() > 2 {
+                h += 24.0;
+            }
         }
         h.clamp(AMBIENT_HUD_MIN_HEIGHT_LOGICAL, AMBIENT_HUD_MAX_HEIGHT_LOGICAL)
     }
@@ -925,6 +957,7 @@ fn build_quick_overlay_window(
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
+    .initialization_script(transparent_window_init_script(QUICK_OVERLAY_LABEL))
     .build()
     .map_err(|e| format!("failed creating {QUICK_OVERLAY_LABEL} window: {e}"))?;
 
@@ -1338,6 +1371,7 @@ fn build_ambient_hud_window(
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
+    .initialization_script(transparent_window_init_script(AMBIENT_HUD_LABEL))
     .build()
     .map_err(|e| format!("failed creating {AMBIENT_HUD_LABEL} window: {e}"))?;
 
@@ -1476,6 +1510,7 @@ fn build_shelf_popover_window(
     .skip_taskbar(true)
     .focused(false)
     .visible(false)
+    .initialization_script(transparent_window_init_script(SHELF_POPOVER_LABEL))
     .build()
     .map_err(|e| format!("failed creating {SHELF_POPOVER_LABEL} window: {e}"))?;
 
@@ -2122,6 +2157,32 @@ mod tests {
     }
 
     #[test]
+    fn ambient_hud_height_reserves_space_for_otp_and_other_satellites() {
+        let mut hud = AmbientHudStateDto {
+            active_otps: vec![serde_json::json!({ "id": "otp-1" })],
+            paste_stack: PasteStackState::new().to_state_dto(1_000),
+            pending_team_offers: vec![],
+            privacy_veil: false,
+            work_safe: false,
+            mask_otp_by_default: true,
+        };
+        assert_eq!(hud.estimated_logical_height(), 176.0);
+        // Multiple codes share the same card and add a pager, not another card.
+        hud.active_otps.push(serde_json::json!({ "id": "otp-2" }));
+        assert_eq!(hud.estimated_logical_height(), 176.0);
+        hud.paste_stack.armed = true;
+        assert_eq!(hud.estimated_logical_height(), 226.0);
+        hud.pending_team_offers.push(serde_json::json!({ "dispatch_id": "d-1" }));
+        assert_eq!(hud.estimated_logical_height(), 470.0);
+        hud.privacy_veil = true;
+        assert_eq!(hud.estimated_logical_height(), AMBIENT_HUD_MIN_HEIGHT_LOGICAL);
+        hud.privacy_veil = false;
+        hud.active_otps.clear();
+        hud.pending_team_offers.clear();
+        assert_eq!(hud.estimated_logical_height(), 180.0);
+    }
+
+    #[test]
     fn privacy_blocks_paste_next_without_consuming_the_queue() {
         let runtime = OverlayRuntimeState::new();
         let item_id = Uuid::from_u128(1);
@@ -2181,6 +2242,52 @@ mod tests {
         };
         let ql_json = serde_json::to_string(&ql).expect("serialize quick-look popover");
         assert!(ql_json.contains("\"kind\":\"quick-look\""));
+    }
+
+    #[test]
+    fn transparent_window_init_script_covers_all_overlay_routes_before_css_paints() {
+        // Every non-main overlay window label in ALL_WINDOW_LABELS plus legacy otp-pill must be covered.
+        for label in ALL_WINDOW_LABELS
+            .iter()
+            .copied()
+            .filter(|label| *label != MAIN_WINDOW_LABEL)
+        {
+            assert!(
+                TRANSPARENT_OVERLAY_WINDOW_ROUTES.contains(&label),
+                "missing transparent overlay route for label {label}"
+            );
+        }
+        assert!(TRANSPARENT_OVERLAY_WINDOW_ROUTES.contains(&"otp-pill"));
+
+        for route in TRANSPARENT_OVERLAY_WINDOW_ROUTES {
+            let script = transparent_window_init_script(route);
+            assert!(script.starts_with("(function(){"));
+            assert!(script.ends_with("})();"));
+            assert!(
+                script.contains(&format!("var route=\"{route}\";")),
+                "script for {route} must embed JSON-escaped route"
+            );
+            assert!(
+                script.contains("root.dataset.window=route;"),
+                "script for {route} must set documentElement.dataset.window"
+            );
+            assert!(
+                script.contains("root.dataset.surface=\"transparent\";"),
+                "script for {route} must set documentElement.dataset.surface=\"transparent\""
+            );
+            assert!(
+                script.contains("if(!apply())"),
+                "script for {route} must apply synchronously at document start"
+            );
+            assert!(
+                script.contains("DOMContentLoaded"),
+                "script for {route} must keep a fallback when documentElement is not yet attached"
+            );
+        }
+
+        // Verify special characters are safely JSON-escaped instead of breaking JS syntax.
+        let escaped = transparent_window_init_script("custom\"route\\test");
+        assert!(escaped.contains("var route=\"custom\\\"route\\\\test\";"));
     }
 
     #[tokio::test]

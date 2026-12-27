@@ -1028,6 +1028,7 @@ export function SettingsModal({
   // File Transfers
   const remotePeers = useMemo(() => sortCirclePeers(status.peers.filter(p => !p.is_self)), [status.peers]);
   const [sendPeerIds, setSendPeerIds] = useState<string[]>([]);
+  const sendPeersManuallySelected = useRef(false);
   const [sendPaths, setSendPaths] = useState<string[]>([]);
   const [sendNote, setSendNote] = useState("");
   const [sendingFiles, setSendingFiles] = useState(false);
@@ -1050,11 +1051,14 @@ export function SettingsModal({
   useEffect(() => { setRelay(status.relay_url ?? ""); }, [status.relay_url]);
 
   useEffect(() => {
-    if (sendPeerIds.length === 0 && remotePeers.length > 0) {
-      const first = remotePeers.find(p => p.connected) ?? remotePeers[0];
-      if (first) setSendPeerIds([first.device_id]);
-    }
-  }, [remotePeers, sendPeerIds.length]);
+    setSendPeerIds(previous => {
+      const retained = previous.filter(id => remotePeers.some(peer => peer.device_id === id));
+      if (!retained.length && !sendPeersManuallySelected.current && remotePeers.length) {
+        return [(remotePeers.find(p => p.connected) ?? remotePeers[0]).device_id];
+      }
+      return retained.length === previous.length ? previous : retained;
+    });
+  }, [remotePeers]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -2032,13 +2036,14 @@ export function SettingsModal({
                             key={peer.device_id}
                             type="button"
                             className={`btn xs ${checked ? "accent" : ""}`}
-                            onClick={() =>
+                            onClick={() => {
+                              sendPeersManuallySelected.current = true;
                               setSendPeerIds(prev =>
                                 prev.includes(peer.device_id)
                                   ? prev.filter(id => id !== peer.device_id)
                                   : [...prev, peer.device_id],
-                              )
-                            }
+                              );
+                            }}
                           >
                             <span className={`dot ${peer.connected ? "" : "off"}`} />
                             {peer.device_name}

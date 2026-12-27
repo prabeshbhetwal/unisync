@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import {
   BellIcon,
@@ -29,7 +29,10 @@ const TTL_PRESETS = [
   { secs: 300, label: "5m" },
   { secs: 600, label: "10m" },
 ] as const;
+let fallbackRuleId = 0;
 
+const MAX_CUSTOM_OTP_RULES = 64;
+const MAX_CUSTOM_OTP_PATTERN_BYTES = 512;
 export interface OtpSettingsSectionProps {
   initialConfig?: OtpConfigDto;
   initialStatus?: OtpCaptureStatusDto | null;
@@ -46,6 +49,12 @@ export function OtpSettingsSection({
   const [config, setConfig] = useState<OtpConfigDto>(initialConfig ?? DEFAULT_OTP_CONFIG);
   const [captureStatus, setCaptureStatus] = useState<OtpCaptureStatusDto | null>(initialStatus);
   const [savingConfig, setSavingConfig] = useState(false);
+  const savingConfigRef = useRef(false);
+  const validatingRuleRef = useRef(false);
+  const ruleRevisionRef = useRef(0);
+  const [validatingRule, setValidatingRule] = useState(false);
+  const configRequestGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [ruleName, setRuleName] = useState("");
   const [rulePattern, setRulePattern] = useState("");
@@ -92,11 +101,21 @@ export function OtpSettingsSection({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (initialConfig) return;
     let active = true;
+    const reqGen = ++configRequestGenRef.current;
     void api.getOtpConfig().then(
       cfg => {
-        if (active) setConfig(cfg);
+        if (active && reqGen === configRequestGenRef.current) {
+          setConfig(cfg);
+        }
       },
       () => {},
     );
@@ -120,22 +139,49 @@ export function OtpSettingsSection({
   }, [initialStatus, syncFromStatus]);
 
   async function saveConfig(next: OtpConfigDto, message?: string) {
+    if (savingConfigRef.current) return false;
+    const previousConfig = config;
+    const reqGen = ++configRequestGenRef.current;
+    savingConfigRef.current = true;
     setSavingConfig(true);
     setConfig(next);
     try {
       const updated = await api.setOtpConfig(next);
-      setConfig(updated);
+      if (mountedRef.current && reqGen === configRequestGenRef.current) {
+        setConfig(updated);
+      }
       if (message) notify(message);
-      void api.getOtpCaptureStatus().then(syncFromStatus, () => {});
+      void api.getOtpCaptureStatus().then(
+        st => {
+          if (mountedRef.current) syncFromStatus(st);
+        },
+        () => {},
+      );
+      return true;
     } catch (error) {
+      if (mountedRef.current && reqGen === configRequestGenRef.current) {
+        setConfig(previousConfig);
+      }
       notify("Couldn't update OTP settings", String(error));
-      void api.getOtpConfig().then(setConfig, () => {});
+      void api.getOtpConfig().then(
+        recovered => {
+          if (mountedRef.current && reqGen === configRequestGenRef.current) {
+            setConfig(recovered);
+          }
+        },
+        () => {},
+      );
+      return false;
     } finally {
-      setSavingConfig(false);
+      savingConfigRef.current = false;
+      if (mountedRef.current) {
+        setSavingConfig(false);
+      }
     }
   }
 
-  function addCustomRule() {
+  async function addCustomRule() {
+    if (savingConfigRef.current || validatingRuleRef.current) return;
     const name = ruleName.trim();
     const pattern = rulePattern.trim();
     const hint = ruleServiceHint.trim();
@@ -143,15 +189,36 @@ export function OtpSettingsSection({
       setRuleError("Enter both a rule name and regex pattern.");
       return;
     }
-    try {
-      new RegExp(pattern);
-    } catch (err) {
-      setRuleError(`Invalid regex pattern: ${String(err)}`);
+    if (
+      config.custom_rules.length >= MAX_CUSTOM_OTP_RULES ||
+      new TextEncoder().encode(pattern).length > MAX_CUSTOM_OTP_PATTERN_BYTES
+    ) {
+      setRuleError(
+        `Use at most ${MAX_CUSTOM_OTP_RULES} rules and ${MAX_CUSTOM_OTP_PATTERN_BYTES} bytes per pattern.`,
+      );
       return;
     }
+    const revision = ruleRevisionRef.current;
+    const configRevision = configRequestGenRef.current;
+    validatingRuleRef.current = true;
+    setValidatingRule(true);
+    try {
+      await api.validateOtpRegex(pattern);
+    } catch (error) {
+      if (mountedRef.current && revision === ruleRevisionRef.current && configRevision === configRequestGenRef.current) {
+        setRuleError(`Invalid regex pattern: ${String(error)}`);
+      }
+      return;
+    } finally {
+      validatingRuleRef.current = false;
+      if (mountedRef.current) setValidatingRule(false);
+    }
+    if (!mountedRef.current || revision !== ruleRevisionRef.current || configRevision !== configRequestGenRef.current || savingConfigRef.current) return;
     setRuleError("");
+    let id = `rule-${globalThis.crypto?.randomUUID?.() ?? `local-${++fallbackRuleId}`}`;
+    while (config.custom_rules.some(existing => existing.id === id)) id = `rule-local-${++fallbackRuleId}`;
     const rule: CustomOtpRuleDto = {
-      id: `rule-${Date.now().toString(36)}`,
+      id,
       name,
       pattern,
       service_hint: hint || null,
@@ -161,10 +228,11 @@ export function OtpSettingsSection({
       ...config,
       custom_rules: [...config.custom_rules, rule],
     };
-    setRuleName("");
-    setRulePattern("");
-    setRuleServiceHint("");
-    void saveConfig(next, `Added rule "${name}"`);
+    if (await saveConfig(next, `Added rule "${name}"`)) {
+      setRuleName(current => current.trim() === name ? "" : current);
+      setRulePattern(current => current.trim() === pattern ? "" : current);
+      setRuleServiceHint(current => current.trim() === hint ? "" : current);
+    }
   }
 
   function toggleCustomRule(id: string) {
@@ -543,6 +611,7 @@ export function OtpSettingsSection({
                   type="checkbox"
                   role="switch"
                   aria-label={`Toggle rule ${rule.name}`}
+                  disabled={savingConfig}
                   checked={rule.enabled}
                   onChange={() => toggleCustomRule(rule.id)}
                 />
@@ -561,6 +630,7 @@ export function OtpSettingsSection({
                   type="button"
                   className="btn xs rose icon-only"
                   aria-label={`Remove rule ${rule.name}`}
+                  disabled={savingConfig}
                   onClick={() => removeCustomRule(rule.id)}
                 >
                   <TrashIcon size={12} />
@@ -573,7 +643,7 @@ export function OtpSettingsSection({
           style={{ display: "flex", flexDirection: "column", gap: 8 }}
           onSubmit={e => {
             e.preventDefault();
-            addCustomRule();
+            void addCustomRule();
           }}
         >
           <div className="ws-field-grid">
@@ -582,7 +652,7 @@ export function OtpSettingsSection({
               <input
                 style={{ width: "100%" }}
                 value={ruleName}
-                onChange={e => setRuleName(e.target.value)}
+                onChange={e => { ++ruleRevisionRef.current; setRuleName(e.target.value); }}
                 placeholder="e.g. Regional Bank"
               />
             </label>
@@ -591,7 +661,7 @@ export function OtpSettingsSection({
               <input
                 style={{ width: "100%" }}
                 value={ruleServiceHint}
-                onChange={e => setRuleServiceHint(e.target.value)}
+                onChange={e => { ++ruleRevisionRef.current; setRuleServiceHint(e.target.value); }}
                 placeholder="e.g. CommBank"
               />
             </label>
@@ -601,6 +671,7 @@ export function OtpSettingsSection({
               className="mono" style={{ flex: 1, minWidth: 0 }}
               value={rulePattern}
               onChange={e => {
+                ++ruleRevisionRef.current;
                 setRulePattern(e.target.value);
                 if (ruleError) setRuleError("");
               }}
@@ -610,7 +681,7 @@ export function OtpSettingsSection({
             <button
               type="submit"
               className="btn sm"
-              disabled={!ruleName.trim() || !rulePattern.trim()}
+              disabled={savingConfig || validatingRule || !ruleName.trim() || !rulePattern.trim()}
             >
               <PlusIcon size={13} aria-hidden="true" />
               Add rule
@@ -633,6 +704,7 @@ export function OtpSettingsSection({
                   key={`sender:${sender}`}
                   className="btn xs"
                   aria-label={`Unsuppress sender ${sender}`}
+                  disabled={savingConfig}
                   onClick={() => removeSuppressedSender(sender)}
                 >
                   <span>{sender}</span>
@@ -645,6 +717,7 @@ export function OtpSettingsSection({
                   key={`app:${app}`}
                   className="btn xs"
                   aria-label={`Unsuppress app ${app}`}
+                  disabled={savingConfig}
                   onClick={() => removeSuppressedApp(app)}
                 >
                   <span>App: {app}</span>
