@@ -609,6 +609,21 @@ impl FileTransferStore {
             .and_then(|j| j.scope(snapshot.peer_device_id));
 
         let mut map = self.transfers.write().expect("transfers");
+        if snapshot.direction == TransferDirection::Incoming {
+            let active_entries: usize = map
+                .values()
+                .filter(|state| {
+                    state.snapshot.direction == TransferDirection::Incoming
+                        && !state.snapshot.is_terminal()
+                })
+                .map(|state| state.snapshot.entries.len())
+                .sum();
+            if active_entries.saturating_add(snapshot.entries.len()) > 5 * MAX_TRANSFER_ENTRIES {
+                return Err(StorageError::Corrupt(
+                    "too many active transfer entries".into(),
+                ));
+            }
+        }
         if snapshot.direction == TransferDirection::Incoming
             && map
                 .values()
@@ -812,16 +827,9 @@ pub(crate) fn disambiguate_root_name(
         return base.to_string();
     }
     let (stem, ext) = if is_dir {
-        (base.to_string(), None)
+        (base, None)
     } else {
-        let p = Path::new(base);
-        let s = p
-            .file_stem()
-            .map(|v| v.to_string_lossy().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| base.to_string());
-        let e = p.extension().map(|v| v.to_string_lossy().to_string());
-        (s, e)
+        collision_file_parts(base)
     };
     for n in 2u32..10_000 {
         let candidate = match &ext {
@@ -835,6 +843,25 @@ pub(crate) fn disambiguate_root_name(
     let fallback = format!("{stem}-{}", Uuid::now_v7());
     used_lower.insert(fallback.to_lowercase());
     fallback
+}
+
+fn collision_file_parts(name: &str) -> (&str, Option<&str>) {
+    let Some((stem, ext)) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) else {
+        return (name, None);
+    };
+    if stem.len() > 4
+        && stem
+            .get(stem.len() - 4..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".tar"))
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "gz" | "bz2" | "xz" | "zst" | "lz4" | "z"
+        )
+    {
+        let split = stem.len() - 4;
+        return (&name[..split], Some(&name[split + 1..]));
+    }
+    (stem, Some(ext))
 }
 
 /// Recursively collects files and folders into validated entries without reading file contents.
@@ -989,13 +1016,8 @@ pub fn resolve_collision_safe_path(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| save_dir.to_path_buf());
-    let stem = candidate
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let ext = candidate
-        .extension()
-        .map(|s| s.to_string_lossy().to_string());
+    let name = relative_path.rsplit('/').next().unwrap_or("file");
+    let (stem, ext) = collision_file_parts(name);
 
     for n in 2u32..10_000 {
         let name = match &ext {
@@ -1046,7 +1068,8 @@ pub(crate) async fn wait_cancelled(cancel_flag: &AtomicBool, cancel_notify: Opti
 /// Streams a single local file of ANY size over a dedicated QUIC/iroh bidirectional stream
 /// in 256 KiB chunks with on-the-fly BLAKE3 hashing, live progress callback, and instant cancel.
 #[allow(clippy::too_many_arguments)]
-pub async fn stream_send_file<F>(
+#[cfg(test)]
+pub(crate) async fn stream_send_file<F>(
     send: &mut PeerSendStream,
     recv: &mut PeerRecvStream,
     transfer_id: Uuid,
@@ -1304,63 +1327,6 @@ pub(crate) fn sanitize_received_unix_mode(mode: u32) -> u32 {
 /// to disk in constant RAM, verifies its streaming BLAKE3-256 digest, atomically commits it to
 /// its collision-safe final path, and sends `FileTransferAck`.
 #[allow(clippy::too_many_arguments)]
-pub async fn stream_recv_file<F>(
-    send: &mut PeerSendStream,
-    recv: &mut PeerRecvStream,
-    transfer_id: Uuid,
-    file_index: u32,
-    save_dir: &Path,
-    relative_path: &str,
-    start_offset: u64,
-    expected_remaining_bytes: u64,
-    unix_mode: Option<u32>,
-    cancel_flag: &AtomicBool,
-    mut on_chunk_recv: F,
-) -> Result<PathBuf, String>
-where
-    F: FnMut(u64),
-{
-    let final_path = resolve_collision_safe_path(save_dir, relative_path)?;
-    if let Some(parent) = final_path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("failed creating dir {}: {e}", parent.display()))?;
-    }
-
-    let part_path =
-        final_path.with_file_name(format!(".unisync-part-{}-{}.tmp", transfer_id, file_index));
-
-    if let Err(error) = receive_file_part(
-        send,
-        recv,
-        ReceivePartParams {
-            transfer_id,
-            file_index,
-            relative_path,
-            part_path: &part_path,
-            start_offset,
-            expected_remaining_bytes,
-            unix_mode,
-            cancel_flag,
-            cancel_notify: None,
-            wait_for_resume_ready: false,
-        },
-        &mut on_chunk_recv,
-    )
-    .await
-    {
-        if cancel_flag.load(Ordering::Acquire) {
-            let _ = fs::remove_file(&part_path).await;
-        }
-        return Err(error);
-    }
-    fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    ack_file(send, transfer_id, file_index).await;
-    Ok(final_path)
-}
-
 pub(crate) async fn ack_file(send: &mut PeerSendStream, transfer_id: Uuid, file_index: u32) {
     let _ = send
         .write_wire(&WireMessage::FileTransferAck {

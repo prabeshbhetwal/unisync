@@ -387,86 +387,95 @@ pub fn verify_sparkle_ed25519_file(
 
 /// Parses a standard Sparkle 2.0 RSS `appcast.xml` document into structured [`SparkleItem`] entries.
 pub fn parse_sparkle_appcast(xml: &str) -> Result<Vec<SparkleItem>, UpdateError> {
-    let mut items = Vec::new();
-    let mut cursor = xml;
-
-    while let Some(start_idx) = find_tag_start(cursor, "item") {
-        let after_open = &cursor[start_idx..];
-        let Some(open_end) = after_open.find('>') else {
-            return Err(UpdateError::Parse("unterminated <item> tag".into()));
-        };
-        let body_start = &after_open[open_end + 1..];
-        let Some(close_idx) = body_start.find("</item>") else {
-            return Err(UpdateError::Parse("missing </item> closing tag".into()));
-        };
-        let item_body = &body_start[..close_idx];
-        cursor = &body_start[close_idx + "</item>".len()..];
-
-        if let Some(enc_attrs) = extract_self_closing_or_open_attrs(item_body, "enclosure") {
-            let url = get_attr(&enc_attrs, "url").unwrap_or_default();
-            if url.is_empty() {
-                continue;
-            }
-            let length = get_attr(&enc_attrs, "length")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let mime_type = get_attr(&enc_attrs, "type")
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            let os = get_attr(&enc_attrs, "sparkle:os")
-                .or_else(|| extract_element_text(item_body, "sparkle:os"))
-                .map(|s| normalize_os(&s));
-            let arch = get_attr(&enc_attrs, "unisync:arch")
-                .or_else(|| get_attr(&enc_attrs, "sparkle:arch"))
-                .map(|s| normalize_arch(&s));
-            let ed_signature = get_attr(&enc_attrs, "sparkle:edSignature");
-            let sha256 = get_attr(&enc_attrs, "unisync:sha256");
-            let manifest_signature = get_attr(&enc_attrs, "unisync:manifestSignature");
-
-            let version = extract_element_text(item_body, "sparkle:version")
-                .or_else(|| get_attr(&enc_attrs, "sparkle:version"))
-                .unwrap_or_default();
-            let short_version = extract_element_text(item_body, "sparkle:shortVersionString")
-                .or_else(|| get_attr(&enc_attrs, "sparkle:shortVersionString"))
-                .unwrap_or_else(|| version.clone());
-
-            if version.is_empty() && short_version.is_empty() {
-                continue;
-            }
-
-            let title = extract_element_text(item_body, "title")
-                .unwrap_or_else(|| format!("UniSync {short_version}"));
-            let channel = extract_element_text(item_body, "sparkle:channel");
-            let minimum_system_version =
-                extract_element_text(item_body, "sparkle:minimumSystemVersion");
-            let pub_date = extract_element_text(item_body, "pubDate");
-            let release_notes = extract_element_text(item_body, "description");
-
-            items.push(SparkleItem {
-                title,
-                version: if version.is_empty() {
-                    short_version.clone()
-                } else {
-                    version
-                },
-                short_version,
-                channel,
-                minimum_system_version,
-                pub_date,
-                release_notes,
-                enclosure: SparkleEnclosure {
-                    url,
-                    length,
-                    mime_type,
-                    os,
-                    arch,
-                    ed_signature,
-                    sha256,
-                    manifest_signature,
-                },
-            });
-        }
+    const SPARKLE: &str = "http://www.andymatuschak.org/xml-namespaces/sparkle";
+    const UNISYNC: &str = "https://github.com/prabeshbhetwal/unisync/ns";
+    if xml.len() > MAX_APPCAST_BYTES {
+        return Err(UpdateError::Parse("appcast exceeds the size limit".into()));
     }
-
+    let document =
+        roxmltree::Document::parse(xml).map_err(|error| UpdateError::Parse(error.to_string()))?;
+    let rss = document.root_element();
+    if !rss.has_tag_name("rss") {
+        return Err(UpdateError::Parse("expected an RSS appcast".into()));
+    }
+    let mut items = Vec::new();
+    for item in rss
+        .children()
+        .filter(|node| node.has_tag_name("channel"))
+        .flat_map(|channel| channel.children().filter(|node| node.has_tag_name("item")))
+    {
+        let Some(enclosure) = item.children().find(|node| node.has_tag_name("enclosure")) else {
+            continue;
+        };
+        let Some(url) = enclosure.attribute("url").filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        let element = |namespace, name| {
+            item.children()
+                .find(|node| {
+                    node.is_element()
+                        && node.tag_name().namespace() == namespace
+                        && node.tag_name().name() == name
+                })
+                .map(|node| {
+                    node.descendants()
+                        .filter(|child| child.is_text())
+                        .filter_map(|child| child.text())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .filter(|text| !text.is_empty())
+        };
+        let item_or_attribute = |name| {
+            element(Some(SPARKLE), name)
+                .or_else(|| enclosure.attribute((SPARKLE, name)).map(str::to_owned))
+                .filter(|text| !text.is_empty())
+        };
+        let version = item_or_attribute("version");
+        let Some(short_version) =
+            item_or_attribute("shortVersionString").or_else(|| version.clone())
+        else {
+            continue;
+        };
+        let os = enclosure
+            .attribute((SPARKLE, "os"))
+            .map(normalize_os)
+            .or_else(|| element(Some(SPARKLE), "os").map(|os| normalize_os(&os)));
+        let arch = enclosure
+            .attribute((UNISYNC, "arch"))
+            .or_else(|| enclosure.attribute((SPARKLE, "arch")))
+            .map(normalize_arch);
+        items.push(SparkleItem {
+            title: element(None, "title").unwrap_or_else(|| format!("UniSync {short_version}")),
+            version: version.unwrap_or_else(|| short_version.clone()),
+            short_version,
+            channel: element(Some(SPARKLE), "channel"),
+            minimum_system_version: element(Some(SPARKLE), "minimumSystemVersion"),
+            pub_date: element(None, "pubDate"),
+            release_notes: element(None, "description"),
+            enclosure: SparkleEnclosure {
+                url: url.into(),
+                length: enclosure
+                    .attribute("length")
+                    .and_then(|length| length.parse().ok())
+                    .unwrap_or(0),
+                mime_type: enclosure
+                    .attribute("type")
+                    .unwrap_or("application/octet-stream")
+                    .into(),
+                os,
+                arch,
+                ed_signature: enclosure
+                    .attribute((SPARKLE, "edSignature"))
+                    .map(str::to_owned),
+                sha256: enclosure.attribute((UNISYNC, "sha256")).map(str::to_owned),
+                manifest_signature: enclosure
+                    .attribute((UNISYNC, "manifestSignature"))
+                    .map(str::to_owned),
+            },
+        });
+    }
     Ok(items)
 }
 
@@ -957,7 +966,7 @@ where
     if public_key_b64.trim().is_empty() {
         return Err(UpdateError::MissingPublicKey);
     }
-    let package = check.signed_package.as_ref().ok_or_else(|| {
+    let package = check.signed_package.as_ref().ok_or({
         if check.update_available {
             UpdateError::UnsignedMetadata
         } else {
@@ -1762,72 +1771,6 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
 // Lightweight Zero-Dependency XML Parsing Helpers for Sparkle RSS Appcast
 // -----------------------------------------------------------------------------
 
-fn find_tag_start(haystack: &str, tag: &str) -> Option<usize> {
-    let needle = format!("<{tag}");
-    let mut offset = 0;
-    while let Some(pos) = haystack[offset..].find(&needle) {
-        let abs = offset + pos;
-        let next_idx = abs + needle.len();
-        if let Some(ch) = haystack[next_idx..].chars().next() {
-            if ch == '>' || ch.is_whitespace() || ch == '/' {
-                return Some(abs);
-            }
-        }
-        offset = next_idx;
-    }
-    None
-}
-
-fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
-    let start = find_tag_start(xml, tag)?;
-    let rest = &xml[start..];
-    let open_end = rest.find('>')?;
-    if rest[..open_end].ends_with('/') {
-        return None;
-    }
-    let body = &rest[open_end + 1..];
-    let close_tag = format!("</{tag}>");
-    let close_pos = body.find(&close_tag)?;
-    let raw = body[..close_pos].trim();
-    if let Some(inner) = raw
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-    {
-        Some(inner.trim().to_string())
-    } else {
-        Some(xml_unescape(raw))
-    }
-}
-
-fn extract_self_closing_or_open_attrs(xml: &str, tag: &str) -> Option<String> {
-    let start = find_tag_start(xml, tag)?;
-    let rest = &xml[start + tag.len() + 1..];
-    let end = rest.find('>')?;
-    Some(rest[..end].trim_end_matches('/').trim().to_string())
-}
-
-fn get_attr(attrs: &str, name: &str) -> Option<String> {
-    let mut rest = attrs;
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        let eq = rest.find('=')?;
-        let key = rest[..eq].trim();
-        rest = rest[eq + 1..].trim_start();
-        let quote = rest.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
-        }
-        rest = &rest[1..];
-        let val_end = rest.find(quote)?;
-        let val = &rest[..val_end];
-        rest = &rest[val_end + 1..];
-        if key == name {
-            return Some(xml_unescape(val));
-        }
-    }
-    None
-}
-
 fn xml_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -1850,6 +1793,41 @@ fn xml_unescape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_and_minimum_system_versions_are_checked_independently() {
+        assert!(is_newer_version("2.0.0-beta.10", "2.0.0-beta.2"));
+        assert_eq!(
+            compare_versions("1.2.3+build.1", "1.2.3+build.2"),
+            Ordering::Equal
+        );
+        assert!(!is_newer_version("invalid", "1.2.3"));
+        assert!(meets_minimum_system_version(Some("13.0"), Some("13")));
+        assert!(meets_minimum_system_version(Some("13.9"), Some("13.10.0")));
+        assert!(!meets_minimum_system_version(Some("13.10"), Some("13.9")));
+        assert!(!meets_minimum_system_version(Some("13.0"), None));
+    }
+
+    #[test]
+    fn legacy_appcast_preserves_cdata_and_is_readable_without_manifest_metadata() {
+        let xml = r#"<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
+            <sparkle:shortVersionString>0.12.1</sparkle:shortVersionString>
+            <description><![CDATA[Sample </item> and ]]]]><![CDATA[> text]]></description>
+            <enclosure url="https://example.com/UniSync.AppImage" sparkle:os="linux"
+              length="100" sparkle:edSignature="historical-signature" />
+            </item></channel></rss>"#;
+        let items = parse_sparkle_appcast(xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].release_notes.as_deref(),
+            Some("Sample </item> and ]]> text")
+        );
+        assert!(items[0].enclosure.manifest_signature.is_none());
+        assert_eq!(
+            items[0].enclosure.ed_signature.as_deref(),
+            Some("historical-signature")
+        );
+    }
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
