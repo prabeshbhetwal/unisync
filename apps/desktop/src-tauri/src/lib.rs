@@ -6781,10 +6781,13 @@ async fn configure_relay(
     tokio::task::spawn_blocking(move || {
         let _writer = lock_unpoisoned(&state.prefs_writer);
         let mut candidate = read_unpoisoned(&state.prefs).clone();
-        if let Some(reason) = clean_url.as_deref().and_then(unisync_core::insecure_relay_reason) {
+        if let Some(reason) = clean_url
+            .as_deref()
+            .and_then(unisync_core::insecure_relay_reason)
+        {
             // An address saved before this rule keeps working until it is changed.
             if candidate.relay_url != clean_url {
-                return Err(reason.into());
+                return Err(reason.to_string());
             }
         }
         let next_token =

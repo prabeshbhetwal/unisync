@@ -267,7 +267,10 @@ impl UniSyncEngine {
             record.created_hlc = hlc;
             record.updated_hlc = hlc;
             record.relay_seen = vec![self.device_id()];
-            record.expires_at_ms = None;
+            let original_expiry = record.expires_at_ms.take();
+            if let Some(otp) = record.otp_info.as_mut() {
+                otp.badge_expires_at_ms = otp.badge_expires_at_ms.or(original_expiry);
+            }
             record.is_deleted = false;
             records.push(BackupRestoreRow {
                 source_id,
