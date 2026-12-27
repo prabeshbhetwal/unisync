@@ -4,9 +4,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import org.unisync.android.ui.state.VaultRestored
 import org.unisync.android.ui.state.skippedNote
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class BackupSkipsTest {
     private fun skipped(vararg reasons: String) = JSONObject()
         .put("skippedCount", reasons.size)

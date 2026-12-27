@@ -47,7 +47,7 @@ internal fun saveRelay(
     val ok = response?.optBoolean("ok") == true
     prefs.updateRelayActive(ok)
     // The engine's optional warning (for example about a plain http:// address) is shown, not hidden.
-    val warning = response?.optString("warning").orEmpty()
+    val warning = response?.takeUnless { it.isNull("warning") }?.optString("warning").orEmpty()
     RelayResult(ok, if (!ok) "Couldn't apply relay" else if (warning.isEmpty()) "Relay saved" else "Relay saved. $warning")
 }
 
