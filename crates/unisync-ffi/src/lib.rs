@@ -4628,8 +4628,28 @@ mod clipboard_tests {
         let peer_offer = peer.start_pairing_acceptor(PairingMode::Pin6, 30).unwrap();
         let pin = CString::new(peer_offer.pin6.unwrap()).unwrap();
         let address = CString::new(peer.local_quic_addr().to_string()).unwrap();
+        let no_link = CString::new("").unwrap();
+        let details = data(take(unsafe {
+            unisync_ffi_pairing_join_details(no_link.as_ptr())
+        }));
+        assert_eq!(details["leaves_circle"], false);
+        assert_eq!(details["device_name"], serde_json::Value::Null);
+        // A confirmation of a Circle this device is not in changes nothing.
+        let before = ios.circle_snapshot();
+        let other = CString::new("another circle").unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_join_with_pin(address.as_ptr(), pin.as_ptr(), true, other.as_ptr())
+        }))
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert!(refused["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Your Circle changed."));
+        assert_eq!(ios.circle_snapshot(), before);
+        let circle = CString::new(details["circle"].as_str().unwrap()).unwrap();
         let joined = data(take(unsafe {
-            unisync_ffi_join_ios_pin(address.as_ptr(), pin.as_ptr())
+            unisync_ffi_join_with_pin(address.as_ptr(), pin.as_ptr(), false, circle.as_ptr())
         }));
         assert_eq!(joined["peer_id"], peer.device_id().to_hex());
 
