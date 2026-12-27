@@ -333,6 +333,9 @@ struct TeamInboxView: View {
                     } else {
                         Text("\(delivery.count ?? 0) offered · \(size)")
                     }
+                    if let receipt = delivery.receipt {
+                        Text("Fingerprint · \(receipt.prefix(16))").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    }
                 }
                 .font(.footnote)
             }

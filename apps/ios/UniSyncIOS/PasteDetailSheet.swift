@@ -441,6 +441,11 @@ struct PasteDetailSheet: View {
                 if let original { ImageDetailView(image: original) }
             }
         }
+        .modifier(SpaceChangeCover(itemID: item.id, onCover: {
+            showingImage = false
+            previewURL = nil
+            sharingWithTeam = false
+        }, close: { dismiss() }))
         .modifier(ToastOverlay())
         .interactiveDismissDisabled(hasUnsavedChanges)
     }
@@ -659,7 +664,10 @@ struct PasteDetailSheet: View {
         Task {
             do {
                 try await store.requireVisible(item.id)
-                store.writeLocalText(value, toastMessage: toastMessage, promoteItemID: promoteItemID)
+                store.writeLocalText(
+                    value, expirationDate: item.clipboardExpiration(),
+                    toastMessage: toastMessage, promoteItemID: promoteItemID
+                )
             } catch {
                 dismiss()
             }

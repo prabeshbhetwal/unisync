@@ -154,6 +154,7 @@ struct QuickShelfView: View {
         }
         .sheet(item: $shareItem) { item in
             NavigationStack { ShareSheetView(ids: [item.id], source: item) }
+                .modifier(SpaceChangeCover(itemID: item.id, close: { shareItem = nil }))
                 .tint(appearance.accent.fg(for: effectiveScheme))
                 .presentationDetents([.medium, .large])
         }
@@ -2081,7 +2082,7 @@ struct QuickShelfView: View {
                 store.writeLocalText(
                     response.text,
                     html: response.clipboardHTML(for: mode, isOtp: clip.isOtp),
-                    expirationDate: clip.expiresAt,
+                    expirationDate: clip.expiresAt ?? pasteItem.clipboardExpiration(),
                     toastMessage: nil,
                     promoteItemID: nil
                 )
@@ -2349,6 +2350,9 @@ private struct QuickShelfPreferencesSheet: View {
 
                 // Spaces Scope & Visibility Controls
                 Section("Spaces & Visibility") {
+                    if let error = controller.errorMessage {
+                        Text(error).foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                    }
                     Toggle(
                         "Enable UniSync Spaces",
                         isOn: Binding(

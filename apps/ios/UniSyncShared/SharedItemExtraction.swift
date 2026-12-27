@@ -75,15 +75,18 @@ public enum SharedItemExtractor {
                 firstError = firstError ?? error
                 continue
             }
-            if let extracted = attempt {
-                if extracted.kind == .text || extracted.kind == .url,
-                   let text = extracted.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !text.isEmpty {
-                    let key = extracted.kind.rawValue + ":" + text
-                    if !seenTextPayloads.insert(key).inserted { continue }
-                }
-                results.append(extracted)
+            guard let extracted = attempt else {
+                // Nothing usable came back, so the person has to hear that this one is missing.
+                unreadable += 1
+                continue
             }
+            if extracted.kind == .text || extracted.kind == .url,
+               let text = extracted.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                let key = extracted.kind.rawValue + ":" + text
+                if !seenTextPayloads.insert(key).inserted { continue }
+            }
+            results.append(extracted)
         }
 
         if results.isEmpty {

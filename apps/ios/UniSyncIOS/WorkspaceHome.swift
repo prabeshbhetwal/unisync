@@ -10,6 +10,13 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
     let offers: Int
     let requests: Int
 
+    /// Everything that decides which clips may be shown.
+    struct Access: Equatable, Sendable {
+        let scope: String
+        let spaces, workSafe, workOnly: Bool
+    }
+
+    var access: Access { Access(scope: scope, spaces: spaces, workSafe: work_safe, workOnly: work_only) }
     var pending: Int { unread + offers + requests }
     var spaceTitle: String? {
         guard spaces else { return nil }

@@ -245,6 +245,7 @@ struct ClipboardFeedView: View {
             }
             .sheet(item: $shareItem) { item in
                 NavigationStack { ShareSheetView(ids: [item.id]) }
+                    .modifier(SpaceChangeCover(itemID: item.id, close: { shareItem = nil }))
                     .tint(appearance.accent.fg(for: effectiveScheme))
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)

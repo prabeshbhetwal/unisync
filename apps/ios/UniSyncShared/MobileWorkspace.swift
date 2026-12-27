@@ -18,6 +18,29 @@ enum MobileWorkspace {
         let reply = await NativeCalls.run {
             UniSyncIOSBridge.shared.workspace(operation, arguments)
         }
+        return try decode(reply)
+    }
+
+    enum Visibility: Equatable, Sendable { case visible, hidden, unknown }
+
+    /// Whether a clip exists and belongs to the current Space. `unknown` means the question was not answered.
+    static func visibility(of id: UUID) async -> Visibility {
+        let reply = await NativeCalls.run {
+            UniSyncIOSBridge.shared.workspace("workspace.visible", "{\"item_id\":\"\(id.uuidString)\"}")
+        }
+        return visibility(reply: reply)
+    }
+
+    nonisolated static func visibility(reply: String) -> Visibility {
+        do {
+            return try decode(reply)["visible"] as? Bool == true ? .visible : .hidden
+        } catch {
+            // UniSync reports a deleted, expired or other-Space clip as this error, not as `visible: false`.
+            return error.localizedDescription == "Item unavailable in the current Space" ? .hidden : .unknown
+        }
+    }
+
+    private nonisolated static func decode(_ reply: String) throws -> [String: Any] {
         guard let result = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any] else {
             throw RequestError(message: "Invalid workspace response")
         }

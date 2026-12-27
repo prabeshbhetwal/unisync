@@ -1379,11 +1379,16 @@ struct CopiedStackView: View {
     }
 
     private func performJoinAll(separator: String, clear: Bool) async {
+        // Joining can clear the stack, so read the expiry of its clips first.
+        let staged = controller.state.items
         let response = await controller.joinAll(separator: separator, clear: clear) { text, ids in
             #if canImport(UIKit)
             try requireClipboardAccess(ids: ids.compactMap(UUID.init(uuidString:)))
             let previousChange = UIPasteboard.general.changeCount
-            store.writeLocalText(text, toastMessage: nil)
+            store.writeLocalText(
+                text, expirationDate: CopiedStackItem.earliestExpiry(of: ids, in: staged + controller.state.items),
+                toastMessage: nil
+            )
             guard UIPasteboard.general.changeCount != previousChange else {
                 throw CopiedStackError.transport("Couldn’t confirm the clipboard write.")
             }

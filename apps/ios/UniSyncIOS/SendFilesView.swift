@@ -1309,7 +1309,10 @@ private struct ReceivedFileActions: View {
     }
 
     private func resolve() -> URL? {
-        let url = ReceivedFile.resolve(path, profileDirectory: store.profileResolution.directory)
+        let profile = store.profileResolution.directory
+        let url = ReceivedFile.resolve(
+            path, profileDirectory: profile, legacyProfiles: UniSyncSharedContainer.legacyProfiles(for: profile)
+        )
         if url == nil {
             store.showToast("This received file is unavailable.", symbol: "exclamationmark.triangle", kind: .warning)
         }

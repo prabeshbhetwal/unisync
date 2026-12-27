@@ -434,10 +434,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if items.contains(where: { $0.id == id }) { return false }
         if deletionWrites[id] != nil || pendingDeletes.contains(where: { $0.item.id == id }) { return true }
         guard nativeMode else { return true }
-        guard nativeReady,
-              let result = try? await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
-        else { return false }
-        return result["visible"] as? Bool == false
+        guard nativeReady else { return false }
+        return await MobileWorkspace.visibility(of: id) == .hidden
     }
 
     private func resetStaleHistory() {
@@ -831,7 +829,6 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
                             bridge.cleanupClipboardImports()
-                            UniSyncSharedContainer.removeMigratedLegacyProfile(receipt: receipt, sharedProfile: directory)
                             UniSyncSharedContainer.sweepAbandonedMigrations()
                             SharedImportQueue.sweepAbandonedStaging()
                             // Do not wipe transfer staging on launch: Rust's TransferJournal retains
@@ -2176,11 +2173,29 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     private nonisolated static func currentCircle() async throws -> PairingCircle {
+        try await NativeCalls.run { try readCircle() }
+    }
+
+    private nonisolated static func readCircle() throws -> PairingCircle {
+        let status: NativeStatus = try decode(UniSyncIOSBridge.shared.status())
+        return PairingCircle(id: status.circle_id, members: status.peers.filter { !$0.is_self }.map {
+            .init(id: $0.device_id, name: PairingInvitation.displayName($0.device_name) ?? "Unnamed device")
+        })
+    }
+
+    private enum PairingAttempt: Sendable {
+        case answered(String)
+        /// Nothing was sent. The person has to read this request before joining.
+        case askAgain(PairingRequest)
+    }
+
+    /// Reads the Circle again in the same call that joins. It can change while an offer is withdrawn.
+    private nonisolated static func attempt(
+        _ request: PairingRequest, _ connect: @escaping @Sendable () -> String
+    ) async throws -> PairingAttempt {
         try await NativeCalls.run {
-            let status: NativeStatus = try decode(UniSyncIOSBridge.shared.status())
-            return PairingCircle(id: status.circle_id, members: status.peers.filter { !$0.is_self }.map {
-                .init(id: $0.device_id, name: PairingInvitation.displayName($0.device_name) ?? "Unnamed device")
-            })
+            if let updated = request.updated(for: try readCircle()) { return .askAgain(updated) }
+            return .answered(connect())
         }
     }
 
@@ -2210,7 +2225,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 case .nearby(let deviceID):
                     self.joiningPairing = false
                     self.pairingRequest = nil
-                    self.requestNearbyPairing(deviceID)
+                    self.requestNearbyPairing(deviceID, for: request)
                 }
             } catch {
                 self?.joiningPairing = false
@@ -2226,14 +2241,23 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         pairingRequestError = nil
     }
 
-    private func requestNearbyPairing(_ deviceID: String) {
+    private func requestNearbyPairing(_ deviceID: String, for request: PairingRequest) {
         guard nativeReady, !requestingPairing else { return }
         requestingPairing = true
         Task { [weak self] in
-            let response = await NativeCalls.run { UniSyncIOSBridge.shared.requestNearbyPairing(deviceID) }
+            let outcome: Result<PairingAttempt, Error>
+            do {
+                outcome = .success(try await Self.attempt(request) {
+                    UniSyncIOSBridge.shared.requestNearbyPairing(deviceID)
+                })
+            } catch { outcome = .failure(error) }
             guard let self else { return }
             self.requestingPairing = false
             do {
+                guard case .answered(let response) = try outcome.get() else {
+                    if case .success(.askAgain(let updated)) = outcome { self.pairingRequest = updated }
+                    return
+                }
                 let result: NativeNearbyPairingResult = try Self.decode(response)
                 self.hapticSuccessCount += 1
                 self.showToast("Paired with \(result.peer_name)", symbol: "checkmark.shield.fill", kind: .success)
@@ -2517,10 +2541,15 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         let withdrawn = pairingCalls
         Task { [weak self] in
             await withdrawn?.value
-            let response = await NativeCalls.run(connect)
+            let outcome: Result<PairingAttempt, Error>
+            do { outcome = .success(try await Self.attempt(request, connect)) } catch { outcome = .failure(error) }
             guard let self else { return }
             self.joiningPairing = false
             do {
+                guard case .answered(let response) = try outcome.get() else {
+                    if case .success(.askAgain(let updated)) = outcome { self.pairingRequest = updated }
+                    return
+                }
                 let result: NativePair = try Self.decode(response)
                 if self.pairingRequest?.id == request.id { self.pairingRequest = nil }
                 self.hapticSuccessCount += 1
@@ -2540,6 +2569,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     /// never mistakes its own write for an external local copy or echo.
     func writeInboxClipboard(_ data: Data, typeIdentifier: String, sensitive: Bool) {
         #if canImport(UIKit)
+        copyTask?.cancel()
         let board = UIPasteboard.general
         var values: [String: Any] = [typeIdentifier: data, ClipboardProvider.origin: Data([1])]
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
@@ -2563,6 +2593,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         promoteItemID: UUID? = nil
     ) {
         #if canImport(UIKit)
+        // The newest copy wins over one that is still loading.
+        copyTask?.cancel()
         let pasteboard = UIPasteboard.general
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         if let expirationDate {
@@ -2600,7 +2632,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     func copySelected() {
         let copies = selected.compactMap { id in items.first { $0.id == id } }
         #if canImport(UIKit)
-        copyItems(copies) { [weak self] in self?.selected = [] }
+        let copied = selected
+        copyItems(copies) { [weak self] in
+            // A selection made while the clips were loading belongs to the next action.
+            if self?.selected == copied { self?.selected = [] }
+        }
         #endif
     }
 
@@ -2643,7 +2679,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     try await self.writeClipboard(copies[0], plainText: plainText)
                     summary = "Copied"
                 } else {
-                    summary = try await self.writeClipboard(copies)
+                    summary = try await self.writeClipboard(copies, for: copy)
                 }
                 onSuccess()
                 self.hapticSuccessCount += 1
@@ -2656,7 +2692,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// Puts several clips on the clipboard in one write, because each write replaces the one before it.
-    private func writeClipboard(_ copies: [PasteItem]) async throws -> String {
+    private func writeClipboard(_ copies: [PasteItem], for copy: UUID) async throws -> String {
         let onlyText = copies.allSatisfy { $0.type != .file && $0.type != .image }
         var texts: [String] = []
         var providers: [NSItemProvider] = []
@@ -2676,6 +2712,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
         // Loading can take a while. Check again that every clip may still be copied.
         for item in copies { try await requireVisible(item.id) }
+        // A newer copy replaces this one, even when this one finishes loading later.
+        try Task.checkCancellation()
+        guard userCopy == copy else { throw CancellationError() }
         let expiration = copies.compactMap { $0.clipboardExpiration() }.min()
         let pasteboard = UIPasteboard.general
         if onlyText {

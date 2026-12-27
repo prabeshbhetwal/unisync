@@ -56,30 +56,70 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
     }
 
-    func testOldProfileIsDeletedOnlyAfterItsReferencesMoved() throws {
+    func testReceivedFilesAreLookedForInBothOldProfileFolders() throws {
         let support = root.appending(path: "Support", directoryHint: .isDirectory)
-        let old = support.appending(path: "UniSync", directoryHint: .isDirectory)
         let shared = root.appending(path: "Shared", directoryHint: .isDirectory)
-        for folder in [old, shared] {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data("database".utf8).write(to: folder.appending(path: "unisync.db"))
-        }
-        func receipt(rebased: Bool) -> ProfileMigrationReceipt {
-            ProfileMigrationReceipt(
-                legacyProfilePath: old.path, sharedProfilePath: shared.path, migratedAt: Date(), referencesRebased: rebased
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let current = support.appending(path: "UniSync", directoryHint: .isDirectory).path
+        XCTAssertEqual(
+            UniSyncSharedContainer.legacyProfiles(for: shared, applicationSupport: support).map(\.path), [current]
+        )
+
+        let receipt = ProfileMigrationReceipt(
+            legacyProfilePath: "/previous/container/UniSync", sharedProfilePath: shared.path,
+            migratedAt: Date(), referencesRebased: true
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(receipt).write(to: shared.appending(path: "migration-receipt.json"))
+        XCTAssertEqual(
+            UniSyncSharedContainer.legacyProfiles(for: shared, applicationSupport: support).map(\.path),
+            [current, "/previous/container/UniSync"]
+        )
+    }
+
+    func testAHiddenClipIsToldApartFromAFailedRead() {
+        XCTAssertEqual(MobileWorkspace.visibility(reply: #"{"ok":true,"data":{"visible":true}}"#), .visible)
+        XCTAssertEqual(
+            MobileWorkspace.visibility(reply: #"{"ok":false,"error":"Item unavailable in the current Space"}"#), .hidden
+        )
+        XCTAssertEqual(MobileWorkspace.visibility(reply: #"{"ok":false,"error":"Engine is not running"}"#), .unknown)
+        XCTAssertEqual(MobileWorkspace.visibility(reply: ""), .unknown)
+    }
+
+    func testJoinedTextLeavesTheClipboardWithItsFirstExpiringClip() {
+        func clip(_ id: String, expiresAtMs: Int64? = nil) -> CopiedStackItem {
+            CopiedStackItem(
+                entryId: "entry-\(id)", clipId: id, position: 0, isNext: false, enqueuedAtMs: 0,
+                previewText: "Lunch at noon", expiresAtMs: expiresAtMs
             )
         }
-        for unfinished in [nil, receipt(rebased: false)] {
-            XCTAssertFalse(UniSyncSharedContainer.removeMigratedLegacyProfile(
-                receipt: unfinished, sharedProfile: shared, applicationSupport: support
-            ))
-            XCTAssertTrue(UniSyncSharedContainer.hasProfileData(in: old))
+        let plain = UUID().uuidString, late = UUID().uuidString, soon = UUID().uuidString, other = UUID().uuidString
+        let items = [
+            clip(plain), clip(late, expiresAtMs: 90_000), clip(soon, expiresAtMs: 60_000), clip(other, expiresAtMs: 1_000),
+        ]
+        XCTAssertEqual(
+            CopiedStackItem.earliestExpiry(of: [plain, late, soon], in: items), Date(timeIntervalSince1970: 60)
+        )
+        XCTAssertNil(CopiedStackItem.earliestExpiry(of: [plain], in: items))
+    }
+
+    @MainActor
+    func testAnAttachmentWithNoContentCountsAsUnreadable() async throws {
+        let empty = NSItemProvider()
+        empty.registerDataRepresentation(
+            forTypeIdentifier: UTType.utf8PlainText.identifier, visibility: .all
+        ) { completion in
+            completion(nil, CocoaError(.fileReadUnknown))
+            return nil
         }
-        XCTAssertTrue(UniSyncSharedContainer.removeMigratedLegacyProfile(
-            receipt: receipt(rebased: true), sharedProfile: shared, applicationSupport: support
-        ))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
-        XCTAssertTrue(UniSyncSharedContainer.hasProfileData(in: shared))
+        let item = NSExtensionItem()
+        item.attachments = [NSItemProvider(object: "Readable text" as NSString), empty]
+
+        let result = try await SharedItemExtractor.extract(from: [item], stagingFilesDirectory: root)
+        XCTAssertEqual(result.items.count, 1)
+        XCTAssertEqual(result.unreadable, 1)
+        XCTAssertEqual(result.notice, "1 of 2 items added. One couldn’t be read.")
     }
 
     @MainActor

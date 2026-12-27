@@ -207,8 +207,15 @@ struct SpacesView: View {
         Binding(get: { value }, set: { next in
             guard next != value else { return }
             Task {
-                if operation == "work_safe", !next, snapshot?.requireBiometricPersonalUnlock == true,
-                   await !OwnerCheck.passes() { return }
+                if operation == "work_safe", !next, snapshot?.requireBiometricPersonalUnlock == true {
+                    switch await OwnerCheck.ask() {
+                    case .confirmed: break
+                    case .declined: return
+                    case .unavailable(let explanation):
+                        problem = explanation
+                        return
+                    }
+                }
                 await request(operation, ["enabled": next])
             }
         })

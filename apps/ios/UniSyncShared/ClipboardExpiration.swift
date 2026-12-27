@@ -13,3 +13,17 @@ public extension PasteItem {
         return secret ? now.addingTimeInterval(Self.sensitiveClipboardLifetime) : nil
     }
 }
+
+public extension CopiedStackItem {
+    /// When text joined from these clips must leave the system clipboard: with the first clip that must.
+    static func earliestExpiry(of clipIDs: [String], in items: [CopiedStackItem], now: Date = Date()) -> Date? {
+        let wanted = Set(clipIDs.map { CopiedStackCodec.normalizeClipID($0) })
+        return items.filter { wanted.contains($0.normalizedClipId) }.compactMap { item -> Date? in
+            if let milliseconds = item.expiresAtMs {
+                return Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
+            }
+            if item.isOtp { return now.addingTimeInterval(PasteItem.sensitiveClipboardLifetime) }
+            return PasteItem(text: item.previewText).clipboardExpiration(now: now)
+        }.min()
+    }
+}

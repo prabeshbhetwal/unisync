@@ -43,6 +43,40 @@ enum ReceivedFileTests {
         try manager.removeItem(at: root)
         try manager.createSymbolicLink(at: root, withDestinationURL: sibling)
         precondition(resolve(root.path + "/outside.txt") == nil)
+
+        try checkMovedProfile()
         print("Received file checks passed")
+    }
+
+    /// Receipts from before the profile moved name the old folder.
+    private static func checkMovedProfile() throws {
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? manager.removeItem(at: base) }
+        let shared = base.appending(path: "shared"), old = base.appending(path: "old")
+        let gone = base.appending(path: "previous-container")
+        for profile in [shared, old] {
+            try manager.createDirectory(at: profile.appending(path: "received-files"), withIntermediateDirectories: true)
+        }
+        func write(_ name: String, in profile: URL) throws {
+            try Data(profile.lastPathComponent.utf8).write(to: profile.appending(path: "received-files/\(name)"))
+        }
+        func contents(_ name: String, recordedIn profile: URL) -> String? {
+            ReceivedFile.resolve(
+                profile.appending(path: "received-files/\(name)").path, profileDirectory: shared, legacyProfiles: [old, gone]
+            ).flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        }
+        try write("copied.txt", in: shared)
+        precondition(contents("copied.txt", recordedIn: old) == "shared")
+        try write("late.txt", in: old)
+        precondition(contents("late.txt", recordedIn: old) == "old")
+        precondition(contents("late.txt", recordedIn: gone) == "old")
+        // A new file with the same name must not stand in for the recorded one.
+        try write("late.txt", in: shared)
+        precondition(contents("late.txt", recordedIn: old) == "old")
+        precondition(contents("late.txt", recordedIn: shared) == "shared")
+        try Data("database".utf8).write(to: old.appending(path: "unisync.db"))
+        precondition(ReceivedFile.resolve(old.appending(path: "unisync.db").path, profileDirectory: shared, legacyProfiles: [old]) == nil)
+        precondition(contents("missing.txt", recordedIn: old) == nil)
     }
 }

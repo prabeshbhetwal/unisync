@@ -4,8 +4,20 @@ import Foundation
 public extension UniSyncSharedContainer {
     private static let migrationStagingPrefix = "UniSync.migrating-"
 
-    private static func legacyProfile(_ applicationSupport: URL) -> URL {
+    /// The profile from before the move. It stays on the device: transfer receipts keep absolute paths
+    /// into it, and a transfer that started before the move can still finish there.
+    static func legacyProfile(_ applicationSupport: URL = URL.applicationSupportDirectory) -> URL {
         applicationSupport.appending(path: "UniSync", directoryHint: .isDirectory)
+    }
+
+    /// Where the old profile is now, and where it was when it moved. iOS can change the container path.
+    static func legacyProfiles(
+        for sharedProfile: URL, applicationSupport: URL = URL.applicationSupportDirectory
+    ) -> [URL] {
+        let recorded = loadMigrationReceipt(in: sharedProfile).map {
+            URL(fileURLWithPath: $0.legacyProfilePath, isDirectory: true)
+        }
+        return [legacyProfile(applicationSupport)] + (recorded.map { [$0] } ?? [])
     }
 
     /// Whether starting UniSync has to copy a whole profile first, which must not hold up the main thread.
@@ -29,22 +41,6 @@ public extension UniSyncSharedContainer {
             && isStale(child, olderThan: age, now: now) {
             try? FileManager.default.removeItem(at: child)
         }
-    }
-
-    /// Deletes the pre-upgrade copy once the shared profile has opened and its file references were moved over.
-    /// Call it with the receipt read before the engine started, so the shared profile has survived a full session.
-    @discardableResult
-    static func removeMigratedLegacyProfile(
-        receipt: ProfileMigrationReceipt?,
-        sharedProfile: URL,
-        applicationSupport: URL = URL.applicationSupportDirectory
-    ) -> Bool {
-        let legacy = legacyProfile(applicationSupport)
-        guard receipt?.referencesRebased == true, hasProfileData(in: sharedProfile), hasProfileData(in: legacy),
-              legacy.standardizedFileURL != sharedProfile.standardizedFileURL,
-              let lock = try? DataDirOwnerLock.tryAcquire(in: legacy, role: "ios-migration-cleanup") else { return false }
-        defer { lock.release() }
-        return (try? FileManager.default.removeItem(at: legacy)) != nil
     }
 
     static func isStale(_ url: URL, olderThan age: TimeInterval, now: Date) -> Bool {
