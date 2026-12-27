@@ -43,6 +43,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.asLimitBytes
 import org.unisync.android.nativebridge.asMiB
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.theme.UniSyncTheme
 
@@ -125,6 +126,17 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
     }
 
     val limitDirty = limitBytes != null && current.effective.limitBytes != limitBytes
+    var confirmingCircle by rememberSaveable { mutableStateOf(false) }
+    if (confirmingCircle) {
+        ConfirmDialog(
+            title = "Apply to all paired devices?",
+            text = "This replaces the download rule on every device in your Circle with “${policy?.label().orEmpty()}”.",
+            confirmLabel = "Apply to all",
+            onConfirm = { save(applyToCircle = true) },
+            onDismiss = { confirmingCircle = false },
+            destructive = false
+        )
+    }
 
     Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val source = if (current.usesShared) "Paired devices" else "This device"
@@ -230,7 +242,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
             )
         }
         OutlinedButton(
-            onClick = { save(applyToCircle = true) },
+            onClick = { confirmingCircle = true },
             enabled = policy != null && !saving,
             modifier = Modifier
                 .fillMaxWidth()

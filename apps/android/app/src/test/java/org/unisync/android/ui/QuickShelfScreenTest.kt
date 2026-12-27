@@ -603,6 +603,9 @@ class QuickShelfScreenTest {
         controller.restoreDeletedClips()
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
         assertEquals("restore", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
+        controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true)
+        controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
+        assertEquals(listOf(CLIP_PERSONAL_URL, CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
         controller.deleteClips(listOf(CLIP_WORK_TEXT, CLIP_PERSONAL_URL), localOnly = true)
         val batchDelete = transport.calls.last { it.operation == "shelf.clip.action" }.args
         assertTrue(batchDelete.getBoolean("local_only"))

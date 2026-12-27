@@ -726,6 +726,19 @@ class CopiedStackTest {
     }
 
     @Test
+    fun pickerFilterFindsClipsOlderThanTheFirstPage() = runBlocking {
+        val history = List(200) { syntheticClip("clip-$it", "Clip $it") }
+        val controller = CopiedStackController(
+            FakeStackBackendTransport(clips = history), FakeClipboardSink(), FakeHistorySource(history)
+        )
+        controller.initialize()
+        controller.openPicker()
+        assertEquals(120, controller.historyClips.value.size)
+        controller.updatePickerFilter(ClipFilter.MEDIA)
+        assertEquals(200, controller.historyClips.value.size)
+    }
+
+    @Test
     fun pickerAndQueueTitlesOmitMaskedAndExpiredCodes() {
         val value = "123456"
         assertEquals("Verification code ••••••", stackOtpTitle(value, masked = true, expired = false))

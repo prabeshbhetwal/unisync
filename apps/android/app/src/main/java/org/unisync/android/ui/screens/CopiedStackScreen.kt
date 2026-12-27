@@ -101,11 +101,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.GlyphCircle
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
-import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
@@ -968,8 +968,9 @@ internal class CopiedStackController(
         _uiState.update { it.copy(plainTextOnly = enabled) }
     }
 
-    fun updatePickerFilter(filter: ClipFilter) {
+    suspend fun updatePickerFilter(filter: ClipFilter) {
         _uiState.update { it.copy(pickerFilter = filter) }
+        if (_uiState.value.pickerOpen) updatePickerQuery(_uiState.value.pickerQuery)
     }
 
     fun closePicker() {
@@ -1597,7 +1598,10 @@ internal class CopiedStackController(
             return
         }
         val search = searchSeq.incrementAndGet()
-        val clips = historySource.searchHistory(query, limit = 120)
+        // shortcut: the engine can't filter by type here, so look through its maximum of 500 clips.
+        // Pass the type to the engine if people keep longer histories and miss older ones.
+        val limit = if (_uiState.value.pickerFilter == ClipFilter.ALL) 120 else 500
+        val clips = historySource.searchHistory(query, limit)
         val state = _uiState.value
         if (securityEpoch.get() == expectedEpoch && searchSeq.get() == search &&
             state.pickerOpen && state.pickerQuery == query && !state.session.locked
@@ -2375,7 +2379,7 @@ internal fun CopiedStackScreenBody(
             busy = ui.busy,
             nowMs = nowMs,
             onQueryChange = { q -> scope.launch { controller.updatePickerQuery(q) } },
-            onFilterChange = controller::updatePickerFilter,
+            onFilterChange = { filter -> scope.launch { controller.updatePickerFilter(filter) } },
             onToggleClip = { item -> scope.launch { controller.toggleClipInStack(item.id) } },
             onCaptureNow = actions::captureNow,
             onDismiss = controller::closePicker,
@@ -2437,6 +2441,16 @@ private fun StackLockedCard(
     onClear: () -> Unit,
 ) {
     val c = UniSyncTheme.colors
+    var confirmingClear by remember { mutableStateOf(false) }
+    if (confirmingClear) {
+        ConfirmDialog(
+            title = "Clear the Copied Stack?",
+            text = "Every queued clip leaves the stack. The clips stay in your history.",
+            confirmLabel = "Clear and reset",
+            onConfirm = onClear,
+            onDismiss = { confirmingClear = false },
+        )
+    }
     UniSyncCard(
         modifier = Modifier.fillMaxWidth(),
         borderColor = c.e2ee.attention.border,
@@ -2493,7 +2507,7 @@ private fun StackLockedCard(
                 Text("Unlock Stack")
             }
             OutlinedButton(
-                onClick = onClear,
+                onClick = { confirmingClear = true },
                 enabled = !busy,
                 border = BorderStroke(1.dp, c.border.default),
                 shape = RoundedCornerShape(10.dp),

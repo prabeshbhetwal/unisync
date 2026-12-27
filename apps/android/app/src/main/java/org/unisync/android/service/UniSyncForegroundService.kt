@@ -882,7 +882,7 @@ class UniSyncForegroundService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPi)
-            .addAction(0, "Capture", capturePi)
+            .addAction(0, "Sync clipboard", capturePi)
             .addAction(0, "Stop", stopPi)
             .build()
     }

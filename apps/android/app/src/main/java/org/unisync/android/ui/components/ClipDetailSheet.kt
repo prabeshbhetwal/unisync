@@ -79,6 +79,7 @@ import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.parseColorClip
+import org.unisync.android.ui.state.raiseDownloadLimitLabel
 import org.unisync.android.ui.state.rememberFullImageBitmap
 import org.unisync.android.ui.state.summarizeJsonLocally
 import org.unisync.android.ui.state.textStats
@@ -721,7 +722,7 @@ fun ClipDetailSheet(
                                 enabled = attachmentRequest == null,
                                 onClick = onRaiseDownloadLimit,
                                 modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Raise limit") }
+                            ) { Text(raiseDownloadLimitLabel(item.totalSizeBytes)) }
                         }
                     }
                 }

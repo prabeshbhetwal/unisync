@@ -64,6 +64,7 @@ import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PeerAvatarCircle
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
@@ -72,6 +73,7 @@ import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
@@ -85,6 +87,9 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.io.File
+
+/** Stopping a transfer can't be resumed, so ask first once this much has moved. */
+private const val CONFIRM_CANCEL_BYTES = 50L * 1024 * 1024
 
 internal fun parseTransferActionOutcome(
     response: JSONObject?,
@@ -147,6 +152,25 @@ fun SendFilesScreen(
                 pendingTransferIds = pendingTransferIds - transferId
             }
         }
+    }
+
+    fun cancelTransfer(transferId: String) = runTransferAction(
+        transferId = transferId,
+        successMessage = "Transfer cancelled",
+        failureFallback = "Couldn't cancel transfer"
+    ) { UniSyncBridge.cancelTransfer(transferId, "Cancelled") }
+
+    var confirmCancelId by rememberSaveable { mutableStateOf<String?>(null) }
+    transfers.firstOrNull { it.transferId == confirmCancelId && it.status == "transferring" }?.let { running ->
+        ConfirmDialog(
+            title = "Stop this transfer?",
+            text = "${formatBytes(running.transferredBytes)} of ${formatBytes(running.totalBytes)} has moved. " +
+                "It can’t be resumed later.",
+            confirmLabel = "Stop transfer",
+            dismissLabel = "Keep going",
+            onConfirm = { cancelTransfer(running.transferId) },
+            onDismiss = { confirmCancelId = null }
+        )
     }
 
     // Every other change arrives through stateVersion, so only a running transfer needs polling.
@@ -390,7 +414,7 @@ fun SendFilesScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        UniSyncPill(t.status, uppercase = false)
+                        UniSyncPill(t.status, modifier = Modifier.announced(), uppercase = false)
                     }
                     Text(
                         text = "${t.totalFiles} file(s) · ${formatBytes(t.transferredBytes)} / ${formatBytes(t.totalBytes)}" +
@@ -487,11 +511,8 @@ fun SendFilesScreen(
                             TextButton(
                                 enabled = !transferBusy,
                                 onClick = {
-                                    runTransferAction(
-                                        transferId = t.transferId,
-                                        successMessage = "Transfer cancelled",
-                                        failureFallback = "Couldn't cancel transfer"
-                                    ) { UniSyncBridge.cancelTransfer(t.transferId, "Cancelled") }
+                                    val ask = t.status == "transferring" && t.transferredBytes > CONFIRM_CANCEL_BYTES
+                                    if (ask) confirmCancelId = t.transferId else cancelTransfer(t.transferId)
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Cancel", color = c.status.danger.fg) }

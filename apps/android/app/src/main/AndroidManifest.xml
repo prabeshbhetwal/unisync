@@ -109,7 +109,7 @@
             android:name=".service.UniSyncQuickTileService"
             android:exported="true"
             android:icon="@drawable/ic_stat_unisync"
-            android:label="Sync Clipboard"
+            android:label="Sync clipboard"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

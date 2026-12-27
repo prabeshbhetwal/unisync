@@ -133,6 +133,7 @@ import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.parseClipTags
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
@@ -1709,7 +1710,8 @@ internal class QuickShelfController(
                 _uiState.update { current ->
                     current.copy(
                         selectedClipIds = current.selectedClipIds.filterNot { it in itemIds },
-                        lastDeletedClipIds = actionResp.itemIds
+                        // One Undo covers everything on offer, so a second delete keeps the first restorable.
+                        lastDeletedClipIds = (current.lastDeletedClipIds + actionResp.itemIds).distinct()
                     )
                 }
                 onFeedback(
@@ -2420,7 +2422,8 @@ internal fun QuickShelfContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                UniSyncSearchField(
+                // Search and filters only work on your own clips, so a team tab doesn't offer them.
+                if (ui.isTeamView) Spacer(Modifier.weight(1f)) else UniSyncSearchField(
                     value = ui.query,
                     onValueChange = { controller.updateQueryDraft(it) },
                     placeholder = ui.activeDeviceTab?.let { "Search ${it.effectiveLabel}…" }
@@ -2469,16 +2472,26 @@ internal fun QuickShelfContent(
             Spacer(Modifier.height(6.dp))
 
             // 4. Content Type Filters + Pinned Only Toggle + Spaces Quick Chip
-            ShelfFilterStrip(
+            if (!ui.isTeamView) ShelfFilterStrip(
                 selectedType = ui.typeFilter,
                 pinnedOnly = ui.pinnedOnly,
-                showPinnedToggle = !ui.isTeamView && ui.activeTab != TAB_PINNED,
+                showPinnedToggle = ui.activeTab != TAB_PINNED,
                 spacesEnabled = ui.spaces.enabled,
                 workSafe = ui.spaces.workSafe,
                 onSelectType = { filter -> scope.launch { controller.setTypeFilter(filter) } },
                 onTogglePinnedOnly = { scope.launch { controller.togglePinnedOnly() } },
                 onOpenSpaces = { showSpacesSheet = true }
             )
+
+            // Undo stays above the list so it is in sight wherever the list is scrolled.
+            if (ui.lastDeletedClipIds.isNotEmpty()) {
+                Box(Modifier.padding(horizontal = UniSyncSpacing.screen, vertical = 4.dp)) {
+                    UndoDeleteBanner(
+                        count = ui.lastDeletedClipIds.size,
+                        onUndo = { scope.launch { controller.restoreDeletedClips() } }
+                    )
+                }
+            }
 
             // 5. Main Scrollable Feed / States
             when {
@@ -2517,15 +2530,6 @@ internal fun QuickShelfContent(
                             }
                         }
 
-                        // Undo banner after deleting clips
-                        if (ui.lastDeletedClipIds.isNotEmpty()) {
-                            item(key = "shelf-undo-banner") {
-                                UndoDeleteBanner(
-                                    count = ui.lastDeletedClipIds.size,
-                                    onUndo = { scope.launch { controller.restoreDeletedClips() } }
-                                )
-                            }
-                        }
 
                         // Multi-select batch actions bar
                         val selectedClips = visibleClips.filter { it.id in ui.selectedClipIds }
@@ -2559,7 +2563,7 @@ internal fun QuickShelfContent(
                         }
 
                         // Live search hit counts + cross-device escape chip
-                        if (ui.query.isNotBlank() && ui.queryResult != null) {
+                        if (ui.query.isNotBlank() && ui.queryResult != null && !ui.isTeamView) {
                             item(key = "shelf-hit-summary") {
                                 SearchHitSummaryBar(
                                     ui = ui,
@@ -2592,7 +2596,17 @@ internal fun QuickShelfContent(
                             }
                         } else {
                             val clips = visibleClips
-                            if (clips.isEmpty()) {
+                            if (clips.isEmpty() && (ui.queryResult == null || ui.errorMessage != null)) {
+                                // Not loaded yet, or the load failed (the banner above says so and offers Retry).
+                                if (ui.errorMessage == null) item(key = "shelf-loading") {
+                                    Text(
+                                        "Loading clips…",
+                                        Modifier.fillMaxWidth().padding(20.dp).announced(),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = c.text.secondary
+                                    )
+                                }
+                            } else if (clips.isEmpty()) {
                                 item(key = "shelf-empty-personal") {
                                     if (ui.isPersonalDeviceTab && ui.query.isNotBlank() && ui.remoteHitTotal > 0) {
                                         CrossDeviceEscapeRailCard(
@@ -3193,7 +3207,10 @@ internal fun QuickShelfContent(
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Remove pinned clip?") },
-            text = { Text("This clip will be removed from Quick Shelf. You can restore it right away from the Undo banner.") },
+            text = {
+                val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
+                Text("It will disappear from $where. You can restore it right away with Undo.")
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -4210,7 +4227,7 @@ private fun EmptyShelfCard(
                             containerColor = c.accent.solid,
                             contentColor = c.accent.onSolid
                         )
-                    ) { Text("Capture now") }
+                    ) { Text("Sync clipboard") }
                 }
             }
         }

@@ -52,7 +52,7 @@ class UniSyncQuickTileService : TileService() {
         val engineState = UniSyncForegroundService.engineState.value
         val active = hasProfile && engineState == UniSyncForegroundService.EngineState.READY
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "Sync Clipboard"
+        tile.label = "Sync clipboard"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
                 !hasProfile -> "Set up UniSync"

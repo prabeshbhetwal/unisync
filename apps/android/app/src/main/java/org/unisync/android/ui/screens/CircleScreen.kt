@@ -46,6 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,14 +81,23 @@ fun CircleScreen(
     actions: ClipActions,
     active: Boolean,
     modifier: Modifier = Modifier,
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    openScanner: Boolean = false,
+    onScannerOpened: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var requesting by remember { mutableStateOf(false) }
+    var pairingFromQr by remember { mutableStateOf(false) }
     val join = remember { JoinCircleDraft() }
     var showScanner by rememberSaveable { mutableStateOf(false) }
     // Coming back to this tab must not start the camera.
     LaunchedEffect(active) { if (!active) showScanner = false }
+    LaunchedEffect(openScanner, active) {
+        if (openScanner && active) {
+            showScanner = true
+            onScannerOpened()
+        }
+    }
     val shownNearby = remember { mutableSetOf<String>() }
     val nearby = status?.nearby.orEmpty()
 
@@ -93,13 +105,16 @@ fun CircleScreen(
         QrScannerScreen(
             onScanned = { scannedUri ->
                 showScanner = false
+                pairingFromQr = true
                 scope.launch {
                     val res = withContext(Dispatchers.IO) {
                         runCatching { UniSyncBridge.pairWithQr(scannedUri) }.getOrNull()
                     }
+                    pairingFromQr = false
                     if (res?.optBoolean("ok", false) == true) {
                         actions.confirmFeedback()
-                        actions.message("Joined your Circle")
+                        val name = res.optJSONObject("data")?.optString("peer_name").orEmpty()
+                        actions.message(if (name.isBlank()) "Joined your Circle" else "Paired with $name")
                     } else {
                         actions.rejectFeedback()
                         actions.message(
@@ -128,6 +143,20 @@ fun CircleScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
+        if (pairingFromQr) {
+            item(key = "pairing-from-qr") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text("Pairing with the scanned device…", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
         item(key = "nearby-heading") {
             Text("Nearby on this network", Modifier.asHeading(), style = MaterialTheme.typography.titleMedium)
         }

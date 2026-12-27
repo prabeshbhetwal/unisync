@@ -1,15 +1,12 @@
 package org.unisync.android.ui.screens
 
 import android.content.Context
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -18,7 +15,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -37,7 +33,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +49,7 @@ import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.StagedSendResult
 import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.state.PendingShare
 import org.unisync.android.ui.state.stageAttachments
@@ -61,9 +57,6 @@ import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
-import org.unisync.android.ui.components.UniSyncIcons
-import org.unisync.android.ui.components.PillStyle
-import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.theme.LocalUniSyncColors
 
 private val DefaultShareTransport = WorkspaceTransport { operation, args ->
@@ -334,9 +327,9 @@ private fun SharePayload(
             }
 
             state.error?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.status.danger.fg)
+                Text(it, Modifier.announced(), style = MaterialTheme.typography.bodySmall, color = colors.status.danger.fg)
             } ?: state.notice?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
+                Text(it, Modifier.announced(), style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
             }
 
             when (state.destination) {
@@ -474,44 +467,22 @@ private fun CircleDestination(
                 color = colors.text.secondary
             )
         } else {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !busy) { state.selectAllCircleDevices(peers.map { it.deviceId }) }
-                    .padding(vertical = 4.dp)
-            ) {
-                Text(
-                    "Select All",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.circleDeviceIds.containsAll(peers.map { it.deviceId })) {
-                    Icon(UniSyncIcons.Check, contentDescription = null, tint = colors.accent.fg)
-                }
-            }
+            ShareCheckRow(
+                label = "Select All",
+                checked = state.circleDeviceIds.containsAll(peers.map { it.deviceId }),
+                enabled = !busy,
+                onToggle = { state.selectAllCircleDevices(peers.map { it.deviceId }) },
+                emphasised = true
+            )
             peers.forEach { peer ->
-                val selected = peer.deviceId in state.circleDeviceIds
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !busy) { state.toggleCircleDevice(peer.deviceId) }
-                        .padding(vertical = 4.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(peer.deviceName, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            if (peer.connected) "Online" else "Offline",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (peer.connected) colors.status.success.fg else colors.text.secondary
-                        )
-                    }
-                    if (selected) {
-                        Icon(UniSyncIcons.Check, contentDescription = null, tint = colors.accent.fg)
-                    }
-                }
+                ShareCheckRow(
+                    label = peer.deviceName,
+                    checked = peer.deviceId in state.circleDeviceIds,
+                    enabled = !busy,
+                    onToggle = { state.toggleCircleDevice(peer.deviceId) },
+                    detail = if (peer.connected) "Online" else "Offline",
+                    detailColor = if (peer.connected) colors.status.success.fg else colors.text.secondary
+                )
             }
         }
         if (attachment || canSaveLocalNote) {
@@ -597,7 +568,7 @@ private fun TeamsDestination(
     }
     if (ready == null || !ready.reviewVersions.keys.containsAll(itemIds)) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
-        Text("Checking recipients and looking for private details…")
+        Text("Checking recipients and looking for private details…", Modifier.announced())
         return
     }
     val busy = state.busy
@@ -620,7 +591,7 @@ private fun TeamsDestination(
                         else -> "Sending to $recipientCount recipients…"
                     },
                     style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).announced()
                 )
                 if (!state.undoClosed) {
                     TextButton(enabled = !state.undoing, onClick = session::undo) { Text("Undo") }
@@ -633,6 +604,7 @@ private fun TeamsDestination(
             val name = rosters.firstOrNull { it.id == result.teamId }?.name ?: result.teamId ?: "Unknown team"
             Text(
                 listOfNotNull(name, result.status, result.error).joinToString(" · "),
+                Modifier.announced(),
                 color = if (result.submitted) colors.status.success.fg else colors.status.danger.fg
             )
         }
@@ -726,85 +698,6 @@ private fun TeamsDestination(
                         else -> "Send to $recipientCount recipients"
                     }
                 )
-            }
-        }
-    }
-}
-
-/** One team row with its inline expandable member list directly beneath — no nested card. */
-@Composable
-private fun TeamShareRow(
-    roster: TeamRoster,
-    selfUserId: String?,
-    selection: TeamShareSelection,
-    expanded: Boolean,
-    enabled: Boolean,
-    onToggleExpanded: () -> Unit,
-    onToggleWholeTeam: () -> Unit,
-    onToggleMember: (String) -> Unit
-) {
-    val colors = LocalUniSyncColors.current
-    val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = enabled, onClick = onToggleExpanded)
-                .padding(vertical = 6.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(roster.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(
-                    when {
-                        selection.allMembers -> "Whole team"
-                        selection.userIds.isNotEmpty() -> "${selection.userIds.size} selected"
-                        else -> "${members.size} members"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (selection.isEmpty) colors.text.secondary else colors.accent.fg
-                )
-            }
-            UniSyncPill(
-                text = if (selection.allMembers) "Team" else "All",
-                style = if (selection.allMembers) PillStyle.ACCENT else PillStyle.NEUTRAL,
-                modifier = Modifier.clickable(enabled = enabled, onClick = onToggleWholeTeam)
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Icon(
-                imageVector = UniSyncIcons.Expand,
-                contentDescription = if (expanded) "Collapse" else "Expand",
-                tint = colors.text.secondary,
-                modifier = Modifier.rotate(if (expanded) 180f else 0f)
-            )
-        }
-        if (expanded) {
-            members.forEach { member ->
-                val selected = selection.allMembers || member.id in selection.userIds
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = enabled) { onToggleMember(member.id) }
-                        .padding(start = 12.dp, top = 3.dp, bottom = 3.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(member.name, style = MaterialTheme.typography.bodyMedium)
-                        val online = member.devices.count { it.online }
-                        Text(
-                            "$online of ${member.devices.size} devices online",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.text.secondary
-                        )
-                    }
-                    if (selected) {
-                        Icon(
-                            UniSyncIcons.Check,
-                            contentDescription = null,
-                            tint = if (selection.allMembers) colors.text.secondary else colors.accent.fg
-                        )
-                    }
-                }
             }
         }
     }

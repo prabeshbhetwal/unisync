@@ -68,7 +68,7 @@ private fun openSettings(context: Context, action: String) {
     runCatching { context.startActivity(intent) }
 }
 
-private fun requestAddTile(context: Context, prefs: UniSyncPrefsState, actions: ClipActions) {
+internal fun requestAddTile(context: Context, actions: ClipActions) {
     if (Build.VERSION.SDK_INT >= 33) {
         val sbm = context.getSystemService(StatusBarManager::class.java)
         if (sbm == null) {
@@ -77,21 +77,21 @@ private fun requestAddTile(context: Context, prefs: UniSyncPrefsState, actions: 
         }
         sbm.requestAddTileService(
             ComponentName(context, UniSyncQuickTileService::class.java),
-            "Sync Clipboard",
+            "Sync clipboard",
             Icon.createWithResource(context, R.drawable.ic_stat_unisync),
             ContextCompat.getMainExecutor(context),
             java.util.function.Consumer<Int> { result ->
                 val added = result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ||
                     result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
                 if (added) {
-                    prefs.updateTileRequested(true)
+                    actions.prefs.updateTileRequested(true)
                     actions.confirmFeedback()
                 }
                 actions.message(if (added) "Tile added to Quick Settings" else "Tile not added")
             }
         )
     } else {
-        actions.message("Swipe down twice, tap Edit and drag “Sync Clipboard” into your tiles")
+        actions.message("Swipe down twice, tap Edit and drag “Sync clipboard” into your tiles")
     }
 }
 
@@ -160,7 +160,7 @@ fun CaptureScreen(
             }
             val coverageExplanation = when {
                 !prefs.automaticClipboardSync ->
-                    "Automatic capture and automatic Paste are off. Use Share → UniSync, the Quick Settings tile, or Grab current clipboard now."
+                    "Automatic capture and automatic Paste are off. Use Share → UniSync, the Quick Settings tile, or Sync clipboard."
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> coverage.explanation
                 enhanced -> "New text and supported images sync while your phone is unlocked. Keep using your usual keyboard."
                 layers.imeDefault && !serviceRunning ->
@@ -168,12 +168,12 @@ fun CaptureScreen(
                 layers.imeDefault ->
                     "With the UniSync keyboard selected and background sync running, UniSync can capture copies in other apps. If a photo is missing, use Share → UniSync in Gallery."
                 else ->
-                    "Use Share → UniSync or tap Sync Clipboard after copying. For background capture, select the UniSync keyboard or enable Shizuku on supported devices."
+                    "Use Share → UniSync or tap Sync clipboard after copying. For background capture, select the UniSync keyboard or enable Shizuku on supported devices."
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Capture coverage",
+                        "What works now",
                         style = MaterialTheme.typography.titleMedium,
                         color = c.text.primary,
                         modifier = Modifier.weight(1f)
@@ -196,7 +196,7 @@ fun CaptureScreen(
                 ) {
                     MaterialIcon(UniSyncIcons.Capture, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text("Grab current clipboard now")
+                    Text("Sync clipboard")
                 }
             }
         }
@@ -247,12 +247,12 @@ fun CaptureScreen(
             CaptureLayerCard(
                 icon = UniSyncIcons.Capture,
                 title = "Quick Settings tile",
-                description = "Tap “Sync Clipboard” to capture the current clipboard and return to your app.",
+                description = "Tap “Sync clipboard” to capture the current clipboard and return to your app.",
                 statusText = if (layers.tileAdded) "Added" else "Not added",
                 statusStyle = if (layers.tileAdded) PillStyle.SUCCESS else PillStyle.NEUTRAL,
                 statusIcon = if (layers.tileAdded) UniSyncIcons.CheckCircle else null,
                 actionLabel = "Add tile",
-                onAction = { requestAddTile(context, prefs, actions) }
+                onAction = { requestAddTile(context, actions) }
             )
         }
 

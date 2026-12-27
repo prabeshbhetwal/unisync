@@ -341,8 +341,11 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     if (!restoring) {
                         BackupPassphraseField("Confirm passphrase", repeated, !busy) { repeated = it }
                     }
+                    // Older backups may have a shorter one, so only a new passphrase has a minimum.
+                    val tooShort = !restoring && passphrase.length < MIN_NEW_PASSPHRASE
                     val hint = when {
                         tooLong -> "Use a passphrase of up to 4096 bytes."
+                        tooShort && passphrase.isNotEmpty() -> "Use at least $MIN_NEW_PASSPHRASE characters."
                         mismatch -> "Passphrases don’t match."
                         !restoring -> "Use several unrelated words or a password manager. UniSync can’t recover a lost passphrase."
                         else -> null
@@ -352,7 +355,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         color = if (mismatch || tooLong) c.status.danger.fg else c.text.secondary
                     )
                     Button(
-                        enabled = !busy && passphrase.isNotBlank() && !tooLong && (restoring || repeated == passphrase),
+                        enabled = !busy && passphrase.isNotBlank() && !tooLong && !tooShort && (restoring || repeated == passphrase),
                         onClick = {
                             if (restoring) {
                                 focus.clearFocus()
@@ -379,6 +382,8 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         Text("For archives larger than 64 MiB, use UniSync desktop.", color = c.text.tertiary, style = MaterialTheme.typography.bodySmall)
     }
 }
+
+private const val MIN_NEW_PASSPHRASE = 12
 
 @Composable
 private fun BackupPassphraseField(label: String, text: String, enabled: Boolean, onChange: (String) -> Unit) {

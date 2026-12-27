@@ -123,6 +123,9 @@ fun UniSyncCard(
 /** Lets TalkBack jump between page titles and sections. */
 fun Modifier.asHeading(): Modifier = semantics { heading() }
 
+/** TalkBack reads this text out when it appears or changes. Not for text that changes every second. */
+fun Modifier.announced(): Modifier = semantics { liveRegion = LiveRegionMode.Polite }
+
 /** `micro` section label (`PINNED`, `TODAY`, …) in `text.tertiary`. */
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {

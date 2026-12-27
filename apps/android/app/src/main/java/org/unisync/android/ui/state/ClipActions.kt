@@ -36,7 +36,7 @@ class ClipActions internal constructor(
     internal val context: Context,
     internal val scope: CoroutineScope,
     internal val snackbar: SnackbarHostState,
-    private val prefs: UniSyncPrefsState,
+    internal val prefs: UniSyncPrefsState,
     private val hasWindowFocus: () -> Boolean,
     private val hapticConfirm: () -> Unit = {},
     private val hapticReject: () -> Unit = {},

@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
@@ -143,9 +145,11 @@ fun ClipboardScreen(
     listState: LazyListState = rememberLazyListState(),
     dropState: ClipDropState = remember { ClipDropState() },
     edgeTimelineSide: EdgeTimelineSide = EdgeTimelineSide.RIGHT,
-    onDrop: (DropTarget) -> Unit = {}
+    onDrop: (DropTarget) -> Unit = {},
+    onPairDevice: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
+    val context = LocalContext.current
     val fabExpanded by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     var detailId by rememberSaveable { mutableStateOf<String?>(null) }
     var receiptItemId by remember { mutableStateOf<String?>(null) }
@@ -267,7 +271,10 @@ fun ClipboardScreen(
                 EmptyFeed(
                     searching = query.isNotBlank() || filter != ClipFilter.ALL || selectedPeerId != null,
                     filter = filter,
-                    onCapture = actions::captureNow
+                    onCapture = actions::captureNow,
+                    // Offered only when the engine has answered, so "none" is known and not assumed.
+                    onPairDevice = onPairDevice.takeIf { status != null && peers.none { !it.isSelf } },
+                    onAddTile = { requestAddTile(context, actions) }
                 )
             } else {
                 LazyColumn(
@@ -277,7 +284,7 @@ fun ClipboardScreen(
                         start = UniSyncSpacing.screen,
                         end = UniSyncSpacing.screen,
                         top = 8.dp,
-                        // The scaffold reserves the dock. Leave room for Capture now.
+                        // The scaffold reserves the dock. Leave room for Sync clipboard.
                         bottom = 88.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
@@ -492,7 +499,7 @@ fun ClipboardScreen(
             onClick = actions::captureNow,
             expanded = fabExpanded,
             icon = { Icon(UniSyncIcons.Capture, contentDescription = null) },
-            text = { Text("Capture now", style = MaterialTheme.typography.labelLarge) },
+            text = { Text("Sync clipboard", style = MaterialTheme.typography.labelLarge) },
             containerColor = c.accent.solid,
             contentColor = c.accent.onSolid,
             elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
@@ -678,7 +685,13 @@ private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit
 }
 
 @Composable
-private fun EmptyFeed(searching: Boolean, filter: ClipFilter, onCapture: () -> Unit) {
+private fun EmptyFeed(
+    searching: Boolean,
+    filter: ClipFilter,
+    onCapture: () -> Unit,
+    onPairDevice: (() -> Unit)?,
+    onAddTile: () -> Unit
+) {
     val c = UniSyncTheme.colors
     val isCodes = filter == ClipFilter.CODES
     Column(
@@ -709,7 +722,10 @@ private fun EmptyFeed(searching: Boolean, filter: ClipFilter, onCapture: () -> U
             text = when {
                 isCodes -> "SMS, email, and notification OTPs appear here automatically and expire after a few minutes."
                 searching -> "Try a different search or Smart View."
-                else -> "Copy anything — it'll appear here, encrypted."
+                // Android 10 and later only let UniSync read a copy when the user asks for it.
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    "Copy something, then tap the Sync clipboard tile in Quick Settings."
+                else -> "Copy something and it will appear here, encrypted."
             },
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary,
@@ -718,7 +734,17 @@ private fun EmptyFeed(searching: Boolean, filter: ClipFilter, onCapture: () -> U
         if (!searching) {
             Spacer(Modifier.height(16.dp))
             TextButton(onClick = onCapture, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("Capture now", color = c.accent.fg)
+                Text("Sync clipboard", color = c.accent.fg)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isCodes) {
+                TextButton(onClick = onAddTile, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Add tile", color = c.accent.fg)
+                }
+            }
+            if (onPairDevice != null) {
+                TextButton(onClick = onPairDevice, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Pair a device", color = c.accent.fg)
+                }
             }
         }
     }

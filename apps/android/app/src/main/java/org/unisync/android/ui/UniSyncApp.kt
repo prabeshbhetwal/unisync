@@ -76,6 +76,7 @@ import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.ui.components.asHeading
+import org.unisync.android.ui.screens.NearbyPairingDialog
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
@@ -159,7 +160,8 @@ internal fun dockTabFor(tab: AppTab, filter: ClipFilter): DockTab? = when (tab) 
 internal data class RequestedTabRoute(
     val tab: AppTab,
     val workspacePage: WorkspacePage? = null,
-    val openCodes: Boolean = false
+    val openCodes: Boolean = false,
+    val openScanner: Boolean = false
 )
 
 internal fun resolveRequestedTab(requestedTab: String?): RequestedTabRoute? = when (requestedTab) {
@@ -172,6 +174,7 @@ internal fun resolveRequestedTab(requestedTab: String?): RequestedTabRoute? = wh
     UniSyncForegroundService.TAB_SEND -> RequestedTabRoute(AppTab.SEND)
     UniSyncForegroundService.TAB_CIRCLE -> RequestedTabRoute(AppTab.CIRCLE)
     UniSyncForegroundService.TAB_CODES -> RequestedTabRoute(AppTab.CLIPBOARD, openCodes = true)
+    "scan" -> RequestedTabRoute(AppTab.CIRCLE, openScanner = true)
     else -> null
 }
 
@@ -188,6 +191,7 @@ fun UniSyncApp(
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
         var openCodesRequested by remember { mutableStateOf(false) }
+        var scannerRequested by remember { mutableStateOf(false) }
         var workspaceRequest by rememberSaveable { mutableStateOf<WorkspacePage?>(null) }
         var deepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
         var contentHidden by rememberSaveable { mutableStateOf(false) }
@@ -197,6 +201,7 @@ fun UniSyncApp(
             tabOrdinal = route.tab.ordinal
             workspaceRequest = route.workspacePage
             if (route.openCodes) openCodesRequested = true
+            scannerRequested = route.openScanner
             deepLinkNonce++
             onConsumeRequestedTab()
         }
@@ -218,6 +223,7 @@ fun UniSyncApp(
                 onPairDevice = {
                     onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
+                    scannerRequested = true
                     prefs.updateOnboardingDone(true)
                 },
                 onOpenMigration = onOpenMigration
@@ -238,7 +244,9 @@ fun UniSyncApp(
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
                 openCodesRequested = openCodesRequested,
-                onConsumeOpenCodes = { openCodesRequested = false }
+                onConsumeOpenCodes = { openCodesRequested = false },
+                scannerRequested = scannerRequested,
+                onConsumeScanner = { scannerRequested = false }
             )
         }
     }
@@ -255,7 +263,9 @@ private fun MainScaffold(
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
-    onConsumeOpenCodes: () -> Unit = {}
+    onConsumeOpenCodes: () -> Unit = {},
+    scannerRequested: Boolean = false,
+    onConsumeScanner: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -524,27 +534,12 @@ private fun MainScaffold(
                 }
             }
         }
-        AlertDialog(
-            onDismissRequest = { if (!responding) respond(false) },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            title = { Text("Share your clipboard history with ${prompt.deviceName}?") },
-            text = { Text("${prompt.platform} · Only pair a device you own. Check both screens for code ${prompt.code}.") },
-            confirmButton = {
-                TextButton(enabled = !responding, onClick = { respond(true) }) {
-                    Text("Sync my own devices", color = c.accent.fg)
-                }
-                TextButton(enabled = !responding, onClick = { respond(false, useTeams = true) }) {
-                    Text("Use Teams instead", color = c.accent.fg)
-                }
-            },
-            dismissButton = {
-                TextButton(enabled = !responding, onClick = { respond(false) }) {
-                    Text("Deny", color = c.status.danger.fg)
-                }
-            }
+        NearbyPairingDialog(
+            prompt = prompt,
+            enabled = !responding,
+            onPair = { respond(true) },
+            onDecline = { respond(false) },
+            onUseTeams = { respond(false, useTeams = true) }
         )
     }
 
@@ -866,6 +861,7 @@ private fun MainScaffold(
                             listState = clipboardListState,
                             dropState = dropState,
                             onDrop = ::onDropTarget,
+                            onPairDevice = { onTabChange(AppTab.CIRCLE) },
                             edgeTimelineSide = prefs.edgeTimelineSide
                         )
                         AppTab.SEND -> SendFilesScreen(
@@ -878,6 +874,8 @@ private fun MainScaffold(
                             status = status,
                             actions = actions,
                             active = tab == AppTab.CIRCLE,
+                            openScanner = scannerRequested,
+                            onScannerOpened = onConsumeScanner,
                             listState = circleListState
                         )
                         AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { page = it }
@@ -986,7 +984,7 @@ private fun UniSyncTopBar(
             )
             UniSyncIconButton(
                 icon = UniSyncIcons.Capture,
-                contentDescription = "Capture now",
+                contentDescription = "Sync clipboard",
                 onClick = onCaptureNow,
                 tint = c.accent.fg
             )

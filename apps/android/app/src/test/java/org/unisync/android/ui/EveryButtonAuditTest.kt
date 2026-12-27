@@ -313,6 +313,7 @@ class EveryButtonAuditTest {
         )
 
         // Launcher shortcuts
+        assertEquals(RequestedTabRoute(AppTab.CIRCLE, openScanner = true), resolveRequestedTab("scan"))
         assertEquals(RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.SHELF), resolveRequestedTab("shelf"))
         assertEquals(RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.STACK), resolveRequestedTab("stack"))
 

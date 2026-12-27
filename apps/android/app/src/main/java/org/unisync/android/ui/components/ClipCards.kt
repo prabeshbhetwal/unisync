@@ -71,6 +71,7 @@ import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.parseColorClip
+import org.unisync.android.ui.state.raiseDownloadLimitLabel
 import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.rememberThumbnailBitmap
 import org.unisync.android.ui.state.summarizeJsonLocally
@@ -595,7 +596,7 @@ private fun InlineExpandedDrawer(
                     }
                     if (onRaiseDownloadLimit != null) {
                         InlineActionChip(
-                            label = "Raise Limit",
+                            label = raiseDownloadLimitLabel(item.totalSizeBytes),
                             icon = UniSyncIcons.Rules,
                             enabled = attachmentRequest == null,
                             onClick = onRaiseDownloadLimit
