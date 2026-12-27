@@ -158,8 +158,11 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     let request_id: String
     let device_name: String
     let platform: String
+    /// Six digits to compare on both screens. Empty when a PIN or QR code was used.
     let verification_code: String
     let incoming: Bool
+    /// This device approved and the other one has not answered yet.
+    let approved: Bool?
     var id: String { request_id }
 }
 
@@ -233,6 +236,11 @@ struct NativeRestoreResult: Decodable, Sendable {
 
 struct NativeEditTextResult: Decodable, Sendable {
     let edited: Bool
+}
+
+/// What joining would change. `circle` identifies the Circle these details describe.
+struct NativePairingJoinDetails: Decodable, Sendable {
+    let circle: String
 }
 
 struct NativeUpdatedResult: Decodable, Sendable {

@@ -1,11 +1,15 @@
-use crate::circle::{CircleSnapshot, DeviceProfile};
-use crate::types::{CircleId, DeviceId, EndpointAddr};
+use crate::circle::{is_valid_wire_device_name, CircleSnapshot, DeviceProfile};
+use crate::types::{CircleId, DeviceId, EndpointAddr, PlatformKind};
 use crate::wire::ProtocolError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-/// Pairing ciphersuite identifier frozen into the RFC 9382 SPAKE2 transcript.
+/// Pairing ciphersuite identifier frozen into the SPAKE2 transcript.
+///
+/// This is SPAKE2 over Ed25519 as implemented by the `spake2` crate (compatible with
+/// python-spake2) with an additional transcript hash and key confirmation. It is not the
+/// RFC 9382 encoding.
 pub const PAIRING_CIPHERSUITE: &str = "SPAKE2-Ed25519-SHA256-HKDF-SHA256-CHACHA20POLY1305";
 
 /// QR URI prefix (`unisync://pair/v1/<base64url-cbor>`).
@@ -49,6 +53,13 @@ impl QrPairingPayload {
             .decode(encoded)
             .map_err(|e| ProtocolError::Decode(e.to_string()))?;
         ciborium::from_reader(raw.as_slice()).map_err(|e| ProtocolError::Decode(e.to_string()))
+    }
+
+    /// The device name in the code, if it can safely be shown in a confirmation. The name is
+    /// chosen by whoever created the code; the joined device must also prove `device_id`.
+    pub fn display_name(&self) -> Option<&str> {
+        let name = self.device_name.trim();
+        is_valid_wire_device_name(name).then_some(name)
     }
 }
 
@@ -147,4 +158,31 @@ pub enum NearbyPairingMessage {
     Rejected(String),
     Circle(Box<CircleSnapshot>),
     Joined,
+    /// Opens an exchange in which both people compare a code and approve. Carries only what the
+    /// other person needs in order to recognise this device.
+    Hello(NearbyPairingHello),
+    /// The receiver's introduction and its nonce, sent after it holds the requester's commitment.
+    Challenge(NearbyPairingChallenge),
+    /// The requester's nonce, which must match the commitment in `Hello`.
+    Reveal([u8; 32]),
+    /// Sent by each side once its own user approved. Full details are shared only here.
+    Confirmed(NearbyPairingDevice),
+}
+
+/// First message of a nearby pairing request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearbyPairingHello {
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub has_other_members: bool,
+    /// Commitment to the nonce sent later in `Reveal`.
+    pub commitment: [u8; 32],
+}
+
+/// Reply to [`NearbyPairingHello`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearbyPairingChallenge {
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub nonce: [u8; 32],
 }

@@ -87,6 +87,18 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(MobileWorkspace.visibility(reply: ""), .unknown)
     }
 
+    func testACopiedCodeStaysInHistoryButLeavesTheClipboard() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let info = OtpInfo(code: "482910", channel: .clipboard)
+        let copied = PasteItem(text: "Your code is 482910", otpInfo: info)
+        XCTAssertTrue(copied.burningKeepsClip)
+        XCTAssertEqual(copied.clipboardExpiration(fullText: nil, now: now), now.addingTimeInterval(120))
+
+        let captured = PasteItem(text: "482910", otpInfo: info, expiresAtMs: 2_000_000)
+        XCTAssertFalse(captured.burningKeepsClip)
+        XCTAssertFalse(PasteItem(text: "note").burningKeepsClip)
+    }
+
     func testAShortenedPreviewDoesNotHideASecret() {
         let now = Date(timeIntervalSince1970: 1_000)
         let token = "eyJhbGciOiJIUzI1NiJ9." + String(repeating: "a", count: 600) + ".c2lnbmF0dXJl"

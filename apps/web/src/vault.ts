@@ -8,7 +8,7 @@ interface Sealed {
   data: ArrayBuffer;
 }
 interface Vault extends DBSchema {
-  config: { key: string; value: CryptoKey | boolean };
+  config: { key: string; value: CryptoKey | boolean | Record<string, number> };
   clips: { key: string; value: Sealed };
 }
 let dbPromise: ReturnType<typeof openDB<Vault>> | undefined;
@@ -30,16 +30,26 @@ function getDb() {
 async function initialize() {
   const store = await getDb();
   const existing = await store.get("config", "key");
-  if (existing && typeof existing !== "boolean") return existing;
+  if (existing instanceof CryptoKey) return existing;
   const key = await crypto.subtle.generateKey(
     { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"],
   );
+  const tx = store.transaction("config", "readwrite");
+  const winner = await tx.store.get("key");
+  if (winner instanceof CryptoKey) return winner;
+  await tx.store.put(key, "key");
+  await tx.done;
+  return key;
+}
+
+/** Example clips, added only when someone asks to see them. */
+export function sampleClips(): Clip[] {
   const samples = [
     {
       ...clip(
-        "Design review notes\nKeep focus visible across Obsidian Chrome Dark and Liquid Pearl Light surfaces.",
+        "Example note\nPin, tag and search your clips. Delete the examples whenever you like.",
         "text",
         "Sample",
         false,
@@ -49,7 +59,7 @@ async function initialize() {
     },
     { ...clip("#2FE39A", "color", "Sample", false, "work"), tags: ["palette"] },
     clip(
-      "const circle = await connectRelay(endpoint)\nawait circle.sync()",
+      "const total = prices.reduce((sum, p) => sum + p, 0)",
       "code",
       "Sample",
       false,
@@ -63,17 +73,7 @@ async function initialize() {
       "personal",
     ),
   ];
-  const initial = await Promise.all(
-    samples.map((s, i) => seal({ ...s, created: s.created - i * 60000 }, key)),
-  );
-  const tx = store.transaction(["config", "clips"], "readwrite");
-  const config = tx.objectStore("config");
-  const winner = await config.get("key");
-  if (winner && typeof winner !== "boolean") return winner;
-  await config.put(key, "key");
-  for (const row of initial) await tx.objectStore("clips").put(row);
-  await tx.done;
-  return key;
+  return samples.map((s, i) => ({ ...s, created: s.created - i * 60000 }));
 }
 
 async function seal(item: Clip, key: CryptoKey): Promise<Sealed> {
@@ -141,8 +141,15 @@ export async function loadClips(): Promise<LoadedVault> {
   return { clips, corrupted };
 }
 
+let askedToPersist = false;
+
 export async function saveClips(items: Clip[]) {
   if (!items.length) return;
+  if (!askedToPersist) {
+    askedToPersist = true;
+    // Ask the browser not to evict history. It may refuse; Settings says so.
+    void globalThis.navigator?.storage?.persist?.().catch(() => false);
+  }
   const localKey = await key();
   const rows = await Promise.all(items.map((item) => seal(item, localKey)));
   const tx = (await getDb()).transaction("clips", "readwrite");
@@ -150,10 +157,36 @@ export async function saveClips(items: Clip[]) {
   await tx.done;
 }
 
+// Relay envelopes live for at most 7 days, so a removed id is remembered a little longer.
+const REMOVED_KEEP_MS = 8 * 24 * 60 * 60_000;
+
+export async function removedIds(): Promise<Set<string>> {
+  const stored = await (await getDb()).get("config", "removed");
+  return new Set(
+    stored && typeof stored === "object" && !(stored instanceof CryptoKey)
+      ? Object.keys(stored)
+      : [],
+  );
+}
+
+/** Deletes clips and remembers their ids so a relay replay cannot bring them back. */
 export async function purge(ids: string[]) {
   if (!ids.length) return;
-  const tx = (await getDb()).transaction("clips", "readwrite");
-  for (const id of ids) await tx.store.delete(id);
+  const tx = (await getDb()).transaction(["clips", "config"], "readwrite");
+  const config = tx.objectStore("config");
+  const stored = await config.get("removed");
+  const now = Date.now();
+  const removed: Record<string, number> = {};
+  if (stored && typeof stored === "object" && !(stored instanceof CryptoKey)) {
+    for (const [id, at] of Object.entries(stored)) {
+      if (now - at < REMOVED_KEEP_MS) removed[id] = at;
+    }
+  }
+  for (const id of ids) {
+    removed[id] = now;
+    await tx.objectStore("clips").delete(id);
+  }
+  await config.put(removed, "removed");
   await tx.done;
 }
 

@@ -1355,7 +1355,9 @@ struct CopiedStackView: View {
                     throw CopiedStackError.transport("This verification code has expired.")
                 }
                 previousChange = UIPasteboard.general.changeCount
-                store.writeLocalText(otp.normalizedCode, expirationDate: item.expiresAt, toastMessage: nil)
+                store.writeLocalText(
+                    otp.normalizedCode, expirationDate: item.clipboardExpiration(fullText: nil), toastMessage: nil
+                )
             } else {
                 try await store.writeClipboard(item, plainText: plainTextOnly, beforeWrite: {
                     try await validate()

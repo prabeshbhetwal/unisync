@@ -179,6 +179,7 @@ pub async fn set_remote_control_grant(
         EVENT_REMOTE_SETTINGS_CHANGED,
         RemoteSettingsChangedEventDto {
             change: "grant_updated".to_string(),
+            controller_name: None,
         },
     );
     let _ = app.emit(EVENT_CHANGED, ());
@@ -196,6 +197,7 @@ pub async fn revoke_remote_control_grant(
         EVENT_REMOTE_SETTINGS_CHANGED,
         RemoteSettingsChangedEventDto {
             change: "grant_revoked".to_string(),
+            controller_name: None,
         },
     );
     let _ = app.emit(EVENT_CHANGED, ());

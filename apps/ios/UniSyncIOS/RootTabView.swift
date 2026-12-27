@@ -138,7 +138,7 @@ struct RootTabView: View {
             store.requestedTab = nil
         }
         .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
-            incomingPairing = prompt?.incoming == true ? prompt : nil
+            incomingPairing = prompt?.incoming == true && prompt?.approved != true ? prompt : nil
         }
         .modifier(ToastOverlay())
         .overlay {
@@ -400,7 +400,11 @@ private struct NearbyPairingAlert: ViewModifier {
             Button("Use Teams instead") { respond(prompt, .teams) }
             Button("Deny", role: .cancel) { respond(prompt, .deny) }
         } message: { prompt in
-            Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
+            if prompt.verification_code.isEmpty {
+                Text("\(prompt.platform) · Only pair a device you own. It used your PIN or QR code and wants to join.")
+            } else {
+                Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
+            }
         }
     }
 }

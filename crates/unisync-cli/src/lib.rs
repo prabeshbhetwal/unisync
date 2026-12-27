@@ -6,8 +6,9 @@ mod ipc;
 pub mod native_host;
 
 pub use ipc::{
+    add_clipboard_text, transact_without_overwrite, StagedOutput,
     acquire_and_cleanup_stale_owner_endpoint, dispatch_ipc_local, has_owner_endpoint,
-    load_owner_endpoint, remove_owner_endpoint_file, serve_owner_ipc,
+    load_owner_endpoint, remove_owner_endpoint_file, restrict_file_to_owner, serve_owner_ipc,
     serve_owner_ipc_with_overlay_handler, transact, DaemonEventMonitor, DaemonEventStats,
     IpcRequest, IpcResponse, OverlayHandler, OverlayTrigger, OwnerIpc,
 };

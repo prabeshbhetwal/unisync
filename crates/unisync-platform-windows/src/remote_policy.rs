@@ -147,6 +147,7 @@ pub fn evaluate_engine_remote_clipboard_policy(
 pub struct WindowsRemoteRevisionState {
     latest_local_hlc: Option<HlcTimestamp>,
     last_applied_remote_hlc: Option<HlcTimestamp>,
+    last_passive_remote_seq: Option<u32>,
     last_ignored_local_change_ms: Option<u64>,
 }
 
@@ -174,10 +175,15 @@ impl WindowsRemoteRevisionState {
     }
 
     /// Records the HLC of a remote item that was successfully written to the OS clipboard.
-    pub fn note_remote_applied(&mut self, hlc: HlcTimestamp) {
+    pub fn note_remote_applied(&mut self, hlc: HlcTimestamp, seq: Option<u32>) {
+        self.last_passive_remote_seq = seq;
         if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
             self.last_applied_remote_hlc = Some(hlc);
         }
+    }
+
+    pub fn note_explicit_write(&mut self) {
+        self.last_passive_remote_seq = None;
     }
 
     pub fn latest_local_hlc(&self) -> Option<HlcTimestamp> {
@@ -222,14 +228,13 @@ impl WindowsRemoteRevisionState {
         &self,
         baseline_seq: u32,
         current_seq: u32,
-        last_self_write_seq: Option<u32>,
         has_pending_or_in_flight: bool,
         record_hlc: HlcTimestamp,
     ) -> Result<(), &'static str> {
         if has_pending_or_in_flight {
             return Err("local_clipboard_capture_in_flight");
         }
-        if current_seq != baseline_seq && last_self_write_seq != Some(current_seq) {
+        if current_seq != baseline_seq && self.last_passive_remote_seq != Some(current_seq) {
             return Err("local_clipboard_sequence_changed_before_write");
         }
         if self.latest_local_hlc.is_some_and(|local| local > record_hlc) {
@@ -472,13 +477,14 @@ mod tests {
             .is_ok());
 
         assert!(rev
-            .can_commit_remote_paste(51, 52, None, false, remote_t3)
+            .can_commit_remote_paste(51, 52, false, remote_t3)
             .is_err());
 
+        rev.note_remote_applied(HlcTimestamp::new(2_500, 0, dev(2)), Some(52));
         assert!(rev
-            .can_commit_remote_paste(51, 52, Some(52), false, remote_t3)
+            .can_commit_remote_paste(51, 52, false, remote_t3)
             .is_ok());
-        rev.note_remote_applied(remote_t3);
+        rev.note_remote_applied(remote_t3, None);
 
         let remote_t2_5 = HlcTimestamp::new(2_500, 0, dev(2));
         assert!(rev
@@ -493,6 +499,22 @@ mod tests {
         assert!(rev
             .can_accept_remote_paste(53, Some(53), false, false, remote_t5)
             .is_ok());
+    }
+
+    #[test]
+    fn passive_remote_burst_applies_the_latest_clip_but_an_explicit_copy_wins() {
+        let mut revision = WindowsRemoteRevisionState::new();
+        let a = HlcTimestamp::new(2000, 0, dev(2));
+        let b = HlcTimestamp::new(2001, 0, dev(2));
+
+        assert_eq!(revision.can_accept_remote_paste(51, Some(51), false, false, a), Ok(()));
+        assert_eq!(revision.can_accept_remote_paste(51, Some(51), false, false, b), Ok(()));
+        assert_eq!(revision.can_commit_remote_paste(51, 51, false, a), Ok(()));
+        revision.note_remote_applied(a, Some(52));
+        assert_eq!(revision.can_commit_remote_paste(51, 52, false, b), Ok(()));
+        assert!(revision.can_commit_remote_paste(51, 53, false, b).is_err());
+        revision.note_explicit_write();
+        assert!(revision.can_commit_remote_paste(51, 52, false, b).is_err());
     }
 
     #[test]
@@ -607,6 +629,7 @@ mod tests {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         });
 
         let win_default = ClipboardDownloadPolicy::for_platform(PlatformKind::Windows);

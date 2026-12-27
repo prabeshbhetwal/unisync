@@ -789,10 +789,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     }
 
                     let bridge = UniSyncIOSBridge.shared
-                    guard bridge.registerSharedKeychainVault() else {
-                        lock.release()
-                        throw NativeError(message: "UniSync can't reach the Keychain. Unlock your iPhone and try again.")
-                    }
+                    _ = bridge.registerSharedKeychainVault()
                     // Before starting the engine, rebase legacy SQLCipher file references once while DataDirOwnerLock is held.
                     let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory)
                     if let receipt, !receipt.referencesRebased {
@@ -815,16 +812,15 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                         let startResult: NativeStart = try Self.decode(response)
                         if !savedRelayURL.isEmpty {
                             let storedToken: String?
-                            if !Self.isSecureRelay(savedRelayURL) {
-                                // Addresses saved by earlier versions may be http. Never send the token over those.
-                                storedToken = nil
-                            } else if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
+                            if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
                                 defer { SharedKeychainVault.zeroize(&rawToken) }
                                 storedToken = String(data: rawToken, encoding: .utf8)
                             } else {
                                 storedToken = nil
                             }
-                            _ = bridge.configureRelay(url: savedRelayURL, token: storedToken)
+                            _ = try? RelaySettings.apply(savedRelayURL, token: storedToken) {
+                                bridge.configureRelay(url: $0, token: $1)
+                            }
                         }
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
@@ -2058,7 +2054,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 let code = item.otpInfo?.normalizedCode ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !code.isEmpty else { return }
                 #if canImport(UIKit)
-                writeLocalText(code, expirationDate: item.expiresAt, toastMessage: nil)
+                writeLocalText(code, expirationDate: item.clipboardExpiration(fullText: nil), toastMessage: nil)
                 #else
                 return
                 #endif
@@ -2069,11 +2065,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     let _: NativeOtpConsumeResult = try Self.decode(response)
                     refresh()
                 }
-                if burn {
+                let kept = nativeReady && item.burningKeepsClip
+                if burn, !kept {
                     removeOtp(item.id)
                 }
-                showToast(burn ? "Copied & burned code" : "Copied verification code",
-                          symbol: burn ? "flame.fill" : "key.fill", kind: .success)
+                showToast(burn ? (kept ? "Copied. The clip stays in your history" : "Copied & burned code")
+                              : "Copied verification code",
+                          symbol: burn && !kept ? "flame.fill" : "key.fill", kind: .success)
             } catch {
                 refresh()
                 message = "Could not complete the code action. Check the current Space and code expiry."
@@ -2083,10 +2081,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
 
     func burnOtp(_ item: PasteItem) {
-        endOtp(item, failure: "Couldn't burn this code") {
+        let kept = item.burningKeepsClip
+        endOtp(item, failure: "Couldn't burn this code", keepsClip: kept) {
             let result: NativeOtpConsumeResult = try Self.decode(UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true))
             guard result.burned else { throw NativeError(message: "The code is still in your history.") }
-            return "Verification code burned"
+            return kept ? "Code marked as used. The clip stays in your history" : "Verification code burned"
         }
     }
 
@@ -2101,7 +2100,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// Removes a code from the screen only after the engine confirms, so a failure never looks like success.
-    private func endOtp(_ item: PasteItem, failure: String, _ call: @escaping @Sendable () throws -> String) {
+    private func endOtp(
+        _ item: PasteItem, failure: String, keepsClip: Bool = false, _ call: @escaping @Sendable () throws -> String
+    ) {
         guard nativeMode else {
             removeOtp(item.id)
             return
@@ -2114,7 +2115,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             do {
                 let confirmation = try await NativeCalls.run(call)
                 guard let self else { return }
-                self.removeOtp(item.id)
+                if !keepsClip { self.removeOtp(item.id) }
                 self.hapticWarningCount += 1
                 self.showToast(confirmation, symbol: "key.slash", kind: .info)
             } catch {
@@ -2194,10 +2195,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     private nonisolated static func readCircle() throws -> PairingCircle {
+        // Read the tag first. If the Circle changes before the members are read, joining with the older tag fails.
+        let details: NativePairingJoinDetails = try decode(UniSyncIOSBridge.shared.pairingJoinDetails(""))
         let status: NativeStatus = try decode(UniSyncIOSBridge.shared.status())
         return PairingCircle(id: status.circle_id, members: status.peers.filter { !$0.is_self }.map {
             .init(id: $0.device_id, name: PairingInvitation.displayName($0.device_name) ?? "Unnamed device")
-        })
+        }, tag: details.circle)
     }
 
     private enum PairingAttempt: Sendable {
@@ -2236,9 +2239,16 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 }
                 switch request.invitation.route {
                 case .link(let uri):
-                    self.join(request) { UniSyncIOSBridge.shared.pairWithQr(uri) }
+                    self.join(request) {
+                        UniSyncIOSBridge.shared.joinWithQr(
+                            uri, replaceCircle: request.replacesCircle, circle: request.circle.tag)
+                    }
                 case .pin(let pin, let address):
-                    self.join(request) { UniSyncIOSBridge.shared.joinPin(address: address, pin: pin) }
+                    self.join(request) {
+                        UniSyncIOSBridge.shared.joinWithPin(
+                            address: address, pin: pin,
+                            replaceCircle: request.replacesCircle, circle: request.circle.tag)
+                    }
                 case .nearby(let deviceID):
                     self.joiningPairing = false
                     self.pairingRequest = nil
@@ -2574,7 +2584,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 self.refresh()
             } catch {
                 self.hapticWarningCount += 1
-                self.pairingRequestError = "Pairing failed: \(error.localizedDescription)"
+                if PairingRequest.isCircleChange(error), let circle = try? await Self.currentCircle() {
+                    if self.pairingRequest?.id == request.id { self.pairingRequest = request.askingAgain(for: circle) }
+                } else {
+                    self.pairingRequestError = "Pairing failed: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -3103,17 +3117,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    nonisolated static func isSecureRelay(_ address: String) -> Bool {
-        guard let url = URL(string: address), let host = url.host else { return false }
-        return url.scheme?.lowercased() == "https" && !host.isEmpty
-    }
-
     func configureRelay(url: String, token: String?) {
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cleanURL.isEmpty {
-            guard Self.isSecureRelay(cleanURL) else {
-                message = "Enter a relay address that starts with https://."
+            guard RelaySettings.isAddress(cleanURL) else {
+                message = "Enter a relay address that starts with https:// or http://."
                 return
             }
         }
@@ -3161,19 +3170,20 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         Task { [weak self] in
-            let response = await NativeCalls.run {
-                UniSyncIOSBridge.shared.configureRelay(
-                    url: cleanURL.isEmpty ? nil : cleanURL,
-                    token: effectiveToken
-                )
-            }
-            guard let self else { return }
             do {
-                let result: NativeUpdatedResult = try Self.decode(response)
+                let result: NativeUpdatedResult = try await NativeCalls.run {
+                    guard !cleanURL.isEmpty else {
+                        return try Self.decode(UniSyncIOSBridge.shared.configureRelay(url: nil, token: nil))
+                    }
+                    return try RelaySettings.apply(cleanURL, token: effectiveToken) {
+                        UniSyncIOSBridge.shared.configureRelay(url: $0, token: $1)
+                    }
+                }
+                guard let self else { return }
                 self.relayConfigured = !cleanURL.isEmpty
                 if let warning = result.warning {
                     self.hapticWarningCount += 1
-                    self.message = "Offline relay saved. \(warning)"
+                    self.message = RelaySettings.savedMessage(warning: warning, hasToken: effectiveToken != nil)
                 } else {
                     self.hapticSuccessCount += 1
                     self.showToast(
@@ -3184,7 +3194,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 }
                 self.refreshPresence()
             } catch {
-                self.message = "Could not configure relay: \(error.localizedDescription)"
+                self?.message = "Could not configure relay: \(error.localizedDescription)"
             }
         }
     }

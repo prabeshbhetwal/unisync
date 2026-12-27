@@ -9,6 +9,9 @@
 //!   silent content/manifest edit invalidates approval (`VersionChangedRequiresReapproval`).
 //! - Executables are spawned directly via `argv` with a sanitized environment inside
 //!   a process group (Unix) or Job Object (Windows) — never through a shell.
+//! - Manifest arguments may not point outside the plugin folder, so the approval digest
+//!   covers the scripts the manifest runs.
+//! - This is not a sandbox: an approved plugin runs with the user's own file access.
 //! - Hard timeout enforcement (default 30 s) covers stdin writing AND bounded streaming
 //!   stdout/stderr capture, terminating the full process tree and reaping the child.
 //! - `OpenUrl` actions are strictly validated to well-formed `http://` / `https://` URLs.
@@ -38,7 +41,14 @@ const MAX_OPEN_URL_BYTES: usize = 4096;
 
 const DISALLOWED_SHELL_COMMANDS: &[&str] = &[
     "sh",
+    "sh.exe",
     "bash",
+    "bash.exe",
+    "zsh.exe",
+    "env",
+    "env.exe",
+    "busybox",
+    "busybox.exe",
     "zsh",
     "dash",
     "fish",
@@ -418,6 +428,14 @@ impl PluginHost {
                 cmd.env(key, val);
             }
         }
+        // Bytecode caches written beside a script would change the approved folder digest.
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         #[cfg(unix)]
         {
@@ -569,6 +587,11 @@ fn validate_manifest(m: &PluginManifest, expected_dir_name: &str) -> Result<(), 
             "args must not contain NUL bytes".into(),
         ));
     }
+    if m.args.iter().any(|arg| argument_leaves_plugin_dir(arg)) {
+        return Err(PluginError::InvalidManifest(
+            "args must not use absolute, home or parent-folder paths".into(),
+        ));
+    }
     if let Some(rel) = m
         .command
         .strip_prefix("./")
@@ -593,7 +616,11 @@ fn validate_manifest(m: &PluginManifest, expected_dir_name: &str) -> Result<(), 
             }
         }
         let lower = m.command.to_ascii_lowercase();
-        if DISALLOWED_SHELL_COMMANDS.contains(&lower.as_str()) {
+        // Batch files are run by the command shell.
+        if DISALLOWED_SHELL_COMMANDS.contains(&lower.as_str())
+            || lower.ends_with(".bat")
+            || lower.ends_with(".cmd")
+        {
             return Err(PluginError::InvalidManifest(format!(
                 "shell command '{}' is not permitted in plugin manifests",
                 m.command
@@ -601,6 +628,24 @@ fn validate_manifest(m: &PluginManifest, expected_dir_name: &str) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Whether an argument, or the value attached to an option, names a path outside the folder
+/// that approval pins.
+fn argument_leaves_plugin_dir(arg: &str) -> bool {
+    let attached = match arg.split_once('=') {
+        Some((option, value)) if option.starts_with('-') => Some(value),
+        _ if arg.starts_with('-') && !arg.starts_with("--") => arg.get(2..),
+        _ => None,
+    };
+    std::iter::once(arg).chain(attached).any(|value| {
+        value.starts_with('/')
+            || value.starts_with('\\')
+            || value.starts_with('~')
+            || matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+            || value.to_ascii_lowercase().starts_with("file:")
+            || value.split(['/', '\\']).any(|part| part == "..")
+    })
 }
 
 fn validate_relative_plugin_path(rel: &str) -> Result<(), PluginError> {
@@ -1371,5 +1416,25 @@ process.stdout.write(JSON.stringify(out));
                 html: None
             }
         );
+    }
+
+    #[test]
+    fn manifest_arguments_stay_inside_the_plugin_folder() {
+        for outside in [
+            "../x.js",
+            "lib/../../x.js",
+            "/opt/x.js",
+            "C:\\x.js",
+            "\\\\host\\share\\x.js",
+            "~/x.js",
+            "--require=../x.js",
+            "-r/opt/x.js",
+            "file:///opt/x.mjs",
+        ] {
+            assert!(argument_leaves_plugin_dir(outside), "{outside}");
+        }
+        for inside in ["index.js", "./main.py", "lib/run.js", "-u", "--pretty", "--indent=2", "a..b"] {
+            assert!(!argument_leaves_plugin_dir(inside), "{inside}");
+        }
     }
 }

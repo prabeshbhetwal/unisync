@@ -80,15 +80,18 @@ struct PairingCircle: Equatable, Sendable {
 
     var id: String?
     var members: [Member]
+    /// The engine's identifier for this Circle and its members. Joining fails if it no longer matches.
+    var tag: String?
 
-    init(id: String?, members: [Member]) {
+    init(id: String?, members: [Member], tag: String? = nil) {
         self.id = id
+        self.tag = tag
         self.members = members.sorted { $0.id < $1.id }
     }
 
     /// A rename must not reset a confirmation. A different Circle or member must.
     func sameMembership(as other: PairingCircle) -> Bool {
-        id == other.id && members.map(\.id) == other.members.map(\.id)
+        id == other.id && tag == other.tag && members.map(\.id) == other.members.map(\.id)
     }
 }
 
@@ -137,10 +140,18 @@ struct PairingRequest: Identifiable, Equatable, Sendable {
 
     /// Returns the request to show again when the Circle is no longer the one that was confirmed.
     func updated(for current: PairingCircle) -> PairingRequest? {
-        guard !circle.sameMembership(as: current) else { return nil }
+        circle.sameMembership(as: current) ? nil : askingAgain(for: current)
+    }
+
+    func askingAgain(for current: PairingCircle) -> PairingRequest {
         var next = PairingRequest(invitation: invitation, circle: current)
         next.circleChanged = true
         return next
+    }
+
+    /// The engine compares the Circle once more while it joins, and then answers with this error.
+    static func isCircleChange(_ error: Error) -> Bool {
+        error.localizedDescription.hasPrefix("Your Circle changed.")
     }
 }
 

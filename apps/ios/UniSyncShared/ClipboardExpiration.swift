@@ -16,6 +16,16 @@ public extension PasteItem {
     }
 }
 
+public extension PasteItem {
+    /// Copied text that contains a code is ordinary history. Only its code badge expires, so burning
+    /// marks the code as used and keeps the clip.
+    var burningKeepsClip: Bool { isOtp && expiresAtMs == nil }
+}
+
+public extension ShelfClip {
+    var burningKeepsClip: Bool { isOtp && expiresAtMs == nil }
+}
+
 public extension CopiedStackItem {
     /// When text joined from these clips must leave the system clipboard: with the first clip that must.
     /// `fullText` reads the whole clip, because a stack item holds only a preview.

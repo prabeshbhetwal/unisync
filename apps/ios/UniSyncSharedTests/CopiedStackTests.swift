@@ -516,6 +516,18 @@ final class CopiedStackTests: XCTestCase {
     }
 
     @MainActor
+    func testACopyIsNotReportedAsFailedWhenTheStackCannotBeReadBack() async {
+        let clip = SyntheticClip.make(text: "Synthetic item")
+        let backend = SyntheticStackBackend(clips: [clip])
+        backend.ackLosesState = true
+        let controller = CopiedStackController(transport: backend.makeTransport())
+        await controller.bootstrap(initialIDs: [clip.id])
+        let copied = await controller.pasteNext { _, validate in try await validate() }
+        XCTAssertNotNil(copied)
+        XCTAssertEqual(controller.notice, "Copied, but the stack could not be reloaded.")
+    }
+
+    @MainActor
     func testFailedClipboardWritesAndSuspensionDoNotCommitTheQueue() async {
         let clip = SyntheticClip.make(text: "Synthetic item")
         let backend = SyntheticStackBackend(clips: [clip])
@@ -528,7 +540,7 @@ final class CopiedStackTests: XCTestCase {
         }
         XCTAssertNil(failed)
         XCTAssertEqual(controller.state.count, 1)
-        let failedJoin = await controller.joinAll { _, _ in
+        let failedJoin = await controller.joinAll { _, _, _ in
             throw CopiedStackError.transport("Synthetic failure")
         }
         XCTAssertNil(failedJoin)
@@ -636,6 +648,8 @@ private struct SyntheticClip {
 
 @MainActor
 private final class SyntheticStackBackend {
+    /// The engine copied and moved on, but could not read the stack back.
+    var ackLosesState = false
     private struct Entry {
         let entryId: String
         let clipId: String
@@ -844,6 +858,10 @@ private final class SyntheticStackBackend {
                 armed = armedArg
             }
             return ["state": stateDict()]
+
+        case "stack.ack" where ackLosesState:
+            pending = nil
+            return ["committed": true, "warning": "Copied, but the stack could not be reloaded."]
 
         case "stack.validate", "stack.ack":
             guard let pending, args["ticket"] as? String == "test" else {

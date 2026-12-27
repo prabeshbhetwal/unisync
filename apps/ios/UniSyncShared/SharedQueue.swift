@@ -1156,8 +1156,8 @@ public enum OtpCapturePipeline {
               !name.isEmpty else { return nil }
 
         UniSyncSharedContainer.hardenProfileDirectory(directory)
-        // Without the Keychain the profile cannot be opened safely; the App Group queue takes over.
-        guard bridge.registerSharedKeychainVault() else { return nil }
+        // `start` fails when the Keychain can't be used right now; the App Group queue takes over.
+        _ = bridge.registerSharedKeychainVault()
         if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory), !receipt.referencesRebased {
             let response = bridge.rebaseClipboardPaths(
                 oldDir: receipt.legacyProfilePath,

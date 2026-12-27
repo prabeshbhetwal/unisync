@@ -8,7 +8,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
-use unisync_core::{ChainMerge, EngineConfig, KeyStatus, UniSyncEngine};
+use unisync_core::{
+    ChainMerge, EngineConfig, EngineError, JoinConsent, KeyStatus, UniSyncEngine,
+};
 use unisync_protocol::{DeviceId, PairingMode, PlatformKind};
 
 fn test_config(dir: &std::path::Path, name: &str, platform: PlatformKind) -> EngineConfig {
@@ -165,7 +167,23 @@ async fn offline_member_catches_up_after_restart_and_sessions_follow_membership(
         .unwrap();
     assert!(connected(&lin, mac.device_id()).await);
     let nova = start(nova_dir.path(), "nova").await;
-    pair(&nova, &lin).await;
+    let new_pin = || {
+        nova.start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap()
+            .pin6
+            .unwrap()
+    };
+    let shared = lin.circle_snapshot();
+    let refused = lin.pair_with_pin(nova.local_quic_addr(), &new_pin()).await;
+    assert!(matches!(refused, Err(EngineError::LeavesCircle)));
+    assert_eq!(lin.circle_snapshot(), shared, "a shared Circle is left only on request");
+    let consent = JoinConsent {
+        replace_circle: true,
+        ..Default::default()
+    };
+    lin.join_with_pin(&nova.local_quic_addr().to_string(), &new_pin(), None, consent)
+        .await
+        .expect("join the other Circle");
     assert_eq!(
         lin.circle_snapshot().unwrap().latest_epoch.body.circle_id,
         nova.circle_snapshot().unwrap().latest_epoch.body.circle_id

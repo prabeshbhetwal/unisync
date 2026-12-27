@@ -9,6 +9,24 @@ final class PairingInvitationTests: XCTestCase {
         PairingCircle(id: id, members: members.map { .init(id: $0.0, name: $0.1) })
     }
 
+    func testTheEngineCanRefuseACircleThatChangedAfterItWasConfirmed() throws {
+        var shown = circle("circle", [("a", "Mac")])
+        shown.tag = "first"
+        var current = shown
+        XCTAssertTrue(shown.sameMembership(as: current))
+        current.tag = "second"
+        XCTAssertFalse(shown.sameMembership(as: current))
+
+        let invitation = try XCTUnwrap(PairingInvitation(pin: "123456", address: "192.168.1.2:9"))
+        let again = PairingRequest(invitation: invitation, circle: shown).askingAgain(for: current)
+        XCTAssertTrue(again.circleChanged)
+        XCTAssertEqual(again.circle.tag, "second")
+
+        let refusal = SharedBridgeError(message: "Your Circle changed. Check it, then confirm pairing again.")
+        XCTAssertTrue(PairingRequest.isCircleChange(refusal))
+        XCTAssertFalse(PairingRequest.isCircleChange(SharedBridgeError(message: "Wrong PIN")))
+    }
+
     func testLinkShowsWhoIsAsking() throws {
         let invitation = try XCTUnwrap(PairingInvitation(link: " \(link)\n"))
         XCTAssertEqual(invitation.host, "Studio Mac")

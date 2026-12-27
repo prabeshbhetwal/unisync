@@ -1861,6 +1861,7 @@ mod tests {
                 sender_label: Some("GitHub".into()),
                 confidence: 96,
                 consumed_at_ms: None,
+                badge_expires_at_ms: None,
             }),
             ..normal_text.clone()
         };

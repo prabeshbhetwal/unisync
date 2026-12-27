@@ -95,10 +95,21 @@ export function OtpSettingsSection({
     setImapUseIdle(st.imap_summary.use_idle);
     setImapEnabled(st.imap_summary.enabled);
     setImapHasSavedPassword(st.imap_summary.has_password);
-    if (st.imap_summary.last_error) {
-      setImapError(st.imap_summary.last_error);
-    }
   }, []);
+
+  useEffect(() => {
+    if (!imapEnabled) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void api.getOtpCaptureStatus().then(status => {
+        if (active) setCaptureStatus(status);
+      }, () => {});
+    }, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [imapEnabled]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -881,9 +892,9 @@ export function OtpSettingsSection({
               {imapTestResult.supports_idle ? "IDLE ready" : "Polling"})
             </small>
           )}
-          {imapError && (
+          {(imapError || captureStatus?.imap_summary.last_error) && (
             <small role="alert" style={{ color: "var(--sig-rose)" }}>
-              {imapError}
+              {imapError || captureStatus?.imap_summary.last_error}
             </small>
           )}
         </form>

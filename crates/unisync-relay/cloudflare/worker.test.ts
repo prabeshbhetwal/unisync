@@ -466,6 +466,7 @@ function createTestCluster(opts: {
     MAILBOX_DO: mailboxDo,
     MAILBOX: opts.legacyKv,
     RELAY_TOKEN: opts.token,
+    ALLOW_OPEN_RELAY: opts.token ? undefined : "true",
   };
   return {
     env: envRef,
@@ -641,8 +642,8 @@ describe("Cloudflare Durable Object zero-knowledge mailbox worker", () => {
     expect((await worker.fetch(postReq(shortEnv), cluster.env)).status).toBe(202);
 
     const storage = cluster.mailboxDo.storages.get(TAG_HEX)!;
-    // Alarm scheduled for earliest expiry: shortEnv at now + 21_000
-    expect(storage.alarmAtMs).toBe(now + 21_000);
+    // Alarm scheduled for earliest expiry: shortEnv, 20 s after it was received
+    expect(storage.alarmAtMs).toBe(now + 20_000);
 
     // At t + 10s, both are live
     now += 10_000;
@@ -934,7 +935,7 @@ describe("Cloudflare Durable Object zero-knowledge mailbox worker", () => {
     expect(
       (
         await worker.fetch(
-          postReq(makeEnvelope({ created_at_ms: now - 120_000, ttl_secs: 60 }), "secret-abc"),
+          postReq(makeEnvelope({ ttl_secs: -5 }), "secret-abc"),
           cluster.env,
         )
       ).status,
@@ -1129,5 +1130,136 @@ describe("Cloudflare Durable Object zero-knowledge mailbox worker", () => {
     const items = (await page1.json()) as MailboxEntry[];
     expect(items.map((e) => e.sequence)).toEqual([2]);
     expect(storage.alarmAtMs).toBe(seq10Expiry);
+  });
+});
+
+describe("limits and upgrades", () => {
+  const now = 1_770_000_000_000;
+  const read = async (cluster: ReturnType<typeof createTestCluster>, worker = cluster.spawnIsolate()) =>
+    (await (await worker.fetch(getMailboxReq(TAG_HEX, { afterSeq: 0 }), cluster.env)).json()) as MailboxEntry[];
+
+  test("a sender with a slow or fast clock is kept for its TTL from receipt", async () => {
+    let clock = now;
+    const cluster = createTestCluster({ now: () => clock });
+    const worker = cluster.spawnIsolate();
+    for (const skew of [-3_600_000, 3_600_000]) {
+      const env = makeEnvelope({ created_at_ms: now + skew, ttl_secs: 60 });
+      expect((await worker.fetch(postReq(env), cluster.env)).status).toBe(202);
+    }
+    clock = now + 59_000;
+    expect(await read(cluster, worker)).toHaveLength(2);
+    clock = now + 61_000;
+    expect(await read(cluster, worker)).toHaveLength(0);
+  });
+
+  test("the sender is told when older items were removed for room", async () => {
+    const cluster = createTestCluster({ now: () => now, maxEnvelopesPerTag: 1 });
+    const worker = cluster.spawnIsolate();
+    const first = await (await worker.fetch(postReq(makeEnvelope()), cluster.env)).json();
+    const second = await (await worker.fetch(postReq(makeEnvelope()), cluster.env)).json();
+    expect(first).not.toHaveProperty("dropped");
+    expect(second).toMatchObject({ accepted: true, dropped: 1 });
+  });
+
+  const direct = (options: WorkerOptions) => {
+    const storage = new MockDurableObjectStorage();
+    const object = new MailboxDurableObject(
+      new MockDurableObjectState("t", storage),
+      {},
+      { now: () => now, ...options },
+    );
+    const url = `https://mailbox.internal/internal/tags/${TAG_HEX}`;
+    return {
+      storage,
+      post: (env: RelayEnvelope) =>
+        object.fetch(new Request(url + "/envelopes", { method: "POST", body: JSON.stringify(env) })),
+      get: (path: string) => object.fetch(new Request(url + path)),
+    };
+  };
+  const size = JSON.stringify(makeEnvelope({ created_at_ms: now })).length;
+
+  test("a mailbox full by size refuses the upload and keeps what it holds", async () => {
+    const box = direct({ maxBytesPerTag: size * 3 + 10 });
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) statuses.push((await box.post(makeEnvelope({ created_at_ms: now }))).status);
+    expect(statuses).toEqual([202, 202, 202, 507, 507]);
+    const held = (await (await box.get("/mailbox?after_seq=0")).json()) as MailboxEntry[];
+    expect(held.map((e) => e.sequence)).toEqual([1, 2, 3]);
+  });
+
+  test("each cursor reply fits the budget and always makes progress", async () => {
+    const box = direct({ maxResponseBytes: size + 1 });
+    for (let i = 0; i < 3; i++) await box.post(makeEnvelope({ created_at_ms: now }));
+    const page = (await (await box.get("/mailbox?after_seq=1")).json()) as MailboxEntry[];
+    expect(page.map((e) => e.sequence)).toEqual([2]);
+  });
+
+  test("timestamp readers get the oldest first, whole timestamps, and lose nothing", async () => {
+    const box = direct({ maxResponseBytes: size * 2 + 10 });
+    // Uploaded out of order; three share one timestamp and exceed the budget.
+    const times = [now + 3, now, now + 1, now + 1, now + 1, now + 2];
+    for (const created_at_ms of times) await box.post(makeEnvelope({ created_at_ms }));
+    const seen: number[] = [];
+    let since = 0;
+    for (let round = 0; round < 10; round++) {
+      const page = (await (await box.get("/envelopes?since_ms=" + since)).json()) as RelayEnvelope[];
+      if (!page.length) break;
+      seen.push(...page.map((e) => e.created_at_ms - now));
+      since = page[page.length - 1].created_at_ms + 1;
+    }
+    expect(seen).toEqual([0, 1, 1, 1, 2, 3]);
+  });
+
+  test("without a token the relay refuses requests unless it is explicitly open", async () => {
+    const cluster = createTestCluster({ now: () => now });
+    const worker = cluster.spawnIsolate();
+    const closed: Env = { MAILBOX_DO: cluster.env.MAILBOX_DO };
+    for (const request of [postReq(makeEnvelope()), getReq(TAG_HEX), getMailboxReq(TAG_HEX)]) {
+      const res = await worker.fetch(request, closed);
+      expect(res.status).toBe(503);
+      expect(((await res.json()) as { error: string }).error).toContain("RELAY_TOKEN");
+    }
+    const health = await worker.fetch(new Request("https://relay.example/healthz"), closed);
+    expect(await health.json()).toMatchObject({ ok: true, configured: false });
+    expect((await worker.fetch(getMailboxReq(TAG_HEX), cluster.env)).status).toBe(200);
+  });
+
+  test("records written by an earlier Worker stay readable, expire and count toward limits", async () => {
+    let clock = now;
+    const cluster = createTestCluster({ now: () => clock, maxEnvelopesPerTag: 12 });
+    const storage = new MockDurableObjectStorage();
+    cluster.mailboxDo.storages.set(TAG_HEX, storage);
+    for (let seq = 1; seq <= 11; seq++) {
+      const envelope = makeEnvelope({ ttl_secs: seq === 1 ? 10 : 3600 });
+      const key = String(seq).padStart(16, "0");
+      storage.data.set("seq:" + key, {
+        v: 2,
+        sequence: seq,
+        expires_at_ms: now + envelope.ttl_secs * 1000,
+        envelope,
+      });
+      storage.data.set("id:" + envelope.envelope_id, seq);
+    }
+    storage.data.set("meta:state", { v: 1, last_sequence: 11, kv_migrated: true });
+    clock = now + 20_000;
+    const worker = cluster.spawnIsolate();
+    expect((await read(cluster, worker)).map((e) => e.sequence)).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    for (let i = 0; i < 3; i++) await worker.fetch(postReq(makeEnvelope()), cluster.env);
+    expect((await read(cluster, worker)).map((e) => e.sequence)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    expect([...storage.data.keys()].filter((k) => k.startsWith("m:"))).toHaveLength(12);
+  });
+
+  test("an unconfigured relay accepts the app served from this computer, and limits each address", async () => {
+    const cluster = createTestCluster({ now: () => now });
+    const worker = cluster.spawnIsolate();
+    const preflight = (origin: string) =>
+      worker.fetch(
+        new Request("https://relay.example/v1/envelopes", { method: "OPTIONS", headers: { origin } }),
+        cluster.env,
+      );
+    expect((await preflight("http://localhost:4173")).status).toBe(204);
+    expect((await preflight("http://localhost.example.com")).status).toBe(403);
+    const limited: Env = { ...cluster.env, RATE_LIMITER: { limit: async () => ({ success: false }) } };
+    expect((await worker.fetch(getMailboxReq(TAG_HEX), limited)).status).toBe(429);
   });
 });

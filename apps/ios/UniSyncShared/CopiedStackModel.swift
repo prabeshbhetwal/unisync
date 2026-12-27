@@ -1183,8 +1183,11 @@ public final class CopiedStackController: ObservableObject {
                 validated = true
             }
             guard validated else { throw CopiedStackError.transport("Clipboard write was not validated.") }
-            response.state = try await self.acknowledge(ticket)
-            if entryID != nil {
+            let warning = try await self.acknowledge(ticket)
+            response.state = self.state
+            if let warning {
+                self.notice = warning
+            } else if entryID != nil {
                 self.notice = "Copied again"
             } else if response.wrapped {
                 self.notice = "Copied the last clip · Starting again from the top"
@@ -1235,8 +1238,9 @@ public final class CopiedStackController: ObservableObject {
                 validated = true
             }
             guard validated else { throw CopiedStackError.transport("Clipboard write was not validated.") }
-            response.state = try await self.acknowledge(ticket)
-            self.notice = "Joined \(response.joinedCount) clips"
+            let warning = try await self.acknowledge(ticket)
+            response.state = self.state
+            self.notice = warning ?? "Joined \(response.joinedCount) clips"
             return response
         }
     }
@@ -1250,10 +1254,16 @@ public final class CopiedStackController: ObservableObject {
         }
     }
 
-    private func acknowledge(_ ticket: String) async throws -> CopiedStackState {
-        let reply: CopiedStackStateResponse = try await invoke(.ack, args: ["ticket": ticket])
-        apply(reply.state)
-        return state
+    /// Returns what went wrong after the copy, if anything. The stack has moved on by then, so this must
+    /// not fail: the person would copy again and get the next clip.
+    private func acknowledge(_ ticket: String) async throws -> String? {
+        let raw = try await request(.ack, args: ["ticket": ticket])
+        if raw["committed"] as? Bool == true, raw["state"] == nil {
+            if let current: CopiedStackStateResponse = try? await invoke(.state, args: [:]) { apply(current.state) }
+        } else {
+            apply(try CopiedStackCodec.decode(CopiedStackStateResponse.self, from: raw).state)
+        }
+        return raw["warning"] as? String
     }
 
     @discardableResult

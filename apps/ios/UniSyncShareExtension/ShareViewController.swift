@@ -222,9 +222,7 @@ final class ShareExtensionModel: ObservableObject {
             try Task.checkCancellation()
             try await Task.detached(priority: .userInitiated) {
                 let bridge = UniSyncIOSBridge.shared
-                guard bridge.registerSharedKeychainVault() else {
-                    throw SharedBridgeError(message: "UniSync can’t reach the Keychain. Unlock your iPhone and try again.")
-                }
+                _ = bridge.registerSharedKeychainVault()
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profile), !receipt.referencesRebased {
                     throw SharedBridgeError(message: "Open UniSync to finish updating your shared profile.")
                 }
@@ -427,9 +425,7 @@ final class ShareExtensionModel: ObservableObject {
 
             do {
                 try Task.checkCancellation()
-                guard bridge.registerSharedKeychainVault() else {
-                    throw SharedBridgeError(message: "The Keychain is unavailable.")
-                }
+                _ = bridge.registerSharedKeychainVault()
                 if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: profileDir),
                    !receipt.referencesRebased {
                     let rebaseResponse = bridge.rebaseClipboardPaths(
