@@ -2,7 +2,7 @@
 //!
 //! Security & privacy invariants:
 //! - Disabled by default (strictly opt-in).
-//! - Connects directly to the user's IMAP server over TLS (`rustls` + `webpki-roots`).
+//! - Connects directly to the user's IMAP server over TLS, using STARTTLS on port 143.
 //!   Plaintext TCP is permitted ONLY to loopback hosts (`127.0.0.1`, `::1`, `localhost`) for
 //!   local tests or local mail proxies (e.g. Proton Mail Bridge).
 //! - Reads unseen email headers and bounded text previews exclusively via `BODY.PEEK[...]`
@@ -11,6 +11,7 @@
 
 use crate::clock::now_unix_ms;
 use crate::otp::OtpCaptureInput;
+use base64::Engine as _;
 use mail_parser::MessageParser;
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
@@ -145,18 +146,18 @@ impl ImapOtpConfig {
         if self.port == 0 {
             return Err(ImapError::InvalidConfig("port must be non-zero".into()));
         }
-        if self.username.trim().is_empty() || self.username.contains(['\r', '\n']) {
+        if self.username.trim().is_empty() || self.username.chars().any(char::is_control) {
             return Err(ImapError::InvalidConfig(
                 "username must be non-empty without newlines".into(),
             ));
         }
-        if self.password.is_empty() || self.password.contains(['\r', '\n']) {
+        if self.password.is_empty() || self.password.chars().any(char::is_control) {
             return Err(ImapError::InvalidConfig(
                 "password must be non-empty without newlines".into(),
             ));
         }
         let mailbox = self.mailbox.trim();
-        if mailbox.is_empty() || mailbox.contains(['\r', '\n']) {
+        if mailbox.is_empty() || mailbox.chars().any(char::is_control) {
             return Err(ImapError::InvalidConfig(
                 "mailbox must be non-empty without newlines".into(),
             ));
@@ -279,7 +280,9 @@ impl AsyncWrite for ImapTransport {
 
 #[allow(deprecated)]
 fn build_tls_connector() -> Result<TlsConnector, ImapError> {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    roots.add_parsable_certificates(native.certs);
     let tls_cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| ImapError::Tls(e.to_string()))?
@@ -288,7 +291,9 @@ fn build_tls_connector() -> Result<TlsConnector, ImapError> {
     Ok(TlsConnector::from(Arc::new(tls_cfg)))
 }
 
-async fn connect_transport(config: &ImapOtpConfig) -> Result<ImapTransport, ImapError> {
+async fn connect_session(
+    config: &ImapOtpConfig,
+) -> Result<(ImapSession<ImapTransport>, String), ImapError> {
     config.validate()?;
     let host = config.host.trim().trim_matches(['[', ']']);
     let tcp = tokio::time::timeout(
@@ -299,18 +304,48 @@ async fn connect_transport(config: &ImapOtpConfig) -> Result<ImapTransport, Imap
     .map_err(|_| ImapError::Timeout)?
     .map_err(|e| ImapError::Connection(e.to_string()))?;
 
-    if config.use_tls {
-        let connector = build_tls_connector()?;
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|e| ImapError::Tls(format!("invalid TLS server name: {e}")))?;
-        let tls = tokio::time::timeout(IMAP_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| ImapError::Timeout)?
-            .map_err(|e| ImapError::Tls(e.to_string()))?;
-        Ok(ImapTransport::Tls(Box::new(tls)))
-    } else {
-        Ok(ImapTransport::Plain(tcp))
+    if !config.use_tls {
+        let mut session = ImapSession::new(ImapTransport::Plain(tcp));
+        let greeting = session.read_greeting().await?;
+        return Ok((session, greeting));
     }
+
+    let (tcp, starttls) = if config.port == 143 {
+        let mut plain = ImapSession::new(tcp);
+        let greeting = plain.read_greeting().await?;
+        if !greeting.starts_with("* OK") {
+            return Err(ImapError::Tls(
+                "STARTTLS requires an unauthenticated connection".into(),
+            ));
+        }
+        plain
+            .command("STARTTLS")
+            .await
+            .map_err(|_| ImapError::Tls("server did not accept STARTTLS".into()))?;
+        if !plain.reader.buffer().is_empty() {
+            return Err(ImapError::Tls("unexpected data after STARTTLS".into()));
+        }
+        (plain.reader.into_inner(), Some((greeting, plain.tag_seq)))
+    } else {
+        (tcp, None)
+    };
+    let connector = tokio::task::spawn_blocking(build_tls_connector)
+        .await
+        .map_err(|_| ImapError::Tls("could not load trusted certificates".into()))??;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| ImapError::Tls(format!("invalid TLS server name: {e}")))?;
+    let tls = tokio::time::timeout(IMAP_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| ImapError::Timeout)?
+        .map_err(|e| ImapError::Tls(e.to_string()))?;
+    let mut session = ImapSession::new(ImapTransport::Tls(Box::new(tls)));
+    let greeting = if let Some((greeting, tag_seq)) = starttls {
+        session.tag_seq = tag_seq;
+        greeting
+    } else {
+        session.read_greeting().await?
+    };
+    Ok((session, greeting))
 }
 
 fn quote_imap_string(value: &str) -> String {
@@ -440,7 +475,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
         let tag = self.next_tag();
         let wire = zeroize::Zeroizing::new(format!("{tag} {cmd}\r\n"));
         self.write_raw(&wire).await?;
+        tokio::time::timeout(IMAP_CMD_TIMEOUT, self.read_completion(&tag, authenticating))
+            .await
+            .map_err(|_| ImapError::Timeout)?
+    }
+
+    async fn read_completion(
+        &mut self,
+        tag: &str,
+        authenticating: bool,
+    ) -> Result<(String, Vec<ImapResponseItem>), ImapError> {
         let mut untagged = Vec::new();
+        let mut bytes = 0usize;
         let ok_prefix = format!("{tag} OK");
         let no_prefix = format!("{tag} NO");
         let bad_prefix = format!("{tag} BAD");
@@ -456,6 +502,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
                 } else {
                     ImapError::Protocol("server rejected the IMAP command".into())
                 });
+            }
+            bytes += item.line.len() + item.literals.iter().map(Vec::len).sum::<usize>();
+            if bytes > 2 * MAX_IMAP_LITERAL_BYTES {
+                return Err(ImapError::Protocol(
+                    "IMAP response exceeded size limit".into(),
+                ));
             }
             untagged.push(item);
         }
@@ -476,6 +528,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
     }
 
     async fn login(&mut self, username: &str, password: &str) -> Result<(), ImapError> {
+        if !username.is_ascii() || !password.is_ascii() {
+            let tag = self.next_tag();
+            self.write_raw(&format!("{tag} AUTHENTICATE PLAIN\r\n"))
+                .await?;
+            let reply = self.read_line_bounded(IMAP_CMD_TIMEOUT).await?;
+            if !reply.starts_with('+') {
+                return Err(ImapError::Auth(
+                    "the server does not accept this username or password format".into(),
+                ));
+            }
+            let credentials = zeroize::Zeroizing::new(format!("\0{username}\0{password}"));
+            let mut response = zeroize::Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes()),
+            );
+            response.push_str("\r\n");
+            self.write_raw(&response).await?;
+            tokio::time::timeout(IMAP_CMD_TIMEOUT, self.read_completion(&tag, true))
+                .await
+                .map_err(|_| ImapError::Timeout)??;
+            return Ok(());
+        }
         let quoted = zeroize::Zeroizing::new(quote_imap_string(password));
         let cmd = zeroize::Zeroizing::new(format!(
             "LOGIN {} {}",
@@ -488,14 +561,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
     async fn select(&mut self, mailbox: &str) -> Result<Option<u32>, ImapError> {
         let cmd = format!("EXAMINE {}", quote_imap_string(mailbox));
         let (tagged, items) = self.command(&cmd).await?;
-        Ok(items
+        let uid_validity = items
             .iter()
             .map(|item| item.line.as_str())
             .chain([tagged.as_str()])
             .find_map(|line| {
                 let (_, value) = line.split_once("[UIDVALIDITY ")?;
                 value.split_once(']')?.0.trim().parse().ok()
-            }))
+            });
+        Ok(uid_validity)
     }
 
     async fn uid_search_unseen(&mut self) -> Result<Vec<u32>, ImapError> {
@@ -664,9 +738,7 @@ fn decode_email(raw: &[u8], received_at_ms: u64) -> Option<OtpCaptureInput> {
 
 /// Tests authentication and read-only mailbox access without changing unseen messages.
 pub async fn test_imap_connection(config: &ImapOtpConfig) -> Result<ImapTestResult, ImapError> {
-    let transport = connect_transport(config).await?;
-    let mut session = ImapSession::new(transport);
-    let greeting = session.read_greeting().await?;
+    let (mut session, greeting) = connect_session(config).await?;
     session.login(&config.username, &config.password).await?;
     let supports_idle = if config.use_idle {
         session.capability().await?
@@ -690,9 +762,7 @@ pub async fn poll_imap_unseen_once(
     config: &ImapOtpConfig,
     seen_uids: &mut HashSet<u32>,
 ) -> Result<Vec<OtpCaptureInput>, ImapError> {
-    let transport = connect_transport(config).await?;
-    let mut session = ImapSession::new(transport);
-    let _ = session.read_greeting().await?;
+    let (mut session, _) = connect_session(config).await?;
     session.login(&config.username, &config.password).await?;
     session.select(&config.mailbox).await?;
     let unseen = session.uid_search_unseen().await?;
@@ -809,9 +879,7 @@ where
     F: Fn(OtpCaptureInput) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let transport = connect_transport(config).await?;
-    let mut session = ImapSession::new(transport);
-    let _ = session.read_greeting().await?;
+    let (mut session, _) = connect_session(config).await?;
     session.login(&config.username, &config.password).await?;
     let supports_idle = config.use_idle && session.capability().await?;
     let uid_validity = session.select(&config.mailbox).await?;

@@ -412,9 +412,14 @@ pub(crate) fn has_explicit_code_context(text: &str, code: &str) -> bool {
         .expect("valid verification label pattern")
     });
     text.match_indices(code).any(|(start, end)| {
+        let before = &text[..start];
+        let window_start = before
+            .char_indices()
+            .rev()
+            .nth(79)
+            .map_or(0, |(index, _)| index);
         let next = text[start + end.len()..].chars().next();
-        !next.is_some_and(|c| c.is_ascii_alphanumeric())
-            && label.is_match(slice_before_chars(text, start, 80))
+        !next.is_some_and(|c| c.is_ascii_alphanumeric()) && label.is_match(&before[window_start..])
     })
 }
 
