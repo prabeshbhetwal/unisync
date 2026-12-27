@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ambient-hud",
+  "description": "Permissions for the ambient-hud window",
+  "windows": [
+    "ambient-hud"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-ambient-hud-commands"
+  ]
+}

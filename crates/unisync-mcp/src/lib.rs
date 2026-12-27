@@ -251,7 +251,9 @@ impl McpHandler {
             .visible_item(id)
             .map_err(|e| e.to_string())?
             .filter(|(rec, space)| {
-                !rec.is_deleted && rec.otp_info.is_none() && limit.is_none_or(|only| only == *space)
+                !rec.is_deleted
+                    && !is_one_time_code(rec)
+                    && limit.is_none_or(|only| only == *space)
             })
             .map(|(rec, _)| rec)
             .ok_or_else(|| "item not found".to_string())
@@ -278,7 +280,7 @@ impl McpHandler {
                 .search_items_page(&filter, cursor.as_ref(), false)
                 .map_err(|e| e.to_string())?;
             for rec in page.items {
-                if rec.otp_info.is_none() && !visit(rec) {
+                if !is_one_time_code(&rec) && !visit(rec) {
                     return Ok(());
                 }
             }
@@ -615,6 +617,18 @@ impl McpHandler {
         };
         unisync_core::clipboard_otp(&input, &config)
     }
+}
+
+/// True for an item marked as a one-time code, and for one whose whole text is a code. The mark on
+/// copied text goes away after a guessed time, while the code itself may still be valid.
+fn is_one_time_code(rec: &PasteRecord) -> bool {
+    rec.otp_info.is_some()
+        || rec.representations.iter().any(|rep| {
+            rep.inline_data
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .is_some_and(unisync_core::is_clean_single_token_otp)
+        })
 }
 
 fn add_result(id: Uuid, size: u64, synced: bool, queued: bool) -> Value {
@@ -1466,6 +1480,7 @@ async fn write_http(
 mod tests {
     use super::*;
     use unisync_core::ClipboardProbe;
+    use unisync_protocol::PasteMutation;
     use tempfile::tempdir;
 
     #[test]
@@ -1537,6 +1552,20 @@ mod tests {
             .unwrap();
         assert_ne!(own["id"], shared.id.to_string());
         assert_eq!(handler.storage().get_item(shared.id).unwrap().unwrap(), before);
+
+        // The code stays hidden from MCP readers after its badge is gone.
+        let mut hlc = stored.updated_hlc;
+        hlc.physical_ms += 1;
+        assert!(handler
+            .storage()
+            .apply_mutation(&PasteMutation::DismissOtp { item_id: id, hlc }, false)
+            .unwrap());
+        let kept = handler.storage().get_item(id).unwrap().unwrap();
+        assert!(kept.otp_info.is_none());
+        assert_eq!(kept.plain_text_preview().as_deref(), Some("482910"));
+        assert!(handler.readable_item(id).is_err());
+        let found = handler.tool_search_clipboard(&json!({})).unwrap().to_string();
+        assert!(found.contains("same") && !found.contains("482910"), "{found}");
 
         // Validation guards: empty text & excessive tags rejected
         assert!(handler
@@ -1856,6 +1885,34 @@ mod tests {
             handler.tool_list_tags().unwrap()["tags"],
             json!({ "kept-tag": 1 })
         );
+
+        // Copied text keeps its place in the history when its code badge expires. AI clients still
+        // cannot read a copied code then, while a note that only mentions one is readable again.
+        let copied = |text: &str| {
+            let mut rec = test_record(device, text);
+            rec.otp_info = handler.detect_code(text).map(|mut otp| {
+                otp.badge_expires_at_ms = Some(1);
+                otp
+            });
+            store(&rec);
+            rec
+        };
+        let copied_code = copied("613 248");
+        assert!(copied_code.otp_info.is_some());
+        let mention = copied("Your Example verification code is 640275. Parcel at the desk.");
+        engine.purge_expired_items().unwrap();
+        for rec in [&copied_code, &mention] {
+            let kept = engine.storage().get_item(rec.id).unwrap().unwrap();
+            assert!(kept.otp_info.is_none());
+            assert_eq!(kept.plain_text_preview(), rec.plain_text_preview());
+        }
+        assert_eq!(get(copied_code.id).unwrap_err(), "item not found");
+        assert!(get(mention.id).is_ok());
+        for query in [json!({}), json!({ "query": "613" })] {
+            let found = handler.tool_search_clipboard(&query).unwrap().to_string();
+            assert!(!found.contains("613 248"), "{found}");
+        }
+        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 2);
 
         // The fixtures live in the Personal Space, which Work-Safe hides.
         engine.set_spaces_enabled(true).unwrap();

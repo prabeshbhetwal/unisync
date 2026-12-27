@@ -2490,7 +2490,7 @@ mod tests {
         };
         write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
         // Fail the next atomic write without disturbing the committed file.
-        std::fs::create_dir(dir.path().join("desktop_prefs.json.tmp")).unwrap();
+        std::fs::create_dir(dir.path().join("desktop_prefs.json.bak")).unwrap();
         let prefs = Arc::new(RwLock::new(initial));
         let writer = Arc::new(Mutex::new(()));
         let stop = Arc::new(AtomicBool::new(false));
