@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Preserve mobile clipboard updates when incoming items arrive faster than the app can process them.
 - On Android, receive Team offers while UniSync runs in the background and open them directly from the notification. Keep verification-code alerts separate when they show the same digits.
 - On iOS, reconnect and refresh Team Inbox when you reopen UniSync. Receive arrival notifications when iOS grants background execution.
+- On desktop, recover incoming verification codes and Team offers after a backlog. Keep Clipboard and Paste Stack actions in order when you use them quickly.
 
 ## [0.12.1] - 2026-12-21
 
