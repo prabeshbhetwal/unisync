@@ -7139,7 +7139,7 @@ async fn a_backup_waits_for_a_running_clean_up() {
     let cleaning = engine.blob_lifecycle.write().await;
     let worker = engine.clone();
     let backup = tokio::task::spawn_blocking(move || worker.export_backup("synthetic passphrase"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!backup.is_finished(), "the backup waits for the clean-up");
     drop(cleaning);
     assert!(!backup.await.unwrap().unwrap().is_empty());
