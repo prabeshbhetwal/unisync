@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
@@ -32,6 +32,7 @@ use unisync_core::{
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncSession};
 use unisync_protocol::{HlcTimestamp, PasteRecord, PasteType, PlatformKind};
+use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, SetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -65,13 +66,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_UNISYNC_WRITE: u32 = WM_APP + 1;
 /// Custom posted message asking the hidden HWND thread to shut down cleanly.
 const WM_UNISYNC_STOP: u32 = WM_APP + 2;
+const WM_UNISYNC_FILE_READY: u32 = WM_APP + 3;
 
 const WATCHDOG_TIMER_ID: usize = 1;
 const WATCHDOG_INTERVAL_MS: u32 = 2000;
 /// Number of consecutive clipboard sequence changes caught only by the 2s watchdog (without an
 /// intervening `WM_CLIPBOARDUPDATE`) before proactively re-registering `AddClipboardFormatListener`.
 const WATCHDOG_RE_REGISTER_MISS_THRESHOLD: u32 = 3;
-const DELAYED_RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIPBOARD_READ_BYTES: usize = 64 * 1024 * 1024;
 
 // Win32 WTS / Power notification codes
@@ -297,15 +298,32 @@ struct QueuedWrite {
     plain_text_only: bool,
     prepared: PreparedClipboardWrite,
     passive_remote: Option<PassiveRemoteGuard>,
+    explicit_generation: Option<u64>,
     completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
 }
 
-/// Pending delayed `CF_HDROP` descriptor fulfilled only when the user presses `Ctrl+V` (`WM_RENDERFORMAT`).
-#[derive(Debug, Clone)]
+/// Delayed CF_HDROP offer. The window thread only publishes staged paths.
+#[derive(Debug)]
 struct DelayedFileOffer {
     record: PasteRecord,
     staging_dir: PathBuf,
     is_passive_remote: bool,
+    render: Mutex<DelayedFileRender>,
+}
+
+#[derive(Debug)]
+enum DelayedFileRender {
+    Pending,
+    Downloading(tokio::task::AbortHandle),
+    Ready(Vec<PathBuf>),
+}
+
+impl Drop for DelayedFileOffer {
+    fn drop(&mut self) {
+        if let DelayedFileRender::Downloading(task) = &*lock_unpoisoned(&self.render) {
+            task.abort();
+        }
+    }
 }
 
 struct SharedHookState {
@@ -314,7 +332,8 @@ struct SharedHookState {
     hwnd: AtomicIsize,
     runtime: Handle,
     write_queue: Mutex<VecDeque<QueuedWrite>>,
-    delayed_offer: Mutex<Option<DelayedFileOffer>>,
+    explicit_generation: AtomicU64,
+    delayed_offer: Mutex<Option<Arc<DelayedFileOffer>>>,
     revision_tracker: Mutex<WindowsRevisionTracker>,
     remote_revision: Mutex<WindowsRemoteRevisionState>,
     observed_owner_app: Mutex<Option<(u32, Option<String>)>>,
@@ -434,18 +453,12 @@ fn check_passive_remote_commit(
     record: &PasteRecord,
 ) -> Result<(), &'static str> {
     let current_seq = unsafe { GetClipboardSequenceNumber() };
-    let (last_self_write_seq, has_pending_or_in_flight) = {
-        let tracker = lock_unpoisoned(&state.revision_tracker);
-        (
-            tracker.last_self_write_seq(),
-            tracker.has_pending_or_in_flight(),
-        )
-    };
+    let has_pending_or_in_flight =
+        lock_unpoisoned(&state.revision_tracker).has_pending_or_in_flight();
     let rev = lock_unpoisoned(&state.remote_revision);
     rev.can_commit_remote_paste(
         baseline_seq,
         current_seq,
-        last_self_write_seq,
         has_pending_or_in_flight,
         record.updated_hlc,
     )
@@ -526,6 +539,7 @@ impl WindowsClipboardService {
             hwnd: AtomicIsize::new(0),
             runtime: runtime.clone(),
             write_queue: Mutex::new(VecDeque::new()),
+            explicit_generation: AtomicU64::new(0),
             delayed_offer: Mutex::new(None),
             revision_tracker: Mutex::new(WindowsRevisionTracker::new(
                 initial_seq,
@@ -612,7 +626,7 @@ impl WindowsClipboardService {
                             continue;
                         }
                         // 1. Local sequence/revision check FIRST (before any size-gate text
-                        //    collection, image blob pull, or delayed file preparation).
+                        //    collection, image blob pull, or file staging).
                         let baseline_seq = match check_passive_remote_accept(&sub_shared, &record) {
                             Ok(seq) => seq,
                             Err(reason) => {
@@ -625,33 +639,43 @@ impl WindowsClipboardService {
                             }
                         };
 
-                        // 2. Receiving-device policy check BEFORE pulling any remote image or
-                        //    registering delayed CF_HDROP.
-                        if let RemotePastePolicyDecision::HistoryOnly { reason } =
-                            evaluate_engine_remote_policy(&sub_shared, &record)
-                        {
-                            debug!(
-                                item_id = %record.id,
-                                primary_type = ?record.primary_type,
-                                reason,
-                                "kept remote clipboard item in history only under current Windows policy"
-                            );
-                            continue;
-                        }
+                        // Apply a file clip's independent text when attachment downloads are disallowed.
+                        let record = if evaluate_engine_remote_policy(&sub_shared, &record).should_apply() {
+                            record
+                        } else {
+                            let Some(text) = unisync_desktop_clipboard::file_clipboard_text_fallback(&record)
+                                .filter(|text| evaluate_engine_remote_policy(&sub_shared, text).should_apply())
+                            else {
+                                continue;
+                            };
+                            text
+                        };
 
                         // 3. Prepare asynchronously without blocking `events.recv()`, superseding
                         //    any older in-flight passive remote prepare cleanly.
                         let prep_shared = sub_shared.clone();
                         let prep_hlc = record.updated_hlc;
                         let prep_task = sub_shared.runtime.spawn(async move {
-                            let Some(prepared) = session
-                                .while_active(prepare_clipboard_write_async(
-                                    &prep_shared,
-                                    &record,
-                                    false,
-                                    false,
-                                    true,
-                                ))
+                            let Some((record, prepared)) = session
+                                .while_active(async {
+                                    let prepared = prepare_clipboard_write_async(
+                                        &prep_shared, &record, false, true, true,
+                                    )
+                                    .await;
+                                    if prepared.is_err() {
+                                        if let Some(text) =
+                                            unisync_desktop_clipboard::file_clipboard_text_fallback(&record)
+                                                .filter(|text| evaluate_engine_remote_policy(&prep_shared, text).should_apply())
+                                        {
+                                            let prepared = prepare_clipboard_write_async(
+                                                &prep_shared, &text, false, true, true,
+                                            )
+                                            .await;
+                                            return (text, prepared);
+                                        }
+                                    }
+                                    (record, prepared)
+                                })
                                 .await
                             else {
                                 return;
@@ -691,6 +715,7 @@ impl WindowsClipboardService {
                                                 baseline_seq,
                                                 session,
                                             }),
+                                            explicit_generation: None,
                                             completion: None,
                                         },
                                     );
@@ -746,7 +771,7 @@ impl WindowsClipboardService {
     /// explicit UI Copy / Auto-paste should use [`Self::enqueue_write_and_wait`] or
     /// [`Self::write_record_and_wait`] to receive real fetch/decode/clipboard completion status.
     pub fn write_record(&self, record: PasteRecord, plain_text_only: bool) {
-        self.enqueue_write_inner(record, plain_text_only, false, None);
+        self.enqueue_write_inner(record, plain_text_only, true, None);
     }
 
     /// Enqueues an explicit clipboard write (e.g. desktop `paste_item` / `copy_value`), eagerly
@@ -798,6 +823,7 @@ impl WindowsClipboardService {
         completion: Option<oneshot::Sender<Result<(), PlatformError>>>,
     ) {
         let shared = self.shared.clone();
+        let explicit_generation = shared.explicit_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.shared.runtime.spawn(async move {
             if shared.stop_flag.load(Ordering::Relaxed) {
                 if let Some(tx) = completion {
@@ -831,6 +857,7 @@ impl WindowsClipboardService {
                         plain_text_only,
                         prepared,
                         passive_remote: None,
+                        explicit_generation: Some(explicit_generation),
                         completion,
                     });
                     post_write_message(target_hwnd, &shared);
@@ -1070,6 +1097,7 @@ unsafe fn run_watchdog_tick(hwnd: HWND, state: &Arc<SharedHookState>) {
     if !lock_unpoisoned(&state.write_queue).is_empty() {
         drain_write_queue(hwnd, state);
     }
+    publish_ready_delayed_files(hwnd, state);
 
     if reconcile_clipboard_sequence(state) && state.listener_registered.load(Ordering::Acquire) {
         let misses = state
@@ -1166,22 +1194,15 @@ unsafe extern "system" fn clipboard_wndproc(
             }
             return 0;
         }
-        WM_RENDERFORMAT => {
-            if wparam as u32 == CF_HDROP as u32 {
-                if let Some(state) = lookup_hwnd_state(hwnd) {
-                    fulfill_delayed_hdrop(&state, false);
-                }
+        WM_UNISYNC_FILE_READY | WM_RENDERALLFORMATS => {
+            if let Some(state) = lookup_hwnd_state(hwnd) {
+                publish_ready_delayed_files(hwnd, &state);
             }
             return 0;
         }
-        WM_RENDERALLFORMATS => {
-            if let Some(state) = lookup_hwnd_state(hwnd) {
-                // Never perform blocking remote downloads during Quit/DestroyWindow;
-                // only materialize locally cached blobs when not shutting down.
-                if !state.stop_flag.load(Ordering::Acquire)
-                    && open_clipboard_with_retry_budget(hwnd, Duration::from_millis(250)).is_ok()
-                {
-                    let _guard = ClipboardCloseGuard;
+        WM_RENDERFORMAT => {
+            if wparam as u32 == CF_HDROP as u32 {
+                if let Some(state) = lookup_hwnd_state(hwnd) {
                     fulfill_delayed_hdrop(&state, true);
                 }
             }
@@ -1483,7 +1504,7 @@ fn take_observed_owner(state: &SharedHookState, seq: u32) -> Option<String> {
 
 async fn dispatch_captured_snapshot(
     engine: &Arc<UniSyncEngine>,
-    snap: CapturedSnapshot,
+    mut snap: CapturedSnapshot,
 ) -> Option<PasteRecord> {
     let selection = select_capture_kind(
         !snap.files.is_empty(),
@@ -1526,6 +1547,11 @@ async fn dispatch_captured_snapshot(
         }
         CaptureSelection::RichText => {
             let text = snap.text.unwrap_or_default();
+            unisync_desktop_clipboard::fit_rich_text_to_capture_limit(
+                &text,
+                &mut snap.html,
+                &mut snap.rtf,
+            );
             match engine
                 .capture_local_text(text, snap.html, snap.rtf, &snap.probe)
                 .await
@@ -1659,6 +1685,8 @@ fn read_clipboard_snapshot(
             advertised.push("Clipboard Viewer Ignore".to_string());
         } else if fmt == fmts.can_include_history {
             win_can_include = read_dword_format(fmts.can_include_history).or(Some(0));
+        } else if fmt == fmts.can_upload_cloud {
+            record_cloud_clipboard_policy(&mut advertised, read_dword_format(fmt));
         } else if let Some(name) = get_format_name(fmt) {
             advertised.push(name);
         }
@@ -1677,7 +1705,11 @@ fn read_clipboard_snapshot(
     // (e.g. elevated UAC password manager where OpenProcess fails with ERROR_ACCESS_DENIED).
     let has_app_exclusions =
         !policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty();
-    if has_app_exclusions && probe.source_app_name.is_none() && probe.source_app_id.is_none() {
+    if has_app_exclusions
+        && !owner_before.is_null()
+        && probe.source_app_name.is_none()
+        && probe.source_app_id.is_none()
+    {
         debug!("skipped Windows clipboard capture because owner attribution is unavailable with excluded apps configured");
         return SnapshotReadResult::IgnoredOrEmpty {
             final_seq: unsafe { GetClipboardSequenceNumber() },
@@ -1716,7 +1748,14 @@ fn read_clipboard_snapshot(
                 }
             };
         }
+        drop(_guard);
         let files = normalize_hdrop_paths(raw_files);
+        let current_seq = unsafe { GetClipboardSequenceNumber() };
+        if current_seq != seq_after {
+            return SnapshotReadResult::TornRead {
+                observed_seq: current_seq,
+            };
+        }
         if files.is_empty() {
             return SnapshotReadResult::IgnoredOrEmpty {
                 final_seq: seq_after,
@@ -1735,51 +1774,43 @@ fn read_clipboard_snapshot(
         };
     }
 
-    // 2. Read Text/HTML/RTF FIRST so rich text copies from Office/Word/Excel/PowerPoint
-    //    never force synchronous delayed rendering of companion bitmaps we would discard.
-    let mut saw_null_handle = false;
-    let text = match read_raw_format_outcome(CF_UNICODETEXT as u32) {
-        RawReadOutcome::Bytes(raw) => decode_unicode_text_bytes(&raw),
-        RawReadOutcome::NullHandle => {
-            saw_null_handle = true;
-            None
-        }
-        RawReadOutcome::NotAvailable | RawReadOutcome::Empty | RawReadOutcome::TooLarge => None,
-    };
-    let html = match read_raw_format_outcome(fmts.html) {
-        RawReadOutcome::Bytes(raw) => parse_cf_html(&raw),
-        RawReadOutcome::NullHandle => {
-            saw_null_handle = true;
-            None
-        }
-        RawReadOutcome::NotAvailable | RawReadOutcome::Empty | RawReadOutcome::TooLarge => None,
-    };
-    let rtf = match read_raw_format_outcome(fmts.rtf) {
-        RawReadOutcome::Bytes(raw) => trim_rtf_nul_padding(raw),
-        RawReadOutcome::NullHandle => {
-            saw_null_handle = true;
-            None
-        }
-        RawReadOutcome::NotAvailable | RawReadOutcome::Empty | RawReadOutcome::TooLarge => None,
-    };
+    // Copy raw text before closing the clipboard so delayed companion images
+    // never render when rich text already represents the selection.
+    let text = read_raw_format_outcome(CF_UNICODETEXT as u32);
+    let html = read_raw_format_outcome(fmts.html);
+    let rtf = read_raw_format_outcome(fmts.rtf);
+    let mut seq_after = unsafe { GetClipboardSequenceNumber() };
+    if seq_after != expected_seq && unsafe { GetClipboardOwner() } != owner_before {
+        return SnapshotReadResult::TornRead { observed_seq: seq_after };
+    }
+    drop(_guard);
 
-    // 3. Only read Image formats if rich text didn't already preempt image capture.
+    let mut saw_null_handle = matches!(text, RawReadOutcome::NullHandle)
+        || matches!(html, RawReadOutcome::NullHandle)
+        || matches!(rtf, RawReadOutcome::NullHandle);
+    let text = match text {
+        RawReadOutcome::Bytes(raw) => decode_unicode_text_bytes(&raw),
+        _ => None,
+    };
+    let html = match html {
+        RawReadOutcome::Bytes(raw) => parse_cf_html(&raw),
+        _ => None,
+    };
+    let rtf = match rtf {
+        RawReadOutcome::Bytes(raw) => trim_rtf_nul_padding(raw),
+        _ => None,
+    };
     let image = if text_preempts_image(text.as_deref(), html.as_deref(), rtf.is_some()) {
         None
     } else {
-        let (img, img_null) = read_best_image(fmts);
-        saw_null_handle |= img_null;
-        img
+        match read_best_image(fmts, &mut seq_after, &mut saw_null_handle) {
+            Ok(image) => image,
+            Err(outcome) => return outcome,
+        }
     };
-
-    // Torn-read guard: verify clipboard sequence did not change mid-read under a different owner
-    let seq_after = unsafe { GetClipboardSequenceNumber() };
-    let owner_after = unsafe { GetClipboardOwner() };
-    if seq_after != expected_seq && owner_after != owner_before {
-        debug!("discarded torn clipboard snapshot ({expected_seq} -> {seq_after})");
-        return SnapshotReadResult::TornRead {
-            observed_seq: seq_after,
-        };
+    let current_seq = unsafe { GetClipboardSequenceNumber() };
+    if current_seq != seq_after {
+        return SnapshotReadResult::TornRead { observed_seq: current_seq };
     }
 
     if image.is_none() && text.is_none() && html.is_none() && rtf.is_none() {
@@ -1807,43 +1838,58 @@ fn read_clipboard_snapshot(
     }
 }
 
-fn read_best_image(fmts: &RegisteredFormats) -> (Option<CapturedImagePayload>, bool) {
-    let mut saw_null = false;
-    let direct_candidates = [
-        fmts.png,
-        fmts.jfif,
-        fmts.jpeg,
-        fmts.image_jpeg,
-        CF_TIFF as u32,
-        fmts.tiff_named,
-        fmts.image_tiff,
+fn read_best_image(
+    fmts: &RegisteredFormats,
+    expected_seq: &mut u32,
+    saw_null: &mut bool,
+) -> Result<Option<CapturedImagePayload>, SnapshotReadResult> {
+    let candidates = [
+        (fmts.png, false),
+        (fmts.jfif, false),
+        (fmts.jpeg, false),
+        (fmts.image_jpeg, false),
+        (CF_TIFF as u32, false),
+        (fmts.tiff_named, false),
+        (fmts.image_tiff, false),
+        (CF_DIBV5 as u32, true),
+        (CF_DIB as u32, true),
     ];
-    for fmt in direct_candidates {
-        if fmt == 0 {
+    for (format, is_dib) in candidates {
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
             continue;
         }
-        match read_raw_format_outcome(fmt) {
+        if open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(120)).is_err() {
+            return Err(SnapshotReadResult::TransientContention);
+        }
+        let guard = ClipboardCloseGuard;
+        let observed_seq = unsafe { GetClipboardSequenceNumber() };
+        if observed_seq != *expected_seq {
+            return Err(SnapshotReadResult::TornRead { observed_seq });
+        }
+        let owner = unsafe { GetClipboardOwner() };
+        let raw = read_raw_format_outcome(format);
+        *expected_seq = unsafe { GetClipboardSequenceNumber() };
+        if *expected_seq != observed_seq && unsafe { GetClipboardOwner() } != owner {
+            return Err(SnapshotReadResult::TornRead { observed_seq: *expected_seq });
+        }
+        drop(guard);
+
+        match raw {
             RawReadOutcome::Bytes(raw) => {
-                if let Some(img) = decode_and_normalize_captured_image(&raw) {
-                    return (Some(img), false);
+                let decoded = if is_dib {
+                    decode_and_normalize_captured_dib(&raw)
+                } else {
+                    decode_and_normalize_captured_image(&raw)
+                };
+                if decoded.is_some() {
+                    return Ok(decoded);
                 }
             }
-            RawReadOutcome::NullHandle => saw_null = true,
+            RawReadOutcome::NullHandle => *saw_null = true,
             _ => {}
         }
     }
-    for dib_fmt in [CF_DIBV5 as u32, CF_DIB as u32] {
-        match read_raw_format_outcome(dib_fmt) {
-            RawReadOutcome::Bytes(dib) => {
-                if let Some(img) = decode_and_normalize_captured_dib(&dib) {
-                    return (Some(img), false);
-                }
-            }
-            RawReadOutcome::NullHandle => saw_null = true,
-            _ => {}
-        }
-    }
-    (None, saw_null)
+    Ok(None)
 }
 
 struct ClipboardCloseGuard;
@@ -1900,6 +1946,12 @@ fn read_raw_format(fmt: u32) -> Option<Vec<u8>> {
     match read_raw_format_outcome(fmt) {
         RawReadOutcome::Bytes(b) => Some(b),
         _ => None,
+    }
+}
+
+fn record_cloud_clipboard_policy(advertised: &mut Vec<String>, may_upload: Option<u32>) {
+    if may_upload.unwrap_or(0) == 0 {
+        advertised.push("CanUploadToCloudClipboard".into());
     }
 }
 
@@ -2000,14 +2052,26 @@ fn resolve_owner_app_name(owner: HWND) -> Option<String> {
 // -----------------------------------------------------------------------------
 
 fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
-    while let Some(req) = lock_unpoisoned(&state.write_queue).pop_front() {
+    loop {
+        let Some(req) = lock_unpoisoned(&state.write_queue).pop_front() else {
+            break;
+        };
         let QueuedWrite {
             record,
             plain_text_only,
             prepared,
             passive_remote,
+            explicit_generation,
             completion,
         } = req;
+        if explicit_generation.is_some_and(|generation| {
+            generation != state.explicit_generation.load(Ordering::Acquire)
+        }) {
+            if let Some(tx) = completion {
+                let _ = tx.send(Err(PlatformError::Other("A newer clipboard copy superseded this request".into())));
+            }
+            continue;
+        }
         let res = apply_prepared_write_now(
             hwnd,
             state,
@@ -2028,6 +2092,7 @@ fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
 enum PreparedClipboardWrite {
     DelayedFile(Box<DelayedFileOffer>),
     EagerFiles(Vec<PathBuf>),
+    AutomaticFiles(unisync_desktop_clipboard::AutomaticStagedFiles),
     Image(PreparedWindowsImageWrite),
     Text(PreparedTextWrite),
 }
@@ -2050,9 +2115,7 @@ async fn prepare_clipboard_write_async(
 
     let file_image = UniSyncEngine::large_image_file(rec);
     let rec = file_image.as_ref().unwrap_or(rec);
-    // File record: passive remote arrivals keep delayed CF_HDROP so zero bytes transfer until Ctrl+V;
-    // explicit user Copy/Auto-paste eagerly stages the verified file bundle so failures report
-    // accurately and Auto-paste never races delayed rendering.
+    // Automatic clipboard sync and acknowledged Copy/Paste stage files before publishing CF_HDROP.
     if !plain_text_only && rec.primary_type == PasteType::File {
         if !rec.representations.iter().any(|rep| rep.blob_ref.is_some()) {
             return Err(PlatformError::Other(format!(
@@ -2062,10 +2125,14 @@ async fn prepare_clipboard_write_async(
         }
         let staging_dir = state.staging_root.join(rec.id.to_string());
         if eager_files {
-            let paths = state
-                .engine
-                .stage_file_bundle(rec, &staging_dir)
+            if is_passive_remote {
+                let files = unisync_desktop_clipboard::stage_automatic_clipboard_files(
+                    &state.engine, rec, &state.staging_root,
+                )
                 .await?;
+                return Ok(PreparedClipboardWrite::AutomaticFiles(files));
+            }
+            let paths = state.engine.stage_file_bundle(rec, &staging_dir).await?;
             if paths.is_empty() {
                 return Err(PlatformError::Other(format!(
                     "file record {} produced no staged paths",
@@ -2079,6 +2146,7 @@ async fn prepare_clipboard_write_async(
                 record: rec.clone(),
                 staging_dir,
                 is_passive_remote,
+                render: Mutex::new(DelayedFileRender::Pending),
             },
         )));
     }
@@ -2135,29 +2203,9 @@ async fn prepare_clipboard_write_async(
             && !(plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf))
     });
     let text_write = if needs_hydration {
-        let mut hydrated = rec.clone();
-        for rep in &mut hydrated.representations {
-            if matches!(
-                rep.rep_type,
-                PasteType::Text
-                    | PasteType::Url
-                    | PasteType::Color
-                    | PasteType::Html
-                    | PasteType::Rtf
-            ) && rep.blob_ref.is_some()
-            {
-                if plain_text_only
-                    && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf)
-                {
-                    continue;
-                }
-                let bytes = state
-                    .engine
-                    .load_representation_bytes(rec.id, rep, Some(rec.origin_device_id))
-                    .await?;
-                rep.inline_data = Some(bytes);
-            }
-        }
+        let hydrated =
+            unisync_desktop_clipboard::hydrate_clipboard_text(&state.engine, rec, plain_text_only)
+                .await?;
         prepare_text_write(&hydrated, plain_text_only).map_err(PlatformError::Other)?
     } else {
         prepare_text_write(rec, plain_text_only).map_err(PlatformError::Other)?
@@ -2198,15 +2246,32 @@ fn apply_prepared_write_now(
     }
 
     open_clipboard_with_retry(hwnd)?;
-    let _clipboard = ClipboardCloseGuard;
+    let clipboard = ClipboardCloseGuard;
     let write = || {
-        write_to_open_clipboard(
+        let marker = Uuid::now_v7();
+        let complete = write_to_open_clipboard(
             state,
             record,
-            plain_text_only,
             prepared,
             passive_remote.is_some(),
-        )
+            marker,
+        )?;
+        drop(clipboard);
+        if passive_remote.is_none() {
+            lock_unpoisoned(&state.remote_revision).note_explicit_write();
+        }
+        let sequence = read_our_clipboard_sequence(hwnd, marker);
+        if let Some(sequence) = sequence {
+            lock_unpoisoned(&state.revision_tracker).mark_self_write(sequence);
+        }
+        if passive_remote.is_some() && record.otp_info.is_none() {
+            lock_unpoisoned(&state.remote_revision)
+                .note_remote_applied(record.updated_hlc, sequence);
+        }
+        if complete {
+            state.engine.note_clipboard_materialized(record, plain_text_only);
+        }
+        Ok(())
     };
     let Some(guard) = &passive_remote else {
         return write();
@@ -2226,19 +2291,28 @@ fn apply_prepared_write_now(
     }).unwrap_or(Ok(()))
 }
 
+fn read_our_clipboard_sequence(hwnd: HWND, marker: Uuid) -> Option<u32> {
+    open_clipboard_with_retry_budget(hwnd, Duration::from_millis(150)).ok()?;
+    let _guard = ClipboardCloseGuard;
+    let bytes = read_raw_format(formats().origin)?;
+    bytes.starts_with(marker.as_bytes())
+        .then(|| unsafe { GetClipboardSequenceNumber() })
+        .filter(|sequence| *sequence != 0)
+}
+
 fn write_to_open_clipboard(
     state: &SharedHookState,
     record: &PasteRecord,
-    plain_text_only: bool,
     prepared: PreparedClipboardWrite,
     is_passive_remote: bool,
-) -> Result<(), PlatformError> {
+    marker: Uuid,
+) -> Result<bool, PlatformError> {
     if is_passive_remote && record.otp_info.is_some() {
         debug!(
             item_id = %record.id,
             "skipped passive Windows clipboard OTP write before EmptyClipboard"
         );
-        return Ok(());
+        return Ok(false);
     }
 
     if unsafe { EmptyClipboard() } == 0 {
@@ -2250,15 +2324,16 @@ fn write_to_open_clipboard(
 
     let fmts = formats();
     // Always tag UniSync's write with `UniSyncOrigin` so WM_CLIPBOARDUPDATE ignores our own write!
-    set_global_bytes(fmts.origin, b"unisync")?;
+    set_global_bytes(fmts.origin, marker.as_bytes())?;
     // For ephemeral OTP records, always add Windows non-history / non-cloud / exclude-monitor markers.
     if record.otp_info.is_some() {
         write_ephemeral_otp_markers(fmts)?;
     }
 
+    let delayed = matches!(prepared, PreparedClipboardWrite::DelayedFile(_));
     match prepared {
         PreparedClipboardWrite::DelayedFile(offer) => {
-            *lock_unpoisoned(&state.delayed_offer) = Some(*offer);
+            *lock_unpoisoned(&state.delayed_offer) = Some(Arc::from(offer));
             // Passing NULL activates Win32 delayed rendering -> Windows sends WM_RENDERFORMAT on paste!
             unsafe {
                 SetLastError(0);
@@ -2272,6 +2347,11 @@ fn write_to_open_clipboard(
                     });
                 }
             }
+        }
+        PreparedClipboardWrite::AutomaticFiles(files) => {
+            *lock_unpoisoned(&state.delayed_offer) = None;
+            set_hdrop_paths(files.paths())?;
+            files.mark_published();
         }
         PreparedClipboardWrite::EagerFiles(paths) => {
             *lock_unpoisoned(&state.delayed_offer) = None;
@@ -2335,113 +2415,83 @@ fn write_to_open_clipboard(
         }
     }
 
-    lock_unpoisoned(&state.revision_tracker)
-        .mark_self_write(unsafe { GetClipboardSequenceNumber() });
-    if is_passive_remote {
-        lock_unpoisoned(&state.remote_revision).note_remote_applied(record.updated_hlc);
-    }
-    state
-        .engine
-        .note_clipboard_materialized(record, plain_text_only);
-    Ok(())
+    Ok(!delayed)
 }
 
-/// Triggered lazily by Windows (`WM_RENDERFORMAT` for `CF_HDROP`) ONLY when the user presses Ctrl+V!
-/// Streams the file directly to disk in constant RAM via `stage_file_bundle`, bounded by a strict
-/// timeout so slow/offline peers can never freeze Explorer or lock the OS clipboard indefinitely.
-fn fulfill_delayed_hdrop(state: &SharedHookState, cached_only: bool) {
-    if state.stop_flag.load(Ordering::Relaxed) {
+/// Publishes completed files while the hidden window still owns the clipboard.
+fn publish_ready_delayed_files(hwnd: HWND, state: &Arc<SharedHookState>) {
+    let offer = lock_unpoisoned(&state.delayed_offer).clone();
+    if state.stop_flag.load(Ordering::Acquire)
+        || !offer.is_some_and(|offer| matches!(*lock_unpoisoned(&offer.render), DelayedFileRender::Ready(_)))
+        || unsafe { GetClipboardOwner() } != hwnd
+        || unsafe { OpenClipboard(hwnd) } == 0
+    {
         return;
     }
-    let offer = lock_unpoisoned(&state.delayed_offer).clone();
-    let Some(offer) = offer else {
+    let _guard = ClipboardCloseGuard;
+    if unsafe { GetClipboardOwner() } == hwnd {
+        fulfill_delayed_hdrop(state, false);
+    }
+}
+
+fn fulfill_delayed_hdrop(state: &Arc<SharedHookState>, start_download: bool) {
+    if state.stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(offer) = lock_unpoisoned(&state.delayed_offer).clone() else {
         return;
     };
-
     if offer.is_passive_remote
         && !evaluate_engine_remote_policy(state, &offer.record).should_apply()
     {
-        debug!(
-            item_id = %offer.record.id,
-            "skipped delayed CF_HDROP pull because current Windows policy forbids it"
-        );
         return;
     }
 
-    if cached_only {
-        let all_cached = offer
-            .record
-            .representations
-            .iter()
-            .find(|r| r.rep_type == PasteType::File)
-            .and_then(|r| r.blob_ref.as_ref())
-            .is_some_and(|bref| state.engine.bundle_available(bref));
-        if !all_cached {
-            debug!(
-                item_id = %offer.record.id,
-                "skipped WM_RENDERALLFORMATS pull for uncached remote file"
-            );
-            return;
-        }
-    }
-
-    let paths = match state.runtime.block_on(async {
-        let cancel = async {
-            loop {
-                let notified = state.stop_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if state.stop_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                notified.await;
+    let mut render = lock_unpoisoned(&offer.render);
+    match &*render {
+        DelayedFileRender::Ready(paths) => {
+            if let Err(error) = set_hdrop_paths(paths) {
+                warn!(%error, "failed publishing staged clipboard files");
+                return;
             }
-        };
-        tokio::select! {
-            _ = cancel => None,
-            res = tokio::time::timeout(
-                DELAYED_RENDER_TIMEOUT,
-                state
-                    .engine
-                    .stage_file_bundle(&offer.record, &offer.staging_dir),
-            ) => Some(res),
+            drop(render);
+            *lock_unpoisoned(&state.delayed_offer) = None;
+            lock_unpoisoned(&state.revision_tracker)
+                .mark_self_write(unsafe { GetClipboardSequenceNumber() });
+            state.engine.note_clipboard_materialized(&offer.record, false);
         }
-    }) {
-        None => return,
-        Some(Ok(Ok(paths))) if !paths.is_empty() => paths,
-        Some(Ok(Ok(_))) => {
-            warn!(
-                "delayed CF_HDROP produced no staged paths for {}",
-                offer.record.id
-            );
-            return;
+        DelayedFileRender::Pending if start_download => {
+            let engine = state.engine.clone();
+            let weak_state = Arc::downgrade(state);
+            let weak_offer = Arc::downgrade(&offer);
+            let record = offer.record.clone();
+            let staging_dir = offer.staging_dir.clone();
+            let task = state.runtime.spawn(async move {
+                let result = engine.stage_file_bundle(&record, &staging_dir).await;
+                let (Some(offer), Some(state)) = (weak_offer.upgrade(), weak_state.upgrade()) else {
+                    return;
+                };
+                let mut render = lock_unpoisoned(&offer.render);
+                match result {
+                    Ok(paths) if !paths.is_empty() => {
+                        *render = DelayedFileRender::Ready(paths);
+                        let hwnd = state.hwnd.load(Ordering::Acquire);
+                        if hwnd != 0 && !state.stop_flag.load(Ordering::Acquire) {
+                            unsafe { PostMessageW(hwnd as HWND, WM_UNISYNC_FILE_READY, 0, 0) };
+                        }
+                    }
+                    result => {
+                        *render = DelayedFileRender::Pending;
+                        if let Err(error) = result {
+                            warn!(%error, "failed staging clipboard files");
+                        }
+                    }
+                }
+            });
+            *render = DelayedFileRender::Downloading(task.abort_handle());
         }
-        Some(Ok(Err(e))) => {
-            warn!("delayed CF_HDROP pull failed for {}: {e}", offer.record.id);
-            return;
-        }
-        Some(Err(_)) => {
-            warn!(
-                item_id = %offer.record.id,
-                timeout_secs = DELAYED_RENDER_TIMEOUT.as_secs(),
-                "delayed CF_HDROP pull timed out; releasing clipboard to prevent Explorer hang"
-            );
-            return;
-        }
-    };
-    if state.stop_flag.load(Ordering::Relaxed) {
-        return;
+        DelayedFileRender::Pending | DelayedFileRender::Downloading(_) => {}
     }
-    if let Err(e) = set_hdrop_paths(&paths) {
-        warn!("failed setting CF_HDROP global memory: {e}");
-        return;
-    }
-    *lock_unpoisoned(&state.delayed_offer) = None;
-    lock_unpoisoned(&state.revision_tracker)
-        .mark_self_write(unsafe { GetClipboardSequenceNumber() });
-    state
-        .engine
-        .note_clipboard_materialized(&offer.record, false);
 }
 
 fn set_global_bytes(fmt: u32, data: &[u8]) -> Result<(), PlatformError> {
@@ -2524,11 +2574,26 @@ mod tests {
     use crate::media::parse_dib_to_bmp;
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
     use std::io::Cursor;
+
+    #[test]
+    fn windows_cloud_clipboard_denial_keeps_copies_local() {
+        let policy = PrivacyPolicyConfig::default_enabled();
+        for (value, local_only) in [(Some(0), true), (None, true), (Some(1), false)] {
+            let mut probe = ClipboardProbe {
+                platform: Some(PlatformKind::Windows),
+                ..Default::default()
+            };
+            record_cloud_clipboard_policy(&mut probe.advertised_formats, value);
+            assert_eq!(
+                matches!(evaluate_capture_policy(&probe, &policy), CaptureDecision::CaptureLocalOnly),
+                local_only,
+            );
+        }
+    }
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::tempdir;
     use unisync_core::EngineConfig;
     use unisync_protocol::{BlobRef, DeviceId, HlcTimestamp, PasteRepresentation};
-    use uuid::Uuid;
 
     fn make_test_state(engine: Arc<UniSyncEngine>, staging_root: PathBuf) -> SharedHookState {
         SharedHookState {
@@ -2537,6 +2602,7 @@ mod tests {
             engine,
             runtime: Handle::current(),
             write_queue: Mutex::new(VecDeque::new()),
+            explicit_generation: AtomicU64::new(0),
             delayed_offer: Mutex::new(None),
             revision_tracker: Mutex::new(WindowsRevisionTracker::new(
                 1,
@@ -2939,12 +3005,35 @@ mod tests {
             otp_info: None,
         };
 
-        // Passive remote write keeps lazy delayed CF_HDROP without eagerly pulling bytes
+        assert!(unisync_desktop_clipboard::file_clipboard_text_fallback(&missing_file_rec).is_none());
+        let mut file_with_text = missing_file_rec.clone();
+        let text = b"Companion text";
+        file_with_text.representations.push(PasteRepresentation {
+            rep_type: PasteType::Text,
+            mime_type: "text/plain".into(),
+            inline_data: Some(text.to_vec()),
+            blob_ref: None,
+            size_bytes: text.len() as u64,
+        });
+        let fallback =
+            unisync_desktop_clipboard::file_clipboard_text_fallback(&file_with_text).unwrap();
+        assert_eq!(fallback.primary_type, PasteType::Text);
+        assert_eq!(fallback.representations.len(), 1);
+        assert_eq!(fallback.plain_text_preview().as_deref(), Some("Companion text"));
+
+        // The optional delayed mode can still create an offer without staging bytes.
         let passive =
             prepare_clipboard_write_async(&state, &missing_file_rec, false, false, true)
                 .await
-                .expect("passive remote file should prepare DelayedFile");
+                .expect("delayed file mode should prepare an offer");
         assert!(matches!(passive, PreparedClipboardWrite::DelayedFile(_)));
+
+        assert!(
+            prepare_clipboard_write_async(&state, &missing_file_rec, false, true, true)
+                .await
+                .is_err(),
+            "automatic clipboard sync must not publish an unstaged file"
+        );
 
         // Explicit eager write (desktop Copy / Auto-paste) MUST fail if the file cannot be staged
         let eager_missing =
@@ -2960,7 +3049,9 @@ mod tests {
         let mut cached_rec = missing_file_rec;
         cached_rec.content_hash = hash;
         cached_rec.total_size_bytes = payload.len() as u64;
-        if let Some(bref) = cached_rec.representations[0].blob_ref.as_mut() {
+        let file_rep = &mut cached_rec.representations[0];
+        file_rep.size_bytes = payload.len() as u64;
+        if let Some(bref) = file_rep.blob_ref.as_mut() {
             bref.blob_hash = hash;
             bref.total_size_bytes = payload.len() as u64;
             bref.file_manifest[0].blake3 = hash;
@@ -2971,15 +3062,15 @@ mod tests {
             .insert_or_merge_paste(&cached_rec, &[], false)
             .expect("persist cached file record in storage");
         let eager_ok =
-            prepare_clipboard_write_async(&state, &cached_rec, false, true, false)
+            prepare_clipboard_write_async(&state, &cached_rec, false, true, true)
                 .await
-                .expect("cached file should prepare EagerFiles");
+                .expect("automatic sync should prepare ready file paths");
         match eager_ok {
-            PreparedClipboardWrite::EagerFiles(paths) => {
-                assert_eq!(paths.len(), 1);
-                assert_eq!(std::fs::read(&paths[0]).unwrap(), payload);
+            PreparedClipboardWrite::AutomaticFiles(files) => {
+                assert_eq!(files.paths().len(), 1);
+                assert_eq!(std::fs::read(&files.paths()[0]).unwrap(), payload);
             }
-            _ => panic!("expected PreparedClipboardWrite::EagerFiles"),
+            _ => panic!("expected a staged automatic file offer"),
         }
 
         engine.shutdown();
@@ -3057,7 +3148,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn native_windows_clipboard_captures_explorer_readme_burst_once_and_verifies_lazy_and_eager_paste()
+    async fn native_windows_clipboard_captures_explorer_readme_burst_and_verifies_first_paste()
     {
         let _lock = win32_clipboard_test_mutex().lock().await;
         let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
@@ -3142,24 +3233,14 @@ mod tests {
 
         sender_svc.stop();
 
-        // 2. Start receiver's WindowsClipboardService and test passive lazy CF_HDROP fulfillment
-        //    (zero bytes downloaded until Ctrl+V triggers WM_RENDERFORMAT) + no recapture loop!
+        // 2. Verify the first paste sees the staged file after passive clipboard publication.
         let receiver_svc =
             WindowsClipboardService::start(receiver.clone(), receiver_dir.path().join("staging"))
                 .expect("start receiver WindowsClipboardService");
 
-        let file_hash = first_remote.representations[0]
-            .blob_ref
-            .as_ref()
-            .unwrap()
-            .blob_hash;
-        assert!(
-            !receiver.blob_store().has_blob(&file_hash),
-            "receiver must not eagerly pull remote file bytes before paste"
-        );
 
         receiver_svc.write_record(first_remote.clone(), false);
-        // Wait for passive write to install UniSyncOrigin + delayed CF_HDROP on the OS clipboard
+        // Wait for the ready path list to be published with the origin marker.
         tokio::time::timeout(Duration::from_secs(3), async {
             let fmts = formats();
             loop {
@@ -3173,20 +3254,16 @@ mod tests {
             }
         })
         .await
-        .expect("passive remote write should advertise UniSyncOrigin + delayed CF_HDROP");
+        .expect("passive remote write should advertise staged CF_HDROP");
 
-        // Still zero bytes pulled prior to reading CF_HDROP!
-        assert!(!receiver.blob_store().has_blob(&file_hash));
-
-        // Simulate target app pressing Ctrl+V -> GetClipboardData(CF_HDROP) invokes WM_RENDERFORMAT
         let rendered_paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
-            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(1000))?;
+            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(200))?;
             let _guard = ClipboardCloseGuard;
             Ok(read_hdrop_files())
         })
         .await
         .unwrap()
-        .expect("reading delayed CF_HDROP should succeed via WM_RENDERFORMAT");
+        .expect("file paths must be readable on the first request");
         assert_eq!(rendered_paths.len(), 1);
         assert_eq!(std::fs::read(&rendered_paths[0]).unwrap(), readme_bytes);
 
@@ -3202,7 +3279,7 @@ mod tests {
         .await;
         assert!(
             echo.is_err(),
-            "materialized lazy CF_HDROP must never echo back to sender"
+            "materialized CF_HDROP must never echo back to sender"
         );
         assert_eq!(receiver.storage().all_visible_items().unwrap().len(), 1);
 
@@ -3843,7 +3920,20 @@ mod tests {
             }
         })
         .await
-        .expect("Under-limit file should apply delayed CF_HDROP to Windows clipboard");
+        .expect("Under-limit file should publish staged CF_HDROP to Windows clipboard");
+        let staged_paths = tokio::task::spawn_blocking(|| -> Result<Vec<PathBuf>, PlatformError> {
+            open_clipboard_with_retry_budget(ptr::null_mut(), Duration::from_millis(200))?;
+            let _guard = ClipboardCloseGuard;
+            Ok(read_hdrop_files())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(&staged_paths[0]).unwrap(),
+            b"small 40-byte file fits inside 128B cap"
+        );
         assert_eq!(sent_small.primary_type, PasteType::File);
 
         // 4. Newer local copy guard: if local clipboard sequence moved before/while passive write
@@ -3905,6 +3995,59 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), stop_wait)
             .await
             .expect("stop_notify must wake immediately on shutdown");
+        engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_windows_passive_text_burst_leaves_the_second_clip_on_the_clipboard() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let _lock = win32_clipboard_test_mutex().lock().await;
+        let Ok(_backup) = Win32ClipboardBackupGuard::capture() else {
+            eprintln!("skipping native Win32 burst test: clipboard unavailable");
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let engine = start_isolated_engine(dir.path()).await;
+        let template = engine
+            .capture_local_text("burst fixture".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let service = WindowsClipboardService::start(engine.clone(), dir.path().join("staging"))
+            .expect("start Windows clipboard service");
+        let session = service.shared.automatic_sync.session().unwrap();
+        let baseline_seq = unsafe { GetClipboardSequenceNumber() };
+        let origin = DeviceId::from_ed25519_pub(&[9; 32]);
+        {
+            let mut queue = lock_unpoisoned(&service.shared.write_queue);
+            for (index, text) in ["First remote clip", "Second remote clip"].into_iter().enumerate() {
+                let mut record = template.clone();
+                record.id = Uuid::now_v7();
+                record.origin_device_id = origin;
+                record.updated_hlc =
+                    HlcTimestamp::new(template.updated_hlc.physical_ms + 1, index as u32, origin);
+                record.created_hlc = record.updated_hlc;
+                record.representations[0].inline_data = Some(text.as_bytes().to_vec());
+                record.representations[0].size_bytes = text.len() as u64;
+                record.total_size_bytes = text.len() as u64;
+                let prepared = PreparedClipboardWrite::Text(prepare_text_write(&record, false).unwrap());
+                queue.push_back(QueuedWrite {
+                    record,
+                    plain_text_only: false,
+                    prepared,
+                    passive_remote: Some(PassiveRemoteGuard {
+                        baseline_seq,
+                        session: session.clone(),
+                    }),
+                    explicit_generation: None,
+                    completion: None,
+                });
+            }
+        }
+        unsafe { SendMessageW(service.hwnd as HWND, WM_UNISYNC_WRITE, 0, 0); }
+        assert_eq!(read_plain_text_now().unwrap().as_deref(), Some("Second remote clip"));
+        service.stop();
         engine.shutdown();
     }
 
@@ -4008,6 +4151,7 @@ mod tests {
             plain_text_only: true,
             prepared: PreparedClipboardWrite::Text(prepared),
             passive_remote: None,
+            explicit_generation: None,
             completion: Some(done_tx),
         });
         unsafe {
@@ -4150,7 +4294,7 @@ mod tests {
         };
 
         // Install delayed CF_HDROP for an unreachable remote file, then stop immediately.
-        svc.write_record(uncached_file, false);
+        svc.enqueue_write_inner(uncached_file, false, false, None);
         tokio::time::sleep(Duration::from_millis(80)).await;
         let started = Instant::now();
         svc.stop();

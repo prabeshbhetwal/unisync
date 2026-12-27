@@ -127,6 +127,9 @@ pub enum IpcRequest {
     PullBlob {
         item_id: String,
         out_path: PathBuf,
+        /// Replace an existing file at `out_path`.
+        #[serde(default)]
+        force: bool,
     },
     Delete {
         item_id: String,
@@ -182,6 +185,9 @@ pub enum IpcRequest {
     ExportBackup {
         path: PathBuf,
         passphrase: String,
+        /// Replace an existing file at `path`.
+        #[serde(default)]
+        force: bool,
     },
     ImportBackup {
         path: PathBuf,
@@ -588,6 +594,301 @@ fn resolve_team_circle_filter(
     }
 }
 
+/// Picks the one peer `raw` names: an exact device id or name first, then the only peer
+/// whose name or id starts with it, then the only name containing it.
+fn resolve_peer(peers: &[(DeviceId, String)], raw: &str) -> Result<DeviceId, String> {
+    let want = raw.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return Err("name the device to send to".into());
+    }
+    type Rule = fn(&str, &str, &str) -> bool;
+    let tiers: [Rule; 4] = [
+        |_, id, want| id == want,
+        |name, _, want| name == want,
+        |name, id, want| name.starts_with(want) || id.starts_with(want),
+        |name, _, want| name.contains(want),
+    ];
+    for matches in tiers {
+        let found: Vec<&(DeviceId, String)> = peers
+            .iter()
+            .filter(|(id, name)| matches(&name.to_ascii_lowercase(), &id.to_hex(), &want))
+            .collect();
+        match found.as_slice() {
+            [] => continue,
+            [(id, _)] => return Ok(*id),
+            several => {
+                let list: Vec<String> = several
+                    .iter()
+                    .map(|(id, name)| format!("{name} ({})", id.to_hex()))
+                    .collect();
+                return Err(format!(
+                    "'{}' matches more than one device; use one of these ids: {}",
+                    raw.trim(),
+                    list.join(", ")
+                ));
+            }
+        }
+    }
+    // A full id of a device that is not listed still gets the connection error.
+    DeviceId::from_hex(raw.trim()).map_err(|_| format!("no circle peer matching '{}'", raw.trim()))
+}
+
+/// Parses an item id and checks the item exists, so a mistyped id is an error rather
+/// than a command that quietly changes nothing.
+fn existing_item_id(engine: &Arc<UniSyncEngine>, raw: &str) -> Result<Uuid, String> {
+    let id = Uuid::parse_str(raw.trim()).map_err(|e| e.to_string())?;
+    match engine.storage().get_item(id) {
+        Ok(Some(_)) => Ok(id),
+        Ok(None) => Err("item not found".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Saves text from MCP or the CLI through the engine's capture rules, so one-time codes,
+/// excluded apps and Work-Safe apply as they do to copied text, and reports what has
+/// actually reached other devices.
+pub async fn add_clipboard_text(
+    engine: &Arc<UniSyncEngine>,
+    text: String,
+    tags: Vec<String>,
+    sync_to_circle: bool,
+) -> Result<serde_json::Value, String> {
+    let size = text.len() as u64;
+    let probe = ClipboardProbe {
+        source_app_id: Some("org.unisync.mcp".into()),
+        source_app_name: Some("unisync-mcp".into()),
+        ..Default::default()
+    };
+    let saved = if sync_to_circle {
+        engine.capture_local_text(text, None, None, &probe).await
+    } else {
+        engine.capture_private_text(text, &probe).await
+    };
+    let rec = saved
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "clipboard item was suppressed by policy".to_string())?;
+    let tags_applied = tags.is_empty() || engine.set_tags(rec.id, tags).await.is_ok();
+    let (synced, queued) = if sync_to_circle {
+        delivery_state(engine, rec.id).await
+    } else {
+        (false, false)
+    };
+    let mut data = serde_json::json!({
+        "id": rec.id.to_string(),
+        "synced_to_circle": synced,
+        "queued": queued,
+        "size_bytes": size,
+    });
+    if !tags_applied {
+        data["tags_applied"] = serde_json::json!(false);
+    }
+    Ok(data)
+}
+
+/// `(synced, queued)`: synced once a device confirms it has the item, queued while a device
+/// that may receive it has not. Waits a few seconds for connected devices to answer.
+async fn delivery_state(engine: &Arc<UniSyncEngine>, item: Uuid) -> (bool, bool) {
+    for attempt in 0..=30 {
+        if engine
+            .clipboard_delivery_acks(item)
+            .is_ok_and(|acks| !acks.is_empty())
+        {
+            return (true, false);
+        }
+        let eligible = match engine.clipboard_delivery_audience(item) {
+            Ok((eligible, _)) => eligible,
+            Err(_) => return (false, false),
+        };
+        if eligible.is_empty() {
+            return (false, false);
+        }
+        let connected = engine.connected_peers().await;
+        if attempt == 30 || !connected.iter().any(|(peer, _)| eligible.contains(peer)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (false, true)
+}
+
+/// Output that is written inside a temporary folder beside its destination and then moved
+/// into place, so it never replaces something that already exists.
+pub struct StagedOutput {
+    folder: tempfile::TempDir,
+    path: PathBuf,
+    destination: PathBuf,
+}
+
+impl StagedOutput {
+    pub fn beside(destination: &Path) -> Result<Self, String> {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let folder = tempfile::Builder::new()
+            .prefix(".unisync-save-")
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?;
+        let name = destination
+            .file_name()
+            .ok_or_else(|| format!("{} is not a file path", destination.display()))?;
+        let path = folder.path().join(name);
+        Ok(Self {
+            folder,
+            path,
+            destination: destination.to_path_buf(),
+        })
+    }
+
+    /// Where to write before `publish`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn publish(self) -> Result<(), String> {
+        let exists = || already_exists(&self.destination);
+        if std::fs::symlink_metadata(&self.destination).is_ok() {
+            return Err(exists());
+        }
+        let staged = std::fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
+        if staged.is_dir() {
+            std::fs::rename(&self.path, &self.destination).map_err(|e| e.to_string())?;
+        } else {
+            tempfile::TempPath::try_from_path(&self.path)
+                .map_err(|e| e.to_string())?
+                .persist_noclobber(&self.destination)
+                .map_err(|e| {
+                    if e.error.kind() == io::ErrorKind::AlreadyExists {
+                        exists()
+                    } else {
+                        e.error.to_string()
+                    }
+                })?;
+        }
+        drop(self.folder);
+        Ok(())
+    }
+}
+
+/// Writes through a temporary file (owner-only on Unix) and replaces an existing file only
+/// when `force` is set.
+fn write_new_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    let saved = if force {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    };
+    saved.map(|_| ()).map_err(|e| {
+        if e.error.kind() == io::ErrorKind::AlreadyExists {
+            already_exists(path)
+        } else {
+            e.error.to_string()
+        }
+    })
+}
+
+fn already_exists(path: &Path) -> String {
+    format!(
+        "{} already exists; pass --force to replace it",
+        path.display()
+    )
+}
+
+/// Keeps a request without `force` from replacing anything, whichever version of UniSync owns
+/// the profile: an older owner ignores `force`, so it is given a temporary path to write to
+/// and the result is moved into place from here.
+pub async fn transact_without_overwrite(
+    data_dir: &Path,
+    mut request: IpcRequest,
+) -> Result<IpcResponse, i32> {
+    let destination = match &mut request {
+        IpcRequest::PullBlob {
+            out_path,
+            force: false,
+            ..
+        } => {
+            // A folder item only adds a new subfolder to an existing empty folder.
+            if out_path.is_dir() && !is_occupied(out_path) {
+                None
+            } else {
+                Some(out_path)
+            }
+        }
+        IpcRequest::ExportBackup {
+            path, force: false, ..
+        } => Some(path),
+        _ => None,
+    };
+    let Some(destination) = destination else {
+        return transact(data_dir, request).await;
+    };
+    let refused = |error: String| IpcResponse {
+        ok: false,
+        data: serde_json::Value::Null,
+        error: Some(error),
+    };
+    if std::fs::symlink_metadata(&*destination).is_ok() {
+        return Ok(refused(already_exists(destination)));
+    }
+    let staged = match StagedOutput::beside(destination) {
+        Ok(staged) => staged,
+        Err(e) => return Ok(refused(e)),
+    };
+    let real = std::mem::replace(destination, staged.path().to_path_buf());
+    let from = staged.path().to_string_lossy().into_owned();
+    let mut response = transact(data_dir, request.clone()).await?;
+    if response.ok {
+        // A folder item only ever adds a new subfolder, so it can be pulled again to the real
+        // path. The first copy is still there, so this needs no source device and the owner
+        // records paths that stay valid.
+        if response.data.get("paths").is_some() {
+            if let IpcRequest::PullBlob { out_path, .. } = &mut request {
+                *out_path = real;
+                return transact(data_dir, request).await;
+            }
+        }
+        if let Err(e) = staged.publish() {
+            return Ok(refused(e));
+        }
+        rename_paths(&mut response.data, &from, &real.to_string_lossy());
+    }
+    Ok(response)
+}
+
+/// Reports the final location instead of the temporary one.
+fn rename_paths(value: &mut serde_json::Value, from: &str, to: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(rest) = text.strip_prefix(from) {
+                *text = format!("{to}{rest}");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|v| rename_paths(v, from, to))
+        }
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(|v| rename_paths(v, from, to))
+        }
+        _ => {}
+    }
+}
+
+/// An existing empty folder may receive a folder item; anything else needs `--force`.
+fn is_occupied(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(_) => std::fs::symlink_metadata(path).is_ok(),
+    }
+}
+
 /// Executes an [`IpcRequest`] directly against a local [`UniSyncEngine`] without a GUI overlay handler.
 /// Used by standalone CLI fallback paths when no daemon or desktop owner is running.
 pub async fn dispatch_ipc_local(engine: Arc<UniSyncEngine>, req: IpcRequest) -> IpcResponse {
@@ -689,87 +990,9 @@ async fn dispatch_ipc(
             if size > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
                 return err_resp("clipboard text payload exceeds limit");
             }
-            if sync_to_circle {
-                match engine
-                    .capture_local_text(
-                        text,
-                        None,
-                        None,
-                        &ClipboardProbe {
-                            source_app_id: Some("org.unisync.mcp".into()),
-                            source_app_name: Some("unisync-mcp".into()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(Some(rec)) => {
-                        if !tags.is_empty() {
-                            let _ = engine.set_tags(rec.id, tags).await;
-                        }
-                        ok_json(serde_json::json!({
-                            "id": rec.id.to_string(),
-                            "synced_to_circle": true,
-                            "size_bytes": size,
-                        }))
-                    }
-                    Ok(None) => err_resp("clipboard item was suppressed by policy"),
-                    Err(e) => err_resp(e.to_string()),
-                }
-            } else {
-                let bytes = text.into_bytes();
-                let hash = *blake3::hash(&bytes).as_bytes();
-                let clock = match engine.storage().restored_clock(engine.device_id()) {
-                    Ok(c) => c,
-                    Err(e) => return err_resp(e.to_string()),
-                };
-                let hlc = clock.tick();
-                let rec = unisync_protocol::PasteRecord {
-                    id: Uuid::now_v7(),
-                    origin_device_id: engine.device_id(),
-                    created_hlc: hlc,
-                    updated_hlc: hlc,
-                    primary_type: PasteType::Text,
-                    content_hash: hash,
-                    representations: vec![unisync_protocol::PasteRepresentation {
-                        rep_type: PasteType::Text,
-                        mime_type: "text/plain; charset=utf-8".into(),
-                        inline_data: Some(bytes),
-                        blob_ref: None,
-                        size_bytes: size,
-                    }],
-                    source_app_id: Some("org.unisync.mcp".into()),
-                    source_app_name: Some("unisync-mcp".into()),
-                    is_code_snippet: false,
-                    code_language: None,
-                    color_info: None,
-                    is_pinned: false,
-                    is_deleted: false,
-                    tags,
-                    ocr_text: None,
-                    url_title: None,
-                    total_size_bytes: size,
-                    expires_at_ms: None,
-                    relay_seen: vec![engine.device_id()],
-                    otp_info: None,
-                };
-                match engine.storage().insert_scoped_paste(
-                    &rec,
-                    &[],
-                    true,
-                    unisync_protocol::SharingScope::Local,
-                ) {
-                    Ok(
-                        unisync_core::InsertOutcome::Inserted(saved)
-                        | unisync_core::InsertOutcome::PromotedExisting(saved),
-                    ) => ok_json(serde_json::json!({
-                        "id": saved.id.to_string(),
-                        "synced_to_circle": false,
-                        "size_bytes": size,
-                    })),
-                    Ok(_) => err_resp("clipboard item was not saved"),
-                    Err(e) => err_resp(e.to_string()),
-                }
+            match add_clipboard_text(&engine, text, tags, sync_to_circle).await {
+                Ok(data) => ok_json(data),
+                Err(e) => err_resp(e),
             }
         }
         IpcRequest::CopyFiles { paths } => {
@@ -860,6 +1083,23 @@ async fn dispatch_ipc(
                         .ok()
                         .flatten()
                         .unwrap_or((SpaceId::Personal, false));
+                    // Formats of which only the start could be loaded.
+                    let partial: Vec<&str> = r
+                        .representations
+                        .iter()
+                        .filter(|rep| {
+                            rep.blob_ref.as_ref().is_some_and(|blob| {
+                                (rep.inline_data.as_ref().map_or(0, Vec::len) as u64)
+                                    < blob.total_size_bytes
+                            })
+                        })
+                        .filter_map(|rep| match rep.rep_type {
+                            PasteType::Text | PasteType::Url | PasteType::Color => Some("text"),
+                            PasteType::Html => Some("html"),
+                            PasteType::Rtf => Some("rtf"),
+                            _ => None,
+                        })
+                        .collect();
                     ok_json(serde_json::json!({
                         "id": r.id.to_string(),
                         "type": format!("{:?}", r.primary_type),
@@ -871,6 +1111,8 @@ async fn dispatch_ipc(
                         "tags": r.tags,
                         "size_bytes": r.total_size_bytes,
                         "is_file": r.primary_type == PasteType::File,
+                        "truncated": !partial.is_empty(),
+                        "truncated_formats": partial,
                         "space": space.as_str(),
                         "is_bridged": is_bridged,
                     }))
@@ -878,21 +1120,69 @@ async fn dispatch_ipc(
                 None => err_resp("no clipboard item found"),
             }
         }
-        IpcRequest::PullBlob { item_id, out_path } => {
+        IpcRequest::PullBlob {
+            item_id,
+            out_path,
+            force,
+        } => {
             let Ok(id) = Uuid::parse_str(&item_id) else {
                 return err_resp("invalid UUID");
             };
+            // Deleted, expired and hidden items (Work-Safe) cannot be saved by id either.
+            let readable = engine
+                .storage()
+                .is_clipboard_item_visible(id)
+                .map_err(|e| e.to_string())
+                .and_then(|visible| {
+                    Ok(visible && engine.item_in_active_space(id).map_err(|e| e.to_string())?)
+                });
+            match readable {
+                Ok(true) => {}
+                Ok(false) => return err_resp("item not found"),
+                Err(e) => return err_resp(e),
+            }
             let rec = match engine.storage().get_item(id) {
-                Ok(Some(rec)) if !rec.is_deleted => rec,
-                Ok(_) => return err_resp("item not found"),
+                Ok(Some(rec)) => rec,
+                Ok(None) => return err_resp("item not found"),
                 Err(e) => return err_resp(e.to_string()),
             };
-            let Some(bref) = rec.representations.iter().find_map(|r| r.blob_ref.as_ref()) else {
-                return err_resp("item has no binary blob");
+            // Save what the item is: a rich text clip also carries HTML and RTF blobs.
+            let text_kind = matches!(
+                rec.primary_type,
+                PasteType::Text | PasteType::Url | PasteType::Color
+            );
+            let primary = rec
+                .representations
+                .iter()
+                .find(|r| r.rep_type == rec.primary_type)
+                .or_else(|| {
+                    rec.representations
+                        .iter()
+                        .find(|r| text_kind && r.rep_type == PasteType::Text)
+                })
+                .or_else(|| rec.representations.first());
+            let Some(primary) = primary else {
+                return err_resp("item has no content to save");
+            };
+            let Some(bref) = primary.blob_ref.as_ref() else {
+                let Some(bytes) = primary.inline_data.as_deref() else {
+                    return err_resp("item has no content to save");
+                };
+                return match write_new_file(&out_path, bytes, force) {
+                    Ok(()) => ok_json(serde_json::json!({
+                        "saved_to": out_path.to_string_lossy(),
+                        "bytes": bytes.len(),
+                        "blake3": blake3::hash(bytes).to_hex().to_string(),
+                    })),
+                    Err(e) => err_resp(e),
+                };
             };
             if bref.file_manifest.len() > 1
                 || bref.file_manifest.first().is_some_and(|e| e.is_dir)
             {
+                if !force && is_occupied(&out_path) {
+                    return err_resp(already_exists(&out_path));
+                }
                 return match engine.stage_file_bundle(&rec, &out_path).await {
                     Ok(paths) => ok_json(serde_json::json!({
                         "saved_to": out_path.to_string_lossy(),
@@ -903,54 +1193,76 @@ async fn dispatch_ipc(
                     Err(e) => err_resp(e.to_string()),
                 };
             }
+            // The download replaces its target, so without `force` it goes to a temporary
+            // folder and is then moved into place only if nothing is there.
+            let staged = if force {
+                None
+            } else if std::fs::symlink_metadata(&out_path).is_ok() {
+                return err_resp(already_exists(&out_path));
+            } else {
+                match StagedOutput::beside(&out_path) {
+                    Ok(staged) => Some(staged),
+                    Err(e) => return err_resp(e),
+                }
+            };
+            let target = staged.as_ref().map_or(out_path.as_path(), StagedOutput::path);
             match engine
                 .pull_remote_blob_to_path(
                     id,
                     bref.blob_hash,
                     bref.total_size_bytes,
                     Some(rec.origin_device_id),
-                    &out_path,
+                    target,
                 )
                 .await
             {
-                Ok(saved) => ok_json(serde_json::json!({
-                    "saved_to": saved.to_string_lossy(),
-                    "bytes": bref.total_size_bytes,
-                    "blake3": hex::encode(bref.blob_hash),
-                })),
+                Ok(saved) => {
+                    let saved = match staged {
+                        Some(staged) => match staged.publish() {
+                            Ok(()) => out_path.clone(),
+                            Err(e) => return err_resp(e),
+                        },
+                        None => saved,
+                    };
+                    ok_json(serde_json::json!({
+                        "saved_to": saved.to_string_lossy(),
+                        "bytes": bref.total_size_bytes,
+                        "blake3": hex::encode(bref.blob_hash),
+                    }))
+                }
                 Err(e) => err_resp(e.to_string()),
             }
         }
         IpcRequest::Delete {
             item_id,
             local_only,
-        } => match Uuid::parse_str(&item_id) {
+        } => match existing_item_id(&engine, &item_id) {
             Ok(id) => match engine.delete_item(id, local_only).await {
                 Ok(changed) => ok_json(serde_json::json!({ "deleted": changed })),
                 Err(e) => err_resp(e.to_string()),
             },
-            Err(e) => err_resp(e.to_string()),
+            Err(e) => err_resp(e),
         },
-        IpcRequest::Restore { item_id } => match Uuid::parse_str(&item_id) {
+        IpcRequest::Restore { item_id } => match existing_item_id(&engine, &item_id) {
             Ok(id) => match engine.restore_item(id).await {
                 Ok(restored) => ok_json(serde_json::json!({ "restored": restored })),
                 Err(e) => err_resp(e.to_string()),
             },
-            Err(e) => err_resp(e.to_string()),
+            Err(e) => err_resp(e),
         },
-        IpcRequest::Pin { item_id, pinned } => match Uuid::parse_str(&item_id) {
+        IpcRequest::Pin { item_id, pinned } => match existing_item_id(&engine, &item_id) {
             Ok(id) => match engine.set_pinned(id, pinned).await {
                 Ok(changed) => ok_json(serde_json::json!({ "pinned": pinned, "changed": changed })),
                 Err(e) => err_resp(e.to_string()),
             },
-            Err(e) => err_resp(e.to_string()),
+            Err(e) => err_resp(e),
         },
-        IpcRequest::Tag { item_id, tags } => match Uuid::parse_str(&item_id) {
+        IpcRequest::Tag { item_id, tags } => match existing_item_id(&engine, &item_id) {
             Ok(id) => match engine.set_tags(id, tags.clone()).await {
                 Ok(changed) => ok_json(serde_json::json!({ "tags": tags, "changed": changed })),
                 Err(e) => err_resp(e.to_string()),
             },
-            Err(e) => err_resp(e.to_string()),
+            Err(e) => err_resp(e),
         },
         IpcRequest::ActiveOtps => {
             let eng = engine.clone();
@@ -1068,11 +1380,19 @@ async fn dispatch_ipc(
             },
             Err(e) => err_resp(e.to_string()),
         },
-        IpcRequest::ExportBackup { path, passphrase } => {
+        IpcRequest::ExportBackup {
+            path,
+            passphrase,
+            force,
+        } => {
             let eng = engine.clone();
             match tokio::task::spawn_blocking(move || {
+                // Refuse before the slow key derivation.
+                if !force && std::fs::symlink_metadata(&path).is_ok() {
+                    return Err(already_exists(&path));
+                }
                 let bytes = eng.export_backup(&passphrase).map_err(|e| e.to_string())?;
-                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                write_new_file(&path, &bytes, force)?;
                 Ok::<_, String>(serde_json::json!({ "path": path, "bytes": bytes.len() }))
             })
             .await
@@ -1099,21 +1419,15 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::SendFiles { peer, paths, note } => {
-            let target_id = DeviceId::from_hex(peer.trim()).ok().or_else(|| {
-                let want = peer.trim().to_ascii_lowercase();
-                engine
-                    .active_members()
-                    .into_iter()
-                    .find(|m| {
-                        m.device_id != engine.device_id()
-                            && (m.device_name.to_ascii_lowercase() == want
-                                || m.device_name.to_ascii_lowercase().contains(&want)
-                                || m.device_id.to_hex().starts_with(&want))
-                    })
-                    .map(|m| m.device_id)
-            });
-            let Some(peer_id) = target_id else {
-                return err_resp(format!("no circle peer matching '{peer}'"));
+            let peers: Vec<(DeviceId, String)> = engine
+                .active_members()
+                .into_iter()
+                .filter(|m| m.device_id != engine.device_id())
+                .map(|m| (m.device_id, m.device_name))
+                .collect();
+            let peer_id = match resolve_peer(&peers, &peer) {
+                Ok(id) => id,
+                Err(error) => return err_resp(error),
             };
             if let Err(error) = engine.ensure_connected(peer_id).await {
                 return err_resp(error.to_string());
@@ -1623,6 +1937,24 @@ fn write_endpoint_file(path: &Path, file: &CliEndpointFile) -> io::Result<()> {
     Ok(())
 }
 
+/// Restricts a secret file to the current user. Unix callers create it with mode `0600`;
+/// on Windows this replaces the inherited access list.
+pub fn restrict_file_to_owner(path: &Path) {
+    #[cfg(windows)]
+    if let Err(err) = restrict_file_to_current_user(path) {
+        warn!("could not tighten Windows ACL on {}: {err}", path.display());
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// An owner holds `instance.lock` for as long as it serves. A free lock beside an endpoint
+/// file means the owner is gone, and its port may now belong to another program.
+fn endpoint_is_stale(data_dir: &Path) -> bool {
+    data_dir.join("instance.lock").is_file()
+        && unisync_presence::read_live_owner(data_dir).is_none()
+}
+
 /// Returns `true` when `cli-endpoint.json` exists for `data_dir` (without printing diagnostics).
 pub fn has_owner_endpoint(data_dir: &Path) -> bool {
     endpoint_file_path(data_dir).is_file()
@@ -1878,6 +2210,13 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
         // under instance.lock, just as for a missing or unreachable endpoint.
         3
     })?;
+    if endpoint_is_stale(data_dir) {
+        eprintln!(
+            "UniSync is not running (leftover {}). Start the desktop app or `unisync daemon`.",
+            ep_path.display()
+        );
+        return Err(3);
+    }
     let mut stream =
         match tokio::time::timeout(IPC_CLIENT_CONNECT_TIMEOUT, TcpStream::connect(&ep.addr)).await {
             Ok(Ok(stream)) => stream,
@@ -1953,6 +2292,127 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use unisync_core::EngineConfig;
     use unisync_protocol::PlatformKind;
+
+    #[tokio::test]
+    async fn pulling_a_stored_blob_without_force_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            EngineConfig::default_for(dir.path().into(), "Pull".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.expect("ipc");
+        let text = "large clip ".repeat(20_000);
+        let item = engine
+            .capture_local_text(text.clone(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+
+        let out = tempfile::tempdir().unwrap();
+        let existing = out.path().join("existing.txt");
+        std::fs::write(&existing, "mine").unwrap();
+        let pull = |out_path: PathBuf| IpcRequest::PullBlob {
+            item_id: item.id.to_string(),
+            out_path,
+            force: false,
+        };
+        for response in [
+            transact(dir.path(), pull(existing.clone())).await.unwrap(),
+            transact_without_overwrite(dir.path(), pull(existing.clone()))
+                .await
+                .unwrap(),
+        ] {
+            assert!(!response.ok, "{response:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "mine");
+
+        let fresh = out.path().join("fresh.txt");
+        let saved = transact_without_overwrite(dir.path(), pull(fresh.clone()))
+            .await
+            .unwrap();
+        assert!(saved.ok, "{saved:?}");
+        assert_eq!(saved.data["saved_to"].as_str(), fresh.to_str());
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), text);
+        // Only the two files remain: the temporary folder is gone.
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_private_save_of_a_shared_code_leaves_the_shared_item_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            EngineConfig::default_for(dir.path().into(), "Code".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+        let before = engine.storage().get_item(shared.id).unwrap().unwrap();
+
+        let saved = add_clipboard_text(&engine, "482910".into(), vec!["mine".into()], false)
+            .await
+            .unwrap();
+        let id = Uuid::parse_str(saved["id"].as_str().unwrap()).unwrap();
+        assert_ne!(id, shared.id);
+        assert_eq!(engine.storage().get_item(id).unwrap().unwrap().tags, ["mine"]);
+        assert_eq!(engine.storage().get_item(shared.id).unwrap().unwrap(), before);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_pulled_folder_can_be_pulled_again_after_the_source_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            EngineConfig::default_for(dir.path().into(), "Folder".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        // Files are referenced where they are, not copied into the blob store.
+        cfg.local_ref_threshold_bytes = 32;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.expect("ipc");
+        let source = tempfile::tempdir().unwrap();
+        let album = source.path().join("album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.txt"), "first file ".repeat(20)).unwrap();
+        std::fs::write(album.join("b.txt"), "second file ".repeat(20)).unwrap();
+        let item = engine
+            .capture_local_files(vec![album], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+
+        let out = tempfile::tempdir().unwrap();
+        let pull = |name: &str| IpcRequest::PullBlob {
+            item_id: item.id.to_string(),
+            out_path: out.path().join(name),
+            force: false,
+        };
+        let first = transact_without_overwrite(dir.path(), pull("first"))
+            .await
+            .unwrap();
+        assert!(first.ok, "{first:?}");
+        drop(source);
+        let second = transact_without_overwrite(dir.path(), pull("second"))
+            .await
+            .unwrap();
+        assert!(second.ok, "{second:?}");
+        let folder = PathBuf::from(second.data["paths"][0].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("b.txt")).unwrap(),
+            "second file ".repeat(20)
+        );
+        // No temporary folder is left behind.
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+        engine.shutdown();
+    }
 
     #[tokio::test]
     async fn desktop_owner_serves_cli_commands_and_enforces_ipc_hardening() {
@@ -2828,6 +3288,7 @@ mod tests {
                 IpcRequest::ExportBackup {
                     path: backup_path,
                     passphrase: "concurrent-test-passphrase".into(),
+                    force: false,
                 },
             )
             .await
@@ -3375,5 +3836,42 @@ mod tests {
         drop(monitor);
         sender.shutdown();
         receiver.shutdown();
+    }
+
+    #[test]
+    fn send_refuses_an_ambiguous_device_name() {
+        let peers = vec![
+            (DeviceId([0xab; 16]), "Work-PC".to_string()),
+            (DeviceId([0xcd; 16]), "PC".to_string()),
+            (DeviceId([0xef; 16]), "Work Phone".to_string()),
+        ];
+        // An exact name wins over a longer name that contains it.
+        assert_eq!(resolve_peer(&peers, "pc").unwrap(), peers[1].0);
+        assert_eq!(resolve_peer(&peers, "work-pc").unwrap(), peers[0].0);
+        assert_eq!(resolve_peer(&peers, "phone").unwrap(), peers[2].0);
+        assert_eq!(resolve_peer(&peers, "efef").unwrap(), peers[2].0);
+        let ambiguous = resolve_peer(&peers, "work").unwrap_err();
+        assert!(ambiguous.contains("Work-PC") && ambiguous.contains("Work Phone"));
+        assert!(resolve_peer(&peers, " ").is_err());
+        assert!(resolve_peer(&peers, "tablet").is_err());
+        let twins = vec![
+            (DeviceId([1; 16]), "Laptop".to_string()),
+            (DeviceId([2; 16]), "laptop".to_string()),
+        ];
+        assert!(resolve_peer(&twins, "laptop").is_err());
+    }
+
+    #[test]
+    fn saving_never_replaces_a_file_unless_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bin");
+        write_new_file(&path, b"first", false).unwrap();
+        assert!(write_new_file(&path, b"second", false)
+            .unwrap_err()
+            .contains("--force"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        write_new_file(&path, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert!(is_occupied(dir.path()));
     }
 }

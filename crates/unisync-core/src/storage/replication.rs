@@ -622,6 +622,26 @@ impl Storage {
         .transpose()
     }
 
+    /// Saves a capture that stays on this device.
+    pub fn insert_private_paste(
+        &self,
+        record: &PasteRecord,
+    ) -> Result<super::InsertOutcome, StorageError> {
+        // A window of zero switches the one-time-code merge off, which could otherwise
+        // fold this save into an item that other devices can see.
+        self.insert_paste_inner(
+            record,
+            &[],
+            &Default::default(),
+            true,
+            SharingScope::Local,
+            &[],
+            None,
+            0,
+            None,
+        )
+    }
+
     pub(crate) fn item_replication_scope(
         &self,
         item_id: Uuid,

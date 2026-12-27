@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "shelf-popover",
+  "description": "Permissions for the shelf-popover window",
+  "windows": [
+    "shelf-popover"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-shelf-popover-commands"
+  ]
+}

@@ -104,11 +104,12 @@ impl HistoryDirectionFilter {
         }
     }
 
-    fn matches(self, dir: TeamDispatchDirection) -> bool {
+    /// The single direction to keep, or `None` for both.
+    fn only(self) -> Option<TeamDispatchDirection> {
         match self {
-            Self::Outgoing => dir == TeamDispatchDirection::Outgoing,
-            Self::Incoming => dir == TeamDispatchDirection::Incoming,
-            Self::All => true,
+            Self::Outgoing => Some(TeamDispatchDirection::Outgoing),
+            Self::Incoming => Some(TeamDispatchDirection::Incoming),
+            Self::All => None,
         }
     }
 }
@@ -936,9 +937,9 @@ async fn execute_screened_dispatch(
                 }
             } else {
                 kept_items.push(item_id);
+                // Only an override of a blocked clip shortens the expiry.
                 if is_overridden {
                     kept_overrides.push(item_id);
-                    any_overridden = true;
                 }
             }
         }
@@ -1104,18 +1105,13 @@ async fn handle_receipts(
                 Some(tid) => vec![tid],
                 None => circle_names.keys().copied().collect(),
             };
-            let per_circle_cap = (limit.saturating_mul(8)).clamp(50, 500) as u32;
             let mut rows = Vec::new();
             for tid in circle_ids {
                 let circle_rows = eng
                     .storage()
-                    .list_recent_team_dispatches(tid, per_circle_cap)
+                    .list_recent_outgoing_dispatch_batches(tid, limit as u32)
                     .map_err(|e| e.to_string())?;
-                rows.extend(
-                    circle_rows
-                        .into_iter()
-                        .filter(|r| r.direction == TeamDispatchDirection::Outgoing),
-                );
+                rows.extend(circle_rows);
             }
             rows
         };
@@ -1231,23 +1227,13 @@ async fn handle_history(
             None => circle_names.keys().copied().collect(),
         };
 
-        let fetch_limit = if direction == HistoryDirectionFilter::All {
-            limit
-        } else {
-            limit.saturating_mul(2).min(500)
-        };
-
         let mut rows: Vec<TeamDispatchRow> = Vec::new();
         for tid in target_circles {
             let circle_rows = eng
                 .storage()
-                .list_recent_team_dispatches(tid, fetch_limit)
+                .list_recent_team_dispatches_in(tid, direction.only(), limit)
                 .map_err(|e| e.to_string())?;
-            rows.extend(
-                circle_rows
-                    .into_iter()
-                    .filter(|r| direction.matches(r.direction)),
-            );
+            rows.extend(circle_rows);
         }
 
         rows.sort_by(|a, b| {
