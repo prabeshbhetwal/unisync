@@ -8,7 +8,7 @@ repository.workspace = true
 [dependencies]
 tokio.workspace = true
 unisync-core = { path = "../unisync-core" }
+unisync-protocol.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-unisync-protocol.workspace = true

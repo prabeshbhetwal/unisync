@@ -34,7 +34,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tracing::warn;
 use unisync_core::{
-    RemoteHostChange, RemoteHostControlDelegate, RemoteHostError, RemoteHostSettings,
+    RemoteHostActivity, RemoteHostChange, RemoteHostControlDelegate, RemoteHostError, RemoteHostSettings,
 };
 use unisync_protocol::{
     LocalOnlyCapability, LocalOnlyStatus, RemoteDisplaySession, RemoteHostPlatform,
@@ -675,6 +675,7 @@ pub(crate) trait RemoteHostBackend: Send + Sync {
     fn mcp_running(&self) -> bool;
     fn script_plugin_approved(&self) -> Option<bool>;
     fn emit_settings_changed(&self, change: &'static str);
+    fn emit_remote_activity(&self, _activity: &RemoteHostActivity) {}
 }
 
 /// Live Tauri desktop host backend holding ONLY non-engine handles.
@@ -783,9 +784,19 @@ impl RemoteHostBackend for TauriRemoteHostBackend {
             EVENT_REMOTE_SETTINGS_CHANGED,
             RemoteSettingsChangedEventDto {
                 change: change.to_string(),
+                controller_name: None,
             },
         );
         let _ = self.app.emit(EVENT_CHANGED, ());
+    }
+
+    fn emit_remote_activity(&self, activity: &RemoteHostActivity) {
+        if !self.shutting_down.load(Ordering::Acquire) {
+            let _ = self.app.emit(EVENT_REMOTE_SETTINGS_CHANGED, RemoteSettingsChangedEventDto {
+                change: activity.setting.clone(),
+                controller_name: Some(activity.controller_name.clone()),
+            });
+        }
     }
 }
 
@@ -1025,6 +1036,10 @@ impl<B: RemoteHostBackend> DesktopRemoteHostAdapter<B> {
 }
 
 impl<B: RemoteHostBackend> RemoteHostControlDelegate for DesktopRemoteHostAdapter<B> {
+    fn remote_change_recorded(&self, activity: &RemoteHostActivity) {
+        self.backend.emit_remote_activity(activity);
+    }
+
     fn settings(&self) -> RemoteHostSettings {
         if self.is_shutting_down() {
             return RemoteHostSettings::default();
@@ -2475,7 +2490,7 @@ mod tests {
         };
         write_desktop_prefs_to_dir(dir.path(), &initial).unwrap();
         // Fail the next atomic write without disturbing the committed file.
-        std::fs::create_dir(dir.path().join("desktop_prefs.json.tmp")).unwrap();
+        std::fs::create_dir(dir.path().join("desktop_prefs.json.bak")).unwrap();
         let prefs = Arc::new(RwLock::new(initial));
         let writer = Arc::new(Mutex::new(()));
         let stop = Arc::new(AtomicBool::new(false));

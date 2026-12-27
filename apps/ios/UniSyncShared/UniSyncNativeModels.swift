@@ -158,8 +158,11 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     let request_id: String
     let device_name: String
     let platform: String
+    /// Six digits to compare on both screens. Empty when a PIN or QR code was used.
     let verification_code: String
     let incoming: Bool
+    /// This device approved and the other one has not answered yet.
+    let approved: Bool?
     var id: String { request_id }
 }
 

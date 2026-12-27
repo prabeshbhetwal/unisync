@@ -220,6 +220,9 @@ fn run_wl_copy_command(
 }
 
 fn handle_wl_output(output: BoundedOutput) -> Result<Option<Vec<u8>>, LinuxPlatformError> {
+    if output.stdout.len() > MAX_WL_READ_BYTES {
+        return Ok(None);
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return match classify_backend_stderr(&stderr) {
@@ -232,7 +235,7 @@ fn handle_wl_output(output: BoundedOutput) -> Result<Option<Vec<u8>>, LinuxPlatf
             BackendFailureKind::EmptyOrUnsupportedType => Ok(None),
         };
     }
-    if output.stdout.is_empty() || output.stdout.len() > MAX_WL_READ_BYTES {
+    if output.stdout.is_empty() {
         Ok(None)
     } else {
         Ok(Some(output.stdout))
@@ -243,6 +246,11 @@ fn wl_list_types() -> Result<Option<Vec<String>>, LinuxPlatformError> {
     let mut cmd = Command::new("wl-paste");
     cmd.arg("--list-types");
     let output = run_wl_read_command(cmd, WL_SUBPROCESS_TIMEOUT)?;
+    if output.stdout.len() > MAX_WL_READ_BYTES {
+        return Err(LinuxPlatformError::InvalidPayload(
+            "Wayland format list exceeded the read limit".into(),
+        ));
+    }
     let Some(bytes) = handle_wl_output(output)? else {
         return Ok(None);
     };
@@ -317,7 +325,9 @@ pub struct WaylandChangeWatcher {
 
 impl WaylandChangeWatcher {
     pub fn try_start() -> Result<Self, WaylandWatchExitKind> {
-        let mut child = Command::new("wl-paste")
+        let mut command = Command::new("wl-paste");
+        bind_to_owner_thread(&mut command);
+        let mut child = command
             .args(["--watch", "printf", "1\n"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -399,7 +409,7 @@ impl WaylandChangeWatcher {
     }
 
     pub fn mark_pending(&mut self) {
-        self.changed.store(true, Ordering::Release);
+        self.initial_pending = true;
     }
 
     /// Returns `true` once `wl-paste --watch` has either delivered a real stdout change event
@@ -421,9 +431,8 @@ impl WaylandChangeWatcher {
         classify_wayland_watch_stderr(&stderr)
     }
 
-    /// Returns `Ok(true)` if `wl-paste --watch` reported a clipboard change, `Ok(false)` if idle,
-    /// or `Err(WaylandWatchExitKind)` if the watcher exited.
-    pub fn poll_changed(&mut self) -> Result<bool, WaylandWatchExitKind> {
+    /// Returns whether a read is needed and whether the watcher reported a real change.
+    pub fn poll_changed(&mut self) -> Result<(bool, bool), WaylandWatchExitKind> {
         if !self.alive.load(Ordering::Acquire) || matches!(self.child.try_wait(), Ok(Some(_))) {
             let wait_deadline = Instant::now() + Duration::from_millis(100);
             while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < wait_deadline {
@@ -438,11 +447,12 @@ impl WaylandChangeWatcher {
             }
             return Err(self.classify_exit());
         }
-        if self.initial_pending {
-            self.initial_pending = false;
-            return Ok(true);
-        }
-        Ok(self.changed.swap(false, Ordering::AcqRel))
+        let changed = self.changed.swap(false, Ordering::AcqRel);
+        Ok((std::mem::take(&mut self.initial_pending) || changed, changed))
+    }
+
+    pub(super) fn has_pending_change(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
     }
 }
 
@@ -464,7 +474,9 @@ impl Drop for WaylandChangeWatcher {
 pub fn read_wayland_snapshot(
     policy: &PrivacyPolicyConfig,
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
-    if !policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty() {
+    if (!policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty())
+        && !crate::wayland_capture_unknown_source()
+    {
         return Err(LinuxPlatformError::AttributionUnavailable);
     }
 
@@ -478,11 +490,12 @@ pub fn read_wayland_snapshot(
         ..Default::default()
     };
 
-    if matches!(
-        evaluate_capture_policy(&probe, policy),
-        CaptureDecision::Ignore { .. }
-    ) {
-        return Ok(None);
+    if let CaptureDecision::Ignore { reason } = evaluate_capture_policy(&probe, policy) {
+        return if reason == "self_origin_marker" {
+            Ok(None)
+        } else {
+            Err(LinuxPlatformError::ProtectedSelection)
+        };
     }
 
     // 1. Check File MIME targets first
@@ -707,8 +720,23 @@ fn check_otp_provider(child: &mut Child, stderr: &UnixStream) -> Result<(), Linu
 
 impl OtpProvider {
     pub(super) fn start(code: &str) -> Result<Self, LinuxPlatformError> {
+        static SUPPORTS_SENSITIVE: OnceLock<bool> = OnceLock::new();
+        let supports_sensitive = SUPPORTS_SENSITIVE.get_or_init(|| {
+            let mut help = Command::new("wl-copy");
+            help.arg("--help");
+            run_wl_read_command(help, WL_SUBPROCESS_TIMEOUT)
+                .is_ok_and(|output| {
+                    [&output.stdout, &output.stderr].iter().any(|bytes| {
+                        bytes.windows(b"--sensitive".len()).any(|word| word == b"--sensitive")
+                    })
+                })
+        });
+        let mut copy = Command::new("wl-copy");
+        if *supports_sensitive {
+            copy.arg("--sensitive");
+        }
         Self::start_with(
-            Command::new("wl-copy"),
+            copy,
             Command::new("wl-paste"),
             code,
             WL_SUBPROCESS_TIMEOUT,
@@ -830,6 +858,40 @@ impl OtpProvider {
         self.worker.join().map_err(|_| {
             LinuxPlatformError::BackendUnavailable("wl-copy owner thread failed".into())
         })?
+    }
+}
+
+pub(super) fn write_wayland_formats(formats: Vec<(&str, Vec<u8>)>) -> Result<(), LinuxPlatformError> {
+    use wl_clipboard_rs::copy::{Error, MimeSource, MimeType, Options, Source};
+
+    if formats.is_empty() {
+        return Err(LinuxPlatformError::InvalidPayload("no writable clipboard formats".into()));
+    }
+    // With no X11 fallback, keep the existing single-format option on compositors
+    // where wl-copy can use a focused surface but data-control is unavailable.
+    let legacy = if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
+        formats.first().cloned()
+    } else {
+        None
+    };
+    let mut sources: Vec<_> = formats
+        .into_iter()
+        .map(|(mime, bytes)| MimeSource {
+            mime_type: MimeType::Specific(mime.to_owned()),
+            source: Source::Bytes(bytes.into_boxed_slice()),
+        })
+        .collect();
+    sources.push(MimeSource {
+        mime_type: MimeType::Specific(unisync_core::ORIGIN_MARKER_MIME.to_owned()),
+        source: Source::Bytes(Box::from(&b"unisync"[..])),
+    });
+    match Options::new().copy_multi(sources) {
+        Ok(()) => Ok(()),
+        Err(error @ Error::MissingProtocol { .. }) => match legacy {
+            Some((mime, bytes)) => write_wayland_mime(mime, &bytes),
+            None => Err(LinuxPlatformError::CompositorUnsupported(error.to_string())),
+        },
+        Err(error) => Err(LinuxPlatformError::BackendUnavailable(error.to_string())),
     }
 }
 

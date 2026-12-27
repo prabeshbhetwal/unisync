@@ -114,6 +114,8 @@ private enum MailVault {
 private struct MailState: Sendable {
     let device: String
     let running: Bool
+    let connecting: Bool
+    let lastError: String?
     let otpEnabled: Bool
     let pause: String?
 
@@ -125,6 +127,8 @@ private struct MailState: Sendable {
         }
         self.device = device
         self.running = running
+        connecting = data["connecting"] as? Bool ?? false
+        lastError = data["last_error"] as? String
         self.otpEnabled = enabled
         if workOnly {
             pause = "Email codes are unavailable on Work-only devices."
@@ -235,7 +239,8 @@ enum MailCodes {
             let started = try await MobileWorkspace.request("mail.start", account.request(enabled: true))
             let active = try MailState(started)
             if let pause = active.pause { return pause }
-            guard active.running else { return "Account saved. Turn on OTP Sync to start checking mail." }
+            if let error = active.lastError { throw MailProblem(error) }
+            guard active.running else { return "Account saved. Checking the mail connection." }
             return "Email codes enabled · \(mode)"
         }
     }
@@ -296,6 +301,8 @@ struct MailCodesView: View {
         if pause != nil { return "Paused" }
         guard let status else { return pending == .load ? "Checking" : "Unavailable" }
         if status.state.running { return "On" }
+        if status.state.connecting { return "Connecting" }
+        if status.state.lastError != nil { return "Needs attention" }
         return status.saved == nil ? "Off" : "Paused"
     }
 
@@ -313,6 +320,9 @@ struct MailCodesView: View {
                 Text("UniSync scans unread messages on this device without marking them as read. Codes sync to Personal Space only. Checks pause in Work Safe and on Work-only devices.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                if let error = status?.state.lastError {
+                    Text(error).font(.subheadline)
+                }
             } footer: {
                 Text("iOS can suspend mail checks in the background. Open UniSync to resume checking.")
             }
@@ -373,6 +383,18 @@ struct MailCodesView: View {
         .task(id: Access(active: canLoad, workSafe: workSafe)) {
             reset()
             if canLoad { perform(.load) }
+        }
+        .task(id: canLoad && pause == nil && status?.saved != nil) {
+            guard canLoad, pause == nil, status?.saved != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                if let data = try? await MobileWorkspace.request("mail.state"),
+                   let state = try? MailState(data), !Task.isCancelled,
+                   let current = status, current.state.device == state.device {
+                    status = MailStatus(saved: current.saved, state: state)
+                }
+            }
         }
         .onChange(of: active && scenePhase != .background) { _, visible in
             if !visible {

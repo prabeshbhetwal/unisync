@@ -277,6 +277,9 @@ pub fn simulate_paste_cmd_v() -> Result<(), PlatformError> {
     match status {
         0 => Ok(()),
         1 => Err(PlatformError::AccessibilityNotTrusted),
+        2 => Err(PlatformError::InputSynthesis(
+            "The paste target did not regain focus. The item is on the clipboard.".into(),
+        )),
         other => Err(PlatformError::InputSynthesis(format!(
             "CGEvent Cmd+V synthesis failed (status {other})"
         ))),

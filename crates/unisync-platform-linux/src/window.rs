@@ -241,13 +241,9 @@ pub fn detect_wayland_compositor() -> WaylandCompositor {
 ///
 /// Guarantees UI truthfulness:
 /// - X11 supports cursor positioning; auto-paste requires `xdotool` on `PATH`.
-/// - wlroots Wayland supports `zwlr_layer_shell_v1` centered/docked anchoring; auto-paste
-///   requires `wtype` on `PATH`.
-/// - KDE Plasma KWin supports `zwlr_layer_shell_v1` but blocks `wtype` -> copy-only (`↵ Copy`).
-/// - GNOME Mutter forbids client positioning, layer-shell, and `wtype` -> centered fallback +
-///   copy-only (`↵ Copy`).
-/// - COSMIC supports layer-shell anchoring but restricts synthetic keystroke injection -> copy-only.
-/// - Unknown Wayland compositors default conservatively to centered fallback + copy-only.
+/// - Wayland opens centered top-level overlays. wlroots Wayland can auto-paste with
+///   `wtype` on `PATH`.
+/// - KDE Plasma, GNOME, COSMIC and unknown Wayland compositors use copy-only overlays.
 pub fn resolve_overlay_capabilities_with(
     display_backend: DisplayBackend,
     wayland_compositor: Option<WaylandCompositor>,
@@ -309,11 +305,11 @@ pub fn resolve_overlay_capabilities_with(
                         display_backend: DisplayBackend::Wayland,
                         wayland_compositor: Some(compositor.clone()),
                         supports_cursor_positioning: false,
-                        supports_layer_shell: true,
-                        anchor_strategy: LinuxOverlayAnchorStrategy::LayerShellCentered,
+                        supports_layer_shell: false,
+                        anchor_strategy: LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
                         auto_paste,
                         fallback_note: Some(format!(
-                            "Wayland ({name}) positions overlays via layer-shell rather than global cursor coordinates."
+                            "Wayland ({name}) opens overlays centered on the active output."
                         )),
                     }
                 }
@@ -321,8 +317,8 @@ pub fn resolve_overlay_capabilities_with(
                     display_backend: DisplayBackend::Wayland,
                     wayland_compositor: Some(compositor),
                     supports_cursor_positioning: false,
-                    supports_layer_shell: true,
-                    anchor_strategy: LinuxOverlayAnchorStrategy::LayerShellCentered,
+                    supports_layer_shell: false,
+                    anchor_strategy: LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
                     auto_paste: LinuxAutoPasteCapability {
                         can_auto_paste: false,
                         backend: LinuxAutoPasteBackend::Unavailable,
@@ -332,7 +328,7 @@ pub fn resolve_overlay_capabilities_with(
                         ),
                     },
                     fallback_note: Some(
-                        "KDE Plasma Wayland positions overlays via layer-shell centered on the active output.".into(),
+                        "KDE Plasma Wayland opens overlays centered on the active output.".into(),
                     ),
                 },
                 WaylandCompositor::GnomeMutter => LinuxOverlayCapabilities {
@@ -357,8 +353,8 @@ pub fn resolve_overlay_capabilities_with(
                     display_backend: DisplayBackend::Wayland,
                     wayland_compositor: Some(compositor),
                     supports_cursor_positioning: false,
-                    supports_layer_shell: true,
-                    anchor_strategy: LinuxOverlayAnchorStrategy::LayerShellCentered,
+                    supports_layer_shell: false,
+                    anchor_strategy: LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
                     auto_paste: LinuxAutoPasteCapability {
                         can_auto_paste: false,
                         backend: LinuxAutoPasteBackend::Unavailable,
@@ -368,7 +364,7 @@ pub fn resolve_overlay_capabilities_with(
                         ),
                     },
                     fallback_note: Some(
-                        "COSMIC Wayland positions overlays via layer-shell centered on the active output.".into(),
+                        "COSMIC Wayland opens overlays centered on the active output.".into(),
                     ),
                 },
                 WaylandCompositor::Unknown { .. } => LinuxOverlayCapabilities {
@@ -1199,10 +1195,10 @@ mod tests {
             true,
         );
         assert!(!hypr_ok.supports_cursor_positioning);
-        assert!(hypr_ok.supports_layer_shell);
+        assert!(!hypr_ok.supports_layer_shell);
         assert_eq!(
             hypr_ok.anchor_strategy,
-            LinuxOverlayAnchorStrategy::LayerShellCentered
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback
         );
         assert!(hypr_ok.auto_paste.can_auto_paste);
         assert_eq!(hypr_ok.auto_paste.backend, LinuxAutoPasteBackend::Wtype);
@@ -1218,7 +1214,7 @@ mod tests {
             true,
             false,
         );
-        assert!(sway_no_wtype.supports_layer_shell);
+        assert!(!sway_no_wtype.supports_layer_shell);
         assert!(!sway_no_wtype.auto_paste.can_auto_paste);
         assert_eq!(
             sway_no_wtype.auto_paste.backend,
@@ -1240,10 +1236,10 @@ mod tests {
             true,
         );
         assert!(!kde.supports_cursor_positioning);
-        assert!(kde.supports_layer_shell);
+        assert!(!kde.supports_layer_shell);
         assert_eq!(
             kde.anchor_strategy,
-            LinuxOverlayAnchorStrategy::LayerShellCentered
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback
         );
         assert!(!kde.auto_paste.can_auto_paste);
         assert_eq!(kde.auto_paste.backend, LinuxAutoPasteBackend::Unavailable);
@@ -1280,10 +1276,10 @@ mod tests {
             true,
         );
         assert!(!cosmic.supports_cursor_positioning);
-        assert!(cosmic.supports_layer_shell);
+        assert!(!cosmic.supports_layer_shell);
         assert_eq!(
             cosmic.anchor_strategy,
-            LinuxOverlayAnchorStrategy::LayerShellCentered
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback
         );
         assert!(!cosmic.auto_paste.can_auto_paste);
         assert_eq!(cosmic.auto_paste.footer_label, "↵ Copy");

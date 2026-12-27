@@ -78,6 +78,7 @@ struct MobileRuntime {
     engine: Arc<UniSyncEngine>,
     callbacks: Arc<Mutex<EventCallbacks>>,
     callback_worker: CallbackWorker,
+    data_dir: PathBuf,
     ios_clipboard_imports: Option<PathBuf>,
     #[cfg(any(target_os = "android", test))]
     clipboard_imports: Option<PathBuf>,
@@ -148,32 +149,84 @@ fn secure_erase_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Performs a one-time, verified migration from a legacy plaintext `<data_dir>/identity.vault`
-/// into `vault`, scrubbing the legacy plaintext file only after `vault.load_secrets()` confirms
-/// persistence.
-fn migrate_legacy_identity_vault(
-    legacy_path: &Path,
-    vault: &dyn SecretVault,
-) -> Result<bool, CryptoError> {
-    if !legacy_path.is_file() {
-        return Ok(false);
+fn same_secrets(a: &StoredSecrets, b: &StoredSecrets) -> bool {
+    a.ed25519_secret == b.ed25519_secret
+        && a.x25519_secret == b.x25519_secret
+        && a.db_master_key == b.db_master_key
+        && a.blob_master_key == b.blob_master_key
+}
+
+/// Erases a leftover identity file only when it holds exactly the identity already in the
+/// platform vault. A different or unreadable file is kept: it may be the only key to the data.
+fn erase_matching_legacy_file(legacy_path: &Path, stored: &StoredSecrets) {
+    match PlatformSecretVault::new(legacy_path).load_secrets() {
+        Ok(Some(legacy)) if same_secrets(&legacy, stored) => secure_erase_file(legacy_path),
+        _ => tracing::warn!("identity.vault does not match the platform vault; keeping both"),
     }
-    if vault.load_secrets()?.is_some() {
-        secure_erase_file(legacy_path);
-        return Ok(false);
-    }
-    let legacy = PlatformSecretVault::new(legacy_path);
-    let Some(secrets) = legacy.load_secrets()? else {
-        return Ok(false);
+}
+
+/// True when there is no database yet, or `db_master_key` opens it.
+fn key_opens_database(data_dir: &Path, db_master_key: &[u8; 32]) -> bool {
+    let database = data_dir.join("unisync.db");
+    !database.is_file() || unisync_core::Storage::open(&database, db_master_key).is_ok()
+}
+
+/// A mobile profile whose identity lives in the platform vault must not start without it:
+/// generating a replacement identity would leave the existing database unreadable.
+fn platform_vault_required(data_dir: &Path) -> bool {
+    data_dir.join("identity.vault.sealed").is_file()
+        || (data_dir.join("unisync.db").is_file() && !data_dir.join("identity.vault").is_file())
+}
+
+/// Chooses the identity an existing profile opens with: `true` for the platform vault,
+/// `false` for `identity.vault`. A legacy identity moves into the vault only after it has
+/// opened the database, nothing is erased unless the vault holds the same identity, and a
+/// profile with no usable identity is an error rather than a reason to create a new one.
+fn select_identity(data_dir: &Path, vault: &dyn SecretVault) -> Result<bool, String> {
+    const MISMATCH: &str = "The saved identity does not open this clipboard history, so UniSync \
+                            did not start. Nothing was changed.";
+    let retry = |e: CryptoError| {
+        format!("Secure key storage could not be read ({e}). Unlock the device and try again.")
     };
-    vault.save_secrets(&secrets)?;
-    if vault.load_secrets()?.is_none() {
-        return Err(CryptoError::Vault(
-            "secret vault verification read returned empty after migration".into(),
-        ));
+    let legacy_path = data_dir.join("identity.vault");
+    let stored = vault.load_secrets().map_err(retry)?;
+    let legacy = if legacy_path.is_file() {
+        PlatformSecretVault::new(&legacy_path).load_secrets()
+    } else {
+        Ok(None)
+    };
+    if let Some(stored) = stored {
+        if !legacy_path.is_file() {
+            return Ok(true);
+        }
+        if key_opens_database(data_dir, &stored.db_master_key) {
+            erase_matching_legacy_file(&legacy_path, &stored);
+            return Ok(true);
+        }
+        return match legacy {
+            Ok(Some(legacy)) if key_opens_database(data_dir, &legacy.db_master_key) => {
+                tracing::warn!("using identity.vault: the platform vault holds another identity");
+                Ok(false)
+            }
+            _ => Err(MISMATCH.into()),
+        };
     }
-    secure_erase_file(legacy_path);
-    Ok(true)
+    match legacy.map_err(retry)? {
+        Some(legacy) => {
+            if !key_opens_database(data_dir, &legacy.db_master_key) {
+                return Err(MISMATCH.into());
+            }
+            vault.save_secrets(&legacy).map_err(retry)?;
+            match vault.load_secrets().map_err(retry)? {
+                Some(saved) if same_secrets(&saved, &legacy) => {}
+                _ => return Err(retry(CryptoError::Vault("the identity was not saved".into()))),
+            }
+            secure_erase_file(&legacy_path);
+            Ok(true)
+        }
+        None if data_dir.join("unisync.db").is_file() => Err(MISMATCH.into()),
+        None => Ok(true),
+    }
 }
 
 /// File-backed [`SecretVault`] whose payload is authenticated and encrypted by a platform
@@ -212,19 +265,28 @@ impl WrappedFileSecretVault {
 
 impl SecretVault for WrappedFileSecretVault {
     fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
+        let data_dir = self.legacy_path.parent().unwrap_or_else(|| Path::new("."));
         if self.sealed_path.is_file() {
             let secrets = self.read_sealed()?;
-            if self.legacy_path.is_file() {
-                secure_erase_file(&self.legacy_path);
+            if self.legacy_path.is_file() && key_opens_database(data_dir, &secrets.db_master_key) {
+                erase_matching_legacy_file(&self.legacy_path, &secrets);
             }
             return Ok(Some(secrets));
         }
         if self.legacy_path.is_file() {
             let legacy = PlatformSecretVault::new(&self.legacy_path);
-            if let Some(secrets) = legacy.load_secrets()? {
+            if let Some(secrets) = legacy
+                .load_secrets()?
+                .filter(|secrets| key_opens_database(data_dir, &secrets.db_master_key))
+            {
                 self.save_secrets(&secrets)?;
                 // Confirm the hardware-sealed file decrypts cleanly before erasing legacy plaintext.
                 let verified = self.read_sealed()?;
+                if !same_secrets(&verified, &secrets) {
+                    return Err(CryptoError::Vault(
+                        "the sealed identity differs from identity.vault; both are kept".into(),
+                    ));
+                }
                 secure_erase_file(&self.legacy_path);
                 return Ok(Some(verified));
             }
@@ -419,6 +481,14 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "url_title": rec.url_title,
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
+        "source_app_id": rec.source_app_id,
+        "color_info": rec.color_info,
+        "space_id": engine.get_item_space_info(rec.id).ok().map(|i| i.space_id.as_str()),
+        "file_entries": blob_ref.map(|b| b.file_manifest.iter().map(|e| serde_json::json!({
+            "relative_path": e.relative_path,
+            "size_bytes": e.size_bytes,
+            "is_dir": e.is_dir,
+        })).collect::<Vec<_>>()).unwrap_or_default(),
         "image_width": blob_ref.and_then(|b| b.image_width),
         "image_height": blob_ref.and_then(|b| b.image_height),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
@@ -844,6 +914,19 @@ pub mod core_bridge {
         }
         let mut guard = lock_slot();
         if let Some(mr) = guard.as_ref() {
+            let requested = Path::new(&data_dir);
+            let same_profile = match (
+                std::fs::canonicalize(requested),
+                std::fs::canonicalize(&mr.data_dir),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => requested == mr.data_dir,
+            };
+            if !same_profile {
+                return err_str(
+                    "UniSync is already running with a different data directory. Stop it first.",
+                );
+            }
             let mut cbs = mr.callbacks.lock().unwrap_or_else(|e| e.into_inner());
             if on_remote_paste.is_some() {
                 cbs.on_remote_paste = on_remote_paste;
@@ -877,7 +960,6 @@ pub mod core_bridge {
         };
         let ios_clipboard_imports =
             (platform == PlatformKind::Ios).then(|| data_dir.join("clipboard-imports"));
-        let legacy_vault_path = data_dir.join("identity.vault");
         let mut cfg = EngineConfig::default_for(data_dir, device_name, platform);
         workspace::controls::apply_persisted_config(&mut cfg);
         cfg.enable_clipboard_download_worker = !low_memory;
@@ -900,17 +982,32 @@ pub mod core_bridge {
             cfg.enable_iroh = false;
             cfg.url_previews_enabled = false;
         }
-        let registered_vault = REGISTERED_SECRET_VAULT
+        let mut registered_vault = REGISTERED_SECRET_VAULT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(ref vault) = registered_vault {
-            if let Err(err) = migrate_legacy_identity_vault(&legacy_vault_path, vault.as_ref()) {
-                tracing::warn!("legacy identity.vault migration skipped/failed: {err}");
+        if registered_vault.is_none()
+            && matches!(platform, PlatformKind::Android | PlatformKind::Ios)
+            && platform_vault_required(&cfg.data_dir)
+        {
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            return err_str(
+                "Secure key storage is unavailable, so UniSync did not start. Unlock the device and try again.",
+            );
+        }
+        if let Some(vault) = registered_vault.clone() {
+            match select_identity(&cfg.data_dir, vault.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => registered_vault = None,
+                Err(message) => {
+                    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                    return err_str(message);
+                }
             }
         }
         cfg.secret_vault = registered_vault;
 
+        let profile_dir = cfg.data_dir.clone();
         let engine = match rt.block_on(UniSyncEngine::start(cfg)) {
             Ok(e) => e,
             Err(e) => {
@@ -941,6 +1038,7 @@ pub mod core_bridge {
             engine,
             callbacks,
             callback_worker,
+            data_dir: profile_dir,
             ios_clipboard_imports,
             #[cfg(any(target_os = "android", test))]
             clipboard_imports,
@@ -1099,8 +1197,13 @@ pub mod core_bridge {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let custom_secrets = match custom_vault {
-                Some(vault) => vault.load_secrets()?,
-                None => None,
+                Some(vault)
+                    if select_identity(&shared, vault.as_ref())
+                        .map_err(unisync_core::EngineError::State)? =>
+                {
+                    vault.load_secrets()?
+                }
+                _ => None,
             };
             let identity = match custom_secrets {
                 Some(secrets) => unisync_core::DeviceIdentity::from_secrets(secrets),
@@ -1524,6 +1627,7 @@ pub mod core_bridge {
                 Err(error) => return err_str(error.to_string()),
             };
             let origin = Some(rec.origin_device_id);
+            let (mut too_large, mut not_downloaded) = (false, false);
             for rep in &mut rec.representations {
                 if !matches!(
                     rep.rep_type,
@@ -1539,10 +1643,12 @@ pub mod core_bridge {
                     continue;
                 };
                 if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+                    too_large = true;
                     continue;
                 }
-                if let Ok(bytes) = engine.load_representation_bytes(id, rep, origin).await {
-                    rep.inline_data = Some(bytes);
+                match engine.load_representation_bytes(id, rep, origin).await {
+                    Ok(bytes) => rep.inline_data = Some(bytes),
+                    Err(_) => not_downloaded = true,
                 }
             }
             let inline = |kind| {
@@ -1557,7 +1663,13 @@ pub mod core_bridge {
             let html = inline(PasteType::Html).and_then(|bytes| std::str::from_utf8(bytes).ok());
             let rtf = inline(PasteType::Rtf).map(|bytes| B64.encode(bytes));
             if plain.is_none() && html.is_none() && rtf.is_none() {
-                return err_str("item has no text representation");
+                return err_str(if too_large {
+                    "This clip is too large to copy as text. Save it as a file instead."
+                } else if not_downloaded {
+                    "This clip could not be downloaded. Check the source device and try again."
+                } else {
+                    "item has no text representation"
+                });
             }
             ok_str(serde_json::json!({ "text": plain, "html": html, "rtf_b64": rtf }))
         })
@@ -1727,7 +1839,7 @@ pub mod core_bridge {
         } else {
             (PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
         };
-        match engine.start_pairing_acceptor(mode, ttl) {
+        match engine.offer_pairing(mode, ttl) {
             Ok(o) => {
                 let profile = engine.local_profile();
                 let listen_addr = profile
@@ -1773,7 +1885,7 @@ pub mod core_bridge {
         let Some(address) = address else {
             return err_str("No pairing address is available. Check your network connection.");
         };
-        match engine.start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS) {
+        match engine.offer_pairing(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS) {
             Ok(offer) => ok_str(serde_json::json!({
                 "pin": offer.pin6,
                 "address": address,
@@ -1784,13 +1896,19 @@ pub mod core_bridge {
     }
 
     pub fn pair_with_pin_auto(target: String, pin: String) -> String {
+        join_with_pin(target, pin, unisync_core::JoinConsent::default())
+    }
+
+    pub fn join_with_pin(target: String, pin: String, consent: unisync_core::JoinConsent) -> String {
         let target = target.trim();
         if target.is_empty() || pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return err_str("Enter the invitation address and six-digit PIN.");
         }
         let target = target.to_owned();
         match on_runtime(move |engine| async move {
-            engine.pair_with_pin_auto(&target, &pin, None).await
+            engine
+                .join_with_pin(&target, &pin, None, consent)
+                .await
         }) {
             Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
@@ -1849,8 +1967,25 @@ pub mod core_bridge {
         }
     }
 
+    /// Names the device in a pairing link and says whether joining leaves the current Circle.
+    /// An empty `uri` stands for a PIN.
+    pub fn pairing_join_details(uri: String) -> String {
+        let uri = Some(uri.trim()).filter(|uri| !uri.is_empty());
+        match with_engine(|engine| engine.pairing_join_details(uri)) {
+            Ok(Ok(details)) => ok_str(details),
+            Ok(Err(error)) => err_str(error.to_string()),
+            Err(error) => err_str(error),
+        }
+    }
+
     pub fn pair_with_qr(uri: String) -> String {
-        match on_runtime(move |eng| async move { eng.pair_with_qr_uri(&uri).await }) {
+        join_with_qr(uri, unisync_core::JoinConsent::default())
+    }
+
+    pub fn join_with_qr(uri: String, consent: unisync_core::JoinConsent) -> String {
+        match on_runtime(move |eng| async move {
+            eng.join_with_qr_uri(uri.trim(), consent).await
+        }) {
             Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),
@@ -1997,24 +2132,15 @@ pub mod core_bridge {
     pub fn configure_relay(url: Option<String>, token: Option<String>) -> String {
         let url = url.filter(|s| !s.trim().is_empty());
         let token = token.filter(|s| !s.trim().is_empty());
+        let warning = url.as_deref().and_then(unisync_core::insecure_relay_reason);
         match with_engine(|engine| {
             engine.configure_relay(url, token);
-            ok_str(serde_json::json!({ "updated": true }))
+            // The apps also call this with their saved address, so it is applied either way.
+            ok_str(serde_json::json!({ "updated": true, "warning": warning }))
         }) {
             Ok(resp) => resp,
             Err(e) => err_str(e),
         }
-    }
-
-    pub fn is_file_item(item_id: &str) -> bool {
-        with_engine(|engine| {
-            Uuid::parse_str(item_id)
-                .ok()
-                .and_then(|id| engine.storage().get_item(id).ok().flatten())
-                .map(|r| !r.is_deleted && r.primary_type == PasteType::File)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
     }
 
     // -------------------------------------------------------------------------
@@ -2788,6 +2914,79 @@ pub unsafe extern "C" fn unisync_ffi_pair_with_qr(uri: *const c_char) -> *mut c_
     }))
 }
 
+/// Describes a pairing link before joining: `device_name` (null if it cannot be shown),
+/// `expired`, `leaves_circle`, `other_circle_members`, and `circle` to pass back when joining.
+/// Use an empty string for a PIN. Contacts no device.
+///
+/// # Safety
+/// `uri` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_pairing_join_details(uri: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(uri, "uri") {
+        Ok(u) => core_bridge::pairing_join_details(u),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Joins with an address/NodeId and PIN. `replace_circle` must be the user's own decision to
+/// leave a Circle that has other devices; without it such a join fails. `circle` is the value from
+/// `unisync_ffi_pairing_join_details` that the user saw. If the Circle has changed since, nothing
+/// is saved and the call fails. With null, the Circle at the start of the call is used.
+///
+/// # Safety
+/// `address` and `pin` must be valid NUL-terminated UTF-8 strings; `circle` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_join_with_pin(
+    address: *const c_char,
+    pin: *const c_char,
+    replace_circle: bool,
+    circle: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        let consent = match join_consent(replace_circle, circle) {
+            Ok(consent) => consent,
+            Err(e) => return err_str(e),
+        };
+        match (required_c_str(address, "address"), required_c_str(pin, "pin")) {
+            (Ok(address), Ok(pin)) => core_bridge::join_with_pin(address, pin, consent),
+            (Err(e), _) | (_, Err(e)) => err_str(e),
+        }
+    }))
+}
+
+/// Joins with a `unisync://pair/v1/...` link. See [`unisync_ffi_join_with_pin`].
+///
+/// # Safety
+/// `uri` must be a valid NUL-terminated UTF-8 string; `circle` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_join_with_qr(
+    uri: *const c_char,
+    replace_circle: bool,
+    circle: *const c_char,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        match (required_c_str(uri, "uri"), join_consent(replace_circle, circle)) {
+            (Ok(uri), Ok(consent)) => core_bridge::join_with_qr(uri, consent),
+            (Err(e), _) | (_, Err(e)) => err_str(e),
+        }
+    }))
+}
+
+unsafe fn join_consent(
+    replace_circle: bool,
+    circle: *const c_char,
+) -> Result<unisync_core::JoinConsent, String> {
+    let circle = if circle.is_null() {
+        None
+    } else {
+        Some(required_c_str(circle, "circle")?)
+    };
+    Ok(unisync_core::JoinConsent {
+        replace_circle,
+        circle,
+    })
+}
+
 /// Initiates a nearby LAN pairing request with `device_id`.
 ///
 /// # Safety
@@ -2802,7 +3001,7 @@ pub unsafe extern "C" fn unisync_ffi_request_nearby_pairing(
     }))
 }
 
-/// Approves or declines a pending nearby pairing prompt.
+/// Approves or declines the pending pairing prompt, on either device and for every pairing route.
 ///
 /// # Safety
 /// `request_id` must be a valid NUL-terminated UTF-8 UUID string.
@@ -3750,6 +3949,59 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativePairingJoinDetails(
+        mut env: JNIEnv,
+        _class: JClass,
+        uri: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let u = get_str(&mut env, uri);
+            core_bridge::pairing_join_details(u)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeJoinWithPin(
+        mut env: JNIEnv,
+        _class: JClass,
+        target: JString,
+        pin: JString,
+        replace_circle: jboolean,
+        circle: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let t = get_str(&mut env, target);
+            let p = get_str(&mut env, pin);
+            let consent = unisync_core::JoinConsent {
+                replace_circle: replace_circle != 0,
+                circle: Some(get_str(&mut env, circle)),
+            };
+            core_bridge::join_with_pin(t, p, consent)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeJoinWithQr(
+        mut env: JNIEnv,
+        _class: JClass,
+        uri: JString,
+        replace_circle: jboolean,
+        circle: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let u = get_str(&mut env, uri);
+            let consent = unisync_core::JoinConsent {
+                replace_circle: replace_circle != 0,
+                circle: Some(get_str(&mut env, circle)),
+            };
+            core_bridge::join_with_qr(u, consent)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeRequestNearbyPairing(
         mut env: JNIEnv,
         _class: JClass,
@@ -4335,6 +4587,14 @@ mod clipboard_tests {
         assert_eq!(again["already_running"], true);
         assert_eq!(again["device_id"], started["device_id"]);
 
+        // A start naming another profile is refused instead of answered by this one.
+        let other_c = CString::new("another-unisync-profile").unwrap();
+        let other: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_start_ios_with_options(other_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }))
+        .unwrap();
+        assert_eq!(other["ok"], false);
+
         // Capture text + test new C-ABI parity exports: edit_text, set_tags, set_ocr_text,
         // delete_item, restore_item, set_device_name, configure_relay, start_pairing(qr=true)
         let text_c = CString::new("Original FFI text").unwrap();
@@ -4450,6 +4710,7 @@ mod clipboard_tests {
             engine: ios.clone(),
             callbacks,
             callback_worker,
+            data_dir: ios_profile.clone(),
             ios_clipboard_imports: Some(imports.clone()),
             clipboard_imports: None,
         });
@@ -4479,8 +4740,28 @@ mod clipboard_tests {
         let peer_offer = peer.start_pairing_acceptor(PairingMode::Pin6, 30).unwrap();
         let pin = CString::new(peer_offer.pin6.unwrap()).unwrap();
         let address = CString::new(peer.local_quic_addr().to_string()).unwrap();
+        let no_link = CString::new("").unwrap();
+        let details = data(take(unsafe {
+            unisync_ffi_pairing_join_details(no_link.as_ptr())
+        }));
+        assert_eq!(details["leaves_circle"], false);
+        assert_eq!(details["device_name"], serde_json::Value::Null);
+        // A confirmation of a Circle this device is not in changes nothing.
+        let before = ios.circle_snapshot();
+        let other = CString::new("another circle").unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_join_with_pin(address.as_ptr(), pin.as_ptr(), true, other.as_ptr())
+        }))
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert!(refused["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Your Circle changed."));
+        assert_eq!(ios.circle_snapshot(), before);
+        let circle = CString::new(details["circle"].as_str().unwrap()).unwrap();
         let joined = data(take(unsafe {
-            unisync_ffi_join_ios_pin(address.as_ptr(), pin.as_ptr())
+            unisync_ffi_join_with_pin(address.as_ptr(), pin.as_ptr(), false, circle.as_ptr())
         }));
         assert_eq!(joined["peer_id"], peer.device_id().to_hex());
 
@@ -4652,6 +4933,7 @@ mod clipboard_tests {
             engine: engine.clone(),
             callbacks,
             callback_worker,
+            data_dir: dir.path().join("profile"),
             ios_clipboard_imports: None,
             clipboard_imports: Some(imports.clone()),
         });
@@ -4939,6 +5221,119 @@ mod clipboard_tests {
         raw[last] ^= 0xFF;
         std::fs::write(&sealed_path, &raw).unwrap();
         assert!(vault.load_secrets().is_err());
+    }
+
+    /// The upgrade cases from 0.12.x: a secure vault, a legacy file, both the same and both
+    /// different. Nothing is erased unless the kept identity opens the database.
+    #[test]
+    fn upgrading_keeps_the_identity_that_opens_the_database() {
+        struct PlainCipher;
+        impl VaultCipher for PlainCipher {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(plaintext.to_vec())
+            }
+            fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(ciphertext.to_vec())
+            }
+        }
+        fn identity() -> StoredSecrets {
+            let dir = tempfile::tempdir().unwrap();
+            PlatformSecretVault::new(dir.path().join("identity.vault"))
+                .load_or_create_identity()
+                .unwrap()
+                .secrets()
+                .clone()
+        }
+        // A profile whose database belongs to `owner`, with the given secure and legacy copies.
+        fn profile(
+            owner: &StoredSecrets,
+            sealed: Option<&StoredSecrets>,
+            legacy: Option<&StoredSecrets>,
+        ) -> (tempfile::TempDir, WrappedFileSecretVault) {
+            let dir = tempfile::tempdir().unwrap();
+            let legacy_path = dir.path().join("identity.vault");
+            let vault = WrappedFileSecretVault::new(
+                dir.path().join("identity.vault.sealed"),
+                legacy_path.clone(),
+                Arc::new(PlainCipher),
+            );
+            drop(
+                unisync_core::Storage::open(dir.path().join("unisync.db"), &owner.db_master_key)
+                    .unwrap(),
+            );
+            if let Some(secrets) = sealed {
+                vault.save_secrets(secrets).unwrap();
+            }
+            if let Some(secrets) = legacy {
+                PlatformSecretVault::new(&legacy_path)
+                    .save_secrets(secrets)
+                    .unwrap();
+            }
+            (dir, vault)
+        }
+        let (mine, other) = (identity(), identity());
+
+        let (_dir, vault) = profile(&mine, Some(&mine), None);
+        assert_eq!(select_identity(_dir.path(), &vault), Ok(true));
+
+        let (dir, vault) = profile(&mine, None, Some(&mine));
+        assert_eq!(select_identity(dir.path(), &vault), Ok(true));
+        assert!(!dir.path().join("identity.vault").is_file());
+        assert!(same_secrets(&vault.load_secrets().unwrap().unwrap(), &mine));
+
+        let (dir, vault) = profile(&mine, Some(&mine), Some(&mine));
+        assert_eq!(select_identity(dir.path(), &vault), Ok(true));
+        assert!(!dir.path().join("identity.vault").is_file());
+
+        let (dir, vault) = profile(&mine, Some(&other), Some(&mine));
+        assert_eq!(select_identity(dir.path(), &vault), Ok(false));
+        assert!(dir.path().join("identity.vault").is_file());
+        assert!(dir.path().join("identity.vault.sealed").is_file());
+
+        // A legacy file that does not open the database is neither migrated nor erased.
+        let (dir, vault) = profile(&mine, None, Some(&other));
+        assert!(select_identity(dir.path(), &vault).is_err());
+        assert!(dir.path().join("identity.vault").is_file());
+        assert!(!dir.path().join("identity.vault.sealed").is_file());
+
+        // No identity at all: an error, not a new identity beside the old history.
+        let (dir, vault) = profile(&mine, None, None);
+        assert!(select_identity(dir.path(), &vault).is_err());
+        assert!(!dir.path().join("identity.vault.sealed").is_file());
+        assert!(platform_vault_required(dir.path()));
+    }
+
+    #[test]
+    fn a_sealed_copy_with_other_keys_keeps_the_legacy_identity_file() {
+        /// Returns a different identity from the one it was asked to seal.
+        struct WrongCipher(Vec<u8>);
+        impl VaultCipher for WrongCipher {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(plaintext.to_vec())
+            }
+            fn unprotect(&self, _: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(self.0.clone())
+            }
+        }
+        let other = tempfile::tempdir().unwrap();
+        let wrong = PlatformSecretVault::new(other.path().join("identity.vault"))
+            .load_or_create_identity()
+            .unwrap();
+        let mut encoded = Vec::new();
+        ciborium::into_writer(wrong.secrets(), &mut encoded).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("identity.vault");
+        PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+        let vault = WrappedFileSecretVault::new(
+            dir.path().join("identity.vault.sealed"),
+            legacy_path.clone(),
+            Arc::new(WrongCipher(encoded)),
+        );
+        assert!(vault.load_secrets().is_err());
+        assert!(legacy_path.is_file());
     }
 
     #[test]

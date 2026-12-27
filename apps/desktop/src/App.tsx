@@ -1722,8 +1722,11 @@ export default function App() {
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
       }),
-      api.onRemoteSettingsChanged(() => {
+      api.onRemoteSettingsChanged(change => {
         if (disposed) return;
+        if (change.controller_name) {
+          notify("Remote setting updated", `${change.controller_name} updated ${change.change}.`);
+        }
         scheduleRefresh();
         void refreshHotkeyPrefs(() => disposed);
         const spacesSeq = ++spacesReadSeqRef.current;
@@ -2040,7 +2043,7 @@ export default function App() {
 
   const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
   const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
-  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming || activity.requests.length);
+  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing || activity.requests.length);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
@@ -2865,7 +2868,7 @@ export default function App() {
     }
     await refreshTeams();
   }
-  const teamRequests = request && !status.nearby_pairing?.incoming ? (
+  const teamRequests = request && !status.nearby_pairing ? (
     <TeamRequestDialog key={request.request_id} request={request} circles={circles} onFailure={message => {
       // The native prompt disappears before the guest confirms installation.
       setTeamNotice(message);
@@ -2907,7 +2910,7 @@ export default function App() {
       <>
         {teamStatus}
         {teamRequests}
-        {status.nearby_pairing?.incoming && (
+        {status.nearby_pairing && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
             onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}
@@ -4585,7 +4588,7 @@ export default function App() {
 
         {upgradeGuide}
         {teamRequests}
-        {status.nearby_pairing?.incoming && (
+        {status.nearby_pairing && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
             onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}

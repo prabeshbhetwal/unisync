@@ -174,6 +174,15 @@ pub async fn write_iroh_message(
 pub async fn read_iroh_message(
     recv: &mut iroh::endpoint::RecvStream,
 ) -> Result<Option<WireMessage>, NetworkError> {
+    read_iroh_message_within(recv, MAX_FRAME_SIZE).await
+}
+
+/// [`read_iroh_message`] with a lower limit, for peers that are not trusted yet.
+#[cfg(feature = "iroh-transport")]
+pub(crate) async fn read_iroh_message_within(
+    recv: &mut iroh::endpoint::RecvStream,
+    max: usize,
+) -> Result<Option<WireMessage>, NetworkError> {
     let mut len_buf = [0u8; 4];
     match recv.read_exact(&mut len_buf).await {
         Ok(()) => {}
@@ -181,11 +190,11 @@ pub async fn read_iroh_message(
         Err(e) => return Err(NetworkError::Quic(e.to_string())),
     }
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_SIZE {
+    if len > max {
         return Err(NetworkError::Protocol(
             unisync_protocol::ProtocolError::FrameTooLarge {
                 size: len,
-                max: MAX_FRAME_SIZE,
+                max,
             },
         ));
     }

@@ -1,10 +1,10 @@
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -19,7 +19,7 @@ use unisync_core::{
     download_and_verify_update, pinned_sparkle_public_key, test_imap_connection,
     ClipKindFilter, ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe,
     DiscoveredPeer, EngineConfig, HistoryCursor, ImapTestResult, ItemSpaceInfo,
-    OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder,
+    OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, ShelfSearchFilter, SortOrder,
     TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
     DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
 };
@@ -71,20 +71,19 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    clear_otp_item_if_matches, disable_process_power_throttling, get_foreground_hwnd,
-    notification_access_status, request_notification_access as win_request_notification_access,
-    restore_foreground_hwnd, set_autostart as platform_set_autostart, simulate_paste_ctrl_v,
-    write_otp_item_to_clipboard, NotificationStatusReport, WindowsClipboardService,
-    WindowsNotificationWatcher,
+    clear_otp_item_if_matches, clipboard::write_needs_blob_preparation,
+    disable_process_power_throttling, notification_access_status,
+    request_notification_access as win_request_notification_access,
+    set_autostart as platform_set_autostart, write_otp_item_to_clipboard, NotificationStatusReport,
+    PlatformError, WindowsClipboardService, WindowsNotificationWatcher,
 };
 
 #[cfg(target_os = "macos")]
 use unisync_platform_macos::{
     check_messages_access, check_native_sparkle_updates,
-    clear_otp_item_if_matches as mac_clear_otp_item_if_matches,
-    deactivate_and_restore_previous_app, is_accessibility_trusted, is_native_sparkle_available,
-    remember_frontmost_app, set_autostart as mac_set_autostart, simulate_paste_cmd_v,
-    start_native_sparkle, write_otp_item_to_pasteboard as mac_write_otp_item_to_pasteboard,
+    clear_otp_item_if_matches as mac_clear_otp_item_if_matches, is_native_sparkle_available,
+    set_autostart as mac_set_autostart, start_native_sparkle,
+    write_otp_item_to_pasteboard as mac_write_otp_item_to_pasteboard,
     write_record_plain_text_to_pasteboard as mac_write_record_plain_text,
     write_record_to_pasteboard_with_staging as mac_write_record_with_staging,
     BackgroundActivityGuard, MacosClipboardService, MessagesAccessStatus, MessagesOtpWatcher,
@@ -93,9 +92,33 @@ use unisync_platform_macos::{
 #[cfg(target_os = "linux")]
 use unisync_platform_linux::{
     is_wayland_exclusion_limited, open_path_in_os as linux_open_path,
-    open_url_in_os as linux_open_url, set_autostart as linux_set_autostart,
-    simulate_paste_ctrl_v as linux_simulate_paste_ctrl_v, LinuxClipboardService,
+    open_url_in_os as linux_open_url, set_autostart as linux_set_autostart, LinuxClipboardService,
 };
+
+#[cfg(windows)]
+async fn await_windows_clipboard_write(
+    completion: tokio::sync::oneshot::Receiver<Result<(), PlatformError>>,
+    queued: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(2);
+    let deadline = match queued {
+        Some(queued) => queued.await.ok().map(|queued_at| queued_at + timeout),
+        None => Some(tokio::time::Instant::now() + timeout),
+    };
+    let result = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, completion)
+            .await
+            .map_err(|_| {
+                "The clipboard did not respond. Try again when it is available.".to_string()
+            })?
+    } else {
+        // A failed preparation delivers its error and drops the queue signal.
+        completion.await
+    };
+    result
+        .map_err(|_| "The Windows clipboard service stopped".to_string())?
+        .map_err(|err| err.to_string())
+}
 
 fn default_true() -> bool {
     true
@@ -174,6 +197,11 @@ struct Appearance {
     density: Density,
 }
 
+mod paste_target;
+mod relay_credentials;
+mod startup;
+
+#[cfg(test)]
 fn parse_desktop_prefs(raw: &str) -> DesktopPrefs {
     match serde_json::from_str(raw) {
         Ok(prefs) => prefs,
@@ -182,6 +210,55 @@ fn parse_desktop_prefs(raw: &str) -> DesktopPrefs {
             DesktopPrefs::default()
         }
     }
+}
+
+struct SettingsRecovery {
+    backup_path: PathBuf,
+    new_backup: bool,
+}
+
+fn load_desktop_prefs(data_dir: &Path) -> Result<(DesktopPrefs, Option<SettingsRecovery>), String> {
+    let path = data_dir.join("desktop_prefs.json");
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((DesktopPrefs::default(), None));
+        }
+        Err(err) => return Err(format!("Unable to read desktop settings: {err}")),
+    };
+    if let Ok(prefs) = serde_json::from_slice(&raw) {
+        return Ok((prefs, None));
+    }
+
+    let prior_backup = std::fs::read_dir(data_dir)
+        .map_err(|err| format!("Unable to inspect the desktop settings backups: {err}"))?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("desktop_prefs.bad-") && name.ends_with(".json")
+                })
+        })
+        .map(|entry| entry.path())
+        .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == raw));
+    let new_backup = prior_backup.is_none();
+    let backup_path = match prior_backup {
+        Some(path) => path,
+        None => {
+            let path = data_dir.join(format!("desktop_prefs.bad-{}.json", Uuid::now_v7()));
+            write_prefs_file(&path, &raw)
+                .map_err(|err| format!("Unable to back up the damaged desktop settings: {err}"))?;
+            path
+        }
+    };
+    let mut recovered: DesktopPrefs = std::fs::read(data_dir.join("desktop_prefs.json.bak"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    recovered.capture_enabled = false;
+    recovered.automatic_clipboard_sync = false;
+    recovered.wayland_capture_unknown_source = false;
+    Ok((recovered, Some(SettingsRecovery { backup_path, new_backup })))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,9 +271,12 @@ pub(crate) struct DesktopPrefs {
     pub(crate) autostart: bool,
     pub(crate) capture_enabled: bool,
     pub(crate) automatic_clipboard_sync: bool,
+    pub(crate) wayland_capture_unknown_source: bool,
     pub(crate) excluded_apps: Vec<String>,
     pub(crate) relay_url: Option<String>,
     pub(crate) relay_token: Option<String>,
+    #[serde(default)]
+    relay_credential: Option<Uuid>,
     #[serde(default)]
     pub(crate) setup_completed: bool,
     #[serde(default)]
@@ -243,14 +323,16 @@ impl Default for DesktopPrefs {
             autostart: false,
             capture_enabled: true,
             automatic_clipboard_sync: true,
+            wayland_capture_unknown_source: false,
             excluded_apps: Vec::new(),
             relay_url: None,
             relay_token: None,
+            relay_credential: None,
             setup_completed: false,
             device_name: None,
             url_previews_enabled: false,
             incoming_sync_toasts: true,
-            auto_accept_files: true,
+            auto_accept_files: false,
             download_dir: None,
             media_ttl_days: default_media_ttl_days(),
             max_storage_mb: default_max_storage_mb(),
@@ -381,7 +463,8 @@ pub(crate) struct PasteItemDto {
     space_id: SpaceIdDto,
     is_bridged: bool,
     bridged_expires_at_ms: Option<u64>,
-    ocr_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ocr_status: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -602,6 +685,7 @@ struct StatusDto {
     relay_token_configured: bool,
     hotkey_registered: bool,
     wayland_exclusion_limited: bool,
+    wayland_capture_unknown_source: bool,
     excluded_apps: Vec<String>,
     all_tags: Vec<String>,
     peers: Vec<PeerDto>,
@@ -835,16 +919,23 @@ pub(crate) struct AppState {
     pub(crate) prefs: Arc<RwLock<DesktopPrefs>>,
     pub(crate) prefs_writer: Arc<Mutex<()>>,
     pub(crate) paste_lock: tokio::sync::Mutex<()>,
+    text_edit_lock: tokio::sync::Mutex<()>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
     mcp_running: Arc<AtomicBool>,
     pub(crate) shutting_down: Arc<AtomicBool>,
+    quit_requested: AtomicBool,
     pub(crate) hotkey_registered: Arc<AtomicBool>,
     pub(crate) effective_os: Arc<Mutex<remote_host::EffectiveOsSettings>>,
     pub(crate) auto_sync: Arc<remote_host::AutoSyncCoordinator>,
     pending_ui_refresh: AtomicBool,
-    #[allow(dead_code)]
-    pub(crate) last_external_hwnd: AtomicIsize,
+    update_install_lock: Arc<tokio::sync::Mutex<()>>,
+    recent_local_downloads: Mutex<VecDeque<PathBuf>>,
+    local_path_selections: Mutex<HashSet<PathBuf>>,
+    startup_notices: Mutex<Vec<String>>,
+    last_external_paste_target: Mutex<Option<paste_target::PasteTarget>>,
+    #[cfg(windows)]
+    foreground_tracker: Mutex<Option<paste_target::ForegroundTracker>>,
     tracked_clipboard_otps: Mutex<otp_bridge::TrackedClipboardOtps>,
     /// Per-OTP paste grace deadlines (`Instant::now() + 350ms`) recorded inside `paste_lock` so
     /// immediate burn/delete/expiry events defer clipboard clearing until the target app finishes
@@ -877,28 +968,70 @@ pub(crate) fn write_desktop_prefs_to_dir(
     data_dir: &Path,
     prefs: &DesktopPrefs,
 ) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
-    let temp = data_dir.join("desktop_prefs.json.tmp");
-    let mut file = {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&temp).map_err(|e| e.to_string())?
-    };
-    if let Err(err) = file.write_all(&json).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&temp);
-        return Err(err.to_string());
+    let mut disk = prefs.clone();
+    if disk.relay_credential.is_some() {
+        disk.relay_token = None;
     }
-    drop(file);
-    std::fs::rename(&temp, data_dir.join("desktop_prefs.json")).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        e.to_string()
-    })
+    let json = serde_json::to_vec_pretty(&disk).map_err(|err| err.to_string())?;
+    let path = data_dir.join("desktop_prefs.json");
+    match std::fs::read(&path) {
+        Ok(raw) => {
+            if let Ok(previous) = serde_json::from_slice::<DesktopPrefs>(&raw) {
+                let legacy = previous.relay_credential.is_none() && previous.relay_token.is_some();
+                let cleared = prefs.relay_credential.is_none()
+                    && prefs.relay_token.is_none()
+                    && (previous.relay_credential.is_some() || previous.relay_token.is_some());
+                let backup = if cleared || legacy && disk.relay_credential.is_some() {
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&raw).map_err(|err| err.to_string())?;
+                    let fields = value
+                        .as_object_mut()
+                        .ok_or("The desktop settings are not an object.")?;
+                    fields.insert("relay_token".into(), serde_json::Value::Null);
+                    let credential = if cleared {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(disk.relay_credential)
+                    };
+                    fields.insert("relay_credential".into(), credential);
+                    serde_json::to_vec_pretty(&value).map_err(|err| err.to_string())?
+                } else {
+                    raw
+                };
+                write_prefs_file(&data_dir.join("desktop_prefs.json.bak"), &backup)?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    write_prefs_file(&path, &json)
+}
+
+fn restore_relay_credential(
+    data_dir: &Path,
+    prefs: &mut DesktopPrefs,
+    damaged: bool,
+) -> Result<(), String> {
+    if let Some(id) = prefs.relay_credential {
+        prefs.relay_token = Some(relay_credentials::read(data_dir, id)?);
+    } else if let Some(token) = prefs.relay_token.as_deref() {
+        let mut secure = prefs.clone();
+        secure.relay_credential = Some(relay_credentials::store(data_dir, token)?);
+        if !damaged {
+            write_desktop_prefs_to_dir(data_dir, &secure)?;
+        }
+        *prefs = secure;
+    }
+    Ok(())
+}
+
+fn write_prefs_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|err| err.to_string())?;
+    file.write_all(bytes).map_err(|err| err.to_string())?;
+    file.as_file().sync_all().map_err(|err| err.to_string())?;
+    file.persist(path).map_err(|err| err.error.to_string())?;
+    Ok(())
 }
 
 /// Executes a read-modify-persist-commit transaction on [`DesktopPrefs`] strictly serialized
@@ -1075,12 +1208,16 @@ impl AppState {
 
     fn allowed_local_roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let roots = vec![
-            self.effective_download_dir(),
             default_download_dir(&self.data_dir),
             self.data_dir.join("staging"),
             self.data_dir.join("clipboard-downloads"),
         ];
-        let mut exact = Vec::new();
+        let mut exact = vec![self.effective_download_dir()];
+        exact.extend(
+            lock_unpoisoned(&self.recent_local_downloads)
+                .iter()
+                .cloned(),
+        );
         for transfer in self.engine.list_transfers() {
             if let Some(dir) = transfer.save_dir {
                 exact.push(dir);
@@ -1116,8 +1253,11 @@ impl AppState {
             svc.set_privacy_policy(policy.clone());
         }
         #[cfg(target_os = "macos")]
-        if let Some(svc) = lock_unpoisoned(&self.mac_clipboard).as_ref() {
-            svc.set_privacy_policy(policy.clone());
+        {
+            let service = lock_unpoisoned(&self.mac_clipboard).clone();
+            if let Some(service) = service {
+                service.set_privacy_policy(policy.clone());
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(svc) = lock_unpoisoned(&self.linux_clipboard).as_ref() {
@@ -1127,7 +1267,7 @@ impl AppState {
         let _ = policy;
     }
 
-    async fn build_status_dto(&self) -> StatusDto {
+    async fn build_status_dto(&self, include_mcp_token: bool) -> StatusDto {
         let prefs = read_unpoisoned(&self.prefs).clone();
         let self_id = self.engine.device_id();
         let snap = self.engine.circle_snapshot();
@@ -1167,7 +1307,7 @@ impl AppState {
                 Some(srv) => (
                     true,
                     Some(format!("http://{}/mcp", srv.local_addr)),
-                    Some(srv.bearer_token.clone()),
+                    include_mcp_token.then(|| srv.bearer_token.clone()),
                 ),
                 None => (false, None, None),
             }
@@ -1232,7 +1372,8 @@ impl AppState {
             media_ttl_days: prefs.media_ttl_days,
             max_storage_mb: prefs.max_storage_mb,
             sparkle_backend: sparkle_backend_label(),
-            native_sparkle_active: native_sparkle_active(),
+            native_sparkle_active: native_sparkle_active()
+                && effective_update_feed_url(None) == default_feed_url(),
             sparkle_feed_url: prefs.sparkle_feed_url,
             auto_check_updates: prefs.auto_check_updates,
             mcp_running,
@@ -1242,6 +1383,7 @@ impl AppState {
             relay_token_configured,
             hotkey_registered: self.hotkey_registered.load(Ordering::Relaxed),
             wayland_exclusion_limited,
+            wayland_capture_unknown_source: prefs.wayland_capture_unknown_source,
             excluded_apps: prefs.excluded_apps,
             all_tags,
             peers,
@@ -1275,18 +1417,26 @@ impl AppState {
         rec: PasteRecord,
         plain_text_only: bool,
     ) -> Result<(), String> {
+        if self.quit_requested.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire)
+        {
+            return Err("UniSync is shutting down.".into());
+        }
         #[cfg(windows)]
         {
-            let rx = {
+            let (queued_tx, queued_rx) = if write_needs_blob_preparation(&rec, plain_text_only) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let completion = {
                 let guard = lock_unpoisoned(&self.clipboard);
                 let Some(svc) = guard.as_ref() else {
                     return Err("The Windows clipboard service is unavailable".into());
                 };
-                svc.enqueue_write_and_wait(rec, plain_text_only)
+                svc.enqueue_write_and_wait_with_queue_signal(rec, plain_text_only, queued_tx)
             };
-            rx.await
-                .map_err(|_| "The Windows clipboard service stopped".to_string())?
-                .map_err(|e| e.to_string())
+            await_windows_clipboard_write(completion, queued_rx).await
         }
         #[cfg(target_os = "macos")]
         {
@@ -1342,22 +1492,11 @@ fn apply_theme(app: &AppHandle, theme: Theme) {
     }
 }
 
-#[cfg(windows)]
-fn is_own_window_hwnd(app: &AppHandle, hwnd: isize) -> bool {
-    overlay_windows::is_own_window_hwnd(app, hwnd)
-}
-
-#[cfg(windows)]
-fn remember_external_foreground_window(app: &AppHandle, win: &tauri::WebviewWindow) {
-    let Some(state) = app.try_state::<Arc<AppState>>() else {
-        return;
-    };
-    let Some(fg) = get_foreground_hwnd() else {
-        return;
-    };
-    let own = win.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
-    if fg != 0 && fg != own && !is_own_window_hwnd(app, fg) {
-        state.last_external_hwnd.store(fg, Ordering::Relaxed);
+fn remember_external_paste_target(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        if let Some(target) = paste_target::capture_external() {
+            *lock_unpoisoned(&state.last_external_paste_target) = Some(target);
+        }
     }
 }
 
@@ -1629,7 +1768,7 @@ pub(crate) fn build_ambient_hud_state_for_engine(
     hud_dismissed_otp_ids: &Mutex<HashSet<Uuid>>,
 ) -> overlay_windows::AmbientHudStateDto {
     let otp_cfg = engine.otp_config();
-    let active_otps: Vec<serde_json::Value> =
+    let mut active_otps: Vec<serde_json::Value> =
         collect_visible_active_otps(engine, Some(hud_dismissed_otp_ids))
             .iter()
             .filter_map(|rec| {
@@ -1637,14 +1776,19 @@ pub(crate) fn build_ambient_hud_state_for_engine(
                 serde_json::to_value(record_to_dto_for_engine(engine, rec, space_info)).ok()
             })
             .collect();
-    let paste_stack = overlays.paste_stack_state_dto();
-    let pending_team_offers: Vec<serde_json::Value> = engine
+    let mut paste_stack = overlays.paste_stack_state_dto();
+    let mut pending_team_offers: Vec<serde_json::Value> = engine
         .list_pending_team_offers()
         .into_iter()
         .map(v5_commands::team::team_arrival_offer_to_dto)
         .filter_map(|dto| serde_json::to_value(dto).ok())
         .collect();
     let privacy_veil = overlays.content_hidden();
+    if privacy_veil {
+        active_otps.clear();
+        pending_team_offers.clear();
+        paste_stack = paste_stack::PasteStackState::new().to_state_dto(paste_stack::now_unix_ms());
+    }
     let work_safe = engine.get_spaces_state().work_safe;
     let mask_otp_by_default = otp_cfg.mask_by_default;
 
@@ -1667,6 +1811,24 @@ pub(crate) fn build_ambient_hud_state(state: &Arc<AppState>) -> overlay_windows:
         &state.overlays,
         &state.hud_dismissed_otp_ids,
     )
+}
+
+#[tauri::command]
+async fn get_ambient_hud_state(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    compact_stack_previews: Option<bool>,
+) -> Result<overlay_windows::AmbientHudStateDto, String> {
+    if compact_stack_previews == Some(true) && window.label() == overlay_windows::AMBIENT_HUD_LABEL
+    {
+        state
+            .overlays
+            .with_paste_stack(|stack| stack.enable_compact_previews());
+    }
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || build_ambient_hud_state(&state))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Schedules an off-main-thread rebuild of live OTP, Paste Stack, and Team Offer state for the
@@ -1707,6 +1869,9 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
     state: &Arc<AppState>,
     record: &PasteRecord,
 ) -> Result<String, String> {
+    if state.quit_requested.load(Ordering::Acquire) || state.shutting_down.load(Ordering::Acquire) {
+        return Err("UniSync is shutting down.".into());
+    }
     let (display_code, paste_code) = otp_clipboard_codes(record)?;
     #[cfg(windows)]
     {
@@ -1807,52 +1972,48 @@ pub(crate) async fn clear_tracked_otp_clipboard(
         item_id,
         fallback_codes,
         |codes| async move {
-            #[cfg(windows)]
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    for code in codes {
-                        if clear_otp_item_if_matches(item_id.as_u128(), &code).unwrap_or(false) {
-                            break;
-                        }
-                    }
-                })
-                .await;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    for code in codes {
-                        if mac_clear_otp_item_if_matches(item_id.as_u128(), &code).unwrap_or(false)
-                        {
-                            break;
-                        }
-                    }
-                })
-                .await;
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    for code in codes {
-                        if unisync_platform_linux::clear_otp_item_if_matches(
-                            item_id.as_u128(),
-                            &code,
-                        )
-                        .unwrap_or(false)
-                        {
-                            break;
-                        }
-                    }
-                })
-                .await;
-            }
-            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-            {
-                let _ = codes;
-            }
+            let _ =
+                tokio::task::spawn_blocking(move || clear_native_otp_codes(item_id, codes)).await;
         },
     )
     .await;
+}
+
+fn clear_native_otp_codes(item_id: Uuid, codes: Vec<String>) {
+    let item_id = item_id.as_u128();
+    for code in codes {
+        #[cfg(windows)]
+        let cleared = clear_otp_item_if_matches(item_id, &code).unwrap_or(false);
+        #[cfg(target_os = "macos")]
+        let cleared = mac_clear_otp_item_if_matches(item_id, &code).unwrap_or(false);
+        #[cfg(target_os = "linux")]
+        let cleared =
+            unisync_platform_linux::clear_otp_item_if_matches(item_id, &code).unwrap_or(false);
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        let cleared = {
+            let _ = (item_id, code);
+            false
+        };
+        if cleared {
+            break;
+        }
+    }
+}
+
+fn clear_otps_on_quit(state: &AppState) {
+    if !state.engine.otp_config().auto_clear_clipboard_on_expiry {
+        return;
+    }
+    let mut tracked = lock_unpoisoned(&state.tracked_clipboard_otps);
+    let codes = tracked
+        .tracked_ids()
+        .into_iter()
+        .map(|id| (id, tracked.take(id)))
+        .collect::<Vec<_>>();
+    drop(tracked);
+    for (id, codes) in codes {
+        clear_native_otp_codes(id, codes);
+    }
 }
 
 fn sync_windows_notification_watcher(state: &Arc<AppState>) {
@@ -1998,8 +2159,10 @@ fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
         "Desktop notification OTP capture is available on Windows; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
     );
 
-    let imap_running = state.imap_running.load(Ordering::Relaxed);
-    let imap_last_error = lock_unpoisoned(&state.imap_last_error).clone();
+    let watcher = state.engine.imap_watcher_status();
+    let imap_running = watcher.running;
+    let imap_last_error = watcher.last_error.map(str::to_owned)
+        .or_else(|| lock_unpoisoned(&state.imap_last_error).clone());
     let imap_summary = match otp_bridge::load_sealed_imap_config(&state.data_dir) {
         Ok(Some(cfg)) => {
             otp_bridge::ImapOtpSummaryDto::from_config(&cfg, imap_running, imap_last_error)
@@ -2067,10 +2230,7 @@ pub(crate) fn show_standard_window(app: &AppHandle, reset_geometry: bool, page: 
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    #[cfg(windows)]
-    remember_external_foreground_window(app, &win);
-    #[cfg(target_os = "macos")]
-    let _ = remember_frontmost_app();
+    remember_external_paste_target(app);
 
     if reset_geometry {
         let _ = win.set_size(LogicalSize::new(1040.0, 720.0));
@@ -2086,7 +2246,7 @@ pub(crate) fn show_standard_window(app: &AppHandle, reset_geometry: bool, page: 
 
     if let Some(state) = app.try_state::<Arc<AppState>>() {
         if state.pending_ui_refresh.swap(false, Ordering::AcqRel) {
-            let _ = app.emit("unisync://changed", ());
+            let _ = app.emit_to(overlay_windows::MAIN_WINDOW_LABEL, "unisync://changed", ());
         }
     }
     let surface = match page {
@@ -2161,11 +2321,16 @@ pub(crate) fn handle_hotkey_action(app: &AppHandle, action: hotkeys::HotkeyActio
         return;
     };
     match action {
-        hotkeys::HotkeyAction::CopiedStack => {
-            trigger_quick_overlay_from_hotkey(app, &state, overlay_windows::OverlayMode::Stack);
-        }
-        hotkeys::HotkeyAction::QuickShelf => {
-            trigger_quick_overlay_from_hotkey(app, &state, overlay_windows::OverlayMode::Shelf);
+        hotkeys::HotkeyAction::CopiedStack | hotkeys::HotkeyAction::QuickShelf => {
+            let mode = if action == hotkeys::HotkeyAction::CopiedStack {
+                overlay_windows::OverlayMode::Stack
+            } else {
+                overlay_windows::OverlayMode::Shelf
+            };
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                trigger_quick_overlay_from_hotkey(&app, &state, mode);
+            });
         }
         hotkeys::HotkeyAction::PasteNext => {
             let app_clone = app.clone();
@@ -2311,9 +2476,7 @@ fn dispatch_owner_ipc_action(app: &AppHandle, action: overlay_windows::OwnerIpcO
             },
         );
     };
-    if app.run_on_main_thread(run_action).is_err() {
-        warn!("failed marshalling owner_ipc overlay action onto main thread");
-    }
+    tauri::async_runtime::spawn(async move { run_action() });
 }
 
 struct OverlayTriggerListener {
@@ -2760,11 +2923,6 @@ async fn live_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presenc
 }
 
 fn peer_dto(peer: PeerPresence, space_role: DeviceSpaceRoleDto, color_slot: u8) -> PeerDto {
-    let latency_ms = if peer.connected && peer.transport_tier.as_deref() == Some("Lan") {
-        Some(1.0)
-    } else {
-        None
-    };
     PeerDto {
         device_id: peer.device_id,
         device_name: peer.device_name,
@@ -2785,13 +2943,54 @@ fn peer_dto(peer: PeerPresence, space_role: DeviceSpaceRoleDto, color_slot: u8) 
         iroh_close_reason: peer.iroh_close_reason,
         space_role,
         color_slot,
-        latency_ms,
+        latency_ms: None,
     }
 }
 
 #[tauri::command]
-async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusDto, String> {
-    Ok(state.build_status_dto().await)
+async fn get_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    include_mcp_token: Option<bool>,
+) -> Result<StatusDto, String> {
+    let include =
+        window.label() == overlay_windows::MAIN_WINDOW_LABEL && include_mcp_token.unwrap_or(true);
+    Ok(state.build_status_dto(include).await)
+}
+
+#[tauri::command]
+fn reveal_mcp_token(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Err("Reveal the MCP token in the main UniSync window.".into());
+    }
+    Ok(lock_unpoisoned(&state.mcp_server)
+        .as_ref()
+        .map(|server| server.bearer_token.clone()))
+}
+
+#[tauri::command]
+async fn reveal_desktop_log(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let log = dir.join("desktop.log");
+        if !log.is_file() {
+            return Err("No desktop diagnostics have been recorded yet.".into());
+        }
+        open_in_os(&log, true)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+fn take_startup_notices(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> Vec<String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Vec::new();
+    }
+    std::mem::take(&mut *lock_unpoisoned(&state.startup_notices))
 }
 
 #[tauri::command]
@@ -2831,7 +3030,7 @@ fn get_clipboard_download_policy(
 }
 
 #[tauri::command]
-fn set_clipboard_download_policy(
+async fn set_clipboard_download_policy(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     policy: ClipboardDownloadPolicy,
@@ -2948,7 +3147,23 @@ fn record_to_dto_for_engine(
     rec: &PasteRecord,
     space_info: ItemSpaceInfo,
 ) -> PasteItemDto {
-    let (confirmed, gated) = engine.clipboard_delivery_receipts(rec.id).unwrap_or_default();
+    record_to_dto_with_origin(
+        engine,
+        rec,
+        space_info,
+        peer_name_for_engine(engine, rec.origin_device_id),
+    )
+}
+
+fn record_to_dto_with_origin(
+    engine: &UniSyncEngine,
+    rec: &PasteRecord,
+    space_info: ItemSpaceInfo,
+    origin_device_name: String,
+) -> PasteItemDto {
+    let (confirmed, gated) = engine
+        .clipboard_delivery_receipts(rec.id)
+        .unwrap_or_default();
     let html_content = rec
         .representations
         .iter()
@@ -2989,22 +3204,22 @@ fn record_to_dto_for_engine(
         None => (None, Vec::new(), None, true),
     };
 
-    let ocr_status = if rec.primary_type != PasteType::Image {
-        "none"
-    } else if rec
-        .ocr_text
-        .as_deref()
-        .is_some_and(|text| !text.trim().is_empty())
-    {
-        "ready"
+    let ocr_status = if rec.primary_type == PasteType::Image {
+        rec.ocr_text.as_deref().map(|text| {
+            if text.trim().is_empty() {
+                "none"
+            } else {
+                "ready"
+            }
+        })
     } else {
-        "pending"
+        Some("none")
     };
 
     PasteItemDto {
         id: rec.id.to_string(),
         origin_device_id: rec.origin_device_id.to_hex(),
-        origin_device_name: peer_name_for_engine(engine, rec.origin_device_id),
+        origin_device_name,
         created_ms: rec.created_hlc.physical_ms,
         updated_ms: rec.updated_hlc.physical_ms,
         primary_type: format!("{:?}", rec.primary_type),
@@ -3053,11 +3268,20 @@ fn batch_records_to_dtos_for_engine(
 ) -> Vec<PasteItemDto> {
     let ids: Vec<Uuid> = records.iter().map(|r| r.id).collect();
     let space_map = engine.get_items_space_info(&ids).unwrap_or_default();
+    let peer_names: HashMap<_, _> = engine
+        .active_members()
+        .into_iter()
+        .map(|peer| (peer.device_id, peer.device_name))
+        .collect();
     records
         .iter()
         .map(|record| {
             let info = space_map.get(&record.id).copied().unwrap_or_default();
-            record_to_dto_for_engine(engine, record, info)
+            let origin = peer_names
+                .get(&record.origin_device_id)
+                .cloned()
+                .unwrap_or_else(|| record.origin_device_id.to_hex()[..8].to_string());
+            record_to_dto_with_origin(engine, record, info, origin)
         })
         .collect()
 }
@@ -3362,44 +3586,43 @@ struct HistorySummary {
 async fn history_summary(state: State<'_, Arc<AppState>>) -> Result<HistorySummary, String> {
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
-        let mut smart_lens_counts = BTreeMap::new();
-        for lens in SmartLens::ALL {
-            smart_lens_counts.insert(lens.as_str().to_string(), 0);
-        }
-        if let Ok(lens_map) = engine.smart_lens_counts() {
-            for (lens, count) in lens_map {
-                smart_lens_counts.insert(lens.as_str().to_string(), count);
-            }
-        }
-        let active_otps = *smart_lens_counts
-            .get(SmartLens::Codes.as_str())
-            .unwrap_or(&0);
         let mut summary = HistorySummary {
             counts: BTreeMap::new(),
-            smart_lens_counts,
-            active_otps,
+            smart_lens_counts: SmartLens::ALL
+                .into_iter()
+                .map(|lens| (lens.as_str().to_string(), 0))
+                .collect(),
+            active_otps: 0,
             tags: Vec::new(),
             pinned: 0,
         };
         let mut tags = HashMap::new();
-        let mut filter = SearchFilter {
-            limit: 100,
+        let filter = ShelfSearchFilter {
+            limit: 200,
             ..Default::default()
         };
+        let mut cursor = None;
         loop {
-            let batch = engine.search(&filter).map_err(|e| e.to_string())?;
-            let count = batch.len();
-            for record in batch {
+            let page = engine
+                .search_page(&filter, cursor.as_ref(), false)
+                .map_err(|err| err.to_string())?;
+            for record in page.items {
+                let lens = classify_smart_lens(&record);
+                *summary
+                    .smart_lens_counts
+                    .entry(lens.as_str().to_string())
+                    .or_default() += 1;
+                summary.active_otps += usize::from(lens == SmartLens::Codes);
                 *summary.counts.entry(clip_kind(&record)).or_default() += 1;
                 summary.pinned += usize::from(record.is_pinned);
                 for tag in record.tags {
                     *tags.entry(tag).or_default() += 1;
                 }
             }
-            if count < filter.limit as usize {
+            cursor = page.next_cursor;
+            if cursor.is_none() {
                 break;
             }
-            filter.offset += filter.limit;
         }
         summary.tags = tags.into_iter().collect();
         summary
@@ -3408,7 +3631,7 @@ async fn history_summary(state: State<'_, Arc<AppState>>) -> Result<HistorySumma
         Ok(summary)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -3441,6 +3664,7 @@ async fn file_item_action(
     action: file_actions::FileAction,
 ) -> Result<Option<String>, String> {
     let record = state.record(&item_id)?;
+    let received = record.origin_device_id != state.engine.local_profile().device_id;
     let is_download = matches!(action, file_actions::FileAction::Download);
     let stage_root = if is_download {
         state
@@ -3455,9 +3679,21 @@ async fn file_item_action(
         .stage_file_bundle(&record, &stage_root)
         .await
         .map_err(|e| e.to_string())?;
+    let open_confirmed = if received
+        && !is_download
+        && paths.len() == 1
+        && file_actions::requires_confirmation(&paths[0])
+    {
+        let Some(open) = confirm_open_received_file(&app).await? else {
+            return Ok(None);
+        };
+        open
+    } else {
+        false
+    };
     let download_dir = state.effective_download_dir();
     let result = tokio::task::spawn_blocking(move || {
-        let res = file_actions::apply(action, &paths, &download_dir);
+        let res = file_actions::apply(action, &paths, &download_dir, received, open_confirmed);
         if is_download {
             let _ = std::fs::remove_dir_all(&stage_root);
         }
@@ -3465,8 +3701,43 @@ async fn file_item_action(
     })
     .await
     .map_err(|e| e.to_string())??;
+    if let Some(ref path) = result {
+        let mut downloads = lock_unpoisoned(&state.recent_local_downloads);
+        if downloads.len() == 64 {
+            downloads.pop_front();
+        }
+        downloads.push_back(PathBuf::from(path));
+    }
     let _ = app.emit("unisync://changed", ());
     Ok(result)
+}
+
+async fn confirm_open_received_file(app: &AppHandle) -> Result<Option<bool>, String> {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message("This file came from another device and can run code. Open it only if you trust the sender.")
+        .title("Open received file?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "Show in folder".into(), "Open file".into(), "Cancel".into(),
+        ))
+        .show_with_result(move |choice| {
+            let open = match choice {
+                MessageDialogResult::Yes => Some(false),
+                MessageDialogResult::No => Some(true),
+                MessageDialogResult::Custom(label) if label == "Show in folder" => Some(false),
+                MessageDialogResult::Custom(label) if label == "Open file" => Some(true),
+                _ => None,
+            };
+            let _ = sender.send(open);
+        });
+    answer
+        .await
+        .map_err(|_| "The file confirmation dialog closed.".into())
 }
 
 #[tauri::command]
@@ -3633,6 +3904,7 @@ async fn dismiss_otp(
 #[tauri::command]
 async fn paste_otp_item(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     item_id: String,
 ) -> Result<(), String> {
@@ -3641,45 +3913,27 @@ async fn paste_otp_item(
     let app_paste = app.clone();
     let st_paste = state.inner().clone();
 
+    let source = window.label().to_string();
+    let target = paste_target::select(&app, &state, Some(&source));
+
     // Acquire `paste_lock` FIRST, validate live OTP eligibility INSIDE `paste_lock`, write
     // ephemerally to the OS clipboard, simulate paste, and record the 350ms paste grace window
     // BEFORE releasing `paste_lock` (and before calling `consume_otp` which may trigger immediate
     // `Delete` when `burn_after_paste` is enabled).
-    let (fallback_codes, burn) = execute_paste_otp_critical_section(
-        &state.engine,
-        &state.overlays,
-        &state.paste_lock,
-        &state.otp_paste_grace_until,
-        OTP_PASTE_GRACE_PERIOD,
-        rec_id,
-        move |rec| async move { write_ephemeral_otp_clipboard(&st_write, &rec).await },
-        move || async move {
-            // Determine target foreground window:
-            // - If triggered from the non-activating floating OTP pill, the live foreground HWND is
-            //   usually ALREADY the user's browser/app; prefer it over cached `last_external_hwnd`.
-            // - If triggered from the main window, hide main first and restore `last_external_hwnd`.
-            #[cfg(windows)]
-            let target_hwnd = {
-                let live_fg = get_foreground_hwnd().unwrap_or(0);
-                if live_fg != 0 && !is_own_window_hwnd(&app_paste, live_fg) {
-                    live_fg
-                } else {
-                    st_paste.last_external_hwnd.load(Ordering::Relaxed)
-                }
-            };
-            #[cfg(not(windows))]
-            let target_hwnd = st_paste.last_external_hwnd.load(Ordering::Relaxed);
-
-            if let Some(main_win) = app_paste.get_webview_window("main") {
-                if main_win.is_focused().unwrap_or(false) {
-                    let _ = main_win.hide();
-                }
-            }
-
-            send_paste_keystroke(target_hwnd).await
-        },
-    )
-    .await?;
+    let (fallback_codes, burn) =
+        execute_paste_otp_critical_section(
+            &state.engine,
+            &state.overlays,
+            &state.paste_lock,
+            &state.otp_paste_grace_until,
+            OTP_PASTE_GRACE_PERIOD,
+            rec_id,
+            move |rec| async move { write_ephemeral_otp_clipboard(&st_write, &rec).await },
+            move || async move {
+                paste_target::send(&app_paste, &st_paste, Some(&source), target).await
+            },
+        )
+        .await?;
 
     if burn {
         let st_clear = state.inner().clone();
@@ -3787,7 +4041,8 @@ async fn test_imap_otp(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
     test_imap_connection(&merged)
         .await
         .map_err(|e| e.to_string())
@@ -3808,7 +4063,8 @@ async fn configure_imap_otp(
     .await
     .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
 
     if merged.enabled {
         merged.validate().map_err(|e| e.to_string())?;
@@ -3820,7 +4076,7 @@ async fn configure_imap_otp(
         if state.engine.otp_config().enabled {
             state
                 .engine
-                .start_imap_watcher(merged.clone())
+                .start_imap_watcher((*merged).clone())
                 .map_err(|e| e.to_string())?;
             state.imap_running.store(true, Ordering::Relaxed);
             *lock_unpoisoned(&state.imap_last_error) = None;
@@ -3847,10 +4103,12 @@ async fn configure_imap_otp(
         .map_err(|e| e.to_string())??;
     }
 
+    let watcher = state.engine.imap_watcher_status();
     let summary = otp_bridge::ImapOtpSummaryDto::from_config(
         &merged,
-        state.imap_running.load(Ordering::Relaxed),
-        lock_unpoisoned(&state.imap_last_error).clone(),
+        watcher.running,
+        watcher.last_error.map(str::to_owned)
+            .or_else(|| lock_unpoisoned(&state.imap_last_error).clone()),
     );
     let _ = app.emit("unisync://changed", ());
     Ok(summary)
@@ -3903,13 +4161,14 @@ async fn register_browser_native_host(
     chrome_extension_ids: Option<Vec<String>>,
 ) -> Result<otp_bridge::NativeHostRegistrationDto, String> {
     let st = state.inner().clone();
+    let binary = otp_bridge::verify_native_host(&st.data_dir).await?;
     let result = tokio::task::spawn_blocking(move || {
         register_browser_native_host_transactional(
             &st.prefs,
             &st.prefs_writer,
             &st.data_dir,
             chrome_extension_ids,
-            otp_bridge::register_browser_native_host,
+            move |dir, ids| otp_bridge::register_browser_native_host(dir, ids, &binary),
         )
     })
     .await
@@ -3938,56 +4197,10 @@ async fn hide_otp_pill(
     Ok(())
 }
 
-async fn send_paste_keystroke(target_hwnd: isize) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        tokio::task::spawn_blocking(move || {
-            if target_hwnd != 0 {
-                let _ = restore_foreground_hwnd(target_hwnd, Duration::from_millis(250));
-            } else {
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            simulate_paste_ctrl_v().map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = target_hwnd;
-        tokio::task::spawn_blocking(|| {
-            if !is_accessibility_trusted(true) {
-                return Err(
-                    "Accessibility permission is required for macOS auto-paste. Grant access to UniSync in System Settings → Privacy & Security → Accessibility, then try again."
-                        .to_string(),
-                );
-            }
-            let _ = deactivate_and_restore_previous_app();
-            std::thread::sleep(Duration::from_millis(80));
-            simulate_paste_cmd_v().map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = target_hwnd;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        tokio::task::spawn_blocking(linux_simulate_paste_ctrl_v)
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        let _ = target_hwnd;
-        Err("Automatic paste is unavailable on this desktop. Use the system paste shortcut.".into())
-    }
-}
-
 #[tauri::command]
 async fn paste_item(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     item_id: String,
     plain_text_only: bool,
@@ -3995,6 +4208,10 @@ async fn paste_item(
     promote: Option<bool>,
 ) -> Result<Option<PasteItemDto>, String> {
     state.overlays.require_visible_content()?;
+    let source = window.label();
+    let target = auto_paste
+        .then(|| paste_target::select(&app, &state, Some(source)))
+        .flatten();
     let st_rec = state.inner().clone();
     let rec = tokio::task::spawn_blocking(move || st_rec.record(&item_id))
         .await
@@ -4007,18 +4224,7 @@ async fn paste_item(
         state.write_to_os_clipboard(rec, plain_text_only).await?;
 
         if auto_paste {
-            overlay_windows::hide_quick_overlay(&app, &state.overlays);
-            let mut target_hwnd = state.last_external_hwnd.load(Ordering::Relaxed);
-            let overlay_hwnd = state.overlays.last_target().win_hwnd;
-            if overlay_hwnd != 0 {
-                target_hwnd = overlay_hwnd;
-            }
-            if let Some(win) = app.get_webview_window("main") {
-                if win.is_visible().unwrap_or(false) {
-                    let _ = win.hide();
-                }
-            }
-            send_paste_keystroke(target_hwnd).await?;
+            paste_target::send(&app, &state, Some(source), target).await?;
         }
     }
 
@@ -4131,16 +4337,63 @@ async fn copy_image_bytes(
 #[tauri::command]
 async fn paste_sequential(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     item_ids: Vec<String>,
     plain_text_only: bool,
 ) -> Result<(), String> {
-    v5_commands::stack::paste_sequential_via_stack(&app, state.inner(), item_ids, plain_text_only)
-        .await
+    v5_commands::stack::paste_sequential_via_stack(
+        &app,
+        state.inner(),
+        item_ids,
+        plain_text_only,
+        window.label(),
+    )
+    .await
+}
+
+fn remember_local_selection(state: &AppState, path: &Path) {
+    #[cfg(windows)]
+    let mapped_path = strip_windows_verbatim_prefix(path);
+    #[cfg(windows)]
+    let path = mapped_path.as_path();
+    if path.is_absolute() && !native_security::is_unc_or_scheme_path(&path.to_string_lossy()) {
+        lock_unpoisoned(&state.local_path_selections).insert(path.to_path_buf());
+    }
+}
+
+fn register_dropped_local_selections(app: &AppHandle, paths: &[PathBuf]) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        for path in paths {
+            remember_local_selection(&state, path);
+        }
+    }
+}
+
+fn chosen_local_path(window: &tauri::WebviewWindow, raw: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    if native_security::is_unc_or_scheme_path(raw) || !path.is_absolute() {
+        return Err("Choose a local file or folder.".into());
+    }
+    let state = window.state::<Arc<AppState>>();
+    let chosen = window.label() == overlay_windows::MAIN_WINDOW_LABEL
+        && lock_unpoisoned(&state.local_path_selections).contains(&path);
+    if !chosen {
+        return Err("Select the file or folder again in UniSync's file picker or drag it into the app.".into());
+    }
+    Ok(path)
+}
+
+fn forget_local_selections(state: &AppState, paths: &[PathBuf]) {
+    let mut selections = lock_unpoisoned(&state.local_path_selections);
+    for path in paths {
+        selections.remove(path);
+    }
 }
 
 #[tauri::command]
 async fn stage_team_files(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
 ) -> Result<Vec<PasteItemDto>, String> {
@@ -4148,7 +4401,10 @@ async fn stage_team_files(
         return Err("Choose at least one file within the sharing limit.".into());
     }
     let paths = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>, String> {
-        let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+        let paths = paths
+            .iter()
+            .map(|path| chosen_local_path(&window, path))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut unique = std::collections::HashSet::new();
         for path in &paths {
             if !path.is_absolute() || !path.exists() || !unique.insert(path) {
@@ -4160,28 +4416,33 @@ async fn stage_team_files(
     .await
     .map_err(|e| e.to_string())??;
     let mut items = Vec::with_capacity(paths.len());
-    for path in paths {
-        let record = state.engine.stage_team_file(path).await
+    for path in &paths {
+        let record = state.engine.stage_team_file(path.clone()).await
             .map_err(|_| "Could not prepare this file. Check access and try again.")?
             .ok_or("File unavailable or already added. Select it from your clipboard.")?;
         items.push(state.record_to_dto(&record));
     }
+    forget_local_selections(&state, &paths);
     Ok(items)
 }
 
 #[tauri::command]
 async fn capture_dropped_files(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
 ) -> Result<usize, String> {
-    let pb: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let pb: Vec<PathBuf> = paths
+        .iter()
+        .map(|path| chosen_local_path(&window, path))
+        .collect::<Result<_, _>>()?;
     let probe = ClipboardProbe {
         source_app_name: Some("Drag & Drop".into()),
         ..Default::default()
     };
     let captured = state
         .engine
-        .capture_manual_files(pb, &probe)
+        .capture_manual_files(pb.clone(), &probe)
         .await
         .map_err(|e| e.to_string())?;
     let count = captured
@@ -4196,6 +4457,7 @@ async fn capture_dropped_files(
             manifest_len.max(1)
         })
         .unwrap_or(0);
+    forget_local_selections(&state, &pb);
     Ok(count)
 }
 
@@ -4260,6 +4522,7 @@ async fn edit_text(
     new_html: Option<String>,
 ) -> Result<bool, String> {
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
+    let _edit_guard = state.text_edit_lock.lock().await;
     state
         .engine
         .edit_text(id, new_text, new_html)
@@ -4323,7 +4586,7 @@ async fn run_ocr_image_bytes(
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
-fn start_pairing_acceptor(
+async fn start_pairing_acceptor(
     state: State<'_, Arc<AppState>>,
     mode: String,
 ) -> Result<PairingOfferDto, String> {
@@ -4333,7 +4596,7 @@ fn start_pairing_acceptor(
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, ttl_secs)
+        .offer_pairing(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -4374,6 +4637,8 @@ async fn pair_with_pin(
     state: State<'_, Arc<AppState>>,
     addr: String,
     pin: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4389,20 +4654,51 @@ async fn pair_with_pin(
         .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
-        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .join_with_pin(
+            trimmed,
+            pin.trim(),
+            fallback_iroh.as_deref(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
 #[tauri::command]
-async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Result<String, String> {
+async fn pair_with_qr_uri(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
+) -> Result<String, String> {
     let peer = state
         .engine
-        .pair_with_qr_uri(&uri)
+        .join_with_qr_uri(
+            uri.trim(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
+}
+
+/// What joining would do, for the confirmation shown before it. `uri` is absent for a PIN.
+#[tauri::command]
+fn pairing_join_details(
+    state: State<'_, Arc<AppState>>,
+    uri: Option<String>,
+) -> Result<unisync_core::PairingJoinDetails, String> {
+    state
+        .engine
+        .pairing_join_details(uri.as_deref().map(str::trim))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -4491,13 +4787,13 @@ async fn revoke_device(
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
-fn list_transfers(state: State<'_, Arc<AppState>>) -> Vec<FileTransferDto> {
-    state
+async fn list_transfers(state: State<'_, Arc<AppState>>) -> Result<Vec<FileTransferDto>, String> {
+    Ok(state
         .engine
         .list_transfers()
         .iter()
         .map(FileTransferDto::from)
-        .collect()
+        .collect())
 }
 
 #[derive(Serialize)]
@@ -4508,6 +4804,7 @@ struct RecipientOffer {
 
 #[tauri::command]
 async fn send_files(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     peer_ids: Vec<String>,
     paths: Vec<String>,
@@ -4518,32 +4815,46 @@ async fn send_files(
         .map(|s| DeviceId::from_hex(&s))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
-    let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    Ok(state
+    let pbs: Vec<PathBuf> = paths
+        .iter()
+        .map(|path| chosen_local_path(&window, path))
+        .collect::<Result<_, _>>()?;
+    let offers: Vec<_> = state
         .engine
-        .send_files_with_results(ids, pbs, note)
+        .send_files_with_results(ids, pbs.clone(), note)
         .await
         .into_iter()
         .map(|(id, result)| RecipientOffer {
             peer_device_id: id.to_hex(),
             error: result.err().map(|error| error.to_string()),
         })
-        .collect())
+        .collect();
+    if !offers.is_empty() && offers.iter().all(|offer| offer.error.is_none()) {
+        forget_local_selections(&state, &pbs);
+    }
+    Ok(offers)
 }
 
 #[tauri::command]
 async fn accept_transfer(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     transfer_id: String,
     save_dir: Option<String>,
 ) -> Result<(), String> {
     let id = Uuid::parse_str(&transfer_id).map_err(|e| e.to_string())?;
-    let override_dir = save_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let override_dir = save_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(|path| chosen_local_path(&window, &path))
+        .transpose()?;
     state
         .engine
-        .accept_transfer(id, override_dir)
+        .accept_transfer(id, override_dir.clone())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(path) = override_dir {
+        forget_local_selections(&state, &[path]);
+    }
     Ok(())
 }
 
@@ -4634,6 +4945,7 @@ async fn apply_automatic_clipboard_sync(
 #[tauri::command]
 async fn set_transfer_prefs(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     auto_accept_files: bool,
     download_dir: String,
@@ -4645,7 +4957,12 @@ async fn set_transfer_prefs(
     let dir_opt = if clean.is_empty() {
         None
     } else {
-        Some(PathBuf::from(&clean))
+        let path = PathBuf::from(&clean);
+        if path == state.effective_download_dir() {
+            Some(path)
+        } else {
+            Some(chosen_local_path(&window, &clean)?)
+        }
     };
     let clean_pref = if clean.is_empty() { None } else { Some(clean) };
     state
@@ -4655,17 +4972,21 @@ async fn set_transfer_prefs(
             prefs.download_dir = clean_pref;
         })
         .await?;
+    if let Some(path) = &dir_opt {
+        forget_local_selections(&state, std::slice::from_ref(path));
+    }
     state.engine.set_transfer_config(auto_accept_files, dir_opt);
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
 
 async fn open_managed_local_path(
+    app: AppHandle,
     state: Arc<AppState>,
     path: String,
     reveal_parent: bool,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    let validated = tokio::task::spawn_blocking(move || {
         let trimmed = path.trim();
         let effective_dl = state.effective_download_dir();
         if !native_security::is_unc_or_scheme_path(trimmed)
@@ -4676,20 +4997,51 @@ async fn open_managed_local_path(
         }
         let (roots, exact) = state.allowed_local_roots();
         let validated = native_security::validate_local_path_in_roots(trimmed, &roots, &exact)?;
-        open_in_os(&validated, reveal_parent)
+        if !reveal_parent && validated.is_file() {
+            let received = state.engine.list_transfers().iter().any(|transfer| {
+                transfer.direction == TransferDirection::Incoming
+                    && transfer
+                        .saved_paths
+                        .iter()
+                        .any(|saved| saved == &validated || saved == Path::new(trimmed))
+            });
+            if received {
+                file_actions::mark_received(&validated)
+                    .map_err(|err| format!("Could not mark received file: {err}"))?;
+            }
+        }
+        Ok::<_, String>(validated)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|err| err.to_string())??;
+    let mut reveal = reveal_parent;
+    if !reveal && file_actions::requires_confirmation(&validated) {
+        let Some(open) = confirm_open_received_file(&app).await? else {
+            return Ok(());
+        };
+        reveal = !open;
+    }
+    tokio::task::spawn_blocking(move || open_in_os(&validated, reveal))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-async fn reveal_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
-    open_managed_local_path(state.inner().clone(), path, true).await
+async fn reveal_path(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    open_managed_local_path(app, state.inner().clone(), path, true).await
 }
 
 #[tauri::command]
-async fn open_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
-    open_managed_local_path(state.inner().clone(), path, false).await
+async fn open_path(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    open_managed_local_path(app, state.inner().clone(), path, false).await
 }
 
 // -----------------------------------------------------------------------------
@@ -4698,7 +5050,6 @@ async fn open_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), 
 
 #[tauri::command]
 async fn check_for_updates(
-    _state: State<'_, Arc<AppState>>,
     feed_url_override: Option<String>,
     interactive_native: bool,
 ) -> Result<UpdateCheckDto, String> {
@@ -4707,7 +5058,11 @@ async fn check_for_updates(
     let current = env!("CARGO_PKG_VERSION");
 
     #[cfg(target_os = "macos")]
-    if interactive_native && is_native_sparkle_available() && check_native_sparkle_updates() {
+    if interactive_native
+        && feed_url == default_feed_url()
+        && is_native_sparkle_available()
+        && check_native_sparkle_updates()
+    {
         return Ok(UpdateCheckDto {
             current_version: current.to_string(),
             latest_version: current.to_string(),
@@ -4754,12 +5109,23 @@ async fn download_and_install_update(
     state: State<'_, Arc<AppState>>,
     feed_url_override: Option<String>,
 ) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    if is_native_sparkle_available() && check_native_sparkle_updates() {
-        return Ok("Opened Software Update".into());
+    if state.quit_requested.load(Ordering::Acquire) {
+        return Err("UniSync is shutting down.".into());
     }
+    let _install_guard = state
+        .update_install_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "An update is already in progress.".to_string())?;
 
     let feed_url = effective_update_feed_url(feed_url_override);
+    #[cfg(target_os = "macos")]
+    if feed_url == default_feed_url()
+        && is_native_sparkle_available()
+        && check_native_sparkle_updates()
+    {
+        return Ok("Opened Software Update".into());
+    }
 
     let pub_key = pinned_sparkle_public_key().ok_or_else(|| {
         "Automatic updates require an official release build. Download the latest release from GitHub.".to_string()
@@ -4818,21 +5184,9 @@ async fn download_and_install_update(
         // NSIS/MSI installer can replace `unisync-desktop.exe` without hitting a file-in-use block.
         let exit_app = app.clone();
         tauri::async_runtime::spawn(async move {
+            let _install_guard = _install_guard;
             tokio::time::sleep(Duration::from_millis(450)).await;
-            let handle = exit_app.clone();
-            if exit_app
-                .run_on_main_thread(move || {
-                    shutdown_app_services(&handle);
-                    handle.exit(0);
-                })
-                .is_err()
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    shutdown_app_services(&exit_app);
-                    exit_app.exit(0);
-                })
-                .await;
-            }
+            request_desktop_exit(&exit_app);
         });
         return Ok(format!(
             "Installer launched for v{version} — UniSync is closing to complete the update."
@@ -4919,12 +5273,77 @@ async fn approve_plugin(
 async fn revoke_plugin(state: State<'_, Arc<AppState>>, plugin_id: String) -> Result<(), String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        st.plugin_host
-            .revoke(&plugin_id)
-            .map_err(|e| e.to_string())
+        st.plugin_host.revoke(&plugin_id).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+async fn build_plugin_input(
+    engine: &Arc<UniSyncEngine>,
+    mut record: PasteRecord,
+) -> Result<PluginInput, String> {
+    for representation in &mut record.representations {
+        if representation.blob_ref.is_none()
+            || !matches!(
+                representation.rep_type,
+                PasteType::Text
+                    | PasteType::Url
+                    | PasteType::Color
+                    | PasteType::Html
+                    | PasteType::Rtf
+            )
+        {
+            continue;
+        }
+        let bytes = engine
+            .load_representation_bytes(record.id, representation, Some(record.origin_device_id))
+            .await
+            .map_err(|_| "The full clipboard item is unavailable. Try again when it is online.")?;
+        if representation.rep_type != PasteType::Rtf && std::str::from_utf8(&bytes).is_err() {
+            return Err("The clipboard item's text is damaged.".into());
+        }
+        representation.inline_data = Some(bytes);
+    }
+    Ok(PluginInput::from_record(&record))
+}
+
+async fn apply_plugin_text_replacement(
+    engine: &Arc<UniSyncEngine>,
+    id: Uuid,
+    original_revision: unisync_protocol::HlcTimestamp,
+    plugin_id: &str,
+    text: String,
+    html: Option<String>,
+) -> Result<String, String> {
+    let current = load_paste_candidate(engine, id)?
+        .ok_or("The clipboard item was removed while the plugin was running.")?;
+    if current.updated_hlc != original_revision {
+        return Err("The clipboard item changed while the plugin was running. Run it again on the latest version.".into());
+    }
+
+    match engine.edit_text(id, text.clone(), html.clone()).await {
+        Ok(true) => Ok("Plugin updated clipboard item".into()),
+        Ok(false) => Err("The plugin did not change the clipboard item.".into()),
+        Err(unisync_core::EngineError::Storage(unisync_core::StorageError::Replication(reason)))
+            if reason == "clipboard mutation exceeds limit" =>
+        {
+            let probe = ClipboardProbe {
+                source_app_name: Some(format!("Plugin: {plugin_id}")),
+                ..Default::default()
+            };
+            let saved = engine
+                .capture_manual_text(text, html, None, &probe)
+                .await
+                .map_err(|error| error.to_string())?;
+            if saved.is_some() {
+                Ok("Plugin saved the large result as a new clipboard item".into())
+            } else {
+                Err("The large plugin result could not be saved as a new clipboard item.".into())
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -4934,13 +5353,11 @@ async fn run_plugin_on_item(
     item_id: String,
 ) -> Result<String, String> {
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
-    let rec = state
-        .engine
-        .storage()
-        .get_item(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "item not found".to_string())?;
-    let input = PluginInput::from_record(&rec);
+    state.overlays.require_visible_content()?;
+    let rec =
+        load_paste_candidate(&state.engine, id)?.ok_or_else(|| "item not found".to_string())?;
+    let original_revision = rec.updated_hlc;
+    let input = build_plugin_input(&state.engine, rec).await?;
     let action = state
         .plugin_host
         .run_plugin(&plugin_id, &input)
@@ -4949,12 +5366,10 @@ async fn run_plugin_on_item(
 
     match action {
         PluginAction::ReplaceClipboard { text, html } => {
-            state
-                .engine
-                .edit_text(id, text, html)
+            let _edit_guard = state.text_edit_lock.lock().await;
+            state.overlays.require_visible_content()?;
+            apply_plugin_text_replacement(&state.engine, id, original_revision, &plugin_id, text, html)
                 .await
-                .map_err(|e| e.to_string())?;
-            Ok("Plugin updated clipboard item".into())
         }
         PluginAction::NewPaste { text, html, tags } => {
             let probe = ClipboardProbe {
@@ -5027,7 +5442,7 @@ async fn set_mcp_enabled(
             srv.shutdown();
         }
         let _ = app.emit("unisync://changed", ());
-        return Ok(state.build_status_dto().await);
+        return Ok(state.build_status_dto(true).await);
     }
 
     let mut started_here = false;
@@ -5062,7 +5477,7 @@ async fn set_mcp_enabled(
         return Err(err);
     }
     let _ = app.emit("unisync://changed", ());
-    Ok(state.build_status_dto().await)
+    Ok(state.build_status_dto(true).await)
 }
 
 // -----------------------------------------------------------------------------
@@ -5394,6 +5809,38 @@ async fn set_excluded_apps(
     })
     .await
     .map_err(|e| e.to_string())??;
+    let _ = app.emit("unisync://changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_wayland_capture_unknown_source(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Err("This setting is available only in the main UniSync window.".into());
+    }
+    if !cfg!(target_os = "linux") {
+        return Err("This setting is available only on Linux.".into());
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        mutate_privacy_prefs_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            |prefs| prefs.wayland_capture_unknown_source = enabled,
+            |_| {
+                #[cfg(target_os = "linux")]
+                unisync_platform_linux::set_wayland_capture_unknown_source(enabled);
+            },
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
@@ -5890,6 +6337,27 @@ fn validate_macos_launch_agent_plist(content: &str, expected_exe: &Path) -> bool
 }
 
 #[allow(dead_code)]
+fn unescape_xdg_desktop_string(raw: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        decoded.push(if ch == '\\' {
+            match chars.next()? {
+                '\\' => '\\',
+                's' => ' ',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                _ => return None,
+            }
+        } else {
+            ch
+        });
+    }
+    Some(decoded)
+}
+
+#[allow(dead_code)]
 fn extract_xdg_exec_program(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
@@ -5904,6 +6372,9 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
             match ch {
                 '\\' => {
                     let escaped = chars.next()?;
+                    if !matches!(escaped, '\\' | '"' | '$' | '\x60') {
+                        return None;
+                    }
                     out.push(escaped);
                 }
                 '"' => {
@@ -5919,7 +6390,7 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
                 other => out.push(other),
             }
         }
-        if !closed {
+        if !closed || chars.peek().is_some_and(|ch| !ch.is_ascii_whitespace()) {
             return None;
         }
     } else {
@@ -5943,7 +6414,7 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
 /// Validates a Linux XDG `.desktop` autostart entry's contents against `expected_exe`.
 #[allow(dead_code)]
 fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
-    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy().replace('\\', "/"));
+    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy());
     if expected_norm.is_empty() {
         return false;
     }
@@ -5990,10 +6461,25 @@ fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
     let Some(exec_str) = exec_val else {
         return false;
     };
-    let Some(program) = extract_xdg_exec_program(exec_str) else {
-        return false;
-    };
-    normalize_unix_path_str(&program) == expected_norm
+    unescape_xdg_desktop_string(exec_str)
+        .and_then(|decoded| extract_xdg_exec_program(&decoded))
+        // Older UniSync versions wrote only the Exec quote escapes.
+        .or_else(|| extract_xdg_exec_program(exec_str))
+        .is_some_and(|program| normalize_unix_path_str(&program) == expected_norm)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_executable(
+    appimage: Option<std::ffi::OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    match appimage
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        Some(path) => Ok(path),
+        None => current_exe(),
+    }
 }
 
 #[allow(dead_code)]
@@ -6143,7 +6629,55 @@ fn detect_os_autostart_enabled() -> Option<bool> {
         let Ok(command) = String::from_utf16(&units[..nul_pos]) else {
             return Some(false);
         };
-        Some(validate_windows_autostart_command(&command, &exe))
+        if !validate_windows_autostart_command(&command, &exe) {
+            return Some(false);
+        }
+        let approved =
+            to_wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+        let mut hkey = HKEY::default();
+        let open = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(approved.as_ptr()),
+                None,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open == ERROR_FILE_NOT_FOUND {
+            return Some(true);
+        }
+        if open.is_err() {
+            return None;
+        }
+        let mut data = [0u8; 16];
+        let mut size = data.len() as u32;
+        let mut kind = REG_VALUE_TYPE(0);
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(data.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        let _ = unsafe { RegCloseKey(hkey) };
+        if status == ERROR_FILE_NOT_FOUND {
+            Some(true)
+        } else if status.is_ok()
+            && kind == windows::Win32::System::Registry::REG_BINARY
+            && size >= 4
+        {
+            match u32::from_le_bytes(data[..4].try_into().ok()?) {
+                2 | 6 => Some(true),
+                3 | 7 => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -6153,7 +6687,8 @@ fn detect_os_autostart_enabled() -> Option<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        let exe = std::env::current_exe().ok()?;
+        let exe = linux_autostart_executable(std::env::var_os("APPIMAGE"), std::env::current_exe)
+            .ok()?;
         let dir = unisync_platform_linux::resolve_xdg_autostart_dir(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -6241,78 +6776,94 @@ async fn configure_relay(
     token: Option<String>,
     clear_token: Option<bool>,
 ) -> Result<(), String> {
-    let clean_url = url
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty());
-    let clean_url_for_prefs = clean_url.clone();
-    let effective_token = state
-        .inner()
-        .mutate_prefs_async(move |prefs| {
-            let next_token =
-                resolve_relay_token_update(prefs.relay_token.clone(), token, clear_token);
-            prefs.relay_url = clean_url_for_prefs;
-            prefs.relay_token = next_token.clone();
-            next_token
-        })
-        .await?;
-    state.engine.configure_relay(clean_url, effective_token);
+    let clean_url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let _writer = lock_unpoisoned(&state.prefs_writer);
+        let mut candidate = read_unpoisoned(&state.prefs).clone();
+        if let Some(reason) = clean_url
+            .as_deref()
+            .and_then(unisync_core::insecure_relay_reason)
+        {
+            // An address saved before this rule keeps working until it is changed.
+            if candidate.relay_url != clean_url {
+                return Err(reason.to_string());
+            }
+        }
+        let next_token =
+            resolve_relay_token_update(candidate.relay_token.clone(), token, clear_token);
+        if clear_token == Some(true) {
+            candidate.relay_credential = None;
+        } else if let Some(value) = next_token.as_deref() {
+            if next_token != candidate.relay_token || candidate.relay_credential.is_none() {
+                candidate.relay_credential =
+                    Some(relay_credentials::store(&state.data_dir, value)?);
+            }
+        }
+        candidate.relay_url = clean_url;
+        candidate.relay_token = next_token;
+        write_desktop_prefs_to_dir(&state.data_dir, &candidate)?;
+        state
+            .engine
+            .configure_relay(candidate.relay_url.clone(), candidate.relay_token.clone());
+        *write_unpoisoned(&state.prefs) = candidate;
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     let _ = app.emit("unisync://changed", ());
     Ok(())
 }
 
 #[tauri::command]
 async fn export_backup(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<(), String> {
+) -> Result<Vec<unisync_core::backup::BackupSkippedItem>, String> {
+    let selected_path = chosen_local_path(&window, &path)?;
+    let destination = selected_path.clone();
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let bytes = engine
-            .export_backup(&passphrase)
+    let skipped = tokio::task::spawn_blocking(move || {
+        let report = engine
+            .export_backup_with_report(
+                &passphrase,
+                unisync_core::backup::DEFAULT_BACKUP_PAYLOAD_LIMIT,
+            )
             .map_err(|e| e.to_string())?;
-        let dest = PathBuf::from(&path);
-        let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), std::process::id()));
-        let mut file = {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            opts.open(&tmp).map_err(|e| e.to_string())?
-        };
-        if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.to_string());
-        }
-        drop(file);
-        std::fs::rename(&tmp, &dest).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })
+        write_prefs_file(&destination, &report.value)?;
+        Ok::<_, String>(report.skipped)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    forget_local_selections(&state, &[selected_path]);
+    Ok(skipped)
 }
 
 #[tauri::command]
 async fn import_backup(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<usize, String> {
+) -> Result<serde_json::Value, String> {
+    let selected_path = chosen_local_path(&window, &path)?;
+    let source = selected_path.clone();
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        engine
-            .import_backup(&bytes, &passphrase)
-            .map_err(|e| e.to_string())
+    let imported = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+        let report = engine
+            .import_backup_with_report(&bytes, &passphrase)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(
+            serde_json::json!({ "imported": report.value, "skipped": report.skipped }),
+        )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    forget_local_selections(&state, &[selected_path]);
+    Ok(imported)
 }
 
 #[tauri::command]
@@ -6341,6 +6892,39 @@ pub(crate) fn detach_remote_host_delegate_async(
         })
 }
 
+fn request_desktop_exit(app: &AppHandle) {
+    let Some(state) = app
+        .try_state::<Arc<AppState>>()
+        .map(|state| state.inner().clone())
+    else {
+        app.exit(0);
+        return;
+    };
+    if state.quit_requested.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(_guard) =
+            tokio::time::timeout(Duration::from_secs(3), state.paste_lock.lock()).await
+        {
+            let state = state.clone();
+            let _ = tokio::task::spawn_blocking(move || clear_otps_on_quit(&state)).await;
+        }
+        let main = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                shutdown_app_services(&main);
+                main.exit(0);
+            })
+            .is_err()
+        {
+            shutdown_app_services(&app);
+            app.exit(0);
+        }
+    });
+}
+
 fn shutdown_app_services(app: &AppHandle) {
     let Some(st) = app.try_state::<Arc<AppState>>() else {
         return;
@@ -6358,6 +6942,9 @@ fn shutdown_app_services(app: &AppHandle) {
     }
     st.tray_refresh_notify.notify_waiters();
     st.ambient_hud_notify.notify_waiters();
+    clear_otps_on_quit(&st);
+    #[cfg(windows)]
+    drop(lock_unpoisoned(&st.foreground_tracker).take());
     let overlay_ipc = lock_unpoisoned(&st.overlay_ipc).take();
     if let Some(mut overlay_ipc) = overlay_ipc {
         overlay_ipc.stop();
@@ -6514,34 +7101,26 @@ fn visible_auxiliary_window_labels(app: &AppHandle) -> Vec<&'static str> {
 
 fn emit_or_defer_changed_on_main(app: &AppHandle, state: &Arc<AppState>) {
     let main_inactive = is_main_window_inactive(app);
-    let visible_aux = if main_inactive {
-        visible_auxiliary_window_labels(app)
-    } else {
-        Vec::new()
-    };
+    let visible_aux = visible_auxiliary_window_labels(app);
+    state
+        .pending_ui_refresh
+        .store(main_inactive, Ordering::Release);
+    // Existing frontend listeners use EventTarget::Any, so one emission reaches every
+    // subscriber. Keep the event contract and avoid repeating it for each visible window.
     match event_pump::changed_emission_plan(main_inactive, &visible_aux) {
         event_pump::ChangedEmissionPlan::EmitGlobal => {
-            state.pending_ui_refresh.store(false, Ordering::Release);
             let _ = app.emit("unisync://changed", ());
         }
         event_pump::ChangedEmissionPlan::DeferMainAndEmitVisibleOverlays(labels) => {
-            state.pending_ui_refresh.store(true, Ordering::Release);
-            for label in labels {
-                let _ = app.emit_to(label, "unisync://changed", ());
+            if !labels.is_empty() {
+                let _ = app.emit("unisync://changed", ());
             }
         }
     }
 }
 
 fn emit_changed_immediate_on_main(app: &AppHandle, state: &Arc<AppState>) {
-    // Always broadcast `unisync://changed` during lag recovery, and retain `pending_ui_refresh`
-    // when `main` is hidden so restoring `main` also triggers a fresh reload if its hidden
-    // WebView throttled JS listeners.
-    let main_inactive = is_main_window_inactive(app);
-    state
-        .pending_ui_refresh
-        .store(main_inactive, Ordering::Release);
-    let _ = app.emit("unisync://changed", ());
+    emit_or_defer_changed_on_main(app, state);
 }
 
 fn schedule_changed_dispatch(app: &AppHandle, state: &Arc<AppState>, immediate: bool) {
@@ -6577,7 +7156,46 @@ struct TauriEventPumpSink {
     state: Arc<AppState>,
 }
 
+async fn supervise_event_pump(
+    receiver: tokio::sync::broadcast::Receiver<unisync_core::EngineEvent>,
+    sink: TauriEventPumpSink,
+) {
+    let mut receiver = receiver;
+    let mut task = tokio::task::JoinSet::new();
+    while !sink.state.shutting_down.load(Ordering::Acquire) {
+        task.spawn(event_pump::run_engine_event_pump(
+            receiver,
+            Arc::clone(&sink.state.shutting_down),
+            CHANGED_DEBOUNCE,
+            TRANSFER_PROGRESS_THROTTLE,
+            sink.clone(),
+        ));
+        match task.join_next().await {
+            Some(Err(error)) if error.is_panic() => {
+                warn!("Desktop engine event pump stopped unexpectedly; resubscribing");
+                let data_dir = sink.state.data_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    startup::append_diagnostic(&data_dir, "Desktop engine event pump restarted.")
+                })
+                .await;
+                receiver = sink.state.engine.subscribe();
+                schedule_changed_dispatch(&sink.app, &sink.state, true);
+                sink.state.request_tray_refresh();
+                sink.state.request_ambient_hud_sync();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            _ => break,
+        }
+    }
+}
+
 impl event_pump::EventPumpSink for TauriEventPumpSink {
+    fn is_tracked_otp(&self, item_id: Uuid) -> bool {
+        lock_unpoisoned(&self.state.tracked_clipboard_otps)
+            .tracked_ids()
+            .contains(&item_id)
+    }
+
     async fn capture_reconciliation_snapshot(
         &self,
         mut seen_otp_ids: HashSet<Uuid>,
@@ -6654,12 +7272,14 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
     fn on_remote_paste_received(&self, record: PasteRecord) {
         let name = self.state.peer_name_for(record.updated_hlc.node_id);
         let is_otp = record.otp_info.is_some();
-        let preview = match record.primary_type {
-            PasteType::Image => "Image".into(),
-            PasteType::File => record
-                .plain_text_preview()
-                .unwrap_or_else(|| "File".into()),
-            _ => record.plain_text_preview().unwrap_or_default(),
+        let preview = if self.state.overlays.content_hidden() {
+            String::new()
+        } else {
+            match record.primary_type {
+                PasteType::Image => "Image".into(),
+                PasteType::File => record.plain_text_preview().unwrap_or_else(|| "File".into()),
+                _ => record.plain_text_preview().unwrap_or_default(),
+            }
         };
         let short: String = preview
             .split_whitespace()
@@ -6679,7 +7299,11 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
             if read_unpoisoned(&self.state.prefs).incoming_sync_toasts {
                 let _ = self.app.emit(
                     "unisync://remote-toast",
-                    format!("Synced from {name}: {short}"),
+                    if short.is_empty() {
+                        format!("Synced from {name}")
+                    } else {
+                        format!("Synced from {name}: {short}")
+                    },
                 );
             }
         }
@@ -6715,6 +7339,34 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
     fn on_transfer_updated(&self, snap: TransferSnapshot) {
         let dto = FileTransferDto::from(&snap);
         let _ = self.app.emit("unisync://transfer", dto);
+    }
+
+    fn on_live_transfer_updated(&self, snap: TransferSnapshot) {
+        if snap.direction != TransferDirection::Incoming
+            || snap.status != TransferStatus::Completed
+            || snap.saved_paths.is_empty()
+        {
+            self.on_transfer_updated(snap);
+            return;
+        }
+        let app = self.app.clone();
+        let dir = self.state.data_dir.clone();
+        let dto = FileTransferDto::from(&snap);
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut could_not_mark = false;
+            for path in &snap.saved_paths {
+                if file_actions::mark_received(path).is_err() {
+                    could_not_mark = true;
+                }
+            }
+            if could_not_mark {
+                let _ = startup::append_diagnostic(
+                    &dir,
+                    "Could not attach the downloaded-file marker to some received files.",
+                );
+            }
+            let _ = app.emit("unisync://transfer", dto);
+        });
     }
 
     fn team_batch(&self) -> &event_pump::TeamOfferBatch {
@@ -6762,7 +7414,8 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
     }
 
     fn on_peer_discovery_changed(&self) {
-        let _ = self.app.emit("unisync://presence-lag", 0u64);
+        let _ = self.app.emit("unisync://peer-discovery-changed", ());
+        schedule_changed_dispatch(&self.app, &self.state, false);
     }
 
     fn on_sync_ambient_hud(&self) {
@@ -6785,14 +7438,15 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
         schedule_changed_dispatch(&self.app, &self.state, true);
     }
 
-    fn on_channel_closed(&self, _expected_shutdown: bool) {}
+    fn on_channel_closed(&self, expected_shutdown: bool) {
+        if !expected_shutdown {
+            warn!("Desktop event subscription closed unexpectedly");
+        }
+    }
 }
 
 pub fn run() {
     hotkeys::mark_main_thread();
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("unisync=info,warn")
-        .try_init();
 
     let data_dir = std::env::var_os("UNISYNC_DATA_DIR")
         .filter(|path| !path.is_empty())
@@ -6802,7 +7456,13 @@ pub fn run() {
                 .map(|d| d.data_local_dir().to_path_buf())
         })
         .unwrap_or_else(|| PathBuf::from(".unisync-data"));
-    let _ = std::fs::create_dir_all(&data_dir);
+    startup::init_diagnostics(data_dir.clone());
+    if let Err(error) = std::fs::create_dir_all(&data_dir) {
+        startup::fail(
+            &data_dir,
+            &format!("Unable to create the UniSync data folder: {error}"),
+        );
+    }
 
     let cli_overlay_action = parse_cli_overlay_action_from_args(std::env::args());
 
@@ -6810,7 +7470,7 @@ pub fn run() {
     // owns this data directory (e.g. minimized in the tray), dispatch any Wayland/CLI overlay
     // trigger (`stack` / `shelf` / `paste-next`) or wake & focus it cleanly and exit.
     let preacquired_owner = match unisync_presence::try_acquire_data_dir(&data_dir, "desktop") {
-        Ok(guard) => Some(guard),
+        Ok(guard) => guard,
         Err(unisync_presence::AcquireError::Busy { role, .. }) if role == "desktop" => {
             if let Some(ref action) = cli_overlay_action {
                 if try_send_overlay_ipc_action(&data_dir, action) {
@@ -6825,15 +7485,34 @@ pub fn run() {
                 info!("focused already-running UniSync desktop instance");
                 return;
             }
-            None
+            startup::fail(
+                &data_dir,
+                "Another UniSync desktop instance holds the data folder and did not respond. Close that instance and start UniSync again.",
+            );
         }
-        Err(_) => None,
+        Err(error) => startup::fail(
+            &data_dir,
+            &format!("The UniSync data folder is unavailable: {error}. If the CLI daemon is running, stop it and try again."),
+        ),
     };
 
-    let mut prefs: DesktopPrefs = std::fs::read_to_string(data_dir.join("desktop_prefs.json"))
-        .ok()
-        .map(|s| parse_desktop_prefs(&s))
-        .unwrap_or_default();
+    let (mut prefs, damaged_settings) =
+        load_desktop_prefs(&data_dir).unwrap_or_else(|reason| startup::fail(&data_dir, &reason));
+    let mut startup_notices = Vec::new();
+    if let Some(recovery) = damaged_settings.as_ref().filter(|recovery| recovery.new_backup) {
+        let notice = format!(
+            "UniSync recovered from damaged settings. Clipboard capture and automatic sync are paused. A copy of the original settings is at {}.",
+            recovery.backup_path.display()
+        );
+        let _ = startup::append_diagnostic(&data_dir, &notice);
+        startup_notices.push(notice);
+    }
+
+    if let Err(reason) = restore_relay_credential(&data_dir, &mut prefs, damaged_settings.is_some())
+    {
+        let _ = startup::append_diagnostic(&data_dir, &reason);
+        startup_notices.push(reason);
+    }
 
     let device_name = prefs
         .device_name
@@ -6858,10 +7537,12 @@ pub fn run() {
 
     let mut cfg = EngineConfig::default_for(data_dir.clone(), device_name, platform);
     if let Some(address) = std::env::var_os("UNISYNC_BIND_ADDR") {
-        cfg.bind_addr = address
-            .to_string_lossy()
-            .parse()
-            .expect("UNISYNC_BIND_ADDR must be an IP address and port");
+        cfg.bind_addr = address.to_string_lossy().parse().unwrap_or_else(|_| {
+            startup::fail(
+                &data_dir,
+                "UNISYNC_BIND_ADDR must contain a valid IP address and port.",
+            )
+        });
     }
     cfg.relay_url = prefs.relay_url.clone();
     cfg.relay_token = prefs.relay_token.clone();
@@ -6880,19 +7561,12 @@ pub fn run() {
         cfg.secret_vault = Some(build_macos_secret_vault(&data_dir));
     }
 
-    let mut preacquired_owner = preacquired_owner;
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .setup(move |app| {
+    let log_dir = data_dir.clone();
+    let setup = {
+        let data_owner = preacquired_owner;
+        move |app: &mut tauri::App| -> Result<(), Box<dyn std::error::Error>> {
             hotkeys::mark_main_thread();
             let handle = app.handle().clone();
-            let data_owner = match preacquired_owner.take() {
-                Some(guard) => guard,
-                None => unisync_presence::try_acquire_data_dir(&data_dir, "desktop")
-                    .map_err(|error| format!("UniSync data directory is unavailable: {error}"))?,
-            };
             #[cfg(windows)]
             {
                 let power_report = disable_process_power_throttling();
@@ -6913,6 +7587,7 @@ pub fn run() {
             }
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
+            let event_receiver = engine.subscribe();
             #[cfg(target_os = "macos")]
             let mac_background_activity = {
                 let guard =
@@ -6970,7 +7645,10 @@ pub fn run() {
             };
 
             #[cfg(target_os = "macos")]
-            if prefs.auto_check_updates && is_native_sparkle_available() {
+            if prefs.auto_check_updates
+                && effective_update_feed_url(None) == default_feed_url()
+                && is_native_sparkle_available()
+            {
                 let _ = start_native_sparkle();
             }
             #[cfg(windows)]
@@ -7021,6 +7699,9 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             let linux_clipboard_service = {
+                unisync_platform_linux::set_wayland_capture_unknown_source(
+                    prefs.wayland_capture_unknown_source,
+                );
                 let staging = data_dir.join("staging");
                 let eng_clone = engine.clone();
                 let automatic_sync = prefs.automatic_clipboard_sync;
@@ -7131,10 +7812,12 @@ pub fn run() {
                 prefs: Arc::new(RwLock::new(prefs.clone())),
                 prefs_writer: Arc::new(Mutex::new(())),
                 paste_lock: tokio::sync::Mutex::new(()),
+                text_edit_lock: tokio::sync::Mutex::new(()),
                 plugin_host,
                 mcp_server: Mutex::new(None),
                 mcp_running: Arc::new(AtomicBool::new(false)),
                 shutting_down: Arc::clone(&shutting_down),
+                quit_requested: AtomicBool::new(false),
                 hotkey_registered: Arc::new(AtomicBool::new(false)),
                 effective_os: Arc::new(Mutex::new(remote_host::EffectiveOsSettings::new(
                     detected_autostart,
@@ -7142,7 +7825,13 @@ pub fn run() {
                 ))),
                 auto_sync,
                 pending_ui_refresh: AtomicBool::new(false),
-                last_external_hwnd: AtomicIsize::new(0),
+                update_install_lock: Arc::new(tokio::sync::Mutex::new(())),
+                recent_local_downloads: Mutex::new(VecDeque::new()),
+                local_path_selections: Mutex::new(HashSet::new()),
+                startup_notices: Mutex::new(startup_notices),
+                last_external_paste_target: Mutex::new(None),
+                #[cfg(windows)]
+                foreground_tracker: Mutex::new(None),
                 tracked_clipboard_otps: Mutex::new(otp_bridge::TrackedClipboardOtps::default()),
                 otp_paste_grace_until: Arc::new(Mutex::new(HashMap::new())),
                 hud_dismissed_otp_ids: Arc::new(Mutex::new(HashSet::new())),
@@ -7254,16 +7943,12 @@ pub fn run() {
                         .await
                     {
                         Ok(srv) => {
+                            let mut guard = lock_unpoisoned(&st_mcp.mcp_server);
                             let still_wanted = !st_mcp.shutting_down.load(Ordering::Acquire)
                                 && read_unpoisoned(&st_mcp.prefs).mcp_enabled;
-                            if still_wanted {
-                                let mut guard = lock_unpoisoned(&st_mcp.mcp_server);
-                                if guard.is_none() {
-                                    *guard = Some(srv);
-                                    st_mcp.mcp_running.store(true, Ordering::Release);
-                                } else {
-                                    srv.shutdown();
-                                }
+                            if guard.is_none() && still_wanted {
+                                *guard = Some(srv);
+                                st_mcp.mcp_running.store(true, Ordering::Release);
                             } else {
                                 srv.shutdown();
                             }
@@ -7301,18 +7986,8 @@ pub fn run() {
                         if st.shutting_down.load(Ordering::Acquire) {
                             break;
                         }
-                        let app_for_main = hud_handle.clone();
-                        let st_for_main = Arc::clone(&st);
-                        let _ = hud_handle.run_on_main_thread(move || {
-                            if st_for_main.shutting_down.load(Ordering::Acquire) {
-                                return;
-                            }
-                            let _ = overlay_windows::update_ambient_hud(
-                                &app_for_main,
-                                &st_for_main.overlays,
-                                &hud,
-                            );
-                        });
+                        let _ =
+                            overlay_windows::update_ambient_hud(&hud_handle, &st.overlays, &hud);
                     }
                 });
                 lock_unpoisoned(&app_state.background_tasks).push(hud_task);
@@ -7377,26 +8052,34 @@ pub fn run() {
             // Subscribe to engine events -> anti-lag pump, debounced UI refresh, throttled
             // transfer progress, non-focus-stealing arrivals, and coalesced tray/HUD sync.
             {
-                let rx = engine.subscribe();
                 let sink = TauriEventPumpSink {
                     app: handle.clone(),
                     state: app_state.clone(),
                 };
-                let shutting_down_for_pump = Arc::clone(&app_state.shutting_down);
-                let ev_task = tauri::async_runtime::spawn(async move {
-                    event_pump::run_engine_event_pump(
-                        rx,
-                        shutting_down_for_pump,
-                        CHANGED_DEBOUNCE,
-                        TRANSFER_PROGRESS_THROTTLE,
-                        sink,
-                    )
-                    .await;
-                });
+                let ev_task =
+                    tauri::async_runtime::spawn(supervise_event_pump(event_receiver, sink));
                 lock_unpoisoned(&app_state.background_tasks).push(ev_task);
             }
 
             app.manage(app_state.clone());
+            {
+                use tauri_plugin_fs::FsExt;
+                let state = Arc::downgrade(&app_state);
+                app.fs_scope().listen(move |event| {
+                    if let tauri::scope::fs::Event::PathAllowed(path) = event {
+                        if let Some(state) = state.upgrade() {
+                            remember_local_selection(&state, path);
+                        }
+                    }
+                });
+            }
+
+            #[cfg(windows)]
+            {
+                *lock_unpoisoned(&app_state.foreground_tracker) =
+                    paste_target::ForegroundTracker::start(&app_state);
+                remember_external_paste_target(&handle);
+            }
 
             // Graceful Unix signal handling (SIGTERM from launchd/systemd/kill, SIGINT from Ctrl+C)
             // so shutdown_app_services checkpoints SQLite WAL, closes iroh, and removes IPC/owner files.
@@ -7438,20 +8121,7 @@ pub fn run() {
                         else => return,
                     };
                     info!("received {received}; initiating graceful UniSync Desktop shutdown");
-                    let exit_handle = sig_handle.clone();
-                    if sig_handle
-                        .run_on_main_thread(move || {
-                            shutdown_app_services(&exit_handle);
-                            exit_handle.exit(0);
-                        })
-                        .is_err()
-                    {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            shutdown_app_services(&sig_handle);
-                            sig_handle.exit(0);
-                        })
-                        .await;
-                    }
+                    request_desktop_exit(&sig_handle);
                 });
                 lock_unpoisoned(&app_state.background_tasks).push(sig_task);
             }
@@ -7478,6 +8148,14 @@ pub fn run() {
                 &effective_hotkeys,
                 &startup_hotkey_result,
             );
+            let mut notices = lock_unpoisoned(&app_state.startup_notices);
+            match &startup_hotkey_result {
+                Ok(report) => notices.extend(report.failed.iter().map(|(action, _)| {
+                    format!("The {} shortcut could not be registered. Choose a new shortcut in Settings.", action.label())
+                })),
+                Err(_) => notices.push("Global shortcuts could not be registered. Check shortcut settings.".into()),
+            }
+            drop(notices);
             app_state.hotkey_registered.store(hotkey_ok, Ordering::Relaxed);
             lock_unpoisoned(&app_state.effective_os).hotkey_preset = effective_hotkey_preset;
 
@@ -7537,6 +8215,12 @@ pub fn run() {
                     &quit_item,
                 ],
             )?;
+            for (index, notice) in lock_unpoisoned(&app_state.startup_notices).iter().enumerate() {
+                let message = MenuItem::with_id(
+                    app, format!("startup-notice-{index}"), notice, false, None::<&str>,
+                )?;
+                menu.append(&message)?;
+            }
 
             *lock_unpoisoned(&app_state.tray_handles) = Some(TrayHandles {
                 status_item,
@@ -7550,7 +8234,7 @@ pub fn run() {
                     "../icons/tray.png"
                 ))?)
             } else {
-                tray.icon(app.default_window_icon().cloned().expect("default icon"))
+                tray.icon(app.default_window_icon().cloned().ok_or("Missing tray icon")?)
             };
             let _tray = tray
                 .tooltip("UniSync — Encrypted Clipboard & File Sharing")
@@ -7615,8 +8299,7 @@ pub fn run() {
                         });
                     }
                     "quit" => {
-                        shutdown_app_services(app);
-                        app.exit(0);
+                        request_desktop_exit(app);
                     }
                     _ => {}
                 })
@@ -7702,8 +8385,29 @@ pub fn run() {
 
             info!("UniSync Desktop ready (Aether v5.1 Lean 4-Label Topology + Team Circles + Spaces)");
             Ok(())
+        }
+    };
+
+    let setup_log_dir = log_dir.clone();
+    let desktop = tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(move |app| {
+            if let Err(error) = setup(app) {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    state.shutting_down.store(true, Ordering::Release);
+                }
+                startup::fail(&setup_log_dir, &error.to_string());
+            }
+            Ok(())
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. })
+                if window.label() == overlay_windows::MAIN_WINDOW_LABEL =>
+            {
+                register_dropped_local_selections(window.app_handle(), paths);
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 let shutting_down = window
                     .app_handle()
@@ -7724,21 +8428,23 @@ pub fn run() {
                     }
                 }
             }
-            #[cfg(windows)]
             WindowEvent::Focused(false) => {
-                let app = window.app_handle();
-                if let Some(win) = app.get_webview_window(window.label()) {
-                    remember_external_foreground_window(app, &win);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            WindowEvent::Focused(false) => {
-                let _ = remember_frontmost_app();
+                remember_external_paste_target(window.app_handle());
             }
             _ => {}
         })
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if webview.label() == overlay_windows::MAIN_WINDOW_LABEL {
+                    register_dropped_local_selections(webview.app_handle(), paths);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            reveal_mcp_token,
+            reveal_desktop_log,
+            take_startup_notices,
             get_appearance,
             set_appearance,
             get_clipboard_download_policy,
@@ -7789,6 +8495,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
+            pairing_join_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,
@@ -7803,6 +8510,7 @@ pub fn run() {
             set_incoming_sync_toasts,
             set_retention_policy,
             set_excluded_apps,
+            set_wayland_capture_unknown_source,
             set_autostart,
             configure_relay,
             export_backup,
@@ -7858,6 +8566,8 @@ pub fn run() {
             v5_commands::spaces::upsert_space_routing_rule,
             // Aether v5.1 — Sequential Paste Stack (9)
             v5_commands::stack::get_paste_stack_state,
+            v5_commands::stack::copy_paste_stack_joined,
+            get_ambient_hud_state,
             v5_commands::stack::arm_paste_stack,
             v5_commands::stack::enqueue_paste_stack,
             v5_commands::stack::dequeue_paste_stack,
@@ -7871,6 +8581,7 @@ pub fn run() {
             v5_commands::overlay::set_content_hidden,
             v5_commands::overlay::open_quick_overlay,
             v5_commands::overlay::hide_quick_overlay,
+            v5_commands::overlay::resize_quick_overlay_stack,
             v5_commands::overlay::switch_quick_overlay_mode,
             v5_commands::overlay::open_shelf_popover,
             v5_commands::overlay::hide_shelf_popover,
@@ -7884,49 +8595,196 @@ pub fn run() {
             v5_commands::remote_control::revoke_remote_control_grant,
         ])
         .build(tauri::generate_context!())
-        .expect("error building UniSync desktop")
-        .run(|app, event| match event {
-            tauri::RunEvent::ExitRequested { api, code, .. } => {
-                let shutting_down = app
-                    .try_state::<Arc<AppState>>()
-                    .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
-                if event_pump::should_prevent_exit_request(code, shutting_down) {
-                    api.prevent_exit();
-                }
+        .unwrap_or_else(|error| startup::fail(&log_dir, &error.to_string()));
+    desktop.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            let shutting_down = app
+                .try_state::<Arc<AppState>>()
+                .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
+            if event_pump::should_prevent_exit_request(code, shutting_down) {
+                api.prevent_exit();
             }
-            tauri::RunEvent::Exit => {
-                shutdown_app_services(app);
-            }
-            #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen {
+        }
+        tauri::RunEvent::Exit => {
+            shutdown_app_services(app);
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            let (main_visible, main_minimized) = app
+                .get_webview_window(overlay_windows::MAIN_WINDOW_LABEL)
+                .map(|w| {
+                    (
+                        w.is_visible().unwrap_or(false),
+                        w.is_minimized().unwrap_or(false),
+                    )
+                })
+                .unwrap_or((false, false));
+            if event_pump::should_show_main_on_macos_reopen(
                 has_visible_windows,
-                ..
-            } => {
-                let (main_visible, main_minimized) = app
-                    .get_webview_window(overlay_windows::MAIN_WINDOW_LABEL)
-                    .map(|w| {
-                        (
-                            w.is_visible().unwrap_or(false),
-                            w.is_minimized().unwrap_or(false),
-                        )
-                    })
-                    .unwrap_or((false, false));
-                if event_pump::should_show_main_on_macos_reopen(
-                    has_visible_windows,
-                    main_visible,
-                    main_minimized,
-                ) {
-                    show_standard_window(app, false, None);
-                }
+                main_visible,
+                main_minimized,
+            ) {
+                show_standard_window(app, false, None);
             }
-            _ => {}
-        });
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use unisync_core::ClipboardDownloadMode;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clipboard_write_timeout_starts_at_queueing() {
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        let write = await_windows_clipboard_write(completion_rx, Some(queued_rx));
+        tokio::pin!(write);
+        assert!(tokio::time::timeout(Duration::ZERO, &mut write)
+            .await
+            .is_err());
+        assert!(!completion_tx.is_closed());
+
+        let queued_at = tokio::time::Instant::now() - Duration::from_secs(3);
+        queued_tx.send(queued_at).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .expect("the queue timestamp should count toward the write timeout")
+            .unwrap_err();
+        assert!(error.contains("The clipboard did not respond"));
+        assert!(completion_tx.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clipboard_write_reports_preparation_failure_without_queueing() {
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        completion_tx
+            .send(Err(PlatformError::Other("Attachment unavailable".into())))
+            .unwrap();
+        drop(queued_tx);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            await_windows_clipboard_write(completion_rx, Some(queued_rx)),
+        )
+        .await
+        .expect("a preparation failure should end the wait without a queue signal")
+        .unwrap_err();
+        assert!(error.contains("Attachment unavailable"));
+    }
+
+    #[tokio::test]
+    async fn plugin_input_hydrates_large_text_and_html_in_full() {
+        let (_dir, engine) = test_engine("plugin text test", PlatformKind::Windows).await;
+        let text = format!("{}\nend of clip", "clipboard data\n".repeat(6000));
+        let html = format!("<article>{text}</article>");
+        let record = engine
+            .capture_manual_text(
+                text.clone(),
+                Some(html.clone()),
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record
+            .representations
+            .iter()
+            .any(|rep| rep.blob_ref.is_some()));
+        let input = build_plugin_input(&engine, record).await.unwrap();
+        assert_eq!(input.text.as_deref(), Some(text.as_str()));
+        assert_eq!(input.html.as_deref(), Some(html.as_str()));
+    }
+
+    #[tokio::test]
+    async fn plugin_saves_oversized_replacement_separately_and_rejects_a_stale_edit() {
+        let (_dir, engine) = test_engine("plugin output test", PlatformKind::Windows).await;
+        let record = engine
+            .capture_manual_text("Original".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let text = "full plugin result\n".repeat(5000);
+        let notice = apply_plugin_text_replacement(
+            &engine, record.id, record.updated_hlc, "test", text.clone(), None,
+        )
+        .await
+        .unwrap();
+        assert!(notice.contains("new clipboard item"));
+        let source = load_paste_candidate(&engine, record.id).unwrap().unwrap();
+        assert_eq!(source.plain_text_preview().as_deref(), Some("Original"));
+        let page = engine.search_page(&ShelfSearchFilter { limit: 10, ..Default::default() }, None, false).unwrap();
+        let output = page.items.into_iter().find(|item| item.id != record.id).unwrap();
+        assert_eq!(build_plugin_input(&engine, output).await.unwrap().text, Some(text));
+
+        assert!(engine.edit_text(record.id, "Newer".into(), None).await.unwrap());
+        let result = apply_plugin_text_replacement(
+            &engine, record.id, record.updated_hlc, "test", "Stale".into(), None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("changed while the plugin was running"));
+        let current = load_paste_candidate(&engine, record.id).unwrap().unwrap();
+        assert_eq!(current.plain_text_preview().as_deref(), Some("Newer"));
+    }
+
+    #[test]
+    fn damaged_settings_preserve_original_and_pause_recovered_preferences() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("desktop_prefs.json");
+        let saved = DesktopPrefs {
+            wayland_capture_unknown_source: true,
+            excluded_apps: vec!["Private editor".into()],
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(root.path(), &saved).unwrap();
+        write_desktop_prefs_to_dir(root.path(), &DesktopPrefs::default()).unwrap();
+        let damaged = b"{\"excluded_apps\":[\"Private editor\"]";
+        std::fs::write(&path, damaged).unwrap();
+
+        let (prefs, original) = load_desktop_prefs(root.path()).unwrap();
+        assert_eq!(prefs.excluded_apps, saved.excluded_apps);
+        assert!(!prefs.capture_enabled);
+        assert!(!prefs.automatic_clipboard_sync);
+        assert!(!prefs.wayland_capture_unknown_source);
+        let original = original.unwrap();
+        assert!(original.new_backup);
+        assert_eq!(std::fs::read(&original.backup_path).unwrap(), damaged);
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+        let (_, second) = load_desktop_prefs(root.path()).unwrap();
+        let second = second.unwrap();
+        assert!(!second.new_backup);
+        assert_eq!(second.backup_path, original.backup_path);
+    }
+
+    #[test]
+    fn backed_up_settings_never_copy_a_migrated_relay_token_as_plaintext() {
+        let root = tempfile::tempdir().unwrap();
+        let mut legacy = DesktopPrefs {
+            relay_token: Some("synthetic-relay-secret".into()),
+            ..DesktopPrefs::default()
+        };
+        write_desktop_prefs_to_dir(root.path(), &legacy).unwrap();
+        let id = Uuid::now_v7();
+        legacy.relay_credential = Some(id);
+        write_desktop_prefs_to_dir(root.path(), &legacy).unwrap();
+
+        for name in ["desktop_prefs.json", "desktop_prefs.json.bak"] {
+            let raw = std::fs::read_to_string(root.path().join(name)).unwrap();
+            assert!(!raw.contains("synthetic-relay-secret"));
+            let disk: DesktopPrefs = serde_json::from_str(&raw).unwrap();
+            assert_eq!(disk.relay_credential, Some(id));
+            assert!(disk.relay_token.is_none());
+        }
+    }
 
     #[test]
     fn toggle_only_hides_when_visible_unminimized_and_focused() {
@@ -9403,6 +10261,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn linux_autostart_validates_desktop_entry_and_exec_escapes() {
+        let entry = r#"[Desktop Entry]
+Type=Application
+Exec="/opt/My\sApps/Uni\\\\Sync 100%%/\\$bin\\`\\".AppImage" --minimized
+"#;
+        let expected = Path::new(concat!(r#"/opt/My Apps/Uni\Sync 100%/$bin"#, "\x60\".AppImage"));
+        assert!(validate_linux_desktop_entry(entry, expected));
+        assert!(!validate_linux_desktop_entry(
+            entry,
+            Path::new(concat!(r#"/opt/My Apps/Uni\\Sync 100%/$bin"#, "\x60\".AppImage"))
+        ));
+
+        let legacy = r#"[Desktop Entry]
+Type=Application
+Exec="/opt/Uni\\Sync/\$bin.AppImage" --minimized
+"#;
+        assert!(validate_linux_desktop_entry(
+            legacy,
+            Path::new(r"/opt/Uni\Sync/$bin.AppImage")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_targets_the_appimage_instead_of_its_mount() {
+        let appimage = Path::new(r"/opt/My Apps/Uni\Sync 100%/$bin.AppImage");
+        let mounted_exe = Path::new("/tmp/.mount_UniSync/usr/bin/unisync-desktop");
+        assert_eq!(
+            linux_autostart_executable(Some(appimage.as_os_str().to_owned()), || {
+                panic!("an absolute APPIMAGE path should not need current_exe")
+            })
+            .unwrap(),
+            appimage
+        );
+        for invalid_appimage in [None, Some("relative.AppImage".into())] {
+            assert_eq!(
+                linux_autostart_executable(invalid_appimage, || Ok(mounted_exe.to_path_buf()))
+                    .unwrap(),
+                mounted_exe
+            );
+        }
+        let entry =
+            unisync_platform_linux::render_xdg_autostart_desktop_entry(appimage.to_str().unwrap())
+                .unwrap();
+        assert!(validate_linux_desktop_entry(&entry, appimage));
+        assert!(!validate_linux_desktop_entry(&entry, mounted_exe));
     }
 
     #[test]

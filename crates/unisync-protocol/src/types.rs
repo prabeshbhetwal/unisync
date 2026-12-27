@@ -2,6 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ReplicaDeclineReason {
+    Scope,
+    Evicted,
+    Invalid,
+}
+
 /// Stable 128-bit device identifier derived from `BLAKE3(ed25519_public_key)[0..16]`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub [u8; 16]);
@@ -305,6 +312,9 @@ pub struct OtpInfo {
     /// Unix timestamp in milliseconds when the code was pasted/consumed on any Circle device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_at_ms: Option<u64>,
+    /// Deadline for a code badge attached to a clipboard record that must be retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_expires_at_ms: Option<u64>,
 }
 
 /// Intent-driven Smart View lens classification layered over UniSync's lossless 7-type model.
@@ -476,13 +486,13 @@ impl PasteRecord {
         for rep in &self.representations {
             if let Some(blob) = &rep.blob_ref {
                 for entry in &blob.file_manifest {
-                    validate_relative_path(&entry.relative_path)?;
+                    validate_clipboard_relative_path(&entry.relative_path)?;
                 }
                 if let Some(name) = &blob.file_name {
                     if name.contains('/') {
                         return Err(format!("invalid file_name: {name}"));
                     }
-                    validate_relative_path(name)
+                    validate_clipboard_relative_path(name)
                         .map_err(|e| format!("invalid file_name ({name}): {e}"))?;
                 }
             }
@@ -493,6 +503,19 @@ impl PasteRecord {
 
 /// Strict path traversal guard for incoming remote file manifests.
 pub fn validate_relative_path(path: &str) -> Result<(), String> {
+    validate_clipboard_relative_path(path)?;
+    #[cfg(windows)]
+    for segment in path.split('/') {
+        if !valid_windows_file_name(segment) {
+            return Err(format!("This file name cannot be saved on Windows: {segment}"));
+        }
+    }
+    Ok(())
+}
+
+/// Clipboard metadata uses portable relative paths. The destination filesystem
+/// determines how each component is named when the attachment is materialized.
+pub fn validate_clipboard_relative_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err("empty relative path".into());
     }
@@ -510,16 +533,12 @@ pub fn validate_relative_path(path: &str) -> Result<(), String> {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(format!("unsafe path segment in: {path}"));
         }
-        #[cfg(windows)]
-        if !valid_windows_file_name(segment) {
-            return Err(format!("This file name cannot be saved on Windows: {segment}"));
-        }
     }
     Ok(())
 }
 
 #[cfg(any(windows, test))]
-fn valid_windows_file_name(name: &str) -> bool {
+pub fn valid_windows_file_name(name: &str) -> bool {
     if name.ends_with([' ', '.'])
         || name
             .chars()
@@ -545,7 +564,7 @@ fn windows_clipboard_file_names_are_compatible_with_native_file_actions() {
 
 #[cfg(test)]
 #[test]
-fn blob_file_name_rejects_unsafe_and_reserved_names() {
+fn blob_file_name_rejects_unsafe_paths_but_accepts_portable_metadata() {
     let make_record = |name: &str| PasteRecord {
         id: Uuid::now_v7(),
         origin_device_id: DeviceId([1; 16]),
@@ -591,12 +610,8 @@ fn blob_file_name_rejects_unsafe_and_reserved_names() {
             "expected rejection for {bad:?}"
         );
     }
-    #[cfg(windows)]
-    for bad in ["CON", "NUL.txt", "AUX", "COM1.log", "file:ads", "trail."] {
-        assert!(
-            make_record(bad).validate_file_paths().is_err(),
-            "expected Windows rejection for {bad:?}"
-        );
+    for name in ["CON", "NUL.txt", "AUX", "COM1.log", "file:ads", "trail."] {
+        assert!(make_record(name).validate_file_paths().is_ok());
     }
 }
 
@@ -936,6 +951,7 @@ mod otp_protocol_tests {
                 sender_label: Some("Google".into()),
                 confidence: 96,
                 consumed_at_ms: None,
+                badge_expires_at_ms: None,
             }),
         };
 

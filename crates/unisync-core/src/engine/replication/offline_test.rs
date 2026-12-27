@@ -1,5 +1,5 @@
 use super::*;
-use crate::relay_client::MailboxEntry;
+use crate::relay_client::{MailboxEntry, RelayError};
 use std::collections::HashSet;
 use std::future::Future;
 use std::process::{Child, Command, Stdio};
@@ -55,7 +55,8 @@ async fn eventually<T, F: Future<Output = Option<T>>>(
             if let Some(result) = attempt().await {
                 return result;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The test reader shares the relay's loopback quota with the device workers.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
     .await
@@ -112,11 +113,17 @@ async fn capture(engine: &Arc<UniSyncEngine>, text: String, formats: &[&str]) ->
 async fn read_mailbox(client: &RelayClient, tag: &str) -> Vec<MailboxEntry> {
     let mut entries = Vec::new();
     let mut after = 0;
+    let mut rate_limit_retries = 0;
     loop {
-        let page = client
-            .poll_mailbox(tag, after)
-            .await
-            .expect("companion relay must implement ordered mailbox pagination");
+        let page = match client.poll_mailbox(tag, after).await {
+            Ok(page) => page,
+            Err(RelayError::Status(429)) if rate_limit_retries < 12 => {
+                rate_limit_retries += 1;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            Err(error) => panic!("companion relay must implement ordered mailbox pagination: {error:?}"),
+        };
         let Some(last) = page.last() else {
             return entries;
         };
@@ -135,6 +142,7 @@ fn delivered_ids(entries: &[MailboxEntry], route: CircleId, key: &[u8; 32]) -> H
                     state,
                     live: false,
                     bridge_source: None,
+                    ..
                 } => Some(state.base.id),
                 // The first mailbox publication also carries the signed Circle head.
                 WireMessage::CircleSyncResponse {
@@ -238,6 +246,12 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     }
     let tombstone = capture(&sender, "offline delete".into(), &[]).await;
     public_ids.insert(tombstone);
+    sender.set_clip_space(tombstone, SpaceId::Personal).await.unwrap();
+    let before_delete = sender.storage.replica_for_delivery(circle, tombstone).unwrap().unwrap();
+    let digest = replica_state_digest(&before_delete).unwrap();
+    for recipient in [receiver_profile.device_id, apple_profile.device_id] {
+        sender.storage.acknowledge_replica(recipient, tombstone, digest).unwrap();
+    }
     sender.delete_item(tombstone, false).await.unwrap();
     let mut legacy = sender.storage.get_item(tombstone).unwrap().unwrap();
     legacy.id = Uuid::now_v7();
@@ -246,6 +260,20 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         .storage
         .insert_or_merge_paste(&legacy, &[], false)
         .unwrap();
+    let mut scrubbed_ids = HashSet::new();
+    for index in 0..=MAILBOX_PAGE {
+        let id = capture(&sender, format!("scrubbed offline deletion {index}"), &[]).await;
+        sender.delete_item(id, false).await.unwrap();
+        scrubbed_ids.insert(id);
+        public_ids.insert(id);
+    }
+    sender.storage.with_conn(|conn| {
+        for id in &scrubbed_ids {
+            conn.execute("UPDATE paste_items SET deleted_at_ms = 0 WHERE id = ?1", [id.to_string()])?;
+        }
+        Ok(())
+    }).unwrap();
+    sender.storage.run_gc(now_unix_ms(), u64::MAX, u64::MAX).unwrap();
     sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
     let web_id = capture(&sender, "browser-compatible fresh capture".into(), &[]).await;
     public_ids.insert(web_id);
@@ -276,6 +304,16 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         delivered_ids(&uploaded.0, receiver_route, &receiver_key),
         receiver_ids
     );
+    for entry in &uploaded.0 {
+        if let Ok(WireMessage::ReplicaPush { state, .. }) =
+            open_relay_envelope(receiver_route, &receiver_key, &entry.envelope)
+        {
+            if scrubbed_ids.contains(&state.base.id) {
+                assert!(state.base.is_deleted && state.base.representations.is_empty());
+                assert_eq!(state.base.updated_hlc, state.base.created_hlc);
+            }
+        }
+    }
     assert_eq!(
         delivered_ids(&uploaded.1, apple_route, &apple_key),
         public_ids
@@ -377,6 +415,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         epoch,
         &receiver_key,
         &WireMessage::ReplicaPush {
+            revision_digest: None,
             bridge_source: None,
             state: Box::new(duplicate),
             live: true,
@@ -444,6 +483,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         || async { (pending(recipient, PlatformKind::Android) == 0).then_some(()) },
     )
     .await;
+    sender.storage.with_conn(|conn| {
+        conn.execute("UPDATE paste_items SET deleted_at_ms = 0 WHERE id = ?1", [tombstone.to_string()])?;
+        Ok(())
+    }).unwrap();
+    sender.storage.run_gc(now_unix_ms(), u64::MAX, u64::MAX).unwrap();
+    let scrubbed = sender.storage.replica_for_delivery(circle, tombstone).unwrap().unwrap();
+    assert!(scrubbed.base.representations.is_empty());
+    assert_eq!(pending(recipient, PlatformKind::Android), 0);
     assert_eq!(
         pending(apple_profile.device_id, PlatformKind::MacOs),
         public_ids.len()

@@ -76,7 +76,7 @@ export function useUpgradeGuide(status: StatusDto | undefined, blocked = false) 
   const installed = status?.app_version;
   const device = status?.device_id;
   const ready = status?.setup_completed;
-  const pairing = status?.nearby_pairing?.incoming;
+  const pairing = Boolean(status?.nearby_pairing);
 
   useEffect(() => {
     if (!installed || !device || ready === undefined || (ready && (blocked || pairing))) return;
