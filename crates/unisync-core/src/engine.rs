@@ -1420,15 +1420,6 @@ impl UniSyncEngine {
         ask_first: bool,
     ) -> Result<ActivePairingOffer, EngineError> {
         let now = now_unix_ms();
-        {
-            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            table.prune_with_guard(now, &mut guard);
-            table.record_uncommitted_attempts(&mut guard);
-            self.save_pairing_failures(&guard);
-            guard.issue_new_credential()?;
-        }
-
         let expires_at_ms = now.saturating_add(ttl_secs.saturating_mul(1000));
         let (secret_bytes, pin6, qr_uri) = match mode {
             PairingMode::Pin6 => {
@@ -1453,8 +1444,13 @@ impl UniSyncEngine {
         };
 
         {
-            // Under the sessions lock, so no request can keep the replaced code meanwhile.
-            let _table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            // Under one sessions lock, so no request can use the replaced code meanwhile.
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            table.prune_with_guard(now, &mut guard);
+            table.record_uncommitted_attempts(&mut guard);
+            self.save_pairing_failures(&guard);
+            guard.issue_new_credential()?;
             *self.pending_pairing.lock().expect("pairing lock") = Some(PendingAcceptorSecret {
                 ask_first,
                 mode,
@@ -1462,7 +1458,7 @@ impl UniSyncEngine {
                 expires_at_ms,
                 sessions: Vec::new(),
             });
-            self.nearby_pairing.forget_join_codes();
+            self.nearby_pairing.forget_join_codes(None);
         }
 
         Ok(ActivePairingOffer {
@@ -1476,8 +1472,11 @@ impl UniSyncEngine {
     /// Disarms the currently armed pairing credential (optionally only if it matches `mode`)
     /// so no new pairing intents are accepted while the PIN/QR view is inactive.
     /// Already-started SPAKE2 handshakes in `pairing_sessions` and active nearby-pairing
-    /// approvals remain intact so outstanding handshakes can finish cleanly.
+    /// approvals remain intact so outstanding handshakes can finish cleanly. A device that was
+    /// told to join again needs a new code.
     pub fn cancel_pairing_acceptor(&self, mode: Option<PairingMode>) {
+        let _table = self.pairing_sessions.lock().expect("pairing sessions lock");
+        self.nearby_pairing.forget_join_codes(mode);
         let mut pending = self.pending_pairing.lock().expect("pairing lock");
         if mode.is_none() || pending.as_ref().is_some_and(|p| Some(p.mode) == mode) {
             *pending = None;
@@ -5231,38 +5230,46 @@ impl UniSyncEngine {
             return;
         };
         let session_id = proof.session_id;
-        let checked = {
-            let hold_ms = nearby_pairing::APPROVAL_WINDOW.as_millis() as u64 + 30_000;
-            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
-            let mut guard = self.pairing_guard.lock().expect("guard lock");
-            let checked = table.check_proof(now_unix_ms(), hold_ms, &proof, &mut guard);
-            self.save_pairing_failures(&guard);
-            checked
-        };
-        let mut approval = None;
-        let refusal = match checked {
-            Ok(ProofCheck::Verified { profile, mode }) if !self.is_pre_approved(&session_id) => {
-                let (decision, join) = tokio::select! {
-                    decision = self.approve_join(session_id, mode, &profile) => decision,
-                    // The joining device may come back on another route with the same session.
-                    () = closed => return,
-                };
-                approval = Some(join);
-                decision.refusal()
-            }
-            Ok(_) => None,
+        let approval = match self.check_pairing_proof(&proof) {
+            Ok(approval) => approval,
             Err(error) => {
                 debug!("pairing proof refused: {error}");
                 send_pairing_cancel(&mut send, session_id, public_pairing_reason(&error)).await;
                 return;
             }
         };
-        if let Some(reason) = refusal {
-            send_pairing_cancel(&mut send, session_id, reason.into()).await;
-            return;
+        if let Some(join) = &approval {
+            let decision = tokio::select! {
+                decision = self.wait_for_approval(join) => decision,
+                // The joining device may come back on another route with the same session.
+                () = closed => return,
+            };
+            if let Some(reason) = decision.refusal() {
+                send_pairing_cancel(&mut send, session_id, reason.into()).await;
+                return;
+            }
         }
         self.commit_pairing(&mut send, &proof, approval.as_ref())
             .await;
+    }
+
+    /// Verifies the proof. Returns what this device's user is asked, unless nobody has to be.
+    /// The connection is registered under the sessions lock, which adding the device also takes.
+    fn check_pairing_proof(
+        self: &Arc<Self>,
+        proof: &PairingProof,
+    ) -> Result<Option<JoinApproval>, PairingError> {
+        let hold_ms = nearby_pairing::APPROVAL_WINDOW.as_millis() as u64 + 30_000;
+        let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+        let mut guard = self.pairing_guard.lock().expect("guard lock");
+        let checked = table.check_proof(now_unix_ms(), hold_ms, proof, &mut guard);
+        self.save_pairing_failures(&guard);
+        Ok(match checked? {
+            ProofCheck::Verified { profile, mode } if !self.is_pre_approved(&proof.session_id) => {
+                Some(self.register_join(proof.session_id, mode, &profile))
+            }
+            _ => None,
+        })
     }
 
     fn is_pre_approved(&self, session_id: &[u8; 16]) -> bool {

@@ -154,6 +154,8 @@ pub(super) struct JoinApproval {
     /// Number of the joining device's newest connection. The device has left the earlier ones,
     /// even if this device has not noticed yet, so they must not use up the approval.
     newest: watch::Sender<u64>,
+    /// Number of the connection that holds this copy.
+    number: u64,
     /// The device was told to join again, so its absence does not end the question.
     join_again: Arc<AtomicBool>,
     used: Arc<AtomicBool>,
@@ -189,6 +191,9 @@ impl JoinApproval {
     pub(super) fn for_commit(&self, circle: &str) -> JoinDecision {
         if self.used.load(Ordering::Acquire) {
             return JoinDecision::Used;
+        }
+        if *self.newest.borrow() != self.number {
+            return JoinDecision::NotYet;
         }
         let decision = *self.decision.borrow();
         self.ended(circle)
@@ -374,9 +379,12 @@ impl NearbyPairing {
         Some(code.secret)
     }
 
-    /// A newly shown code replaces every earlier one.
-    pub(super) fn forget_join_codes(&self) {
-        self.join_codes.lock().expect("join codes").clear();
+    /// Retires the codes that devices could join again with, optionally only those of `mode`.
+    pub(super) fn forget_join_codes(&self, mode: Option<PairingMode>) {
+        self.join_codes
+            .lock()
+            .expect("join codes")
+            .retain(|_, code| mode.is_some_and(|mode| mode != code.mode));
     }
 
     /// An approval admits a device once.
@@ -452,81 +460,85 @@ impl UniSyncEngine {
 
     /// Asks this device's user whether the device that proved the code may join. Every connection
     /// carrying the same session shares one question and one answer, and so does a device that was
-    /// told to join again. Check the returned approval once more when adding the device.
-    pub(super) async fn approve_join(
+    /// told to join again. Call this under the sessions lock: the new connection replaces the
+    /// device's earlier ones. Check the approval once more when adding the device.
+    pub(super) fn register_join(
         self: &Arc<Self>,
         session_id: [u8; 16],
         mode: PairingMode,
         joining: &DeviceProfile,
-    ) -> (JoinDecision, JoinApproval) {
+    ) -> JoinApproval {
         let circle = super::membership_tag(self.circle.read().expect("circle lock").as_ref());
-        let (join, wait) = {
-            let mut joins = self.nearby_pairing.joins.lock().expect("join approvals");
-            joins.retain(|_, join| join.created.elapsed() < JOIN_DECISION_RETENTION);
-            if let Some(code) = self
-                .nearby_pairing
-                .join_codes
-                .lock()
-                .expect("join codes")
-                .get_mut(&session_id)
-            {
-                code.proved = true;
-            }
-            let asked = joins
-                .get(&session_id)
-                .filter(|join| join.device == joining.device_id)
-                .or_else(|| {
-                    joins
-                        .values()
-                        .find(|join| join.continues_for(joining.device_id, &circle))
-                })
-                .cloned();
-            match asked {
-                Some(join) => {
-                    joins.insert(session_id, join.clone());
-                    (join, RECONNECTED_JOIN_WAIT)
-                }
-                None => {
-                    let join = JoinApproval {
-                        device: joining.device_id,
-                        decision: watch::channel(None).0,
-                        waiting: Arc::new(AtomicUsize::new(0)),
-                        newest: watch::channel(0).0,
-                        join_again: Arc::new(AtomicBool::new(false)),
-                        used: Arc::new(AtomicBool::new(false)),
-                        created: Instant::now(),
-                        circle: circle.clone(),
-                    };
-                    joins.insert(session_id, join.clone());
-                    let engine = self.clone();
-                    let question = join.clone();
-                    let device = (joining.device_name.clone(), joining.platform);
-                    tokio::spawn(async move {
-                        let answer = engine.ask_about_join(mode, device, &question).await;
-                        question.decision.send_replace(Some(answer));
-                    });
-                    (join, APPROVAL_WINDOW + Duration::from_secs(5))
-                }
-            }
-        };
-        // Once the device was added, its own session still gets the reply kept for it.
-        if !join.used.load(Ordering::Acquire) {
-            if let Some(ended) = join.ended(&circle) {
-                return (ended, join);
-            }
+        let mut joins = self.nearby_pairing.joins.lock().expect("join approvals");
+        joins.retain(|_, join| join.created.elapsed() < JOIN_DECISION_RETENTION);
+        if let Some(code) = self
+            .nearby_pairing
+            .join_codes
+            .lock()
+            .expect("join codes")
+            .get_mut(&session_id)
+        {
+            code.proved = true;
         }
-        let _waiting = Waiting::new(join.waiting.clone());
-        let mut number = 0;
+        let asked = joins
+            .get(&session_id)
+            .filter(|join| join.device == joining.device_id)
+            .or_else(|| {
+                joins
+                    .values()
+                    .find(|join| join.continues_for(joining.device_id, &circle))
+            })
+            .cloned();
+        let mut join = asked.unwrap_or_else(|| {
+            let join = JoinApproval {
+                device: joining.device_id,
+                decision: watch::channel(None).0,
+                waiting: Arc::new(AtomicUsize::new(0)),
+                newest: watch::channel(0).0,
+                number: 0,
+                join_again: Arc::new(AtomicBool::new(false)),
+                used: Arc::new(AtomicBool::new(false)),
+                created: Instant::now(),
+                circle,
+            };
+            let engine = self.clone();
+            let question = join.clone();
+            let device = (joining.device_name.clone(), joining.platform);
+            tokio::spawn(async move {
+                let answer = engine.ask_about_join(mode, device, &question).await;
+                question.decision.send_replace(Some(answer));
+            });
+            join
+        });
         join.newest.send_modify(|newest| {
             *newest += 1;
-            number = *newest;
+            join.number = *newest;
         });
+        joins.insert(session_id, join.clone());
+        join
+    }
+
+    /// Waits for the answer to the question that `join` was registered for.
+    pub(super) async fn wait_for_approval(&self, join: &JoinApproval) -> JoinDecision {
+        // Once the device was added, its own session still gets the reply kept for it.
+        if !join.used.load(Ordering::Acquire) {
+            let circle = super::membership_tag(self.circle.read().expect("circle lock").as_ref());
+            if let Some(ended) = join.ended(&circle) {
+                return ended;
+            }
+        }
+        let wait = if join.number == 1 {
+            APPROVAL_WINDOW + Duration::from_secs(5)
+        } else {
+            RECONNECTED_JOIN_WAIT
+        };
+        let _waiting = Waiting::new(join.waiting.clone());
         let mut newest = join.newest.subscribe();
         let mut decision = join.decision.subscribe();
         let answered = tokio::select! {
             biased;
-            () = async { let _ = newest.wait_for(|newest| *newest > number).await; } => {
-                return (JoinDecision::NotYet, join);
+            () = async { let _ = newest.wait_for(|newest| *newest != join.number).await; } => {
+                return JoinDecision::NotYet;
             }
             answered = async {
                 timeout(wait, decision.wait_for(Option::is_some)).await.is_ok()
@@ -536,7 +548,7 @@ impl UniSyncEngine {
         if !answered && answer.is_none() {
             join.join_again.store(true, Ordering::Release);
         }
-        (answer.unwrap_or(JoinDecision::NotYet), join)
+        answer.unwrap_or(JoinDecision::NotYet)
     }
 
     async fn ask_about_join(
@@ -2078,6 +2090,66 @@ mod tests {
         for engine in [host, first, second] {
             engine.shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_replaced_after_its_approval_does_not_add_the_device() {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
+        let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
+        let pin = host
+            .offer_pairing(PairingMode::Pin6, 60)
+            .unwrap()
+            .pin6
+            .unwrap();
+        let session = pin_session(&old, &pin);
+        let intent = session.lock().unwrap().intent().clone();
+        let offer = host.answer_pairing_intent(old.device_id(), &intent).unwrap();
+        let proof = session.lock().unwrap().handle_offer(&offer).unwrap();
+
+        let earlier = host.check_pairing_proof(&proof).unwrap().unwrap();
+        let question = prompt(&host).await.request_id;
+        host.respond_to_nearby_pairing(question, true).unwrap();
+        assert_eq!(host.wait_for_approval(&earlier).await, JoinDecision::Approved);
+
+        // The device connects again before the earlier connection adds it.
+        let newest = host.check_pairing_proof(&proof).unwrap().unwrap();
+        let conn = old
+            .quic
+            .connect_for_pairing(host.local_quic_addr())
+            .await
+            .unwrap();
+        let (send, _recv) = conn.open_bi().await.unwrap();
+        let mut send = PeerSendStream::Quic(send);
+        host.commit_pairing(&mut send, &proof, Some(&earlier)).await;
+        assert_eq!(host.active_members().len(), 1);
+        assert_eq!(host.wait_for_approval(&newest).await, JoinDecision::Approved);
+        host.commit_pairing(&mut send, &proof, Some(&newest)).await;
+        assert_eq!(host.active_members().len(), 2);
+        host.shutdown();
+        old.shutdown();
+    }
+
+    #[tokio::test]
+    async fn closing_the_offer_retires_the_code_a_device_could_join_again_with() {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
+        let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
+        let before = host.circle_snapshot();
+        let (pin, _left) = told_to_join_again(&host, &old).await;
+        let question = host.nearby_pairing_prompt().unwrap().request_id;
+
+        // Closing the other kind of offer changes nothing.
+        host.cancel_pairing_acceptor(Some(PairingMode::QrSecret));
+        assert_eq!(host.nearby_pairing.join_codes.lock().unwrap().len(), 1);
+
+        host.cancel_pairing_acceptor(Some(PairingMode::Pin6));
+        host.respond_to_nearby_pairing(question, true).unwrap();
+        let reason = join_like_0_12(&old, &host, &pin).await.unwrap_err();
+        assert!(reason.contains("Show a new code"), "{reason}");
+        assert_eq!(host.circle_snapshot(), before);
+        host.shutdown();
+        old.shutdown();
     }
 
     /// A service that has no protocol in common with UniSync.
