@@ -222,7 +222,7 @@ async fn received_files_are_sealed_and_removed_with_their_item() {
     guest.respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
     until("the file arrives", || !guest.list_team_inbox(Some(tid)).unwrap().is_empty()).await;
 
-    let data = guest.config.data_dir.clone();
+    let data = guest.team_runtime.data_dir.clone();
     let hash = *blake3::hash(content).as_bytes();
     let sealed = || std::fs::read_dir(data.join("team-blobs")).into_iter().flatten().flatten()
         .filter_map(|shard| std::fs::read_dir(shard.path()).ok()).flatten().flatten()

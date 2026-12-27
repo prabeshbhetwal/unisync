@@ -166,7 +166,7 @@ impl UniSyncEngine {
         for col in self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock").values() {
             needed.extend(col.expected_blobs.values().map(|(hash, _, _)| *hash));
         }
-        for path in blob_files(&self.config.data_dir.join("team-blobs")) {
+        for path in blob_files(&self.team_runtime.data_dir.join("team-blobs")) {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
             let Some(hash) = hex::decode(stem).ok().and_then(|h| <[u8; 32]>::try_from(h).ok()) else {
                 continue;

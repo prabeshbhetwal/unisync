@@ -603,6 +603,7 @@ pub(super) struct TeamRuntime {
     user_profile: RwLock<TeamUserProfile>,
     user_updated_at_ms: RwLock<u64>,
     team_blob_store: BlobStore,
+    data_dir: PathBuf,
     /// Set when a stored file may no longer be needed.
     files_changed: AtomicBool,
     /// Held for reading while a received file has no inbox item yet.
@@ -864,6 +865,7 @@ impl TeamRuntime {
             user_profile: RwLock::new(user_profile),
             user_updated_at_ms: RwLock::new(updated_at_ms),
             team_blob_store,
+            data_dir: config.data_dir.clone(),
             files_changed: AtomicBool::new(true),
             files_in_use: AsyncRwLock::new(()),
             active_room_codes: Mutex::new(HashMap::new()),
@@ -5873,7 +5875,7 @@ impl UniSyncEngine {
             let bytes = total_size(offer.items.iter()
                 .filter(|i| wanted.is_none_or(|ids| ids.contains(&i.team_item_id)))
                 .map(|i| i.total_size_bytes));
-            if !has_room_for(&self.config.data_dir, bytes) {
+            if !has_room_for(&self.team_runtime.data_dir, bytes) {
                 return Err(EngineError::State(
                     "There is not enough free space on this device for these items".into(),
                 ));
@@ -7399,7 +7401,7 @@ impl UniSyncEngine {
                         || auto_accept_policy == TeamAutoAcceptPolicy::AutoAcceptAll
                         || (auto_accept_policy == TeamAutoAcceptPolicy::AutoAcceptUnder10Mb
                             && total_bytes <= TEAM_AUTO_ACCEPT_UNDER_10MB_BYTES))
-                    && has_room_for(&self.config.data_dir, total_bytes);
+                    && has_room_for(&self.team_runtime.data_dir, total_bytes);
 
                 let snapshot =
                     build_arrival_offer_snapshot(&incoming_row, team_name, team_monogram, &items);
@@ -7741,7 +7743,7 @@ impl UniSyncEngine {
                     *exp_hash == blob_hash && *exp_size == expected_remaining_bytes
                 })
         };
-        if !expected || !has_room_for(&self.config.data_dir, expected_remaining_bytes) {
+        if !expected || !has_room_for(&self.team_runtime.data_dir, expected_remaining_bytes) {
             let _ = send.reset(1u32.into());
             return;
         }
