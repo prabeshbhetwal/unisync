@@ -116,6 +116,7 @@ pub enum WireMessage {
         circle_epoch: u64,
     },
     ReplicaHello,
+    ReplicaRevisionHello,
     /// Exchange the latest signed receiving-device rule on a separate stream.
     ClipboardDownloadPolicyExchange {
         circle_id: CircleId,

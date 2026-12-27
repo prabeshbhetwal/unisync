@@ -554,6 +554,7 @@ pub struct UniSyncEngine {
     remote_control: remote_control::RemoteControl,
     transfers: Arc<FileTransferStore>,
     materialized_clipboard: Mutex<MaterializedClipboardGuard>,
+    revision_capable_peers: Mutex<HashSet<DeviceId>>,
     otp_config: RwLock<OtpConfig>,
     imap_watcher: Mutex<Option<ImapOtpWatcherHandle>>,
     events: EngineEventBus,
@@ -792,6 +793,7 @@ impl UniSyncEngine {
             remote_control: remote_control::RemoteControl::default(),
             transfers,
             materialized_clipboard: Mutex::new(materialized_guard),
+            revision_capable_peers: Mutex::new(HashSet::new()),
             otp_config: RwLock::new(otp_config),
             imap_watcher: Mutex::new(None),
             events,
@@ -1764,6 +1766,11 @@ impl UniSyncEngine {
         self.capture_text_inner(plain_text, html, rtf, probe, false, Default::default())
             .await
             .map(|saved| saved.map(|(rec, _)| rec))
+            .inspect(|saved| {
+                if let Some(record) = saved {
+                    self.storage.note_current_clipboard(record.id);
+                }
+            })
     }
 
     /// Routes a CLI or browser copy using the classified record and its capture timestamp.
@@ -2147,6 +2154,11 @@ impl UniSyncEngine {
             false,
         )
         .await
+        .inspect(|saved| {
+            if let Some(record) = saved {
+                self.storage.note_current_clipboard(record.id);
+            }
+        })
     }
 
     /// Explicitly captures a user-initiated image paste even when automatic capture is paused,
@@ -2261,6 +2273,7 @@ impl UniSyncEngine {
     /// Records that `record` was materialized onto the local OS clipboard (from a remote arrival
     /// or explicit history paste) so immediate recaptures lacking an origin marker are suppressed.
     pub fn note_clipboard_materialized(&self, record: &PasteRecord, plain_text_only: bool) {
+        self.storage.note_current_clipboard(record.id);
         self.materialized_clipboard
             .lock()
             .expect("materialized clipboard lock")
@@ -2291,7 +2304,11 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, false, false).await
+        self.capture_files_inner(paths, probe, false, false).await.inspect(|saved| {
+            if let Some(record) = saved {
+                self.storage.note_current_clipboard(record.id);
+            }
+        })
     }
 
     /// Explicitly captures user-selected local files even when automatic capture is paused,
@@ -5142,6 +5159,10 @@ impl UniSyncEngine {
         match msg {
             WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
             WireMessage::ReplicaHello => self.replica_peer(from_peer).map(|_| WireMessage::ReplicaHello),
+            WireMessage::ReplicaRevisionHello => self.replica_peer(from_peer).map(|_| {
+                self.revision_capable_peers.lock().expect("revision peers lock").insert(from_peer);
+                WireMessage::ReplicaRevisionHello
+            }),
             WireMessage::ClipboardDownloadPolicyExchange { circle_id, update } => {
                 if self.circle_id_and_epoch().ok().map(|(circle, _)| circle) != Some(circle_id) {
                     return None;

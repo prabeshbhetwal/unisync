@@ -1003,10 +1003,10 @@ export const api = {
     invoke<void>("configure_relay", { url, token, clearToken }),
 
   exportBackup: (path: string, passphrase: string) =>
-    invoke<void>("export_backup", { path, passphrase }),
+    invoke<Array<{ itemId: string; fileName: string | null }>>("export_backup", { path, passphrase }),
 
   importBackup: (path: string, passphrase: string) =>
-    invoke<number>("import_backup", { path, passphrase }),
+    invoke<{ imported: number; skipped: Array<{ itemId: string; fileName: string | null }> }>("import_backup", { path, passphrase }),
 
   // Direct Any-Size File Transfer
   listTransfers: () => invoke<FileTransferDto[]>("list_transfers"),

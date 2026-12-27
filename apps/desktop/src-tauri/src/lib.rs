@@ -6265,11 +6265,11 @@ async fn export_backup(
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<(), String> {
+) -> Result<Vec<unisync_core::backup::BackupSkippedItem>, String> {
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
-        let bytes = engine
-            .export_backup(&passphrase)
+        let report = engine
+            .export_backup_with_report(&passphrase, unisync_core::backup::DEFAULT_BACKUP_PAYLOAD_LIMIT)
             .map_err(|e| e.to_string())?;
         let dest = PathBuf::from(&path);
         let tmp = PathBuf::from(format!("{}.tmp.{}", dest.display(), std::process::id()));
@@ -6283,7 +6283,7 @@ async fn export_backup(
             }
             opts.open(&tmp).map_err(|e| e.to_string())?
         };
-        if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+        if let Err(err) = file.write_all(&report.value).and_then(|_| file.sync_all()) {
             drop(file);
             let _ = std::fs::remove_file(&tmp);
             return Err(err.to_string());
@@ -6292,7 +6292,8 @@ async fn export_backup(
         std::fs::rename(&tmp, &dest).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
-        })
+        })?;
+        Ok(report.skipped)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6303,13 +6304,12 @@ async fn import_backup(
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<usize, String> {
+) -> Result<serde_json::Value, String> {
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        engine
-            .import_backup(&bytes, &passphrase)
-            .map_err(|e| e.to_string())
+        let report = engine.import_backup_with_report(&bytes, &passphrase).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "imported": report.value, "skipped": report.skipped }))
     })
     .await
     .map_err(|e| e.to_string())?

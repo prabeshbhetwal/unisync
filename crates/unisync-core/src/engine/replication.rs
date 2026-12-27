@@ -204,6 +204,12 @@ impl UniSyncEngine {
         supports_spaces: bool,
     ) -> Result<Option<SpaceId>, ()> {
         let id = state.base.id;
+        if state.base.is_deleted && state.base.representations.is_empty()
+            && state.base.content_hash == [0; 32]
+            && !self.revision_capable_peers.lock().expect("revision peers lock").contains(&peer.device_id)
+        {
+            return Err(());
+        }
         let (allowed, grant) = self.can_replicate_item_to_peer(id, peer, supports_spaces);
         if !allowed || !state.scope.allows(peer.platform) {
             return Err(());
@@ -224,6 +230,7 @@ impl UniSyncEngine {
 
     /// Transport calls this on both sides after authenticating and registering the link.
     pub(super) async fn on_peer_ready(self: &Arc<Self>, peer_id: DeviceId) {
+        self.revision_capable_peers.lock().expect("revision peers lock").remove(&peer_id);
         self.resume_peer_transfers(peer_id);
         if let Err(error) = self.storage.wake_clipboard_downloads() {
             warn!("could not wake clipboard downloads: {error}");
@@ -258,7 +265,14 @@ impl UniSyncEngine {
                 return true;
             }
         }
-        let negotiated = matches!(
+        let revisions = matches!(
+            Self::replica_exchange(link, self, &WireMessage::ReplicaRevisionHello).await,
+            Some(WireMessage::ReplicaRevisionHello)
+        );
+        if revisions {
+            self.revision_capable_peers.lock().expect("revision peers lock").insert(link.device_id);
+        }
+        let negotiated = revisions || matches!(
             Self::replica_exchange(link, self, &WireMessage::ReplicaHello).await,
             Some(WireMessage::ReplicaHello)
         );
@@ -690,6 +704,9 @@ impl UniSyncEngine {
             source == incoming_space || state.base.expires_at_ms.is_none_or(|t| t <= now_unix_ms())
         }) {
             return decline(ReplicaDeclineReason::Invalid);
+        }
+        if revision_digest.is_some() {
+            self.revision_capable_peers.lock().expect("revision peers lock").insert(from_peer);
         }
         let (changed, local_digest) = match self.storage.accept_replica_with_bridge(
             &state, live.then_some(from_peer), bridge_source.is_some(),

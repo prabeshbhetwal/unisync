@@ -481,6 +481,18 @@ async fn backup_reports_missing_attachments_and_restores_available_legacy_clips(
     legacy.blobs.clear();
     let sealed = export_encrypted_backup(&legacy, pass).unwrap();
 
+    let limited_dir = tempdir().unwrap();
+    let limited = UniSyncEngine::start(test_config(limited_dir.path(), "Limited", PlatformKind::Linux))
+        .await.unwrap();
+    let existing = limited_dir.path().join("existing.bin");
+    std::fs::write(&existing, vec![24; 4_096]).unwrap();
+    limited.capture_local_files(vec![existing], &ClipboardProbe::default()).await.unwrap().unwrap();
+    limited.set_retention_policy(u64::MAX, 5_120);
+    let near_full = limited.import_backup_with_report(&complete, pass).unwrap();
+    assert_eq!(near_full.value, 1);
+    assert_eq!(near_full.skipped[0].item_id, file.id);
+    assert_eq!(near_full.skipped[0].reason, "storageLimit");
+
     let dst = UniSyncEngine::start(test_config(target.path(), "Dst", PlatformKind::Linux))
         .await.unwrap();
     let restored = dst.import_backup_with_report(&sealed, pass).unwrap();

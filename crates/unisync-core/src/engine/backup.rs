@@ -7,7 +7,7 @@ use unisync_protocol::{
 
 use crate::backup::{
     export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupOutcome,
-    BackupSkippedItem, DEFAULT_BACKUP_PAYLOAD_LIMIT,
+    BackupSkippedItem, DEFAULT_BACKUP_PAYLOAD_LIMIT, MAX_BACKUP_ATTACHMENT_BYTES,
 };
 use crate::storage::BackupRestoreRow;
 
@@ -120,8 +120,10 @@ impl UniSyncEngine {
         let mut omitted = Vec::new();
         // Reserve space for the archive envelope. Budget each record and its
         // deduplicated attachments before opening an in-place file.
-        let mut remaining = limit.min(DEFAULT_BACKUP_PAYLOAD_LIMIT).saturating_sub(1024);
-        for (record, space, scope) in self.storage.backup_items()? {
+        let mut remaining = limit.saturating_sub(1024);
+        let mut candidates = self.storage.backup_items()?;
+        candidates.sort_by_key(|(record, _, _)| record.primary_type.is_media_or_file());
+        for (record, space, scope) in candidates {
             let mut encoded = Vec::new();
             ciborium::into_writer(&record, &mut encoded)
                 .map_err(|error| EngineError::State(error.to_string()))?;
@@ -136,6 +138,10 @@ impl UniSyncEngine {
                         missing_attachment()
                     })?;
                 let mut load = |hash: &[u8; 32], size: u64, manifest: bool| {
+                    if size > MAX_BACKUP_ATTACHMENT_BYTES {
+                        over_limit = true;
+                        return Err(missing_attachment());
+                    }
                     let bytes = if let Some(bytes) = payloads.get(hash) {
                         bytes
                     } else {
@@ -277,7 +283,17 @@ impl UniSyncEngine {
                 self.blob_store.put_bytes(&blob.bytes)?;
             }
         }
-        let value = self.storage.restore_backup_rows(&records)?;
+        records.sort_by_key(|row| row.record.primary_type.is_media_or_file());
+        let (value, out_of_space) = self.storage.restore_backup_rows(&records)?;
+        for row in records
+            .iter()
+            .filter(|row| out_of_space.contains(&row.source_id))
+        {
+            omitted.push(BackupSkippedItem {
+                item_id: row.source_id,
+                ..skipped(&row.record, "storageLimit")
+            });
+        }
         Ok(BackupOutcome {
             value,
             skipped: omitted,

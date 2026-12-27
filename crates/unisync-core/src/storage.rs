@@ -503,6 +503,7 @@ pub struct Storage {
     conn: Mutex<Connection>,
     membership_revision: AtomicU64,
     media_capture_budget: AtomicU64,
+    current_clipboard: Mutex<Option<Uuid>>,
 }
 
 #[derive(Default)]
@@ -890,6 +891,7 @@ impl Storage {
             conn: Mutex::new(conn),
             membership_revision: AtomicU64::new(0),
             media_capture_budget: AtomicU64::new(u64::MAX),
+            current_clipboard: Mutex::new(None),
         };
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
@@ -2240,6 +2242,8 @@ impl Storage {
                         }
                         promoted.updated_hlc = promotion_hlc;
                         write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
+                        write_side_index(&tx, promoted.id, extra)?;
+                        tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1 AND kept_offline = 0", [promoted.id.to_string()])?;
                         update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                         tx.commit()?;
                         return Ok(InsertOutcome::PromotedExisting(promoted));
@@ -2326,6 +2330,7 @@ impl Storage {
                     promoted.updated_hlc = promotion_hlc;
                     write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
+                    tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1 AND kept_offline = 0", [promoted.id.to_string()])?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                     tx.commit()?;
                     return Ok(InsertOutcome::PromotedExisting(promoted));
@@ -2386,7 +2391,9 @@ impl Storage {
                 let bytes = extra.stored_media_bytes.unwrap_or({
                     if local_ref_paths.is_empty() { record.total_size_bytes } else { 0 }
                 });
-                self.ensure_media_capacity(&tx, record.origin_device_id, bytes, true)?;
+                if !self.ensure_media_capacity(&tx, record.origin_device_id, bytes, true)? {
+                    return Err(StorageError::Replication("clipboard media storage is full; free space or raise the storage limit".into()));
+                }
             }
             let mut base = record.clone();
             if clear_clipboard_expiry(&base) {
@@ -3683,12 +3690,16 @@ impl Storage {
         self.media_capture_budget.store(bytes, AtomicOrdering::Relaxed);
     }
 
+    pub(crate) fn note_current_clipboard(&self, id: Uuid) {
+        *self.current_clipboard.lock().expect("current clipboard lock") = Some(id);
+    }
+
     fn ensure_media_capacity(
         &self, tx: &rusqlite::Transaction<'_>, owner: DeviceId, additional: u64, replace_oldest: bool,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let limit = self.media_capture_budget.load(AtomicOrdering::Relaxed);
         if limit == u64::MAX || additional == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let stored: i64 = tx.query_row(
             "SELECT COALESCE(SUM(COALESCE(m.stored_bytes, CASE
@@ -3697,14 +3708,16 @@ impl Storage {
                 THEN 0 ELSE p.total_size_bytes END)), 0)
              FROM paste_items p LEFT JOIN clipboard_media_size m ON m.item_id = p.id
              WHERE p.origin_device_id = ?1 AND p.primary_type IN (3, 4) AND p.total_size_bytes > 0
+               AND p.is_deleted = 0 AND p.local_only_deleted = 0
              ",
             [owner.to_hex()], |row| row.get(0),
         )?;
         let mut excess = (stored as u64).saturating_add(additional).saturating_sub(limit);
         if excess == 0 {
-            return Ok(());
+            return Ok(true);
         }
         if replace_oldest && additional <= limit {
+            let current = self.current_clipboard.lock().expect("current clipboard lock").map(|id| id.to_string());
             let mut stmt = tx.prepare(
                 "SELECT p.id, COALESCE(m.stored_bytes, CASE
                     WHEN EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
@@ -3715,10 +3728,11 @@ impl Storage {
                    AND p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.is_pinned = 0
                    AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                    AND NOT EXISTS (SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1)
+                   AND (?2 IS NULL OR p.id != ?2)
                    AND stored > 0
                  ORDER BY p.updated_phys_ms, p.updated_logical, p.id",
             )?;
-            let mut rows = stmt.query([owner.to_hex()])?;
+            let mut rows = stmt.query(params![owner.to_hex(), current])?;
             let mut victims = Vec::new();
             while excess > 0 {
                 let Some(row) = rows.next()? else { break };
@@ -3731,10 +3745,10 @@ impl Storage {
                     tx.execute("DELETE FROM paste_items WHERE id = ?1", [&id])?;
                 }
                 replication::prune_evicted_replicas(tx)?;
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(StorageError::Replication("clipboard media storage is full; free space or raise the storage limit".into()))
+        Ok(false)
     }
 
     pub(crate) fn run_gc_with_expirations(
@@ -4006,10 +4020,11 @@ impl Storage {
     pub(crate) fn restore_backup_rows(
         &self,
         records: &[BackupRestoreRow],
-    ) -> Result<usize, StorageError> {
+    ) -> Result<(usize, HashSet<Uuid>), StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut restored = 0;
+        let mut out_of_space = HashSet::new();
         for BackupRestoreRow { source_id: source, record, space, scope, hashes, legacy } in records {
             let scope_value = replication::scope_value(*scope);
             let already_present: bool = tx.query_row(
@@ -4028,8 +4043,11 @@ impl Storage {
             if already_present {
                 continue;
             }
-            if record.primary_type.is_media_or_file() {
-                self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes, false)?;
+            if record.primary_type.is_media_or_file()
+                && !self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes, false)?
+            {
+                out_of_space.insert(*source);
+                continue;
             }
             replication::save_state(&tx, &ReplicaState {
                 scope: *scope,
@@ -4052,7 +4070,7 @@ impl Storage {
             restored += 1;
         }
         tx.commit()?;
-        Ok(restored)
+        Ok((restored, out_of_space))
     }
 
     /// Returns all distinct tags currently assigned to visible (non-expired) clipboard items (alphabetically sorted).
@@ -6488,12 +6506,48 @@ mod tests {
         assert!(storage.run_gc_with_expirations(1_000, 50, 4, Some(origin)).unwrap().orphaned.is_empty());
         assert!(storage.get_item(item.id).unwrap().is_some());
         assert!(storage.get_item(text.id).unwrap().is_some());
-        storage.set_media_capture_budget(6);
+        let mut pinned = make_file_record(origin, "pinned.txt", b"pin", false, 11, 0, None);
+        pinned.is_pinned = true;
+        let mut tagged = make_file_record(origin, "tagged.txt", b"tag", false, 12, 0, None);
+        tagged.tags.push("keep".into());
+        let offline = make_file_record(origin, "offline.txt", b"off", false, 13, 0, None);
+        let current = make_file_record(origin, "current.txt", b"now", false, 14, 0, None);
+        let deleted = make_file_record(origin, "deleted.txt", b"deleted", false, 15, 0, None);
+        for protected in [&pinned, &tagged, &offline, &current, &deleted] {
+            storage.insert_or_merge_paste(protected, &[], true).unwrap();
+        }
+        storage.finish_clipboard_download(offline.id, true, 3).unwrap();
+        storage.note_current_clipboard(current.id);
+        storage.apply_mutation(&PasteMutation::Delete {
+            item_id: deleted.id, hlc: HlcTimestamp::new(30, 0, origin),
+        }, false).unwrap();
+        storage.set_media_capture_budget(18);
         let next = make_file_record(origin, "next.txt", b"next", false, 1_100, 0, None);
         storage.insert_or_merge_paste(&next, &[], true).unwrap();
         assert!(storage.get_item(item.id).unwrap().is_none());
         assert!(storage.get_item(next.id).unwrap().is_some());
         assert!(storage.get_item(text.id).unwrap().is_some());
+        for protected in [&pinned, &tagged, &offline, &current] {
+            assert!(storage.get_item(protected.id).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn local_recopy_owns_the_bytes_of_previously_received_media() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        replication_circle(&storage);
+        let local = DeviceId([1; 16]);
+        let received = make_file_record(local, "recopy.bin", b"synthetic payload", false, 10, 0, None);
+        storage.accept_replica(&ReplicaState {
+            scope: SharingScope::Circle, base: received.clone(), mutations: Vec::new(),
+        }, None).unwrap();
+        let hash = received.representations[0].blob_ref.as_ref().unwrap().blob_hash;
+        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), Some(()));
+        let recopy = make_file_record(local, "recopy.bin", b"synthetic payload", false, 10_000, 0, None);
+        let promoted = storage.insert_paste_with_offers(&recopy, &[], true, SharingScope::Circle, &[], None).unwrap();
+        assert!(matches!(promoted, InsertOutcome::PromotedExisting(record) if record.id == received.id));
+        storage.run_gc_with_expirations(20_000, 100, 10_000, Some(local)).unwrap();
+        assert_eq!(storage.with_unreferenced_blob(&hash, || ()).unwrap(), None);
     }
 
     #[test]

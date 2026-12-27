@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 /// Magic header for encrypted UniSync backup files (`.unisync-backup`).
 pub const BACKUP_MAGIC: &[u8; 8] = b"UNISYNC1";
 
-pub const DEFAULT_BACKUP_PAYLOAD_LIMIT: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_BACKUP_PAYLOAD_LIMIT: u64 = u64::MAX;
+pub(crate) const MAX_BACKUP_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// One clip omitted from an otherwise usable export or restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

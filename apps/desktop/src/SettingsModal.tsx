@@ -1231,7 +1231,12 @@ export function SettingsModal({
       if (backupMode === "export") {
         const dest = await save({ defaultPath: "unisync-backup.unisync", filters });
         if (dest) {
-          await run(() => api.exportBackup(dest, backupPassphrase), "Encrypted backup exported");
+          await run(async () => {
+            const skipped = await api.exportBackup(dest, backupPassphrase);
+            notify("Encrypted backup exported", skipped.length
+              ? `${skipped.length} clips skipped · ${skipped.map(item => item.fileName ?? item.itemId).join(", ")}`
+              : undefined);
+          });
           setBackupMode(null);
           setBackupPassphrase("");
         }
@@ -2466,8 +2471,11 @@ export function SettingsModal({
             const req = pendingImport;
             setPendingImport(null);
             void run(async () => {
-              const added = await api.importBackup(req.path, req.passphrase);
-              notify("Backup imported", `${added} clips restored`);
+              const { imported, skipped } = await api.importBackup(req.path, req.passphrase);
+              const omissions = skipped.length
+                ? ` · ${skipped.length} clips skipped · ${skipped.map(item => item.fileName ?? item.itemId).join(", ")}`
+                : "";
+              notify("Backup imported", `${imported} clips restored${omissions}`);
             });
           }}
         />
