@@ -6169,9 +6169,13 @@ impl UniSyncEngine {
             {
                 return Err(EngineError::State("Team item no longer available".into()));
             }
-            // A clip with missing files must not look saved.
+            // A copy that fails is an error the person can retry. A file that is no
+            // longer here is not, so the rest of the clip is still saved and
+            // `bundle_available` tells the caller what is missing.
             for (_, (hash, size, _)) in expected_blobs_for_payload(0, &inbox_item.payload) {
-                self.copy_team_blob_to_personal(&hash, size)?;
+                if self.team_runtime.team_blob_store.has_blob(&hash) {
+                    self.copy_team_blob_to_personal(&hash, size)?;
+                }
             }
         }
 
