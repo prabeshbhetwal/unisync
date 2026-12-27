@@ -14,7 +14,7 @@ extern "C" {
     pub fn unisync_macos_pb_probe(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     pub fn unisync_macos_pb_read_snapshot(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
 
-    pub fn unisync_macos_pb_write_text_with_url(
+    pub fn unisync_macos_pb_write_text_if_unchanged(
         origin_ptr: *const u8,
         origin_len: usize,
         plain_ptr: *const u8,
@@ -25,6 +25,7 @@ extern "C" {
         html_len: usize,
         rtf_ptr: *const u8,
         rtf_len: usize,
+        expected_change_count: i64,
     ) -> i64;
 
     pub fn unisync_macos_pb_write_otp(
@@ -34,7 +35,11 @@ extern "C" {
         code_len: usize,
     ) -> i64;
 
-    pub fn unisync_macos_pb_clear_if_matches(code_ptr: *const u8, code_len: usize) -> i32;
+    pub fn unisync_macos_pb_clear_if_matches(
+        code_ptr: *const u8,
+        code_len: usize,
+        expected_change_count: i64,
+    ) -> i32;
 
     pub fn unisync_macos_decode_attributed_body(
         data_ptr: *const u8,
@@ -90,8 +95,9 @@ extern "C" {
     pub fn unisync_macos_begin_background_activity(
         reason_ptr: *const u8,
         reason_len: usize,
-    ) -> *mut c_void;
-    pub fn unisync_macos_end_background_activity(handle: *mut c_void);
+    ) -> u64;
+    pub fn unisync_macos_end_background_activity(handle: u64) -> bool;
+    pub fn unisync_macos_background_activity_active_count() -> u64;
     pub fn unisync_macos_register_wake_observer(
         callback: WakeCallbackFn,
         context: *mut c_void,
