@@ -3008,7 +3008,9 @@ mod tests {
         let mut cached_rec = missing_file_rec;
         cached_rec.content_hash = hash;
         cached_rec.total_size_bytes = payload.len() as u64;
-        if let Some(bref) = cached_rec.representations[0].blob_ref.as_mut() {
+        let file_rep = &mut cached_rec.representations[0];
+        file_rep.size_bytes = payload.len() as u64;
+        if let Some(bref) = file_rep.blob_ref.as_mut() {
             bref.blob_hash = hash;
             bref.total_size_bytes = payload.len() as u64;
             bref.file_manifest[0].blake3 = hash;
