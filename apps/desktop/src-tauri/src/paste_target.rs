@@ -9,6 +9,8 @@ pub(crate) enum PasteTarget {
     Mac(i32),
     #[cfg(target_os = "linux")]
     X11(u32),
+    #[cfg(target_os = "linux")]
+    Wayland(wayland::Target),
 }
 
 #[cfg(windows)]
@@ -18,6 +20,8 @@ pub(crate) use self::windows::ForegroundTracker;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
@@ -39,6 +43,11 @@ pub(crate) fn capture_external() -> Option<PasteTarget> {
     }
     #[cfg(target_os = "linux")]
     {
+        if unisync_platform_linux::detect_display_backend()
+            == unisync_platform_linux::DisplayBackend::Wayland
+        {
+            return wayland::capture().map(PasteTarget::Wayland);
+        }
         let window = unisync_platform_linux::get_linux_cursor_anchor().active_window?;
         let is_unisync = [&window.wm_class, &window.wm_instance]
             .into_iter()
@@ -60,7 +69,7 @@ pub(super) fn select(
     match source {
         Some(overlay_windows::MAIN_WINDOW_LABEL) => main_target(),
         Some(overlay_windows::QUICK_OVERLAY_LABEL) => state.overlays.paste_target(),
-        Some(overlay_windows::AMBIENT_HUD_LABEL) => capture_external(),
+        Some(overlay_windows::AMBIENT_HUD_LABEL) => capture_external().or_else(main_target),
         Some(overlay_windows::SHELF_POPOVER_LABEL) => {
             state.overlays.paste_target().or_else(main_target)
         }
@@ -137,6 +146,8 @@ pub(super) async fn send(
         }
         #[cfg(target_os = "linux")]
         PasteTarget::X11(xid) => x11::paste_to_focused(xid),
+        #[cfg(target_os = "linux")]
+        PasteTarget::Wayland(target) => wayland::paste_to_focused(target),
     })
     .await
     .map_err(|_| COPY_ONLY.to_string())?

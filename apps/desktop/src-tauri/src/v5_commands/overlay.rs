@@ -19,7 +19,10 @@ use unisync_protocol::PasteType;
 use uuid::Uuid;
 
 #[tauri::command]
-pub fn get_content_hidden(state: State<'_, Arc<AppState>>) -> bool {
+pub fn get_content_hidden(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> bool {
+    if window.label() == overlay_windows::AMBIENT_HUD_LABEL {
+        state.request_ambient_hud_sync();
+    }
     state.overlays.content_hidden()
 }
 

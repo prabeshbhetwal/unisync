@@ -186,7 +186,12 @@ fn parse_desktop_prefs(raw: &str) -> DesktopPrefs {
     }
 }
 
-fn load_desktop_prefs(data_dir: &Path) -> Result<(DesktopPrefs, Option<PathBuf>), String> {
+struct SettingsRecovery {
+    backup_path: PathBuf,
+    new_backup: bool,
+}
+
+fn load_desktop_prefs(data_dir: &Path) -> Result<(DesktopPrefs, Option<SettingsRecovery>), String> {
     let path = data_dir.join("desktop_prefs.json");
     let raw = match std::fs::read(&path) {
         Ok(raw) => raw,
@@ -199,16 +204,34 @@ fn load_desktop_prefs(data_dir: &Path) -> Result<(DesktopPrefs, Option<PathBuf>)
         return Ok((prefs, None));
     }
 
-    let saved = data_dir.join(format!("desktop_prefs.bad-{}.json", Uuid::now_v7()));
-    write_prefs_file(&saved, &raw)
-        .map_err(|err| format!("Unable to back up the damaged desktop settings: {err}"))?;
+    let prior_backup = std::fs::read_dir(data_dir)
+        .map_err(|err| format!("Unable to inspect the desktop settings backups: {err}"))?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("desktop_prefs.bad-") && name.ends_with(".json")
+                })
+        })
+        .map(|entry| entry.path())
+        .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == raw));
+    let new_backup = prior_backup.is_none();
+    let backup_path = match prior_backup {
+        Some(path) => path,
+        None => {
+            let path = data_dir.join(format!("desktop_prefs.bad-{}.json", Uuid::now_v7()));
+            write_prefs_file(&path, &raw)
+                .map_err(|err| format!("Unable to back up the damaged desktop settings: {err}"))?;
+            path
+        }
+    };
     let mut recovered: DesktopPrefs = std::fs::read(data_dir.join("desktop_prefs.json.bak"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     recovered.capture_enabled = false;
     recovered.automatic_clipboard_sync = false;
-    Ok((recovered, Some(saved)))
+    Ok((recovered, Some(SettingsRecovery { backup_path, new_backup })))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -866,6 +889,7 @@ pub(crate) struct AppState {
     pub(crate) prefs: Arc<RwLock<DesktopPrefs>>,
     pub(crate) prefs_writer: Arc<Mutex<()>>,
     pub(crate) paste_lock: tokio::sync::Mutex<()>,
+    text_edit_lock: tokio::sync::Mutex<()>,
     plugin_host: PluginHost,
     mcp_server: Mutex<Option<RunningMcpHttp>>,
     mcp_running: Arc<AtomicBool>,
@@ -877,7 +901,8 @@ pub(crate) struct AppState {
     pending_ui_refresh: AtomicBool,
     update_install_lock: Arc<tokio::sync::Mutex<()>>,
     recent_local_downloads: Mutex<VecDeque<PathBuf>>,
-    local_path_selections: Mutex<HashMap<PathBuf, Instant>>,
+    local_path_selections: Mutex<HashSet<PathBuf>>,
+    startup_notices: Mutex<Vec<String>>,
     last_external_paste_target: Mutex<Option<paste_target::PasteTarget>>,
     #[cfg(windows)]
     foreground_tracker: Mutex<Option<paste_target::ForegroundTracker>>,
@@ -1318,8 +1343,7 @@ impl AppState {
             max_storage_mb: prefs.max_storage_mb,
             sparkle_backend: sparkle_backend_label(),
             native_sparkle_active: native_sparkle_active()
-                && effective_update_feed_url(Some(prefs.sparkle_feed_url.clone()))
-                    == default_feed_url(),
+                && effective_update_feed_url(None) == default_feed_url(),
             sparkle_feed_url: prefs.sparkle_feed_url,
             auto_check_updates: prefs.auto_check_updates,
             mcp_running,
@@ -2929,6 +2953,14 @@ async fn reveal_desktop_log(state: State<'_, Arc<AppState>>) -> Result<(), Strin
 }
 
 #[tauri::command]
+fn take_startup_notices(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) -> Vec<String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Vec::new();
+    }
+    std::mem::take(&mut *lock_unpoisoned(&state.startup_notices))
+}
+
+#[tauri::command]
 fn get_appearance(state: State<'_, Arc<AppState>>) -> Appearance {
     read_unpoisoned(&state.prefs).appearance
 }
@@ -4289,10 +4321,7 @@ fn remember_local_selection(state: &AppState, path: &Path) {
     #[cfg(windows)]
     let path = mapped_path.as_path();
     if path.is_absolute() && !native_security::is_unc_or_scheme_path(&path.to_string_lossy()) {
-        let now = Instant::now();
-        let mut selections = lock_unpoisoned(&state.local_path_selections);
-        selections.retain(|_, expiration| *expiration > now);
-        selections.insert(path.to_path_buf(), now + Duration::from_secs(300));
+        lock_unpoisoned(&state.local_path_selections).insert(path.to_path_buf());
     }
 }
 
@@ -4311,13 +4340,18 @@ fn chosen_local_path(window: &tauri::WebviewWindow, raw: &str) -> Result<PathBuf
     }
     let state = window.state::<Arc<AppState>>();
     let chosen = window.label() == overlay_windows::MAIN_WINDOW_LABEL
-        && lock_unpoisoned(&state.local_path_selections)
-            .get(&path)
-            .is_some_and(|expiration| *expiration > Instant::now());
+        && lock_unpoisoned(&state.local_path_selections).contains(&path);
     if !chosen {
         return Err("Select the file or folder again in UniSync's file picker or drag it into the app.".into());
     }
     Ok(path)
+}
+
+fn forget_local_selections(state: &AppState, paths: &[PathBuf]) {
+    let mut selections = lock_unpoisoned(&state.local_path_selections);
+    for path in paths {
+        selections.remove(path);
+    }
 }
 
 #[tauri::command]
@@ -4345,12 +4379,13 @@ async fn stage_team_files(
     .await
     .map_err(|e| e.to_string())??;
     let mut items = Vec::with_capacity(paths.len());
-    for path in paths {
-        let record = state.engine.stage_team_file(path).await
+    for path in &paths {
+        let record = state.engine.stage_team_file(path.clone()).await
             .map_err(|_| "Could not prepare this file. Check access and try again.")?
             .ok_or("File unavailable or already added. Select it from your clipboard.")?;
         items.push(state.record_to_dto(&record));
     }
+    forget_local_selections(&state, &paths);
     Ok(items)
 }
 
@@ -4370,7 +4405,7 @@ async fn capture_dropped_files(
     };
     let captured = state
         .engine
-        .capture_manual_files(pb, &probe)
+        .capture_manual_files(pb.clone(), &probe)
         .await
         .map_err(|e| e.to_string())?;
     let count = captured
@@ -4385,6 +4420,7 @@ async fn capture_dropped_files(
             manifest_len.max(1)
         })
         .unwrap_or(0);
+    forget_local_selections(&state, &pb);
     Ok(count)
 }
 
@@ -4449,6 +4485,7 @@ async fn edit_text(
     new_html: Option<String>,
 ) -> Result<bool, String> {
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
+    let _edit_guard = state.text_edit_lock.lock().await;
     state
         .engine
         .edit_text(id, new_text, new_html)
@@ -4712,16 +4749,20 @@ async fn send_files(
         .iter()
         .map(|path| chosen_local_path(&window, path))
         .collect::<Result<_, _>>()?;
-    Ok(state
+    let offers: Vec<_> = state
         .engine
-        .send_files_with_results(ids, pbs, note)
+        .send_files_with_results(ids, pbs.clone(), note)
         .await
         .into_iter()
         .map(|(id, result)| RecipientOffer {
             peer_device_id: id.to_hex(),
             error: result.err().map(|error| error.to_string()),
         })
-        .collect())
+        .collect();
+    if !offers.is_empty() && offers.iter().all(|offer| offer.error.is_none()) {
+        forget_local_selections(&state, &pbs);
+    }
+    Ok(offers)
 }
 
 #[tauri::command]
@@ -4738,9 +4779,12 @@ async fn accept_transfer(
         .transpose()?;
     state
         .engine
-        .accept_transfer(id, override_dir)
+        .accept_transfer(id, override_dir.clone())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(path) = override_dir {
+        forget_local_selections(&state, &[path]);
+    }
     Ok(())
 }
 
@@ -4858,6 +4902,9 @@ async fn set_transfer_prefs(
             prefs.download_dir = clean_pref;
         })
         .await?;
+    if let Some(path) = &dir_opt {
+        forget_local_selections(&state, std::slice::from_ref(path));
+    }
     state.engine.set_transfer_config(auto_accept_files, dir_opt);
     let _ = app.emit("unisync://changed", ());
     Ok(())
@@ -4933,13 +4980,10 @@ async fn open_path(
 
 #[tauri::command]
 async fn check_for_updates(
-    state: State<'_, Arc<AppState>>,
     feed_url_override: Option<String>,
     interactive_native: bool,
 ) -> Result<UpdateCheckDto, String> {
-    let feed_url = effective_update_feed_url(
-        feed_url_override.or_else(|| Some(read_unpoisoned(&state.prefs).sparkle_feed_url.clone())),
-    );
+    let feed_url = effective_update_feed_url(feed_url_override);
 
     let current = env!("CARGO_PKG_VERSION");
 
@@ -5004,9 +5048,7 @@ async fn download_and_install_update(
         .try_lock_owned()
         .map_err(|_| "An update is already in progress.".to_string())?;
 
-    let feed_url = effective_update_feed_url(
-        feed_url_override.or_else(|| Some(read_unpoisoned(&state.prefs).sparkle_feed_url.clone())),
-    );
+    let feed_url = effective_update_feed_url(feed_url_override);
     #[cfg(target_os = "macos")]
     if feed_url == default_feed_url()
         && is_native_sparkle_available()
@@ -5196,6 +5238,44 @@ async fn build_plugin_input(
     Ok(PluginInput::from_record(&record))
 }
 
+async fn apply_plugin_text_replacement(
+    engine: &Arc<UniSyncEngine>,
+    id: Uuid,
+    original_revision: unisync_protocol::HlcTimestamp,
+    plugin_id: &str,
+    text: String,
+    html: Option<String>,
+) -> Result<String, String> {
+    let current = load_paste_candidate(engine, id)?
+        .ok_or("The clipboard item was removed while the plugin was running.")?;
+    if current.updated_hlc != original_revision {
+        return Err("The clipboard item changed while the plugin was running. Run it again on the latest version.".into());
+    }
+
+    match engine.edit_text(id, text.clone(), html.clone()).await {
+        Ok(true) => Ok("Plugin updated clipboard item".into()),
+        Ok(false) => Err("The plugin did not change the clipboard item.".into()),
+        Err(unisync_core::EngineError::Storage(unisync_core::StorageError::Replication(reason)))
+            if reason == "clipboard mutation exceeds limit" =>
+        {
+            let probe = ClipboardProbe {
+                source_app_name: Some(format!("Plugin: {plugin_id}")),
+                ..Default::default()
+            };
+            let saved = engine
+                .capture_manual_text(text, html, None, &probe)
+                .await
+                .map_err(|error| error.to_string())?;
+            if saved.is_some() {
+                Ok("Plugin saved the large result as a new clipboard item".into())
+            } else {
+                Err("The large plugin result could not be saved as a new clipboard item.".into())
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[tauri::command]
 async fn run_plugin_on_item(
     state: State<'_, Arc<AppState>>,
@@ -5206,6 +5286,7 @@ async fn run_plugin_on_item(
     state.overlays.require_visible_content()?;
     let rec =
         load_paste_candidate(&state.engine, id)?.ok_or_else(|| "item not found".to_string())?;
+    let original_revision = rec.updated_hlc;
     let input = build_plugin_input(&state.engine, rec).await?;
     let action = state
         .plugin_host
@@ -5215,12 +5296,10 @@ async fn run_plugin_on_item(
 
     match action {
         PluginAction::ReplaceClipboard { text, html } => {
-            state
-                .engine
-                .edit_text(id, text, html)
+            let _edit_guard = state.text_edit_lock.lock().await;
+            state.overlays.require_visible_content()?;
+            apply_plugin_text_replacement(&state.engine, id, original_revision, &plugin_id, text, html)
                 .await
-                .map_err(|e| e.to_string())?;
-            Ok("Plugin updated clipboard item".into())
         }
         PluginAction::NewPaste { text, html, tags } => {
             let probe = ClipboardProbe {
@@ -6593,15 +6672,18 @@ async fn export_backup(
     passphrase: String,
 ) -> Result<(), String> {
     let selected_path = chosen_local_path(&window, &path)?;
+    let destination = selected_path.clone();
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
         let bytes = engine
             .export_backup(&passphrase)
             .map_err(|e| e.to_string())?;
-        write_prefs_file(&selected_path, &bytes)
+        write_prefs_file(&destination, &bytes)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    forget_local_selections(&state, &[selected_path]);
+    Ok(())
 }
 
 #[tauri::command]
@@ -6612,15 +6694,18 @@ async fn import_backup(
     passphrase: String,
 ) -> Result<usize, String> {
     let selected_path = chosen_local_path(&window, &path)?;
+    let source = selected_path.clone();
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&selected_path).map_err(|e| e.to_string())?;
+    let imported = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
         engine
             .import_backup(&bytes, &passphrase)
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    forget_local_selections(&state, &[selected_path]);
+    Ok(imported)
 }
 
 #[tauri::command]
@@ -7255,16 +7340,20 @@ pub fn run() {
 
     let (mut prefs, damaged_settings) =
         load_desktop_prefs(&data_dir).unwrap_or_else(|reason| startup::fail(&data_dir, &reason));
-    if let Some(path) = damaged_settings.as_ref() {
-        startup::show_message(&format!(
-            "UniSync recovered from damaged settings. Clipboard capture and automatic sync are paused. The original settings were saved at:\n{}",
-            path.display()
-        ));
+    let mut startup_notices = Vec::new();
+    if let Some(recovery) = damaged_settings.as_ref().filter(|recovery| recovery.new_backup) {
+        let notice = format!(
+            "UniSync recovered from damaged settings. Clipboard capture and automatic sync are paused. A copy of the original settings is at {}.",
+            recovery.backup_path.display()
+        );
+        let _ = startup::append_diagnostic(&data_dir, &notice);
+        startup_notices.push(notice);
     }
 
     if let Err(reason) = restore_relay_credential(&data_dir, &mut prefs, damaged_settings.is_some())
     {
-        startup::show_message(&reason);
+        let _ = startup::append_diagnostic(&data_dir, &reason);
+        startup_notices.push(reason);
     }
 
     let device_name = prefs
@@ -7399,8 +7488,7 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             if prefs.auto_check_updates
-                && effective_update_feed_url(Some(prefs.sparkle_feed_url.clone()))
-                    == default_feed_url()
+                && effective_update_feed_url(None) == default_feed_url()
                 && is_native_sparkle_available()
             {
                 let _ = start_native_sparkle();
@@ -7563,6 +7651,7 @@ pub fn run() {
                 prefs: Arc::new(RwLock::new(prefs.clone())),
                 prefs_writer: Arc::new(Mutex::new(())),
                 paste_lock: tokio::sync::Mutex::new(()),
+                text_edit_lock: tokio::sync::Mutex::new(()),
                 plugin_host,
                 mcp_server: Mutex::new(None),
                 mcp_running: Arc::new(AtomicBool::new(false)),
@@ -7577,7 +7666,8 @@ pub fn run() {
                 pending_ui_refresh: AtomicBool::new(false),
                 update_install_lock: Arc::new(tokio::sync::Mutex::new(())),
                 recent_local_downloads: Mutex::new(VecDeque::new()),
-                local_path_selections: Mutex::new(HashMap::new()),
+                local_path_selections: Mutex::new(HashSet::new()),
+                startup_notices: Mutex::new(startup_notices),
                 last_external_paste_target: Mutex::new(None),
                 #[cfg(windows)]
                 foreground_tracker: Mutex::new(None),
@@ -7897,6 +7987,14 @@ pub fn run() {
                 &effective_hotkeys,
                 &startup_hotkey_result,
             );
+            let mut notices = lock_unpoisoned(&app_state.startup_notices);
+            match &startup_hotkey_result {
+                Ok(report) => notices.extend(report.failed.iter().map(|(action, _)| {
+                    format!("The {} shortcut could not be registered. Choose a new shortcut in Settings.", action.label())
+                })),
+                Err(_) => notices.push("Global shortcuts could not be registered. Check shortcut settings.".into()),
+            }
+            drop(notices);
             app_state.hotkey_registered.store(hotkey_ok, Ordering::Relaxed);
             lock_unpoisoned(&app_state.effective_os).hotkey_preset = effective_hotkey_preset;
 
@@ -7956,6 +8054,12 @@ pub fn run() {
                     &quit_item,
                 ],
             )?;
+            for (index, notice) in lock_unpoisoned(&app_state.startup_notices).iter().enumerate() {
+                let message = MenuItem::with_id(
+                    app, format!("startup-notice-{index}"), notice, false, None::<&str>,
+                )?;
+                menu.append(&message)?;
+            }
 
             *lock_unpoisoned(&app_state.tray_handles) = Some(TrayHandles {
                 status_item,
@@ -8179,6 +8283,7 @@ pub fn run() {
             get_status,
             reveal_mcp_token,
             reveal_desktop_log,
+            take_startup_notices,
             get_appearance,
             set_appearance,
             get_clipboard_download_policy,
@@ -8395,6 +8500,37 @@ mod tests {
         assert_eq!(input.html.as_deref(), Some(html.as_str()));
     }
 
+    #[tokio::test]
+    async fn plugin_saves_oversized_replacement_separately_and_rejects_a_stale_edit() {
+        let (_dir, engine) = test_engine("plugin output test", PlatformKind::Windows).await;
+        let record = engine
+            .capture_manual_text("Original".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let text = "full plugin result\n".repeat(5000);
+        let notice = apply_plugin_text_replacement(
+            &engine, record.id, record.updated_hlc, "test", text.clone(), None,
+        )
+        .await
+        .unwrap();
+        assert!(notice.contains("new clipboard item"));
+        let source = load_paste_candidate(&engine, record.id).unwrap().unwrap();
+        assert_eq!(source.plain_text_preview().as_deref(), Some("Original"));
+        let page = engine.search_page(&ShelfSearchFilter { limit: 10, ..Default::default() }, None, false).unwrap();
+        let output = page.items.into_iter().find(|item| item.id != record.id).unwrap();
+        assert_eq!(build_plugin_input(&engine, output).await.unwrap().text, Some(text));
+
+        assert!(engine.edit_text(record.id, "Newer".into(), None).await.unwrap());
+        let result = apply_plugin_text_replacement(
+            &engine, record.id, record.updated_hlc, "test", "Stale".into(), None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("changed while the plugin was running"));
+        let current = load_paste_candidate(&engine, record.id).unwrap().unwrap();
+        assert_eq!(current.plain_text_preview().as_deref(), Some("Newer"));
+    }
+
     #[test]
     fn damaged_settings_preserve_original_and_pause_recovered_preferences() {
         let root = tempfile::tempdir().unwrap();
@@ -8410,8 +8546,14 @@ mod tests {
         assert_eq!(prefs.excluded_apps, saved.excluded_apps);
         assert!(!prefs.capture_enabled);
         assert!(!prefs.automatic_clipboard_sync);
-        assert_eq!(std::fs::read(original.unwrap()).unwrap(), damaged);
+        let original = original.unwrap();
+        assert!(original.new_backup);
+        assert_eq!(std::fs::read(&original.backup_path).unwrap(), damaged);
         assert_eq!(std::fs::read(path).unwrap(), damaged);
+        let (_, second) = load_desktop_prefs(root.path()).unwrap();
+        let second = second.unwrap();
+        assert!(!second.new_backup);
+        assert_eq!(second.backup_path, original.backup_path);
     }
 
     #[test]

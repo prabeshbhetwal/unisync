@@ -4,7 +4,7 @@
 //! Actions supported:
 //! - [`HotkeyAction::CopiedStack`] — Cursor/caret-anchored Quick Copied Stack (`Alt+Shift+V`)
 //! - [`HotkeyAction::QuickShelf`] — Bottom-docked visual Quick Shelf
-//!   (`Command+Shift+V` macOS · `Alt+Shift+S` Windows · `Super+Shift+V` Linux)
+//!   (`Command+Shift+V` macOS · `Ctrl+Shift+V` Windows · `Super+Shift+V` Linux)
 //! - [`HotkeyAction::PasteNext`] — Zero-focus sequential FIFO/LIFO Paste Next
 //!   (`Control+Shift+V` macOS · `Ctrl+Alt+Shift+V` Windows/Linux)
 //! - [`HotkeyAction::MainWindow`] — Optional Main Split Studio shortcut (`None` by default)
@@ -154,7 +154,7 @@ impl HotkeyPrefs {
     /// Returns the canonical `CD-01`–`CD-05` standard defaults for `platform`:
     /// - macOS: `Alt+Shift+V` (Stack), `Command+Shift+V` (Shelf), `Control+Shift+V` (Paste Next)
     /// - Linux: `Alt+Shift+V` (Stack), `Super+Shift+V` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
-    /// - Windows: `Alt+Shift+V` (Stack), `Alt+Shift+S` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
+    /// - Windows: `Alt+Shift+V` (Stack), `Ctrl+Shift+V` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
     pub fn default_for_platform(platform: TargetPlatform) -> Self {
         Self::for_preset(HotkeyPresetId::Standard, platform)
     }
@@ -171,7 +171,7 @@ impl HotkeyPrefs {
                 match platform {
                     TargetPlatform::MacOs => "Command+Shift+V",
                     TargetPlatform::Linux => "Super+Shift+V",
-                    TargetPlatform::Windows => "Alt+Shift+S",
+                    TargetPlatform::Windows => "Ctrl+Shift+V",
                 },
             ),
             HotkeyPresetId::PlainTextPurist => ("Alt+Shift+V", "Alt+Shift+S"),
@@ -743,7 +743,24 @@ where
     F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
 {
     mark_main_thread();
-    register_hotkey_prefs_inner(app, prefs, None, true, callback)
+    let platform = TargetPlatform::current();
+    let mut seen = std::collections::HashSet::new();
+    let mut rejected = Vec::new();
+    let mut prepared = Vec::new();
+    for (action, raw) in prefs.bindings() {
+        match validate_single_hotkey(raw, platform).and_then(|chord| {
+            if !seen.insert(chord.clone()) {
+                return Err(format!("Duplicate shortcut '{raw}'."));
+            }
+            Shortcut::from_str(&chord.to_tauri_shortcut_str()).map_err(|err| err.to_string())
+        }) {
+            Ok(shortcut) => prepared.push((action, raw.to_string(), shortcut)),
+            Err(error) => rejected.push((action, error)),
+        }
+    }
+    let mut report = register_prepared_on_main_thread(app, prepared, None, callback)?;
+    report.failed.extend(rejected);
+    Ok(report)
 }
 
 /// Validates and registers all active shortcuts in `prefs` with `tauri-plugin-global-shortcut`,
@@ -914,7 +931,7 @@ mod tests {
 
         let win = HotkeyPrefs::default_for_platform(TargetPlatform::Windows);
         assert_eq!(win.copied_stack, "Alt+Shift+V");
-        assert_eq!(win.quick_shelf, "Alt+Shift+S");
+        assert_eq!(win.quick_shelf, "Ctrl+Shift+V");
         assert_eq!(win.paste_next, "Ctrl+Alt+Shift+V");
         assert_eq!(win.main_window, None);
         assert!(validate_hotkey_prefs_for_platform(&win, TargetPlatform::Windows).is_ok());
@@ -1350,7 +1367,7 @@ mod tests {
         // Equivalent modifier spelling still matches canonical Standard on Windows.
         let mut alt_spelling =
             HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
-        alt_spelling.quick_shelf = "Shift+Alt+s".into();
+        alt_spelling.quick_shelf = "Shift+Control+v".into();
         alt_spelling.main_window = Some("Ctrl+Alt+Shift+U".into());
         assert!(matches_canonical_preset_bindings(
             &alt_spelling,
@@ -1361,7 +1378,7 @@ mod tests {
         // Any customized preset binding MUST NOT match canonical Standard.
         let mut custom_shelf =
             HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
-        custom_shelf.quick_shelf = "Ctrl+Shift+V".into();
+        custom_shelf.quick_shelf = "Alt+Shift+S".into();
         assert!(!matches_canonical_preset_bindings(
             &custom_shelf,
             HotkeyPresetId::Standard,

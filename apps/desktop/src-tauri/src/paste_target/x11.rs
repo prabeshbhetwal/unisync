@@ -51,10 +51,10 @@ fn send_paste(target: Window) -> Result<(), Box<dyn Error>> {
         let pressed = connection.query_pointer(root)?.reply()?.mask;
         Ok(u16::from(pressed & modifier_mask) != 0)
     };
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + Duration::from_millis(1500);
     while modifiers_down()? {
-        if Instant::now() >= deadline {
-            return Err("X11 paste shortcut modifiers are held".into());
+        if Instant::now() >= deadline || !has_input_focus(&connection, target, root)? {
+            return Err("X11 paste shortcut is no longer ready".into());
         }
         thread::sleep(Duration::from_millis(10));
     }

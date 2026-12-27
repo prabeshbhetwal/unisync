@@ -101,9 +101,12 @@ fn modifiers_released() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0)
 }
 
-fn wait_for_hotkey_release() -> bool {
-    let deadline = Instant::now() + Duration::from_millis(250);
+fn wait_for_hotkey_release(focused: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
+        if !focused() {
+            return false;
+        }
         if modifiers_released() {
             return true;
         }
@@ -122,7 +125,7 @@ pub(super) fn paste_to_focused(hwnd: isize, pid: u32) -> Result<(), String> {
     let focused = || get_foreground_hwnd() == Some(hwnd) && window_pid(hwnd) == pid;
     if window_pid(hwnd) != pid
         || (!focused() && !restore_foreground_hwnd(hwnd, Duration::from_millis(250)))
-        || !wait_for_hotkey_release()
+        || !wait_for_hotkey_release(focused)
     {
         return Err(COPY_ONLY.into());
     }
