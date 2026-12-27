@@ -7965,11 +7965,7 @@ pub fn run() {
                     "../icons/tray.png"
                 ))?)
             } else {
-                let icon = app
-                    .default_window_icon()
-                    .cloned()
-                    .ok_or("The UniSync tray icon is unavailable.")?;
-                tray.icon(icon)
+                tray.icon(app.default_window_icon().cloned().ok_or("Missing tray icon")?)
             };
             let _tray = tray
                 .tooltip("UniSync — Encrypted Clipboard & File Sharing")
