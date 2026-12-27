@@ -351,6 +351,18 @@ impl UniSyncEngine {
         Ok(saved)
     }
 
+    /// Keeps the Personal clean-up from removing a file that no clip refers to
+    /// yet. A clean-up that is already running is given time to end.
+    pub(super) fn keep_personal_files(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, EngineError> {
+        for _ in 0..200 {
+            if let Ok(guard) = self.blob_lifecycle.try_read() {
+                return Ok(guard);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(EngineError::State("Clean-up is running. Try again in a moment.".into()))
+    }
+
     /// Copies an item's file into the Personal store without holding it in memory.
     pub(super) fn copy_team_blob_to_personal(&self, hash: &[u8; 32], size: u64) -> Result<(), EngineError> {
         if self.blob_store.has_blob(hash) {

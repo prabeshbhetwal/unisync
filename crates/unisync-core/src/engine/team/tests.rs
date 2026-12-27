@@ -519,3 +519,46 @@ async fn one_device_cannot_pile_up_offers_and_none_is_lost() {
     guest.shutdown();
     host.shutdown();
 }
+
+#[tokio::test]
+async fn saving_a_clip_protects_its_file_from_the_clean_up() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    let content = b"minutes of the meeting";
+    let source = dir.path().join("minutes.txt");
+    std::fs::write(&source, content).unwrap();
+    let clip = host.capture_manual_files(vec![source], &ClipboardProbe::default())
+        .await.unwrap().unwrap();
+    host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+    let offer = guest.list_pending_team_offers().remove(0);
+    guest.respond_team_offer(offer.dispatch_id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    until("the file arrives", || !guest.list_team_inbox(Some(tid)).unwrap().is_empty()).await;
+    let item = guest.list_team_inbox(Some(tid)).unwrap()[0].items[0].row.team_item_id;
+    let hash = *blake3::hash(content).as_bytes();
+
+    let cleaning = guest.blob_lifecycle.write().await;
+    let saved = std::thread::scope(|threads| {
+        let pause = Duration::from_millis(100);
+        let save = threads.spawn(|| guest.promote_team_item(item, None));
+        std::thread::sleep(pause);
+        assert!(!save.is_finished(), "saving waits for a running clean-up");
+        assert!(!guest.blob_store.has_blob(&hash));
+
+        // Saving checks the sender next, so this stops it before the file is copied.
+        let roster = guest.team_circles.write().unwrap();
+        drop(cleaning);
+        let held = (0..30).any(|_| {
+            std::thread::sleep(pause);
+            guest.blob_lifecycle.try_write().is_err()
+        });
+        drop(roster);
+        assert!(held, "no clean-up starts while a clip is being saved");
+        save.join().unwrap().unwrap()
+    });
+    guest.run_gc().unwrap();
+    assert!(guest.storage.get_item(saved).unwrap().is_some());
+    assert_eq!(guest.blob_store.get_bytes(&hash).unwrap(), content);
+    guest.shutdown();
+    host.shutdown();
+}

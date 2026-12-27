@@ -6151,6 +6151,8 @@ impl UniSyncEngine {
             }
         });
 
+        // Held until the saved clip refers to its files.
+        let _files = self.keep_personal_files()?;
         // Copy any blobs referenced by the Team Inbox item into Personal BlobStore before promotion.
         if let Some(inbox_item) = self.load_team_inbox_item(team_item_id)? {
             let dispatch = self.load_team_dispatch(inbox_item.dispatch_id)?
