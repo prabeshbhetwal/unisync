@@ -172,7 +172,8 @@ private fun DetailBody(
     draft: String,
     onDraftChange: (String) -> Unit,
     onViewImage: (() -> Unit) -> Unit,
-    onCopyValue: (String) -> Unit
+    onCopyValue: (String) -> Unit,
+    maskCodes: Boolean
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -345,7 +346,7 @@ private fun DetailBody(
 
         ClipKind.OTP -> {
             val otp = item.otpInfo
-            var revealed by remember(item.id) { mutableStateOf(true) }
+            var revealed by remember(item.id, maskCodes) { mutableStateOf(!maskCodes) }
             if (otp != null) {
                 Row(
                     modifier = Modifier
@@ -438,6 +439,8 @@ fun ClipDetailSheet(
     onActivateEntity: (DetectedEntity) -> Unit = {},
     onBurnOtp: (() -> Unit)? = null,
     onDismissOtp: (() -> Unit)? = null,
+    onMuteOtpSender: (() -> Unit)? = null,
+    maskCodes: Boolean = false,
     receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
     onOpenReceipts: (() -> Unit)? = null,
     onCopyCleanUrl: (() -> Unit)? = null,
@@ -507,7 +510,7 @@ fun ClipDetailSheet(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(kindIcon(kind), null, tint = kindTint(kind), modifier = Modifier.size(24.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(kind.label, style = MaterialTheme.typography.titleMedium, color = c.text.primary)
+                    Text(kind.label, Modifier.asHeading(), style = MaterialTheme.typography.titleMedium, color = c.text.primary)
                     Text(
                         text = listOfNotNull(
                             item.sourceAppName,
@@ -535,7 +538,8 @@ fun ClipDetailSheet(
                 draft = edit.text,
                 onDraftChange = { edit.text = it },
                 onViewImage = onViewImage,
-                onCopyValue = onCopyValue
+                onCopyValue = onCopyValue,
+                maskCodes = maskCodes
             )
 
             if (fullTextFailed) {
@@ -741,8 +745,14 @@ fun ClipDetailSheet(
                                 .heightIn(min = 48.dp),
                             shape = CircleShape
                         ) {
-                            Text("Not an OTP", color = c.text.secondary)
+                            Text("Dismiss", color = c.text.secondary)
                         }
+                    }
+                    if (onMuteOtpSender != null) {
+                        TextButton(
+                            onClick = onMuteOtpSender,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) { Text("Mute this sender", color = c.text.secondary) }
                     }
                 }
                 TextButton(

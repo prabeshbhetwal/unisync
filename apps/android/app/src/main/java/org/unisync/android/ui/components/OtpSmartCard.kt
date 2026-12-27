@@ -395,8 +395,9 @@ fun JwtDecodedClaimsCard(entity: DetectedEntity, modifier: Modifier = Modifier) 
                 modifier = Modifier.weight(1f)
             )
             UniSyncPill(
-                text = if (expired) "Expired" else "Valid",
-                style = if (expired) PillStyle.DANGER else PillStyle.SUCCESS,
+                // Only the expiry date is checked here, never the signature.
+                text = if (expired) "Expired" else "Not expired",
+                style = if (expired) PillStyle.DANGER else PillStyle.NEUTRAL,
                 uppercase = false
             )
         }

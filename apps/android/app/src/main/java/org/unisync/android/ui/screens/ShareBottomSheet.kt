@@ -54,6 +54,7 @@ import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.StagedSendResult
 import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.state.PendingShare
 import org.unisync.android.ui.state.stageAttachments
 import org.unisync.android.nativebridge.PeerInfo
@@ -291,7 +292,7 @@ private fun SharePayload(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Share", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("Share", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
 
             UniSyncCard(containerColor = colors.surface.recess, borderColor = colors.border.subtle) {
                 Text(

@@ -559,10 +559,10 @@ fun OtpSettingsSection(
             }
         }
 
-        SuppressedOtpSources("Suppressed senders", otpConfig.suppressedSenders) { sender ->
+        SuppressedOtpSources("Muted senders", otpConfig.suppressedSenders) { sender ->
             persistConfig(otpConfig.copy(suppressedSenders = otpConfig.suppressedSenders - sender), "Sender allowed")
         }
-        SuppressedOtpSources("Suppressed apps", otpConfig.suppressedApps) { app ->
+        SuppressedOtpSources("Muted apps", otpConfig.suppressedApps) { app ->
             persistConfig(otpConfig.copy(suppressedApps = otpConfig.suppressedApps - app), "App allowed")
         }
 

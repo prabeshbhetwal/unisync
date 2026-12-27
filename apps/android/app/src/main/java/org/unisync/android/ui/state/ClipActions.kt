@@ -3,7 +3,6 @@ package org.unisync.android.ui.state
 import android.content.Context
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,9 +33,9 @@ enum class AttachmentRequest { DOWNLOAD, KEEP_OFFLINE }
 
 /** UI-facing clip operations; every engine call runs off the main thread with tactile haptic feedback. */
 class ClipActions internal constructor(
-    private val context: Context,
-    private val scope: CoroutineScope,
-    private val snackbar: SnackbarHostState,
+    internal val context: Context,
+    internal val scope: CoroutineScope,
+    internal val snackbar: SnackbarHostState,
     private val prefs: UniSyncPrefsState,
     private val hasWindowFocus: () -> Boolean,
     private val hapticConfirm: () -> Unit = {},
@@ -58,7 +57,7 @@ class ClipActions internal constructor(
         }
     }
 
-    private suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
+    internal suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
         if (!isVisible(item)) return null
         if (item.previewIsWholeText && item.clipboardHtml == null) {
             return item.previewText to item.clipboardHtml
@@ -241,15 +240,15 @@ class ClipActions internal constructor(
         }
     }
 
-    fun dismissOtp(item: PasteItem, suppressSender: Boolean = true) {
+    /** Dismisses this code only. Muting its sender is a separate choice: [muteOtpSender]. */
+    fun dismissOtp(item: PasteItem) {
         hapticConfirm()
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.dismissOtp(item.id, suppressSender = suppressSender).optBoolean("ok", false) }
-                    .getOrDefault(false)
+                runCatching { UniSyncBridge.dismissOtp(item.id).optBoolean("ok", false) }.getOrDefault(false)
             }
             if (ok) {
-                message(if (suppressSender) "Dismissed · sender muted for OTPs" else "Marked as not an OTP")
+                message("Code dismissed")
             } else {
                 hapticReject()
                 message("Couldn't dismiss verification code")
@@ -265,12 +264,7 @@ class ClipActions internal constructor(
         }
     }
 
-    fun togglePin(item: PasteItem) {
-        hapticConfirm()
-        scope.launch(Dispatchers.IO) {
-            runCatching { UniSyncBridge.setPinned(item.id, !item.isPinned) }
-        }
-    }
+    fun togglePin(item: PasteItem) = pinTogether(listOf(item), !item.isPinned)
 
     fun share(item: PasteItem) {
         if (item.isAttachment) {
@@ -287,22 +281,7 @@ class ClipActions internal constructor(
     }
 
     /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
-    fun delete(item: PasteItem) {
-        hapticConfirm()
-        PendingDeletes.schedule(item.id, prefs.localOnlyDeletes)
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            val result = snackbar.showSnackbar(
-                message = "Clip removed",
-                actionLabel = "Undo",
-                duration = SnackbarDuration.Long
-            )
-            if (result == SnackbarResult.ActionPerformed) {
-                hapticConfirm()
-                PendingDeletes.undo(item.id)
-            }
-        }
-    }
+    fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
     fun editClip(item: PasteItem, newText: String) {
         scope.launch {

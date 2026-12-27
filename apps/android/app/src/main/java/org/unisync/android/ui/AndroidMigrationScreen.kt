@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
@@ -208,6 +209,7 @@ internal fun AndroidMigrationScreen(
                 UniSyncMark(size = 40.dp)
                 Text(
                     "Restore backup",
+                    Modifier.asHeading(),
                     style = MaterialTheme.typography.titleLarge,
                     color = c.text.primary
                 )

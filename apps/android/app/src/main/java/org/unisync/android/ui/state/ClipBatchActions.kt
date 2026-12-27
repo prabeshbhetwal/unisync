@@ -1,0 +1,92 @@
+package org.unisync.android.ui.state
+
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.nativebridge.OtpConfig
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.nativebridge.UniSyncBridge
+
+/** Copies text clips as one text, one per line, in the order shown. */
+internal fun ClipActions.copyTogether(items: List<PasteItem>) {
+    val single = items.singleOrNull()
+    if (single != null) return copy(single)
+    scope.launch {
+        val parts = items.map { hydrateText(it)?.first ?: return@launch }
+        val ok = parts.isNotEmpty() && runCatching {
+            context.writeTextClip("UniSync", parts.joinToString("\n"), sensitive = items.any { it.isOtp })
+        }.isSuccess
+        if (ok) confirmFeedback() else rejectFeedback()
+        message(if (ok) "Copied ${parts.size} clips" else "Couldn't copy these clips")
+    }
+}
+
+internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
+    confirmFeedback()
+    scope.launch(Dispatchers.IO) {
+        items.filter { it.isPinned != pinned }.forEach {
+            runCatching { UniSyncBridge.setPinned(it.id, pinned) }
+        }
+    }
+}
+
+/** Removes the clips from the feed now. Undo restores all of them for 60 s. */
+internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
+    if (items.isEmpty()) return
+    confirmFeedback()
+    items.forEach { PendingDeletes.schedule(it.id, localOnlyDeletes) }
+    scope.launch {
+        snackbar.currentSnackbarData?.dismiss()
+        val result = snackbar.showSnackbar(
+            message = if (items.size == 1) "Clip removed" else "${items.size} clips removed",
+            actionLabel = "Undo",
+            duration = SnackbarDuration.Long
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            confirmFeedback()
+            items.forEach { PendingDeletes.undo(it.id) }
+        }
+    }
+}
+
+/** The name a code's sender is muted by, or null when the code carries none. */
+internal val PasteItem.otpSender: String?
+    get() = otpInfo?.run { senderLabel?.trim()?.ifEmpty { null } ?: serviceName?.trim()?.ifEmpty { null } }
+
+/** Only the sender is muted. The app that showed the code keeps delivering codes from others. */
+internal fun OtpConfig.withSenderMuted(sender: String, muted: Boolean): OtpConfig {
+    val others = suppressedSenders.filterNot { it.equals(sender, ignoreCase = true) }
+    return copy(suppressedSenders = if (muted) others + sender else others)
+}
+
+/** Stops later codes from this sender and dismisses this one. Settings lists muted senders. */
+internal fun ClipActions.muteOtpSender(item: PasteItem) {
+    val sender = item.otpSender ?: return
+    suspend fun setMuted(muted: Boolean): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val config = checkNotNull(UniSyncBridge.getOtpConfig())
+            UniSyncBridge.setOtpConfig(config.withSenderMuted(sender, muted)).getOrThrow()
+        }.isSuccess
+    }
+    scope.launch {
+        if (!setMuted(true)) {
+            rejectFeedback()
+            message("Couldn't mute $sender")
+            return@launch
+        }
+        confirmFeedback()
+        withContext(Dispatchers.IO) { runCatching { UniSyncBridge.dismissOtp(item.id) } }
+        snackbar.currentSnackbarData?.dismiss()
+        val result = snackbar.showSnackbar(
+            message = "Codes from $sender are muted",
+            actionLabel = "Unmute",
+            duration = SnackbarDuration.Long
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            message(if (setMuted(false)) "Codes from $sender will appear again" else "Couldn't unmute $sender")
+        }
+    }
+}

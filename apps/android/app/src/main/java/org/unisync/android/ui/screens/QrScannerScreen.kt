@@ -66,6 +66,7 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.GlyphCircle
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
@@ -127,7 +128,7 @@ fun QrScannerScreen(
                         onClick = onDismiss,
                         tint = c.text.primary
                     )
-                    Text("Scan QR code", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+                    Text("Scan QR code", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, color = c.text.primary)
                 }
 
                 UniSyncCard(modifier = Modifier.fillMaxWidth()) {

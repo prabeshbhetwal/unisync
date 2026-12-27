@@ -8,6 +8,15 @@ import org.unisync.android.nativebridge.UniSyncBridge
 internal val PasteItem.previewIsWholeText: Boolean
     get() = totalSizeBytes <= previewText.encodeToByteArray().size.toLong()
 
+/** The clip's type and first words, for TalkBack. A code is named, never read out. */
+internal fun PasteItem.spokenSummary(): String {
+    val label = kind().label
+    if (isOtp) return label
+    val words = (fileName?.takeIf { isAttachment && it.isNotBlank() } ?: previewText)
+        .trim().lineSequence().firstOrNull().orEmpty().take(60)
+    return if (words.isBlank()) label else "$label, $words"
+}
+
 /** A clip's complete text, or null when it can't be loaded. Blocking, like the other engine calls. */
 internal fun loadWholeText(
     item: PasteItem,

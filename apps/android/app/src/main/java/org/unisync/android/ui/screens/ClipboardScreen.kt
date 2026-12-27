@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -51,7 +52,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,6 +80,12 @@ import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.copyTogether
+import org.unisync.android.ui.state.deleteTogether
+import org.unisync.android.ui.state.muteOtpSender
+import org.unisync.android.ui.state.otpSender
+import org.unisync.android.ui.state.pinTogether
+import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.WorkspacePage
 import org.unisync.android.ui.SyncClipMenu
 import org.unisync.android.ui.state.ClipDropState
@@ -141,9 +151,9 @@ fun ClipboardScreen(
     var receiptItemId by remember { mutableStateOf<String?>(null) }
     // PRO-86 Wave 2: in-app sharing reuses the compact bottom share sheet (no capture ticket,
     // so the Clipboard destination shows existing metadata read-only).
-    var shareSheetItem by remember { mutableStateOf<PasteItem?>(null) }
+    var shareSheetItems by remember { mutableStateOf(emptyList<PasteItem>()) }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
-    var confirmPinned by remember { mutableStateOf<PasteItem?>(null) }
+    var confirmPinned by remember { mutableStateOf(emptyList<PasteItem>()) }
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     var policy by remember { mutableStateOf<ClipboardDownloadPolicy?>(null) }
     LaunchedEffect(version, status?.deviceId) {
@@ -160,13 +170,19 @@ fun ClipboardScreen(
     val peers = status?.peers.orEmpty()
     val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
 
-    fun requestDelete(item: PasteItem) {
-        if (item.isPinned) confirmPinned = item else actions.delete(item)
+    fun requestDelete(clips: List<PasteItem>) {
+        if (clips.any { it.isPinned }) {
+            confirmPinned = clips
+        } else {
+            actions.deleteTogether(clips)
+            clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
+        }
     }
 
     // PRO-86 Wave 2: selection stays calm in the dock until a drag reveals Drop & Queue targets.
     val selectionActive = dropState.selectionArmed || dropState.selectionActive
     val selectableIds = remember(items) { items.filterNot { it.isOtp }.map { it.id } }
+    val selectedClips = items.filter { it.id in dropState.selectedIds }
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
@@ -182,8 +198,9 @@ fun ClipboardScreen(
                 Spacer(Modifier.weight(1f))
                 if (selectionActive) {
                     if (dropState.selectionActive) {
+                        val hidden = dropState.selectedIds.size - selectedClips.size
                         Text(
-                            "${dropState.selectedIds.size} selected",
+                            "${selectedClips.size} selected" + if (hidden > 0) " · $hidden not shown" else "",
                             style = MaterialTheme.typography.labelLarge,
                             color = c.text.secondary
                         )
@@ -196,6 +213,22 @@ fun ClipboardScreen(
                 } else {
                     TextButton(onClick = { dropState.selectionArmed = true }) { Text("Select") }
                 }
+            }
+            if (selectionActive) {
+                ClipSelectionBar(
+                    clips = selectedClips,
+                    peers = peers,
+                    onCopy = { actions.copyTogether(selectedClips) },
+                    onShare = { shareSheetItems = selectedClips },
+                    onSetPinned = { actions.pinTogether(selectedClips, it) },
+                    onDelete = { requestDelete(selectedClips) },
+                    onSendTo = onDrop,
+                    onSendToTeam = {
+                        val ids = selectedClips.joinToString(",") { it.id }
+                        dropState.clear()
+                        onWorkspace(WorkspacePage.DISPATCH, ids)
+                    }
+                )
             }
             UniSyncSearchField(
                 value = query,
@@ -267,8 +300,7 @@ fun ClipboardScreen(
                                 confirmValueChange = { value ->
                                     when (value) {
                                         SwipeToDismissBoxValue.StartToEnd -> actions.togglePin(latest)
-                                        SwipeToDismissBoxValue.EndToStart ->
-                                            if (latest.isPinned) confirmPinned = latest else actions.delete(latest)
+                                        SwipeToDismissBoxValue.EndToStart -> requestDelete(listOf(latest))
                                         SwipeToDismissBoxValue.Settled -> Unit
                                     }
                                     // The card always returns; the list removes it when the clip goes.
@@ -280,6 +312,8 @@ fun ClipboardScreen(
                             Box {
                             SwipeToDismissBox(
                                 state = dismissState,
+                                // While selecting, TalkBack reads the checkbox on top, not the card under it.
+                                modifier = if (selectable) Modifier.clearAndSetSemantics { } else Modifier,
                                 gesturesEnabled = !selectionActive,
                                 backgroundContent = {
                                     val direction = dismissState.dismissDirection
@@ -338,7 +372,7 @@ fun ClipboardScreen(
                                         onCopyOtp = { actions.copyOtp(item, burnAfterPaste = false) },
                                         onCopyAndBurnOtp = { actions.copyOtp(item, burnAfterPaste = true) },
                                         onBurnOtp = { actions.burnOtp(item) },
-                                        onDismissOtp = { actions.dismissOtp(item, suppressSender = true) },
+                                        onDismissOtp = { actions.dismissOtp(item) },
                                         onOpenDetail = { detailId = item.id },
                                         receiptState = receiptState,
                                         onOpenReceipts = { receiptItemId = item.id },
@@ -355,8 +389,8 @@ fun ClipboardScreen(
                                         onCopy = { actions.copy(item) },
                                         onCopyPlain = { actions.copyAsPlainText(item) },
                                         onTogglePin = { actions.togglePin(item) },
-                                        onShare = { shareSheetItem = item },
-                                        onDelete = { requestDelete(item) },
+                                        onShare = { shareSheetItems = listOf(item) },
+                                        onDelete = { requestDelete(listOf(item)) },
                                         onOpenDetail = { detailId = item.id },
                                         onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
                                         receiptState = receiptState,
@@ -385,7 +419,12 @@ fun ClipboardScreen(
                                             if (selected) c.accent.subtle
                                             else c.surface.canvas.copy(alpha = 0.45f)
                                         )
-                                        .clickable { dropState.toggle(item.id) }
+                                        .toggleable(
+                                            value = selected,
+                                            role = Role.Checkbox,
+                                            onValueChange = { dropState.toggle(item.id) }
+                                        )
+                                        .semantics { contentDescription = item.spokenSummary() }
                                 )
                                 Box(
                                     modifier = Modifier
@@ -495,14 +534,14 @@ fun ClipboardScreen(
             },
             onShare = {
                 detailId = null
-                shareSheetItem = detailItem
+                shareSheetItems = listOf(detailItem)
             },
             onOpen = { actions.open(detailItem) },
             onSave = { actions.save(detailItem) },
             onTogglePin = { actions.togglePin(detailItem) },
             onDelete = {
                 detailId = null
-                requestDelete(detailItem)
+                requestDelete(listOf(detailItem))
             },
             onSaveEdit = { text -> actions.editClip(detailItem, text) },
             onUpdateTags = { actions.updateTags(detailItem, it) },
@@ -520,9 +559,16 @@ fun ClipboardScreen(
             onDismissOtp = if (detailItem.isOtp) {
                 {
                     detailId = null
-                    actions.dismissOtp(detailItem, suppressSender = true)
+                    actions.dismissOtp(detailItem)
                 }
             } else null,
+            onMuteOtpSender = if (detailItem.otpSender != null) {
+                {
+                    detailId = null
+                    actions.muteOtpSender(detailItem)
+                }
+            } else null,
+            maskCodes = otpConfig.maskByDefault,
             receiptState = detailReceiptState,
             onOpenReceipts = {
                 detailId = null
@@ -552,46 +598,54 @@ fun ClipboardScreen(
         )
     }
 
-    shareSheetItem?.let { item ->
+    shareSheetItems.takeIf { it.isNotEmpty() }?.let { shared ->
+        val item = shared.first()
+        val several = "${shared.size} clips".takeIf { shared.size > 1 }
         val maskedCode = item.otpInfo?.takeIf { otpConfig.maskByDefault }?.let { maskOtpCode(it.code) }
         ShareBottomSheet(
-            title = maskedCode ?: item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
+            title = several ?: maskedCode
+                ?: item.previewText.lineSequence().firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
                 ?: item.fileName?.takeIf { it.isNotBlank() } ?: "Clip",
-            preview = maskedCode ?: item.previewText,
-            batch = ShareBatch(listOf(ShareCaptureDetails(item, null))),
+            preview = if (several != null) "" else maskedCode ?: item.previewText,
+            batch = ShareBatch(shared.map { ShareCaptureDetails(it, null) }),
             peers = peers,
             repository = remember { ShareSheetRepository() },
             onDone = { message ->
-                shareSheetItem = null
+                shareSheetItems = emptyList()
                 actions.message(message)
             },
-            onDismiss = { shareSheetItem = null }
+            onDismiss = { shareSheetItems = emptyList() }
         )
     }
 
-    confirmPinned?.let { pinned ->
+    confirmPinned.takeIf { it.isNotEmpty() }?.let { clips ->
+        val pinnedCount = clips.count { it.isPinned }
         AlertDialog(
-            onDismissRequest = { confirmPinned = null },
+            onDismissRequest = { confirmPinned = emptyList() },
             containerColor = c.surface.floating,
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Remove pinned item?") },
+            title = { Text(if (clips.size == 1) "Remove pinned item?" else "Remove ${clips.size} clips?") },
             text = {
                 val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
-                Text("It will disappear from $where. You can undo for 60 seconds.")
+                Text(
+                    if (clips.size == 1) "It will disappear from $where. You can undo for 60 seconds."
+                    else "$pinnedCount pinned. They will disappear from $where. You can undo for 60 seconds."
+                )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        confirmPinned = null
-                        actions.delete(pinned)
+                        confirmPinned = emptyList()
+                        actions.deleteTogether(clips)
+                        clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
                 ) { Text("Remove") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmPinned = null }) { Text("Cancel") }
+                TextButton(onClick = { confirmPinned = emptyList() }) { Text("Cancel") }
             }
         )
     }

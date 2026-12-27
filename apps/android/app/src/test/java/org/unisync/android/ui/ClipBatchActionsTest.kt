@@ -1,0 +1,84 @@
+package org.unisync.android.ui
+
+import android.content.Context
+import android.os.Looper
+import androidx.compose.material3.SnackbarHostState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.nativebridge.OtpConfig
+import org.unisync.android.nativebridge.OtpInfo
+import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.testClip
+import org.unisync.android.ui.screens.canCopyTogether
+import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.copyTogether
+import org.unisync.android.ui.state.otpSender
+import org.unisync.android.ui.state.spokenSummary
+import org.unisync.android.ui.state.withSenderMuted
+import org.unisync.android.ui.theme.UniSyncPrefsState
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ClipBatchActionsTest {
+    private val context: Context get() = RuntimeEnvironment.getApplication()
+    private val scope = CoroutineScope(Job() + Dispatchers.Main)
+    private val file = testClip("report.pdf", id = "file").copy(primaryType = "File", fileName = "report.pdf")
+
+    @After
+    fun tearDown() {
+        scope.cancel()
+        UniSyncBridge.resetTestingHooks()
+    }
+
+    @Test
+    fun selectedTextClipsAreCopiedInTheOrderShown() {
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val actions = ClipActions(context, scope, SnackbarHostState(), UniSyncPrefsState(context), { true }) { _, _ -> }
+        clipboardManager(context).clearPrimaryClip()
+        actions.copyTogether(listOf(testClip("one", id = "1"), testClip("two", id = "2")))
+        val deadline = System.currentTimeMillis() + 5_000
+        while (clipboardManager(context).primaryClip == null && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals("one\ntwo", clipboardManager(context).primaryClip?.getItemAt(0)?.text.toString())
+    }
+
+    @Test
+    fun aFileIsOnlyCopiedByItself() {
+        assertTrue(canCopyTogether(listOf(file)))
+        assertFalse(canCopyTogether(listOf(file, testClip("one"))))
+        assertFalse(canCopyTogether(emptyList()))
+    }
+
+    @Test
+    fun mutingAddsOnlyTheSenderAndCanBeUndone() {
+        val start = OtpConfig(suppressedSenders = listOf("Shop"), suppressedApps = listOf("com.example"))
+        val muted = start.withSenderMuted("Bank", true).withSenderMuted("BANK", true)
+        assertEquals(listOf("Shop", "BANK"), muted.suppressedSenders)
+        assertEquals(start.suppressedApps, muted.suppressedApps)
+        assertEquals(start, muted.withSenderMuted("bank", false))
+        assertNull(testClip("no code").otpSender)
+    }
+
+    @Test
+    fun spokenSummariesNameTheClipButNeverReadACode() {
+        assertEquals("Text, First line", testClip("First line\nsecond").spokenSummary())
+        val code = testClip("Your code is 123 456").copy(otpInfo = OtpInfo("123 456", "123456"))
+        assertFalse(code.spokenSummary().contains("123"))
+    }
+}

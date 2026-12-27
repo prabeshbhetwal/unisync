@@ -56,6 +56,7 @@ import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.NearbyPairingPrompt
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.TransportBadge
 import org.unisync.android.ui.components.UniSyncCard
@@ -128,7 +129,7 @@ fun CircleScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item(key = "nearby-heading") {
-            Text("Nearby on this network", style = MaterialTheme.typography.titleMedium)
+            Text("Nearby on this network", Modifier.asHeading(), style = MaterialTheme.typography.titleMedium)
         }
         if (nearby.isEmpty()) {
             item(key = "nearby-empty") {

@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -420,8 +422,8 @@ private fun RichFormatToggle(
     val c = UniSyncTheme.colors
     Row(
         modifier = Modifier
-            .clip(CircleShape)
-            .background(c.surface.overlay)
+            .selectableGroup()
+            .background(c.surface.overlay, CircleShape)
             .border(1.dp, c.border.subtle, CircleShape)
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -430,10 +432,12 @@ private fun RichFormatToggle(
             val selected = plainSelected == isPlain
             Box(
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(CircleShape)
                     .background(if (selected) c.accent.subtle else Color.Transparent)
-                    .clickable(role = Role.Tab) { onToggle(isPlain) }
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .selectable(selected = selected, role = Role.RadioButton) { onToggle(isPlain) }
+                    .padding(horizontal = 12.dp, vertical = 3.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = label,
@@ -478,7 +482,7 @@ private fun InlineActionChip(
     val effectiveFg = if (enabled) fg else c.text.disabled
     Row(
         modifier = modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .clip(CircleShape)
             .background(bg)
             .border(1.dp, border, CircleShape)
@@ -780,8 +784,8 @@ private fun InlineExpandedDrawer(
                             Text("Decoded JWT", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
                             localJwt.isExpired?.let { exp ->
                                 UniSyncPill(
-                                    text = if (exp) "Expired" else "Valid",
-                                    style = if (exp) PillStyle.DANGER else PillStyle.SUCCESS,
+                                    text = if (exp) "Expired" else "Not expired",
+                                    style = if (exp) PillStyle.DANGER else PillStyle.NEUTRAL,
                                     uppercase = false
                                 )
                             }

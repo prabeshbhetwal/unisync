@@ -75,6 +75,7 @@ import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
@@ -827,7 +828,8 @@ private fun MainScaffold(
             ) {
                 val workspace = page
                 if (workspace != null) {
-                    WorkspaceDetail(workspace, listOfNotNull(sourceId), actions) {
+                    // Several selected clips arrive as one comma-separated value.
+                    WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions) {
                         page = null
                         sourceId = null
                     }
@@ -971,7 +973,7 @@ private fun UniSyncTopBar(
                 "UniSync",
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).asHeading(),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

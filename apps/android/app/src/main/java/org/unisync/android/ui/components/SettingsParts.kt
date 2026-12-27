@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -100,6 +101,29 @@ fun SettingRow(
         }
         if (trailing != null) trailing()
     }
+}
+
+/** A setting whose whole row is one switch, for touch and for TalkBack. */
+@Composable
+fun SwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    enabled: Boolean = true
+) {
+    SettingRow(
+        title = title,
+        modifier = modifier.toggleable(
+            value = checked,
+            enabled = enabled,
+            role = Role.Switch,
+            onValueChange = onCheckedChange
+        ),
+        subtitle = subtitle,
+        trailing = { UniSyncSwitch(checked = checked, onCheckedChange = null, enabled = enabled) }
+    )
 }
 
 /** M3 `Switch` colored from tokens: on = `accent.solid`. */

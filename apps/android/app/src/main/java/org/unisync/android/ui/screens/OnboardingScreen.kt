@@ -57,16 +57,17 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import org.unisync.android.ui.components.AccentPicker
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.GlyphCircle
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncMark
 import org.unisync.android.ui.components.UniSyncPill
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.theme.ThemeMode
 import org.unisync.android.ui.theme.UniSyncCaption
@@ -387,6 +388,7 @@ private fun WelcomeStep(onOpenMigration: (() -> Unit)?) {
             Spacer(Modifier.height(12.dp))
             Text(
                 "Your clipboard, everywhere. Encrypted.",
+                Modifier.asHeading(),
                 style = UniSyncDisplay,
                 color = c.text.primary,
                 textAlign = TextAlign.Center
@@ -452,7 +454,7 @@ private fun DeviceAndAppearanceStep(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.x6)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("This device", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+            Text("This device", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, color = c.text.primary)
             Text(
                 "Choose how this phone appears to your other devices and pick your theme.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -471,15 +473,11 @@ private fun DeviceAndAppearanceStep(
                     colors = uniSyncFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
-                SettingRow(
+                SwitchRow(
                     title = "Automatic clipboard sync",
                     subtitle = "Captures copies when Android permits and prepares incoming text for Paste.",
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = prefs.automaticClipboardSync,
-                            onCheckedChange = prefs::updateAutomaticClipboardSync
-                        )
-                    }
+                    checked = prefs.automaticClipboardSync,
+                    onCheckedChange = prefs::updateAutomaticClipboardSync
                 )
             }
         }
@@ -520,7 +518,7 @@ private fun ConnectAndNotifyStep(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.x6)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Ready to connect", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+            Text("Ready to connect", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, color = c.text.primary)
             Text(
                 "Sync clipboard history with devices you own. Choose Teams to share only selected items with other people.",
                 style = MaterialTheme.typography.bodyMedium,

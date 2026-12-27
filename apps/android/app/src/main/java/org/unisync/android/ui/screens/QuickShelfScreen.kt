@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,9 +86,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -122,13 +126,13 @@ import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.parseClipTags
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
@@ -140,6 +144,8 @@ import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.muteOtpSender
+import org.unisync.android.ui.state.otpSender
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.summarizeJsonLocally
@@ -1879,7 +1885,7 @@ internal class QuickShelfController(
         )
     }
 
-    suspend fun dismissOtp(itemId: String, suppressSender: Boolean = true): ShelfActionResponse? {
+    suspend fun dismissOtp(itemId: String, suppressSender: Boolean = false): ShelfActionResponse? {
         val res = runSuspendCatching {
             QuickShelfCodec.parseActionResponse(
                 transport.request(
@@ -1890,7 +1896,7 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                onFeedback(if (suppressSender) "Dismissed · sender muted" else "Marked as not an OTP", false)
+                onFeedback(if (suppressSender) "Dismissed · sender muted" else "Code dismissed", false)
                 refresh(includeState = true)
                 actionResp
             },
@@ -2733,7 +2739,7 @@ internal fun QuickShelfContent(
                                                     },
                                                     onBurnOtp = { scope.launch { controller.burnOtp(clip.id) } },
                                                     onDismissOtp = {
-                                                        scope.launch { controller.dismissOtp(clip.id, suppressSender = true) }
+                                                        scope.launch { controller.dismissOtp(clip.id) }
                                                     },
                                                     onOpenDetail = { detailClipId = clip.id },
                                                     receiptState = receiptState,
@@ -2859,11 +2865,20 @@ internal fun QuickShelfContent(
             onDismissOtp = if (item.isOtp) {
                 {
                     detailClipId = null
-                    scope.launch { controller.dismissOtp(detailClip.id, suppressSender = true) }
+                    scope.launch { controller.dismissOtp(detailClip.id) }
                 }
             } else {
                 null
             },
+            onMuteOtpSender = if (item.otpSender != null) {
+                {
+                    detailClipId = null
+                    actions.muteOtpSender(item)
+                }
+            } else {
+                null
+            },
+            maskCodes = otpConfig.maskByDefault,
             receiptState = detailReceiptState,
             onOpenReceipts = {
                 detailClipId = null
@@ -3239,7 +3254,7 @@ private fun SpacesScopeBanner(
                 }
                 TextButton(
                     onClick = { onToggleWorkSafe(false) },
-                    modifier = Modifier.heightIn(min = 40.dp)
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Text("Show personal clips", color = c.e2ee.attention.fg)
                 }
@@ -3261,11 +3276,11 @@ private fun SpacesScopeBanner(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 38.dp)
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
                         .background(if (selected) c.accent.subtle else c.surface.overlay)
                         .border(1.dp, if (selected) c.accent.border else c.border.subtle, CircleShape)
-                        .clickable(role = Role.RadioButton) { onSelectScope(scopeOption) }
+                        .selectable(selected = selected, role = Role.RadioButton) { onSelectScope(scopeOption) }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
@@ -4339,6 +4354,11 @@ private fun TabPreferencesSheet(
                                     ) {
                                         Text(
                                             text = if (dev.isSelf && dev.localAlias == null) "This device" else dev.effectiveLabel,
+                                            // TalkBack says the new place after a move.
+                                            modifier = Modifier.semantics {
+                                                stateDescription = "Position ${idx + 1} of ${configurable.size}"
+                                                liveRegion = LiveRegionMode.Polite
+                                            },
                                             style = MaterialTheme.typography.labelLarge,
                                             color = if (dev.isHidden) c.text.tertiary else c.text.primary,
                                             maxLines = 1,
@@ -4365,16 +4385,18 @@ private fun TabPreferencesSheet(
                                 UniSyncIconButton(
                                     icon = Icons.Rounded.KeyboardArrowUp,
                                     contentDescription = "Move ${dev.effectiveLabel} up",
-                                    onClick = { if (idx > 0) onMoveTab(dev.deviceId, -1) },
+                                    onClick = { onMoveTab(dev.deviceId, -1) },
                                     tint = if (idx > 0) c.text.secondary else c.text.disabled,
-                                    iconSize = 20.dp
+                                    iconSize = 20.dp,
+                                    enabled = idx > 0
                                 )
                                 UniSyncIconButton(
                                     icon = Icons.Rounded.KeyboardArrowDown,
                                     contentDescription = "Move ${dev.effectiveLabel} down",
-                                    onClick = { if (idx < configurable.lastIndex) onMoveTab(dev.deviceId, 1) },
+                                    onClick = { onMoveTab(dev.deviceId, 1) },
                                     tint = if (idx < configurable.lastIndex) c.text.secondary else c.text.disabled,
-                                    iconSize = 20.dp
+                                    iconSize = 20.dp,
+                                    enabled = idx < configurable.lastIndex
                                 )
                             }
 
@@ -4930,38 +4952,26 @@ private fun SpacesConfigSheet(
             }
 
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
-                SettingRow(
+                SwitchRow(
                     title = "Enable Spaces",
                     subtitle = "Scope device tabs and clips to Work, Personal, or Both.",
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = spaces.enabled,
-                            onCheckedChange = { onSetSpaces(it, null, null, null, null, null) }
-                        )
-                    }
+                    checked = spaces.enabled,
+                    onCheckedChange = { onSetSpaces(it, null, null, null, null, null) }
                 )
                 if (spaces.enabled) {
                     SettingsDivider()
-                    SettingRow(
+                    SwitchRow(
                         title = "Work Safe Lock",
                         subtitle = "Strictly hides Personal clips and personal-only devices.",
-                        trailing = {
-                            UniSyncSwitch(
-                                checked = spaces.workSafe,
-                                onCheckedChange = { onSetSpaces(null, it, null, null, null, null) }
-                            )
-                        }
+                        checked = spaces.workSafe,
+                        onCheckedChange = { onSetSpaces(null, it, null, null, null, null) }
                     )
                     SettingsDivider()
-                    SettingRow(
+                    SwitchRow(
                         title = "Auto-detect app space",
                         subtitle = "Route newly captured clips using app space rules.",
-                        trailing = {
-                            UniSyncSwitch(
-                                checked = spaces.autoDetectAppSpace,
-                                onCheckedChange = { onSetSpaces(null, null, null, it, null, null) }
-                            )
-                        }
+                        checked = spaces.autoDetectAppSpace,
+                        onCheckedChange = { onSetSpaces(null, null, null, it, null, null) }
                     )
                 }
             }

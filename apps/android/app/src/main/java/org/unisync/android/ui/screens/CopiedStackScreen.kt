@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.theme.UniSyncPrefs
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -105,6 +106,7 @@ import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncFilterChips
@@ -112,7 +114,6 @@ import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.kindIcon
 import org.unisync.android.ui.components.kindTint
 import org.unisync.android.ui.state.ClipActions
@@ -2203,48 +2204,36 @@ internal fun CopiedStackScreenBody(
                         )
                         Spacer(Modifier.height(6.dp))
                         SettingsDivider()
-                        SettingRow(
+                        SwitchRow(
                             title = "Keep & loop items",
                             subtitle = "Keep clips in the stack and cycle back to the start after staging the last item.",
-                            trailing = {
-                                UniSyncSwitch(
-                                    checked = session.keepItems,
-                                    onCheckedChange = { checked ->
-                                        scope.launch { controller.setKeepItems(checked) }
-                                    },
-                                    enabled = !ui.busy,
-                                )
+                            checked = session.keepItems,
+                            onCheckedChange = { checked ->
+                                scope.launch { controller.setKeepItems(checked) }
                             },
+                            enabled = !ui.busy
                         )
                         SettingsDivider()
-                        SettingRow(
+                        SwitchRow(
                             title = "Stage as plain text",
                             subtitle = "Copy unformatted text without rich HTML when staging text clips.",
-                            trailing = {
-                                UniSyncSwitch(
-                                    checked = ui.plainTextOnly,
-                                    onCheckedChange = controller::setPlainTextOnly,
-                                    enabled = !ui.busy,
-                                )
-                            },
+                            checked = ui.plainTextOnly,
+                            onCheckedChange = controller::setPlainTextOnly,
+                            enabled = !ui.busy
                         )
                         SettingsDivider()
-                        SettingRow(
+                        SwitchRow(
                             title = "Armed for sequential paste",
                             subtitle = if (session.armed) {
                                 "Active · switch apps and tap Stage Next between pastes."
                             } else {
                                 "Paused · arm the stack to prepare sequential staging."
                             },
-                            trailing = {
-                                UniSyncSwitch(
-                                    checked = session.armed,
-                                    onCheckedChange = { checked ->
-                                        scope.launch { controller.setArmed(checked) }
-                                    },
-                                    enabled = !ui.busy,
-                                )
+                            checked = session.armed,
+                            onCheckedChange = { checked ->
+                                scope.launch { controller.setArmed(checked) }
                             },
+                            enabled = !ui.busy
                         )
                     }
                 }
@@ -2990,10 +2979,11 @@ private fun ClipPickerBottomSheet(
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                                 .semantics {
+                                    val summary = item.spokenSummary()
                                     contentDescription = if (inStack) {
-                                        "Queued at position $position. Tap to remove from Copied Stack."
+                                        "$summary. Queued at position $position. Tap to remove from Copied Stack."
                                     } else {
-                                        "Tap to add clip to Copied Stack."
+                                        "$summary. Tap to add clip to Copied Stack."
                                     }
                                 },
                             verticalAlignment = Alignment.CenterVertically,

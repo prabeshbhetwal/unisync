@@ -68,6 +68,7 @@ import org.unisync.android.ui.components.AccentPicker
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
@@ -421,25 +422,22 @@ fun SettingsScreen(
                         )
                     }
                 )
-                SettingRow(
+                SwitchRow(
                     title = "Capture clipboard when UniSync opens",
                     subtitle = if (prefs.automaticClipboardSync) {
                         "Reads your clipboard when UniSync opens or is in focus."
                     } else {
                         "Paused while Automatic clipboard sync is off on this device."
                     },
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = prefs.autoCaptureOnOpen,
-                            onCheckedChange = prefs::updateAutoCaptureOnOpen,
-                            enabled = prefs.automaticClipboardSync
-                        )
-                    }
+                    checked = prefs.autoCaptureOnOpen,
+                    onCheckedChange = prefs::updateAutoCaptureOnOpen,
+                    enabled = prefs.automaticClipboardSync
                 )
-                SettingRow(
+                SwitchRow(
                     title = "Local-only deletes",
                     subtitle = "Removing a clip here won't remove it from your other devices.",
-                    trailing = { UniSyncSwitch(prefs.localOnlyDeletes, prefs::updateLocalOnlyDeletes) }
+                    checked = prefs.localOnlyDeletes,
+                    onCheckedChange = prefs::updateLocalOnlyDeletes
                 )
                 SettingsDivider()
                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -527,26 +525,26 @@ fun SettingsScreen(
                 SettingRow("Spaces", subtitle = "Personal, Work, Work Safe and routing rules",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
                 SettingsDivider()
-                SettingRow(
+                SwitchRow(
                     title = "Arrival banners",
                     subtitle = "Show a banner in UniSync when another device sends a clip.",
-                    trailing = { UniSyncSwitch(prefs.remoteArrivals, prefs::updateRemoteArrivals) }
+                    checked = prefs.remoteArrivals,
+                    onCheckedChange = prefs::updateRemoteArrivals
                 )
-                SettingRow(
+                SwitchRow(
                     title = "Fetch link titles",
                     subtitle = "Visit eligible public URLs when you copy them. The site sees your network address and the title can sync with the clip.",
-                    trailing = {
-                        UniSyncSwitch(prefs.linkPreviews, { enabled ->
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
-                                    }
+                    checked = prefs.linkPreviews,
+                    onCheckedChange = { enabled ->
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
                                 }
-                                if (result.isSuccess) prefs.updateLinkPreviews(enabled)
-                                else actions.message("Couldn’t change link previews")
                             }
-                        })
+                            if (result.isSuccess) prefs.updateLinkPreviews(enabled)
+                            else actions.message("Couldn’t change link previews")
+                        }
                     }
                 )
                 SettingsDivider()

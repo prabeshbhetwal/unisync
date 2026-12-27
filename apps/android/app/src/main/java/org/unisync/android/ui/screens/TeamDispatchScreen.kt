@@ -87,6 +87,7 @@ import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncCard
@@ -95,7 +96,6 @@ import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
@@ -3826,11 +3826,15 @@ private fun DispatchClipRowCard(
                     }
                     Row(
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(CircleShape)
                             .background(c.accent.subtle)
                             .border(1.dp, c.accent.border, CircleShape)
-                            .clickable(role = Role.Button) { onToggleMemberRoute(uid) }
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                            .clickable(
+                                onClickLabel = "Remove ${member.name} from this clip",
+                                role = Role.Button
+                            ) { onToggleMemberRoute(uid) }
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(label, style = UniSyncMicro, color = c.accent.fg)
@@ -3981,15 +3985,11 @@ private fun TeamSendTargetsCard(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            SettingRow(
+            SwitchRow(
                 title = "Online devices only",
                 subtitle = "Skip offline teammate devices instead of queueing offers until LAN join.",
-                trailing = {
-                    UniSyncSwitch(
-                        checked = state.sendOnlineOnly,
-                        onCheckedChange = onOnlineOnlyChange
-                    )
-                }
+                checked = state.sendOnlineOnly,
+                onCheckedChange = onOnlineOnlyChange
             )
 
             if (state.recipients.isEmpty()) {
@@ -4676,12 +4676,11 @@ private fun HistoryControlsCard(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            SettingRow(
+            SwitchRow(
                 title = "All Team Circles",
                 subtitle = "Include history across every Team Circle instead of only the active one.",
-                trailing = {
-                    UniSyncSwitch(checked = allTeams, onCheckedChange = onToggleAllTeams)
-                }
+                checked = allTeams,
+                onCheckedChange = onToggleAllTeams
             )
 
             if (!error.isNullOrBlank()) {

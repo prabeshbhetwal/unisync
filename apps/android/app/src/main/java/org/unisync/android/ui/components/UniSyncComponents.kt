@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -119,6 +120,9 @@ fun UniSyncCard(
     Column(modifier = interactive.padding(contentPadding), content = content)
 }
 
+/** Lets TalkBack jump between page titles and sections. */
+fun Modifier.asHeading(): Modifier = semantics { heading() }
+
 /** `micro` section label (`PINNED`, `TODAY`, …) in `text.tertiary`. */
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
@@ -126,7 +130,7 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
         text = text.uppercase(Locale.ROOT),
         style = UniSyncMicro,
         color = UniSyncTheme.colors.text.tertiary,
-        modifier = modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+        modifier = modifier.asHeading().padding(horizontal = 4.dp, vertical = 4.dp)
     )
 }
 
@@ -312,14 +316,15 @@ fun UniSyncIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     tint: Color = UniSyncTheme.colors.text.secondary,
-    iconSize: Dp = 22.dp
+    iconSize: Dp = 22.dp,
+    enabled: Boolean = true
 ) {
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .size(UniSyncSpacing.hitTarget)
             .clip(CircleShape)
-            .clickable(role = Role.Button, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(iconSize))
