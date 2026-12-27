@@ -142,7 +142,9 @@ export async function connect(
     throw Error(
       response.status === 401
         ? "Relay rejected the bearer token (HTTP 401)."
-        : "Mailbox access failed (HTTP " + response.status + ").",
+        : response.status === 503
+          ? "The relay is not set up: its owner must set an access token."
+          : "Mailbox access failed (HTTP " + response.status + ").",
     );
   }
   const probe = await parseJsonSafe(response, "Mailbox probe");
@@ -286,6 +288,8 @@ export async function send(session: Session, item: Clip): Promise<{ dropped: num
   if (body.length > 2 * 1024 * 1024)
     throw Error("Encrypted clip exceeds the relay upload limit.");
   const response = await request(session, "/v1/envelopes", "POST", body);
+  if (response.status === 507)
+    throw Error("The relay mailbox is full. Nothing was removed; try again after older items expire.");
   if (!response.ok)
     throw Error("Relay rejected the clip (HTTP " + response.status + ").");
   const ack = await parseJsonSafe(response, "Relay upload");

@@ -22,9 +22,11 @@ namespace_id = "1001"
 limit = 600
 period = 60
 
-# Strongly recommended: without a token anyone who finds this Worker can use it
-# and consume your quota.
+# Required: the access token clients send. Until it is set every request is refused.
 #   wrangler secret put RELAY_TOKEN
+#
+# To run a relay anyone can use instead, set this under [vars]:
+# ALLOW_OPEN_RELAY = "true"
 #
 # Comma-separated CORS origins for the Web Companion (apps/web). Unset allows
 # only http://localhost, 127.0.0.1 and [::1]; set it if you host the app elsewhere.

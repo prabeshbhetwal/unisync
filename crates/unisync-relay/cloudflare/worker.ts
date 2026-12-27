@@ -96,6 +96,8 @@ export interface Env {
   /** Optional legacy KV namespace retained read-only for pre-upgrade data compatibility. */
   MAILBOX?: MailboxKV;
   RELAY_TOKEN?: string;
+  /** `"true"` accepts requests with no token. Without either setting all are refused. */
+  ALLOW_OPEN_RELAY?: string;
   /** Optional comma-separated allowed CORS origins (exact origins or `*`). */
   ALLOWED_ORIGINS?: string;
   /** Optional Workers rate limiting binding, keyed by client address. */
@@ -455,7 +457,7 @@ async function readBoundedText(req: Request, maxBytes: number): Promise<string |
 }
 
 async function isAuthorized(req: Request, env: Env): Promise<boolean> {
-  if (!env.RELAY_TOKEN) return true;
+  if (!env.RELAY_TOKEN) return env.ALLOW_OPEN_RELAY === "true";
   const provided = req.headers.get("authorization") ?? "";
   const expected = `Bearer ${env.RELAY_TOKEN}`;
   const [aBuf, bBuf] = await Promise.all([
@@ -564,6 +566,32 @@ async function readLegacyKvArrayEntries(
     }
   }
   return results;
+}
+
+/**
+ * The oldest items, in timestamp order, that fit the reply budget. Items sharing
+ * a timestamp stay together, so a reader that moves `since_ms` past the last one
+ * it saw receives everything else.
+ */
+function pageByTimestamp<T>(
+  items: T[],
+  createdAt: (item: T) => number,
+  size: (item: T) => number,
+  budget: number,
+): T[] {
+  let bytes = 0;
+  let end = 0;
+  while (end < items.length) {
+    let next = end;
+    let group = 0;
+    while (next < items.length && createdAt(items[next]) === createdAt(items[end])) {
+      group += size(items[next++]);
+    }
+    if (end > 0 && bytes + group > budget) break;
+    bytes += group;
+    end = next;
+  }
+  return items.slice(0, end);
 }
 
 export interface WorkerOptions {
@@ -796,6 +824,19 @@ export class MailboxDurableObject {
       // 2. Evict expired entries; the rest come back in ascending sequence
       const { live } = await sweepExpired(txn, now);
 
+      // A full mailbox refuses the upload, so the sender keeps it and retries.
+      // Nothing unexpired is removed to make room for bytes.
+      const size = JSON.stringify(normalized).length;
+      const kept = live.slice(Math.max(0, live.length + 1 - this.maxEnvelopesPerTag));
+      const held = kept.reduce((sum, entry) => sum + entry.meta.bytes, 0);
+      if (kept.length && held + size > this.maxBytesPerTag) {
+        return {
+          ok: false,
+          status: 507,
+          error: "mailbox full: try again after older items expire",
+        };
+      }
+
       // 3. Allocate strictly monotonic positive safe integer sequence atomically
       const state = (await txn.get<StoredDoState>(DO_STATE_KEY)) ?? {
         v: 1,
@@ -825,16 +866,11 @@ export class MailboxDurableObject {
       await txn.put(metaStorageKey(nextSeq), meta);
       live.push({ sequence: nextSeq, meta });
 
-      // 4. Enforce the per-tag count and size limits, oldest first
-      let total = live.reduce((sum, entry) => sum + entry.meta.bytes, 0);
+      // 4. Enforce the per-tag item limit, oldest first
       const dropKeys: string[] = [];
       let dropped = 0;
-      while (
-        live.length > 1 &&
-        (live.length > this.maxEnvelopesPerTag || total > this.maxBytesPerTag)
-      ) {
+      while (live.length > 1 && live.length > this.maxEnvelopesPerTag) {
         const oldest = live.shift()!;
-        total -= oldest.meta.bytes;
         dropped += 1;
         dropKeys.push(...recordKeys(oldest.sequence, oldest.meta.id));
       }
@@ -903,28 +939,40 @@ export class MailboxDurableObject {
     const now = this.nowFn();
     await this.ensureLegacyKvSeeded(tagHex, now);
 
-    const { envelopes, nextExpiry, deleted } = await this.state.storage.transaction(
+    const { envelopes, truncated, nextExpiry, deleted } = await this.state.storage.transaction(
       async (txn) => {
         const swept = await sweepExpired(txn, now);
+        const wanted = swept.live
+          .filter(({ meta }) => meta.created_at_ms >= sinceMs)
+          .sort(
+            (a, b) =>
+              a.meta.created_at_ms - b.meta.created_at_ms || a.meta.id.localeCompare(b.meta.id),
+          );
+        const page = pageByTimestamp(
+          wanted,
+          (entry) => entry.meta.created_at_ms,
+          (entry) => entry.meta.bytes,
+          this.maxResponseBytes,
+        );
         const matched: RelayEnvelope[] = [];
-        let bytes = 0;
-        // This route has no cursor, so when it cannot all fit the newest win.
-        for (let i = swept.live.length - 1; i >= 0; i--) {
-          const { sequence, meta } = swept.live[i];
-          if (meta.created_at_ms < sinceMs) continue;
-          if (matched.length && bytes + meta.bytes > this.maxResponseBytes) break;
+        for (const { sequence } of page) {
           const rec = await txn.get<StoredEnvelopeRecord>(seqStorageKey(sequence));
-          if (!rec) continue;
-          bytes += meta.bytes;
-          matched.unshift(rec.envelope);
+          if (rec) matched.push(rec.envelope);
         }
-        return { envelopes: matched, nextExpiry: swept.nextExpiry, deleted: swept.deleted };
+        return {
+          envelopes: matched,
+          truncated: page.length < wanted.length,
+          nextExpiry: swept.nextExpiry,
+          deleted: swept.deleted,
+        };
       },
     );
 
     if (deleted) await this.scheduleNextAlarm(nextExpiry);
 
-    return jsonResponse(envelopes, 200);
+    const response = jsonResponse(envelopes, 200);
+    if (truncated) response.headers.set("x-truncated", "1");
+    return response;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -1017,6 +1065,7 @@ export function createHandler(options: WorkerOptions = {}) {
             zero_knowledge: true,
             storage: "durable-object-sqlite",
             sequenced_mailboxes: true,
+            configured: Boolean(env.RELAY_TOKEN) || env.ALLOW_OPEN_RELAY === "true",
             legacy_kv_attached: Boolean(env.MAILBOX),
           },
           200,
@@ -1029,6 +1078,17 @@ export function createHandler(options: WorkerOptions = {}) {
         if (!(await env.RATE_LIMITER.limit({ key })).success) {
           return jsonResponse({ error: "too many requests" }, 429, corsOrigin);
         }
+      }
+
+      if (!env.RELAY_TOKEN && env.ALLOW_OPEN_RELAY !== "true") {
+        return jsonResponse(
+          {
+            error:
+              'relay not configured: set the RELAY_TOKEN secret, or ALLOW_OPEN_RELAY="true" to run an open relay',
+          },
+          503,
+          corsOrigin,
+        );
       }
 
       if (!(await isAuthorized(request, env))) {
@@ -1170,7 +1230,19 @@ export function createHandler(options: WorkerOptions = {}) {
             a.created_at_ms - b.created_at_ms ||
             a.envelope_id.localeCompare(b.envelope_id),
         );
-        return jsonResponse(active, 200, corsOrigin);
+        // When the mailbox held some back, nothing newer may be served yet:
+        // the reader would move past what was held.
+        const cutoff =
+          doRes?.headers.get("x-truncated") === "1"
+            ? (doEnvelopes[doEnvelopes.length - 1]?.created_at_ms ?? Infinity)
+            : Infinity;
+        const page = pageByTimestamp(
+          active.filter((item) => item.created_at_ms <= cutoff),
+          (item) => item.created_at_ms,
+          (item) => JSON.stringify(item).length,
+          options.maxResponseBytes ?? MAX_RESPONSE_BYTES,
+        );
+        return jsonResponse(page, 200, corsOrigin);
       }
 
       return jsonResponse({ error: "not found" }, 404, corsOrigin);
