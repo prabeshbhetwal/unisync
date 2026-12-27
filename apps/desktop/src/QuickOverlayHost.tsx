@@ -10,6 +10,7 @@ import { PENDING_UNDO_MS, resolveClipSpace, usePendingRemovals } from "./history
 import { AlertTriangleIcon, CloseIcon, TrashIcon, UndoIcon } from "./icons";
 import { useContentPrivacy } from "./privacy";
 import { QuickShelf } from "./QuickShelf";
+import { pasteProblem } from "./paste-queue";
 import type {
   HotkeyPrefsDto,
   OverlayMode,
@@ -148,7 +149,7 @@ export function QuickOverlayHost() {
       });
       window.clearTimeout(noticeTimerRef.current);
       // Errors stay until they are closed.
-      if (tone !== "error") noticeTimerRef.current = window.setTimeout(() => setOverlayNotice(null), 2400);
+      if (tone !== "error") noticeTimerRef.current = window.setTimeout(() => setOverlayNotice(null), opts?.detail ? 6500 : 2400);
     },
     [],
   );
@@ -329,7 +330,8 @@ export function QuickOverlayHost() {
       void promise.then(
         () => api.hideQuickOverlay(),
         (error) => {
-          showOverlayNotice(effectiveAutoPaste ? "Couldn't paste" : "Couldn't copy", { detail: describeError(error).message, tone: "error" });
+          const problem = pasteProblem(error, effectiveAutoPaste ? "Couldn't paste" : "Couldn't copy");
+          showOverlayNotice(problem.title, { detail: problem.detail, tone: problem.copied ? "info" : "error" });
           // Pasting hides this window first, so it comes back to say what went wrong.
           if (effectiveAutoPaste) return api.openQuickOverlay({ mode, initial_space: spaceScopeRef.current });
         },

@@ -139,6 +139,7 @@ import { detectOs, formatShortcut, isFocusedControl, isPrimaryModifier, isTextFi
 import { moveClips } from "./space-moves";
 import { ToastHost, useToasts, type Notify } from "./toasts";
 import { useVirtualRows, type VirtualEntry } from "./useVirtualRows";
+import { queuePasteNotice } from "./paste-queue";
 import { TeamDispatchStudio } from "./TeamDispatchStudio";
 import { TeamInbox } from "./TeamInbox";
 import { listen } from "@tauri-apps/api/event";
@@ -1310,6 +1311,10 @@ export default function App() {
       }),
       api.onPasteStackChanged(nextStack => {
         setPasteStack(nextStack);
+      }),
+      api.onPasteStackResult(result => {
+        const notice = queuePasteNotice(result);
+        if (notice) notify(notice.title, notice.detail, isFailureTitle(notice.title) ? undefined : { tone: "amb" });
       }),
       api.onTeamOfferArrival(offer => {
         if (privacyVeilRef.current) {

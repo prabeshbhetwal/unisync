@@ -1,3 +1,4 @@
+import { pasteProblem, queuePasteNotice } from "../src/paste-queue";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
@@ -244,4 +245,15 @@ describe("in a window", () => {
     expect(result.moved.map(item => item.id)).toEqual(["one", "two"]);
     expect(String(result.error)).toContain("locked");
   });
+});
+
+test("a refused paste says whether the clip reached the clipboard", () => {
+  expect(pasteProblem("Copied to the clipboard. Use your system paste shortcut.")).toEqual({
+    title: "Copied, paste it yourself", detail: "Use your system paste shortcut.", copied: true,
+  });
+  expect(pasteProblem("This clip is gone.")).toMatchObject({ title: "Couldn't paste", copied: false });
+  expect(queuePasteNotice({ outcome: "empty", message: null })).toBeNull();
+  expect(queuePasteNotice({ outcome: "missing", message: "This clip is gone." })?.title).toBe("Couldn't paste");
+  // Versions before this reply existed send neither field.
+  expect(queuePasteNotice({})).toBeNull();
 });

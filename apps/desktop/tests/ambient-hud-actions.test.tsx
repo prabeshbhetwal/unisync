@@ -524,3 +524,27 @@ test("joining the queue copies whole text clips and leaves codes and files queue
   expect(document.body.textContent).toContain("Verification code");
   expect(document.body.textContent).not.toContain("482913");
 });
+
+test("a queue paste that was refused says the clip was copied and keeps the queue", async () => {
+  const stack = { armed: true, mode: "fifo", items: [{ item_id: "a", preview_text: "first" }], can_undo_last_pop: false, auto_pop_experimental: false };
+  const refused = { outcome: "copied_only", message: "Copied to the clipboard. Accessibility permission is needed for automatic paste. Use Command+V." };
+  mockWindows("ambient-hud");
+  mockIPC(command => {
+    if (command === "list_active_otps") return [];
+    if (command === "get_paste_stack_state") return stack;
+    if (command === "paste_stack_next") return { popped: null, state: stack, ...refused };
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+  await render(<AmbientHudWindow />);
+  const notice = "Copied, paste it yourself. UniSync needs Accessibility permission to paste for you. Turn it on in System Settings, then try again.";
+  await clickText("Paste next");
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(notice);
+  // The shortcut pastes without this window asking, so the result also arrives as an event.
+  await render(<div />);
+  await render(<AmbientHudWindow />);
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  await act(async () => { await emit("unisync://paste-stack-result", refused); });
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(notice);
+});

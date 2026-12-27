@@ -1,3 +1,4 @@
+import { api } from "../src/api";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
@@ -227,4 +228,15 @@ test("Settings text has no ticket codes or code names", async () => {
   }
   await mount({ initialTab: "clipboard" });
   expect(button("Stop ignoring 1Password")).toBeDefined();
+});
+
+test("the automatic queue switch is off with a reason, and other shortcut changes still save", async () => {
+  await mount({ initialTab: "hotkeys" });
+  const row = [...document.querySelectorAll("label.setting-row")].find(label => label.textContent?.includes("moves to the next queued clip"))!;
+  expect(row.textContent).toContain("Not available.");
+  const box = row.querySelector<HTMLInputElement>('input[role="switch"]')!;
+  expect([box.disabled, box.checked]).toEqual([true, false]);
+  // An older version may have saved it on. Sending it back would make the whole change fail.
+  await api.setHotkeyPrefs({ main_window: "Alt+U", experimental_auto_pop: true } as HotkeyPrefsDto);
+  expect(calls.find(c => c.command === "set_hotkey_prefs")!.args.prefs).toEqual({ main_window: "Alt+U", experimental_auto_pop: false });
 });

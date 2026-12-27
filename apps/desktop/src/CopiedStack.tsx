@@ -27,7 +27,7 @@ import { openClipFile } from "./file-actions";
 import { resolveClipSpace } from "./history";
 import { useOtpMasking } from "./otp-mask";
 import { useOverlayMessage } from "./OverlayMessage";
-import { copyQueueAsOneText, joinedMessage, queueOrderLabel } from "./paste-queue";
+import { copyQueueAsOneText, joinedMessage, queueOrderLabel, queuePasteNotice } from "./paste-queue";
 import { detectOs, formatShortcut, isComposing, isFocusedControl, isPrimaryModifier } from "./shortcuts";
 import { useModifierHeld } from "./useModifierHeld";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
@@ -461,8 +461,12 @@ function VisibleCopiedStack({
   }, [pasteStack.mode, onPasteStackChange, failed]);
 
   const popNext = useCallback(() => {
-    void api.pasteStackNext(false).then(({ state }) => onPasteStackChange(state), failed("Couldn't paste the next clip"));
-  }, [onPasteStackChange, failed]);
+    void api.pasteStackNext(false).then((result) => {
+      onPasteStackChange(result.state);
+      const notice = queuePasteNotice(result);
+      if (notice) showToast(notice.title, { detail: notice.detail });
+    }, failed("Couldn't paste the next clip"));
+  }, [onPasteStackChange, showToast, failed]);
 
   const copyJoined = useCallback(
     (separator: string) => {

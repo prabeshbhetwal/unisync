@@ -3,7 +3,7 @@ import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
 import { describeError } from "./errors";
 import { useOtpMasking } from "./otp-mask";
-import { copyQueueAsOneText, queueInOrder, queueItemTitle, queueOrderLabel } from "./paste-queue";
+import { copyQueueAsOneText, queueInOrder, queueItemTitle, queueOrderLabel, queuePasteNotice } from "./paste-queue";
 import { useContentPrivacy } from "./privacy";
 import { detectOs, formatShortcut } from "./shortcuts";
 import {
@@ -21,6 +21,7 @@ import { OtpPillCard } from "./OtpPill";
 import type {
   AmbientHudStateDto,
   PasteItemDto,
+  PasteStackResultDto,
   PasteStackStateDto,
   TeamArrivalOfferDto,
 } from "./types";
@@ -589,6 +590,10 @@ export function AmbientHudWindow() {
           setStackJustDone(false);
         }
       }),
+      api.onPasteStackResult((result) => {
+        const notice = queuePasteNotice(result);
+        if (notice) setProblem({ about: "queue", text: `${notice.title}. ${notice.detail}` });
+      }),
       api.onTeamOfferArrival((offer) => {
         setPendingOffers((prev) => [offer, ...prev.filter((o) => o.dispatch_id !== offer.dispatch_id)]);
       }),
@@ -638,6 +643,10 @@ export function AmbientHudWindow() {
   const report = (about: string, title: string) => (error: unknown) =>
     setProblem({ about, text: `${title}. ${describeError(error).message}` });
   const problemFor = (about: string) => (problem?.about === about ? problem.text : null);
+  const showQueueResult = (result: PasteStackResultDto | null | undefined) => {
+    const notice = queuePasteNotice(result);
+    if (notice) setProblem({ about: "queue", text: `${notice.title}. ${notice.detail}` });
+  };
   const applyStack = (next: PasteStackStateDto | null | undefined) => {
     if (!next) return;
     setProblem(null);
@@ -767,6 +776,7 @@ export function AmbientHudWindow() {
           onPasteNext={() => {
             void api.pasteStackNext(false).then((res) => {
               applyStack(res?.state);
+              showQueueResult(res);
               if (res?.state && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
             }, report("queue", "Couldn't paste"));
           }}

@@ -19,7 +19,7 @@ export function useOverlayMessage(privacyVeil: boolean) {
     const failed = isFailureTitle(title);
     setMessage({ title, failed, ...(veiled.current ? {} : options) });
     window.clearTimeout(timer.current);
-    if (!failed) timer.current = window.setTimeout(() => setMessage(null), options.onAction ? 6500 : 2600);
+    if (!failed) timer.current = window.setTimeout(() => setMessage(null), options.onAction || options.detail ? 6500 : 2600);
   }, []);
   const failed = useCallback(
     (title: string) => (error: unknown) => showToast(title, { detail: describeError(error).message }),

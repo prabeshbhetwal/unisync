@@ -78,6 +78,7 @@ const OS = detectOs();
 const IS_MAC = OS === "mac";
 const IS_LINUX = OS === "linux";
 const THIS_COMPUTER = IS_MAC ? "This Mac" : OS === "windows" ? "This PC" : "This computer";
+const AUTO_POP_UNAVAILABLE = "Not available. UniSync can't tell for sure when another app has pasted, so it could skip a clip. Use the Paste next shortcut instead.";
 const MIN_BACKUP_PASSPHRASE = 12;
 const MATCH_KIND_LABELS: Record<SpaceRoutingMatchKind, string> = {
   app_id: "App",
@@ -1764,23 +1765,10 @@ export function SettingsModal({
                     <span className="setting-label">
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                         {formatShortcut("CmdOrCtrl+V", OS)} moves to the next queued clip
-                        <span className="btn xs amb" style={{ height: 17, cursor: "default" }}>Experimental</span>
                       </span>
-                      <small>Each paste uses up one queued clip. It stops after 30 seconds without a paste, and never acts in password managers or apps run as administrator.</small>
+                      <small>{AUTO_POP_UNAVAILABLE}</small>
                     </span>
-                    <input
-                      className="switch"
-                      type="checkbox"
-                      role="switch"
-                      checked={hotkeyPrefs.experimental_auto_pop}
-                      disabled={hotkeySaving}
-                      onChange={e =>
-                        void saveHotkeyPrefs(
-                          { ...hotkeyPrefs, experimental_auto_pop: e.target.checked },
-                          { errorTitle: "Couldn't update hotkey settings" },
-                        )
-                      }
-                    />
+                    <input className="switch" type="checkbox" role="switch" checked={false} disabled readOnly />
                   </label>
                   <div className="ws-settings-divider" />
                   <div className="ws-field-grid" style={{ fontSize: 12, color: "var(--ink-2)" }}>

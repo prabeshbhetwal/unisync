@@ -48,6 +48,7 @@ import { detectOs, formatShortcut, isComposing, isFocusedControl, isPrimaryModif
 import { stripTrackingParams } from "./smart-actions";
 import { moveClips } from "./space-moves";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
+import { teamTextIsCut } from "./team-inbox";
 import { resolveTeamCopyPayload } from "./TeamInbox";
 import {
   ArrowUpRightIcon,
@@ -936,6 +937,17 @@ function VisibleQuickShelf({
         showToast("Reveal this item before copying it");
         return;
       }
+      if (teamTextIsCut(item)) {
+        // The whole text exists only as a clip, so it has to be saved to be copied.
+        const saved = item.promoted_paste_id
+          ? Promise.resolve(item.promoted_paste_id)
+          : api.promoteTeamItem(item.team_item_id, spacesEnabled ? (effectiveSpace === "work" ? "work" : "personal") : null);
+        void saved.then(id => api.pasteItem(id, false, false)).then(
+          () => showToast(item.promoted_paste_id ? "Copied" : "Saved to your clips and copied"),
+          failed("Couldn't copy team clip"),
+        ).finally(() => { if (!item.promoted_paste_id) onRefresh?.(); });
+        return;
+      }
       const payload = resolveTeamCopyPayload(item, explicitCopyValue);
       if (!payload) {
         showToast(
@@ -950,7 +962,7 @@ function VisibleQuickShelf({
         failed("Couldn't copy team clip"),
       );
     },
-    [revealedTeamIds, showToast],
+    [revealedTeamIds, showToast, failed, spacesEnabled, effectiveSpace, onRefresh],
   );
 
   const openClipContextMenuForPointer = useCallback(

@@ -31,6 +31,7 @@ import type {
   PairingOfferDto,
   PasteItemDto,
   PasteStackItemDto,
+  PasteStackResultDto,
   PasteStackMode,
   PasteStackStateDto,
   PasteType,
@@ -1818,7 +1819,7 @@ export const api = {
     ),
 
   pasteStackNext: (plainTextOnly = false) =>
-    invokeWithFallback<{ popped: PasteStackItemDto | null; state: PasteStackStateDto }>(
+    invokeWithFallback<{ popped: PasteStackItemDto | null; state: PasteStackStateDto } & PasteStackResultDto>(
       "paste_stack_next",
       { plainTextOnly },
       async () => {
@@ -1947,7 +1948,8 @@ export const api = {
   setHotkeyPrefs: (prefs: HotkeyPrefsDto) =>
     invokeWithFallback<HotkeyPrefsDto>(
       "set_hotkey_prefs",
-      { prefs },
+      // Older versions could save this on. It is refused now, and would block every other change.
+      { prefs: { ...prefs, experimental_auto_pop: false } },
       () => {
         fallbackState.hotkeys = { ...prefs };
         saveJson(STORAGE_HOTKEYS_KEY, fallbackState.hotkeys);
@@ -2113,6 +2115,9 @@ export const api = {
 
   onPasteStackChanged: (handler: (state: PasteStackStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<PasteStackStateDto>("unisync://paste-stack-changed", handler),
+
+  onPasteStackResult: (handler: (result: PasteStackResultDto) => void): Promise<UnlistenFn> =>
+    listenWithFallback<PasteStackResultDto>("unisync://paste-stack-result", handler),
 
   onSpacesChanged: (handler: (state: SpacesStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<SpacesStateDto>("unisync://spaces-changed", handler),

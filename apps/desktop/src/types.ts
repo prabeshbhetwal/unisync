@@ -137,6 +137,12 @@ export interface DeviceTabPrefUpdate {
 
 export type PasteStackMode = "fifo" | "lifo";
 
+/** How a queue paste ended. Sent only when there is something to tell the person. */
+export interface PasteStackResultDto {
+  outcome?: "empty" | "pasted" | "copied_only" | "missing" | "failed";
+  message?: string | null;
+}
+
 export interface PasteStackItemDto {
   item_id: string;
   preview_text: string;

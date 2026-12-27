@@ -1,5 +1,6 @@
 import { api } from "./api";
-import type { PasteStackItemDto, PasteStackStateDto } from "./types";
+import { describeError } from "./errors";
+import type { PasteStackItemDto, PasteStackResultDto, PasteStackStateDto } from "./types";
 
 /** The next items to paste, in the order they will be pasted. */
 export function queueInOrder(stack: PasteStackStateDto): PasteStackItemDto[] {
@@ -41,4 +42,23 @@ export async function copyQueueAsOneText(
 
 export function joinedMessage({ copied, left }: { copied: number; left: number }): string {
   return `Copied ${copied} ${copied === 1 ? "clip" : "clips"} as one text${left ? ` · ${left} still queued` : ""}`;
+}
+
+/**
+ * Says what a paste that did not happen left behind. When the clip reached the clipboard the
+ * person only has to paste it, so that is said first.
+ */
+export function pasteProblem(error: unknown, title = "Couldn't paste"): { title: string; detail: string; copied: boolean } {
+  const { message } = describeError(error);
+  const rest = message.replace(/^Copied to the clipboard\.\s*/i, "");
+  const copied = rest !== message;
+  return { title: copied ? "Copied, paste it yourself" : title, detail: rest, copied };
+}
+
+/** The notice for a queue paste, or null when it simply worked. */
+export function queuePasteNotice(result: PasteStackResultDto | null | undefined): { title: string; detail: string } | null {
+  if (!result?.message) return null;
+  if (result.outcome === "pasted") return { title: "Pasted, but something went wrong", detail: result.message };
+  const { title, detail } = pasteProblem(result.message);
+  return { title: result.outcome === "copied_only" ? "Copied, paste it yourself" : title, detail };
 }
