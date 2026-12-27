@@ -8740,9 +8740,11 @@ mod tests {
     fn damaged_settings_preserve_original_and_pause_recovered_preferences() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("desktop_prefs.json");
-        let mut saved = DesktopPrefs::default();
-        saved.wayland_capture_unknown_source = true;
-        saved.excluded_apps.push("Private editor".into());
+        let saved = DesktopPrefs {
+            wayland_capture_unknown_source: true,
+            excluded_apps: vec!["Private editor".into()],
+            ..DesktopPrefs::default()
+        };
         write_desktop_prefs_to_dir(root.path(), &saved).unwrap();
         write_desktop_prefs_to_dir(root.path(), &DesktopPrefs::default()).unwrap();
         let damaged = b"{\"excluded_apps\":[\"Private editor\"]";
