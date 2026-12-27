@@ -5492,7 +5492,7 @@ impl UniSyncEngine {
 
         let cancel_msg = TeamWireMessage::TeamDispatchCancel {
             dispatch_id,
-            reason: Some(reason.into()),
+            reason: Some("cancelled by user".into()),
         };
         if offer_removed.is_some() {
             let _ = self.events.send(EngineEvent::TeamCirclesChanged);
