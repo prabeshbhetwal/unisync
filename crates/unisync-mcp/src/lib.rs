@@ -1849,10 +1849,12 @@ mod tests {
         plain.tags = vec!["kept-tag".into()];
         let mut expired = test_record(device, "expired note");
         expired.expires_at_ms = Some(1);
-        expired.tags = vec!["expired-tag".into()];
+        let mut retained = test_record(device, "retained tagged note");
+        retained.expires_at_ms = Some(1);
+        retained.tags = vec!["retained-tag".into()];
         let mut removed = test_record(device, "removed note");
         removed.tags = vec!["removed-tag".into()];
-        for rec in [&plain, &expired, &removed] {
+        for rec in [&plain, &expired, &retained, &removed] {
             store(rec);
         }
         engine.delete_item(removed.id, true).await.unwrap();
@@ -1872,18 +1874,20 @@ mod tests {
 
         let get = |id: Uuid| handler.tool_get_paste_item(&json!({ "item_id": id.to_string() }));
         assert!(get(plain.id).is_ok());
+        assert!(get(retained.id).is_ok());
         for hidden in [expired.id, removed.id, code.id] {
             assert_eq!(get(hidden).unwrap_err(), "item not found");
         }
         let found = handler.tool_search_clipboard(&json!({})).unwrap().to_string();
         assert!(found.contains("ordinary note"));
+        assert!(found.contains("retained tagged note"));
         for secret in ["expired note", "removed note", "482913"] {
             assert!(!found.contains(secret), "{secret} leaked");
         }
-        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 1);
+        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 2);
         assert_eq!(
             handler.tool_list_tags().unwrap()["tags"],
-            json!({ "kept-tag": 1 })
+            json!({ "kept-tag": 1, "retained-tag": 1 })
         );
 
         // Copied text keeps its place in the history when its code badge expires. AI clients still
@@ -1912,7 +1916,7 @@ mod tests {
             let found = handler.tool_search_clipboard(&query).unwrap().to_string();
             assert!(!found.contains("613 248"), "{found}");
         }
-        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 2);
+        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 3);
 
         // The fixtures live in the Personal Space, which Work-Safe hides.
         engine.set_spaces_enabled(true).unwrap();
