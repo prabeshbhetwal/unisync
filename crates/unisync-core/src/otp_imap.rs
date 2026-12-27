@@ -1288,4 +1288,62 @@ mod tests {
         assert!(status.last_error.unwrap().contains("app password"));
         assert!(!status.last_error.unwrap().contains("synthetic-password"));
     }
+
+    #[tokio::test]
+    async fn idle_timeout_preserves_a_partial_line_until_done_is_acknowledged() {
+        let (client, server) = tokio::io::duplex(2048);
+        let mut session = ImapSession::new(client);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let tag = line.split_ascii_whitespace().next().unwrap().to_owned();
+            assert!(line.ends_with(" IDLE\r\n"));
+            server
+                .get_mut()
+                .write_all(b"+ idling\r\n* 1 EXI")
+                .await
+                .unwrap();
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DONE\r\n");
+            server
+                .get_mut()
+                .write_all(format!("STS\r\n{tag} OK IDLE completed\r\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let (_tx, mut rx) = watch::channel(false);
+        session
+            .idle_wait(Duration::from_millis(20), &mut rx)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn checkpoint_survives_reopening_and_is_scoped_to_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::open(dir.path().join("history.db"), &[1; 32]).unwrap());
+        let mut config = ImapOtpConfig {
+            host: "imap.example.com".into(),
+            username: "mail@example.com".into(),
+            ..Default::default()
+        };
+        let checkpoint = ImapCheckpoint::new(&config, storage.clone(), &[2; 32]);
+        checkpoint.save(&SeenMessages {
+            uid_validity: Some(123),
+            order: VecDeque::from([42]),
+            ..Default::default()
+        });
+        drop(checkpoint);
+        let reopened = ImapCheckpoint::new(&config, storage.clone(), &[2; 32]).load();
+        assert_eq!(reopened.uid_validity, Some(123));
+        assert!(reopened.uids.contains(&42));
+        config.mailbox = "Archive".into();
+        assert!(ImapCheckpoint::new(&config, storage, &[2; 32])
+            .load()
+            .uids
+            .is_empty());
+    }
 }

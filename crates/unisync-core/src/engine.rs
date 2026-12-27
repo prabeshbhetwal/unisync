@@ -5442,11 +5442,11 @@ impl UniSyncEngine {
                             .entries
                             .iter()
                             .find(|entry| entry.file_index == index && !entry.is_dir)?;
-                        let path = transfers.partial_path(transfer_id, index)?;
                         let completed = transfers.file_finished(transfer_id, index);
                         let offset = if completed {
                             entry.size_bytes
                         } else {
+                            let path = transfers.partial_path(transfer_id, index)?;
                             std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
                         };
                         return Some(WireMessage::FileTransferCheckpoint {

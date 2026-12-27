@@ -575,7 +575,7 @@ struct Candidate {
 // require a purpose after the code.
 const VERIFICATION_LABEL: &str = concat!(
     r"\b(?:verification code|security code|authentication code|confirmation code|(?:login|sign[ -]?in|auth|temporary) (?:code|key)|one[ -]time (?:password|passcode|code)|passcode|otp|[2m]fa|tan)\b",
-    r"|\b(?:c[oó]digo de (?:verificaci[oó]n|seguridad|seguran[cç]a|confirma[cç][aã]o|acceso|acesso|inicio de sesi[oó]n)|senha de uso [uú]nico|contrase[nñ]a de un solo uso|clave temporal)\b",
+    r"|\b(?:c[oó]digo de (?:verificaci[oó]n|verifica[cç][aã]o|seguridad|seguran[cç]a|confirma[cç][aã]o|acceso|acesso|inicio de sesi[oó]n)|senha de uso [uú]nico|contrase[nñ]a de un solo uso|clave temporal)\b",
     r"|\b(?:code (?:de v[eé]rification|de s[eé]curit[eé]|de confirmation|[aà] usage unique)|mot de passe [aà] usage unique)\b",
     r"|\b(?:best(?:ä|ae)tigungscode|sicherheitscode|verifizierungscode|einmal(?:passwort|code)|anmeldecode|pr(?:ü|ue)fcode|freischaltcode)\b",
     r"|\b(?:codice (?:di verifica|di sicurezza|di accesso)|kod (?:weryfikacyjny|potwierdzaj[aą]cy|do logowania)|do[gğ]rulama kod(?:unuz|u)|giri[şs] kod(?:unuz|u))\b",
