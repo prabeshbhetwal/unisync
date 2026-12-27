@@ -645,8 +645,8 @@ function VisibleCopiedStack({
           break;
         case "burn-otp":
           void api.consumeOtp(item.id, true).then(
-            () => {
-              showToast("Code deleted on all devices");
+            deleted => {
+              showToast(deleted === false ? "The code is still in your history" : "Code deleted on all devices");
               onRefresh?.();
             },
             failed("Couldn't delete the code"),

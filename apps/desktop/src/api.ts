@@ -918,6 +918,7 @@ export const api = {
   listActiveOtps: () => invoke<PasteItemDto[]>("list_active_otps"),
   captureOtp: (input: OtpCaptureInputDto) => invoke<PasteItemDto | null>("capture_otp", { input }),
   copyOtpItem: (itemId: string) => invoke<string>("copy_otp_item", { itemId }),
+  /** With `burn`, resolves to whether the code was deleted; otherwise to whether it changed. */
   consumeOtp: (itemId: string, burn = false) =>
     invoke<boolean>("consume_otp", { itemId, burn }),
   dismissOtp: (itemId: string, suppressSender = false) =>

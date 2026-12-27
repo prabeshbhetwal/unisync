@@ -18,6 +18,7 @@ import {
   ShieldKeyholeIcon,
 } from "./icons";
 import {
+  codeCanBeDeleted,
   computeOtpCountdown,
   formatOtpDisplay,
   otpChannelLabel,
@@ -214,16 +215,18 @@ export function OtpPillCard({
           )}
           <span>{copiedFeedback ? "Copied" : "Copy"}</span>
         </button>
-        <button
-          type="button"
-          className="btn sm rose otp-pill-btn"
-          disabled={busy}
-          title="Delete this code on all your devices"
-          onClick={onBurn}
-        >
-          <BoltIcon size={12} aria-hidden="true" />
-          <span>{busyAction === "burn" ? "Deleting…" : "Delete"}</span>
-        </button>
+        {codeCanBeDeleted(item) && (
+          <button
+            type="button"
+            className="btn sm rose otp-pill-btn"
+            disabled={busy}
+            title="Delete this code on all your devices"
+            onClick={onBurn}
+          >
+            <BoltIcon size={12} aria-hidden="true" />
+            <span>{busyAction === "burn" ? "Deleting…" : "Delete"}</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn sm otp-pill-btn otp-pill-not-otp"
@@ -407,7 +410,10 @@ export function OtpPillWindow() {
     setProblem(null);
     setBusyAction("burn");
     try {
-      await api.consumeOtp(current.item.id, true);
+      if (await api.consumeOtp(current.item.id, true) === false) {
+        setProblem({ itemId: current.item.id, text: "The code is still in your history" });
+        return;
+      }
       setEntries((prev) => {
         const next = prev.filter((e) => e.item.id !== current.item.id);
         if (next.length === 0) void api.hideOtpPill(current.item.id).catch(() => {});

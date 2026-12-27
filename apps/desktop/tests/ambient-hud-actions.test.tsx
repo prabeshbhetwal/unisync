@@ -476,6 +476,21 @@ test("a refused code action keeps the code and says why", async () => {
   }
 });
 
+test("a copied code that stays in the history does not offer to be deleted everywhere", async () => {
+  await openHud({ list_active_otps: [{ ...item, origin_device_name: "Laptop", expires_at_ms: null }] }, {});
+  expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
+  expect([...document.querySelectorAll(".otp-pill-actions button")].map(b => b.textContent)).toEqual(["Paste", "Copy", "Not a code"]);
+});
+
+test("a code that was kept is not reported as deleted", async () => {
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  await openHud({ list_active_otps: [live], consume_otp: false }, {});
+  await clickText("Delete");
+  await act(async () => { await Bun.sleep(5); });
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("still in your history");
+  expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
+});
+
 test("codes stay hidden until the masking setting is known, and when it is on", async () => {
   const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
   await openHud({ list_active_otps: [live], get_otp_config: { ...DEFAULT_OTP_CONFIG, mask_by_default: true } }, {});

@@ -3843,8 +3843,19 @@ async fn consume_otp(
         .await
         .map_err(|e| e.to_string())?;
 
+    // Copied text can be kept although burning was asked for, so report what happened.
+    let burned = will_burn
+        && !state
+            .engine
+            .storage()
+            .get_item(id)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|record| !record.is_deleted);
+
     if will_burn {
         clear_tracked_otp_clipboard(state.inner(), id, fallback_codes).await;
+    }
+    if burned {
         let _ = app.emit(
             "otp-expired",
             OtpExpiredEventDto {
@@ -3856,7 +3867,7 @@ async fn consume_otp(
     sync_otp_pill_visibility(&app, state.inner());
     state.request_tray_refresh();
     let _ = app.emit("unisync://changed", ());
-    Ok(changed)
+    Ok(if burn_flag { burned } else { changed })
 }
 
 #[tauri::command]

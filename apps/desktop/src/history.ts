@@ -1601,8 +1601,8 @@ export function useHistory({
 
   const burnOtp = useCallback((item: PasteItemDto) => {
     void api.consumeOtp(item.id, true).then(
-      () => {
-        notify("Code deleted on all your devices");
+      deleted => {
+        notify(deleted === false ? "The code is still in your history" : "Code deleted on all your devices");
         refresh();
       },
       error => notify("Couldn't delete verification code", String(error)),

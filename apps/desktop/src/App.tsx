@@ -128,6 +128,7 @@ import {
   type SettingsTabId,
 } from "./SettingsModal";
 import {
+  codeCanBeDeleted,
   computeOtpCountdown,
   formatOtpDisplay,
   hasRichFormatting,
@@ -339,6 +340,7 @@ function SplitFlapOtpHero({
   onPasteOtp,
   onCopyOtp,
   onBurnOtp,
+  onRemove,
   onDismissOtp,
 }: {
   item: PasteItemDto;
@@ -348,6 +350,7 @@ function SplitFlapOtpHero({
   onPasteOtp: () => void;
   onCopyOtp: () => void;
   onBurnOtp: () => void;
+  onRemove: () => void;
   onDismissOtp: (suppress: boolean) => void;
 }) {
   const [tickNow, setTickNow] = useState(() => Date.now());
@@ -421,9 +424,15 @@ function SplitFlapOtpHero({
         <button type="button" className="btn sm" onClick={onCopyOtp}>
           <CopyIcon size={12} /> Copy
         </button>
-        <button type="button" className="btn sm rose" onClick={onBurnOtp}>
-          <TrashIcon size={12} /> Delete on all devices
-        </button>
+        {codeCanBeDeleted(item) ? (
+          <button type="button" className="btn sm rose" onClick={onBurnOtp}>
+            <TrashIcon size={12} /> Delete on all devices
+          </button>
+        ) : (
+          <button type="button" className="btn sm rose" onClick={onRemove}>
+            <TrashIcon size={12} /> Remove
+          </button>
+        )}
         <button type="button" className="btn sm" onClick={() => onDismissOtp(false)}>
           <ForbiddenIcon size={12} /> Not a code
         </button>
@@ -3185,6 +3194,7 @@ export default function App() {
                           onPasteOtp={() => history.actions.pasteOtp?.(selectedItem)}
                           onCopyOtp={() => history.actions.copyOtp?.(selectedItem)}
                           onBurnOtp={() => history.actions.burnOtp?.(selectedItem)}
+                          onRemove={() => history.actions.remove([selectedItem])}
                           onDismissOtp={sup => history.actions.dismissOtp?.(selectedItem, sup)}
                         />
                       ) : kindOf(selectedItem) === "Image" ? (

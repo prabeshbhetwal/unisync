@@ -701,7 +701,10 @@ export function AmbientHudWindow() {
     setProblem(null);
     setOtpBusy("burn");
     try {
-      await api.consumeOtp(currentOtp.id, true);
+      if (await api.consumeOtp(currentOtp.id, true) === false) {
+        setProblem({ about: currentOtp.id, text: "The code is still in your history" });
+        return;
+      }
       setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
     } catch (error) {
       report(currentOtp.id, "Couldn't delete the code")(error);

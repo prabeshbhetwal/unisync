@@ -38,6 +38,7 @@ A reliability, privacy and safety release for every app. The look stays the same
 - Damaged desktop settings are backed up and reported instead of being lost.
 - Plain text is kept when a copied table or rich format is too large, and apps that mark a copy as private are respected before it is saved.
 - Copy and paste stay responsive on Windows while large files are prepared.
+- On the desktop, a copied verification code that stays in your history offers **Remove**, and UniSync says a code is deleted only when it is.
 - On Android, codes and clips stay hidden from the keyboard on a locked phone. Drafts, selections and tabs survive rotation.
 - On iPhone and iPad, actions report what actually happened, unsaved text is protected, and access codes you copy leave the clipboard after a limit.
 - Team deliveries and their results are recovered after a restart.

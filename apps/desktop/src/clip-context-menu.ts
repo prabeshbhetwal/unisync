@@ -1,6 +1,7 @@
 import { screenItemLocally } from "./api";
 import { resolveClipSpace } from "./history";
 import {
+  codeCanBeDeleted,
   contextualActionsFor,
   formatOtpDisplay,
   hasRichFormatting,
@@ -953,6 +954,7 @@ function entityActionLabelAndIcon(kind: DetectedEntityDto["kind"]): {
 }
 
 function buildSingleOtpSections(
+  item: PasteItemDto,
   capabilities: ClipContextCapabilities,
 ): ContextMenuSection<ClipContextActionId>[] {
   const primaryEntries: ContextMenuEntry<ClipContextActionId>[] = [];
@@ -978,12 +980,19 @@ function buildSingleOtpSections(
   }
 
   const cleanupEntries: ContextMenuEntry<ClipContextActionId>[] = [
-    {
-      id: "burn-otp",
-      label: "Delete code on all devices",
-      icon: "burn",
-      danger: true,
-    },
+    codeCanBeDeleted(item)
+      ? {
+          id: "burn-otp",
+          label: "Delete code on all devices",
+          icon: "burn",
+          danger: true,
+        }
+      : {
+          id: "remove",
+          label: item.is_pinned ? "Remove pinned…" : "Remove",
+          icon: "trash",
+          danger: true,
+        },
     {
       id: "dismiss-otp",
       label: "Not an OTP",
@@ -1112,7 +1121,7 @@ export function buildClipContextMenuSections({
 
   // Single OTP uses dedicated ephemeral 2FA command set.
   if (item.otp_info) {
-    return buildSingleOtpSections(capabilities);
+    return buildSingleOtpSections(item, capabilities);
   }
 
   const isMac = capabilities.isMac ?? isMacPlatform();

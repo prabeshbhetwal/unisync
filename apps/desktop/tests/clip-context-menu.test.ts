@@ -910,6 +910,19 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     expect(unmaskedNoNative.find(e => e.id === "toggle-otp-mask")?.label).toBe("Mask code");
   });
 
+  test("a copied code that stays in the history is removed like any other clip", () => {
+    const kept = makeClip({
+      preview_text: "Your verification code is 482913",
+      otp_info: { code: "482913", normalized_code: "482913", service_name: null, channel: "clipboard", confidence: 0.99 },
+      expires_at_ms: null,
+    });
+    const entries = buildClipContextMenuSections({
+      mode: "single", items: [kept], primaryItem: kept, surface: "main", capabilities: fullCaps,
+    }).flatMap(s => s.entries);
+    expect(entries.some(e => e.id === "burn-otp")).toBe(false);
+    expect(entries.find(e => e.id === "remove")).toMatchObject({ label: "Remove", danger: true });
+  });
+
   test("multi-selection uses uniform pin/unpin, workSafe space guards, stack, team, and batch remove", () => {
     const mixed = [
       makeClip({ id: "1", is_pinned: true, space_id: "personal" }),

@@ -179,6 +179,14 @@ export interface OtpCountdownState {
   urgent: boolean;
 }
 
+/**
+ * Whether deleting the code removes the clip. Copied text that holds a code stays in the history and
+ * only its badge expires, so it has no expiry of its own and is removed like any other clip.
+ */
+export function codeCanBeDeleted(item: { otp_info?: unknown; expires_at_ms?: number | null }): boolean {
+  return Boolean(item.otp_info) && item.expires_at_ms != null;
+}
+
 /** Computes live countdown text and progress fraction (`0..1`) for an ephemeral OTP. */
 export function computeOtpCountdown(
   expiresAtMs: number | null | undefined,

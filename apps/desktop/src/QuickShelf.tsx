@@ -1071,8 +1071,8 @@ function VisibleQuickShelf({
           break;
         case "burn-otp":
           void api.consumeOtp(primaryItem.id, true).then(
-            () => {
-              showToast("Code deleted on all your devices");
+            deleted => {
+              showToast(deleted === false ? "The code is still in your history" : "Code deleted on all your devices");
               onRefresh?.();
             },
             failed("Couldn't delete the code"),
