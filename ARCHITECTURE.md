@@ -17,7 +17,7 @@ UniSync is an open-source, end-to-end encrypted, universal clipboard, ephemeral 
    - **Tier 2 — Mesh VPN NICs:** First-class detection and priority ranking for **Tailscale (`100.64.0.0/10`)**, **WireGuard**, and **ZeroTier** interfaces directly behind physical LAN NICs.
    - **Tier 3 — Built-in $0 Internet P2P:** **`iroh 1.6` (QUIC hole-punching + free public relay fallback)** — zero accounts, zero servers to host, seamless cellular ↔ home/office sync whenever peers are online.
    - **Tier 4 — Optional User-Self-Hosted Zero-Knowledge Offline Relay:** Users who want async delivery while a device is asleep/closed (or via `apps/web`) can point UniSync at their own free Cloudflare Worker (SQLite-backed Durable Objects) or Docker/Rust relay (`crates/unisync-relay`). The relay sees only opaque XChaCha20-Poly1305 ciphertext envelopes with per-tag monotonic sequences and short TTLs.
-4. **Signed Device Circle (Pair Once, Sync With All):** Pairing a new device via **RFC 9382 SPAKE2** (6-digit PIN or QR code, with handshake-encrypted identity exchange) or **Nearby LAN approval** introduces it to the user's cryptographically signed **Device Circle** (with instant per-device revocation + epoch key rotation).
+4. **Signed Device Circle (Pair Once, Sync With All):** Pairing a new device via **SPAKE2** (6-digit PIN or QR code, with handshake-encrypted identity exchange) or **Nearby LAN approval** introduces it to the user's cryptographically signed **Device Circle** (with instant per-device revocation + epoch key rotation).
 5. **True Cross-Device State Convergence:** UniSync uses a **durable SQLite task queue** and **Hybrid Logical Clock (HLC) + CRDT tombstones** so deletes (with 60s undo), pins, tags, OCR text, edits, and ephemeral OTP consume/dismiss states converge cleanly across every device (with a user toggle for local-only deletes).
 6. **Tiny Native Footprint:** One shared Rust core (`unisync-core`) compiled natively for every OS, paired with thin native OS clipboard hooks, Tauri 2 desktop UI, and a panic-safe hand-written `crates/unisync-ffi` JNI (Android) & C-ABI (iOS) bridge.
 
@@ -70,11 +70,13 @@ Each installation generates two long-term keys on first boot:
 - **macOS:** Apple Keychain (`KeychainSecretVault` in `crates/unisync-platform-macos`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
 - **Linux / Mobile / Headless:** `EngineConfig.secret_vault` supports injecting platform vaults (`libsecret`, Android Keystore, iOS Keychain); the default `PlatformSecretVault` fallback writes atomically created `0600` private files inside the app-private data directory.
 
-### 3.2 Pairing Protocol (RFC 9382 SPAKE2 + Encrypted Handshake)
+### 3.2 Pairing Protocol (SPAKE2 + Encrypted Handshake)
 - **Supported Flows:**
-  1. **6-Digit PIN (SPAKE2-Ed25519 / Ristretto255):** Cryptographically uniform 6-digit PIN (`000000`–`999999`) via rejection sampling. PIN never leaves either device; offline brute-force is impossible.
-  2. **QR Code Pairing:** Encodes `{protocol_version, device_id, iroh_node_id, lan_addrs, spake2_ephemeral_token, expires_at}` — scans trigger the exact same SPAKE2 key exchange with a high-entropy secret.
-  3. **Nearby LAN Pairing:** Local-network discovery prompt with short verification code and explicit approval/denial.
+  1. **6-Digit PIN (SPAKE2 over Ed25519):** Cryptographically uniform 6-digit PIN (`000000`–`999999`) via rejection sampling. The PIN never crosses the network, and recorded traffic does not allow guessing it offline.
+  2. **QR Code Pairing:** Encodes `{protocol_version, device_id, iroh_node_id, lan_addrs, spake2_ephemeral_token, expires_at}` — scans trigger the exact same SPAKE2 key exchange with a high-entropy secret. The device that answers must be the one named in the code.
+  3. **Nearby LAN Pairing:** Local-network discovery with a 6-digit comparison code. Each device commits to a random value before seeing the other's, so neither can steer the code.
+- **Approval on both devices:** The joining user confirms which device to join, and the other device's user approves the join, before either Circle changes. A device that belongs to a Circle with other devices leaves it only when its user agrees to that.
+- **Library:** SPAKE2 comes from the `spake2` crate, which follows python-spake2. It is not the RFC 9382 ciphersuite, does not interoperate with RFC 9382 implementations, and has had no independent audit.
 - **Hardened Handshake Rules:**
   - Transcript hash binds: `protocol_version || ciphersuite || session_id || nonces || both device_ids || PAKE shares || capabilities`.
   - Derives 4 domain-separated keys via `HKDF-SHA256`: `k_confirm_init`, `k_confirm_acc`, `k_handshake_aead`, `k_receipt`.
@@ -84,11 +86,14 @@ Each installation generates two long-term keys on first boot:
 ### 3.3 Signed Device Circle (Pair Once, Sync With All)
 - A user's devices form a **Circle** (`circle_id`, `epoch: u64`, `circle_secret_epoch_key: [u8; 32]`, `members: Vec<MemberCert>`, `revoked: Vec<RevocationEntry>`).
 - Every membership change increments `epoch` and is signed by the authorizing member's `Ed25519` key referencing the prior epoch hash (tamper-evident hash chain).
-- **Revocation:** Revoking any device increments `epoch`, rotates `circle_secret_epoch_key`, distributes the new key over mTLS to remaining trusted members, rejects stale keys on relay/pairing, and immediately drops revoked peer connections.
+- **Revocation:** Revoking any device increments `epoch`, rotates `circle_secret_epoch_key`, distributes the new key over mTLS to remaining trusted members, rejects stale keys on relay/pairing, and immediately drops revoked peer connections. When two histories compete, one that contains a revocation is never replaced by epochs the revoked device signed.
+- **Limits of revocation:** Every member may add and revoke devices, and there is no recovery key above them. If two devices revoke each other, the one that joined first wins. A revoked device keeps what it already received, and the relay token if it had one.
+- **Spaces** organise clips between trusted devices. A device's Space list is declared by that device, so it is not an access control against another Circle member.
 
 ### 3.4 Transport & Offline Blob Encryption
 - **Live P2P (LAN / Tailscale / `iroh`):** Mandatory **QUIC with TLS 1.3 mutual authentication**, pinning exact peer `Ed25519` public keys (no CA trust, no cleartext fallback).
-- **Offline Mailbox Relay Blobs:** Encrypted client-side with `XChaCha20-Poly1305` using HKDF-derived per-item keys from `circle_secret_epoch_key || item_id || epoch`, keyed by blind 32-byte `circle_routing_tag`. The relay cannot read content, filenames, device names, or source apps.
+- **Offline Mailbox Relay Blobs:** Encrypted client-side with `XChaCha20-Poly1305` using HKDF-derived per-item keys from `circle_secret_epoch_key || item_id || epoch`, addressed by a 32-byte `circle_routing_tag`. The relay cannot read content, filenames, device names, or source apps. It can see client addresses, the Circle's epoch number, and the time and size of each envelope. The tag is a hash of the Circle ID and epoch, so a former member can recognise and compute it.
+- **Third-party servers:** With `iroh` enabled (the default), a device publishes its permanent device key and reachable addresses to the discovery service run by n0, and may connect through n0's relay servers. Those servers see IP addresses and timing, not content.
 - **Export / Import Backups:** `.unisync-backup` archives encrypted with **Argon2id** passphrase derivation → **XChaCha20-Poly1305** authenticated payload.
 
 ---

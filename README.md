@@ -5,7 +5,7 @@
 **Free, open-source, end-to-end encrypted universal clipboard & instant file sync across macOS, Windows, Android, Linux, iOS, Chromium browsers, and the Web Companion.**
 
 - **100% Free & Open Source (`GPL-3.0-or-later`)** — Zero paywalls, zero subscriptions, zero ads, zero telemetry, $0 hosting cost.
-- **Always-On E2EE & Encrypted Local Storage** — RFC 9382 SPAKE2 pairing (6-digit PIN / QR) with `k_handshake_aead`-encrypted identity exchange into a **Signed Device Circle**, mandatory QUIC TLS 1.3 mTLS transport, and SQLCipher 4 encrypted local history (protected by Win32 DPAPI on Windows, Apple Keychain on macOS, and injectable `SecretVault` / `0600` private vault files for headless and mobile shells).
+- **Always-On E2EE & Encrypted Local Storage** — SPAKE2 pairing (6-digit PIN / QR, confirmed on both devices) with `k_handshake_aead`-encrypted identity exchange into a **Signed Device Circle**, mandatory QUIC TLS 1.3 mTLS transport, and SQLCipher 4 encrypted local history (protected by Win32 DPAPI on Windows, Apple Keychain on macOS, and injectable `SecretVault` / `0600` private vault files for headless and mobile shells).
 - **4-Tier $0 Connectivity** — Tier 1 mDNS LAN P2P → Tier 2 Tailscale / WireGuard / ZeroTier mesh NICs → Tier 3 built-in `iroh 1.6` QUIC NAT/firewall traversal → Tier 4 optional self-hosted zero-knowledge offline mailbox relay (Docker / free Cloudflare Worker with SQLite Durable Objects).
 - **Native OS Fidelity & Intent-Driven Smart Views** — Lossless 7-representation clipboard fidelity under the hood (`Text`, `Url`, `Html`, `Rtf`, `Image`, `File`/`Folder`, `Color`), surfaced through UniSync's **Smart Lenses** (`Live Stream`, `Codes (OTP)`, `Notes & Docs`, `Web & Contacts`, `Dev & Design`, `Media`, `Files`) and **Actionable Smart Cards (Data Detectors)** (one-click OTP paste, `mailto:`/`tel:` actions, parcel tracking, local JWT header/payload inspection, JSON summaries, HEX/OKLCH/WCAG color contrast), plus lazy on-demand 1 MiB BLAKE3-verified remote file streaming, drag-and-drop in/out, direct auto-paste, native OS OCR (Apple Vision, WinRT OCR, Linux Tesseract), 60-second delete undo, and CRDT cross-device deletes/pins/tags/edits.
 - **Ephemeral Cross-Device OTP Sync** — Context-aware local extraction of one-time verification codes (WebOTP, multi-language SMS/notification/clipboard codes, Shortcuts, and opt-in local-only IMAP email polling via `BODY.PEEK`) with strict privacy isolation (only the code and safe service metadata sync — never full message bodies), cross-source deduplication, automatic TTL expiry, optional burn-after-paste, and CRDT consume/dismiss convergence across your Circle.
@@ -115,10 +115,13 @@ cargo run -p unisync-relay -- --bind 0.0.0.0:8787 --token "your-secret-token" --
 
 # Or build the non-root Docker image from repo root
 docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
+docker run -p 8787:8787 -v unisync-relay:/data -e UNISYNC_RELAY_TOKEN="your-secret-token" unisync-relay
 
 # Or deploy the $0 Cloudflare Worker from crates/unisync-relay/cloudflare/
 # (set `wrangler secret put RELAY_TOKEN` and optional `ALLOWED_ORIGINS` var for browser clients)
 ```
+
+The Rust relay serves other machines only when it has a token. `--allow-open` turns that check off, and anyone who can reach the relay can then use it. The relay speaks plain HTTP, so put it behind an HTTPS proxy before it is reachable from the internet. UniSync apps refuse an `http://` relay address unless it is on this computer, a private network or a VPN. After revoking a device, give the relay a new token, because the revoked device still knows the old one.
 
 ### 6. External Script Plugins & Browser Extension
 - **Plugins:** See [plugins/json-pretty](plugins/json-pretty/manifest.json) and `crates/unisync-plugins` (folder-matched IDs, BLAKE3 directory tree-digest approval gate, symlink/shell blocking, sanitized environment, bounded streaming output, and 30 s process-tree kill).
@@ -132,7 +135,7 @@ docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 |---|---|
 | `crates/unisync-sqlcipher` | Self-contained pure-C SQLCipher 4 + libtomcrypt (zero OpenSSL/Perl) |
 | `crates/unisync-protocol` | Canonical CBOR wire protocol v1, HLC, CRDT mutations, QR URIs |
-| `crates/unisync-core` | E2EE sync engine, RFC 9382 SPAKE2, Signed Circle, SQLCipher, BlobStore, mDNS, QUIC mTLS, `iroh 1.6` |
+| `crates/unisync-core` | E2EE sync engine, SPAKE2 pairing, Signed Circle, SQLCipher, BlobStore, mDNS, QUIC mTLS, `iroh 1.6` |
 | `crates/unisync-presence` | Shared peer-presence snapshot assembly & single-owner `data_dir` file lock |
 | `crates/unisync-desktop-clipboard` | Shared desktop clipboard capture/apply coordination logic |
 | `crates/unisync-platform-windows` | Event-driven Win32 clipboard listener, delayed `CF_HDROP`, `SendInput`, DPAPI, WinRT OCR |
