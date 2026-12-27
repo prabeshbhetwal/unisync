@@ -51,6 +51,7 @@ A reliability, privacy and safety release for every app. The look stays the same
 
 ### Before you update
 - Update all your devices to pair nearby. Nearby pairing works only between devices on this version. Devices that are already paired keep syncing with 0.12.x, and you can still pair with a 0.12.x device by PIN or QR code.
+- Space rules based on hours now use the time zone of each device. Earlier versions read them as UTC, so check the hours of any rule you saved.
 - Older Team offers that still need to send their contents may ask you to review them again.
 
 ## [0.12.4] - 2026-12-27
