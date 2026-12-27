@@ -6,7 +6,7 @@
 //! - XDG `.desktop` autostart management with proper Exec escaping
 
 use crate::media::format_single_file_uri;
-use crate::state::{escape_xdg_desktop_exec, resolve_xdg_autostart_dir};
+use crate::state::{render_xdg_autostart_desktop_entry, resolve_xdg_autostart_dir};
 use crate::{detect_display_backend, DisplayBackend, LinuxPlatformError};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
@@ -350,12 +350,12 @@ pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPla
     .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
     let desktop_file = dir.join("unisync.desktop");
     if enabled {
+        let content = render_xdg_autostart_desktop_entry(exec_path)
+            .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
         std::fs::create_dir_all(&dir)?;
-        let exec_cmd = escape_xdg_desktop_exec(exec_path);
-        let content = format!(
-            "[Desktop Entry]\nType=Application\nName=UniSync\nComment=Free E2EE Universal Clipboard\nExec={exec_cmd}\nX-GNOME-Autostart-enabled=true\n"
-        );
-        std::fs::write(&desktop_file, content)?;
+        let tmp_file = dir.join("unisync.desktop.tmp");
+        std::fs::write(&tmp_file, content)?;
+        std::fs::rename(&tmp_file, &desktop_file)?;
     } else if desktop_file.exists() {
         std::fs::remove_file(&desktop_file)?;
     }

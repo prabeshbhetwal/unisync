@@ -8,12 +8,13 @@
 //! - Non-activating floating window helper (`WS_EX_NOACTIVATE`), instant DWM overlay
 //!   configuration (`DWMWA_TRANSITIONS_FORCEDISABLED`), foreground app metadata, 3-tier
 //!   STA UIA / Win32 caret & cursor positioning, and `SendInput` `Ctrl+V` auto-paste
-//! - Built-in Windows WinRT OCR (`Windows.Media.Ocr`) & `HKCU\Run` autostart
+//! - Built-in Windows WinRT OCR (`Windows.Media.Ocr`), EcoQoS / `ProcessPowerThrottling` opt-out, & `HKCU\Run` autostart
 
 pub mod caret;
 pub mod cf_html;
 pub mod media;
 pub mod notifications;
+pub mod power;
 pub mod remote_policy;
 pub mod retry;
 #[cfg(windows)]
@@ -31,6 +32,12 @@ pub use notifications::{
     filetime_100ns_to_unix_ms, is_self_notification_app, map_notification_to_otp_input,
     notification_access_status, request_notification_access, NotificationAccessStatus,
     NotificationStatusReport, RawWindowsNotification, WindowsNotificationWatcher,
+};
+pub use power::{
+    disable_process_power_throttling, restore_default_process_power_throttling,
+    PowerThrottlingReport, PowerThrottlingStatus, ProcessPowerThrottlingGuard,
+    POWER_THROTTLING_CURRENT_VERSION, POWER_THROTTLING_EXECUTION_SPEED,
+    POWER_THROTTLING_OPT_OUT_STATE_MASK,
 };
 pub use remote_policy::{
     evaluate_engine_remote_clipboard_policy, evaluate_remote_clipboard_policy,
@@ -58,9 +65,9 @@ pub enum PlatformError {
 
 #[cfg(windows)]
 pub use clipboard::{
-    clear_clipboard_if_matches, clipboard_text_matches_otp, normalize_hdrop_paths,
-    write_otp_to_clipboard, ClipboardWriteRequest, WindowsClipboardService,
-    EPHEMERAL_OTP_PRIVACY_FORMATS,
+    clear_clipboard_if_matches, clear_otp_item_if_matches, clipboard_text_matches_otp,
+    normalize_hdrop_paths, write_otp_item_to_clipboard, write_otp_to_clipboard,
+    ClipboardWriteRequest, WindowsClipboardService, EPHEMERAL_OTP_PRIVACY_FORMATS,
 };
 #[cfg(windows)]
 pub use input::{
