@@ -3,6 +3,7 @@ package org.unisync.android.ime
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -43,6 +44,7 @@ import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.ImageThumbnailCache
 import org.unisync.android.ui.state.buildE2eeChip
@@ -55,6 +57,7 @@ import org.unisync.android.ui.state.formatOtpCountdown
 import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.loadWholeText
 import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.parseColorClip
@@ -82,6 +85,9 @@ class UniSyncImeService : InputMethodService() {
     private var listContainer: LinearLayout? = null
     private var chipRow: LinearLayout? = null
     private var e2eeLabel: TextView? = null
+    private var grabButton: View? = null
+    // The clip strip and the Recent/Pinned filter, hidden while there is a notice instead of clips.
+    private var clipPanels: List<View> = emptyList()
     private var showPinned = false
     private var refreshJob: Job? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -189,11 +195,11 @@ class UniSyncImeService : InputMethodService() {
         titleCol.addView(e2ee)
         header.addView(titleCol)
 
-        header.addView(
-            pillButton("⚡ Grab", c.accent.onSolid.argb(), c.accent.solid.argb(), null, ripple) {
-                captureCurrentClipboard(announce = true)
-            }
-        )
+        val grab = pillButton("⚡ Grab", c.accent.onSolid.argb(), c.accent.solid.argb(), null, ripple) {
+            captureCurrentClipboard(announce = true)
+        }
+        grabButton = grab
+        header.addView(grab)
         header.addView(
             pillButton("⌨", c.text.primary.argb(), c.surface.overlay.argb(), c.border.default.argb(), ripple) {
                 returnToPreviousKeyboard()
@@ -212,29 +218,30 @@ class UniSyncImeService : InputMethodService() {
         )
         root.addView(header)
 
-        // 44 dp UniSync IME quick clip strip with circular receipt tint dots and dynamic smart chips
+        // Quick clip strip with circular receipt tint dots and dynamic smart chips
         val stripRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(44)
+            minimumHeight = dp(48)
             setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(44)
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
         clipStripRow = stripRow
         root.addView(hairline(c.border.subtle.argb()))
-        root.addView(HorizontalScrollView(this).apply {
+        val strip = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isFillViewport = false
             setBackgroundColor(c.surface.base.argb())
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(44)
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
             addView(stripRow)
-        })
+        }
+        root.addView(strip)
         root.addView(hairline(c.border.subtle.argb()))
 
         // Active OTP 1-tap insertion banner (shown whenever an unexpired OTP is available)
@@ -254,19 +261,24 @@ class UniSyncImeService : InputMethodService() {
         }
         chipRow = chips
         rebuildChips(c)
-        root.addView(HorizontalScrollView(this).apply {
+        val filters = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(chips)
-        })
+        }
+        root.addView(filters)
+        clipPanels = listOf(strip, filters)
 
-        // Clip panel: 264 dp scrollable list of rich cards
+        // Clip panel: scrollable list of rich cards, shorter where the screen is short (landscape)
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(4), dp(12), dp(12))
         }
         listContainer = list
         root.addView(ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(264))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(minOf(264, resources.configuration.screenHeightDp * 2 / 5))
+            )
             addView(list)
         })
 
@@ -315,6 +327,7 @@ class UniSyncImeService : InputMethodService() {
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
         if (!announce && !canAutoCaptureInService(this)) return
+        if (announce && clipsLocked(this)) return
         if (!isUniSyncKeyboardDefault(this)) {
             if (announce) {
                 Toast.makeText(
@@ -393,22 +406,125 @@ class UniSyncImeService : InputMethodService() {
     private fun refreshItems() {
         val c = colors ?: return
         refreshJob?.cancel()
+        val locked = clipsLocked(this)
+        grabButton?.visibility = if (locked) View.GONE else View.VISIBLE
+        if (locked) {
+            showNotice(c, "Unlock to see clips")
+            return
+        }
+        if (!UniSyncForegroundService.hasProfile(this)) {
+            showNotice(c, "Set up UniSync to see your clips here.", "Open UniSync") {
+                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return
+        }
+        if (UniSyncForegroundService.isStoppedByUser(this) ||
+            UniSyncForegroundService.engineState.value == UniSyncForegroundService.EngineState.FAILED
+        ) {
+            showSyncOff(c)
+            return
+        }
         refreshJob = scope.launch {
-            if (!UniSyncForegroundService.awaitEngine()) return@launch
+            if (!UniSyncForegroundService.awaitEngine()) {
+                showSyncOff(c)
+                return@launch
+            }
             val (status, items, activeOtps) = withContext(Dispatchers.IO) {
                 val s = UniSyncBridge.status.value ?: runCatching { UniSyncBridge.getStatus() }.getOrNull()
                 val list = runCatching { UniSyncBridge.searchItems("", showPinned, 30) }.getOrDefault(emptyList())
                 val otps = runCatching { UniSyncBridge.listActiveOtps() }.getOrDefault(emptyList())
                 Triple(s, list, otps)
             }
+            // The phone may have locked while the clips were loading.
+            if (clipsLocked(this@UniSyncImeService)) {
+                refreshItems()
+                return@launch
+            }
             val relayActive = UniSyncBridge.relayConfigured.value ||
                 status?.relayConfigured == true ||
                 UniSyncPrefs.relayActive(this@UniSyncImeService)
             val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
             e2eeLabel?.text = chip.label
-            renderClipStrip(c, status, items, activeOtps)
-            renderActiveOtpBanner(c, activeOtps)
-            renderItems(c, status, items)
+            if (currentInputEditorInfo?.isPasswordField() == true) {
+                // One-time codes are often typed into password fields, so only the code stays available.
+                showNotice(c, "Clips are hidden in password fields.")
+                renderActiveOtpBanner(c, activeOtps)
+                return@launch
+            }
+            clipPanels.forEach { it.visibility = View.VISIBLE }
+            val bannerId = renderActiveOtpBanner(c, activeOtps)
+            val clips = items.filter { it.id != bannerId }
+            renderClipStrip(c, status, clips)
+            renderItems(c, status, clips)
+        }
+    }
+
+    private fun showSyncOff(c: UniSyncExtendedColors) = showNotice(c, "Sync is off", "Start") {
+        if (UniSyncForegroundService.start(this)) refreshItems()
+        else Toast.makeText(this, "Couldn't start background sync", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Replaces every clip and code on the keyboard with a message. */
+    private fun showNotice(
+        c: UniSyncExtendedColors,
+        message: String,
+        actionLabel: String? = null,
+        action: () -> Unit = {}
+    ) {
+        clipPanels.forEach { it.visibility = View.GONE }
+        clipStripRow?.removeAllViews()
+        otpBannerContainer?.apply {
+            removeAllViews()
+            visibility = View.GONE
+        }
+        val list = listContainer ?: return
+        list.removeAllViews()
+        list.addView(
+            imeLabel(message, 14f, c.text.primary.argb()).apply { setPadding(dp(4), dp(24), dp(4), dp(16)) }
+        )
+        if (actionLabel != null) {
+            list.addView(
+                pillButton(
+                    actionLabel, c.accent.onSolid.argb(), c.accent.solid.argb(), null, c.accent.ring.argb(), action
+                )
+            )
+        }
+    }
+
+    /** Inserts a clip's complete text, or nothing when it can't be loaded. */
+    private fun insertText(item: PasteItem, transform: (String) -> String = { it }) {
+        val connection = currentInputConnection ?: return
+        val editor = currentInputEditorInfo
+        scope.launch {
+            val text = withContext(Dispatchers.IO) { loadWholeText(item) }
+            // The user may have moved to another field while the text was loading.
+            if (currentInputConnection !== connection || currentInputEditorInfo !== editor) return@launch
+            if (text == null || !connection.commitText(transform(text), 1)) {
+                Toast.makeText(this@UniSyncImeService, "Couldn't insert this clip", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            withContext(Dispatchers.IO) { runCatching { UniSyncBridge.promoteItem(item.id) } }
+        }
+    }
+
+    private fun insertCode(item: PasteItem) {
+        val code = item.otpInfo?.normalizedCode ?: return
+        if (currentInputConnection?.commitText(code, 1) != true) return
+        val burn = UniSyncPrefs.otpBurnAfterPaste(this)
+        scope.launch {
+            val burned = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn = burn).optBoolean("ok") }.getOrDefault(false)
+            }
+            Toast.makeText(
+                this@UniSyncImeService,
+                when {
+                    !burn -> "Code inserted"
+                    burned -> "Code inserted & burned"
+                    else -> "Code inserted but could not be burned"
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+            refreshItems()
         }
     }
 
@@ -423,24 +539,16 @@ class UniSyncImeService : InputMethodService() {
     private fun renderClipStrip(
         c: UniSyncExtendedColors,
         status: EngineStatus?,
-        items: List<PasteItem>,
-        activeOtps: List<PasteItem>
+        items: List<PasteItem>
     ) {
         val row = clipStripRow ?: return
         row.removeAllViews()
         val now = System.currentTimeMillis()
         val peers = status?.peers.orEmpty()
         val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
-        val maskedOtp = UniSyncPrefs.otpMaskByDefault(this)
 
-        val prioritized = buildList {
-            activeOtps.firstOrNull { it.otpInfo != null && !it.isExpired(now) }?.let { add(it) }
-            items.forEach { candidate ->
-                if (!candidate.isExpired(now) && none { it.id == candidate.id }) {
-                    add(candidate)
-                }
-            }
-        }.take(6)
+        // Codes have their own banner and never appear in the strip.
+        val prioritized = items.filter { it.otpInfo == null && !it.isExpired(now) }.take(6)
 
         if (prioritized.isEmpty()) {
             row.addView(
@@ -454,29 +562,6 @@ class UniSyncImeService : InputMethodService() {
             val receiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
             val text = item.displayText()
             val chipView = when {
-                kind == ClipKind.OTP && item.otpInfo != null -> {
-                    val otp = item.otpInfo
-                    val shown = if (maskedOtp) maskOtpCode(otp.code) else formatOtpCode(otp.code)
-                    imeStripChip(
-                        colors = c,
-                        receiptState = receiptState,
-                        primaryText = shown,
-                        smartTag = "Burn",
-                        smartTagColor = c.status.success.fg.argb(),
-                        mono = true,
-                        accentFill = true,
-                        contentDescriptionText = "Insert and burn verification code $shown"
-                    ) {
-                        if (currentInputConnection?.commitText(otp.normalizedCode, 1) == true) {
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }
-                            }
-                            Toast.makeText(this@UniSyncImeService, "Code inserted & burned", Toast.LENGTH_SHORT).show()
-                            refreshItems()
-                        }
-                    }
-                }
-
                 kind == ClipKind.COLOR -> {
                     val parsed = parseColorClip(text)
                     val hex = parsed?.hex ?: text.trim().take(12)
@@ -488,11 +573,7 @@ class UniSyncImeService : InputMethodService() {
                         mono = true,
                         contentDescriptionText = "Insert color $hex"
                     ) {
-                        if (currentInputConnection?.commitText(hex, 1) == true) {
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.promoteItem(item.id) }
-                            }
-                        }
+                        insertText(item) { hex }
                     }
                 }
 
@@ -518,11 +599,7 @@ class UniSyncImeService : InputMethodService() {
                         smartTagColor = c.accent.fg.argb(),
                         contentDescriptionText = "Insert clean URL for ${urlDomain(cleaned)}"
                     ) {
-                        if (currentInputConnection?.commitText(cleaned, 1) == true) {
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.promoteItem(item.id) }
-                            }
-                        }
+                        insertText(item, ::cleanTrackingUrl)
                     }
                 }
 
@@ -546,11 +623,7 @@ class UniSyncImeService : InputMethodService() {
                         mono = kind == ClipKind.CODE,
                         contentDescriptionText = "Insert $preview"
                     ) {
-                        if (currentInputConnection?.commitText(item.previewText, 1) == true) {
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.promoteItem(item.id) }
-                            }
-                        }
+                        insertText(item)
                     }
                 }
             }
@@ -558,15 +631,16 @@ class UniSyncImeService : InputMethodService() {
         }
     }
 
-    private fun renderActiveOtpBanner(c: UniSyncExtendedColors, activeOtps: List<PasteItem>) {
-        val banner = otpBannerContainer ?: return
+    /** Shows the newest usable code and returns its item ID, or null when there is none. */
+    private fun renderActiveOtpBanner(c: UniSyncExtendedColors, activeOtps: List<PasteItem>): String? {
+        val banner = otpBannerContainer ?: return null
         banner.removeAllViews()
         val now = System.currentTimeMillis()
         val otpItem = activeOtps.firstOrNull { it.otpInfo != null && !it.isExpired(now) }
         val otp = otpItem?.otpInfo
         if (otpItem == null || otp == null) {
             banner.visibility = View.GONE
-            return
+            return null
         }
         banner.visibility = View.VISIBLE
         val masked = UniSyncPrefs.otpMaskByDefault(this)
@@ -587,21 +661,7 @@ class UniSyncImeService : InputMethodService() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            setOnClickListener {
-                val inserted = currentInputConnection?.commitText(otp.normalizedCode, 1) == true
-                if (inserted) {
-                    val burn = UniSyncPrefs.otpBurnAfterPaste(this@UniSyncImeService)
-                    scope.launch(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.consumeOtp(otpItem.id, burn = burn) }
-                    }
-                    Toast.makeText(
-                        this@UniSyncImeService,
-                        if (burn) "Code inserted & burned" else "Code inserted",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    refreshItems()
-                }
-            }
+            setOnClickListener { insertCode(otpItem) }
         }
         val leftCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -616,6 +676,7 @@ class UniSyncImeService : InputMethodService() {
         chip.addView(leftCol)
         chip.addView(imeLabel("Insert", 12.5f, c.accent.fg.argb(), bold = true))
         banner.addView(chip)
+        return otpItem.id
     }
 
     private fun renderItems(c: UniSyncExtendedColors, status: EngineStatus?, items: List<PasteItem>) {
@@ -660,19 +721,10 @@ class UniSyncImeService : InputMethodService() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
             setOnClickListener {
-                if (item.isAttachment) {
-                    pasteAttachment(item)
-                } else if (item.otpInfo != null) {
-                    if (currentInputConnection?.commitText(item.otpInfo.normalizedCode, 1) == true) {
-                        val burn = UniSyncPrefs.otpBurnAfterPaste(this@UniSyncImeService)
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { UniSyncBridge.consumeOtp(item.id, burn = burn) }
-                        }
-                    }
-                } else if (currentInputConnection?.commitText(item.previewText, 1) == true) {
-                    scope.launch(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.promoteItem(item.id) }
-                    }
+                when {
+                    item.isAttachment -> pasteAttachment(item)
+                    item.otpInfo != null -> insertCode(item)
+                    else -> insertText(item)
                 }
             }
             // Long-press = pin / unpin (await JNI completion before refreshing UI).

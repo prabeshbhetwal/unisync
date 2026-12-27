@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.util.TypedValue
@@ -192,7 +193,7 @@ internal class ColorDotView(
 }
 
 /**
- * Compact pill chip designed strictly for the 44 dp UniSync IME strip (`height = 30 dp`),
+ * Compact pill chip for the UniSync IME strip,
  * surfacing circular receipt dots, color swatches, and dynamic smart verb badges (`Burn`,
  * `Download PDF`, `Clean`).
  */
@@ -225,14 +226,16 @@ internal fun Context.imeStripChip(
     return LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10), 0, dp(10), 0)
-        background = rippleBg(fill, 15f, stroke, colors.accent.ring.argb())
+        // The pill is drawn 30 dp high inside a 48 dp touch target, and grows with the text size.
+        minimumHeight = dp(48)
+        background = InsetDrawable(rippleBg(fill, 15f, stroke, colors.accent.ring.argb()), 0, dp(9), 0, dp(9))
+        setPadding(dp(10), dp(12), dp(10), dp(12))
         isClickable = true
         isFocusable = true
         contentDescription = contentDescriptionText
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
-            dp(30)
+            LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { rightMargin = dp(6) }
         setOnClickListener { onClick() }
 
