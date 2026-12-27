@@ -44,7 +44,6 @@ private struct UniSyncScene: View {
             // The screens stay alive under the cover, so nobody loses their place.
             .opacity(contentHidden ? 0 : 1)
             .disabled(contentHidden)
-            .accessibilityHidden(contentHidden)
             .overlay {
                 if contentHidden {
                     ContentUnavailableView {

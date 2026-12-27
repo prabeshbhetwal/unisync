@@ -24,7 +24,7 @@ struct SpaceChangeCover: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .accessibilityHidden(covered)
+            .opacity(covered ? 0 : 1)
             .overlay {
                 if covered {
                     VStack(spacing: 16) {
@@ -33,6 +33,8 @@ struct SpaceChangeCover: ViewModifier {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(UniSyncTokens.color("surface.canvas", appearance.effectiveScheme(for: scheme)))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityAddTraits(.isModal)
                 }
             }
             .onChange(of: covered) { _, covered in

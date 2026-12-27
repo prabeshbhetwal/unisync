@@ -14,7 +14,7 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboarding.complete") private var onboardingComplete = false
-    @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
+    @AppStorage("workspace.contentHidden") private var contentHidden = false
     @State private var upgradeGuide: UpgradeGuide?
     @State private var checkedUpgradeGuide = false
     @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
@@ -45,7 +45,8 @@ struct RootTabView: View {
                         .environment(\.dockTabIsActive, navigation.tab == tab)
                         .opacity(navigation.tab == tab ? 1 : 0)
                         .allowsHitTesting(navigation.tab == tab)
-                        .accessibilityHidden(navigation.tab != tab)
+                        // Decided here only: an outer `accessibilityHidden(false)` would expose every tab again.
+                        .accessibilityHidden(navigation.tab != tab || contentHidden)
                 }
             }
         }
@@ -57,7 +58,7 @@ struct RootTabView: View {
             if !keyboardVisible {
                 dock
                     // Keep the dock out of the accessibility tree until we know which surface is active.
-                    .accessibilityHidden(!checkedUpgradeGuide || upgradeGuide != nil)
+                    .accessibilityHidden(!checkedUpgradeGuide || upgradeGuide != nil || contentHidden)
                     .transition(.identity)
             }
         }

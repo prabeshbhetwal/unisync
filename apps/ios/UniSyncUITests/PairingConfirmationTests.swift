@@ -9,7 +9,7 @@ final class PairingConfirmationTests: XCTestCase {
 
     /// Placeholder values: the name "Studio Mac" at 127.0.0.1 with an all-zero secret.
     private func link(port: UInt16) throws -> URL {
-        let sample = "p3Bwcm90b2NvbF92ZXJzaW9uAWlkZXZpY2VfaWSQEREREREREREREREREREREWtkZXZpY2VfbmFtZWpTdHVkaW8gTWFjbGlyb2hfbm9kZV9pZPZpZW5kcG9pbnRzgaNiaXBpMTI3LjAuMC4xZHBvcnQJbmludGVyZmFjZV9uYW1lY2xvMGtwYWtlX3NlY3JldJAAAAAAAAAAAAAAAAAAAAAAbWV4cGlyZXNfYXRfbXMbAAADuyzD2AA"
+        let sample = "p3Bwcm90b2NvbF92ZXJzaW9uAWlkZXZpY2VfaWSQEREREREREREREREREREREWtkZXZpY2VfbmFtZWpTdHVkaW8gTWFjbGlyb2hfbm9kZV9pZPZpZW5kcG9pbnRzgaZiaXBpMTI3LjAuMC4xZHBvcnQJanByZWZpeF9sZW4IZHRpZXJjTGFubmludGVyZmFjZV9uYW1lY2xvMGxsYXN0X3NlZW5fbXMAa3Bha2Vfc2VjcmV0kAAAAAAAAAAAAAAAAAAAAABtZXhwaXJlc19hdF9tcxsAAAO7LMPYAA"
         let padding = String(repeating: "=", count: (4 - sample.count % 4) % 4)
         var payload = try XCTUnwrap(Data(base64Encoded: sample + padding))
         // The sample names port 9. CBOR writes that as one byte, and a larger port as 0x19 and two bytes.
