@@ -116,6 +116,7 @@ fn state(engine: &UniSyncEngine) -> Value {
         "device_id": engine.device_id().to_hex(),
         "otp_enabled": enabled,
         "running": watcher.running,
+        "connecting": watcher.active && !watcher.running && watcher.last_error.is_none(),
         "last_error": watcher.last_error,
         "last_success_at_ms": watcher.last_success_at_ms,
         "work_safe": scope.work_safe,

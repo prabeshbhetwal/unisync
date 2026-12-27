@@ -206,6 +206,7 @@ pub struct ImapOtpWatcherHandle {
 
 #[derive(Clone, Default)]
 pub struct ImapWatcherStatus {
+    pub active: bool,
     pub running: bool,
     pub last_error: Option<&'static str>,
     pub last_success_at_ms: Option<u64>,
@@ -214,7 +215,8 @@ pub struct ImapWatcherStatus {
 impl ImapOtpWatcherHandle {
     pub fn status(&self) -> ImapWatcherStatus {
         let mut status = self.status.borrow().clone();
-        if self.task.as_ref().is_none_or(JoinHandle::is_finished) {
+        status.active = self.task.as_ref().is_some_and(|task| !task.is_finished());
+        if !status.active {
             status.running = false;
         }
         status
@@ -312,6 +314,11 @@ async fn connect_session(
     .map_err(|e| ImapError::Connection(e.to_string()))?;
 
     if !config.use_tls {
+        if !tcp.peer_addr()?.ip().is_loopback() {
+            return Err(ImapError::InvalidConfig(
+                "plaintext IMAP requires a loopback connection".into(),
+            ));
+        }
         let mut session = ImapSession::new(ImapTransport::Plain(tcp));
         let greeting = session.read_greeting().await?;
         return Ok((session, greeting));
@@ -579,8 +586,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
         Ok(uid_validity)
     }
 
-    async fn uid_search_unseen(&mut self) -> Result<Vec<u32>, ImapError> {
-        let (_, lines) = self.command("UID SEARCH UNSEEN").await?;
+    async fn uid_search_unseen(&mut self, recent_only: bool) -> Result<Vec<u32>, ImapError> {
+        let command = if recent_only {
+            // IMAP SINCE compares calendar dates without time zones. Leave room for
+            // either date boundary, then apply the exact TTL using INTERNALDATE.
+            let since = now_unix_ms().saturating_sub(2 * 24 * 60 * 60 * 1000);
+            let date = chrono::DateTime::from_timestamp_millis(since as i64)
+                .ok_or(ImapError::Protocol("invalid local clock".into()))?;
+            format!("UID SEARCH UNSEEN SINCE {}", date.format("%d-%b-%Y"))
+        } else {
+            "UID SEARCH UNSEEN".into()
+        };
+        let (_, lines) = self.command(&command).await?;
         let mut uids = Vec::new();
         for item in lines {
             let upper = item.line.to_ascii_uppercase();
@@ -706,6 +723,10 @@ fn internal_date_ms(line: &str) -> Option<u64> {
 
 fn decode_email(raw: &[u8], received_at_ms: u64) -> Option<OtpCaptureInput> {
     let message = MessageParser::default().parse(raw)?;
+    let truncated = raw.len() >= MAX_IMAP_LITERAL_BYTES;
+    if truncated && message.root_part().raw_body_offset() as usize >= raw.len() {
+        return None;
+    }
     let subject = message.subject().map(str::to_owned);
     let from = message
         .from()
@@ -717,15 +738,20 @@ fn decode_email(raw: &[u8], received_at_ms: u64) -> Option<OtpCaptureInput> {
                 .or(mailbox.name.as_deref())
                 .map(str::to_owned)
         });
-    // A partial fetch can end halfway through a code. Only use its subject.
+    // Read complete text parts preceding a large attachment, and skip a part
+    // that reaches the fetch boundary where its final token may be incomplete.
     let mut text = String::new();
-    if raw.len() < MAX_IMAP_LITERAL_BYTES {
-        for index in 0..message.text_body_count().max(message.html_body_count()) {
-            if let Some(part) = message.body_text(index) {
+    for index in 0..message.text_body_count() {
+        let part = message.text_part(index as u32);
+        if part.is_some_and(|part| {
+            !part.is_encoding_problem
+                && (!truncated || (part.raw_end_offset() as usize) < raw.len())
+        }) {
+            if let Some(decoded) = message.body_text(index) {
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&part);
+                text.push_str(&decoded);
             }
         }
     }
@@ -747,13 +773,9 @@ fn decode_email(raw: &[u8], received_at_ms: u64) -> Option<OtpCaptureInput> {
 pub async fn test_imap_connection(config: &ImapOtpConfig) -> Result<ImapTestResult, ImapError> {
     let (mut session, greeting) = connect_session(config).await?;
     session.login(&config.username, &config.password).await?;
-    let supports_idle = if config.use_idle {
-        session.capability().await?
-    } else {
-        false
-    };
+    let supports_idle = session.capability().await?;
     session.select(&config.mailbox).await?;
-    let unseen = session.uid_search_unseen().await?;
+    let unseen = session.uid_search_unseen(false).await?;
     session.logout().await;
     Ok(ImapTestResult {
         ok: true,
@@ -772,7 +794,7 @@ pub async fn poll_imap_unseen_once(
     let (mut session, _) = connect_session(config).await?;
     session.login(&config.username, &config.password).await?;
     session.select(&config.mailbox).await?;
-    let unseen = session.uid_search_unseen().await?;
+    let unseen = session.uid_search_unseen(true).await?;
     let recent: Vec<u32> = unseen
         .into_iter()
         .rev()
@@ -972,7 +994,7 @@ where
         if *stop_rx.borrow() {
             break;
         }
-        let unseen = session.uid_search_unseen().await?;
+        let unseen = session.uid_search_unseen(true).await?;
         let to_fetch: Vec<u32> = unseen
             .into_iter()
             .rev()
@@ -1201,6 +1223,7 @@ mod tests {
             .await
             .expect("poll once");
         assert_eq!(captured.len(), 1);
+        assert!(!captured[0].raw_text.contains("476183"));
         assert_eq!(
             captured[0].title.as_deref(),
             Some("GitHub verification code")

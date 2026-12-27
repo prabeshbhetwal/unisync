@@ -622,7 +622,7 @@ fn detect_code(text: &str, allowlisted: bool, clean_single: bool) -> Option<Cand
             .expect("sign-in purpose regex")
     });
     let negative_before = NEGATIVE_BEFORE.get_or_init(|| Regex::new(
-        r"(?i)\b(?:error|exit|result|debug|status|http|zip|postal|pin code|postcode|coupon|discount|promo(?:tional)?|voucher|gift card|reference|tracking|confirmation number|order|invoice|booking|customer|account number|case|ticket|product|meeting|conference|door|wi[ -]?fi)\b(?:[ \t]+(?:code|passcode|pin|number|id|is|no[.]?)){0,3}[\s:#=：-]*\z",
+        r"(?i)\b(?:error|exit|result|debug|status|http|zip|postal|pin code|postcode|coupon|discount|promo(?:tional)?|voucher|gift card|reference|tracking|confirmation number|order|invoice|booking|customer|account number|case|ticket|product|price|meeting|conference|door|wi[ -]?fi)\b(?:[ \t]+(?:code|confirmation|passcode|pin|number|id|is|no[.]?)){0,3}[\s:#=：-]*\z",
     ).expect("non-OTP label regex"));
     let negative_after = NEGATIVE_AFTER.get_or_init(|| Regex::new(
         r"(?i)\A(?:[.,]\p{Nd}|[ \t]*(?:[%$£€]|(?:lines?|chars?|characters?|downloads?|usd|eur|gbp|inr|npr|aud|cad|rs\.?|mins?|minutes?|hours?|secs?|seconds?|deposited|off|at checkout)\b))",
@@ -1152,6 +1152,7 @@ mod tests {
             "See https://github.com/org/repo/issues/482910 for details",
             "Port 8080 is already in use",
             "Please verify your booking. Confirmation number: 839201",
+            "Booking confirmation code: 839201",
             "To verify your identity call our helpdesk. Case 583920 is open.",
             "Your verification is complete. Customer number 77410922.",
             "Use code SAVE2025 at checkout for 20% off",
