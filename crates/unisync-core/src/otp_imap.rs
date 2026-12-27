@@ -512,7 +512,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
             }
             if item.line.starts_with(&no_prefix) || item.line.starts_with(&bad_prefix) {
                 return Err(if authenticating {
-                    ImapError::Auth("check your username and app password".into())
+                    login_failure(&item.line)
                 } else {
                     ImapError::Protocol("server rejected the IMAP command".into())
                 });
@@ -548,9 +548,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
                 .await?;
             let reply = self.read_line_bounded(IMAP_CMD_TIMEOUT).await?;
             if !reply.starts_with('+') {
-                return Err(ImapError::Auth(
-                    "the server does not accept this username or password format".into(),
-                ));
+                return Err(login_failure(&reply));
             }
             let credentials = zeroize::Zeroizing::new(format!("\0{username}\0{password}"));
             let mut response = zeroize::Zeroizing::new(
@@ -998,8 +996,8 @@ where
         let to_fetch: Vec<u32> = unseen
             .into_iter()
             .rev()
-            .take(MAX_UNSEEN_CHECK_PER_POLL)
             .filter(|uid| !seen.uids.contains(uid))
+            .take(MAX_UNSEEN_CHECK_PER_POLL)
             .collect();
 
         for uid in to_fetch.into_iter().rev() {
@@ -1043,6 +1041,35 @@ where
 
     session.logout().await;
     Ok(())
+}
+
+fn login_failure(reply: &str) -> ImapError {
+    let reply = reply.to_ascii_lowercase();
+    let status_text = reply.splitn(3, ' ').nth(2).unwrap_or("").trim_start();
+    let credential_failure = if let Some(code) = status_text.strip_prefix('[') {
+        code.split_once(']').is_some_and(|(code, _)| {
+            matches!(
+                code,
+                "authenticationfailed" | "authorizationfailed" | "expired"
+            )
+        })
+    } else {
+        [
+            "authentication failed",
+            "authenticationfailed",
+            "invalid credentials",
+            "invalid password",
+            "login failed",
+            "bad password",
+        ]
+        .iter()
+        .any(|reason| status_text.starts_with(reason))
+    };
+    if credential_failure {
+        ImapError::Auth("check your username and app password".into())
+    } else {
+        ImapError::Protocol("mail sign-in was refused; retrying may succeed".into())
+    }
 }
 
 #[cfg(test)]
@@ -1259,7 +1286,10 @@ mod tests {
             let tag = line.split_ascii_whitespace().next().unwrap();
             socket
                 .get_mut()
-                .write_all(format!("{tag} NO Rejected synthetic-password\r\n").as_bytes())
+                .write_all(
+                    format!("{tag} NO [AUTHENTICATIONFAILED] Rejected synthetic-password\r\n")
+                        .as_bytes(),
+                )
                 .await
                 .unwrap();
         });
@@ -1287,6 +1317,26 @@ mod tests {
         assert!(!status.running);
         assert!(status.last_error.unwrap().contains("app password"));
         assert!(!status.last_error.unwrap().contains("synthetic-password"));
+    }
+
+    #[tokio::test]
+    async fn temporary_login_refusal_is_retryable() {
+        for hint in ["UNAVAILABLE", "INUSE", "SERVERBUG"] {
+            let (client, mut server) = tokio::io::duplex(2048);
+            let mut session = ImapSession::new(client);
+            server
+                .write_all(format!("A001 NO [{hint}] try later\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                session.read_completion("A001", true).await,
+                Err(ImapError::Protocol(_))
+            ));
+        }
+        assert!(matches!(
+            login_failure("A001 NO Invalid credentials"),
+            ImapError::Auth(_)
+        ));
     }
 
     #[tokio::test]

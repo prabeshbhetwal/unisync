@@ -709,24 +709,58 @@ fn create_staging_dir(path: &Path) -> std::io::Result<()> {
 fn quarantine_part(path: &Path) -> std::io::Result<()> {
     let mut stream = path.as_os_str().to_os_string();
     stream.push(":Zone.Identifier");
-    std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")
+    allow_unsupported_zone_identifier(std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n"))
+}
+
+#[cfg(any(windows, test))]
+fn allow_unsupported_zone_identifier(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if matches!(error.raw_os_error(), Some(1 | 50 | 123)) => {
+            // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, or ERROR_INVALID_NAME
+            // for the otherwise valid staging path with the stream suffix appended.
+            tracing::warn!("The destination volume does not support marking downloaded files");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn quarantine_part(path: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let path = CString::new(path.as_os_str().as_bytes())?;
     let value = format!("0081;{:x};UniSync;", now_unix_ms() / 1000);
-    let status = std::process::Command::new("/usr/bin/xattr")
-        .args(["-w", "com.apple.quarantine", &value])
-        .arg(path)
-        .status()?;
-    if status.success() {
+    // SAFETY: the path and attribute are NUL-terminated and the value is live for its full length.
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if result == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::other("xattr failed"))
+        Err(std::io::Error::last_os_error())
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn quarantine_part(_: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_windows_stream_allows_install_but_other_errors_surface() {
+    for code in [1, 50, 123] {
+        assert!(
+            allow_unsupported_zone_identifier(Err(std::io::Error::from_raw_os_error(code))).is_ok()
+        );
+    }
+    assert!(allow_unsupported_zone_identifier(Err(std::io::Error::from_raw_os_error(5))).is_err());
 }

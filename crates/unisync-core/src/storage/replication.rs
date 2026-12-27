@@ -235,6 +235,7 @@ fn materialize(state: &ReplicaState) -> PasteRecord {
     for mutation in &state.mutations {
         apply(&mut record, mutation);
     }
+    crate::otp::protect_clipboard_otp(&mut record);
     record
 }
 
@@ -333,7 +334,6 @@ pub(super) fn apply_pending(
 // bridge copies are temporary as well. Keep the preview and write predicates identical.
 const LOCAL_CLEAR_FILTER: &str = "space_id = ?1 AND received_bridge = 0
     AND is_deleted = 0 AND local_only_deleted = 0 AND is_pinned = 0
-    AND is_otp = 0 AND otp_normalized_code IS NULL
     AND (expires_at_ms IS NULL OR expires_at_ms > ?2)";
 
 fn stale_clear() -> StorageError {

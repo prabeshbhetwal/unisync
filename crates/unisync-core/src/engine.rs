@@ -45,10 +45,9 @@ use crate::policy::{
 use crate::relay_client::RelayClient;
 use crate::storage::{InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
-    ack_file, collect_transfer_manifest, disambiguate_root_name, nack_file,
-    receive_file_part, stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream,
-    PeerSendStream, ReceivePartParams, StreamOpenParams, TransferDirection, TransferRate, TransferSnapshot,
-    TransferStatus,
+    ack_file, collect_transfer_manifest, disambiguate_root_name, nack_file, receive_file_part,
+    stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream,
+    ReceivePartParams, StreamOpenParams, TransferDirection, TransferSnapshot, TransferStatus,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -1855,29 +1854,33 @@ impl UniSyncEngine {
         let (mut primary_type, is_code, code_lang, color_info) = classify_text(&plain_text);
 
         // Automatic local OTP detection on plain-text clipboard captures
-        let (detected_otp_info, detected_expires_at_ms) = if html.is_none()
-            && rtf.is_none()
-            && primary_type == PasteType::Text
-            && !is_code
-        {
-            let otp_cfg = self.otp_config();
-            if otp_cfg.enabled {
-                let single_tok = is_clean_single_token_otp(&plain_text);
-                let probe_input = OtpCaptureInput {
-                    raw_text: plain_text.clone(),
-                    title: None,
-                    sender: None,
-                    app_id: probe.source_app_id.clone(),
-                    app_name: probe.source_app_name.clone(),
-                    channel: OtpChannel::Clipboard,
-                    received_at_ms: now_unix_ms(),
-                };
-                match extract_otp(&probe_input, &otp_cfg) {
-                    Some(extracted) => {
-                        let confident = extracted.otp_info.confidence >= 85
-                            && has_explicit_code_context(&plain_text, &extracted.code);
-                        ((confident || single_tok).then_some(extracted.otp_info),
-                         confident.then_some(extracted.expires_at_ms))
+        let (detected_otp_info, detected_expires_at_ms) =
+            if html.is_none() && rtf.is_none() && primary_type == PasteType::Text && !is_code {
+                let otp_cfg = self.otp_config();
+                if otp_cfg.enabled {
+                    let single_tok = is_clean_single_token_otp(&plain_text);
+                    let probe_input = OtpCaptureInput {
+                        raw_text: plain_text.clone(),
+                        title: None,
+                        sender: None,
+                        app_id: probe.source_app_id.clone(),
+                        app_name: probe.source_app_name.clone(),
+                        channel: OtpChannel::Clipboard,
+                        received_at_ms: now_unix_ms(),
+                    };
+                    match extract_otp(&probe_input, &otp_cfg) {
+                        Some(mut extracted) => {
+                            let confident = extracted.otp_info.confidence >= 85
+                                && has_explicit_code_context(&plain_text, &extracted.code);
+                            // A copied number can be ordinary clipboard data, and a copied note
+                            // may contain a real code. Only its classification is short-lived.
+                            extracted.otp_info.badge_expires_at_ms = Some(extracted.expires_at_ms);
+                            (
+                                (confident || single_tok).then_some(extracted.otp_info),
+                                None,
+                            )
+                        }
+                        _ => (None, None),
                     }
                     _ => (None, None),
                 }
@@ -2967,12 +2970,7 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
-        let expires_at_ms = (extracted.otp_info.confidence >= 85
-            && (has_explicit_code_context(&input.raw_text, &extracted.code)
-                || input.title.as_ref().is_some_and(|title| {
-                    has_explicit_code_context(&format!("{title}\n{}", input.raw_text), &extracted.code)
-                })))
-        .then_some(extracted.expires_at_ms);
+        let expires_at_ms = Some(extracted.expires_at_ms);
         let code_bytes = extracted.code.as_bytes().to_vec();
         let size = code_bytes.len() as u64;
         let content_hash = *blake3::hash(extracted.normalized_code.as_bytes()).as_bytes();
@@ -3079,7 +3077,13 @@ impl UniSyncEngine {
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }
-        if (burn || self.otp_config().burn_after_paste) && self.delete_item(item_id, false).await? {
+        if (burn || self.otp_config().burn_after_paste)
+            && self.storage.get_item(item_id)?.is_some_and(|record| {
+                record.expires_at_ms.is_some()
+                    && !crate::otp::clipboard_otp_has_other_content(&record)
+            })
+            && self.delete_item(item_id, false).await?
+        {
             changed = true;
         }
         Ok(changed)
@@ -3126,9 +3130,25 @@ impl UniSyncEngine {
 
     /// Purges all items whose `expires_at_ms <= now` and emits `EngineEvent::ItemExpired` for each.
     pub fn purge_expired_items(&self) -> Result<Vec<(Uuid, bool)>, EngineError> {
-        let purged = self.storage.purge_expired_items(now_unix_ms())?;
+        let now = now_unix_ms();
+        self.expire_otp_badges(now)?;
+        let purged = self.storage.purge_expired_items(now)?;
         self.notify_expired_items(&purged);
         Ok(purged)
+    }
+
+    fn expire_otp_badges(&self, now: u64) -> Result<(), EngineError> {
+        for item_id in self.storage.expired_otp_badges(now)? {
+            let mutation = PasteMutation::DismissOtp {
+                item_id,
+                hlc: self.clock.tick(),
+            };
+            if self.storage.apply_mutation(&mutation, false)? {
+                let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+                self.replica_wake.notify_one();
+            }
+        }
+        Ok(())
     }
 
     fn notify_expired_items(&self, expired: &[(Uuid, bool)]) {
@@ -3714,7 +3734,11 @@ impl UniSyncEngine {
                     .await
                     .map_err(|e| e.to_string())?;
                 send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
-                send.write_wire(&offer).await.map_err(|e| e.to_string())?;
+                send.write_wire(&offer).await.map_err(|error| match error {
+                    NetworkError::Protocol(unisync_protocol::ProtocolError::FrameTooLarge { .. }) =>
+                        "This folder has too many or too-long paths for one offer. Send it in smaller groups.".to_owned(),
+                    other => other.to_string(),
+                })?;
                 send.finish().await;
                 if let Some(WireMessage::FileTransferResponse {
                     transfer_id: id,
@@ -4098,8 +4122,6 @@ impl UniSyncEngine {
                     found = st.local_sources.get(&entry.file_index).cloned();
                     st.snapshot.current_file = Some(entry.relative_path.clone());
                     st.active_file_bytes = 0;
-                    st.snapshot.bytes_per_sec = 0;
-                    st.snapshot.eta_secs = None;
                 });
                 match found {
                     Some(p) => p,
@@ -4145,7 +4167,9 @@ impl UniSyncEngine {
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut last_emit = Instant::now();
-                    let mut rate = TransferRate::default();
+                    let _ = self.transfers.progress_if(transfer_id, false, |st| {
+                        st.active_file_bytes = start_offset;
+                    });
                     let file = tokio::fs::File::open(&local_path)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -4170,22 +4194,14 @@ impl UniSyncEngine {
                         |file_bytes_sent| {
                             let should_emit =
                                 last_emit.elapsed() >= std::time::Duration::from_millis(120);
-                            if !should_emit {
+                            if !should_emit && file_bytes_sent < entry.size_bytes {
                                 return;
                             }
-                            if let Some(snap) = self.transfers.progress(transfer_id, |st| {
-                                st.active_file_bytes = file_bytes_sent;
-                                let total_done =
-                                    st.completed_file_bytes.saturating_add(file_bytes_sent);
-                                st.snapshot.transferred_bytes =
-                                    total_done.min(st.snapshot.total_bytes);
-                                let (bps, eta) = rate.sample(
-                                    file_bytes_sent.saturating_sub(start_offset),
-                                    st.snapshot.total_bytes.saturating_sub(st.snapshot.transferred_bytes),
-                                );
-                                st.snapshot.bytes_per_sec = bps;
-                                st.snapshot.eta_secs = eta;
-                            }) {
+                            if let Some(snap) =
+                                self.transfers.progress_if(transfer_id, should_emit, |st| {
+                                    st.record_file_progress(file_bytes_sent);
+                                })
+                            {
                                 last_emit = Instant::now();
                                 self.emit_transfer_updated(snap);
                             }
@@ -4490,7 +4506,6 @@ impl UniSyncEngine {
         });
 
         let mut last_emit = Instant::now();
-        let mut rate = TransferRate::default();
         let recv_res = receive_file_part(
             &mut send,
             &mut recv,
@@ -4508,19 +4523,13 @@ impl UniSyncEngine {
             },
             |file_bytes_recv| {
                 let should_emit = last_emit.elapsed() >= std::time::Duration::from_millis(120);
-                if !should_emit {
+                if !should_emit
+                    && file_bytes_recv < start_offset.saturating_add(expected_remaining_bytes)
+                {
                     return;
                 }
-                if let Some(updated) = self.transfers.progress(transfer_id, |st| {
-                    st.active_file_bytes = file_bytes_recv;
-                    let total_done = st.completed_file_bytes.saturating_add(file_bytes_recv);
-                    st.snapshot.transferred_bytes = total_done.min(st.snapshot.total_bytes);
-                    let (bps, eta) = rate.sample(
-                        file_bytes_recv.saturating_sub(start_offset),
-                        st.snapshot.total_bytes.saturating_sub(st.snapshot.transferred_bytes),
-                    );
-                    st.snapshot.bytes_per_sec = bps;
-                    st.snapshot.eta_secs = eta;
+                if let Some(updated) = self.transfers.progress_if(transfer_id, should_emit, |st| {
+                    st.record_file_progress(file_bytes_recv);
                 }) {
                     last_emit = Instant::now();
                     self.emit_transfer_updated(updated);
@@ -4702,7 +4711,9 @@ impl UniSyncEngine {
     }
 
     fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
-        let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes)?;
+        let now = now_unix_ms();
+        self.expire_otp_badges(now)?;
+        let gc = self.storage.run_gc_with_expirations(now, ttl, max_bytes)?;
         self.notify_expired_items(&gc.expired);
         let count = gc.orphaned.len();
         for hash in gc.orphaned {
@@ -5482,8 +5493,37 @@ impl UniSyncEngine {
                     reason: Some(reason.into()),
                     resume_offsets: Vec::new(),
                 });
-                if total_bytes > crate::transfer::MAX_TRANSFER_BYTES || entries.len() > crate::transfer::MAX_TRANSFER_ENTRIES {
-                    return reject("file offer exceeds the transfer size or file count limit");
+                let limit_error = if total_bytes > crate::transfer::MAX_TRANSFER_BYTES {
+                    Some(crate::transfer::TRANSFER_SIZE_LIMIT_MESSAGE)
+                } else if entries.len() > crate::transfer::MAX_TRANSFER_ENTRIES {
+                    Some(crate::transfer::TRANSFER_ENTRY_LIMIT_MESSAGE)
+                } else {
+                    None
+                };
+                if let Some(reason) = limit_error {
+                    let now = now_unix_ms();
+                    self.emit_transfer_updated(TransferSnapshot {
+                        transfer_id,
+                        direction: TransferDirection::Incoming,
+                        peer_device_id: from_peer,
+                        peer_device_name: from_peer.to_hex()[..8].to_owned(),
+                        total_files: entries.iter().filter(|entry| !entry.is_dir).count() as u32,
+                        entries: Vec::new(),
+                        completed_files: 0,
+                        total_bytes,
+                        transferred_bytes: 0,
+                        bytes_per_sec: 0,
+                        eta_secs: None,
+                        current_file: None,
+                        status: TransferStatus::Declined,
+                        note: None,
+                        save_dir: None,
+                        saved_paths: Vec::new(),
+                        error: Some(reason.into()),
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    });
+                    return reject(reason);
                 }
                 let mut indices = std::collections::HashSet::new();
                 let size = entries.iter().try_fold(0u64, |sum, entry| {
@@ -6464,6 +6504,59 @@ fn collect_clipboard_dir_entries(
             out.push((rel, child, false));
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn expiring_an_otp_badge_keeps_the_copied_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "OTP badges"))
+        .await
+        .unwrap();
+    let text = "The office verification code is 4829. The delivery arrives tomorrow morning.";
+    let record = engine
+        .capture_local_text(text.into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let badge_deadline = record.otp_info.unwrap().badge_expires_at_ms.unwrap();
+    assert!(record.expires_at_ms.is_none());
+    engine.expire_otp_badges(badge_deadline).unwrap();
+    let saved = engine.storage.get_item(record.id).unwrap().unwrap();
+    assert!(saved.otp_info.is_none());
+    assert_eq!(saved.plain_text_preview().as_deref(), Some(text));
+    engine.shutdown();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn clear_unpinned_history_includes_passive_otps() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "Clear codes"))
+        .await
+        .unwrap();
+    let otp = engine
+        .capture_otp(OtpCaptureInput {
+            raw_text: "482910 is your Facebook code".into(),
+            title: None,
+            sender: None,
+            app_id: None,
+            app_name: None,
+            channel: OtpChannel::Notification,
+            received_at_ms: now_unix_ms(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(otp.expires_at_ms.is_some());
+    let (_, count, token) = engine
+        .storage
+        .preview_clear_unpinned_local(&engine.get_spaces_state())
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(engine.clear_unpinned_local(&token).unwrap(), 1);
+    assert!(engine.list_active_otps().unwrap().is_empty());
+    engine.shutdown();
 }
 
 #[cfg(test)]

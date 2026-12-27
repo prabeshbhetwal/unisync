@@ -74,6 +74,7 @@ async fn e2e_otp_cross_device_sync_consume_burn_and_dismiss() {
         .expect("OTP captured");
 
     assert_eq!(saved_otp.plain_text_preview().as_deref(), Some("482910"));
+    assert!(saved_otp.expires_at_ms.is_some());
     let cbor_bytes = {
         let mut buf = Vec::new();
         ciborium::into_writer(&saved_otp, &mut buf).unwrap();
@@ -317,6 +318,7 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         }),
     };
     engine
@@ -424,6 +426,62 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
 }
 
 #[tokio::test]
+async fn copied_note_keeps_its_text_while_passive_code_expires() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(test_config(dir.path(), "OTP expiry", PlatformKind::Linux))
+        .await
+        .unwrap();
+    let body = "The office verification code is 4829 and the delivery is due tomorrow morning.";
+    let note = engine
+        .capture_local_text(body.into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.plain_text_preview().as_deref(), Some(body));
+    assert!(note.expires_at_ms.is_none());
+    let badge = note.otp_info.as_ref().unwrap();
+    assert_eq!(badge.normalized_code, "4829");
+    assert!(badge.badge_expires_at_ms.is_some());
+
+    let passive = engine
+        .capture_otp(OtpCaptureInput {
+            raw_text: "Your Uber code is 4829.".into(),
+            title: None,
+            sender: None,
+            app_id: None,
+            app_name: None,
+            channel: OtpChannel::Sms,
+            received_at_ms: now_unix_ms(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(passive.id, note.id);
+    assert!(passive.expires_at_ms.is_some());
+    assert!(engine.consume_otp(note.id, true).await.unwrap());
+    assert_eq!(
+        engine
+            .storage()
+            .get_item(note.id)
+            .unwrap()
+            .unwrap()
+            .plain_text_preview()
+            .as_deref(),
+        Some(body)
+    );
+    assert!(engine.consume_otp(passive.id, true).await.unwrap());
+    assert!(
+        engine
+            .storage()
+            .get_item(passive.id)
+            .unwrap()
+            .unwrap()
+            .is_deleted
+    );
+    engine.shutdown();
+}
+
+#[tokio::test]
 async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
     let dir = tempdir().unwrap();
     let engine = UniSyncEngine::start(test_config(dir.path(), "SmartHost", PlatformKind::Linux))
@@ -439,6 +497,12 @@ async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
         .unwrap();
     assert!(clip_otp.otp_info.is_some());
     assert!(clip_otp.expires_at_ms.is_none());
+    assert!(clip_otp
+        .otp_info
+        .as_ref()
+        .unwrap()
+        .badge_expires_at_ms
+        .is_some());
 
     // Color -> DevDesign
     engine

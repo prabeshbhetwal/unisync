@@ -10,7 +10,7 @@ use crate::clock::now_unix_ms;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
-use unisync_protocol::{OtpChannel, OtpInfo};
+use unisync_protocol::{OtpChannel, OtpInfo, PasteRecord, PasteType};
 
 /// Minimum allowed OTP TTL (60 seconds).
 pub const MIN_OTP_TTL_SECS: u64 = 60;
@@ -316,6 +316,7 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
             sender_label,
             confidence: 96,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         };
         return Some(ExtractedOtp {
             code,
@@ -348,6 +349,7 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
             sender_label,
             confidence: 99,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         };
         return Some(ExtractedOtp {
             code,
@@ -383,6 +385,7 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
         sender_label,
         confidence: best.confidence.min(100),
         consumed_at_ms: None,
+        badge_expires_at_ms: None,
     };
 
     Some(ExtractedOtp {
@@ -395,32 +398,33 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
 }
 
 pub(crate) fn has_explicit_code_context(text: &str, code: &str) -> bool {
-    if code.is_empty() {
-        return false;
-    }
-    if match_web_otp(text).is_some_and(|(_, candidate)| candidate == code) {
-        return true;
-    }
-    static LABEL: OnceLock<Regex> = OnceLock::new();
-    let label = LABEL.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?i)(?:\b(?:one[- ]time (?:code|password|passcode|pin)|",
-            r"(?:verification|authentication|security|login|sign[- ]in|2fa) code|otp)\b",
-            r"|验证码|驗證碼|認証コード|인증\s*코드|सत्यापन कोड)",
-            r"(?:\s+is)?[\s:：=#-]*$"
-        ))
-        .expect("valid verification label pattern")
-    });
-    text.match_indices(code).any(|(start, end)| {
-        let before = &text[..start];
-        let window_start = before
-            .char_indices()
-            .rev()
-            .nth(79)
-            .map_or(0, |(index, _)| index);
-        let next = text[start + end.len()..].chars().next();
-        !next.is_some_and(|c| c.is_ascii_alphanumeric()) && label.is_match(&before[window_start..])
+    let text = build_bounded_text(None, text);
+    let expected = normalize_otp_code(code);
+    !expected.is_empty()
+        && (match_web_otp(&text)
+            .is_some_and(|(_, candidate)| normalize_otp_code(&candidate) == expected)
+            || detect_code(&text, false, false)
+                .is_some_and(|candidate| candidate.normalized == expected))
+}
+
+pub(crate) fn clipboard_otp_has_other_content(record: &PasteRecord) -> bool {
+    record.otp_info.as_ref().is_some_and(|otp| {
+        otp.channel == OtpChannel::Clipboard
+            && !matches!(record.representations.as_slice(), [rep]
+                if rep.rep_type == PasteType::Text
+                    && rep.inline_data.as_deref()
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        .is_some_and(|text| text.trim() == otp.code))
     })
+}
+
+pub(crate) fn protect_clipboard_otp(record: &mut PasteRecord) {
+    if !clipboard_otp_has_other_content(record) {
+        return;
+    }
+    if let (Some(deadline), Some(otp)) = (record.expires_at_ms.take(), record.otp_info.as_mut()) {
+        otp.badge_expires_at_ms = Some(deadline);
+    }
 }
 
 fn build_bounded_text(title: Option<&str>, raw_text: &str) -> String {
@@ -574,7 +578,7 @@ struct Candidate {
 // Generic labels require a sentence boundary or "your", and sign-in commands
 // require a purpose after the code.
 const VERIFICATION_LABEL: &str = concat!(
-    r"\b(?:verification code|security code|authentication code|confirmation code|(?:login|sign[ -]?in|auth|temporary) (?:code|key)|one[ -]time (?:password|passcode|code)|passcode|otp|[2m]fa|tan)\b",
+    r"\b(?:verification code|security code|authentication code|confirmation code|access code|steam guard code|(?:login|sign[ -]?in|auth|temporary) (?:code|key)|one[ -]time (?:password|passcode|code)|passcode|otp|[2m]fa|tan)\b",
     r"|\b(?:c[oó]digo de (?:verificaci[oó]n|verifica[cç][aã]o|seguridad|seguran[cç]a|confirma[cç][aã]o|acceso|acesso|inicio de sesi[oó]n)|senha de uso [uú]nico|contrase[nñ]a de un solo uso|clave temporal)\b",
     r"|\b(?:code (?:de v[eé]rification|de s[eé]curit[eé]|de confirmation|[aà] usage unique)|mot de passe [aà] usage unique)\b",
     r"|\b(?:best(?:ä|ae)tigungscode|sicherheitscode|verifizierungscode|einmal(?:passwort|code)|anmeldecode|pr(?:ü|ue)fcode|freischaltcode)\b",
@@ -609,20 +613,26 @@ fn detect_code(text: &str, allowlisted: bool, clean_single: bool) -> Option<Cand
             .expect("verification label regex")
     });
     let generic_before = GENERIC_BEFORE.get_or_init(|| Regex::new(
-        r"(?im)(?:(?:^|[.!?។][ \t]+)[ \t]*(?:code|pin)|\byour[ \t]+(?:[\p{L}\p{N}'-]+[ \t]+){0,2}(?:code|pin))(?:[ \t]+is\b)?[\s:：=]*\z",
+        r"(?im)(?:(?:^|[.!?។][ \t]+)[ \t]*(?:code|pin)|\byour[ \t]+(?:[\p{L}\p{N}'-]+[ \t]+){0,4}(?:code|pin))(?:[ \t]+is\b)?[\s:：=]*\z",
     ).expect("generic code label regex"));
     let label_after = LABEL_AFTER.get_or_init(|| Regex::new(
         r"(?i)\A[ \t]+is[ \t]+(?:your|the)[ \t]+(?:[\p{L}\p{N}'-]+[ \t]+){0,4}(?:code|login key|passcode|otp|pin)\b",
     ).expect("reverse code label regex"));
     let enter_before = ENTER_BEFORE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:enter|type|use)[ \t]+\z").expect("sign-in command regex")
+        Regex::new(r"(?i)\b(?:enter|type|use)[ \t]+(?:code[ \t]+)?\z")
+            .expect("sign-in command regex")
     });
     let sign_in_after = SIGN_IN_AFTER.get_or_init(|| {
-        Regex::new(r"(?i)\A[ \t]+to[ \t]+(?:log[ -]?in|sign[ -]?in|verify|authenticate)\b")
+        Regex::new(r"(?i)\A[ \t]+(?:to[ \t]+(?:log[ -]?in|sign[ -]?in|verify|authenticate)\b|as[ \t]+(?:your[ \t]+)?(?:[\p{L}'-]+[ \t]+){0,3}(?:verification|security|authentication|sign[ -]?in|login)[ \t]+code\b)")
             .expect("sign-in purpose regex")
     });
+    static CODE_ON_NEXT_LINE: OnceLock<Regex> = OnceLock::new();
+    let code_on_next_line = CODE_ON_NEXT_LINE.get_or_init(|| {
+        Regex::new(&format!(r"(?i)(?:\b(?:enter|type|use)[ \t]+this[ \t]+code|(?:{VERIFICATION_LABEL})[ \t]+is[ \t]+below)[ \t]*[:：]?[ \t]*\r?\n\s*\z"))
+            .expect("next-line code regex")
+    });
     let negative_before = NEGATIVE_BEFORE.get_or_init(|| Regex::new(
-        r"(?i)\b(?:error|exit|result|debug|status|http|zip|postal|pin code|postcode|coupon|discount|promo(?:tional)?|voucher|gift card|reference|tracking|confirmation number|order|invoice|booking|customer|account number|case|ticket|product|price|meeting|conference|door|wi[ -]?fi)\b(?:[ \t]+(?:code|confirmation|passcode|pin|number|id|is|no[.]?)){0,3}[\s:#=：-]*\z",
+        r"(?i)\b(?:error|exit|result|debug|status|http|zip|postal|pin code|postcode|coupon|discount|promo(?:tional)?|voucher|gift card|reference|tracking|confirmation number|order|invoice|booking|customer|account number|case|ticket|product|price|meeting|conference|door|gate|garage|building|wi[ -]?fi)\b(?:[ \t]+(?:access|security|code|confirmation|passcode|pin|number|id|is|no[.]?)){0,4}[\s:#=：-]*\z",
     ).expect("non-OTP label regex"));
     let negative_after = NEGATIVE_AFTER.get_or_init(|| Regex::new(
         r"(?i)\A(?:[.,]\p{Nd}|[ \t]*(?:[%$£€]|(?:lines?|chars?|characters?|downloads?|usd|eur|gbp|inr|npr|aud|cad|rs\.?|mins?|minutes?|hours?|secs?|seconds?|deposited|off|at checkout)\b))",
@@ -651,7 +661,12 @@ fn detect_code(text: &str, allowlisted: bool, clean_single: bool) -> Option<Cand
         {
             continue;
         }
-        let strong = label_before.is_match(before);
+        let strong = label_before.is_match(before)
+            || code_on_next_line.is_match(before)
+                && after
+                    .lines()
+                    .next()
+                    .is_none_or(|line| line.trim().is_empty());
         let anchored = strong
             || generic_before.is_match(before)
             || label_after.is_match(after)
@@ -1190,6 +1205,23 @@ mod tests {
         let config = OtpConfig::default();
         let samples = [
             ("482910 is your Facebook code", "482910", "482910"),
+            ("Use 482910 as your verification code.", "482910", "482910"),
+            (
+                "Use 482910 as Microsoft account security code",
+                "482910",
+                "482910",
+            ),
+            ("Use code 482910 to sign in", "482910", "482910"),
+            ("Enter code 482910 to verify your phone", "482910", "482910"),
+            ("Access code: 482910", "482910", "482910"),
+            ("Your Bank of America code is 482910", "482910", "482910"),
+            ("enter this code:\n482910", "482910", "482910"),
+            (
+                "Your verification code is below\n\n482910",
+                "482910",
+                "482910",
+            ),
+            ("Steam Guard code: R7K2P", "R7K2P", "R7K2P"),
             ("Code 482910", "482910", "482910"),
             ("PIN: 4821", "4821", "4821"),
             ("Your PIN is 4821", "4821", "4821"),

@@ -6672,6 +6672,7 @@ dependencies = [
  "hmac",
  "if-addrs 0.13.4",
  "iroh",
+ "libc",
  "mail-parser",
  "mdns-sd",
  "quinn",

@@ -93,7 +93,13 @@ impl TransferSnapshot {
 pub(crate) const STREAM_PRIORITY_URGENT: i32 = 10;
 pub(crate) const MAX_TRANSFER_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 pub(crate) const MAX_AUTO_ACCEPT_BYTES: u64 = 1024 * 1024 * 1024;
-pub(crate) const MAX_TRANSFER_ENTRIES: usize = 10_000;
+// The 16 MiB wire frame normally bounds manifests first. Keep a separate guard
+// while gathering local paths, before the offer is encoded.
+pub(crate) const MAX_TRANSFER_ENTRIES: usize = 400_000;
+pub(crate) const TRANSFER_ENTRY_LIMIT_MESSAGE: &str =
+    "A transfer supports up to 400,000 files and folders. Send this folder in smaller groups.";
+pub(crate) const TRANSFER_SIZE_LIMIT_MESSAGE: &str =
+    "A transfer supports up to 128 GiB. Send the files in smaller groups.";
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const INCOMING_PART_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const INCOMING_OFFER_RETENTION_MS: u64 = 20 * 60 * 1000;
@@ -455,6 +461,7 @@ pub(crate) struct TransferEntryState {
     pub receive_lock: Arc<tokio::sync::Mutex<()>>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
     pub active_file_bytes: u64,
+    rate: TransferRate,
     last_file_snapshot: Instant,
     pub restart_worker: bool,
 }
@@ -483,9 +490,27 @@ impl TransferEntryState {
             receive_lock: Default::default(),
             response_tx: None,
             active_file_bytes: 0,
+            rate: TransferRate::default(),
             last_file_snapshot: Instant::now(),
             restart_worker: false,
         }
+    }
+
+    pub(crate) fn record_file_progress(&mut self, file_bytes: u64) {
+        let moved = file_bytes.saturating_sub(self.active_file_bytes);
+        self.active_file_bytes = file_bytes;
+        self.snapshot.transferred_bytes = self
+            .completed_file_bytes
+            .saturating_add(file_bytes)
+            .min(self.snapshot.total_bytes);
+        let (bps, eta) = self.rate.sample(
+            moved,
+            self.snapshot
+                .total_bytes
+                .saturating_sub(self.snapshot.transferred_bytes),
+        );
+        self.snapshot.bytes_per_sec = bps;
+        self.snapshot.eta_secs = eta;
     }
 }
 
@@ -794,14 +819,6 @@ impl FileTransferStore {
         Some(entry.snapshot.clone())
     }
 
-    pub(crate) fn progress(
-        &self,
-        id: Uuid,
-        f: impl FnOnce(&mut TransferEntryState),
-    ) -> Option<TransferSnapshot> {
-        self.progress_if(id, true, f)
-    }
-
     pub(crate) fn progress_if(
         &self,
         id: Uuid,
@@ -926,15 +943,13 @@ impl CollectedTransfer {
             None
         };
         if self.entries.len() >= MAX_TRANSFER_ENTRIES {
-            return Err(std::io::Error::other(
-                "transfer exceeds the file count limit",
-            ));
+            return Err(std::io::Error::other(TRANSFER_ENTRY_LIMIT_MESSAGE));
         }
         let index = self.entries.len() as u32;
         let size_bytes = if meta.is_dir() { 0 } else { meta.len() };
         self.total_bytes = self.total_bytes.saturating_add(size_bytes);
         if self.total_bytes > MAX_TRANSFER_BYTES {
-            return Err(std::io::Error::other("transfer exceeds the size limit"));
+            return Err(std::io::Error::other(TRANSFER_SIZE_LIMIT_MESSAGE));
         }
         self.entries.push(TransferFileEntry {
             file_index: index,
@@ -950,9 +965,7 @@ impl CollectedTransfer {
                 match child {
                     Ok(child) => {
                         if paths.len() >= MAX_TRANSFER_ENTRIES {
-                            return Err(std::io::Error::other(
-                                "folder exceeds the file count limit",
-                            ));
+                            return Err(std::io::Error::other(TRANSFER_ENTRY_LIMIT_MESSAGE));
                         }
                         paths.push(child);
                     }
@@ -1543,24 +1556,41 @@ pub fn compute_speed_and_eta(
     (bytes_per_sec, eta)
 }
 
-/// Recent throughput from one active stream. Resume offsets never enter the sample window.
+/// Recent throughput across a transfer's streams. Resume offsets never enter the sample window.
 #[derive(Default)]
-pub(crate) struct TransferRate(VecDeque<(Instant, u64)>);
+struct TransferRate {
+    samples: VecDeque<(Instant, u64)>,
+    transferred: u64,
+}
 
 impl TransferRate {
-    pub(crate) fn sample(&mut self, bytes: u64, remaining: u64) -> (u64, Option<u64>) {
+    fn sample(&mut self, moved: u64, remaining: u64) -> (u64, Option<u64>) {
         let now = Instant::now();
-        while self.0.len() > 1
+        if self
+            .samples
+            .back()
+            .is_some_and(|(time, _)| now.duration_since(*time).as_secs() >= 3)
+        {
+            self.samples.clear();
+        }
+        while self.samples.len() > 1
             && self
-                .0
+                .samples
                 .get(1)
                 .is_some_and(|(time, _)| now.duration_since(*time).as_secs() >= 3)
         {
-            self.0.pop_front();
+            self.samples.pop_front();
         }
-        let (started, baseline) = *self.0.front().unwrap_or(&(now, bytes));
-        self.0.push_back((now, bytes));
-        let delta = bytes.saturating_sub(baseline);
+        let (started, baseline) = *self.samples.front().unwrap_or(&(now, self.transferred));
+        self.transferred = self.transferred.saturating_add(moved);
+        if self
+            .samples
+            .back()
+            .is_none_or(|(previous, _)| now.duration_since(*previous).as_millis() >= 120)
+        {
+            self.samples.push_back((now, self.transferred));
+        }
+        let delta = self.transferred.saturating_sub(baseline);
         compute_speed_and_eta(delta, delta.saturating_add(remaining), started)
     }
 }
@@ -1605,6 +1635,15 @@ fn file_unix_mode(_meta: &std::fs::Metadata) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_rate_counts_bytes_across_small_files() {
+        let mut rate = TransferRate::default();
+        rate.sample(1024, 2048);
+        let (speed, eta) = rate.sample(1024, 1024);
+        assert!(speed > 0);
+        assert!(eta.is_some());
+    }
     use tempfile::tempdir;
 
     #[test]
