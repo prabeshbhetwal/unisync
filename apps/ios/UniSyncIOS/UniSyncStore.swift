@@ -2010,16 +2010,31 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     func copyDerivedText(_ value: String, from item: PasteItem, toast: String) {
-        Task {
+        startCopy { store, _ in try await store.writeDerived(value, from: item, toast: toast) }
+    }
+
+    private func writeDerived(_ value: String, from item: PasteItem, toast: String) async throws {
+        let expiration = try await clipboardExpiration(of: item)
+        try await requireVisible(item.id)
+        // A newer copy cancels this one, even when this one finishes loading later.
+        try Task.checkCancellation()
+        writeLocalText(value, expirationDate: expiration, toastMessage: toast, promoteItemID: item.id)
+    }
+
+    /// Runs the copy the person asked for last. Starting another one cancels it.
+    private func startCopy(_ work: @escaping @MainActor (_ store: UniSyncStore, _ copy: UUID) async throws -> Void) {
+        copyTask?.cancel()
+        let copy = UUID()
+        userCopy = copy
+        copyTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.userCopy == copy { self.userCopy = nil } }
             do {
-                let expiration = try await clipboardExpiration(of: item)
-                whenVisible(item.id) {
-                    self.writeLocalText(value, expirationDate: expiration, toastMessage: toast, promoteItemID: item.id)
-                }
+                try await work(self, copy)
             } catch is CancellationError {
                 return
             } catch {
-                message = "Copy failed: \(error.localizedDescription)"
+                self.message = "Copy failed: \(error.localizedDescription)"
             }
         }
     }
@@ -2035,22 +2050,18 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     /// Copies something worked out from the whole clip. The list holds only a preview of a large clip,
     /// so a value built from `item.text` could be cut off without anyone noticing.
     func copyDerived(from item: PasteItem, toast: String, _ derive: @escaping @Sendable (PasteItem) -> String?) {
-        Task {
-            do {
-                try await requireVisible(item.id)
-                var whole = item
-                whole.text = try await fullText(item)
-                let source = whole
-                guard let value = await NativeCalls.run({ derive(source) }) else {
-                    showToast("This clip has no such content to copy", symbol: "exclamationmark.circle", kind: .warning)
-                    return
-                }
-                copyDerivedText(value, from: item, toast: toast)
-            } catch is CancellationError {
+        startCopy { store, _ in
+            try await store.requireVisible(item.id)
+            var whole = item
+            whole.text = try await store.fullText(item)
+            let source = whole
+            let value = await NativeCalls.run { derive(source) }
+            try Task.checkCancellation()
+            guard let value else {
+                store.showToast("This clip has no such content to copy", symbol: "exclamationmark.circle", kind: .warning)
                 return
-            } catch {
-                message = "Copy failed: \(error.localizedDescription)"
             }
+            try await store.writeDerived(value, from: item, toast: toast)
         }
     }
 
@@ -2705,27 +2716,18 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         _ copies: [PasteItem], plainText: Bool = false, onSuccess: @escaping @MainActor () -> Void = {}
     ) {
         guard appActive, !copies.isEmpty else { return }
-        copyTask?.cancel()
-        let copy = UUID()
-        userCopy = copy
-        copyTask = Task { [weak self] in
-            guard let self else { return }
-            defer { if self.userCopy == copy { self.userCopy = nil } }
-            do {
-                let summary: String
-                if copies.count == 1 {
-                    try await self.writeClipboard(copies[0], plainText: plainText)
-                    summary = "Copied"
-                } else {
-                    summary = try await self.writeClipboard(copies, for: copy)
-                }
-                onSuccess()
-                self.hapticSuccessCount += 1
-                self.showToast(summary, symbol: "doc.on.doc.fill", kind: .success)
-                for item in copies { await self.promoteRecopiedItem(item.id) }
-            } catch is CancellationError {
-                return
-            } catch { self.message = "Copy failed: \(error.localizedDescription)" }
+        startCopy { store, copy in
+            let summary: String
+            if copies.count == 1 {
+                try await store.writeClipboard(copies[0], plainText: plainText)
+                summary = "Copied"
+            } else {
+                summary = try await store.writeClipboard(copies, for: copy)
+            }
+            onSuccess()
+            store.hapticSuccessCount += 1
+            store.showToast(summary, symbol: "doc.on.doc.fill", kind: .success)
+            for item in copies { await store.promoteRecopiedItem(item.id) }
         }
     }
 
