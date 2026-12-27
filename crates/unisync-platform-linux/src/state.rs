@@ -1137,7 +1137,7 @@ mod tests {
     #[test]
     fn unreadable_selection_blocks_older_remote_until_a_newer_clip_arrives() {
         let mut guard = LinuxRemoteRevisionGuard::new();
-        let device = DeviceId::from_ed25519_pub(&[9; 32]);
+        let device = unisync_protocol::DeviceId::from_ed25519_pub(&[9; 32]);
         let older = HlcTimestamp::new(900, 0, device);
         let newer = HlcTimestamp::new(1100, 0, device);
 
