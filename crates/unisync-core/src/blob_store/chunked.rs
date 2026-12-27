@@ -84,9 +84,156 @@ impl Reader {
     }
 }
 
+/// Seals an incoming file one chunk at a time. Neither the whole file nor any
+/// plaintext reaches memory or disk, and nothing is stored under its hash until
+/// size and BLAKE3 digest match.
+pub(crate) struct SealedWriter {
+    store: BlobStore,
+    hash: [u8; 32],
+    size: u64,
+    key: Zeroizing<[u8; 32]>,
+    tmp: PathBuf,
+    file: Option<File>,
+    pending: Zeroizing<Vec<u8>>,
+    received: u64,
+    index: u64,
+    hasher: blake3::Hasher,
+}
+
+impl BlobStore {
+    pub(crate) fn sealed_writer(&self, hash: [u8; 32], size: u64) -> Result<SealedWriter, BlobError> {
+        let path = self.blob_path(&hash);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let key = self.derive_blob_key(&hash)?;
+        let mut file = options.open(&tmp)?;
+        let header = file.write_all(MAGIC).and_then(|()| file.write_all(&size.to_le_bytes()));
+        let writer = SealedWriter {
+            store: self.clone(),
+            hash,
+            size,
+            key,
+            tmp,
+            file: Some(file),
+            pending: Zeroizing::new(Vec::with_capacity(size.min(CHUNK) as usize)),
+            received: 0,
+            index: 0,
+            hasher: blake3::Hasher::new(),
+        };
+        header?;
+        Ok(writer)
+    }
+}
+
+impl SealedWriter {
+    pub fn push(&mut self, mut data: &[u8]) -> Result<(), BlobError> {
+        if data.len() as u64 > self.size - self.received {
+            return Err(BlobError::OutOfRange);
+        }
+        self.hasher.update(data);
+        self.received += data.len() as u64;
+        while !data.is_empty() {
+            let take = data.len().min(FILE_CHUNK_SIZE - self.pending.len());
+            self.pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.pending.len() == FILE_CHUNK_SIZE {
+                self.seal_pending()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seal_pending(&mut self) -> Result<(), BlobError> {
+        let (nonce, sealed) = xchacha_seal(&self.key, &aad(self.size, self.index), &self.pending)?;
+        let file = self.file.as_mut().ok_or(BlobError::OutOfRange)?;
+        file.write_all(&nonce)?;
+        file.write_all(&sealed)?;
+        self.index += 1;
+        self.pending.clear();
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<(), BlobError> {
+        if self.received != self.size {
+            return Err(BlobError::OutOfRange);
+        }
+        let actual = *self.hasher.finalize().as_bytes();
+        if actual != self.hash {
+            return Err(BlobError::HashMismatch {
+                expected: hex::encode(self.hash),
+                actual: hex::encode(actual),
+            });
+        }
+        if self.size == 0 {
+            // The chunked format has no empty form.
+            return self.store.put_bytes(&[]).map(drop);
+        }
+        if !self.pending.is_empty() {
+            self.seal_pending()?;
+        }
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
+        let path = self.store.blob_path(&self.hash);
+        match fs::rename(&self.tmp, &path) {
+            // Another writer, or a reader on Windows, already holds the same content.
+            Err(_) if path.exists() => Ok(()),
+            result => Ok(result?),
+        }
+    }
+}
+
+impl Drop for SealedWriter {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_writer_stores_only_a_complete_matching_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(dir.path(), [7; 32]).unwrap();
+        let files = || {
+            fs::read_dir(dir.path()).unwrap()
+                .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap()).count()
+        };
+        for size in [0, 1, FILE_CHUNK_SIZE, 2 * FILE_CHUNK_SIZE + 3] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let hash = *blake3::hash(&bytes).as_bytes();
+            let mut writer = store.sealed_writer(hash, size as u64).unwrap();
+            for part in bytes.chunks(300_000) {
+                writer.push(part).unwrap();
+            }
+            assert!(!store.has_blob(&hash));
+            writer.finish().unwrap();
+            assert_eq!(store.get_bytes(&hash).unwrap(), bytes);
+        }
+        let stored = files();
+        let hash = *blake3::hash(b"expected").as_bytes();
+        let mut wrong = store.sealed_writer(hash, 8).unwrap();
+        wrong.push(b"imposter").unwrap();
+        assert!(wrong.push(b"!").is_err());
+        assert!(wrong.finish().is_err());
+        let mut short = store.sealed_writer(hash, 8).unwrap();
+        short.push(b"expect").unwrap();
+        assert!(short.finish().is_err());
+        assert!(!store.has_blob(&hash));
+        assert_eq!(files(), stored, "no partial file remains");
+    }
 
     #[test]
     fn sealed_chunks_are_seekable_bounded_and_authenticated() {
