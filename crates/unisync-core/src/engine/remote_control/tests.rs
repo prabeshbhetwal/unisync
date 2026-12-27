@@ -201,6 +201,14 @@ async fn personal_rpc_checks_each_scope_and_revokes_durably() {
     }
     assert!(host.get_spaces_state().work_safe);
     assert_eq!(host.clipboard_download_policy().effective.limit_bytes, 1024);
+    let activity = host.recent_remote_host_activity();
+    assert_eq!(activity.len(), 5);
+    assert_eq!(activity[0].controller_device_id, peer);
+    assert_eq!(activity[0].setting, "Incoming downloads");
+    assert_eq!(
+        load_activity(&dir.path().join("host/remote-host-activity.json")).len(),
+        5
+    );
     assert!(!host.clipboard_download_policy().uses_shared);
     assert!(controller.list_remote_hosts().await.unwrap()[0].authorized);
     assert!(host.revoke_remote_grant(peer).unwrap());
@@ -223,6 +231,23 @@ async fn personal_rpc_checks_each_scope_and_revokes_durably() {
     assert!(host.get_spaces_state().work_safe);
     host.shutdown();
     controller.shutdown();
+}
+
+#[test]
+fn remote_grants_expire_at_the_lifetime_limit() {
+    let start = 10;
+    let grant = RemoteControlGrant {
+        controller_device_id: DeviceId([1; 16]),
+        granted_scopes: vec![Scope::WorkSafe],
+        granted_at_ms: start,
+        label: "Phone".into(),
+    };
+    assert!(grant_is_active(
+        &grant,
+        start + REMOTE_GRANT_LIFETIME_MS - 1
+    ));
+    assert!(!grant_is_active(&grant, start + REMOTE_GRANT_LIFETIME_MS));
+    assert!(!grant_is_active(&grant, start - 1));
 }
 
 #[tokio::test]

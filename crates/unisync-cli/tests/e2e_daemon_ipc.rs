@@ -369,7 +369,28 @@ fn e2e_two_real_daemon_binaries_pair_sync_live_and_recover_from_stale_endpoint()
     let offer = run_cli_json(&dir_a, &["pair", "show-pin", "--ttl", "120"], None);
     let pin = offer["pin6"].as_str().unwrap();
 
-    let paired = run_cli_json(&dir_b, &["pair", "pin", &dial_a, pin], None);
+    let waiting = run_cli_json(&dir_a, &["pair", "request"], None);
+    assert!(waiting["request"].is_null(), "{waiting}");
+    let joining = std::thread::spawn({
+        let (dir_b, pin) = (dir_b.clone(), pin.to_string());
+        move || run_cli_json(&dir_b, &["pair", "pin", &dial_a, &pin], None)
+    });
+    // Nothing is shared until Daemon A's user has seen who is joining and approved.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let request = loop {
+        let waiting = run_cli_json(&dir_a, &["pair", "request"], None);
+        if !waiting["request"].is_null() {
+            break waiting["request"].clone();
+        }
+        assert!(Instant::now() < deadline, "Daemon A never showed the request");
+        std::thread::sleep(Duration::from_millis(60));
+    };
+    assert_eq!(request["device_name"], "Daemon-B");
+    let request_id = request["request_id"].as_str().unwrap();
+    let approved = run_cli_json(&dir_a, &["pair", "approve", request_id], None);
+    assert_eq!(approved["approved"], true);
+
+    let paired = joining.join().expect("pairing succeeded");
     assert_eq!(paired["paired_with"], "Daemon-A");
     assert_eq!(paired["circle_members"], 2);
 

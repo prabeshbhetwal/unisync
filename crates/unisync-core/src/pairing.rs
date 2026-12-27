@@ -41,6 +41,9 @@ pub enum PairingError {
     Circle(#[from] crate::circle::CircleError),
     #[error("serialization error: {0}")]
     Serialization(String),
+    /// A reason written for the person pairing, from either device.
+    #[error("{0}")]
+    Rejected(String),
 }
 
 /// Cryptographically uniform 6-digit decimal PIN using rejection sampling (zero modulo bias).
@@ -78,8 +81,13 @@ impl Default for PairingGuard {
 
 impl PairingGuard {
     pub fn new() -> Self {
+        Self::with_failures(0)
+    }
+
+    /// Restores the failure count from before a restart.
+    pub fn with_failures(cumulative_failures: u32) -> Self {
         Self {
-            cumulative_failures: 0,
+            cumulative_failures,
             active_credential_consumed: false,
         }
     }
@@ -637,8 +645,11 @@ struct AcceptorSessionEntry {
     expires_at_ms: u64,
     acceptor: PairingAcceptor,
     offer: PairingOffer,
+    mode: PairingMode,
     state: AcceptorSessionState,
     failure_recorded: bool,
+    /// The proof verified, so the session may wait for the user past the credential's expiry.
+    held_for_approval: bool,
 }
 
 /// Per-`session_id` acceptor state making pairing idempotent across transports and retries
@@ -654,6 +665,17 @@ struct AcceptorSessionEntry {
 #[derive(Default)]
 pub struct AcceptorSessionTable {
     sessions: std::collections::HashMap<[u8; 16], AcceptorSessionEntry>,
+}
+
+/// Result of [`AcceptorSessionTable::check_proof`].
+pub enum ProofCheck {
+    /// The session already committed; this is the cached reply.
+    Committed(PairingCommit),
+    /// The joining device knows the secret and proved this identity. Nothing is signed yet.
+    Verified {
+        profile: Box<DeviceProfile>,
+        mode: PairingMode,
+    },
 }
 
 /// Result of [`AcceptorSessionTable::handle_proof`].
@@ -698,6 +720,10 @@ impl AcceptorSessionTable {
                 guard.record_failure();
             }
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
     }
 
     /// Whether `session_id` is already tracked (replays bypass the "pairing armed" check).
@@ -762,8 +788,10 @@ impl AcceptorSessionTable {
                 expires_at_ms,
                 acceptor,
                 offer: offer.clone(),
+                mode: intent.mode,
                 state: AcceptorSessionState::Offered,
                 failure_recorded: false,
+                held_for_approval: false,
             },
         );
         Ok(offer)
@@ -801,16 +829,45 @@ impl AcceptorSessionTable {
         self.handle_proof_inner(Some(now_ms), proof, guard, commit_fn)
     }
 
-    fn handle_proof_inner<F>(
+    /// Verifies a proof without committing it, so the user can first be shown who is joining.
+    /// A verified session stays valid for `hold_ms` even if its PIN or QR code expires meanwhile.
+    pub fn check_proof(
+        &mut self,
+        now_ms: u64,
+        hold_ms: u64,
+        proof: &PairingProof,
+        guard: &mut PairingGuard,
+    ) -> Result<ProofCheck, PairingError> {
+        self.prune_with_guard(now_ms, guard);
+        match self.verify_session_proof(Some(now_ms), proof, guard)? {
+            Err(commit) => Ok(ProofCheck::Committed(commit)),
+            Ok(profile) => {
+                let entry = self
+                    .sessions
+                    .get_mut(&proof.session_id)
+                    .ok_or(PairingError::SessionMismatch)?;
+                if !entry.held_for_approval {
+                    entry.held_for_approval = true;
+                    entry.expires_at_ms = entry.expires_at_ms.max(now_ms.saturating_add(hold_ms));
+                }
+                // The secret was right, so declining or timing out is not a failed guess.
+                entry.failure_recorded = true;
+                Ok(ProofCheck::Verified {
+                    profile: Box::new(profile),
+                    mode: entry.mode,
+                })
+            }
+        }
+    }
+
+    /// `Ok(Err(commit))` is the cached reply of a committed session.
+    #[allow(clippy::type_complexity)]
+    fn verify_session_proof(
         &mut self,
         now_ms: Option<u64>,
         proof: &PairingProof,
         guard: &mut PairingGuard,
-        commit_fn: F,
-    ) -> Result<ProofOutcome, PairingError>
-    where
-        F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
-    {
+    ) -> Result<Result<DeviceProfile, PairingCommit>, PairingError> {
         let digest = frame_digest(proof)?;
         let entry = self
             .sessions
@@ -822,10 +879,7 @@ impl AcceptorSessionTable {
                 commit,
             } => {
                 if *proof_digest == digest {
-                    return Ok(ProofOutcome {
-                        commit: commit.clone(),
-                        newly_joined: None,
-                    });
+                    return Ok(Err(commit.clone()));
                 }
                 return Err(PairingError::SessionMismatch);
             }
@@ -843,17 +897,43 @@ impl AcceptorSessionTable {
                 }
             }
         }
-        let profile = match entry.acceptor.verify_proof_inner(proof) {
-            Ok(p) => p,
+        match entry.acceptor.verify_proof_inner(proof) {
+            Ok(profile) => Ok(Ok(profile)),
             Err(e) => {
                 if !matches!(e, PairingError::Serialization(_)) && !entry.failure_recorded {
                     entry.failure_recorded = true;
                     guard.record_failure();
                 }
                 entry.state = AcceptorSessionState::Failed;
-                return Err(e);
+                Err(e)
             }
+        }
+    }
+
+    fn handle_proof_inner<F>(
+        &mut self,
+        now_ms: Option<u64>,
+        proof: &PairingProof,
+        guard: &mut PairingGuard,
+        commit_fn: F,
+    ) -> Result<ProofOutcome, PairingError>
+    where
+        F: FnOnce(&DeviceIdentity, &DeviceProfile) -> Result<CircleManager, PairingError>,
+    {
+        let profile = match self.verify_session_proof(now_ms, proof, guard)? {
+            Err(commit) => {
+                return Ok(ProofOutcome {
+                    commit,
+                    newly_joined: None,
+                })
+            }
+            Ok(profile) => profile,
         };
+        let digest = frame_digest(proof)?;
+        let entry = self
+            .sessions
+            .get_mut(&proof.session_id)
+            .ok_or(PairingError::SessionMismatch)?;
         let committed = commit_fn(&entry.acceptor.identity, &profile)?;
         guard.record_success();
         let commit = entry.acceptor.build_commit(&committed)?;

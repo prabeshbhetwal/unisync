@@ -1143,6 +1143,7 @@ mod tests {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         });
         let v1 = screen_item(&otp_rec, &work);
         assert!(v1.excluded_by_default);

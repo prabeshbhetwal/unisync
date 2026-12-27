@@ -71,10 +71,11 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    clear_otp_item_if_matches, disable_process_power_throttling, notification_access_status,
+    clear_otp_item_if_matches, clipboard::write_needs_blob_preparation,
+    disable_process_power_throttling, notification_access_status,
     request_notification_access as win_request_notification_access,
     set_autostart as platform_set_autostart, write_otp_item_to_clipboard, NotificationStatusReport,
-    WindowsClipboardService, WindowsNotificationWatcher,
+    PlatformError, WindowsClipboardService, WindowsNotificationWatcher,
 };
 
 #[cfg(target_os = "macos")]
@@ -93,6 +94,31 @@ use unisync_platform_linux::{
     is_wayland_exclusion_limited, open_path_in_os as linux_open_path,
     open_url_in_os as linux_open_url, set_autostart as linux_set_autostart, LinuxClipboardService,
 };
+
+#[cfg(windows)]
+async fn await_windows_clipboard_write(
+    completion: tokio::sync::oneshot::Receiver<Result<(), PlatformError>>,
+    queued: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(2);
+    let deadline = match queued {
+        Some(queued) => queued.await.ok().map(|queued_at| queued_at + timeout),
+        None => Some(tokio::time::Instant::now() + timeout),
+    };
+    let result = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, completion)
+            .await
+            .map_err(|_| {
+                "The clipboard did not respond. Try again when it is available.".to_string()
+            })?
+    } else {
+        // A failed preparation delivers its error and drops the queue signal.
+        completion.await
+    };
+    result
+        .map_err(|_| "The Windows clipboard service stopped".to_string())?
+        .map_err(|err| err.to_string())
+}
 
 fn default_true() -> bool {
     true
@@ -231,6 +257,7 @@ fn load_desktop_prefs(data_dir: &Path) -> Result<(DesktopPrefs, Option<SettingsR
         .unwrap_or_default();
     recovered.capture_enabled = false;
     recovered.automatic_clipboard_sync = false;
+    recovered.wayland_capture_unknown_source = false;
     Ok((recovered, Some(SettingsRecovery { backup_path, new_backup })))
 }
 
@@ -244,6 +271,7 @@ pub(crate) struct DesktopPrefs {
     pub(crate) autostart: bool,
     pub(crate) capture_enabled: bool,
     pub(crate) automatic_clipboard_sync: bool,
+    pub(crate) wayland_capture_unknown_source: bool,
     pub(crate) excluded_apps: Vec<String>,
     pub(crate) relay_url: Option<String>,
     pub(crate) relay_token: Option<String>,
@@ -295,6 +323,7 @@ impl Default for DesktopPrefs {
             autostart: false,
             capture_enabled: true,
             automatic_clipboard_sync: true,
+            wayland_capture_unknown_source: false,
             excluded_apps: Vec::new(),
             relay_url: None,
             relay_token: None,
@@ -303,7 +332,7 @@ impl Default for DesktopPrefs {
             device_name: None,
             url_previews_enabled: false,
             incoming_sync_toasts: true,
-            auto_accept_files: true,
+            auto_accept_files: false,
             download_dir: None,
             media_ttl_days: default_media_ttl_days(),
             max_storage_mb: default_max_storage_mb(),
@@ -656,6 +685,7 @@ struct StatusDto {
     relay_token_configured: bool,
     hotkey_registered: bool,
     wayland_exclusion_limited: bool,
+    wayland_capture_unknown_source: bool,
     excluded_apps: Vec<String>,
     all_tags: Vec<String>,
     peers: Vec<PeerDto>,
@@ -1353,6 +1383,7 @@ impl AppState {
             relay_token_configured,
             hotkey_registered: self.hotkey_registered.load(Ordering::Relaxed),
             wayland_exclusion_limited,
+            wayland_capture_unknown_source: prefs.wayland_capture_unknown_source,
             excluded_apps: prefs.excluded_apps,
             all_tags,
             peers,
@@ -1392,20 +1423,20 @@ impl AppState {
         }
         #[cfg(windows)]
         {
-            let rx = {
+            let (queued_tx, queued_rx) = if write_needs_blob_preparation(&rec, plain_text_only) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let completion = {
                 let guard = lock_unpoisoned(&self.clipboard);
                 let Some(svc) = guard.as_ref() else {
                     return Err("The Windows clipboard service is unavailable".into());
                 };
-                svc.enqueue_write_and_wait(rec, plain_text_only)
+                svc.enqueue_write_and_wait_with_queue_signal(rec, plain_text_only, queued_tx)
             };
-            tokio::time::timeout(Duration::from_secs(2), rx)
-                .await
-                .map_err(|_| {
-                    "The clipboard did not respond. Try again when it is available.".to_string()
-                })?
-                .map_err(|_| "The Windows clipboard service stopped".to_string())?
-                .map_err(|e| e.to_string())
+            await_windows_clipboard_write(completion, queued_rx).await
         }
         #[cfg(target_os = "macos")]
         {
@@ -2128,8 +2159,10 @@ fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
         "Desktop notification OTP capture is available on Windows; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
     );
 
-    let imap_running = state.imap_running.load(Ordering::Relaxed);
-    let imap_last_error = lock_unpoisoned(&state.imap_last_error).clone();
+    let watcher = state.engine.imap_watcher_status();
+    let imap_running = watcher.running;
+    let imap_last_error = watcher.last_error.map(str::to_owned)
+        .or_else(|| lock_unpoisoned(&state.imap_last_error).clone());
     let imap_summary = match otp_bridge::load_sealed_imap_config(&state.data_dir) {
         Ok(Some(cfg)) => {
             otp_bridge::ImapOtpSummaryDto::from_config(&cfg, imap_running, imap_last_error)
@@ -4008,7 +4041,8 @@ async fn test_imap_otp(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
     test_imap_connection(&merged)
         .await
         .map_err(|e| e.to_string())
@@ -4029,7 +4063,8 @@ async fn configure_imap_otp(
     .await
     .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
 
     if merged.enabled {
         merged.validate().map_err(|e| e.to_string())?;
@@ -4041,7 +4076,7 @@ async fn configure_imap_otp(
         if state.engine.otp_config().enabled {
             state
                 .engine
-                .start_imap_watcher(merged.clone())
+                .start_imap_watcher((*merged).clone())
                 .map_err(|e| e.to_string())?;
             state.imap_running.store(true, Ordering::Relaxed);
             *lock_unpoisoned(&state.imap_last_error) = None;
@@ -4068,10 +4103,12 @@ async fn configure_imap_otp(
         .map_err(|e| e.to_string())??;
     }
 
+    let watcher = state.engine.imap_watcher_status();
     let summary = otp_bridge::ImapOtpSummaryDto::from_config(
         &merged,
-        state.imap_running.load(Ordering::Relaxed),
-        lock_unpoisoned(&state.imap_last_error).clone(),
+        watcher.running,
+        watcher.last_error.map(str::to_owned)
+            .or_else(|| lock_unpoisoned(&state.imap_last_error).clone()),
     );
     let _ = app.emit("unisync://changed", ());
     Ok(summary)
@@ -4559,7 +4596,7 @@ async fn start_pairing_acceptor(
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, ttl_secs)
+        .offer_pairing(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -4600,6 +4637,8 @@ async fn pair_with_pin(
     state: State<'_, Arc<AppState>>,
     addr: String,
     pin: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4615,20 +4654,51 @@ async fn pair_with_pin(
         .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
-        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .join_with_pin(
+            trimmed,
+            pin.trim(),
+            fallback_iroh.as_deref(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
 #[tauri::command]
-async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Result<String, String> {
+async fn pair_with_qr_uri(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
+) -> Result<String, String> {
     let peer = state
         .engine
-        .pair_with_qr_uri(&uri)
+        .join_with_qr_uri(
+            uri.trim(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
+}
+
+/// What joining would do, for the confirmation shown before it. `uri` is absent for a PIN.
+#[tauri::command]
+fn pairing_join_details(
+    state: State<'_, Arc<AppState>>,
+    uri: Option<String>,
+) -> Result<unisync_core::PairingJoinDetails, String> {
+    state
+        .engine
+        .pairing_join_details(uri.as_deref().map(str::trim))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -5743,6 +5813,38 @@ async fn set_excluded_apps(
     Ok(())
 }
 
+#[tauri::command]
+async fn set_wayland_capture_unknown_source(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Err("This setting is available only in the main UniSync window.".into());
+    }
+    if !cfg!(target_os = "linux") {
+        return Err("This setting is available only on Linux.".into());
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        mutate_privacy_prefs_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            |prefs| prefs.wayland_capture_unknown_source = enabled,
+            |_| {
+                #[cfg(target_os = "linux")]
+                unisync_platform_linux::set_wayland_capture_unknown_source(enabled);
+            },
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    let _ = app.emit("unisync://changed", ());
+    Ok(())
+}
+
 #[allow(dead_code)]
 const MAX_AUTOSTART_ENTRY_BYTES: u64 = 64 * 1024;
 
@@ -6235,6 +6337,27 @@ fn validate_macos_launch_agent_plist(content: &str, expected_exe: &Path) -> bool
 }
 
 #[allow(dead_code)]
+fn unescape_xdg_desktop_string(raw: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        decoded.push(if ch == '\\' {
+            match chars.next()? {
+                '\\' => '\\',
+                's' => ' ',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                _ => return None,
+            }
+        } else {
+            ch
+        });
+    }
+    Some(decoded)
+}
+
+#[allow(dead_code)]
 fn extract_xdg_exec_program(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
@@ -6249,6 +6372,9 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
             match ch {
                 '\\' => {
                     let escaped = chars.next()?;
+                    if !matches!(escaped, '\\' | '"' | '$' | '\x60') {
+                        return None;
+                    }
                     out.push(escaped);
                 }
                 '"' => {
@@ -6264,7 +6390,7 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
                 other => out.push(other),
             }
         }
-        if !closed {
+        if !closed || chars.peek().is_some_and(|ch| !ch.is_ascii_whitespace()) {
             return None;
         }
     } else {
@@ -6288,7 +6414,7 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
 /// Validates a Linux XDG `.desktop` autostart entry's contents against `expected_exe`.
 #[allow(dead_code)]
 fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
-    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy().replace('\\', "/"));
+    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy());
     if expected_norm.is_empty() {
         return false;
     }
@@ -6335,10 +6461,25 @@ fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
     let Some(exec_str) = exec_val else {
         return false;
     };
-    let Some(program) = extract_xdg_exec_program(exec_str) else {
-        return false;
-    };
-    normalize_unix_path_str(&program) == expected_norm
+    unescape_xdg_desktop_string(exec_str)
+        .and_then(|decoded| extract_xdg_exec_program(&decoded))
+        // Older UniSync versions wrote only the Exec quote escapes.
+        .or_else(|| extract_xdg_exec_program(exec_str))
+        .is_some_and(|program| normalize_unix_path_str(&program) == expected_norm)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_executable(
+    appimage: Option<std::ffi::OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    match appimage
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        Some(path) => Ok(path),
+        None => current_exe(),
+    }
 }
 
 #[allow(dead_code)]
@@ -6546,7 +6687,8 @@ fn detect_os_autostart_enabled() -> Option<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        let exe = std::env::current_exe().ok()?;
+        let exe = linux_autostart_executable(std::env::var_os("APPIMAGE"), std::env::current_exe)
+            .ok()?;
         let dir = unisync_platform_linux::resolve_xdg_autostart_dir(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -6639,6 +6781,15 @@ async fn configure_relay(
     tokio::task::spawn_blocking(move || {
         let _writer = lock_unpoisoned(&state.prefs_writer);
         let mut candidate = read_unpoisoned(&state.prefs).clone();
+        if let Some(reason) = clean_url
+            .as_deref()
+            .and_then(unisync_core::insecure_relay_reason)
+        {
+            // An address saved before this rule keeps working until it is changed.
+            if candidate.relay_url != clean_url {
+                return Err(reason.to_string());
+            }
+        }
         let next_token =
             resolve_relay_token_update(candidate.relay_token.clone(), token, clear_token);
         if clear_token == Some(true) {
@@ -6670,20 +6821,24 @@ async fn export_backup(
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<(), String> {
+) -> Result<Vec<unisync_core::backup::BackupSkippedItem>, String> {
     let selected_path = chosen_local_path(&window, &path)?;
     let destination = selected_path.clone();
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let bytes = engine
-            .export_backup(&passphrase)
+    let skipped = tokio::task::spawn_blocking(move || {
+        let report = engine
+            .export_backup_with_report(
+                &passphrase,
+                unisync_core::backup::DEFAULT_BACKUP_PAYLOAD_LIMIT,
+            )
             .map_err(|e| e.to_string())?;
-        write_prefs_file(&destination, &bytes)
+        write_prefs_file(&destination, &report.value)?;
+        Ok::<_, String>(report.skipped)
     })
     .await
     .map_err(|e| e.to_string())??;
     forget_local_selections(&state, &[selected_path]);
-    Ok(())
+    Ok(skipped)
 }
 
 #[tauri::command]
@@ -6692,15 +6847,18 @@ async fn import_backup(
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<usize, String> {
+) -> Result<serde_json::Value, String> {
     let selected_path = chosen_local_path(&window, &path)?;
     let source = selected_path.clone();
     let engine = state.engine.clone();
     let imported = tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-        engine
-            .import_backup(&bytes, &passphrase)
-            .map_err(|e| e.to_string())
+        let report = engine
+            .import_backup_with_report(&bytes, &passphrase)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(
+            serde_json::json!({ "imported": report.value, "skipped": report.skipped }),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -7541,6 +7699,9 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             let linux_clipboard_service = {
+                unisync_platform_linux::set_wayland_capture_unknown_source(
+                    prefs.wayland_capture_unknown_source,
+                );
                 let staging = data_dir.join("staging");
                 let eng_clone = engine.clone();
                 let automatic_sync = prefs.automatic_clipboard_sync;
@@ -8334,6 +8495,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
+            pairing_join_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,
@@ -8348,6 +8510,7 @@ pub fn run() {
             set_incoming_sync_toasts,
             set_retention_policy,
             set_excluded_apps,
+            set_wayland_capture_unknown_source,
             set_autostart,
             configure_relay,
             export_backup,
@@ -8476,6 +8639,48 @@ mod tests {
     use super::*;
     use unisync_core::ClipboardDownloadMode;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clipboard_write_timeout_starts_at_queueing() {
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        let write = await_windows_clipboard_write(completion_rx, Some(queued_rx));
+        tokio::pin!(write);
+        assert!(tokio::time::timeout(Duration::ZERO, &mut write)
+            .await
+            .is_err());
+        assert!(!completion_tx.is_closed());
+
+        let queued_at = tokio::time::Instant::now() - Duration::from_secs(3);
+        queued_tx.send(queued_at).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .expect("the queue timestamp should count toward the write timeout")
+            .unwrap_err();
+        assert!(error.contains("The clipboard did not respond"));
+        assert!(completion_tx.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clipboard_write_reports_preparation_failure_without_queueing() {
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        completion_tx
+            .send(Err(PlatformError::Other("Attachment unavailable".into())))
+            .unwrap();
+        drop(queued_tx);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            await_windows_clipboard_write(completion_rx, Some(queued_rx)),
+        )
+        .await
+        .expect("a preparation failure should end the wait without a queue signal")
+        .unwrap_err();
+        assert!(error.contains("Attachment unavailable"));
+    }
+
     #[tokio::test]
     async fn plugin_input_hydrates_large_text_and_html_in_full() {
         let (_dir, engine) = test_engine("plugin text test", PlatformKind::Windows).await;
@@ -8535,8 +8740,11 @@ mod tests {
     fn damaged_settings_preserve_original_and_pause_recovered_preferences() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("desktop_prefs.json");
-        let mut saved = DesktopPrefs::default();
-        saved.excluded_apps.push("Private editor".into());
+        let saved = DesktopPrefs {
+            wayland_capture_unknown_source: true,
+            excluded_apps: vec!["Private editor".into()],
+            ..DesktopPrefs::default()
+        };
         write_desktop_prefs_to_dir(root.path(), &saved).unwrap();
         write_desktop_prefs_to_dir(root.path(), &DesktopPrefs::default()).unwrap();
         let damaged = b"{\"excluded_apps\":[\"Private editor\"]";
@@ -8546,6 +8754,7 @@ mod tests {
         assert_eq!(prefs.excluded_apps, saved.excluded_apps);
         assert!(!prefs.capture_enabled);
         assert!(!prefs.automatic_clipboard_sync);
+        assert!(!prefs.wayland_capture_unknown_source);
         let original = original.unwrap();
         assert!(original.new_backup);
         assert_eq!(std::fs::read(&original.backup_path).unwrap(), damaged);
@@ -10052,6 +10261,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn linux_autostart_validates_desktop_entry_and_exec_escapes() {
+        let entry = r#"[Desktop Entry]
+Type=Application
+Exec="/opt/My\sApps/Uni\\\\Sync 100%%/\\$bin\\`\\".AppImage" --minimized
+"#;
+        let expected = Path::new(concat!(r#"/opt/My Apps/Uni\Sync 100%/$bin"#, "\x60\".AppImage"));
+        assert!(validate_linux_desktop_entry(entry, expected));
+        assert!(!validate_linux_desktop_entry(
+            entry,
+            Path::new(concat!(r#"/opt/My Apps/Uni\\Sync 100%/$bin"#, "\x60\".AppImage"))
+        ));
+
+        let legacy = r#"[Desktop Entry]
+Type=Application
+Exec="/opt/Uni\\Sync/\$bin.AppImage" --minimized
+"#;
+        assert!(validate_linux_desktop_entry(
+            legacy,
+            Path::new(r"/opt/Uni\Sync/$bin.AppImage")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_targets_the_appimage_instead_of_its_mount() {
+        let appimage = Path::new(r"/opt/My Apps/Uni\Sync 100%/$bin.AppImage");
+        let mounted_exe = Path::new("/tmp/.mount_UniSync/usr/bin/unisync-desktop");
+        assert_eq!(
+            linux_autostart_executable(Some(appimage.as_os_str().to_owned()), || {
+                panic!("an absolute APPIMAGE path should not need current_exe")
+            })
+            .unwrap(),
+            appimage
+        );
+        for invalid_appimage in [None, Some("relative.AppImage".into())] {
+            assert_eq!(
+                linux_autostart_executable(invalid_appimage, || Ok(mounted_exe.to_path_buf()))
+                    .unwrap(),
+                mounted_exe
+            );
+        }
+        let entry =
+            unisync_platform_linux::render_xdg_autostart_desktop_entry(appimage.to_str().unwrap())
+                .unwrap();
+        assert!(validate_linux_desktop_entry(&entry, appimage));
+        assert!(!validate_linux_desktop_entry(&entry, mounted_exe));
     }
 
     #[test]

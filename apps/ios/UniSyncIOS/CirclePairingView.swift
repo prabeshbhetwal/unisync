@@ -22,8 +22,19 @@ struct CirclePairingView: View {
                     Text("Personal pairing shares clipboard history. For someone else, use Teams.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if let prompt = store.nearbyPairing, !prompt.incoming {
-                        Text("Waiting for \(prompt.device_name). Match the code \(prompt.verification_code) on both devices.")
-                            .font(.subheadline.monospacedDigit())
+                        if prompt.approved == true {
+                            Text("You approved code \(prompt.verification_code). Now approve on \(prompt.device_name).")
+                                .font(.subheadline.monospacedDigit())
+                        } else {
+                            Text("Does \(prompt.device_name) show the code \(prompt.verification_code)?")
+                                .font(.subheadline.monospacedDigit())
+                            Button("The Codes Match") { store.respondToNearbyPairing(prompt, approve: true) }
+                                .accessibilityIdentifier("pairing.outgoing.approve")
+                        }
+                        Button("Cancel Pairing", role: .destructive) {
+                            store.respondToNearbyPairing(prompt, approve: false)
+                        }
+                        .accessibilityIdentifier("pairing.outgoing.cancel")
                     }
                     if store.nearbyDevices.isEmpty {
                         Text("No unpaired UniSync devices found on this network.")

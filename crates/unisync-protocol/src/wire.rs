@@ -22,13 +22,14 @@ pub enum ProtocolError {
     InvalidMessage(String),
 }
 
-/// Zero-knowledge encrypted envelope uploaded to an optional Tier 4 offline mailbox relay.
-/// The relay server sees ONLY `circle_routing_tag`, `sender_hint`, `envelope_id`, `ttl_secs`,
-/// and opaque `ciphertext` — never clipboard text, filenames, or device names.
+/// Encrypted envelope uploaded to an optional Tier 4 offline mailbox relay.
+/// The relay sees every field here (routing tag, epoch number, creation time, lifetime) and the
+/// size of `ciphertext` — never clipboard text, filenames, or device names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayEnvelope {
     pub envelope_id: Uuid,
-    /// `BLAKE3("unisync-relay-tag" || circle_id || epoch)` — lets relay route without knowing `circle_id`.
+    /// `BLAKE3("unisync-relay-tag" || circle_id || epoch)` — lets the relay route without being
+    /// told `circle_id`. It is not keyed: whoever knows the circle ID and epoch can compute it.
     pub circle_routing_tag: [u8; 32],
     pub epoch: u64,
     pub nonce: [u8; 24],
@@ -116,6 +117,7 @@ pub enum WireMessage {
         circle_epoch: u64,
     },
     ReplicaHello,
+    ReplicaRevisionHello,
     /// Exchange the latest signed receiving-device rule on a separate stream.
     ClipboardDownloadPolicyExchange {
         circle_id: CircleId,
@@ -123,6 +125,8 @@ pub enum WireMessage {
     },
     ReplicaPush {
         state: Box<ReplicaState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision_digest: Option<[u8; 32]>,
         live: bool,
         /// Temporary cross-Space copies terminate at the recipient. Outside
         /// ReplicaState so v1 revision digests and ordinary frames stay stable.
@@ -132,6 +136,11 @@ pub enum WireMessage {
     ReplicaAck {
         item_id: Uuid,
         digest: [u8; 32],
+    },
+    ReplicaDeclined {
+        item_id: Uuid,
+        digest: [u8; 32],
+        reason: crate::ReplicaDeclineReason,
     },
     /// Live or catch-up clipboard item push (metadata + inline representations; blobs pulled lazily).
     PushPaste(PasteRecord),
