@@ -85,7 +85,14 @@ fn compositor_detection_covers_all_compositors_priority_and_weird_env_values() {
     }
 
     // GNOME Mutter variants (including Ubuntu & Pop!_OS sessions)
-    for desktop in ["GNOME", "ubuntu:GNOME", "pop:GNOME", "mutter", "ubuntu", "ubuntu-wayland"] {
+    for desktop in [
+        "GNOME",
+        "ubuntu:GNOME",
+        "pop:GNOME",
+        "mutter",
+        "ubuntu",
+        "ubuntu-wayland",
+    ] {
         assert_eq!(
             detect_wayland_compositor_from_env(Some(desktop), None, None, None, None, None),
             WaylandCompositor::GnomeMutter,
@@ -139,7 +146,10 @@ fn capability_matrix_is_exhaustive_and_never_overpromises() {
             assert_eq!(caps.wayland_compositor, None);
             assert!(caps.supports_cursor_positioning);
             assert!(!caps.supports_layer_shell);
-            assert_eq!(caps.anchor_strategy, LinuxOverlayAnchorStrategy::CursorPoint);
+            assert_eq!(
+                caps.anchor_strategy,
+                LinuxOverlayAnchorStrategy::CursorPoint
+            );
             assert_eq!(caps.auto_paste.can_auto_paste, has_xdotool);
             if has_xdotool {
                 assert_eq!(caps.auto_paste.backend, LinuxAutoPasteBackend::Xdotool);
@@ -161,59 +171,33 @@ fn capability_matrix_is_exhaustive_and_never_overpromises() {
         }
     }
 
-    // Full Wayland matrix across all 5 compositor variants x tool presence combinations
+    // All Wayland overlays use the compositor's centered fallback.
     let compositors = [
         (
             Some(WaylandCompositor::Wlroots {
                 name: "Hyprland".into(),
             }),
             true,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false, // wtype works
         ),
         (
             Some(WaylandCompositor::Wlroots {
                 name: "Sway".into(),
             }),
             true,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false,
         ),
-        (
-            Some(WaylandCompositor::KdeKWin),
-            false,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false, // KWin blocks wtype
-        ),
-        (
-            Some(WaylandCompositor::GnomeMutter),
-            false,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false, // Mutter blocks wtype and layer-shell
-        ),
-        (
-            Some(WaylandCompositor::Cosmic),
-            false,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false, // COSMIC copy-only
-        ),
+        (Some(WaylandCompositor::KdeKWin), false),
+        (Some(WaylandCompositor::GnomeMutter), false),
+        (Some(WaylandCompositor::Cosmic), false),
         (
             Some(WaylandCompositor::Unknown {
                 hint: Some("weston".into()),
             }),
             false,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false,
         ),
-        (
-            None,
-            false,
-            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
-            false,
-        ),
+        (None, false),
     ];
 
-    for (comp, expect_layer_shell, expect_strategy, wtype_supported) in compositors {
+    for (comp, wtype_supported) in compositors {
         for has_xdotool in [false, true] {
             for has_wtype in [false, true] {
                 let caps = resolve_overlay_capabilities_with(
@@ -224,8 +208,11 @@ fn capability_matrix_is_exhaustive_and_never_overpromises() {
                 );
                 assert_eq!(caps.display_backend, DisplayBackend::Wayland);
                 assert!(!caps.supports_cursor_positioning);
-                assert_eq!(caps.supports_layer_shell, expect_layer_shell);
-                assert_eq!(caps.anchor_strategy, expect_strategy);
+                assert!(!caps.supports_layer_shell);
+                assert_eq!(
+                    caps.anchor_strategy,
+                    LinuxOverlayAnchorStrategy::CompositorCenteredFallback
+                );
                 assert!(caps.fallback_note.is_some());
 
                 let expect_auto_paste = wtype_supported && has_wtype;
@@ -248,7 +235,11 @@ fn capability_matrix_is_exhaustive_and_never_overpromises() {
 fn wm_class_torture_cases_handle_flatpak_unicode_and_malformed_bytes() {
     assert_eq!(
         parse_wm_class_property(b"code\0Code\0"),
-        (Some("code".into()), Some("Code".into()), Some("VS Code".into()))
+        (
+            Some("code".into()),
+            Some("Code".into()),
+            Some("VS Code".into())
+        )
     );
     assert_eq!(
         parse_wm_class_property(b"org.gnome.Nautilus\0org.gnome.Nautilus\0"),
@@ -278,7 +269,11 @@ fn wm_class_torture_cases_handle_flatpak_unicode_and_malformed_bytes() {
     // Extra NUL segments beyond instance + class are ignored safely
     assert_eq!(
         parse_wm_class_property(b"kitty\0kitty\0extra\0ignored\0"),
-        (Some("kitty".into()), Some("kitty".into()), Some("Kitty".into()))
+        (
+            Some("kitty".into()),
+            Some("kitty".into()),
+            Some("Kitty".into())
+        )
     );
     // Non-UTF-8 raw bytes never panic
     let (inst, cls, friendly) = parse_wm_class_property(b"\x80\xff\0\xfe\x80\0");
@@ -304,11 +299,23 @@ fn path_probing_rejects_traversal_directories_and_missing_entries() {
     }
 
     let path_env: OsString = std::env::join_paths([sub.as_path()]).expect("join_paths");
-    assert!(command_exists_in_path("xdotool", Some(path_env.as_os_str())));
+    assert!(command_exists_in_path(
+        "xdotool",
+        Some(path_env.as_os_str())
+    ));
     assert!(!command_exists_in_path("wtype", Some(path_env.as_os_str())));
-    assert!(!command_exists_in_path("../xdotool", Some(path_env.as_os_str())));
-    assert!(!command_exists_in_path("sub\\xdotool", Some(path_env.as_os_str())));
-    assert!(!command_exists_in_path("missing-tool", Some(path_env.as_os_str())));
+    assert!(!command_exists_in_path(
+        "../xdotool",
+        Some(path_env.as_os_str())
+    ));
+    assert!(!command_exists_in_path(
+        "sub\\xdotool",
+        Some(path_env.as_os_str())
+    ));
+    assert!(!command_exists_in_path(
+        "missing-tool",
+        Some(path_env.as_os_str())
+    ));
     assert!(!command_exists_in_path("xdotool", Some(OsStr::new(""))));
     assert!(!command_exists_in_path("xdotool", None));
 }
