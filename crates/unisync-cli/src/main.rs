@@ -1368,7 +1368,7 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
         }
         TeamCmd::Save { item, dest, json } => {
             let dest = std::path::absolute(dest).map_err(|e| {
-                eout!("Error: {e}");
+                eprintln!("Error: {e}");
                 1
             })?;
             let data = execute_ipc_or_offline(
