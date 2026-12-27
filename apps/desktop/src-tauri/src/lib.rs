@@ -6857,18 +6857,20 @@ fn visible_auxiliary_window_labels(app: &AppHandle) -> Vec<&'static str> {
 fn emit_or_defer_changed_on_main(app: &AppHandle, state: &Arc<AppState>) {
     let main_inactive = is_main_window_inactive(app);
     let visible_aux = visible_auxiliary_window_labels(app);
-    let labels = match event_pump::changed_emission_plan(main_inactive, &visible_aux) {
-        event_pump::ChangedEmissionPlan::EmitGlobal => {
-            let _ = app.emit_to(overlay_windows::MAIN_WINDOW_LABEL, "unisync://changed", ());
-            visible_aux
-        }
-        event_pump::ChangedEmissionPlan::DeferMainAndEmitVisibleOverlays(labels) => labels,
-    };
     state
         .pending_ui_refresh
         .store(main_inactive, Ordering::Release);
-    for label in labels {
-        let _ = app.emit_to(label, "unisync://changed", ());
+    // Existing frontend listeners use EventTarget::Any, so one emission reaches every
+    // subscriber. Keep the event contract and avoid repeating it for each visible window.
+    match event_pump::changed_emission_plan(main_inactive, &visible_aux) {
+        event_pump::ChangedEmissionPlan::EmitGlobal => {
+            let _ = app.emit("unisync://changed", ());
+        }
+        event_pump::ChangedEmissionPlan::DeferMainAndEmitVisibleOverlays(labels) => {
+            if !labels.is_empty() {
+                let _ = app.emit("unisync://changed", ());
+            }
+        }
     }
 }
 

@@ -1394,7 +1394,9 @@ pub fn show_ambient_hud(
 
     let event = state.clone();
     present_overlay(app, runtime, win, move |app| {
-        let _ = app.emit(EVENT_AMBIENT_HUD, event);
+        if let Some(hud) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+            dispatch_window_event(&hud, EVENT_AMBIENT_HUD, &event);
+        }
     })
 }
 
@@ -1413,8 +1415,8 @@ pub fn update_ambient_hud(
     if state.has_visible_content() {
         show_ambient_hud(app, runtime, state)
     } else {
-        if app.get_webview_window(AMBIENT_HUD_LABEL).is_some() {
-            let _ = app.emit(EVENT_AMBIENT_HUD, state);
+        if let Some(hud) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+            dispatch_window_event(&hud, EVENT_AMBIENT_HUD, state);
         }
         hide_ambient_hud(app, runtime);
         Ok(())
@@ -1877,15 +1879,30 @@ where
 
 /// Emits `"unisync://paste-stack-changed"` with the latest frontend-exact [`PasteStackStateDto`].
 pub fn emit_paste_stack_changed(app: &AppHandle, state_dto: &PasteStackStateDto) {
-    let _ = app.emit_to(MAIN_WINDOW_LABEL, EVENT_PASTE_STACK_CHANGED, state_dto);
-    for label in [QUICK_OVERLAY_LABEL, AMBIENT_HUD_LABEL] {
-        if app
-            .get_webview_window(label)
-            .is_some_and(|window| window.is_visible().unwrap_or(false))
-        {
-            let _ = app.emit_to(label, EVENT_PASTE_STACK_CHANGED, state_dto);
+    for label in [MAIN_WINDOW_LABEL, QUICK_OVERLAY_LABEL, AMBIENT_HUD_LABEL] {
+        if let Some(window) = app.get_webview_window(label) {
+            if label == MAIN_WINDOW_LABEL || window.is_visible().unwrap_or(false) {
+                dispatch_window_event(&window, EVENT_PASTE_STACK_CHANGED, state_dto);
+            }
         }
     }
+}
+
+/// Deliver through the window's existing DOM listener. Tauri's app event API delivers targeted
+/// events to listeners registered with `EventTarget::Any` in other webviews too.
+fn dispatch_window_event(window: &WebviewWindow, event: &str, payload: &impl Serialize) {
+    let Ok(event) = serde_json::to_string(event) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_string(payload) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let _ = window.eval(format!(
+        "window.dispatchEvent(new CustomEvent({event}, {{ detail: JSON.parse({payload}) }}));"
+    ));
 }
 
 /// Enqueues a [`PasteRecord`] into `runtime`'s Paste Stack and returns the updated [`PasteStackStateDto`].
