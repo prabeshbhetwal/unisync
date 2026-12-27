@@ -1685,9 +1685,7 @@ fn read_clipboard_snapshot(
         } else if fmt == fmts.can_include_history {
             win_can_include = read_dword_format(fmts.can_include_history).or(Some(0));
         } else if fmt == fmts.can_upload_cloud {
-            if read_dword_format(fmt).unwrap_or(0) == 0 {
-                advertised.push("CanUploadToCloudClipboard".to_string());
-            }
+            record_cloud_clipboard_policy(&mut advertised, read_dword_format(fmt));
         } else if let Some(name) = get_format_name(fmt) {
             advertised.push(name);
         }
@@ -1947,6 +1945,12 @@ fn read_raw_format(fmt: u32) -> Option<Vec<u8>> {
     match read_raw_format_outcome(fmt) {
         RawReadOutcome::Bytes(b) => Some(b),
         _ => None,
+    }
+}
+
+fn record_cloud_clipboard_policy(advertised: &mut Vec<String>, may_upload: Option<u32>) {
+    if may_upload.unwrap_or(0) == 0 {
+        advertised.push("CanUploadToCloudClipboard".into());
     }
 }
 
@@ -2381,10 +2385,15 @@ fn write_to_open_clipboard(
         }
     }
 
-    lock_unpoisoned(&state.revision_tracker)
-        .mark_self_write(unsafe { GetClipboardSequenceNumber() });
-    if is_passive_remote {
-        lock_unpoisoned(&state.remote_revision).note_remote_applied(record.updated_hlc);
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    lock_unpoisoned(&state.revision_tracker).mark_self_write(sequence);
+    {
+        let mut revision = lock_unpoisoned(&state.remote_revision);
+        if is_passive_remote {
+            revision.note_remote_applied(record.updated_hlc, sequence);
+        } else {
+            revision.note_explicit_write();
+        }
     }
     if !delayed {
         state.engine.note_clipboard_materialized(record, plain_text_only);
@@ -2548,6 +2557,22 @@ mod tests {
     use crate::media::parse_dib_to_bmp;
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
     use std::io::Cursor;
+
+    #[test]
+    fn windows_cloud_clipboard_denial_keeps_copies_local() {
+        let policy = PrivacyPolicyConfig::default_enabled();
+        for (value, local_only) in [(Some(0), true), (None, true), (Some(1), false)] {
+            let mut probe = ClipboardProbe {
+                platform: Some(PlatformKind::Windows),
+                ..Default::default()
+            };
+            record_cloud_clipboard_policy(&mut probe.advertised_formats, value);
+            assert_eq!(
+                matches!(evaluate_capture_policy(&probe, &policy), CaptureDecision::CaptureLocalOnly),
+                local_only,
+            );
+        }
+    }
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::tempdir;
     use unisync_core::EngineConfig;

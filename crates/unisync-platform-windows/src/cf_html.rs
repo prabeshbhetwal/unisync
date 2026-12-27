@@ -66,9 +66,9 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
                                 std::str::from_utf8(&raw[html_start..s]),
                                 std::str::from_utf8(&raw[e..html_end]),
                             ) {
-                                let before = strip_start_comment(before);
+                                let before = retain_clipboard_context(strip_start_comment(before));
                                 let after = strip_end_comment(after).trim_end_matches('\0');
-                                if !trivial_context(before, after) {
+                                if !trivial_context(&before, after) {
                                     return Some(format!(
                                         "{before}{START_FRAGMENT}{cleaned}{END_FRAGMENT}{after}"
                                     ));
@@ -84,9 +84,9 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
     if let (Some(s), Some(e)) = (start_html, end_html) {
         if s < e && e <= raw.len() {
             if let Ok(html) = std::str::from_utf8(&raw[s..e]) {
-                let cleaned = html.trim_end_matches('\0');
+                    let cleaned = html.trim_end_matches('\0');
                 if !cleaned.is_empty() {
-                    return Some(cleaned.to_string());
+                        return Some(retain_clipboard_context(cleaned).into_owned());
                 }
             }
         }
@@ -112,7 +112,7 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
     if saw_cf_header {
         let markup_start = text.find('<')?;
         let candidate = text[markup_start..].trim();
-        return (!candidate.is_empty()).then(|| candidate.to_string());
+        return (!candidate.is_empty()).then(|| retain_clipboard_context(candidate).into_owned());
     }
 
     let trimmed = text.trim();
@@ -144,9 +144,57 @@ fn strip_end_comment(after: &str) -> &str {
 }
 
 fn trivial_context(before: &str, after: &str) -> bool {
-    (before.trim().is_empty() && after.trim().is_empty())
-        || (before.trim().eq_ignore_ascii_case("<html><body>")
-            && after.trim().eq_ignore_ascii_case("</body></html>"))
+    let before = before.split_whitespace().collect::<String>();
+    let after = after.split_whitespace().collect::<String>();
+    (before.is_empty() && after.is_empty())
+        || (before.eq_ignore_ascii_case("<html><body>")
+            && after.eq_ignore_ascii_case("</body></html>"))
+}
+
+fn find_opening_tag(lowercase_html: &str, prefix: &str) -> Option<usize> {
+    lowercase_html.match_indices(prefix).find_map(|(start, _)| {
+        lowercase_html
+            .as_bytes()
+            .get(start + prefix.len())
+            .filter(|byte| **byte == b'>' || byte.is_ascii_whitespace())
+            .map(|_| start)
+    })
+}
+
+fn retain_clipboard_context(html: &str) -> std::borrow::Cow<'_, str> {
+    let lower = html.to_ascii_lowercase();
+    let Some(head_start) = find_opening_tag(&lower, "<head") else {
+        return html.into();
+    };
+    let Some(head_end) = lower[head_start..].find("</head>").map(|end| head_start + end) else {
+        return html[..head_start].into();
+    };
+    let mut context = html[..head_start].to_owned();
+    let mut remaining = head_start;
+    let mut has_style = false;
+    while let Some(style_start) = find_opening_tag(&lower[remaining..head_end], "<style")
+        .map(|start| remaining + start)
+    {
+        let Some(style_end) = lower[style_start..head_end]
+            .find("</style>")
+            .map(|end| style_start + end + "</style>".len())
+        else {
+            break;
+        };
+        if !lower[style_start..style_end].contains("file:") {
+            if !has_style {
+                context.push_str("<head>");
+                has_style = true;
+            }
+            context.push_str(&html[style_start..style_end]);
+        }
+        remaining = style_end;
+    }
+    if has_style {
+        context.push_str("</head>");
+    }
+    context.push_str(&html[head_end + "</head>".len()..]);
+    context.into()
 }
 
 fn html_parts(html: &str) -> (&str, &str, &str) {
@@ -199,6 +247,24 @@ pub fn build_cf_html(fragment: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cf_html_discards_empty_wrappers_and_private_head_metadata() {
+        let basic = build_cf_html("ordinary selection");
+        assert_eq!(parse_cf_html(&basic).as_deref(), Some("ordinary selection"));
+
+        let source = concat!(
+            "<html>\r\n<head><link href=\"file:///C:/Users/example/private.css\">",
+            "<style>@import url(file:///C:/Users/example/private.css);</style>",
+            "<style>td{color:red}</style></head>\r\n<body>",
+            "<!--StartFragment--><td>selection</td><!--EndFragment-->",
+            "</body>\r\n</html>",
+        );
+        let fragment = parse_cf_html(&build_cf_html(source)).unwrap();
+        assert!(fragment.contains("<style>td{color:red}</style>"));
+        assert!(!fragment.contains("file:"));
+        assert!(!fragment.contains("<link"));
+    }
 
     #[test]
     fn cf_html_preserves_table_context_and_selected_utf8_fragment() {
@@ -279,7 +345,7 @@ mod tests {
         let restored = parse_cf_html(&cf).expect("HTML with original document context");
         assert_eq!(
             restored.replace(START_FRAGMENT, "").replace(END_FRAGMENT, ""),
-            full_doc
+            "<html><body class=\"doc\"><p>From macOS</p></body></html>"
         );
     }
 }
