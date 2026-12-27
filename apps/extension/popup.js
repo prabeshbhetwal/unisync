@@ -406,9 +406,11 @@ async function refreshDesktopClips(force = false) {
       "desktop-notice",
       res?.listFailed
         ? "Couldn't load desktop clips. Open UniSync Desktop to see them."
-        : res?.truncated
-          ? "Some desktop clips are too large to list here. Showing the newest few."
-          : "",
+        : res?.omitted
+          ? `${res.omitted} more ${res.omitted === 1 ? "item is" : "items are"} in UniSync Desktop.`
+          : res?.truncated
+            ? "More items are in UniSync Desktop. Showing the newest here."
+            : "",
     );
     if (Array.isArray(res?.items)) {
       desktopItems = res.items;

@@ -1658,3 +1658,20 @@ test("an unreadable vault row survives later writes", async () => {
   });
   assert.ok(rows.some((row) => row.id === "broken"), "row must not be deleted");
 });
+
+test("a shortened desktop list reports how many items were left out", async () => {
+  let extra = { truncated: true, omitted: 7 };
+  const harness = createBackgroundHarness({
+    nativeHandler(_host, msg) {
+      if (msg.op === "ping") return { ok: true, data: { desktop_active: true } };
+      return { ok: true, data: [{ id: "u", type: "Url", preview: "https://example.com/" }], ...extra };
+    },
+  });
+  const short = await harness.invoke({ type: "NATIVE_LIST" });
+  assert.deepEqual([short.truncated, short.omitted, short.items.length], [true, 7, 1]);
+
+  // Older hosts send neither field.
+  extra = {};
+  const full = await harness.invoke({ type: "NATIVE_LIST" });
+  assert.deepEqual([full.truncated, full.omitted], [false, 0]);
+});

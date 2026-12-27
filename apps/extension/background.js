@@ -1567,7 +1567,16 @@ async function dispatchAsync(msg) {
       const normalized = reply.data
         .map((entry) => normalizeWireClipItem(entry, true))
         .filter(Boolean);
-      return { ok: true, items: normalized, desktopActive: true, truncated, payload };
+      // Newer hosts say when they left older items out to fit the browser's limit.
+      const omitted = Number.isSafeInteger(reply.omitted) && reply.omitted > 0 ? reply.omitted : 0;
+      return {
+        ok: true,
+        items: normalized,
+        desktopActive: true,
+        truncated: truncated || reply.truncated === true,
+        omitted,
+        payload,
+      };
     }
     return {
       ok: true,
