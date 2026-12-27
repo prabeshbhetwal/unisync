@@ -42,3 +42,15 @@ apps/ios/**/xcuserdata/
 *.db-wal
 *.db-shm
 .unisync-test/
+
+# Secrets and signing material: never commit these
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem
+*.p8
+*.p12
+*.key
+google-services.json
+*.mobileprovision
