@@ -2,13 +2,14 @@ mod android_migration;
 
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tracing::info;
 use unisync_cli::{
     acquire_and_cleanup_stale_owner_endpoint, dispatch_ipc_local, has_owner_endpoint,
-    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact, DaemonEventMonitor,
+    load_owner_endpoint, run_native_host_stdio, serve_owner_ipc, transact,
+    transact_without_overwrite, DaemonEventMonitor,
     IpcRequest,
 };
 use unisync_core::{
@@ -19,15 +20,34 @@ use unisync_core::{
 };
 use unisync_protocol::{OtpChannel, PlatformKind, SpaceId};
 
+/// `println!` that ends the command quietly when the reader goes away (`history | head`).
+macro_rules! out {
+    ($($arg:tt)*) => {
+        if let Err(err) = writeln!(io::stdout(), $($arg)*) {
+            stdout_failed(&err);
+        }
+    };
+}
+
+/// A closed pipe is a normal end; any other output error (such as a full disk) is a failure.
+fn stdout_failed(err: &io::Error) -> ! {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("Error: could not write the output: {err}");
+    std::process::exit(1);
+}
+
 #[derive(Parser)]
 #[command(
     name = "unisync",
     version,
-    about = "UniSync — Free, open-source E2EE universal clipboard CLI & headless daemon"
+    about = "UniSync — Free, open-source E2EE universal clipboard CLI & headless daemon",
+    after_help = "Exit status: 0 success, 1 the command failed, 2 wrong usage, 3 UniSync is not running or cannot be reached."
 )]
 struct Cli {
     /// Override UniSync data directory (defaults to platform user data dir)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "UNISYNC_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -54,7 +74,7 @@ enum Commands {
         #[arg(long, env = "UNISYNC_RELAY_URL")]
         relay_url: Option<String>,
         /// Optional Bearer token for the Tier 4 offline relay
-        #[arg(long, env = "UNISYNC_RELAY_TOKEN")]
+        #[arg(long, env = "UNISYNC_RELAY_TOKEN", hide_env_values = true)]
         relay_token: Option<String>,
     },
     /// Print daemon status, device ID, circle epoch, and active peers
@@ -79,6 +99,8 @@ enum Commands {
         query: String,
         #[arg(short, long, default_value_t = 20)]
         limit: u32,
+        #[arg(long)]
+        json: bool,
     },
     /// Copy text, stdin, or file(s) into UniSync and broadcast to all circle peers
     Copy {
@@ -96,7 +118,13 @@ enum Commands {
         json: bool,
     },
     /// Lazily pull a remote file blob in 1 MiB verified BLAKE3 chunks and save to disk
-    Pull { item_id: String, out_path: PathBuf },
+    Pull {
+        item_id: String,
+        out_path: PathBuf,
+        /// Replace an existing file
+        #[arg(long)]
+        force: bool,
+    },
     /// Delete an item across all circle devices (or locally only with --local-only)
     Delete {
         item_id: String,
@@ -110,7 +138,13 @@ enum Commands {
         unpin: bool,
     },
     /// Set tags on an item (synced across circle)
-    Tag { item_id: String, tags: Vec<String> },
+    Tag {
+        item_id: String,
+        tags: Vec<String>,
+        /// Remove every tag from the item
+        #[arg(long, conflicts_with = "tags")]
+        clear: bool,
+    },
     /// Manage Signed Device Circle pairing and revocation
     Pair {
         #[command(subcommand)]
@@ -343,25 +377,45 @@ enum UpdateCmd {
 
 #[derive(Subcommand)]
 enum PairCmd {
-    /// Display a 6-digit SPAKE2 PIN to let a new device join this circle
+    /// Display a 6-digit PIN for a new device; let it in with `pair approve`
     ShowPin {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
-    /// Display a `unisync://pair/v1/...` QR pairing URI
+    /// Display a `unisync://pair/v1/...` QR pairing URI; let the device in with `pair approve`
     ShowQr {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
     /// Join an existing circle using `host:port` OR an `iroh` NodeId and a 6-digit SPAKE2 PIN
-    Pin { addr: String, pin: String },
+    Pin {
+        addr: String,
+        pin: String,
+        /// Leave the current circle even though it has other devices
+        #[arg(long)]
+        replace_circle: bool,
+    },
     /// Join an existing circle using a `unisync://pair/v1/...` QR URI
-    Qr { uri: String },
+    Qr {
+        uri: String,
+        /// Leave the current circle even though it has other devices
+        #[arg(long)]
+        replace_circle: bool,
+    },
+    /// Show the device waiting to join this circle, if any
+    Request,
+    /// Let the waiting device join (take the request ID from `pair request`)
+    Approve { request_id: uuid::Uuid },
+    /// Turn the waiting device away
+    Deny { request_id: uuid::Uuid },
     /// Revoke a device from the circle and rotate the circle secret key
     Revoke {
         device_id: String,
         #[arg(default_value = "revoked via cli")]
         reason: String,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -369,12 +423,17 @@ enum PairCmd {
 enum BackupCmd {
     Export {
         path: PathBuf,
-        /// Optional passphrase (omit to prompt interactively without exposing it in process args)
+        /// Passphrase, or `-` to read it from stdin. Omit to use $UNISYNC_BACKUP_PASSPHRASE
+        /// or be prompted; a value given here is visible in the process list.
         passphrase: Option<String>,
+        /// Replace an existing file
+        #[arg(long)]
+        force: bool,
     },
     Import {
         path: PathBuf,
-        /// Optional passphrase (omit to prompt interactively without exposing it in process args)
+        /// Passphrase, or `-` to read it from stdin. Omit to use $UNISYNC_BACKUP_PASSPHRASE
+        /// or be prompted; a value given here is visible in the process list.
         passphrase: Option<String>,
     },
 }
@@ -388,7 +447,10 @@ fn default_data_dir() -> PathBuf {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = cli
+        .data_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(default_data_dir);
 
     match cli.command {
         Commands::Daemon {
@@ -515,19 +577,15 @@ async fn run_daemon(
     relay_url: Option<String>,
     relay_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("unisync=info,warn")
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "unisync=info,warn".into());
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     std::fs::create_dir_all(&data_dir)?;
     // Acquire exclusive `instance.lock` BEFORE clearing any stale cli-endpoint.json from a prior
     // abrupt daemon crash so concurrent startups can never unlink a live owner's endpoint.
     let _data_owner = acquire_and_cleanup_stale_owner_endpoint(&data_dir, "daemon")?;
-    let device_name = name.unwrap_or_else(|| {
-        std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "UniSync Headless".to_string())
-    });
+    let device_name = name.unwrap_or_else(|| unnamed_device_name(&data_dir));
     let platform = if cfg!(target_os = "macos") {
         PlatformKind::MacOs
     } else if cfg!(windows) {
@@ -565,6 +623,56 @@ async fn run_daemon(
     Ok(())
 }
 
+/// The name to start an engine with when none was asked for. An empty name keeps the one
+/// an existing profile already has; a new profile takes the host name.
+fn unnamed_device_name(data_dir: &Path) -> String {
+    if data_dir.join("unisync.db").is_file() {
+        return String::new();
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "UniSync Headless".to_string())
+}
+
+/// Removes terminal control sequences from text that came from a clipboard or another
+/// person. `multiline` keeps line breaks and tabs; otherwise they become spaces.
+fn terminal_safe(text: &str, multiline: bool) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' if multiline => Some(c),
+            '\r' | '\n' | '\t' => Some(' '),
+            // Direction overrides can make a line read differently from what it says.
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+fn print_history(data: &serde_json::Value) -> bool {
+    let Some(items) = data.as_array() else {
+        return false;
+    };
+    for item in items {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+        let pin = if item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            "*"
+        } else {
+            " "
+        };
+        let preview: String = terminal_safe(
+            item.get("preview").and_then(|v| v.as_str()).unwrap_or(""),
+            false,
+        )
+        .chars()
+        .take(80)
+        .collect();
+        out!("{pin} {id} [{kind}] {preview}");
+    }
+    true
+}
+
 fn resolve_client_path(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         return path;
@@ -576,7 +684,22 @@ fn resolve_client_path(path: PathBuf) -> PathBuf {
 }
 
 fn resolve_passphrase(provided: Option<String>, confirm: bool) -> Result<String, i32> {
-    if let Some(p) = provided {
+    match provided.as_deref() {
+        Some("-") => {
+            let mut line = zeroize::Zeroizing::new(String::new());
+            io::stdin().lock().read_line(&mut line).map_err(|e| {
+                eprintln!("Failed to read passphrase from stdin: {e}");
+                1
+            })?;
+            return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+        }
+        Some(p) => return Ok(p.to_string()),
+        None => {}
+    }
+    if let Some(p) = std::env::var("UNISYNC_BACKUP_PASSPHRASE")
+        .ok()
+        .filter(|p| !p.is_empty())
+    {
         return Ok(p);
     }
     let pw = zeroize::Zeroizing::new(rpassword::prompt_password("Backup passphrase: ").map_err(
@@ -623,13 +746,17 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
                 limit,
             }
         }
-        Commands::Search { query, limit } => IpcRequest::History {
-            query: Some(query),
-            smart_lens: None,
-            space: None,
-            pinned_only: false,
-            limit,
-        },
+        Commands::Search { query, limit, json } => {
+            // Piped output stays JSON, as scripts expect; a terminal gets the history layout.
+            format_history_text = !json && io::stdout().is_terminal();
+            IpcRequest::History {
+                query: Some(query),
+                smart_lens: None,
+                space: None,
+                pinned_only: false,
+                limit,
+            }
+        }
         Commands::Copy { text, file } => {
             if !file.is_empty() {
                 IpcRequest::CopyFiles {
@@ -639,6 +766,11 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
                 let body = match text {
                     Some(t) => t,
                     None => {
+                        if io::stdin().is_terminal() {
+                            eprintln!(
+                                "Type the text to copy, then press Ctrl-D (Ctrl-Z and Enter on Windows)."
+                            );
+                        }
                         let mut buf = String::new();
                         if let Err(err) = io::stdin().read_to_string(&mut buf) {
                             eprintln!("Failed reading UTF-8 from stdin: {err}");
@@ -659,9 +791,14 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             plain_paste_only = !json;
             IpcRequest::GetPaste { id }
         }
-        Commands::Pull { item_id, out_path } => IpcRequest::PullBlob {
+        Commands::Pull {
+            item_id,
+            out_path,
+            force,
+        } => IpcRequest::PullBlob {
             item_id,
             out_path: resolve_client_path(out_path),
+            force,
         },
         Commands::Delete {
             item_id,
@@ -674,18 +811,75 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             item_id,
             pinned: !unpin,
         },
-        Commands::Tag { item_id, tags } => IpcRequest::Tag { item_id, tags },
+        Commands::Tag {
+            item_id,
+            tags,
+            clear,
+        } => {
+            if tags.is_empty() && !clear {
+                eprintln!("Name at least one tag, or pass --clear to remove all tags.");
+                return Err(2);
+            }
+            IpcRequest::Tag { item_id, tags }
+        }
         Commands::Pair { action } => match action {
             PairCmd::ShowPin { ttl } => IpcRequest::PairShowPin { ttl },
             PairCmd::ShowQr { ttl } => IpcRequest::PairShowQr { ttl },
-            PairCmd::Pin { addr, pin } => IpcRequest::PairWithPin { addr, pin },
-            PairCmd::Qr { uri } => IpcRequest::PairWithQr { uri },
-            PairCmd::Revoke { device_id, reason } => IpcRequest::Revoke { device_id, reason },
+            PairCmd::Pin {
+                addr,
+                pin,
+                replace_circle,
+            } => IpcRequest::PairWithPin {
+                addr,
+                pin,
+                replace_circle,
+            },
+            PairCmd::Qr {
+                uri,
+                replace_circle,
+            } => IpcRequest::PairWithQr {
+                uri,
+                replace_circle,
+            },
+            PairCmd::Request => IpcRequest::PairRequest,
+            PairCmd::Approve { request_id } => IpcRequest::PairRespond {
+                request_id,
+                approve: true,
+            },
+            PairCmd::Deny { request_id } => IpcRequest::PairRespond {
+                request_id,
+                approve: false,
+            },
+            PairCmd::Revoke {
+                device_id,
+                reason,
+                yes,
+            } => {
+                // Scripts keep working: only an interactive terminal is asked.
+                if !yes && io::stdin().is_terminal() {
+                    eprint!(
+                        "Revoke device {} from the circle? Type yes to continue: ",
+                        terminal_safe(&device_id, false)
+                    );
+                    let mut answer = String::new();
+                    let read = io::stdin().lock().read_line(&mut answer);
+                    if read.is_err() || !answer.trim().eq_ignore_ascii_case("yes") {
+                        eprintln!("Nothing was revoked.");
+                        return Err(1);
+                    }
+                }
+                IpcRequest::Revoke { device_id, reason }
+            }
         },
         Commands::Backup { action } => match action {
-            BackupCmd::Export { path, passphrase } => IpcRequest::ExportBackup {
+            BackupCmd::Export {
+                path,
+                passphrase,
+                force,
+            } => IpcRequest::ExportBackup {
                 path: resolve_client_path(path),
                 passphrase: resolve_passphrase(passphrase, true)?,
+                force,
             },
             BackupCmd::Import { path, passphrase } => IpcRequest::ImportBackup {
                 path: resolve_client_path(path),
@@ -741,10 +935,13 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         }
     };
 
-    let resp = transact(data_dir, req).await?;
+    let resp = transact_without_overwrite(data_dir, req).await?;
 
     if !resp.ok {
-        eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
+        eprintln!(
+            "Error: {}",
+            terminal_safe(resp.error.as_deref().unwrap_or("unknown"), false)
+        );
         return Err(1);
     }
 
@@ -759,49 +956,62 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             .get("elapsed_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        println!("Dispatched {action} ({elapsed_ms}ms)");
+        out!("Dispatched {action} ({elapsed_ms}ms)");
         return Ok(());
     }
 
     if plain_paste_only {
-        if let Some(text) = resp
-            .data
-            .get("text")
-            .and_then(|v| v.as_str())
-            .or_else(|| resp.data.get("preview").and_then(|v| v.as_str()))
-        {
-            print!("{text}");
-            return Ok(());
+        let text = paste_text(&resp.data).map_err(|message| {
+            eprintln!("Error: {message}");
+            1
+        })?;
+        // A pipe gets the exact text; a terminal never receives control sequences.
+        let written = if io::stdout().is_terminal() {
+            write!(io::stdout(), "{}", terminal_safe(text, true))
+        } else {
+            io::stdout().write_all(text.as_bytes())
+        };
+        if let Err(err) = written.and_then(|()| io::stdout().flush()) {
+            stdout_failed(&err);
         }
+        return Ok(());
     }
-    if format_history_text {
-        if let Some(items) = resp.data.as_array() {
-            for item in items {
-                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
-                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-                let pin = if item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    "*"
-                } else {
-                    " "
-                };
-                let preview: String = item
-                    .get("preview")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .replace(['\r', '\n'], " ")
-                    .chars()
-                    .take(80)
-                    .collect();
-                println!("{pin} {id} [{kind}] {preview}");
-            }
-            return Ok(());
-        }
+    if format_history_text && print_history(&resp.data) {
+        return Ok(());
     }
-    println!(
+    out!(
         "{}",
         serde_json::to_string_pretty(&resp.data).unwrap_or_default()
     );
     Ok(())
+}
+
+/// The complete text of an item, or why `paste` cannot print it.
+fn paste_text(data: &serde_json::Value) -> Result<&str, String> {
+    let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+    let kind = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let text = data.get("text").and_then(|v| v.as_str());
+    if matches!(kind, "Image" | "File") {
+        return Err(format!(
+            "this item is not text; save it with `unisync pull {id} <path>`"
+        ));
+    }
+    let cut_off = match data.get("truncated_formats").and_then(|v| v.as_array()) {
+        // The plain text is what gets printed; HTML only stands in when there is none.
+        Some(formats) => {
+            let partial = |format: &str| formats.iter().any(|v| v == format);
+            partial("text") || (text.is_none() && partial("html"))
+        }
+        // A running app that does not list the formats only says that something is cut off.
+        None => data.get("truncated").and_then(|v| v.as_bool()) == Some(true),
+    };
+    if cut_off {
+        return Err(format!(
+            "the full text is not available here; save it with `unisync pull {id} <path>`"
+        ));
+    }
+    text.or_else(|| data.get("html").and_then(|v| v.as_str()))
+        .ok_or_else(|| format!("item {id} has no text"))
 }
 
 async fn run_otp_command(data_dir: &Path, action: OtpCmd) -> Result<(), i32> {
@@ -865,33 +1075,37 @@ async fn run_otp_command(data_dir: &Path, action: OtpCmd) -> Result<(), i32> {
     if format_list_text {
         if let Some(items) = data.as_array() {
             if items.is_empty() {
-                println!("No active verification codes.");
+                out!("No active verification codes.");
                 return Ok(());
             }
             for item in items {
                 let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
                 let otp = &item["otp_info"];
-                let code = otp
-                    .get("code")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| item.get("preview").and_then(|v| v.as_str()).unwrap_or(""));
-                let svc = otp
-                    .get("service_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown");
+                let code = terminal_safe(
+                    otp.get("code").and_then(|v| v.as_str()).unwrap_or_else(|| {
+                        item.get("preview").and_then(|v| v.as_str()).unwrap_or("")
+                    }),
+                    false,
+                );
+                let svc = terminal_safe(
+                    otp.get("service_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown"),
+                    false,
+                );
                 let chan = otp.get("channel").and_then(|v| v.as_str()).unwrap_or("?");
                 let status = if otp.get("consumed_at_ms").and_then(|v| v.as_u64()).is_some() {
                     "used"
                 } else {
                     "active"
                 };
-                println!("{id}  {code:<10}  {svc:<16}  [{chan}]  ({status})");
+                out!("{id}  {code:<10}  {svc:<16}  [{chan}]  ({status})");
             }
             return Ok(());
         }
     }
 
-    println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+    out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
     Ok(())
 }
 
@@ -912,7 +1126,10 @@ async fn execute_ipc_or_offline(data_dir: &Path, req: IpcRequest) -> Result<serd
         match transact(data_dir, req.clone()).await {
             Ok(resp) if resp.ok => return Ok(resp.data),
             Ok(resp) => {
-                eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
+                eprintln!(
+                    "Error: {}",
+                    terminal_safe(resp.error.as_deref().unwrap_or("unknown"), false)
+                );
                 return Err(1);
             }
             Err(3) => {
@@ -956,9 +1173,10 @@ async fn execute_ipc_or_offline(data_dir: &Path, req: IpcRequest) -> Result<serd
     } else {
         PlatformKind::Linux
     };
+    // Reading or editing offline must not rename this device for the rest of the circle.
     let mut cfg = EngineConfig::default_for(
         data_dir.to_path_buf(),
-        "UniSync CLI".to_string(),
+        unnamed_device_name(data_dir),
         platform,
     );
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -977,7 +1195,10 @@ async fn execute_ipc_or_offline(data_dir: &Path, req: IpcRequest) -> Result<serd
     if resp.ok {
         Ok(resp.data)
     } else {
-        eprintln!("Error: {}", resp.error.unwrap_or_else(|| "unknown".into()));
+        eprintln!(
+                    "Error: {}",
+                    terminal_safe(resp.error.as_deref().unwrap_or("unknown"), false)
+                );
         Err(1)
     }
 }
@@ -989,13 +1210,16 @@ async fn run_space_command(data_dir: &Path, action: SpaceCmd) -> Result<(), i32>
             if !json {
                 if let Some(rules) = data.as_array() {
                     if rules.is_empty() {
-                        println!("No Space auto-routing rules configured.");
+                        out!("No Space auto-routing rules configured.");
                         return Ok(());
                     }
                     for rule in rules {
                         let id = rule.get("rule_id").and_then(|v| v.as_str()).unwrap_or("-");
                         let kind = rule.get("match_kind").and_then(|v| v.as_str()).unwrap_or("?");
-                        let pattern = rule.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                        let pattern = terminal_safe(
+                            rule.get("pattern").and_then(|v| v.as_str()).unwrap_or(""),
+                            false,
+                        );
                         let target = rule
                             .get("target_space")
                             .and_then(|v| v.as_str())
@@ -1007,14 +1231,14 @@ async fn run_space_command(data_dir: &Path, action: SpaceCmd) -> Result<(), i32>
                         } else {
                             "disabled"
                         };
-                        println!(
+                        out!(
                             "[{priority:>3}] {id:<20} {kind}:{pattern} -> {target} ({state})"
                         );
                     }
                     return Ok(());
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(())
         }
         SpaceCmd::Set {
@@ -1036,13 +1260,13 @@ async fn run_space_command(data_dir: &Path, action: SpaceCmd) -> Result<(), i32>
             )
             .await?;
             if !json {
-                println!(
+                out!(
                     "Assigned item {parsed_id} to {} Space.",
                     target_space.as_str()
                 );
                 return Ok(());
             }
-            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(())
         }
     }
@@ -1061,12 +1285,18 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
             if !json {
                 if let Some(circles) = data.as_array() {
                     if circles.is_empty() {
-                        println!("No LAN Team Circles found.");
+                        out!("No LAN Team Circles found.");
                         return Ok(());
                     }
                     for circle in circles {
-                        let mono = circle.get("monogram").and_then(|v| v.as_str()).unwrap_or("TM");
-                        let name = circle.get("name").and_then(|v| v.as_str()).unwrap_or("Unnamed");
+                        let mono = terminal_safe(
+                            circle.get("monogram").and_then(|v| v.as_str()).unwrap_or("TM"),
+                            false,
+                        );
+                        let name = terminal_safe(
+                            circle.get("name").and_then(|v| v.as_str()).unwrap_or("Unnamed"),
+                            false,
+                        );
                         let id = circle
                             .get("team_circle_id")
                             .and_then(|v| v.as_str())
@@ -1084,14 +1314,14 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
                         let epoch = circle.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-                        println!(
+                        out!(
                             "[{mono}] {name} ({id})  role={role}  status={status}  devices={devices}  epoch={epoch}"
                         );
                     }
                     return Ok(());
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(())
         }
         TeamCmd::Inbox {
@@ -1112,7 +1342,7 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
             if !json {
                 if let Some(items) = data.as_array() {
                     if items.is_empty() {
-                        println!("Team Inbox is empty.");
+                        out!("Team Inbox is empty.");
                         return Ok(());
                     }
                     for item in items {
@@ -1121,14 +1351,18 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("-");
                         let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-                        let sender = item
-                            .get("sender_user_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Unknown");
-                        let device = item
-                            .get("sender_device_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let sender = terminal_safe(
+                            item.get("sender_user_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Unknown"),
+                            false,
+                        );
+                        let device = terminal_safe(
+                            item.get("sender_device_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            false,
+                        );
                         let unread = if item.get("is_read").and_then(|v| v.as_bool()).unwrap_or(false)
                         {
                             " "
@@ -1144,22 +1378,23 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
                         } else {
                             ""
                         };
-                        let preview: String = item
-                            .get("title_preview")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .replace(['\r', '\n'], " ")
-                            .chars()
-                            .take(72)
-                            .collect();
-                        println!(
+                        let preview: String = terminal_safe(
+                            item.get("title_preview")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            false,
+                        )
+                        .chars()
+                        .take(72)
+                        .collect();
+                        out!(
                             "{unread} {id} [{kind}] from {sender} ({device}) {sensitive}{preview}"
                         );
                     }
                     return Ok(());
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(())
         }
     }
@@ -1176,7 +1411,7 @@ async fn run_update_command(
             let res =
                 check_sparkle_appcast(&feed_url, current, &target, pinned_sparkle_public_key())
                     .await?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            out!("{}", serde_json::to_string_pretty(&res)?);
         }
         UpdateCmd::Install { feed_url, out_dir } => {
             let pub_key = pinned_sparkle_public_key()
@@ -1185,7 +1420,7 @@ async fn run_update_command(
             let target = UpdateTarget::current();
             let check = check_sparkle_appcast(&feed_url, current, &target, Some(pub_key)).await?;
             if !check.update_available {
-                println!("UniSync v{current} is already up to date.");
+                out!("UniSync v{current} is already up to date.");
                 return Ok(());
             }
             let dir = out_dir.unwrap_or_else(|| data_dir.join("updates"));
@@ -1200,11 +1435,11 @@ async fn run_update_command(
             .await?;
             eprintln!();
             let msg = apply_verified_update(&dl)?;
-            println!("{msg}");
+            out!("{msg}");
         }
         UpdateCmd::Keygen => {
             let kp = generate_sparkle_keypair();
-            println!(
+            out!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "SPARKLE_ED_PRIVATE_KEY": kp.private_seed_b64,
@@ -1218,14 +1453,14 @@ async fn run_update_command(
                 .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
                 .ok_or("provide --private-key or set SPARKLE_ED_PRIVATE_KEY")?;
             let pub_b64 = derive_sparkle_public_key(&priv_b64)?;
-            println!("{pub_b64}");
+            out!("{pub_b64}");
         }
         UpdateCmd::Sign { file, private_key } => {
             let priv_b64 = private_key
                 .or_else(|| std::env::var("SPARKLE_ED_PRIVATE_KEY").ok())
                 .ok_or("provide --private-key or set SPARKLE_ED_PRIVATE_KEY")?;
             let (sig, len, sha) = sign_update_file(&priv_b64, &file)?;
-            println!("sparkle:edSignature=\"{sig}\" length=\"{len}\" unisync:sha256=\"{sha}\"");
+            out!("sparkle:edSignature=\"{sig}\" length=\"{len}\" unisync:sha256=\"{sha}\"");
         }
         UpdateCmd::ExtractChangelog {
             changelog,
@@ -1247,13 +1482,13 @@ async fn run_update_command(
                     }
                 }
                 std::fs::write(&path, format!("{section}\n"))?;
-                println!(
+                out!(
                     "Extracted changelog for v{} to {}",
                     version.trim_start_matches(['v', 'V']),
                     path.display()
                 );
             } else {
-                println!("{section}");
+                out!("{section}");
             }
         }
         UpdateCmd::GenerateAppcast {
@@ -1345,7 +1580,7 @@ async fn run_update_command(
                     let meta = std::fs::metadata(&path)?;
                     (None, meta.len(), None)
                 };
-                items.push(SparkleItem {
+                let mut item = SparkleItem {
                     title: format!("UniSync {version} ({os} {arch})"),
                     version: build.clone(),
                     short_version: version.clone(),
@@ -1365,8 +1600,13 @@ async fn run_update_command(
                         arch: Some(arch.to_string()),
                         ed_signature,
                         sha256,
+                        manifest_signature: None,
                     },
-                });
+                };
+                if let Some(key) = &priv_b64 {
+                    unisync_core::sign_sparkle_item_metadata(key, &mut item)?;
+                }
+                items.push(item);
             }
 
             let xml =
@@ -1377,7 +1617,7 @@ async fn run_update_command(
                 }
             }
             std::fs::write(&out, xml)?;
-            println!(
+            out!(
                 "Generated Sparkle 2.0 appcast with {} platform entries at {}",
                 items.len(),
                 out.display()
@@ -1509,6 +1749,102 @@ fn release_notes_for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn generated_appcast_updates_current_and_legacy_readers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("UniSync-x86_64.AppImage");
+        let artifact = b"synthetic package";
+        std::fs::write(&archive, artifact).unwrap();
+        let out = dir.path().join("appcast.xml");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let key = generate_sparkle_keypair();
+        run_update_command(
+            dir.path(),
+            UpdateCmd::GenerateAppcast {
+                version: "0.12.5".into(),
+                build: "125".into(),
+                base_url: base_url.clone(),
+                dist_dir: dir.path().to_owned(),
+                out: out.clone(),
+                private_key: Some(key.private_seed_b64),
+                notes: None,
+                notes_file: None,
+                changelog: None,
+            },
+        )
+        .await
+        .unwrap();
+        let xml = std::fs::read_to_string(out).unwrap();
+
+        // 0.12.x reads the item body and scans the enclosure's quoted attributes by name.
+        let old_item = xml
+            .split_once("<item>")
+            .unwrap()
+            .1
+            .split_once("</item>")
+            .unwrap()
+            .0;
+        assert!(
+            old_item.contains("<sparkle:shortVersionString>0.12.5</sparkle:shortVersionString>")
+        );
+        let old_attrs = old_item
+            .split_once("<enclosure ")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let attr = |name: &str| {
+            old_attrs
+                .split_once(&format!(" {name}=\""))
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+        };
+        assert_eq!(attr("sparkle:os"), "linux");
+        assert_eq!(attr("unisync:arch"), "x86_64");
+        assert_eq!(attr("length").parse::<usize>().unwrap(), artifact.len());
+        unisync_core::verify_sparkle_ed25519_bytes(
+            &key.public_key_b64,
+            attr("sparkle:edSignature"),
+            artifact,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(xml.as_bytes()).await.unwrap();
+        });
+        let target = UpdateTarget {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+        };
+        let result = check_sparkle_appcast(
+            &format!("{base_url}/appcast.xml"),
+            "0.12.4",
+            &target,
+            Some(&key.public_key_b64),
+        )
+        .await
+        .unwrap();
+        assert!(result.update_available);
+        assert_eq!(result.latest_version, "0.12.5");
+        server.await.unwrap();
+    }
 
     #[test]
     fn appcast_release_notes_use_html_only_for_macos() {
@@ -1822,5 +2158,58 @@ mod tests {
             !ep_path.exists(),
             "stale cli-endpoint.json must be cleaned up once instance.lock is acquired"
         );
+    }
+
+    #[test]
+    fn human_output_drops_control_sequences() {
+        let hostile = "ok\u{1b}]52;c;aGk=\u{7}\u{9b}2J\u{202e}txt\r\nnext";
+        assert_eq!(terminal_safe(hostile, false), "ok]52;c;aGk=2Jtxt  next");
+        assert_eq!(terminal_safe("a\tb\nc\u{1b}", true), "a\tb\nc");
+    }
+
+    #[test]
+    fn paste_never_prints_a_label_in_place_of_content() {
+        let file = serde_json::json!({ "id": "1", "type": "File", "preview": "[File]" });
+        assert!(paste_text(&file).unwrap_err().contains("pull"));
+        let image = serde_json::json!({ "id": "1", "type": "Image", "preview": "[Image]" });
+        assert!(paste_text(&image).is_err());
+        let partial =
+            serde_json::json!({ "type": "Text", "text": "start", "truncated_formats": ["text"] });
+        assert!(paste_text(&partial).is_err());
+        let unlisted = serde_json::json!({ "type": "Text", "text": "start", "truncated": true });
+        assert!(paste_text(&unlisted).is_err());
+        let markup = serde_json::json!({ "type": "Html", "html": "<p>", "truncated_formats": ["html"] });
+        assert!(paste_text(&markup).is_err());
+        let plain_complete = serde_json::json!({
+            "type": "Html", "text": "hello", "html": "<p>", "truncated_formats": ["html", "rtf"]
+        });
+        assert_eq!(paste_text(&plain_complete).unwrap(), "hello");
+        let text = serde_json::json!({ "type": "Text", "text": "hello" });
+        assert_eq!(paste_text(&text).unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn offline_commands_keep_the_device_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "Study Desktop".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg.clone()).await.unwrap();
+        engine.shutdown();
+        drop(engine);
+
+        execute_ipc_or_offline(dir.path(), IpcRequest::ListSpaceRules)
+            .await
+            .unwrap();
+
+        cfg.device_name = unnamed_device_name(dir.path());
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        assert_eq!(engine.local_profile().device_name, "Study Desktop");
+        engine.shutdown();
     }
 }

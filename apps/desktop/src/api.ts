@@ -28,6 +28,7 @@ import type {
   OtpExpiredEventDto,
   OverlayMode,
   OverlayOpenPayload,
+  PairingJoinDetails,
   PairingOfferDto,
   PasteItemDto,
   PasteStackItemDto,
@@ -1003,10 +1004,20 @@ export const api = {
 
   resetPairingLockout: () => invoke<void>("reset_pairing_lockout"),
 
-  pairWithPin: (addr: string, pin: string) =>
-    invoke<string>("pair_with_pin", { addr, pin }),
+  /** `agreed` is what the user was shown. Without it, joining never leaves a shared Circle. */
+  pairWithPin: (addr: string, pin: string, agreed?: PairingJoinDetails) =>
+    invoke<string>("pair_with_pin", {
+      addr, pin, replaceCircle: agreed?.leaves_circle ?? false, circle: agreed?.circle ?? null,
+    }),
 
-  pairWithQrUri: (uri: string) => invoke<string>("pair_with_qr_uri", { uri }),
+  pairWithQrUri: (uri: string, agreed?: PairingJoinDetails) =>
+    invoke<string>("pair_with_qr_uri", {
+      uri, replaceCircle: agreed?.leaves_circle ?? false, circle: agreed?.circle ?? null,
+    }),
+
+  /** What joining would do. Omit `uri` for a PIN. */
+  pairingJoinDetails: (uri?: string) =>
+    invoke<PairingJoinDetails>("pairing_join_details", { uri: uri ?? null }),
 
   getDiscoveredPeers: (refresh?: boolean) =>
     invoke<DiscoveredPeerDto[]>("get_discovered_peers", refresh ? { refresh: true } : undefined),
@@ -1055,10 +1066,10 @@ export const api = {
     invoke<void>("configure_relay", { url, token, clearToken }),
 
   exportBackup: (path: string, passphrase: string) =>
-    invoke<void>("export_backup", { path, passphrase }),
+    invoke<Array<{ itemId: string; fileName: string | null }>>("export_backup", { path, passphrase }),
 
   importBackup: (path: string, passphrase: string) =>
-    invoke<number>("import_backup", { path, passphrase }),
+    invoke<{ imported: number; skipped: Array<{ itemId: string; fileName: string | null }> }>("import_backup", { path, passphrase }),
 
   // Direct Any-Size File Transfer
   listTransfers: () => invoke<FileTransferDto[]>("list_transfers"),

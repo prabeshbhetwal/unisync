@@ -137,7 +137,7 @@ import {
 import { formatColorModes, stripTrackingParams } from "./smart-actions";
 import { detectOs, formatShortcut, isFocusedControl, isPrimaryModifier, isTextField } from "./shortcuts";
 import { moveClips } from "./space-moves";
-import { ToastHost, useToasts, type Notify } from "./toasts";
+import { ToastHost, useToasts, type Notify, type Toast } from "./toasts";
 import { useVirtualRows, type VirtualEntry } from "./useVirtualRows";
 import { queuePasteNotice } from "./paste-queue";
 import { TeamDispatchStudio } from "./TeamDispatchStudio";
@@ -755,16 +755,31 @@ export default function App() {
     }
   }, [privacyVeil, privacy.loading, status?.setup_completed, clearToasts]);
 
-  // Waits until content may be shown, because reading the notices also clears them.
+  // Reading these also clears them in the program, so they stay here until each one is dismissed.
+  const [startupNotices, setStartupNotices] = useState<Toast[]>([]);
   const startupNoticesRead = useRef(false);
+  const nextStartupNoticeId = useRef(-1);
   const windowReady = !privacyVeil && !privacy.loading && status !== null;
   useEffect(() => {
     if (!windowReady || startupNoticesRead.current) return;
-    startupNoticesRead.current = true;
-    void api.takeStartupNotices().then(notices => {
-      for (const notice of notices ?? []) notify("While UniSync was starting", notice, { tone: "error" });
-    }, () => {});
-  }, [windowReady, notify]);
+    let retry = 0;
+    let stopped = false;
+    const read = (triesLeft: number) => void api.takeStartupNotices().then(
+      notices => {
+        startupNoticesRead.current = true;
+        const added = (notices ?? []).map((detail): Toast => (
+          { id: nextStartupNoticeId.current--, title: "While UniSync was starting", detail, tone: "error" }
+        ));
+        if (added.length) setStartupNotices(shown => [...shown, ...added]);
+      },
+      () => { if (triesLeft > 0 && !stopped) retry = window.setTimeout(() => read(triesLeft - 1), 3_000); },
+    );
+    read(3);
+    return () => {
+      stopped = true;
+      window.clearTimeout(retry);
+    };
+  }, [windowReady]);
 
   const refresh = useCallback(() => setVersion(c => c + 1), []);
 
@@ -1661,7 +1676,7 @@ export default function App() {
 
   const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
   const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
-  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming || activity.requests.length);
+  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing || activity.requests.length);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
@@ -2460,7 +2475,12 @@ export default function App() {
     toggle: (item, event) => rowActions.current.toggle(item, event),
   }), []);
 
-  const toastHost = <ToastHost toasts={toasts} onDismiss={dismissToast} />;
+  const toastHost = (
+    <ToastHost toasts={[...startupNotices, ...toasts]} onDismiss={id => {
+      if (id < 0) setStartupNotices(current => current.filter(notice => notice.id !== id));
+      else dismissToast(id);
+    }} />
+  );
 
   // Startup / Failure Splash
   if (!status) {
@@ -2500,7 +2520,7 @@ export default function App() {
     }
     await refreshTeams();
   }
-  const teamRequests = request && !status.nearby_pairing?.incoming ? (
+  const teamRequests = request && !status.nearby_pairing ? (
     <TeamRequestDialog key={request.request_id} request={request} circles={circles} onFailure={message => {
       // The native prompt disappears before the guest confirms installation.
       setTeamNotice(message);
@@ -2542,7 +2562,7 @@ export default function App() {
       <>
         {teamStatus}
         {teamRequests}
-        {status.nearby_pairing?.incoming && (
+        {status.nearby_pairing && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
             onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}
@@ -2553,7 +2573,11 @@ export default function App() {
           onRefreshNearby={refreshNearby}
           onOpenTeamJoin={() => setTeamCircleModal({ open: true, tab: "join" })}
           onPaired={refresh}
-          onComplete={(name, capture, auto) => run(() => api.completeSetup(name, capture, auto), undefined, "Couldn't finish setup")}
+          onComplete={(name, capture, auto, spaces) => run(async () => {
+            // Before anything is saved, so the first clips already land in the right Space.
+            if (spaces) setSpacesState(await api.setSpacesEnabled(true));
+            await api.completeSetup(name, capture, auto);
+          }, undefined, "Couldn't finish setup")}
         />
         <TeamCircleModal
           open={teamCircleModal.open}
@@ -4071,7 +4095,7 @@ export default function App() {
 
         {upgradeGuide}
         {teamRequests}
-        {status.nearby_pairing?.incoming && (
+        {status.nearby_pairing && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
             onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}

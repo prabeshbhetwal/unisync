@@ -4,13 +4,8 @@ import { Brand } from "./brand";
 import { describeError } from "./errors";
 import { ArrowRightIcon, LockIcon, RadarIcon, RefreshIcon, TeamDiamondMark } from "./icons";
 import { VerificationMotif } from "./motif";
-import { sortNearbyPeers } from "./SettingsModal";
-import type { DiscoveredPeerDto, StatusDto } from "./types";
-
-/** `123456` as `123 456`, which is easier to compare between two screens. */
-export function groupCode(code: string): string {
-  return code.replace(/(.{3})(?=.)/g, "$1 ");
-}
+import { JoinReview, sortNearbyPeers } from "./SettingsModal";
+import type { DiscoveredPeerDto, PairingJoinDetails, StatusDto } from "./types";
 
 /** First run: find the person's other devices, then confirm how this one behaves. */
 export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, onOpenTeamJoin, onPaired, teamReady }: {
@@ -18,7 +13,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   nearby: DiscoveredPeerDto[];
   onRefreshNearby: () => Promise<void>;
   /** Resolves to false when setup could not be saved. */
-  onComplete: (name: string, enableCapture: boolean, autostart: boolean) => Promise<boolean>;
+  onComplete: (name: string, enableCapture: boolean, autostart: boolean, enableSpaces: boolean) => Promise<boolean>;
   onOpenTeamJoin: () => void;
   onPaired: () => void;
   teamReady: boolean;
@@ -30,17 +25,18 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [enableCapture, setEnableCapture] = useState(true);
   const [autostart, setAutostart] = useState(false);
+  const [enableSpaces, setEnableSpaces] = useState(false);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [requestingId, setRequestingId] = useState<string | null>(null);
   const [showAddress, setShowAddress] = useState(false);
   const [address, setAddress] = useState("");
   const [pin, setPin] = useState("");
+  const [review, setReview] = useState<PairingJoinDetails | null>(null);
 
   const pairedIds = useMemo(() => new Set(status.peers.map(peer => peer.device_id)), [status.peers]);
   const unpaired = useMemo(() => sortNearbyPeers(nearby, pairedIds), [nearby, pairedIds]);
   const connectedName = pairedName || status.peers.find(peer => !peer.is_self)?.device_name || "";
-  const outgoing = status.nearby_pairing && !status.nearby_pairing.incoming ? status.nearby_pairing : null;
 
   async function scan() {
     setScanning(true);
@@ -67,15 +63,13 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
     }
   }
 
-  async function pairWithPin() {
+  // Nothing is sent to the other device before the person has read what joining changes.
+  async function reviewJoin() {
     if (busy || !address.trim() || pin.length !== 6) return;
     setBusy(true);
     setPinError("");
     try {
-      const name = await api.pairWithPin(address.trim(), pin);
-      setAddress("");
-      setPin("");
-      paired(name);
+      setReview(await api.pairingJoinDetails());
     } catch (error) {
       setPinError(describeError(error).message);
     } finally {
@@ -83,9 +77,24 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
     }
   }
 
+  async function pairWithPin(agreed: PairingJoinDetails) {
+    setBusy(true);
+    try {
+      const name = await api.pairWithPin(address.trim(), pin, agreed);
+      setAddress("");
+      setPin("");
+      paired(name);
+    } catch (error) {
+      setPinError(describeError(error).message);
+    } finally {
+      setReview(null);
+      setBusy(false);
+    }
+  }
+
   async function finish() {
     setBusy(true);
-    await onComplete(deviceName.trim() || status.device_name, enableCapture, autostart);
+    await onComplete(deviceName.trim() || status.device_name, enableCapture, autostart, enableSpaces);
     setBusy(false);
   }
 
@@ -149,21 +158,17 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                 </div>
               ))}
 
-              {outgoing && (
-                <div role="status" className="setup-code">
-                  <span>Check that both screens show this code</span>
-                  <strong className="mono" aria-label={outgoing.verification_code.split("").join(" ")}>
-                    {groupCode(outgoing.verification_code)}
-                  </strong>
-                </div>
-              )}
               {pairError && <p role="alert" className="setup-error">{pairError}</p>}
 
               <button type="button" className="setup-link" aria-expanded={showAddress} onClick={() => setShowAddress(value => !value)}>
                 Can&apos;t find it? Use a PIN
               </button>
-              {showAddress && (
-                <form className="setup-pin" onSubmit={event => { event.preventDefault(); void pairWithPin(); }}>
+              {showAddress && review && (
+                <JoinReview details={review} address={address.trim()} joining={busy}
+                  onBack={() => setReview(null)} onJoin={() => void pairWithPin(review)} />
+              )}
+              {showAddress && !review && (
+                <form className="setup-pin" onSubmit={event => { event.preventDefault(); void reviewJoin(); }}>
                   <p>On the other device, open Settings → Devices and choose to show a PIN. Enter both values here.</p>
                   <label>
                     <span>Address</span>
@@ -177,7 +182,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                       onChange={event => { setPin(event.target.value.replace(/\D/g, "").slice(0, 6)); setPinError(""); }} />
                   </label>
                   <button type="submit" className="btn sm pri" disabled={busy || !address.trim() || pin.length !== 6}>
-                    {busy ? "Connecting…" : "Connect"}
+                    Continue
                   </button>
                   {pinError && <p id="setup-pin-error" role="alert" className="setup-error">{pinError}</p>}
                 </form>
@@ -213,6 +218,13 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
               <label className="setting-row">
                 <span className="setting-label"><span>Save what I copy</span></span>
                 <input className="switch" type="checkbox" role="switch" checked={enableCapture} onChange={event => setEnableCapture(event.target.checked)} />
+              </label>
+              <label className="setting-row">
+                <span className="setting-label">
+                  <span>Use Work and Personal Spaces</span>
+                  <small>Keeps work clips apart from personal ones.</small>
+                </span>
+                <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={event => setEnableSpaces(event.target.checked)} />
               </label>
               {status.native_clipboard && (
                 <label className="setting-row">

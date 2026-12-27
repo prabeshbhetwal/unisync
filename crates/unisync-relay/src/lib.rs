@@ -1,8 +1,9 @@
 //! Tier 4 Zero-Knowledge Offline Mailbox Relay for UniSync.
 //!
-//! Stores strictly opaque, client-encrypted `RelayEnvelope` blobs keyed by a blind
-//! 32-byte `circle_routing_tag` (`BLAKE3(circle_id || epoch)`). The server cannot
-//! decrypt clipboard payloads, filenames, device names, or source applications, and
+//! Stores client-encrypted `RelayEnvelope` blobs keyed by a 32-byte `circle_routing_tag`
+//! (`BLAKE3(circle_id || epoch)`, so anyone who knows both can compute it). The server cannot
+//! decrypt clipboard payloads, filenames, device names, or source applications. It does see
+//! client addresses, the Circle's epoch number, and the time and size of every envelope. It
 //! enforces pre-body Bearer authentication, per-IP rate limiting, concurrency and
 //! global memory caps, per-tag monotonic sequences, automatic TTL expiration, and
 //! crash-safe atomic on-disk persistence across restarts.
@@ -37,6 +38,16 @@ const STATE_SCHEMA_VERSION_V2: u32 = 2;
 /// Maximum tracked IP entries in the in-memory rate limiter.
 const MAX_RATE_LIMIT_IPS: usize = 10_000;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+/// Time a client has to take a complete response.
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Serialized envelopes returned by one query. Clients stop reading at 9 MiB, and ask again from
+/// the last entry they received.
+const MAX_QUERY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The most a client without sequence numbers accepts. It cannot ask for the rest, so it gets
+/// everything or an error.
+const MAX_LEGACY_RESPONSE_BYTES: usize = 9 * 1024 * 1024;
+/// Queries being answered at once, which bounds the memory their responses need.
+const MAX_CONCURRENT_QUERIES: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -52,8 +63,12 @@ pub struct RelayConfig {
     pub max_total_bytes: usize,
     /// Maximum concurrent HTTP client connections.
     pub max_concurrent_connections: usize,
-    /// Maximum requests per IP address per minute (`0` disables rate limiting).
+    /// Maximum concurrent connections from one IPv4 address or IPv6 /64 (`0` disables).
+    pub max_connections_per_ip: usize,
+    /// Maximum requests per IPv4 address or IPv6 /64 per minute (`0` disables rate limiting).
     pub rate_limit_per_ip_per_min: u32,
+    /// Serve other machines without a token. Anyone who can reach the relay can then use it.
+    pub allow_open: bool,
     /// Allowed browser CORS origins (exact origin strings, or `"*"`).
     pub allowed_origins: Vec<String>,
 }
@@ -69,7 +84,9 @@ impl Default for RelayConfig {
             max_ttl_secs: 7 * 24 * 60 * 60, // 7 days
             max_total_bytes: 128 * 1024 * 1024,
             max_concurrent_connections: 256,
+            max_connections_per_ip: 64,
             rate_limit_per_ip_per_min: 600,
+            allow_open: false,
             allowed_origins: Vec::new(),
         }
     }
@@ -158,10 +175,14 @@ impl IpRateLimiter {
         if map.len() >= MAX_RATE_LIMIT_IPS {
             map.retain(|_, (started, _)| now.duration_since(*started) < RATE_LIMIT_WINDOW);
             if map.len() >= MAX_RATE_LIMIT_IPS {
-                map.clear();
+                // Keep the counts of recent clients; forget the oldest tenth.
+                let mut started: Vec<Instant> = map.values().map(|(at, _)| *at).collect();
+                let (_, cutoff, _) = started.select_nth_unstable(MAX_RATE_LIMIT_IPS / 10);
+                let cutoff = *cutoff;
+                map.retain(|_, (at, _)| *at > cutoff);
             }
         }
-        let entry = map.entry(ip).or_insert((now, 0));
+        let entry = map.entry(source_network(ip)).or_insert((now, 0));
         if now.duration_since(entry.0) >= RATE_LIMIT_WINDOW {
             *entry = (now, 1);
             true
@@ -172,6 +193,63 @@ impl IpRateLimiter {
             false
         }
     }
+}
+
+/// One household or server usually controls a whole IPv6 /64, so it counts as one client.
+fn source_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
+/// Open connections per client network.
+struct ConnectionCounter {
+    max: usize,
+    open: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct CountedConnection {
+    counter: Arc<ConnectionCounter>,
+    source: IpAddr,
+}
+
+impl ConnectionCounter {
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<CountedConnection> {
+        let source = source_network(ip);
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = open.entry(source).or_insert(0);
+        if self.max != 0 && *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        Some(CountedConnection {
+            counter: self.clone(),
+            source,
+        })
+    }
+}
+
+impl Drop for CountedConnection {
+    fn drop(&mut self) {
+        let mut open = self.counter.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = open.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.source);
+            }
+        }
+    }
+}
+
+/// Upper bound on an envelope's size as JSON, where every ciphertext byte is a decimal number.
+fn serialized_size(e: &RelayEnvelope) -> usize {
+    let digits = |b: &u8| match b {
+        0..=9 => 2,
+        10..=99 => 3,
+        _ => 4,
+    };
+    e.ciphertext.iter().map(digits).sum::<usize>() + 1024
 }
 
 fn envelope_declared_expires_at_ms(e: &RelayEnvelope) -> u64 {
@@ -981,27 +1059,36 @@ impl MailboxStore {
         Ok(next_seq)
     }
 
-    fn query_legacy(&mut self, tag: &[u8; 32], since_ms: u64, now_ms: u64) -> Vec<RelayEnvelope> {
+    fn query_legacy(
+        &mut self,
+        tag: &[u8; 32],
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Option<Vec<RelayEnvelope>> {
         let (res, has_expired) = {
             let Some(bucket) = self.buckets.get(tag) else {
-                return Vec::new();
+                return Some(Vec::new());
             };
             let mut has_expired = false;
             let mut res = Vec::new();
             for item in bucket {
                 if item.expires_at_ms > now_ms {
                     if item.envelope.created_at_ms >= since_ms {
-                        res.push(item.envelope.clone());
+                        res.push(&item.envelope);
                     }
                 } else {
                     has_expired = true;
                 }
             }
-            res.sort_by(|a, b| {
+            res.sort_by(|a: &&RelayEnvelope, b| {
                 a.created_at_ms
                     .cmp(&b.created_at_ms)
                     .then_with(|| a.envelope_id.cmp(&b.envelope_id))
             });
+            // The size counts before anything is copied. `None` means it does not fit.
+            let size: usize = res.iter().map(|envelope| serialized_size(envelope)).sum();
+            let res = (size <= MAX_LEGACY_RESPONSE_BYTES)
+                .then(|| res.into_iter().cloned().collect::<Vec<RelayEnvelope>>());
             (res, has_expired)
         };
         if has_expired {
@@ -1061,10 +1148,17 @@ impl MailboxStore {
                 return Vec::new();
             };
             let mut has_expired = false;
-            let mut res = Vec::new();
+            let mut res: Vec<MailboxEntry> = Vec::new();
+            let mut size = 0usize;
             for item in bucket {
                 if item.expires_at_ms > now_ms {
                     if item.sequence > after_seq && res.len() < limit {
+                        size += serialized_size(&item.envelope);
+                        if !res.is_empty() && size > MAX_QUERY_RESPONSE_BYTES {
+                            // Later, smaller entries must not overtake this one.
+                            size = usize::MAX / 2;
+                            continue;
+                        }
                         res.push(MailboxEntry {
                             sequence: item.sequence,
                             envelope: item.envelope.clone(),
@@ -1189,6 +1283,13 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
             ));
         }
     }
+    if config.bearer_token.is_none() && !config.allow_open && !config.bind_addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to serve other machines without a token: set --token (UNISYNC_RELAY_TOKEN), \
+             bind to 127.0.0.1, or pass --allow-open to let anyone who can reach this relay use it",
+        ));
+    }
     let store = MailboxStore::open(
         config.storage_dir.clone(),
         now_ms(),
@@ -1200,6 +1301,11 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
     let persistent = store.is_persistent();
     let store = Arc::new(Mutex::new(store));
     let conn_limit = Arc::new(Semaphore::new(config.max_concurrent_connections.max(1)));
+    let query_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
+    let connections = Arc::new(ConnectionCounter {
+        max: config.max_connections_per_ip,
+        open: Mutex::new(HashMap::new()),
+    });
     let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit_per_ip_per_min));
     let expected_token_hash = config
         .bearer_token
@@ -1245,8 +1351,14 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
         let mut stop = shutdown_tx.subscribe();
         tokio::spawn(async move {
             info!(
-                "UniSync zero-knowledge relay listening on http://{local_addr} (persistent={persistent})"
+                "UniSync relay listening on http://{local_addr} (persistent={persistent})"
             );
+            if !local_addr.ip().is_loopback() {
+                if expected_token_hash.is_none() {
+                    warn!("no token is set: anyone who can reach this relay can use it");
+                }
+                warn!("this relay speaks plain HTTP: put it behind a TLS proxy or a VPN");
+            }
             loop {
                 let permit = tokio::select! {
                     _ = stop.recv() => break,
@@ -1267,11 +1379,17 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
                                 continue;
                             }
                         };
+                        let Some(counted) = connections.admit(peer.ip()) else {
+                            debug!("relay refused a connection over the per-address limit");
+                            continue;
+                        };
+                        let queries_c = query_limit.clone();
                         let store_c = store.clone();
                         let cfg_c = cfg.clone();
                         let limiter_c = rate_limiter.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _counted = counted;
                             if let Err(e) = handle_http_conn(
                                 stream,
                                 peer.ip(),
@@ -1279,6 +1397,7 @@ pub async fn spawn_relay_server(config: RelayConfig) -> std::io::Result<RunningR
                                 cfg_c,
                                 expected_token_hash,
                                 limiter_c,
+                                queries_c,
                             )
                             .await
                             {
@@ -1319,6 +1438,7 @@ async fn handle_http_conn(
     cfg: Arc<RelayConfig>,
     expected_token_hash: Option<[u8; 32]>,
     rate_limiter: Arc<IpRateLimiter>,
+    query_limit: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -1656,6 +1776,8 @@ async fn handle_http_conn(
                 Ok(None) => default_limit,
             };
 
+            // Held until the response is written.
+            let _query = query_limit.acquire().await;
             let s = store.clone();
             let entries = tokio::task::spawn_blocking(move || {
                 s.lock()
@@ -1682,6 +1804,8 @@ async fn handle_http_conn(
             };
 
             let since_ms = parse_query_u64(query, "since_ms").unwrap_or(0);
+            // Held until the response is written.
+            let _query = query_limit.acquire().await;
             let s = store.clone();
             let list = tokio::task::spawn_blocking(move || {
                 s.lock()
@@ -1689,7 +1813,18 @@ async fn handle_http_conn(
                     .query_legacy(&tag, since_ms, now_ms())
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|_| Some(Vec::new()));
+            let Some(list) = list else {
+                write_json_resp(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    r#"{"error":"too many waiting messages for this endpoint; use /v1/mailboxes"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
             write_json_resp(&mut stream, 200, "OK", &json, cors_origin).await?;
         }
@@ -1754,10 +1889,21 @@ async fn write_cors_preflight(stream: &mut TcpStream, allow_origin: &str) -> std
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );
-    stream.write_all(header.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    write_within_deadline(stream, &[header.as_bytes()]).await
+}
+
+/// A client that stops reading must not hold its connection slot or the response.
+async fn write_within_deadline(stream: &mut TcpStream, parts: &[&[u8]]) -> std::io::Result<()> {
+    tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+        for part in parts {
+            stream.write_all(part).await?;
+        }
+        stream.flush().await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client stopped reading"))?
 }
 
 async fn write_json_resp(
@@ -1777,11 +1923,7 @@ async fn write_json_resp(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    write_within_deadline(stream, &[header.as_bytes(), body.as_bytes()]).await
 }
 
 fn now_ms() -> u64 {
@@ -2776,7 +2918,7 @@ mod tests {
         // 3. `query_mailbox` and `query_legacy` filter expired items from results but MUST NOT
         //    delete envelope files on disk when `state.json` flush fails.
         assert!(store.query_mailbox(&tag, 0, 10, expired_now).is_empty());
-        assert!(store.query_legacy(&tag, 0, expired_now).is_empty());
+        assert!(store.query_legacy(&tag, 0, expired_now).unwrap().is_empty());
         assert!(path1.is_file(), "query flush failure must not delete env1");
         assert!(path2.is_file(), "query flush failure must not delete env2");
 
@@ -2820,5 +2962,91 @@ mod tests {
             next_seq, 3,
             "sequence floor must never regress or repeat after failed state flush + restart"
         );
+    }
+
+    fn sized_envelope(tag: [u8; 32], created_at_ms: u64, bytes: usize) -> RelayEnvelope {
+        RelayEnvelope {
+            envelope_id: Uuid::new_v4(),
+            circle_routing_tag: tag,
+            epoch: 0,
+            nonce: [0; 24],
+            ciphertext: vec![255; bytes],
+            created_at_ms,
+            ttl_secs: 3600,
+        }
+    }
+
+    #[test]
+    fn query_responses_are_limited_by_size_and_continue_where_they_stopped() {
+        let now = now_ms();
+        let mut store = MailboxStore::open(None, now, 256, 604_800).unwrap();
+        let tag = [7; 32];
+        let limit = RelayConfig::default().max_total_bytes;
+        for index in 0..30 {
+            let envelope = sized_envelope(tag, now + index, 500_000);
+            store.insert(envelope, now, 256, 10, limit, 604_800).unwrap();
+        }
+        let mut after = 0;
+        let mut seen = 0;
+        loop {
+            let page = store.query_mailbox(&tag, after, 256, now);
+            let Some(last) = page.last() else { break };
+            assert!(serde_json::to_string(&page).unwrap().len() <= MAX_QUERY_RESPONSE_BYTES);
+            assert_eq!(page[0].sequence, after + 1, "no entry is skipped");
+            seen += page.len();
+            after = last.sequence;
+        }
+        assert_eq!(seen, 30);
+
+        // Without sequence numbers a partial answer would hide the newer messages.
+        assert!(store.query_legacy(&tag, 0, now).is_none());
+        let newest = store.query_legacy(&tag, now + 26, now).unwrap();
+        assert_eq!(newest.len(), 4, "a complete answer that fits is returned");
+        assert_eq!(newest[3].created_at_ms, now + 29);
+    }
+
+    #[test]
+    fn one_ipv6_network_shares_its_limits_and_a_full_table_keeps_recent_clients() {
+        let limiter = IpRateLimiter::new(2);
+        let v6 = |tail: u32| -> IpAddr { format!("2001:db8:0:1::{tail:x}").parse().unwrap() };
+        assert!(limiter.allow(v6(1)) && limiter.allow(v6(2)));
+        assert!(!limiter.allow(v6(3)));
+        assert!(limiter.allow("2001:db8:0:2::1".parse().unwrap()));
+
+        for n in 0..MAX_RATE_LIMIT_IPS as u32 {
+            limiter.allow(IpAddr::V4((0x0a00_0000 + n).into()));
+        }
+        let recent = IpAddr::V4((0x0a00_0000 + MAX_RATE_LIMIT_IPS as u32 - 1).into());
+        assert!(limiter.allow(recent));
+        limiter.allow("192.0.2.1".parse().unwrap());
+        assert!(!limiter.allow(recent), "a recent client keeps its count");
+
+        let counter = Arc::new(ConnectionCounter {
+            max: 2,
+            open: Mutex::new(HashMap::new()),
+        });
+        let held = (counter.admit(v6(1)).unwrap(), counter.admit(v6(2)).unwrap());
+        assert!(counter.admit(v6(3)).is_none());
+        drop(held);
+        assert!(counter.admit(v6(3)).is_some());
+    }
+
+    #[tokio::test]
+    async fn serving_other_machines_needs_a_token_or_an_explicit_choice() {
+        let open = RelayConfig {
+            bind_addr: "0.0.0.0:0".parse().unwrap(),
+            ..Default::default()
+        };
+        let Err(error) = spawn_relay_server(open.clone()).await else {
+            panic!("an open relay must not start by default");
+        };
+        assert!(error.to_string().contains("--token"));
+        for config in [
+            RelayConfig { allow_open: true, ..open.clone() },
+            RelayConfig { bearer_token: Some("secret".into()), ..open.clone() },
+            RelayConfig { bind_addr: "127.0.0.1:0".parse().unwrap(), ..open },
+        ] {
+            spawn_relay_server(config).await.unwrap().shutdown();
+        }
     }
 }

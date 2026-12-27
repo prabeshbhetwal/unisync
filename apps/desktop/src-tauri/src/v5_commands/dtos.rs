@@ -757,6 +757,8 @@ pub struct RevokeRemoteControlGrantDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSettingsChangedEventDto {
     pub change: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
 }
 
 // =============================================================================
@@ -1043,6 +1045,7 @@ mod tests {
         assert_eq!(EVENT_REMOTE_SETTINGS_CHANGED, "remote-settings-changed");
         let ev = RemoteSettingsChangedEventDto {
             change: "startup".to_string(),
+            controller_name: None,
         };
         assert_eq!(
             serde_json::to_value(&ev).unwrap(),

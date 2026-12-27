@@ -336,7 +336,10 @@ impl UniSyncEngine {
         Ok(self.clipboard_policy_state(Some(circle))?)
     }
 
-    fn clipboard_policy_changed(&self) {
+    pub(super) fn clipboard_policy_changed(&self) {
+        if let Err(error) = self.storage.requeue_policy_clipboard_downloads() {
+            tracing::warn!(%error, "could not reconsider queued clipboard attachments");
+        }
         self.clipboard_downloads
             .policy_changed
             .send_modify(|value| *value = value.wrapping_add(1));
@@ -529,6 +532,7 @@ impl UniSyncEngine {
         let (blob, bytes) = attachment(&record).ok_or_else(|| {
             EngineError::State("clipboard item has no downloadable attachment".into())
         })?;
+        let _blob_write = self.blob_lifecycle.read().await;
         self.cache_clipboard_attachment(&record, blob, true).await?;
         if !self.storage.finish_clipboard_download(item, true, bytes)? {
             return Err(EngineError::State("clipboard item is unavailable".into()));
@@ -682,12 +686,18 @@ impl UniSyncEngine {
                 continue;
             };
             let budget = self.config.read().expect("cfg lock").max_storage_bytes;
-            if !self.can_auto_download_clipboard(&record)
-                || !self.storage.fits_download_budget(bytes, budget)?
-                || record.origin_device_id == self.device_id()
+            if record.origin_device_id == self.device_id()
                 || !self.storage.is_clipboard_item_visible(item)?
             {
                 self.storage.finish_clipboard_download(item, false, 0)?;
+                continue;
+            }
+            if !self.can_auto_download_clipboard(&record) || !self.storage.fits_download_budget(bytes, budget)? {
+                self.storage.defer_clipboard_download_for_policy(item)?;
+                if setting.has_changed().unwrap_or(false) {
+                    self.storage.requeue_policy_clipboard_downloads()?;
+                    return Ok(());
+                }
                 continue;
             }
             if self.peer_links.read().await.is_empty() && !self.bundle_available(blob) {
@@ -695,6 +705,7 @@ impl UniSyncEngine {
             }
             // Stop in-flight automatic requests before applying a changed receiving-device policy
             // or yielding to an explicit user `keep_clipboard_item_offline` call.
+            let _blob_write = self.blob_lifecycle.read().await;
             let result = tokio::select! {
                 biased;
                 _ = preempt.changed() => return Ok(()),
@@ -741,6 +752,50 @@ impl UniSyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn peer_mutation_and_legacy_download_row_preserve_a_local_image_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::super::transfer_recovery_tests::config(dir.path(), "owned-image");
+        config.enable_clipboard_download_worker = false;
+        let engine = UniSyncEngine::start(config).await.unwrap();
+        let payload = b"synthetic image bytes";
+        let image = engine.capture_local_image(
+            payload.to_vec(), "image/png".into(), None, None, None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        let circle = engine.circle_id_and_epoch().unwrap().0;
+        let peer = DeviceId([29; 16]);
+        let local = engine.device_id();
+        let mut replica = engine.storage.replica_for_delivery(circle, image.id).unwrap().unwrap();
+        replica.mutations.push(unisync_protocol::PasteMutation::SetOcrText {
+            item_id: image.id,
+            ocr_text: "peer annotation".into(),
+            hlc: unisync_protocol::HlcTimestamp::new(image.updated_hlc.physical_ms + 1, 0, peer),
+        });
+        engine.storage.accept_replica_with_bridge(&replica, Some(peer), false, Some(local)).unwrap();
+        assert!(engine.storage.next_clipboard_download().unwrap().is_none());
+
+        // This is the queue row an older build could leave on a local clip.
+        engine.storage.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO clipboard_downloads (item_id, next_attempt_ms) VALUES (?1, 1)",
+                [image.id.to_string()],
+            )?;
+            Ok(())
+        }).unwrap();
+        engine.process_clipboard_download().await.unwrap();
+        assert!(engine.storage.next_clipboard_download().unwrap().is_none());
+
+        let (blob, _) = attachment(&image).unwrap();
+        let hash = hex::encode(blob.blob_hash);
+        let cache_file = dir.path().join("blobs").join(&hash[..2]).join(format!("{hash}.enc"));
+        std::fs::OpenOptions::new().write(true).open(cache_file).unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        engine.run_gc().unwrap();
+        assert_eq!(engine.blob_store.get_bytes(&blob.blob_hash).unwrap(), payload);
+        engine.shutdown();
+    }
 
     #[tokio::test]
     async fn corrupt_clipboard_rules_fail_closed_but_allow_recovery() {

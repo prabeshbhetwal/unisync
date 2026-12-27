@@ -460,6 +460,7 @@ export interface TeamDispatchStudioProps {
 // =============================================================================
 
 export interface OtpInfoDto {
+  badge_expires_at_ms?: number | null;
   code: string;
   normalized_code: string;
   service_name?: string | null;
@@ -694,9 +695,22 @@ export interface NearbyPairingPrompt {
   request_id: string;
   device_name: string;
   platform: string;
+  /** Six digits to compare on both screens. Empty when a PIN or QR code was used. */
   verification_code: string;
   expires_at_ms?: number;
+  /** The other device asked to pair with this one. */
   incoming: boolean;
+  /** This device approved and the other one has not answered yet. */
+  approved?: boolean;
+}
+
+export interface PairingJoinDetails {
+  device_name: string | null;
+  expired: boolean;
+  leaves_circle: boolean;
+  other_circle_members: number;
+  /** The Circle these details describe. Joining fails if it changed since. */
+  circle: string;
 }
 
 export interface PairingOfferDto {

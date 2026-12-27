@@ -57,6 +57,7 @@ import type {
   HotkeyPrefsDto,
   HotkeyPresetId,
   NearbyPairingPrompt,
+  PairingJoinDetails,
   PairingOfferDto,
   PeerDto,
   PluginDto,
@@ -68,8 +69,8 @@ import type {
   UpdateCheckDto,
   UpdateProgressDto,
 } from "./types";
+import type { Notify } from "./toasts";
 
-type Notify = (title: string, detail?: string) => void;
 type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
 
 export const MIB_BYTES = 1024 * 1024;
@@ -329,6 +330,15 @@ export function ConfirmModal({
   );
 }
 
+/** Names the clips a backup left out, or nothing when it has them all. */
+function skippedClips(skipped: readonly { itemId: string; fileName: string | null }[]): string | undefined {
+  if (!skipped.length) return undefined;
+  const names = skipped.flatMap(item => item.fileName ? [item.fileName] : []);
+  const shown = names.slice(0, 3).join(", ");
+  const more = names.length > 3 ? ` and ${names.length - 3} more` : "";
+  return `${skipped.length} ${skipped.length === 1 ? "clip was" : "clips were"} left out${shown ? `: ${shown}${more}` : ""}`;
+}
+
 export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPairingPrompt; run: Run; onTeam: () => void }) {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -351,46 +361,100 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
     setBusy(false);
   }
 
-  const digits = prompt.verification_code.replace(/\s+/g, "").split("");
+  const digits = prompt.verification_code.replace(/\s+/g, "").split("").filter(Boolean);
+  const compares = digits.length > 0;
+  const expired = remainingSecs === 0;
+
+  if (prompt.approved) {
+    return (
+      <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="Waiting for the other device">
+        <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
+          <strong style={{ fontSize: 14 }}>Now confirm on {prompt.device_name}</strong>
+          <div role="status" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+            {expired
+              ? "This request has expired. Start pairing again."
+              : `You approved${compares ? ` code ${prompt.verification_code}` : ""}. Pairing finishes when the other device approves too.`}
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button type="button" className="btn sm" disabled={busy} onClick={() => void respond(false)}>Cancel</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="Incoming pairing request">
+    <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label={prompt.incoming ? "Incoming pairing request" : "Confirm pairing"}>
       <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <VerificationMotif seed={prompt.verification_code} size={42} />
+          <VerificationMotif seed={prompt.verification_code || prompt.request_id} size={42} />
           <div>
             <strong style={{ fontSize: 14 }}>Is {prompt.device_name} your own device?</strong>
             <div style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
-              {prompt.platform} · Compare the six digits. Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
+              {prompt.platform} · {compares
+                ? "Approve only if the other device shows the same six digits."
+                : "This device used your PIN or QR code and wants to join."} Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
             </div>
           </div>
         </div>
-        <div className="split-flap-row" aria-label={`Verification code ${digits.join(" ")}`}>
+        {compares && !expired && <div className="split-flap-row" aria-label={`Verification code ${digits.join(" ")}`}>
           <div className="flap-grp">
             {digits.slice(0, 3).map((d, i) => <div className="flap-digit" key={i}>{d}</div>)}
           </div>
           <div className="flap-grp">
             {digits.slice(3, 6).map((d, i) => <div className="flap-digit" key={i}>{d}</div>)}
           </div>
-        </div>
+        </div>}
         {remainingSecs !== null && (
           <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center" }}>
-            {remainingSecs > 0 ? `Expires in ${formatCountdown(remainingSecs)}` : "Approval window expired"}
+            {expired ? "This request has expired. Start pairing again." : `Expires in ${formatCountdown(remainingSecs)}`}
           </div>
         )}
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
           <button type="button" className="btn sm" disabled={busy} onClick={() => void respond(false)}>
-            Decline
+            {prompt.incoming ? "Decline" : "Cancel"}
           </button>
-          <button type="button" className="btn sm cyan" disabled={busy || remainingSecs === 0} onClick={async () => {
+          {prompt.incoming && <button type="button" className="btn sm cyan" disabled={busy || expired} onClick={async () => {
             setBusy(true);
             if (await run(() => api.respondToNearbyPairing(prompt.request_id, false))) onTeam();
             else setBusy(false);
-          }}>Invite to Teams instead</button>
-          <button type="button" className="btn sm pri" disabled={busy || remainingSecs === 0} onClick={() => void respond(true)}>
+          }}>Invite to Teams instead</button>}
+          <button type="button" className="btn sm pri" disabled={busy || expired} onClick={() => void respond(true)}>
             <ShieldCheckIcon size={13} /> Sync my history
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** What joining would do, read and agreed to before anything is sent to the other device. */
+export function JoinReview({ details, address, joining, onBack, onJoin }: {
+  details: PairingJoinDetails;
+  /** Where the PIN is sent. Missing when a pairing link is used. */
+  address?: string;
+  joining: boolean;
+  onBack: () => void;
+  onJoin: () => void;
+}) {
+  const others = details.other_circle_members;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 9, textAlign: "left" }} role="group" aria-label="Confirm joining">
+      <strong style={{ fontSize: 13 }}>
+        {address !== undefined
+          ? `Join the device at ${address}?`
+          : details.device_name ? `Join “${details.device_name}”?` : "Join a device that didn’t give a readable name?"}
+      </strong>
+      <div style={{ fontSize: 12, color: "var(--ink-2)" }}>
+        Personal pairing shares clipboard history, including past items. Only join a device you own.
+        {details.leaves_circle && ` This device will leave its current Circle and stop syncing with ${others} other device${others === 1 ? "" : "s"}.`}
+      </div>
+      {joining && <div role="status" style={{ fontSize: 12 }}>Approve this device on the other one to finish.</div>}
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+        <button type="button" className="btn sm" disabled={joining} onClick={onBack}>Back</button>
+        <button type="button" className="btn sm pri" disabled={joining} onClick={onJoin}>
+          {joining ? "Pairing…" : details.leaves_circle ? "Leave and join" : "Join"}
+        </button>
       </div>
     </div>
   );
@@ -429,6 +493,7 @@ export function PairDeviceModal({
   const [pin, setPin] = useState("");
   const [uri, setUri] = useState("");
   const [joining, setJoining] = useState(false);
+  const [review, setReview] = useState<PairingJoinDetails | null>(null);
 
   const dialog = useRef<HTMLDivElement>(null);
   useDialog(dialog, { open: isOpen, onClose });
@@ -499,21 +564,40 @@ export function PairDeviceModal({
   if (!isOpen) return null;
 
   const expirySecs = offer ? Math.max(0, Math.ceil((offer.expires_at_ms - now) / 1000)) : 0;
+  const live = expirySecs > 0;
+  // The clock on screen can lag after sleep, so check again before a code leaves this window.
+  function copyOffer(value: string, title: string) {
+    if (!offer || offer.expires_at_ms <= Date.now()) {
+      setNow(Date.now());
+      return;
+    }
+    copyValue(value, notify, title);
+  }
   const selfEndpoint = offer?.listen_addr || status.peers.find(p => p.is_self)?.endpoints[0] || status.quic_addr;
 
-  async function handleJoinSubmit() {
+  // Nothing is sent to the other device before the user has read who it is and what changes.
+  async function reviewJoin() {
+    await run(async () => {
+      const details = await api.pairingJoinDetails(joinMode === "pin" ? undefined : uri.trim());
+      if (details.expired) throw new Error("This pairing link has expired. Create a new one on the other device.");
+      setReview(details);
+    });
+  }
+
+  async function handleJoinSubmit(agreed: PairingJoinDetails) {
     setJoining(true);
     await run(async () => {
       const name =
         joinMode === "pin"
-          ? await api.pairWithPin(addr.trim(), pin.trim())
-          : await api.pairWithQrUri(uri.trim());
+          ? await api.pairWithPin(addr.trim(), pin.trim(), agreed)
+          : await api.pairWithQrUri(uri.trim(), agreed);
       notify("Device paired", name);
       setAddr("");
       setPin("");
       setUri("");
       onClose();
     });
+    setReview(null);
     setJoining(false);
   }
 
@@ -644,27 +728,27 @@ export function PairDeviceModal({
             )}
             {offerMode === "Pin6" && offer?.pin6 && (
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, padding: "10px 0" }}>
-                <div className="split-flap-row">
+                {live && <div className="split-flap-row">
                   <div className="flap-grp">
                     {offer.pin6.slice(0, 3).split("").map((d, i) => <div className="flap-digit" key={i}>{d}</div>)}
                   </div>
                   <div className="flap-grp">
                     {offer.pin6.slice(3, 6).split("").map((d, i) => <div className="flap-digit" key={i}>{d}</div>)}
                   </div>
-                </div>
+                </div>}
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                    {expirySecs > 0 ? `Changes in ${formatCountdown(expirySecs)}` : "Getting a new PIN…"}
+                    {live ? `Changes in ${formatCountdown(expirySecs)}` : "Getting a new PIN…"}
                   </span>
-                  <button type="button" className="btn xs" onClick={() => copyValue(offer.pin6!, notify, "Pairing PIN copied")}>
+                  {live && <button type="button" className="btn xs" onClick={() => copyOffer(offer.pin6!, "Pairing PIN copied")}>
                     <CopyIcon size={11} /> Copy PIN
-                  </button>
+                  </button>}
                 </div>
               </div>
             )}
             {offerMode === "QrSecret" && (
               <div style={{ display: "flex", alignItems: "center", gap: 14, padding: 10, borderRadius: 12, background: "var(--surface-well)" }}>
-                {qrUrl ? (
+                {qrUrl && live ? (
                   <img src={qrUrl} alt="Pairing QR" style={{ width: 124, height: 124, borderRadius: 10, background: "#fff", padding: 4 }} />
                 ) : (
                   <div style={{ width: 124, height: 124, borderRadius: 10, background: "var(--surface-2)", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -674,10 +758,10 @@ export function PairDeviceModal({
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
                   <strong style={{ fontSize: 12 }}>Scan with UniSync mobile or desktop</strong>
                   <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                    {!offer ? "Making a code…" : expirySecs > 0 ? `Expires in ${formatCountdown(expirySecs)}` : "This code has expired. Choose New code."}
+                    {!offer ? "Making a code…" : live ? `Expires in ${formatCountdown(expirySecs)}` : "This code has expired. Choose New code."}
                   </span>
-                  {offer?.qr_uri && (
-                    <button type="button" className="btn xs" onClick={() => copyValue(offer.qr_uri!, notify, "Pairing link copied")}>
+                  {offer?.qr_uri && live && (
+                    <button type="button" className="btn xs" onClick={() => copyOffer(offer.qr_uri!, "Pairing link copied")}>
                       <CopyIcon size={11} /> Copy Pairing Link
                     </button>
                   )}
@@ -696,12 +780,17 @@ export function PairDeviceModal({
           </div>
         )}
 
-        {tab === "join" && (
+        {tab === "join" && review && (
+          <JoinReview details={review} address={joinMode === "pin" ? addr.trim() : undefined} joining={joining}
+            onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />
+        )}
+
+        {tab === "join" && !review && (
           <form
             style={{ display: "flex", flexDirection: "column", gap: 9 }}
             onSubmit={e => {
               e.preventDefault();
-              void handleJoinSubmit();
+              void reviewJoin();
             }}
           >
             <div className="seg" style={{ alignSelf: "flex-start" }}>
@@ -743,7 +832,7 @@ export function PairDeviceModal({
               className="btn sm pri"
               disabled={joining || (joinMode === "pin" ? pin.length !== 6 || !addr.trim() : !uri.trim())}
             >
-              {joining ? "Pairing…" : "Pair this device"} <ArrowRightIcon size={12} />
+              Continue <ArrowRightIcon size={12} />
             </button>
           </form>
         )}
@@ -1268,7 +1357,10 @@ export function SettingsModal({
       const filters = [{ name: "UniSync backup", extensions: ["unisync"] }];
       if (backupMode === "export") {
         const dest = await save({ defaultPath: "unisync-backup.unisync", filters });
-        if (dest && await run(() => api.exportBackup(dest, backupPassphrase), "Encrypted backup saved")) {
+        if (dest && await run(async () => {
+          const skipped = await api.exportBackup(dest, backupPassphrase);
+          notify("Encrypted backup saved", skippedClips(skipped), skipped.length ? { tone: "error" } : undefined);
+        })) {
           openBackupForm(null);
         }
       } else {
@@ -1931,7 +2023,7 @@ export function SettingsModal({
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>Privacy and ignored apps</strong>
-                    <span className="btn xs em" style={{ cursor: "default" }}><LockIcon size={11} /> Password managers skipped</span>
+                    <span className="btn xs em" style={{ cursor: "default" }}><LockIcon size={11} /> {status.wayland_exclusion_limited && status.wayland_capture_unknown_source ? "Copies marked private are skipped" : "Password managers skipped"}</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label"><span>Notify when clips arrive</span></span>
@@ -2578,8 +2670,9 @@ export function SettingsModal({
             const req = pendingImport;
             setPendingImport(null);
             void run(async () => {
-              const added = await api.importBackup(req.path, req.passphrase);
-              notify("Backup imported", `${added} ${added === 1 ? "clip" : "clips"} restored`);
+              const { imported, skipped } = await api.importBackup(req.path, req.passphrase);
+              const omissions = skippedClips(skipped);
+              notify("Backup imported", [`${imported} ${imported === 1 ? "clip" : "clips"} restored`, omissions].filter(Boolean).join(". "), omissions ? { tone: "error" } : undefined);
             }).then(ok => {
               // Keep the passphrase to correct a typing mistake.
               if (!ok) openBackupForm("import", req.passphrase);

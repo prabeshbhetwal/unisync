@@ -76,6 +76,7 @@ commands.allow = [
     "open_standard",
     "open_team_dispatch_with_items",
     "pair_with_pin",
+    "pairing_join_details",
     "pair_with_qr_uri",
     "paste_item",
     "paste_otp_item",

@@ -2120,8 +2120,6 @@ kbd {
 .setup-link { font-size: 12.5px; color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px; padding: 4px 6px; border-radius: 6px; }
 .setup-link:hover { color: var(--ink-1); }
 .setup-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.setup-code { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px; border-radius: 12px; background: var(--surface-well); border: 1px solid var(--rim-lo); font-size: 12px; color: var(--ink-2); }
-.setup-code strong { font-size: 28px; line-height: 1.2; letter-spacing: 0.04em; color: var(--ink-1); }
 .setup-error { font-size: 12px; color: var(--sig-rose); text-align: left; overflow-wrap: anywhere; }
 .setup-pin { display: grid; grid-template-columns: 1fr 96px auto; gap: 8px; align-items: end; text-align: left; font-size: 12px; }
 .setup-pin > p { grid-column: 1 / -1; color: var(--ink-2); }

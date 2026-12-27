@@ -82,7 +82,7 @@ pub(super) async fn handle(
                     && c.owner.ptr_eq(&Arc::downgrade(&engine))
             })
             .ok_or(UNAVAILABLE)?;
-        if op == "tag" && std::mem::replace(&mut capture.tagged, true) {
+        if op == "tag" && capture.tagged {
             return Err(UNAVAILABLE.into());
         }
         capture.hash
@@ -120,7 +120,19 @@ pub(super) async fn handle(
         "tag" => {
             let tags: Vec<String> =
                 serde_json::from_value(args["tags"].clone()).map_err(|_| UNAVAILABLE)?;
-            let changed = engine.set_tags(id, tags).await.map_err(|_| UNAVAILABLE)?;
+            // Claim the ticket's one tag write, and give it back if the write fails.
+            let claim = |tagged: bool| {
+                let mut captures = capture_tickets();
+                let capture = captures.iter_mut().find(|c| c.ticket == ticket && c.id == id);
+                capture.map(|c| std::mem::replace(&mut c.tagged, tagged))
+            };
+            if claim(true) != Some(false) {
+                return Err(UNAVAILABLE.into());
+            }
+            let Ok(changed) = engine.set_tags(id, tags).await else {
+                claim(false);
+                return Err(UNAVAILABLE.into());
+            };
             Ok(json!({ "updated": changed }))
         }
         "delivery" => {

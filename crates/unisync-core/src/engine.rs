@@ -2,6 +2,7 @@ mod replication;
 mod remote_control;
 pub use remote_control::*;
 mod nearby_pairing;
+mod backup;
 mod clipboard_download;
 mod spaces;
 mod team;
@@ -10,12 +11,12 @@ mod team_mdns;
 #[path = "engine/v5_tests.rs"]
 mod v5_tests;
 pub use clipboard_download::{ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardDownloadPolicyState};
-pub use nearby_pairing::NearbyPairingPrompt;
+pub use nearby_pairing::{NearbyPairingPrompt, PairingRoute};
 pub use spaces::*;
 pub use team::*;
 pub use team_mdns::{build_team_mdns_records, DiscoveredTeamRoom, TeamMdnsRecordSpec};
-use nearby_pairing::NearbyPairing;
-use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
+use nearby_pairing::{JoinApproval, NearbyPairing, PairingSource};
+use crate::backup::BackupError;
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
 use crate::clock::{now_unix_ms, HlcClock};
@@ -23,17 +24,20 @@ use crate::crypto::{CryptoError, DeviceIdentity, PlatformSecretVault, SecretVaul
 #[cfg(feature = "iroh-transport")]
 use crate::iroh_transport::{read_iroh_message, write_iroh_message, IrohTransport};
 use crate::network::{
-    enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer,
+    enumerate_ranked_endpoints, read_wire_message, write_wire_message, DiscoveredPeer, MAX_UNPAIRED_FRAME_SIZE,
     IncomingConnection, MdnsDiscovery, NetworkError, QuicTransport, DEFAULT_QUIC_PORT,
     QUIC_ERR_UNTRUSTED_PERSONAL_PEER, UNISYNC_PAIR_ALPN,
 };
 use crate::otp::{
-    extract_otp, is_clean_single_token_otp, validate_otp_regex, OtpCaptureInput, OtpConfig,
+    clipboard_otp, extract_otp, validate_otp_regex, OtpCaptureInput, OtpConfig,
 };
-use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle};
+use crate::otp_imap::{
+    spawn_imap_watcher_with_checkpoint, ImapCheckpoint, ImapError, ImapOtpConfig,
+    ImapOtpWatcherHandle, ImapWatcherStatus,
+};
 use crate::pairing::{
     generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
-    PairingInitiatorSession,
+    PairingInitiatorSession, ProofCheck,
 };
 use crate::policy::{
     classify_text, evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
@@ -41,19 +45,18 @@ use crate::policy::{
 use crate::relay_client::RelayClient;
 use crate::storage::{InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
-    ack_file, collect_transfer_entries, compute_speed_and_eta, disambiguate_root_name, nack_file,
-    receive_file_part, stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream,
-    PeerSendStream, ReceivePartParams, StreamOpenParams, TransferDirection, TransferSnapshot,
-    TransferStatus,
+    ack_file, collect_transfer_manifest, disambiguate_root_name, nack_file, receive_file_part,
+    stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream,
+    ReceivePartParams, StreamOpenParams, TransferDirection, TransferSnapshot, TransferStatus,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
@@ -61,7 +64,7 @@ use tracing::{debug, info, warn};
 use unisync_protocol::{
     validate_device_name, validate_relative_path, BlobRef, CircleEpoch, CircleId, CircleKeyGrant,
     DeviceId, DeviceProfile, EndpointAddr, FileEntry, OtpChannel, PairingCancel, PairingMessage,
-    PairingMode, PairingOffer, PasteMutation, PasteRecord, PasteRepresentation, PasteType,
+    PairingIntent, PairingMode, PairingOffer, PairingProof, PasteMutation, PasteRecord, PasteRepresentation, PasteType,
     PlatformKind, QrPairingPayload, SharingScope, SmartLens, TransportTier, WireMessage,
     DEFAULT_LOCAL_REF_THRESHOLD_BYTES, DEFAULT_WAN_MAX_FILE_BYTES, FILE_CHUNK_SIZE,
     PROTOCOL_VERSION, UNISYNC_ALPN,
@@ -99,13 +102,46 @@ pub enum EngineError {
     TeamCircle(#[from] crate::team_circle::TeamCircleError),
     #[error("team join error: {0}")]
     TeamJoin(#[from] crate::team_join::TeamJoinError),
+    #[error("Your Circle changed. Check it, then confirm pairing again.")]
+    CircleChanged,
+    #[error(
+        "This device already syncs with other devices, and joining would remove it from that \
+         Circle. Confirm that first. If this app does not ask, remove this device from its Circle \
+         on one of your other devices, then pair again."
+    )]
+    LeavesCircle,
     #[error("engine state error: {0}")]
     State(String),
 }
 
+/// Shown to the user before this device joins another one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PairingJoinDetails {
+    /// Name written in the link by whoever made it. `None` for a PIN, or if it cannot safely be
+    /// shown.
+    pub device_name: Option<String>,
+    pub expired: bool,
+    /// Joining would take this device out of its current Circle.
+    pub leaves_circle: bool,
+    pub other_circle_members: usize,
+    /// The Circle these details describe, for [`JoinConsent::circle`].
+    pub circle: String,
+}
+
+/// What the user agreed to when joining another device.
+#[derive(Clone, Debug, Default)]
+pub struct JoinConsent {
+    /// Leave the current Circle although it has other devices.
+    pub replace_circle: bool,
+    /// The Circle the user was shown ([`PairingJoinDetails::circle`]). The join fails with
+    /// [`EngineError::CircleChanged`] if it differs. `None` means the Circle as it is when the
+    /// join starts.
+    pub circle: Option<String>,
+}
+
 /// Inline text/HTML/RTF payload threshold (64 KiB) above which representations spill into
 /// `BlobStore` as verified `BlobRef`s so `save_state` (`MAX_BASE_BYTES = 128 KiB`) never aborts.
-const MAX_INLINE_REPLICATION_BYTES: usize = 64 * 1024;
+const MAX_INLINE_REPLICATION_BYTES: usize = 60 * 1024;
 /// Short UTF-8 preview retained inline for spilled plain text so FTS5 and UI cards still work.
 const MAX_SPILLED_TEXT_PREVIEW_BYTES: usize = 8 * 1024;
 /// Maximum inline thumbnail size attached to an image `BlobRef` (64 KiB).
@@ -189,7 +225,7 @@ impl EngineConfig {
             local_ref_threshold_bytes: DEFAULT_LOCAL_REF_THRESHOLD_BYTES,
             wan_max_file_bytes: DEFAULT_WAN_MAX_FILE_BYTES,
             download_dir,
-            auto_accept_file_transfers: true,
+            auto_accept_file_transfers: false,
             url_previews_enabled: false,
             secret_vault: None,
         }
@@ -305,7 +341,16 @@ pub struct ActivePairingOffer {
     pub expires_at_ms: u64,
 }
 
+/// Failed pairing attempts, kept so a restart does not clear the lockout.
+const PAIRING_FAILURES_KEY: &str = "pairing_failures_v1";
+/// Time an unauthenticated device has to complete the pairing handshake.
+const PAIRING_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Time the joining device waits for the other device's user to approve.
+const PAIRING_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
 struct PendingAcceptorSecret {
+    /// Ask this device's user before a device that proved the code joins.
+    ask_first: bool,
     mode: PairingMode,
     secret_bytes: Vec<u8>,
     expires_at_ms: u64,
@@ -385,7 +430,6 @@ const REMOTE_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration
 const APPLE_UNIVERSAL_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 const LOCAL_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TRACKED_STAGED_PATHS: usize = 2048;
-const MAX_MATERIALIZED_HISTORY: usize = 16;
 
 struct MaterializedClipboardRecord {
     origin_device_id: DeviceId,
@@ -396,11 +440,16 @@ struct MaterializedClipboardRecord {
     materialized_at: Instant,
 }
 
+struct IdleReplicaScan {
+    revision: (u64, i64),
+    checked_at: Instant,
+}
+
 #[derive(Default)]
 struct MaterializedClipboardGuard {
     staging_roots: Vec<PathBuf>,
     staged_paths: HashSet<PathBuf>,
-    recent_materialized: VecDeque<MaterializedClipboardRecord>,
+    recent_materialized: Option<MaterializedClipboardRecord>,
 }
 
 impl MaterializedClipboardGuard {
@@ -429,13 +478,8 @@ impl MaterializedClipboardGuard {
     }
 
     fn note_materialized(&mut self, record: &PasteRecord, plain_text_only: bool) {
-        self.recent_materialized
-            .retain(|entry| entry.materialized_at.elapsed() <= APPLE_UNIVERSAL_ECHO_WINDOW);
         let plain_text_hash = if plain_text_only || !record.primary_type.is_media_or_file() {
-            record
-                .plain_text_preview()
-                .filter(|s| !s.is_empty())
-                .map(|s| *blake3::hash(s.as_bytes()).as_bytes())
+            Self::plain_hash(record)
         } else {
             None
         };
@@ -444,10 +488,7 @@ impl MaterializedClipboardGuard {
         } else {
             None
         };
-        if self.recent_materialized.len() >= MAX_MATERIALIZED_HISTORY {
-            self.recent_materialized.pop_front();
-        }
-        self.recent_materialized.push_back(MaterializedClipboardRecord {
+        self.recent_materialized = Some(MaterializedClipboardRecord {
             origin_device_id: record.origin_device_id,
             primary_type: record.primary_type,
             content_hash: record.content_hash,
@@ -457,65 +498,47 @@ impl MaterializedClipboardGuard {
         });
     }
 
+    fn plain_hash(record: &PasteRecord) -> Option<[u8; 32]> {
+        let rep = record.representations.iter().find(|rep| {
+            matches!(rep.rep_type, PasteType::Text | PasteType::Url | PasteType::Color)
+        })?;
+        rep.blob_ref.as_ref().map(|blob| blob.blob_hash).or_else(|| {
+            let bytes = rep.inline_data.as_deref().filter(|bytes| !bytes.is_empty())?;
+            Some(*blake3::hash(bytes).as_bytes())
+        })
+    }
+
     fn matches_recent_materialization(
         &self,
         local_device: DeviceId,
         rec: &PasteRecord,
         decision: &CaptureDecision,
     ) -> bool {
-        let rec_file_sig = (rec.primary_type == PasteType::File)
-            .then(|| crate::storage::file_manifest_signature(rec));
-        let rec_plain_hash = (!rec.primary_type.is_media_or_file())
-            .then(|| {
-                rec.plain_text_preview()
-                    .map(|p| *blake3::hash(p.as_bytes()).as_bytes())
-            })
-            .flatten();
-
-        for last in self.recent_materialized.iter().rev() {
-            let window = if last.origin_device_id != local_device {
-                if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
-                    APPLE_UNIVERSAL_ECHO_WINDOW
-                } else {
-                    REMOTE_MATERIALIZED_ECHO_WINDOW
-                }
-            } else {
-                LOCAL_MATERIALIZED_ECHO_WINDOW
-            };
-            if last.materialized_at.elapsed() > window {
-                continue;
-            }
-            if rec.primary_type == PasteType::File {
-                if last.primary_type == PasteType::File
-                    && last.content_hash == rec.content_hash
-                    && last.file_signature == rec_file_sig.as_ref().and_then(|s| s.clone())
-                {
-                    return true;
-                }
-                continue;
-            }
-            if rec.primary_type == PasteType::Image {
-                if last.primary_type == PasteType::Image && last.content_hash == rec.content_hash {
-                    return true;
-                }
-                continue;
-            }
-            if last.primary_type == rec.primary_type && last.content_hash == rec.content_hash {
-                return true;
-            }
-            if let (Some(expected_plain), Some(actual_plain)) =
-                (last.plain_text_hash, rec_plain_hash)
-            {
-                if actual_plain == expected_plain {
-                    return true;
-                }
-            }
+        let Some(last) = &self.recent_materialized else {
+            return false;
+        };
+        let window = if last.origin_device_id == local_device {
+            LOCAL_MATERIALIZED_ECHO_WINDOW
+        } else if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
+            APPLE_UNIVERSAL_ECHO_WINDOW
+        } else {
+            REMOTE_MATERIALIZED_ECHO_WINDOW
+        };
+        if last.materialized_at.elapsed() > window {
+            return false;
         }
-        false
+        match rec.primary_type {
+            PasteType::File => last.primary_type == PasteType::File
+                && last.content_hash == rec.content_hash
+                && last.file_signature == crate::storage::file_manifest_signature(rec),
+            PasteType::Image => last.primary_type == PasteType::Image && last.content_hash == rec.content_hash,
+            _ => (last.primary_type == rec.primary_type && last.content_hash == rec.content_hash)
+                || (last.plain_text_hash.is_some() && last.plain_text_hash == Self::plain_hash(rec)),
+        }
     }
 
     fn clear_materialized(&mut self) {
-        self.recent_materialized.clear();
+        self.recent_materialized = None;
     }
 }
 
@@ -535,6 +558,8 @@ type LinkGeneration = (bool, usize);
 const LOCAL_DEVICE_NAME_KEY: &str = "local_device_name";
 const LAST_CONFIG_DEVICE_NAME_KEY: &str = "last_config_device_name";
 
+type AttachmentResumes = HashMap<String, (Weak<tokio::sync::Mutex<()>>, u64)>;
+
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
     boot_id: Uuid,
@@ -544,6 +569,8 @@ pub struct UniSyncEngine {
     clock: HlcClock,
     storage: Arc<Storage>,
     blob_store: BlobStore,
+    blob_lifecycle: tokio::sync::RwLock<()>,
+    attachment_resumes: Arc<Mutex<AttachmentResumes>>,
     circle: Arc<RwLock<Option<CircleManager>>>,
     team_circles: Arc<RwLock<crate::team_circle::TeamCircleRegistry>>,
     team_runtime: Arc<team::TeamRuntime>,
@@ -556,11 +583,14 @@ pub struct UniSyncEngine {
     pairing_guard: Mutex<PairingGuard>,
     pending_pairing: Mutex<Option<PendingAcceptorSecret>>,
     pairing_sessions: Mutex<AcceptorSessionTable>,
+    /// Sessions opened with a code whose owner chose not to be asked. Anything else asks.
+    pre_approved_sessions: Mutex<HashMap<[u8; 16], Instant>>,
     nearby_pairing: NearbyPairing,
     reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
+    idle_replica_scans: Mutex<HashMap<DeviceId, IdleReplicaScan>>,
     replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
     mailbox_wake: Arc<Notify>,
@@ -569,6 +599,7 @@ pub struct UniSyncEngine {
     remote_control: remote_control::RemoteControl,
     transfers: Arc<FileTransferStore>,
     materialized_clipboard: Mutex<MaterializedClipboardGuard>,
+    revision_capable_peers: Mutex<HashSet<DeviceId>>,
     otp_config: RwLock<OtpConfig>,
     imap_watcher: Mutex<Option<ImapOtpWatcherHandle>>,
     events: EngineEventBus,
@@ -593,6 +624,7 @@ impl UniSyncEngine {
             config.data_dir.join("unisync.db"),
             identity.db_master_key(),
         )?);
+        storage.set_media_capture_budget(config.max_storage_bytes);
         let blob_store =
             BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
                 .with_ref_threshold(config.local_ref_threshold_bytes);
@@ -746,6 +778,10 @@ impl UniSyncEngine {
         };
         *circle_slot.write().expect("circle lock") = Some(circle_mgr);
 
+        let pairing_failures = storage
+            .read_config(PAIRING_FAILURES_KEY)?
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0);
         let relay = config
             .relay_url
             .as_ref()
@@ -778,6 +814,8 @@ impl UniSyncEngine {
             clock,
             storage,
             blob_store,
+            blob_lifecycle: Default::default(),
+            attachment_resumes: Default::default(),
             circle: circle_slot,
             team_circles,
             team_runtime,
@@ -787,14 +825,16 @@ impl UniSyncEngine {
             iroh: RwLock::new(iroh),
             mdns: Mutex::new(None),
             relay: RwLock::new(relay),
-            pairing_guard: Mutex::new(PairingGuard::new()),
+            pairing_guard: Mutex::new(PairingGuard::with_failures(pairing_failures)),
             pending_pairing: Mutex::new(None),
             pairing_sessions: Mutex::new(AcceptorSessionTable::new()),
+            pre_approved_sessions: Mutex::new(HashMap::new()),
             nearby_pairing: NearbyPairing::default(),
             reconcile_inflight: Mutex::new(HashSet::new()),
             peer_links: Arc::new(AsyncRwLock::new(HashMap::new())),
             connectivity,
             replica_pages: Mutex::new(HashMap::new()),
+            idle_replica_scans: Default::default(),
             replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
             mailbox_wake: Arc::new(Notify::new()),
@@ -803,6 +843,7 @@ impl UniSyncEngine {
             remote_control: remote_control::RemoteControl::default(),
             transfers,
             materialized_clipboard: Mutex::new(materialized_guard),
+            revision_capable_peers: Mutex::new(HashSet::new()),
             otp_config: RwLock::new(otp_config),
             imap_watcher: Mutex::new(None),
             events,
@@ -857,19 +898,26 @@ impl UniSyncEngine {
                     tokio::select! {
                         _ = stop.recv() => break,
                         _ = task_tick.tick() => {
-                            let _ = eng.process_due_tasks().await;
+                            if let Err(error) = eng.process_due_tasks().await {
+                                warn!(%error, "clipboard background tasks failed");
+                            }
                             eng.flush_all_queued_team_dispatches().await;
                         }
                         _ = gc_tick.tick() => {
                             let gc_eng = eng.clone();
                             let initial = startup_policy.take();
-                            let _ = tokio::task::spawn_blocking(move || match initial {
+                            let result = tokio::task::spawn_blocking(move || match initial {
                                 Some((ttl, limit)) => {
                                     let (live_ttl, live_limit) = gc_eng.gc_policy();
                                     gc_eng.run_gc_with_policy(ttl.max(live_ttl), limit.max(live_limit))
                                 }
                                 None => gc_eng.run_gc(),
                             }).await;
+                            match result {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(error)) => warn!(%error, "clipboard retention failed"),
+                                Err(error) => warn!(%error, "clipboard retention worker failed"),
+                            }
                         }
                     }
                 }
@@ -912,17 +960,30 @@ impl UniSyncEngine {
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_transfer_prune = Instant::now();
                 loop {
                     tokio::select! {
                         _ = stop.recv() => break,
                         _ = tick.tick() => {
+                            let prune_transfers = last_transfer_prune.elapsed().as_secs() >= 3600;
+                            if prune_transfers {
+                                last_transfer_prune = Instant::now();
+                            }
                             let sweep_eng = eng.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = sweep_eng.purge_expired_items();
+                            let result = tokio::task::spawn_blocking(move || {
+                                if let Err(error) = sweep_eng.purge_expired_items() {
+                                    warn!(%error, "clipboard expiry failed");
+                                }
                                 sweep_eng.purge_expired_bridges();
                                 sweep_eng.purge_expired_team_state();
+                                if prune_transfers {
+                                    sweep_eng.transfers.prune_expired_incoming();
+                                }
                             })
                             .await;
+                            if let Err(error) = result {
+                                warn!(%error, "clipboard expiry worker failed");
+                            }
                         }
                     }
                 }
@@ -1205,8 +1266,14 @@ impl UniSyncEngine {
 
     pub fn set_retention_policy(&self, media_ttl_ms: u64, max_storage_bytes: u64) {
         let mut cfg = self.config.write().expect("cfg lock");
+        let increased = max_storage_bytes > cfg.max_storage_bytes;
         cfg.media_ttl_ms = media_ttl_ms;
         cfg.max_storage_bytes = max_storage_bytes;
+        self.storage.set_media_capture_budget(max_storage_bytes);
+        drop(cfg);
+        if increased {
+            self.clipboard_policy_changed();
+        }
     }
 
     fn resolve_transfer_snapshot(&self, mut snap: TransferSnapshot) -> TransferSnapshot {
@@ -1328,14 +1395,35 @@ impl UniSyncEngine {
     }
 
     // -------------------------------------------------------------------------
-    // Pairing (RFC 9382 SPAKE2 with encrypted handshake & Signed Device Circle)
+    // Pairing (SPAKE2 with encrypted handshake & Signed Device Circle)
     // -------------------------------------------------------------------------
 
-    /// Arms this device as a SPAKE2 pairing acceptor and returns a 6-digit PIN or QR URI.
+    /// Shows a 6-digit PIN or QR code. A device that uses it appears in
+    /// [`Self::nearby_pairing_prompt`] and joins only after
+    /// [`Self::respond_to_nearby_pairing`] approves it. Apps should use this.
+    pub fn offer_pairing(
+        &self,
+        mode: PairingMode,
+        ttl_secs: u64,
+    ) -> Result<ActivePairingOffer, EngineError> {
+        self.arm_pairing(mode, ttl_secs, true)
+    }
+
+    /// Like [`Self::offer_pairing`], but whoever has the code joins without a question. Only for
+    /// unattended use where the caller controls who receives the code.
     pub fn start_pairing_acceptor(
         &self,
         mode: PairingMode,
         ttl_secs: u64,
+    ) -> Result<ActivePairingOffer, EngineError> {
+        self.arm_pairing(mode, ttl_secs, false)
+    }
+
+    fn arm_pairing(
+        &self,
+        mode: PairingMode,
+        ttl_secs: u64,
+        ask_first: bool,
     ) -> Result<ActivePairingOffer, EngineError> {
         let now = now_unix_ms();
         {
@@ -1343,6 +1431,7 @@ impl UniSyncEngine {
             let mut guard = self.pairing_guard.lock().expect("guard lock");
             table.prune_with_guard(now, &mut guard);
             table.record_uncommitted_attempts(&mut guard);
+            self.save_pairing_failures(&guard);
             guard.issue_new_credential()?;
         }
 
@@ -1369,11 +1458,17 @@ impl UniSyncEngine {
             }
         };
 
-        *self.pending_pairing.lock().expect("pairing lock") = Some(PendingAcceptorSecret {
-            mode,
-            secret_bytes,
-            expires_at_ms,
-        });
+        {
+            // Under the sessions lock, so no request can keep the replaced code meanwhile.
+            let _table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            *self.pending_pairing.lock().expect("pairing lock") = Some(PendingAcceptorSecret {
+                ask_first,
+                mode,
+                secret_bytes,
+                expires_at_ms,
+            });
+            self.nearby_pairing.forget_join_codes();
+        }
 
         Ok(ActivePairingOffer {
             mode,
@@ -1395,13 +1490,85 @@ impl UniSyncEngine {
     }
 
     pub fn reset_pairing_lockout(&self) {
-        self.pairing_guard
-            .lock()
-            .expect("guard lock")
-            .reset_lockout_locally();
+        let mut guard = self.pairing_guard.lock().expect("guard lock");
+        guard.reset_lockout_locally();
+        self.save_pairing_failures(&guard);
     }
 
-    /// Connects to a peer over QUIC `/unisync/pair/1` using a 6-digit PIN and joins its Signed Device Circle.
+    fn save_pairing_failures(&self, guard: &PairingGuard) {
+        let value = guard.failures().to_string();
+        let saved = self.storage.read_config(PAIRING_FAILURES_KEY).ok().flatten();
+        if saved.as_deref().unwrap_or("0") != value {
+            if let Err(error) = self.storage.write_config(PAIRING_FAILURES_KEY, &value) {
+                warn!("could not save the pairing attempt count: {error}");
+            }
+        }
+    }
+
+    /// Other devices this one would leave by joining a different Circle.
+    pub fn other_circle_members(&self) -> usize {
+        self.active_members().len().saturating_sub(1)
+    }
+
+    /// What joining would do, to show before the user decides. `uri` is the pairing link, or `None`
+    /// for a PIN. Nothing is contacted.
+    pub fn pairing_join_details(
+        &self,
+        uri: Option<&str>,
+    ) -> Result<PairingJoinDetails, EngineError> {
+        let payload = uri.map(QrPairingPayload::from_uri).transpose()?;
+        let guard = self.circle.read().expect("circle lock");
+        let other_circle_members = guard
+            .as_ref()
+            .map_or(0, |c| c.active_members().len().saturating_sub(1));
+        let same_circle = payload.as_ref().is_some_and(|p| {
+            guard
+                .as_ref()
+                .is_some_and(|c| c.is_active_member(&p.device_id))
+        });
+        Ok(PairingJoinDetails {
+            device_name: payload
+                .as_ref()
+                .and_then(|p| p.display_name().map(str::to_owned)),
+            expired: payload
+                .as_ref()
+                .is_some_and(|p| now_unix_ms() > p.expires_at_ms.saturating_add(60_000)),
+            leaves_circle: other_circle_members > 0 && !same_circle,
+            other_circle_members,
+            circle: membership_tag(guard.as_ref()),
+        })
+    }
+
+    /// Fixes which Circle the user agreed to change.
+    fn bind_consent(&self, mut consent: JoinConsent) -> JoinConsent {
+        consent.circle.get_or_insert_with(|| {
+            membership_tag(self.circle.read().expect("circle lock").as_ref())
+        });
+        consent
+    }
+
+    /// Refuses to change a Circle the user did not agree to change.
+    fn check_join_consent(
+        &self,
+        acceptor: DeviceId,
+        consent: &JoinConsent,
+    ) -> Result<(), EngineError> {
+        let guard = self.circle.read().expect("circle lock");
+        if consent.circle != Some(membership_tag(guard.as_ref())) {
+            return Err(EngineError::CircleChanged);
+        }
+        let leaves_others = guard
+            .as_ref()
+            .is_some_and(|c| c.active_members().len() > 1 && !c.is_active_member(&acceptor));
+        if leaves_others && !consent.replace_circle {
+            return Err(EngineError::LeavesCircle);
+        }
+        Ok(())
+    }
+
+    /// Connects to a peer over QUIC `/unisync/pair/1` using a 6-digit PIN and joins its Signed
+    /// Device Circle. Like every join without `replace_circle`, this fails rather than leave a
+    /// Circle that has other devices.
     pub async fn pair_with_pin(
         self: &Arc<Self>,
         addr: SocketAddr,
@@ -1412,6 +1579,8 @@ impl UniSyncEngine {
             pin.as_bytes(),
             vec![PairCandidate::Direct(addr)],
             std::time::Duration::from_secs(15),
+            None,
+            JoinConsent::default(),
         )
         .await
     }
@@ -1427,6 +1596,19 @@ impl UniSyncEngine {
         pin: &str,
         fallback_iroh_node_id: Option<&str>,
     ) -> Result<DeviceProfile, EngineError> {
+        self.join_with_pin(target, pin, fallback_iroh_node_id, JoinConsent::default())
+            .await
+    }
+
+    /// [`Self::pair_with_pin_auto`] with the user's decision on leaving their current Circle.
+    pub async fn join_with_pin(
+        self: &Arc<Self>,
+        target: &str,
+        pin: &str,
+        fallback_iroh_node_id: Option<&str>,
+        consent: JoinConsent,
+    ) -> Result<DeviceProfile, EngineError> {
+        let consent = self.bind_consent(consent);
         let trimmed = target.trim();
         let mut seeds: Vec<SocketAddr> = Vec::new();
         let mut iroh_target = fallback_iroh_node_id
@@ -1466,6 +1648,8 @@ impl UniSyncEngine {
             pin.as_bytes(),
             candidates,
             std::time::Duration::from_secs(3),
+            None,
+            consent,
         )
         .await
     }
@@ -1484,6 +1668,8 @@ impl UniSyncEngine {
                 pin.as_bytes(),
                 vec![PairCandidate::Iroh(node_id.trim().to_string())],
                 std::time::Duration::from_secs(3),
+                None,
+                JoinConsent::default(),
             )
             .await
         }
@@ -1501,7 +1687,19 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         uri: &str,
     ) -> Result<DeviceProfile, EngineError> {
+        self.join_with_qr_uri(uri, JoinConsent::default()).await
+    }
+
+    /// [`Self::pair_with_qr_uri`] with the user's decision on leaving their current Circle.
+    /// Fails unless the device that answers is the one named in the code.
+    pub async fn join_with_qr_uri(
+        self: &Arc<Self>,
+        uri: &str,
+        consent: JoinConsent,
+    ) -> Result<DeviceProfile, EngineError> {
+        let consent = self.bind_consent(consent);
         let payload = QrPairingPayload::from_uri(uri)?;
+        self.check_join_consent(payload.device_id, &consent)?;
         // Allow up to 60 s of local wall-clock skew; the acceptor enforces authoritative expiry.
         if now_unix_ms() > payload.expires_at_ms.saturating_add(60_000) {
             return Err(PairingError::CredentialConsumed.into());
@@ -1521,6 +1719,8 @@ impl UniSyncEngine {
             &payload.pake_secret,
             candidates,
             std::time::Duration::from_secs(3),
+            Some(payload.device_id),
+            consent,
         )
         .await
     }
@@ -1584,7 +1784,13 @@ impl UniSyncEngine {
         secret: &[u8],
         candidates: Vec<PairCandidate>,
         direct_timeout: std::time::Duration,
+        expected: Option<DeviceId>,
+        consent: JoinConsent,
     ) -> Result<DeviceProfile, EngineError> {
+        let consent = self.bind_consent(consent);
+        if consent.circle != Some(membership_tag(self.circle.read().expect("circle lock").as_ref())) {
+            return Err(EngineError::CircleChanged);
+        }
         let session = Mutex::new(PairingInitiatorSession::start(
             self.identity.clone(),
             self.local_profile(),
@@ -1603,21 +1809,20 @@ impl UniSyncEngine {
                     PairCandidate::Iroh(_) if pass == 0 => std::time::Duration::from_secs(20),
                     PairCandidate::Iroh(_) => std::time::Duration::from_secs(30),
                 };
-                match tokio::time::timeout(limit, self.attempt_pairing_candidate(&session, cand)).await
+                match self
+                    .attempt_pairing_candidate(&session, cand, limit, expected, &consent)
+                    .await
                 {
-                    Ok(Ok((joined, peer))) => {
-                        return self.finalize_pairing_join(joined, peer, cand).await;
+                    Ok((joined, peer)) => {
+                        return self
+                            .finalize_pairing_join(joined, peer, cand, &consent)
+                            .await;
                     }
-                    Ok(Err(e)) if is_retryable_pairing_error(&e) => {
+                    Err(e) if is_retryable_pairing_error(&e) => {
                         debug!("pairing via {cand:?} failed, trying next route: {e}");
                         last_err = Some(e);
                     }
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        last_err = Some(
-                            NetworkError::Quic(format!("pairing via {cand:?} timed out")).into(),
-                        );
-                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -1628,9 +1833,48 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         session: &Mutex<PairingInitiatorSession>,
         cand: &PairCandidate,
+        limit: std::time::Duration,
+        expected: Option<DeviceId>,
+        consent: &JoinConsent,
     ) -> Result<(CircleManager, DeviceProfile), EngineError> {
+        // `limit` covers reaching the device. Its user then gets time to approve.
+        let (mut send, mut recv, _conn) = tokio::time::timeout(
+            limit,
+            self.prove_pairing_secret(session, cand, expected, consent),
+        )
+        .await
+        .map_err(|_| NetworkError::Quic(format!("pairing via {cand:?} timed out")))??;
+        let reply = tokio::time::timeout(PAIRING_COMMIT_TIMEOUT, recv.read_reply())
+            .await
+            .map_err(|_| {
+                NetworkError::Quic("the other device did not approve pairing in time".into())
+            })??;
+        let commit = match reply {
+            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
+            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
+                return Err(PairingError::Rejected(readable_peer_reason(&c.reason)).into());
+            }
+            Some(_) => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
+            None => return Err(NetworkError::Quic("pairing stream closed before Commit".into()).into()),
+        };
+        send.finish().await;
+        let joined = session
+            .lock()
+            .expect("pairing session lock")
+            .handle_commit(&commit)?;
+        Ok(joined)
+    }
+
+    /// Connects over `cand` and completes the handshake up to this device's proof.
+    async fn prove_pairing_secret(
+        self: &Arc<Self>,
+        session: &Mutex<PairingInitiatorSession>,
+        cand: &PairCandidate,
+        expected: Option<DeviceId>,
+        consent: &JoinConsent,
+    ) -> Result<(PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>), EngineError> {
         // Keep the connection alive for the lifetime of the attempt.
-        let (mut send, mut recv, _conn): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
+        let (mut send, mut recv, conn): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
             match cand {
                 PairCandidate::Direct(addr) => {
                     let conn = self.quic.connect_for_pairing(*addr).await?;
@@ -1661,34 +1905,28 @@ impl UniSyncEngine {
         let intent = session.lock().expect("pairing session lock").intent().clone();
         send.write_wire(&WireMessage::Pairing(PairingMessage::Intent(intent)))
             .await?;
-        let offer = match recv.read_wire().await? {
+        let offer = match recv.read_wire_within(MAX_UNPAIRED_FRAME_SIZE).await? {
             Some(WireMessage::Pairing(PairingMessage::Offer(o))) => o,
             Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
-                return Err(PairingError::Spake2(c.reason).into());
+                return Err(PairingError::Rejected(readable_peer_reason(&c.reason)).into());
             }
             Some(_) => return Err(PairingError::Spake2("unexpected response to Intent".into()).into()),
             None => return Err(NetworkError::Quic("pairing stream closed before Offer".into()).into()),
         };
+        if expected.is_some_and(|device| device != offer.acceptor_device_id) {
+            return Err(PairingError::IdentityMismatch(
+                "a different device answered than the one in the pairing code".into(),
+            )
+            .into());
+        }
         let proof = session
             .lock()
             .expect("pairing session lock")
             .handle_offer(&offer)?;
+        self.check_join_consent(offer.acceptor_device_id, consent)?;
         send.write_wire(&WireMessage::Pairing(PairingMessage::Proof(proof)))
             .await?;
-        let commit = match recv.read_wire().await? {
-            Some(WireMessage::Pairing(PairingMessage::Commit(c))) => c,
-            Some(WireMessage::Pairing(PairingMessage::Cancel(c))) => {
-                return Err(PairingError::Spake2(c.reason).into());
-            }
-            Some(_) => return Err(PairingError::Spake2("unexpected response to Proof".into()).into()),
-            None => return Err(NetworkError::Quic("pairing stream closed before Commit".into()).into()),
-        };
-        send.finish().await;
-        let joined = session
-            .lock()
-            .expect("pairing session lock")
-            .handle_commit(&commit)?;
-        Ok(joined)
+        Ok((send, recv, conn))
     }
 
     /// Durably persists the joined circle BEFORE installing it, revokes every live session the
@@ -1698,13 +1936,24 @@ impl UniSyncEngine {
         joined: CircleManager,
         peer_profile: DeviceProfile,
         via: &PairCandidate,
+        consent: &JoinConsent,
     ) -> Result<DeviceProfile, EngineError> {
         let circle_id = joined.circle_id();
         let epoch = joined.current_epoch();
         let member_count = joined.active_members().len();
         {
             let mut guard = self.circle.write().expect("circle lock");
+            // The other user's approval can take a while. This Circle may have changed meanwhile.
+            if consent.circle != Some(membership_tag(guard.as_ref())) {
+                return Err(EngineError::CircleChanged);
+            }
             if let Some(current) = guard.as_ref() {
+                if current.circle_id() != circle_id
+                    && current.active_members().len() > 1
+                    && !consent.replace_circle
+                {
+                    return Err(EngineError::LeavesCircle);
+                }
                 self.reconcile_team_identity(current)?;
             }
             self.storage.save_circle_snapshot(joined.snapshot())?;
@@ -1757,6 +2006,27 @@ impl UniSyncEngine {
         self.capture_text_inner(plain_text, html, rtf, probe, false, Default::default())
             .await
             .map(|saved| saved.map(|(rec, _)| rec))
+            .inspect(|saved| {
+                if let Some(record) = saved {
+                    self.storage.note_current_clipboard(record.id);
+                }
+            })
+    }
+
+    /// Saves text that stays on this device, classified and routed like any other capture.
+    /// Exclusion rules apply; a paused automatic capture does not block this explicit save.
+    pub async fn capture_private_text(
+        self: &Arc<Self>,
+        plain_text: String,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        let hints = spaces::TextRoutingHints {
+            local_only: true,
+            ..Default::default()
+        };
+        self.capture_text_inner(plain_text, None, None, probe, true, hints)
+            .await
+            .map(|saved| saved.map(|(rec, _)| rec))
     }
 
     /// Routes a CLI or browser copy using the classified record and its capture timestamp.
@@ -1769,6 +2039,7 @@ impl UniSyncEngine {
         space: Option<unisync_protocol::SpaceId>,
     ) -> Result<Option<(PasteRecord, crate::spaces::SpaceRoutingDecision)>, EngineError> {
         let hints = spaces::TextRoutingHints {
+            local_only: false,
             space,
             browser_profile,
             tab_domain,
@@ -1829,6 +2100,11 @@ impl UniSyncEngine {
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
         }
+        let decision = if hints.local_only {
+            CaptureDecision::CaptureLocalOnly
+        } else {
+            decision
+        };
 
         let total_raw_bytes = plain_text
             .len()
@@ -1843,31 +2119,20 @@ impl UniSyncEngine {
         let (mut primary_type, is_code, code_lang, color_info) = classify_text(&plain_text);
 
         // Automatic local OTP detection on plain-text clipboard captures
-        let (detected_otp_info, detected_expires_at_ms) = if html.is_none()
-            && rtf.is_none()
-            && primary_type == PasteType::Text
-            && !is_code
-        {
-            let otp_cfg = self.otp_config();
-            if otp_cfg.enabled {
-                let single_tok = is_clean_single_token_otp(&plain_text);
-                let probe_input = OtpCaptureInput {
-                    raw_text: plain_text.clone(),
-                    title: None,
-                    sender: None,
-                    app_id: probe.source_app_id.clone(),
-                    app_name: probe.source_app_name.clone(),
-                    channel: OtpChannel::Clipboard,
-                    received_at_ms: now_unix_ms(),
-                };
-                match extract_otp(&probe_input, &otp_cfg) {
-                    Some(extracted)
-                        if extracted.otp_info.confidence >= 80 || single_tok =>
-                    {
-                        (Some(extracted.otp_info), Some(extracted.expires_at_ms))
-                    }
-                    _ => (None, None),
-                }
+        let (detected_otp_info, detected_expires_at_ms) =
+            if html.is_none() && rtf.is_none() && primary_type == PasteType::Text && !is_code {
+                let otp_cfg = self.otp_config();
+                if otp_cfg.enabled {
+                    let probe_input = OtpCaptureInput {
+                        raw_text: plain_text.clone(),
+                        title: None,
+                        sender: None,
+                        app_id: probe.source_app_id.clone(),
+                        app_name: probe.source_app_name.clone(),
+                        channel: OtpChannel::Clipboard,
+                        received_at_ms: now_unix_ms(),
+                    };
+                    (clipboard_otp(&probe_input, &otp_cfg), None)
             } else {
                 (None, None)
             }
@@ -1943,6 +2208,7 @@ impl UniSyncEngine {
             spill_text = true;
         }
 
+        let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
         let (reps, total_size) = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
             let mut reps = Vec::new();
@@ -2073,9 +2339,18 @@ impl UniSyncEngine {
             otp_info: detected_otp_info,
         };
 
+        // A private save must not fold into a code that other devices can see.
+        let merge_codes = !hints.local_only;
         let routing = self.resolve_space_with_hints(&rec, hints);
         let saved_opt = self
-            .commit_and_broadcast_local(rec, &[], decision, Some(routing.space))
+            .commit_and_broadcast_local_with_index(
+                rec,
+                &[],
+                &crate::storage::PasteSideIndex::default(),
+                decision,
+                Some(routing.space),
+                merge_codes,
+            )
             .await?;
         // Opt-in async URL <title> preview fetch (disabled by default for privacy)
         if let Some(ref saved) = saved_opt {
@@ -2138,6 +2413,11 @@ impl UniSyncEngine {
             false,
         )
         .await
+        .inspect(|saved| {
+            if let Some(record) = saved {
+                self.storage.note_current_clipboard(record.id);
+            }
+        })
     }
 
     /// Explicitly captures a user-initiated image paste even when automatic capture is paused,
@@ -2180,6 +2460,7 @@ impl UniSyncEngine {
         }
 
         let size = raw_bytes.len() as u64;
+        let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
         let blob_hash = tokio::task::spawn_blocking(move || blob_store.put_bytes(&raw_bytes))
             .await
@@ -2251,6 +2532,7 @@ impl UniSyncEngine {
     /// Records that `record` was materialized onto the local OS clipboard (from a remote arrival
     /// or explicit history paste) so immediate recaptures lacking an origin marker are suppressed.
     pub fn note_clipboard_materialized(&self, record: &PasteRecord, plain_text_only: bool) {
+        self.storage.note_current_clipboard(record.id);
         self.materialized_clipboard
             .lock()
             .expect("materialized clipboard lock")
@@ -2281,7 +2563,11 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, false, false).await
+        self.capture_files_inner(paths, probe, false, false).await.inspect(|saved| {
+            if let Some(record) = saved {
+                self.storage.note_current_clipboard(record.id);
+            }
+        })
     }
 
     /// Explicitly captures user-selected local files even when automatic capture is paused,
@@ -2337,6 +2623,7 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
         struct IngestedBundle {
             manifest: Vec<FileEntry>,
@@ -2345,6 +2632,7 @@ impl UniSyncEngine {
             spilled_manifest: Option<([u8; 32], u64)>,
             child_hashes: Vec<[u8; 32]>,
             total_size: u64,
+            stored_media_bytes: u64,
             bundle_hash: [u8; 32],
             file_name: Option<String>,
         }
@@ -2354,6 +2642,7 @@ impl UniSyncEngine {
             let mut local_refs = Vec::new();
             let mut spilled_components = Vec::new();
             let mut total_size = 0u64;
+            let mut stored_media_bytes = 0u64;
             let mut primary_hash = [0u8; 32];
             let mut single_name = None;
 
@@ -2408,6 +2697,8 @@ impl UniSyncEngine {
                 if let Some(rp) = ref_path {
                     local_refs.push((manifest.len(), rp.clone()));
                     spilled_components.push((hash, rp));
+                } else {
+                    stored_media_bytes = stored_media_bytes.saturating_add(size);
                 }
                 total_size = total_size.saturating_add(size);
                 manifest.push(FileEntry {
@@ -2453,6 +2744,7 @@ impl UniSyncEngine {
                     .map(|e| e.blake3)
                     .collect();
                 spilled_manifest = Some((manifest_hash, manifest_cbor.len() as u64));
+                stored_media_bytes = stored_media_bytes.saturating_add(manifest_cbor.len() as u64);
                 manifest.clear();
                 local_refs.clear();
             }
@@ -2464,6 +2756,7 @@ impl UniSyncEngine {
                 spilled_manifest,
                 child_hashes,
                 total_size,
+                stored_media_bytes,
                 bundle_hash,
                 file_name,
             }))
@@ -2543,6 +2836,7 @@ impl UniSyncEngine {
         let extra = crate::storage::PasteSideIndex {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
+            stored_media_bytes: Some(bundle.stored_media_bytes),
         };
         if team_only {
             // This is an explicit attachment selection, not a clipboard capture.
@@ -2564,6 +2858,7 @@ impl UniSyncEngine {
             &extra,
             decision,
             None,
+            true,
         )
         .await
     }
@@ -2581,6 +2876,7 @@ impl UniSyncEngine {
             &crate::storage::PasteSideIndex::default(),
             decision,
             explicit_space,
+            true,
         )
         .await
     }
@@ -2592,6 +2888,7 @@ impl UniSyncEngine {
         extra: &crate::storage::PasteSideIndex<'_>,
         decision: CaptureDecision,
         explicit_space: Option<unisync_protocol::SpaceId>,
+        merge_codes: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
         if self
             .materialized_clipboard
@@ -2628,7 +2925,12 @@ impl UniSyncEngine {
         let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
             .then(|| self.browser_relay_key(scope, &rec))
             .flatten();
-        let dedup_window_secs = self.otp_config().dedup_window_secs;
+        // A window of zero switches the one-time-code merge off.
+        let dedup_window_secs = if merge_codes {
+            self.otp_config().dedup_window_secs
+        } else {
+            0
+        };
         let outcome = self.storage.insert_paste_inner(
             &rec,
             local_refs,
@@ -2676,11 +2978,7 @@ impl UniSyncEngine {
         if existing.is_deleted {
             return Ok(None);
         }
-        self.clock.observe(existing.updated_hlc);
-        if let Some(max_hlc) = self.storage.max_visible_updated_hlc()? {
-            self.clock.observe(max_hlc);
-        }
-        let promoted_hlc = self.clock.tick();
+        let promoted_hlc = self.item_mutation_timestamp(item_id)?;
         let scope = self.storage.item_replication_scope(item_id)?;
         let (peers, browser_relay_key) = match (scope, self.storage.outbound_space(item_id)?) {
             (Some(scope), Some(space)) if scope != SharingScope::Local => {
@@ -2728,6 +3026,21 @@ impl UniSyncEngine {
     // Cross-Device Mutations (Delete, Pin, Tag, Edit, OCR)
     // -------------------------------------------------------------------------
 
+    fn item_mutation_timestamp(&self, item_id: Uuid) -> Result<unisync_protocol::HlcTimestamp, EngineError> {
+        let tick = self.clock.tick();
+        let Some(stored) = self.storage.get_item(item_id)?.map(|item| item.updated_hlc) else {
+            return Ok(tick);
+        };
+        if tick > stored {
+            return Ok(tick);
+        }
+        let (physical, logical) = match stored.logical.checked_add(1) {
+            Some(logical) => (stored.physical_ms, logical),
+            None => (stored.physical_ms.saturating_add(1), 0),
+        };
+        Ok(unisync_protocol::HlcTimestamp::new(physical, logical, self.device_id()))
+    }
+
     /// Commit only the reviewed local selection. Keep routing fixed through the
     /// transaction, then notify local views without queuing remote deletions.
     pub fn clear_unpinned_local(&self, token: &str) -> Result<usize, EngineError> {
@@ -2737,6 +3050,7 @@ impl UniSyncEngine {
             self.storage.clear_unpinned_local(&state, token, hlc)?
         };
         for &item_id in &ids {
+            self.remove_clipboard_bridge(item_id);
             let _ = self.events.send(EngineEvent::ItemMutated(PasteMutation::Delete { item_id, hlc }));
         }
         if !ids.is_empty() {
@@ -2752,10 +3066,11 @@ impl UniSyncEngine {
     ) -> Result<bool, EngineError> {
         let mutation = PasteMutation::Delete {
             item_id,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, local_only)?;
         if changed {
+            self.remove_clipboard_bridge(item_id);
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }
@@ -2766,7 +3081,7 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetPinned {
             item_id,
             pinned,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2784,7 +3099,7 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetTags {
             item_id,
             tags,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2804,7 +3119,7 @@ impl UniSyncEngine {
             item_id,
             new_text,
             new_html,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2817,12 +3132,17 @@ impl UniSyncEngine {
     pub async fn set_ocr_text(
         self: &Arc<Self>,
         item_id: Uuid,
-        ocr_text: String,
+        mut ocr_text: String,
     ) -> Result<bool, EngineError> {
+        let mut end = ocr_text.len().min(15 * 1024);
+        while !ocr_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        ocr_text.truncate(end);
         let mutation = PasteMutation::SetOcrText {
             item_id,
             ocr_text,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2840,7 +3160,7 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetUrlTitle {
             item_id,
             url_title,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2861,7 +3181,7 @@ impl UniSyncEngine {
         let synced_restored = if needs_synced_restore {
             let mutation = PasteMutation::Restore {
                 item_id,
-                hlc: self.clock.tick(),
+                hlc: self.item_mutation_timestamp(item_id)?,
             };
             let changed = self.storage.apply_mutation(&mutation, false)?;
             if changed {
@@ -2874,7 +3194,7 @@ impl UniSyncEngine {
         if local_restored && !synced_restored {
             let mutation = PasteMutation::Restore {
                 item_id,
-                hlc: self.clock.tick(),
+                hlc: self.item_mutation_timestamp(item_id)?,
             };
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
         }
@@ -2950,7 +3270,11 @@ impl UniSyncEngine {
         let Some(extracted) = extract_otp(&input, &cfg) else {
             return Ok(None);
         };
+        if input.channel == OtpChannel::Imap && extracted.expires_at_ms <= now_unix_ms() {
+            return Ok(None);
+        }
 
+        let expires_at_ms = Some(extracted.expires_at_ms);
         let code_bytes = extracted.code.as_bytes().to_vec();
         let size = code_bytes.len() as u64;
         let content_hash = *blake3::hash(extracted.normalized_code.as_bytes()).as_bytes();
@@ -2985,7 +3309,7 @@ impl UniSyncEngine {
             ocr_text: None,
             url_title: None,
             total_size_bytes: size,
-            expires_at_ms: Some(extracted.expires_at_ms),
+            expires_at_ms,
             relay_seen: vec![self.device_id()],
             otp_info: Some(extracted.otp_info),
         };
@@ -3057,33 +3381,33 @@ impl UniSyncEngine {
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }
-        if (burn || self.otp_config().burn_after_paste) && self.delete_item(item_id, false).await? {
+        if (burn || self.otp_config().burn_after_paste)
+            && self.storage.get_item(item_id)?.is_some_and(|record| {
+                record.expires_at_ms.is_some()
+                    && !crate::otp::clipboard_otp_has_other_content(&record)
+            })
+            && self.delete_item(item_id, false).await?
+        {
             changed = true;
         }
         Ok(changed)
     }
 
     /// Dismisses a false-positive or unwanted OTP classification across the Circle via CRDT `DismissOtp`.
-    /// When `suppress_sender` is `true`, persists its sender/app into local `OtpConfig` suppressions.
+    /// When `suppress_sender` is `true`, suppresses the recorded sender locally.
     pub async fn dismiss_otp(
         self: &Arc<Self>,
         item_id: Uuid,
         suppress_sender: bool,
     ) -> Result<bool, EngineError> {
         if suppress_sender {
-            if let Some(existing) = self.storage.get_item(item_id)? {
+            if let Some(sender) = self.storage.get_item(item_id)?
+                .and_then(|existing| existing.otp_info)
+                .and_then(|otp| otp.sender_label.or(otp.service_name))
+            {
                 let mut cfg = self.otp_config();
-                if let Some(ref otp) = existing.otp_info {
-                    if let Some(ref sender) = otp.sender_label {
-                        cfg.add_suppressed_sender(sender);
-                    } else if let Some(ref svc) = otp.service_name {
-                        cfg.add_suppressed_sender(svc);
-                    }
-                }
-                if let Some(ref app_id) = existing.source_app_id {
-                    cfg.add_suppressed_app(app_id);
-                }
-                let _ = self.set_otp_config(cfg);
+                cfg.add_suppressed_sender(&sender);
+                self.set_otp_config(cfg)?;
             }
         }
         let mutation = PasteMutation::DismissOtp {
@@ -3110,9 +3434,28 @@ impl UniSyncEngine {
 
     /// Purges all items whose `expires_at_ms <= now` and emits `EngineEvent::ItemExpired` for each.
     pub fn purge_expired_items(&self) -> Result<Vec<(Uuid, bool)>, EngineError> {
-        let purged = self.storage.purge_expired_items(now_unix_ms())?;
+        let now = now_unix_ms();
+        self.expire_otp_badges(now)?;
+        let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(Vec::new()); };
+        let gc = self.storage.purge_expired_items_with_blobs(now)?;
+        let purged = gc.expired;
         self.notify_expired_items(&purged);
+        self.delete_unreferenced_blobs(gc.orphaned)?;
         Ok(purged)
+    }
+
+    fn expire_otp_badges(&self, now: u64) -> Result<(), EngineError> {
+        for item_id in self.storage.expired_otp_badges(now)? {
+            let mutation = PasteMutation::DismissOtp {
+                item_id,
+                hlc: self.clock.tick(),
+            };
+            if self.storage.apply_mutation(&mutation, false)? {
+                let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+                self.replica_wake.notify_one();
+            }
+        }
+        Ok(())
     }
 
     fn notify_expired_items(&self, expired: &[(Uuid, bool)]) {
@@ -3124,7 +3467,7 @@ impl UniSyncEngine {
     /// Starts (or restarts) the opt-in local-only IMAP email OTP watcher.
     pub fn start_imap_watcher(
         self: &Arc<Self>,
-        config: ImapOtpConfig,
+        mut config: ImapOtpConfig,
     ) -> Result<(), EngineError> {
         let mut watcher = self.imap_watcher.lock().expect("imap watcher lock");
         // The full Spaces view also reads Circle membership. Never nest that
@@ -3133,18 +3476,29 @@ impl UniSyncEngine {
         if !self.otp_config().enabled || work_safe
             || self.local_allowed_spaces() & unisync_protocol::SPACE_MASK_PERSONAL == 0
         {
+            zeroize::Zeroize::zeroize(&mut config);
             return Err(EngineError::State("Mail codes are paused".into()));
         }
         if let Some(mut previous) = watcher.take() {
             previous.stop();
         }
         let eng = Arc::clone(self);
-        let handle = spawn_imap_watcher(config, move |input| {
+        let checkpoint = ImapCheckpoint::new(
+            &config,
+            self.storage.clone(),
+            self.identity.db_master_key(),
+        );
+        let handle = spawn_imap_watcher_with_checkpoint(config, Some(checkpoint), move |input| {
             let eng = Arc::clone(&eng);
             async move {
-                if !eng.get_spaces_state().work_safe && eng.capture_otp(input).await.is_err() {
-                    warn!("Failed to capture a mail code");
+                if eng.get_spaces_state().work_safe {
+                    return false;
                 }
+                if eng.capture_otp(input).await.is_err() {
+                    warn!("Failed to capture a mail code");
+                    return false;
+                }
+                true
             }
         })?;
         *watcher = Some(handle);
@@ -3152,6 +3506,15 @@ impl UniSyncEngine {
     }
 
     pub fn imap_watcher_running(&self) -> bool {
+        self.imap_watcher_status().running
+    }
+
+    pub fn imap_watcher_status(&self) -> ImapWatcherStatus {
+        self.imap_watcher.lock().expect("imap watcher lock").as_ref()
+            .map(ImapOtpWatcherHandle::status).unwrap_or_default()
+    }
+
+    pub fn has_imap_watcher(&self) -> bool {
         self.imap_watcher.lock().expect("imap watcher lock").is_some()
     }
 
@@ -3365,7 +3728,7 @@ impl UniSyncEngine {
                 return Err(EngineError::State("spilled manifest size mismatch".into()));
             }
             for entry in &entries {
-                validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
+                unisync_protocol::validate_clipboard_relative_path(&entry.relative_path).map_err(EngineError::State)?;
             }
             entries
         } else {
@@ -3383,7 +3746,7 @@ impl UniSyncEngine {
             let mut child_hashes = Vec::new();
             if resolved_manifest.is_empty() {
                 let name = blob.file_name.as_deref().unwrap_or("file.bin");
-                validate_relative_path(name).map_err(EngineError::State)?;
+                unisync_protocol::validate_clipboard_relative_path(name).map_err(EngineError::State)?;
                 let path = join_relative_path(&stage, name);
                 self.pull_remote_blob_to_path(
                     record.id,
@@ -3397,7 +3760,7 @@ impl UniSyncEngine {
                 roots.push(path);
             }
             for entry in &resolved_manifest {
-                validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
+                unisync_protocol::validate_clipboard_relative_path(&entry.relative_path).map_err(EngineError::State)?;
                 let path = join_relative_path(&stage, &entry.relative_path);
                 if entry.is_dir {
                     std::fs::create_dir_all(&path)?;
@@ -3416,7 +3779,7 @@ impl UniSyncEngine {
                     files.push((entry.blake3, path));
                     child_hashes.push(entry.blake3);
                 }
-                let top = stage.join(entry.relative_path.split('/').next().unwrap());
+                let top = join_relative_path(&stage, entry.relative_path.split('/').next().unwrap());
                 if seen.insert(top.clone()) {
                     roots.push(top);
                 }
@@ -3524,6 +3887,34 @@ impl UniSyncEngine {
             }
         }
 
+        let name = format!("{item_id}-{}.part", hex::encode(blob_hash));
+        let lock = {
+            let mut resumes = self.attachment_resumes.lock().expect("attachment resumes lock");
+            resumes.retain(|_, (lock, _)| lock.strong_count() > 0);
+            if let Some(lock) = resumes.get(&name).and_then(|(lock, _)| lock.upgrade()) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                resumes.insert(name.clone(), (Arc::downgrade(&lock), expected_size));
+                lock
+            }
+        };
+        let resume_guard = Arc::new(lock.lock_owned().await);
+        let (partials, budget) = {
+            let config = self.config.read().expect("cfg lock");
+            (config.data_dir.join("clipboard-partials"), config.max_storage_bytes)
+        };
+        let partial = if expected_size <= budget {
+            let held = Arc::clone(&resume_guard);
+            let resumes = Arc::clone(&self.attachment_resumes);
+            tokio::task::spawn_blocking(move || {
+                let _held = held;
+                let resumes = resumes.lock().expect("attachment resumes lock");
+                prepare_clipboard_partial(&partials, &name, expected_size, budget, &resumes)
+            }).await.map_err(|error| EngineError::State(error.to_string()))??
+        } else {
+            None
+        };
         let candidates = self.blob_candidates(preferred_peer).await;
         let mut last_err = None;
         for peer in candidates {
@@ -3535,7 +3926,7 @@ impl UniSyncEngine {
                 }
             };
             match self
-                .pull_blob_from_link_to_path(&link, item_id, blob_hash, expected_size, &dest)
+                .pull_blob_from_link_to_path(&link, item_id, blob_hash, expected_size, &dest, partial.as_deref(), &resume_guard)
                 .await
             {
                 Ok(path) => return Ok(path),
@@ -3546,6 +3937,7 @@ impl UniSyncEngine {
         Err(last_err.unwrap_or_else(|| BlobError::NotFound(hex::encode(blob_hash)).into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn pull_blob_from_link_to_path(
         &self,
         link: &ActivePeerLink,
@@ -3553,36 +3945,49 @@ impl UniSyncEngine {
         blob_hash: [u8; 32],
         expected_size: u64,
         dest: &Path,
+        partial: Option<&Path>,
+        resume_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<PathBuf, EngineError> {
-        let dest_owned = dest.to_path_buf();
+        let dest = dest.to_path_buf();
+        let partial = partial.map(Path::to_path_buf);
+        let guard = Arc::clone(resume_guard);
         let mut assembler = tokio::task::spawn_blocking(move || {
-            FileChunkAssembler::new(blob_hash, expected_size, &dest_owned)
-        })
-        .await
-        .map_err(|e| EngineError::State(e.to_string()))??;
-        let mut offset = 0u64;
-
-        loop {
-            let (data, eof) = self
-                .read_blob_chunk(link, item_id, blob_hash, offset, expected_size)
-                .await?;
-            let chunk_len = data.len() as u64;
-            let chunk_offset = offset;
-            assembler = tokio::task::spawn_blocking(move || -> Result<FileChunkAssembler, BlobError> {
-                assembler.push_chunk(chunk_offset, &data)?;
-                Ok(assembler)
-            })
-            .await
-            .map_err(|e| EngineError::State(e.to_string()))??;
-            offset += chunk_len;
-            if eof {
-                break;
+            let _guard = guard;
+            if let Some(path) = partial {
+                FileChunkAssembler::resume(blob_hash, expected_size, dest, path)
+            } else {
+                FileChunkAssembler::new(blob_hash, expected_size, dest)
             }
+        }).await.map_err(|error| EngineError::State(error.to_string()))??;
+        while assembler.written() < expected_size {
+            let offset = assembler.written();
+            let next = offset.saturating_add(FILE_CHUNK_SIZE as u64);
+            let (first, second) = tokio::join!(
+                self.read_blob_chunk(link, item_id, blob_hash, offset, expected_size),
+                async {
+                    if next < expected_size {
+                        self.read_blob_chunk(link, item_id, blob_hash, next, expected_size).await.map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            );
+            let (first, _) = first?;
+            let guard = Arc::clone(resume_guard);
+            assembler = tokio::task::spawn_blocking(move || -> Result<FileChunkAssembler, EngineError> {
+                let _guard = guard;
+                assembler.push_chunk(offset, &first)?;
+                if let Some((second, _)) = second? {
+                    assembler.push_chunk(next, &second)?;
+                }
+                Ok(assembler)
+            }).await.map_err(|error| EngineError::State(error.to_string()))??;
         }
-        let path = tokio::task::spawn_blocking(move || assembler.finalize_and_verify())
-            .await
-            .map_err(|e| EngineError::State(e.to_string()))??;
-        Ok(path)
+        let guard = Arc::clone(resume_guard);
+        Ok(tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            assembler.finalize_and_verify()
+        }).await.map_err(|error| EngineError::State(error.to_string()))??)
     }
 
     // -------------------------------------------------------------------------
@@ -3610,13 +4015,21 @@ impl UniSyncEngine {
 
         self.ensure_connected(peer_id).await?;
 
-        let (entries, source_map, total_bytes) =
-            tokio::task::spawn_blocking(move || collect_transfer_entries(&paths))
+        let manifest =
+            tokio::task::spawn_blocking(move || collect_transfer_manifest(&paths))
                 .await
                 .map_err(|e| EngineError::State(e.to_string()))??;
+        let entries = manifest.entries;
+        let source_map = manifest.sources;
+        let total_bytes = manifest.total_bytes;
+        let note_with_skips = crate::transfer::append_transfer_note(
+            note.clone(),
+            &format!("{} items skipped. Examples", manifest.skipped_count),
+            &manifest.skipped,
+        );
 
         if entries.is_empty() {
-            return Err(EngineError::State("no readable files or folders found".into()));
+            return Err(EngineError::State(format!("no readable files or folders found. {}", manifest.skipped.join(", "))));
         }
 
         let transfer_id = Uuid::now_v7();
@@ -3636,7 +4049,7 @@ impl UniSyncEngine {
             eta_secs: None,
             current_file: None,
             status: TransferStatus::Offered,
-            note: note.clone(),
+            note: note_with_skips,
             save_dir: None,
             saved_paths: Vec::new(),
             error: None,
@@ -3670,7 +4083,11 @@ impl UniSyncEngine {
                     .await
                     .map_err(|e| e.to_string())?;
                 send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
-                send.write_wire(&offer).await.map_err(|e| e.to_string())?;
+                send.write_wire(&offer).await.map_err(|error| match error {
+                    NetworkError::Protocol(unisync_protocol::ProtocolError::FrameTooLarge { .. }) =>
+                        "This folder has too many or too-long paths for one offer. Send it in smaller groups.".to_owned(),
+                    other => other.to_string(),
+                })?;
                 send.finish().await;
                 if let Some(WireMessage::FileTransferResponse {
                     transfer_id: id,
@@ -3824,7 +4241,7 @@ impl UniSyncEngine {
         Ok(snapshot)
     }
 
-    /// Sends files/folders to multiple connected Circle devices simultaneously.
+    /// Sends files and folders to connected Circle devices in recipient order.
     pub async fn send_files_to_peers(
         self: &Arc<Self>,
         peer_ids: Vec<DeviceId>,
@@ -4019,12 +4436,10 @@ impl UniSyncEngine {
             return;
         }
 
-        let started_at = Instant::now();
         if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
             if st.cancel_flag.load(Ordering::Acquire) {
                 return;
             }
-            st.started_at = started_at;
             st.sender_accepted = true;
             if recovering {
                 st.completed_file_bytes = 0;
@@ -4045,13 +4460,14 @@ impl UniSyncEngine {
             .map(|r| (r.file_index, r.byte_offset))
             .collect();
 
+        let mut last_file_snapshot = Instant::now();
         for entry in entries.iter().filter(|e| !e.is_dir) {
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
             let local_path = {
                 let mut found = None;
-                let _ = self.transfers.progress(transfer_id, |st| {
+                let _ = self.transfers.progress_if(transfer_id, false, |st| {
                     found = st.local_sources.get(&entry.file_index).cloned();
                     st.snapshot.current_file = Some(entry.relative_path.clone());
                     st.active_file_bytes = 0;
@@ -4100,6 +4516,9 @@ impl UniSyncEngine {
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut last_emit = Instant::now();
+                    let _ = self.transfers.progress_if(transfer_id, false, |st| {
+                        st.active_file_bytes = start_offset;
+                    });
                     let file = tokio::fs::File::open(&local_path)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -4124,23 +4543,14 @@ impl UniSyncEngine {
                         |file_bytes_sent| {
                             let should_emit =
                                 last_emit.elapsed() >= std::time::Duration::from_millis(120);
-                            if !should_emit {
+                            if !should_emit && file_bytes_sent < entry.size_bytes {
                                 return;
                             }
-                            if let Some(snap) = self.transfers.progress(transfer_id, |st| {
-                                st.active_file_bytes = file_bytes_sent;
-                                let total_done =
-                                    st.completed_file_bytes.saturating_add(file_bytes_sent);
-                                st.snapshot.transferred_bytes =
-                                    total_done.min(st.snapshot.total_bytes);
-                                let (bps, eta) = compute_speed_and_eta(
-                                    st.snapshot.transferred_bytes,
-                                    st.snapshot.total_bytes,
-                                    st.started_at,
-                                );
-                                st.snapshot.bytes_per_sec = bps;
-                                st.snapshot.eta_secs = eta;
-                            }) {
+                            if let Some(snap) =
+                                self.transfers.progress_if(transfer_id, should_emit, |st| {
+                                    st.record_file_progress(file_bytes_sent);
+                                })
+                            {
                                 last_emit = Instant::now();
                                 self.emit_transfer_updated(snap);
                             }
@@ -4165,21 +4575,18 @@ impl UniSyncEngine {
 
             match res {
                 Ok(()) => {
-                    if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
+                    let should_emit = last_file_snapshot.elapsed() >= std::time::Duration::from_millis(120);
+                    // The receiver journals each install. After restart the sender queries its
+                    // checkpoints, so per-file sender progress does not need another disk write.
+                    if let Some(snap) = self.transfers.progress_if(transfer_id, should_emit, |st| {
                         st.completed_file_bytes =
                             st.completed_file_bytes.saturating_add(entry.size_bytes);
                         st.active_file_bytes = 0;
                         st.snapshot.completed_files = st.snapshot.completed_files.saturating_add(1);
                         st.snapshot.transferred_bytes =
                             st.completed_file_bytes.min(st.snapshot.total_bytes);
-                        let (bps, eta) = compute_speed_and_eta(
-                            st.snapshot.transferred_bytes,
-                            st.snapshot.total_bytes,
-                            st.started_at,
-                        );
-                        st.snapshot.bytes_per_sec = bps;
-                        st.snapshot.eta_secs = eta;
                     }) {
+                        last_file_snapshot = Instant::now();
                         self.emit_transfer_updated(snap);
                     }
                 }
@@ -4210,6 +4617,7 @@ impl UniSyncEngine {
                 st.snapshot.status = TransferStatus::Completed;
                 st.snapshot.transferred_bytes = st.snapshot.total_bytes;
                 st.snapshot.current_file = None;
+                st.snapshot.bytes_per_sec = 0;
                 st.snapshot.eta_secs = Some(0);
             }
         }) {
@@ -4240,7 +4648,7 @@ impl UniSyncEngine {
                 std::fs::create_dir_all(&save_dir)?;
                 let save_dir = std::fs::canonicalize(save_dir)?;
 
-                let (peer_id, entries) = {
+                let peer_id = {
                     let snap = transfers
                         .get_snapshot(transfer_id)
                         .ok_or_else(|| EngineError::State("transfer not found".into()))?;
@@ -4252,15 +4660,8 @@ impl UniSyncEngine {
                     if snap.status != TransferStatus::Offered {
                         return Err(EngineError::State("offer already decided".into()));
                     }
-                    (snap.peer_device_id, snap.entries)
+                    snap.peer_device_id
                 };
-
-                // Pre-create any directory entries safely under `save_dir`
-                for entry in entries.iter().filter(|e| e.is_dir) {
-                    let dir = crate::transfer::checked_destination(&save_dir, &entry.relative_path)
-                        .map_err(EngineError::State)?;
-                    std::fs::create_dir_all(dir)?;
-                }
 
                 let decided = transfers
                     .decide_incoming(transfer_id, Some(save_dir), None)
@@ -4423,6 +4824,23 @@ impl UniSyncEngine {
             .await;
             return;
         };
+        if let Some(root) = snap.save_dir.filter(|_| expected_remaining_bytes != 0) {
+            let space = tokio::task::spawn_blocking(move || {
+                crate::transfer::check_transfer_space(&root, expected_remaining_bytes)
+            }).await.map_err(|_| "could not check the download folder's free space".to_owned()).and_then(|result| result);
+            if let Err(reason) = space {
+                if let Some(updated) = self.transfers.update_state(transfer_id, |state| {
+                    state.snapshot.status = TransferStatus::Failed;
+                    state.snapshot.error = Some(reason.clone());
+                    state.snapshot.bytes_per_sec = 0;
+                    state.snapshot.eta_secs = None;
+                }) {
+                    self.emit_transfer_updated(updated);
+                }
+                nack_file(&mut send, transfer_id, file_index, reason).await;
+                return;
+            }
+        }
         let cancel_flag = self
             .transfers
             .cancel_flag(transfer_id)
@@ -4454,20 +4872,13 @@ impl UniSyncEngine {
             },
             |file_bytes_recv| {
                 let should_emit = last_emit.elapsed() >= std::time::Duration::from_millis(120);
-                if !should_emit {
+                if !should_emit
+                    && file_bytes_recv < start_offset.saturating_add(expected_remaining_bytes)
+                {
                     return;
                 }
-                if let Some(updated) = self.transfers.progress(transfer_id, |st| {
-                    st.active_file_bytes = file_bytes_recv;
-                    let total_done = st.completed_file_bytes.saturating_add(file_bytes_recv);
-                    st.snapshot.transferred_bytes = total_done.min(st.snapshot.total_bytes);
-                    let (bps, eta) = compute_speed_and_eta(
-                        st.snapshot.transferred_bytes,
-                        st.snapshot.total_bytes,
-                        st.started_at,
-                    );
-                    st.snapshot.bytes_per_sec = bps;
-                    st.snapshot.eta_secs = eta;
+                if let Some(updated) = self.transfers.progress_if(transfer_id, should_emit, |st| {
+                    st.record_file_progress(file_bytes_recv);
                 }) {
                     last_emit = Instant::now();
                     self.emit_transfer_updated(updated);
@@ -4500,7 +4911,9 @@ impl UniSyncEngine {
 
         match outcome {
             Ok(updated) => {
-                self.emit_transfer_updated(updated);
+                if let Some(updated) = updated {
+                    self.emit_transfer_updated(updated);
+                }
                 ack_file(&mut send, transfer_id, file_index).await;
             }
             Err(err) => {
@@ -4589,7 +5002,7 @@ impl UniSyncEngine {
         offset: u64,
         size: u64,
     ) -> Result<(Vec<u8>, bool), EngineError> {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             let (mut send, mut recv) = self.open_bi_on_link(link).await?;
             send.set_priority(crate::transfer::STREAM_PRIORITY_BLOB);
             send.write_wire(&WireMessage::PullBlobRequest {
@@ -4613,7 +5026,7 @@ impl UniSyncEngine {
                     && hash == blob_hash
                     && pos == offset
                     && total_size == size
-                    && data.len() <= FILE_CHUNK_SIZE
+                    && data.len() as u64 == size.saturating_sub(offset).min(FILE_CHUNK_SIZE as u64)
                     && (eof || !data.is_empty())
                     && offset
                         .checked_add(data.len() as u64)
@@ -4647,102 +5060,41 @@ impl UniSyncEngine {
     }
 
     fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
-        let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes)?;
+        let now = now_unix_ms();
+        self.expire_otp_badges(now)?;
+        let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(0); };
+        let gc = self.storage.run_gc_with_expirations(now, ttl, max_bytes, Some(self.device_id()))?;
         self.notify_expired_items(&gc.expired);
-        let count = gc.orphaned.len();
-        for hash in gc.orphaned {
-            let _ = self.blob_store.delete_blob(&hash);
+        if let Ok((circle, epoch)) = self.circle_id_and_epoch() {
+            let peers: Vec<_> = self.active_members().into_iter().map(|member| member.device_id)
+                .filter(|id| *id != self.device_id()).collect();
+            self.storage.compact_acknowledged_tombstones(circle, epoch, &peers)?;
+        }
+        let mut candidates = gc.orphaned;
+        candidates.extend(self.blob_store.stale_blob_candidates()?);
+        let count = self.delete_unreferenced_blobs(candidates)?;
+        if let Ok(resumes) = self.attachment_resumes.try_lock() {
+            let (dir, limit) = {
+                let config = self.config.read().expect("cfg lock");
+                (config.data_dir.join("clipboard-partials"), config.max_storage_bytes)
+            };
+            if dir.exists() {
+                prepare_clipboard_partial(&dir, "", 0, limit, &resumes)?;
+            }
         }
         self.clean_clipboard_cache()?;
         Ok(count)
     }
 
-    pub fn export_backup(&self, passphrase: &str) -> Result<Vec<u8>, EngineError> {
-        let items = self.storage.export_all_visible_items()?;
-        let mut blobs = Vec::new();
-        let mut exported_hashes: HashSet<[u8; 32]> = HashSet::new();
-        let mut collect_blob = |hash: [u8; 32]| {
-            if !exported_hashes.insert(hash) {
-                return;
-            }
-            if self.blob_store.has_blob(&hash) {
-                if let Ok(bytes) = self.blob_store.get_bytes(&hash) {
-                    blobs.push(BackupBlob {
-                        blake3: hash,
-                        bytes,
-                    });
-                }
-            }
-        };
-
-        for item in &items {
-            for rep in &item.representations {
-                let Some(bref) = &rep.blob_ref else {
-                    continue;
-                };
-                collect_blob(bref.blob_hash);
-                for entry in &bref.file_manifest {
-                    if !entry.is_dir {
-                        collect_blob(entry.blake3);
-                    }
-                }
-                if rep.mime_type == SPILLED_MANIFEST_MIME && self.blob_store.has_blob(&bref.blob_hash) {
-                    if let Ok(raw) = self.blob_store.get_bytes(&bref.blob_hash) {
-                        if let Ok(entries) = ciborium::from_reader::<Vec<FileEntry>, _>(raw.as_slice()) {
-                            for entry in entries {
-                                if !entry.is_dir {
-                                    collect_blob(entry.blake3);
-                                }
-                            }
-                        }
-                    }
-                }
+    fn delete_unreferenced_blobs(&self, hashes: Vec<[u8; 32]>) -> Result<usize, EngineError> {
+        let mut count = 0;
+        for hash in hashes.into_iter().collect::<HashSet<_>>() {
+            if let Some(result) = self.storage.with_unreferenced_blob(&hash, Some(self.device_id()), || self.blob_store.delete_blob(&hash))? {
+                result?;
+                count += 1;
             }
         }
-        let archive = BackupArchive {
-            schema_version: 1,
-            exported_at_ms: now_unix_ms(),
-            items,
-            blobs,
-        };
-        Ok(export_encrypted_backup(&archive, passphrase)?)
-    }
-
-    pub fn import_backup(&self, sealed: &[u8], passphrase: &str) -> Result<usize, EngineError> {
-        let archive = import_encrypted_backup(sealed, passphrase)?;
-        for blob in &archive.blobs {
-            self.blob_store.put_bytes(&blob.bytes)?;
-        }
-        let mut imported = 0;
-        for item in &archive.items {
-            self.clock.observe(item.updated_hlc);
-            if matches!(
-                self.storage.insert_or_merge_paste(item, &[], false)?,
-                InsertOutcome::Inserted(_) | InsertOutcome::PromotedExisting(_)
-            ) {
-                for rep in &item.representations {
-                    if rep.mime_type == SPILLED_MANIFEST_MIME {
-                        if let Some(mref) = &rep.blob_ref {
-                            if let Ok(raw) = self.blob_store.get_bytes(&mref.blob_hash) {
-                                if let Ok(entries) =
-                                    ciborium::from_reader::<Vec<FileEntry>, _>(raw.as_slice())
-                                {
-                                    let child_hashes: Vec<[u8; 32]> = entries
-                                        .iter()
-                                        .filter(|e| !e.is_dir)
-                                        .map(|e| e.blake3)
-                                        .collect();
-                                    let _ =
-                                        self.storage.index_manifest_hashes(item.id, &child_hashes);
-                                }
-                            }
-                        }
-                    }
-                }
-                imported += 1;
-            }
-        }
-        Ok(imported)
+        Ok(count)
     }
 
     // -------------------------------------------------------------------------
@@ -4823,8 +5175,8 @@ impl UniSyncEngine {
         // All other ALPNs (Personal Pairing, Team Dispatch, Team Join, Team Nearby Join) pass
         // through the central Personal/Team firewall (`QuicTransport::classify_and_authorize_incoming`).
         match self.quic.classify_and_authorize_incoming(conn) {
-            Ok(IncomingConnection::PersonalPair { conn, .. }) => {
-                self.handle_incoming_pairing_quic(conn).await;
+            Ok(IncomingConnection::PersonalPair { conn, peer_id, .. }) => {
+                self.handle_incoming_pairing_quic(conn, peer_id).await;
             }
             Ok(IncomingConnection::PersonalNearbyPair { conn, .. }) => {
                 self.serve_nearby_pairing(conn).await;
@@ -4866,12 +5218,25 @@ impl UniSyncEngine {
         }
     }
 
-    async fn handle_incoming_pairing_quic(self: &Arc<Self>, conn: quinn::Connection) {
-        let Ok((send, recv)) = conn.accept_bi().await else {
+    async fn handle_incoming_pairing_quic(
+        self: &Arc<Self>,
+        conn: quinn::Connection,
+        peer_id: DeviceId,
+    ) {
+        let source = PairingSource::address(conn.remote_address().ip());
+        let Some(_slot) = self.nearby_pairing.admit(source) else {
             return;
         };
-        self.serve_pairing_stream(PeerSendStream::Quic(send), PeerRecvStream::Quic(recv))
-            .await;
+        let Ok(Ok((send, recv))) =
+            tokio::time::timeout(PAIRING_EXCHANGE_TIMEOUT, conn.accept_bi()).await
+        else {
+            return;
+        };
+        let closed = async {
+            conn.closed().await;
+        };
+        let (send, recv) = (PeerSendStream::Quic(send), PeerRecvStream::Quic(recv));
+        self.serve_pairing_stream(peer_id, send, recv, closed).await;
     }
 
     /// Acceptor side of SPAKE2 pairing, identical for direct QUIC and iroh.
@@ -4880,93 +5245,202 @@ impl UniSyncEngine {
     /// session cache (even after the PIN/QR was consumed or cleared) without touching the guard;
     /// a byte-identical Proof after commit re-sends the cached Commit without signing another
     /// epoch. Any other session needs the armed credential and consumes its single attempt.
+    /// Consent: once the secret is proved, the joining device is shown to this device's user and
+    /// nothing is signed until they approve (see [`Self::offer_pairing`]).
     /// Atomicity: the new epoch is durably persisted BEFORE the Commit is sent.
+    /// `peer_id` is the identity that the connection itself has authenticated.
     async fn serve_pairing_stream(
         self: &Arc<Self>,
+        peer_id: DeviceId,
         mut send: PeerSendStream,
         mut recv: PeerRecvStream,
+        closed: impl Future<Output = ()> + Send,
     ) {
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) = recv.read_wire().await
-        else {
+        let handshake = self.receive_pairing_proof(peer_id, &mut send, &mut recv);
+        let Ok(Some(proof)) = tokio::time::timeout(PAIRING_EXCHANGE_TIMEOUT, handshake).await else {
             return;
         };
-        let session_id = intent.session_id;
-
-        let offer_res: Result<PairingOffer, String> = {
-            if self.circle_key_freshness() == Some(KeyStatus::Stale) {
-                Err("circle key is stale; sync with an active member before pairing".to_string())
-            } else {
-                let now = now_unix_ms();
-                let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
-                let pending = self
-                    .pending_pairing
-                    .lock()
-                    .expect("pairing lock")
-                    .as_ref()
-                    .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms));
-                let mut guard = self.pairing_guard.lock().expect("guard lock");
-                table.prune_with_guard(now, &mut guard);
-                match table.lookup_intent(now, &intent) {
-                    Some(replayed) => replayed.map_err(|e| e.to_string()),
-                    None => match pending {
-                        None => Err("pairing not active on acceptor".to_string()),
-                        Some((_, _, expires_at_ms)) if now > expires_at_ms => {
-                            Err("pairing code expired".to_string())
-                        }
-                        Some((mode, secret, expires_at_ms)) => table
-                            .handle_intent(
-                                now,
-                                &self.identity,
-                                self.local_profile(),
-                                mode,
-                                &secret,
-                                expires_at_ms,
-                                &mut guard,
-                                &intent,
-                            )
-                            .map_err(|e| e.to_string()),
-                    },
-                }
-            }
+        let session_id = proof.session_id;
+        let checked = {
+            let hold_ms = nearby_pairing::APPROVAL_WINDOW.as_millis() as u64 + 30_000;
+            let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+            let mut guard = self.pairing_guard.lock().expect("guard lock");
+            let checked = table.check_proof(now_unix_ms(), hold_ms, &proof, &mut guard);
+            self.save_pairing_failures(&guard);
+            checked
         };
-        let offer = match offer_res {
-            Ok(o) => o,
-            Err(reason) => {
-                send_pairing_cancel(&mut send, session_id, reason).await;
+        let mut approval = None;
+        let refusal = match checked {
+            Ok(ProofCheck::Verified { profile, mode }) if !self.is_pre_approved(&session_id) => {
+                let (decision, join) = tokio::select! {
+                    decision = self.approve_join(session_id, mode, &profile) => decision,
+                    // The joining device may come back on another route with the same session.
+                    () = closed => return,
+                };
+                approval = Some(join);
+                decision.refusal()
+            }
+            Ok(_) => None,
+            Err(error) => {
+                debug!("pairing proof refused: {error}");
+                send_pairing_cancel(&mut send, session_id, public_pairing_reason(&error)).await;
                 return;
             }
         };
-        if send
-            .write_wire(&WireMessage::Pairing(PairingMessage::Offer(offer)))
-            .await
-            .is_err()
-        {
+        if let Some(reason) = refusal {
+            send_pairing_cancel(&mut send, session_id, reason.into()).await;
             return;
         }
+        self.commit_pairing(&mut send, &proof, approval.as_ref())
+            .await;
+    }
 
-        let Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof)))) = recv.read_wire().await
+    fn is_pre_approved(&self, session_id: &[u8; 16]) -> bool {
+        self.pre_approved_sessions
+            .lock()
+            .expect("pre-approved sessions")
+            .contains_key(session_id)
+    }
+
+    /// Answers the Intent and returns the Proof. A refusal has already been sent on `None`.
+    async fn receive_pairing_proof(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        send: &mut PeerSendStream,
+        recv: &mut PeerRecvStream,
+    ) -> Option<PairingProof> {
+        let Ok(Some(WireMessage::Pairing(PairingMessage::Intent(intent)))) =
+            recv.read_wire_within(MAX_UNPAIRED_FRAME_SIZE).await
         else {
-            return;
+            return None;
         };
+        let session_id = intent.session_id;
 
+        let offer = match self.answer_pairing_intent(peer_id, &intent) {
+            Ok(offer) => offer,
+            Err(reason) => {
+                send_pairing_cancel(send, session_id, reason).await;
+                return None;
+            }
+        };
+        send.write_wire(&WireMessage::Pairing(PairingMessage::Offer(offer)))
+            .await
+            .ok()?;
+        match recv.read_wire_within(MAX_UNPAIRED_FRAME_SIZE).await {
+            Ok(Some(WireMessage::Pairing(PairingMessage::Proof(proof))))
+                if proof.session_id == session_id =>
+            {
+                Some(proof)
+            }
+            _ => None,
+        }
+    }
+
+    fn answer_pairing_intent(
+        &self,
+        peer_id: DeviceId,
+        intent: &PairingIntent,
+    ) -> Result<PairingOffer, String> {
+        if self.circle_key_freshness() == Some(KeyStatus::Stale) {
+            return Err(STALE_CIRCLE_KEY.into());
+        }
+        let now = now_unix_ms();
+        let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+        let pending = self
+            .pending_pairing
+            .lock()
+            .expect("pairing lock")
+            .as_ref()
+            .map(|p| (p.mode, p.secret_bytes.clone(), p.expires_at_ms, p.ask_first));
+        let mut guard = self.pairing_guard.lock().expect("guard lock");
+        table.prune_with_guard(now, &mut guard);
+        if let Some(replayed) = table.lookup_intent(now, intent) {
+            return replayed.map_err(|e| public_pairing_reason(&e));
+        }
+        // A device that was told to join again may use its code once more, until a new one is
+        // shown. That takes nothing from the single attempt of the displayed code, but a failure
+        // counts like any other. The connection must belong to the device named in the request.
+        let circle = membership_tag(self.circle.read().expect("circle lock").as_ref());
+        let mut own_attempt = PairingGuard::with_failures(guard.failures());
+        let earlier = (peer_id == intent.initiator_device_id)
+            .then(|| {
+                self.nearby_pairing
+                    .take_join_code(intent.session_id, peer_id, intent.mode, &circle)
+            })
+            .flatten()
+            .map(|secret| (intent.mode, secret, now.saturating_add(60_000), true));
+        let attempt = if earlier.is_some() {
+            &mut own_attempt
+        } else {
+            &mut *guard
+        };
+        let Some((mode, secret, expires_at_ms, ask_first)) = earlier.or(pending) else {
+            return Err("Pairing is not open on the other device. Show a new code there.".into());
+        };
+        if now > expires_at_ms {
+            return Err("The pairing code expired. Show a new code on the other device.".into());
+        }
+        let offer = table.handle_intent(
+            now,
+            &self.identity,
+            self.local_profile(),
+            mode,
+            &secret,
+            expires_at_ms,
+            attempt,
+            intent,
+        );
+        for _ in guard.failures()..own_attempt.failures() {
+            guard.record_failure();
+        }
+        self.save_pairing_failures(&guard);
+        let offer = offer.map_err(|e| {
+            debug!("pairing intent refused: {e}");
+            public_pairing_reason(&e)
+        })?;
+        if ask_first {
+            self.nearby_pairing
+                .remember_join_code(intent.session_id, mode, secret);
+        } else {
+            let mut approved = self
+                .pre_approved_sessions
+                .lock()
+                .expect("pre-approved sessions");
+            approved.retain(|_, since| since.elapsed() < std::time::Duration::from_secs(3600));
+            approved.insert(intent.session_id, Instant::now());
+        }
+        Ok(offer)
+    }
+
+    /// Signs the joining device into the circle (once per session) and sends it the result.
+    /// `approval` is this device's user's answer, unless the code was shown for unattended use.
+    async fn commit_pairing(
+        self: &Arc<Self>,
+        send: &mut PeerSendStream,
+        proof: &PairingProof,
+        approval: Option<&JoinApproval>,
+    ) {
+        let session_id = proof.session_id;
         let outcome = {
             let now = now_unix_ms();
             let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
             let mut pguard = self.pairing_guard.lock().expect("guard lock");
             let mut circle_guard = self.circle.write().expect("circle lock");
-            let res = table.handle_proof_at(now, &proof, &mut pguard, |identity, profile| {
+            let res = table.handle_proof_at(now, proof, &mut pguard, |identity, profile| {
                 let current = circle_guard
                     .as_ref()
                     .ok_or_else(|| PairingError::Spake2("missing local circle".into()))?;
                 if current.key_status() == KeyStatus::Stale {
-                    return Err(PairingError::Spake2(
-                        "circle key is stale; sync with an active member before pairing".into(),
-                    ));
+                    return Err(PairingError::Rejected(STALE_CIRCLE_KEY.into()));
+                }
+                let decision = approval.map(|join| join.for_commit(&current.membership_tag()));
+                if let Some(reason) = decision.and_then(|decision| decision.refusal()) {
+                    return Err(PairingError::Rejected(reason.into()));
                 }
                 let mut next = current.clone();
                 self.connectivity
                     .validate_profile(&self.storage, current, self.device_id(), profile)
-                    .map_err(PairingError::Spake2)?;
+                    .map_err(PairingError::Rejected)?;
                 self.reconcile_team_identity(current)
                     .map_err(|e| PairingError::Serialization(e.to_string()))?;
                 next.add_member(identity, profile.clone())?;
@@ -4978,8 +5452,10 @@ impl UniSyncEngine {
                         ))
                     })?;
                 *circle_guard = Some(next.clone());
+                self.nearby_pairing.use_joins(profile.device_id);
                 Ok(next)
             });
+            self.save_pairing_failures(&pguard);
             res.map(|o| {
                 let info = circle_guard.as_ref().map(|c| {
                     (
@@ -5001,7 +5477,7 @@ impl UniSyncEngine {
                 let _ = send
                     .write_wire(&WireMessage::Pairing(PairingMessage::Commit(o.commit)))
                     .await;
-                finish_and_drain(&mut send, std::time::Duration::from_secs(3)).await;
+                finish_and_drain(send, std::time::Duration::from_secs(3)).await;
 
                 if let (Some(joined_profile), Some((new_epoch, circle_id, epoch_num, member_count))) =
                     (o.newly_joined, info)
@@ -5022,7 +5498,8 @@ impl UniSyncEngine {
                 }
             }
             Err(e) => {
-                send_pairing_cancel(&mut send, session_id, e.to_string()).await;
+                debug!("pairing commit failed: {e}");
+                send_pairing_cancel(send, session_id, public_pairing_reason(&e)).await;
             }
         }
     }
@@ -5093,11 +5570,41 @@ impl UniSyncEngine {
 
     #[cfg(feature = "iroh-transport")]
     async fn handle_incoming_pairing_iroh(self: &Arc<Self>, conn: iroh::endpoint::Connection) {
-        let Ok((send, recv)) = conn.accept_bi().await else {
+        // An iroh node can be dialled from anywhere, so answer only while a code is in use.
+        if !self.is_pairing_open() {
+            conn.close(5u32.into(), b"pairing is not open on this device");
+            return;
+        }
+        let source = PairingSource::Node(*conn.remote_id().as_bytes());
+        let Some(_slot) = self.nearby_pairing.admit(source) else {
             return;
         };
-        self.serve_pairing_stream(PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv))
-            .await;
+        let Ok(Ok((send, recv))) =
+            tokio::time::timeout(PAIRING_EXCHANGE_TIMEOUT, conn.accept_bi()).await
+        else {
+            return;
+        };
+        let closed = async {
+            conn.closed().await;
+        };
+        let peer_id = DeviceId::from_ed25519_pub(conn.remote_id().as_bytes());
+        let (send, recv) = (PeerSendStream::Iroh(send), PeerRecvStream::Iroh(recv));
+        self.serve_pairing_stream(peer_id, send, recv, closed).await;
+    }
+
+    /// A code is on display, or a device that already used one may still need its reply.
+    #[cfg(feature = "iroh-transport")]
+    fn is_pairing_open(&self) -> bool {
+        let now = now_unix_ms();
+        let pending = self.pending_pairing.lock().expect("pairing lock");
+        if pending.as_ref().is_some_and(|p| now <= p.expires_at_ms) {
+            return true;
+        }
+        drop(pending);
+        let mut table = self.pairing_sessions.lock().expect("pairing sessions lock");
+        let mut guard = self.pairing_guard.lock().expect("guard lock");
+        table.prune_with_guard(now, &mut guard);
+        !table.is_empty()
     }
 
     async fn handle_trusted_message(
@@ -5118,6 +5625,10 @@ impl UniSyncEngine {
         match msg {
             WireMessage::Hello { .. } | WireMessage::Heartbeat { .. } => None,
             WireMessage::ReplicaHello => self.replica_peer(from_peer).map(|_| WireMessage::ReplicaHello),
+            WireMessage::ReplicaRevisionHello => self.replica_peer(from_peer).map(|_| {
+                self.revision_capable_peers.lock().expect("revision peers lock").insert(from_peer);
+                WireMessage::ReplicaRevisionHello
+            }),
             WireMessage::ClipboardDownloadPolicyExchange { circle_id, update } => {
                 if self.circle_id_and_epoch().ok().map(|(circle, _)| circle) != Some(circle_id) {
                     return None;
@@ -5131,10 +5642,10 @@ impl UniSyncEngine {
                     WireMessage::ClipboardDownloadPolicyExchange { circle_id, update }
                 })
             }
-            WireMessage::ReplicaPush { state, live, bridge_source } => {
+            WireMessage::ReplicaPush { state, live, bridge_source, revision_digest } => {
                 let eng = Arc::clone(self);
                 let res = tokio::task::spawn_blocking(move || {
-                    eng.receive_replica(from_peer, *state, live, bridge_source)
+                    eng.receive_replica_revision(from_peer, *state, live, bridge_source, revision_digest)
                 })
                 .await;
                 match res {
@@ -5387,11 +5898,11 @@ impl UniSyncEngine {
                             .entries
                             .iter()
                             .find(|entry| entry.file_index == index && !entry.is_dir)?;
-                        let path = transfers.partial_path(transfer_id, index)?;
                         let completed = transfers.file_finished(transfer_id, index);
                         let offset = if completed {
                             entry.size_bytes
                         } else {
+                            let path = transfers.partial_path(transfer_id, index)?;
                             std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
                         };
                         return Some(WireMessage::FileTransferCheckpoint {
@@ -5416,28 +5927,52 @@ impl UniSyncEngine {
                 transfer_id,
                 sender_device_id: _,
                 sender_device_name,
-                entries,
+                mut entries,
                 total_bytes,
                 note,
-                created_at_ms,
+                created_at_ms: _,
             } => {
-                // Strictly validate every path in the incoming transfer manifest
-                for entry in &entries {
-                    if let Err(reason) = validate_relative_path(&entry.relative_path) {
-                        warn!("rejected unsafe file transfer offer from {from_peer}: {reason}");
-                        return Some(WireMessage::FileTransferResponse {
-                            transfer_id,
-                            accepted: false,
-                            reason: Some(format!("unsafe file path rejected: {reason}")),
-                            resume_offsets: Vec::new(),
-                        });
-                    }
+                let reject = |reason: &str| Some(WireMessage::FileTransferResponse {
+                    transfer_id,
+                    accepted: false,
+                    reason: Some(reason.into()),
+                    resume_offsets: Vec::new(),
+                });
+                let limit_error = if total_bytes > crate::transfer::MAX_TRANSFER_BYTES {
+                    Some(crate::transfer::TRANSFER_SIZE_LIMIT_MESSAGE)
+                } else if entries.len() > crate::transfer::MAX_TRANSFER_ENTRIES {
+                    Some(crate::transfer::TRANSFER_ENTRY_LIMIT_MESSAGE)
+                } else {
+                    None
+                };
+                if let Some(reason) = limit_error {
+                    let now = now_unix_ms();
+                    self.emit_transfer_updated(TransferSnapshot {
+                        transfer_id,
+                        direction: TransferDirection::Incoming,
+                        peer_device_id: from_peer,
+                        peer_device_name: from_peer.to_hex()[..8].to_owned(),
+                        total_files: entries.iter().filter(|entry| !entry.is_dir).count() as u32,
+                        entries: Vec::new(),
+                        completed_files: 0,
+                        total_bytes,
+                        transferred_bytes: 0,
+                        bytes_per_sec: 0,
+                        eta_secs: None,
+                        current_file: None,
+                        status: TransferStatus::Declined,
+                        note: None,
+                        save_dir: None,
+                        saved_paths: Vec::new(),
+                        error: Some(reason.into()),
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                    });
+                    return reject(reason);
                 }
                 let mut indices = std::collections::HashSet::new();
-                let mut names = std::collections::HashSet::new();
                 let size = entries.iter().try_fold(0u64, |sum, entry| {
                     if !indices.insert(entry.file_index)
-                        || !names.insert(&entry.relative_path)
                         || (entry.is_dir && entry.size_bytes != 0)
                     {
                         return None;
@@ -5445,13 +5980,15 @@ impl UniSyncEngine {
                     sum.checked_add(entry.size_bytes)
                 });
                 if size != Some(total_bytes) || entries.is_empty() {
-                    return Some(WireMessage::FileTransferResponse {
-                        transfer_id,
-                        accepted: false,
-                        reason: Some("invalid transfer manifest".into()),
-                        resume_offsets: Vec::new(),
-                    });
+                    return reject("invalid transfer manifest");
                 }
+                let renamed = match crate::transfer::prepare_incoming_names(&mut entries, cfg!(windows)) {
+                    Ok(renamed) => renamed,
+                    Err(reason) => return reject(reason),
+                };
+                let auto_accept = self.transfers.auto_accept_from_circle()
+                    && total_bytes <= crate::transfer::MAX_AUTO_ACCEPT_BYTES
+                    && !entries.iter().any(crate::transfer::requires_transfer_confirmation);
                 let total_files = entries.iter().filter(|e| !e.is_dir).count() as u32;
                 let now = now_unix_ms();
                 let resolved_peer_name = self
@@ -5477,11 +6014,14 @@ impl UniSyncEngine {
                     eta_secs: None,
                     current_file: None,
                     status: TransferStatus::Offered,
-                    note,
+                    note: crate::transfer::append_transfer_note(note.map(|mut text| {
+                        text.truncate(text.floor_char_boundary(2048));
+                        text
+                    }), "Renamed paths include", &renamed),
                     save_dir: None,
                     saved_paths: Vec::new(),
                     error: None,
-                    created_at_ms: if created_at_ms > 0 { created_at_ms } else { now },
+                    created_at_ms: now,
                     updated_at_ms: now,
                 };
                 let inserted = {
@@ -5507,11 +6047,18 @@ impl UniSyncEngine {
                 }
                 self.emit_transfer_updated(snapshot);
 
-                // Seamless Circle Quick-Save: auto-accept from trusted Circle devices when enabled!
-                if self.transfers.auto_accept_from_circle() {
+                if auto_accept {
                     let eng = self.clone();
                     tokio::spawn(async move {
-                        let _ = eng.accept_transfer(transfer_id, None).await;
+                        if let Err(error) = eng.accept_transfer(transfer_id, None).await {
+                            if let Some(snapshot) = eng.transfers.update_state(transfer_id, |state| {
+                                if state.snapshot.status == TransferStatus::Offered {
+                                    state.snapshot.error = Some(error.to_string());
+                                }
+                            }) {
+                                eng.emit_transfer_updated(snapshot);
+                            }
+                        }
                     });
                 }
                 None
@@ -6189,9 +6736,68 @@ fn utf8_prefix_bytes(s: &str, max_bytes: usize) -> Vec<u8> {
     s.as_bytes()[..end].to_vec()
 }
 
+fn prepare_clipboard_partial(
+    root: &Path, name: &str, expected: u64, budget: u64, resumes: &AttachmentResumes,
+) -> std::io::Result<Option<PathBuf>> {
+    std::fs::create_dir_all(root)?;
+    let mut other_parts = Vec::new();
+    let mut other_bytes = resumes.iter()
+        .filter(|(part, (lock, _))| part.as_str() != name && lock.strong_count() > 0)
+        .map(|(_, (_, size))| *size)
+        .fold(0u64, u64::saturating_add);
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.file_name() == name {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_name().to_str().and_then(|part| resumes.get(part))
+            .is_some_and(|(lock, _)| lock.strong_count() > 0)
+        {
+            continue;
+        }
+        let owned = path.extension().is_some_and(|ext| ext == "part")
+            && path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-'))
+                .is_some_and(|(id, hash)| Uuid::parse_str(id).is_ok() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !owned {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let modified = metadata.modified()?;
+        if modified.elapsed().is_ok_and(|age| age >= std::time::Duration::from_secs(86_400)) {
+            std::fs::remove_file(path)?;
+            continue;
+        }
+        other_bytes = other_bytes.saturating_add(metadata.len());
+        other_parts.push((modified, metadata.len(), path));
+    }
+    other_parts.sort_unstable();
+    for (_, size, path) in other_parts {
+        if other_bytes.saturating_add(expected) <= budget {
+            break;
+        }
+        std::fs::remove_file(path)?;
+        other_bytes -= size;
+    }
+    Ok((other_bytes.saturating_add(expected) <= budget).then(|| root.join(name)))
+}
+
 fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     for seg in relative_path.split('/') {
+        #[cfg(windows)]
+        if !unisync_protocol::valid_windows_file_name(seg) {
+            let hash = blake3::hash(seg.as_bytes()).to_hex();
+            let (stem, extension) = seg.rsplit_once('.').filter(|(_, ext)| {
+                !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            }).unwrap_or((seg, ""));
+            let name: String = stem.chars().map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }
+            }).take(60).collect();
+            let extension = if extension.is_empty() { String::new() } else { format!(".{extension}") };
+            out.push(format!("{name}-{}{extension}", &hash[..16]));
+            continue;
+        }
         out.push(seg);
     }
     out
@@ -6251,6 +6857,46 @@ async fn finish_and_drain(send: &mut PeerSendStream, wait: std::time::Duration) 
     }
 }
 
+const STALE_CIRCLE_KEY: &str =
+    "The other device must sync with its own Circle before it can add a device.";
+
+/// What an unapproved device is told. Internal error text stays in the local log.
+fn public_pairing_reason(error: &PairingError) -> String {
+    match error {
+        PairingError::Rejected(reason) => reason,
+        PairingError::LockedOut => {
+            "Pairing is locked on the other device after too many attempts. Reset it there."
+        }
+        PairingError::CredentialConsumed => {
+            "The pairing code was already used or has expired. Show a new code on the other device."
+        }
+        PairingError::VersionMismatch { .. } => {
+            "These devices use different pairing versions. Update UniSync on both."
+        }
+        PairingError::ConfirmMismatch => "The pairing code did not match.",
+        _ => "The other device could not complete pairing.",
+    }
+    .to_string()
+}
+
+/// Text from a device that is not trusted yet, made safe to show.
+fn readable_peer_reason(reason: &str) -> String {
+    let clean: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    if clean.trim().is_empty() {
+        "The other device cancelled pairing.".into()
+    } else {
+        clean
+    }
+}
+
+fn membership_tag(circle: Option<&CircleManager>) -> String {
+    circle.map(CircleManager::membership_tag).unwrap_or_default()
+}
+
 async fn send_pairing_cancel(send: &mut PeerSendStream, session_id: [u8; 16], reason: String) {
     let _ = send
         .write_wire(&WireMessage::Pairing(PairingMessage::Cancel(PairingCancel {
@@ -6265,12 +6911,47 @@ const OTP_CONFIG_FILENAME: &str = "otp_config.json";
 
 fn load_otp_config_file(data_dir: &Path) -> OtpConfig {
     let path = data_dir.join(OTP_CONFIG_FILENAME);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return OtpConfig::default();
-    };
-    serde_json::from_str::<OtpConfig>(&raw)
-        .map(OtpConfig::sanitized)
-        .unwrap_or_default()
+    let disabled = || OtpConfig { enabled: false, ..OtpConfig::default() };
+    match std::fs::read(&path) {
+        Ok(raw) => match serde_json::from_slice::<OtpConfig>(&raw) {
+            Ok(config) => config.sanitized(),
+            Err(_) => {
+                use std::io::Write;
+
+                let backup = path.with_extension("json.corrupt");
+                let result = tempfile::NamedTempFile::new_in(data_dir).and_then(|mut file| {
+                    file.write_all(&raw)?;
+                    file.as_file().sync_all()?;
+                    file.persist_noclobber(backup).map_err(|error| error.error)?;
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        warn!("could not back up invalid OTP settings");
+                    }
+                }
+                warn!("OTP detection is paused because the local settings file is invalid");
+                disabled()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => OtpConfig::default(),
+        Err(_) => {
+            warn!("OTP detection is paused because the local settings file could not be read");
+            disabled()
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_otp_settings_pause_detection_and_preserve_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OTP_CONFIG_FILENAME);
+    let malformed = br#"{"enabled":true,"suppressed_senders":["#;
+    std::fs::write(&path, malformed).unwrap();
+    assert!(!load_otp_config_file(dir.path()).enabled);
+    assert_eq!(std::fs::read(path.with_extension("json.corrupt")).unwrap().as_slice(), malformed.as_slice());
+    assert!(!load_otp_config_file(dir.path()).enabled);
 }
 
 fn save_otp_config_file(data_dir: &Path, cfg: &OtpConfig) -> Result<(), EngineError> {
@@ -6370,11 +7051,100 @@ fn collect_clipboard_dir_entries(
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn expiring_an_otp_badge_keeps_the_copied_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "OTP badges"))
+        .await
+        .unwrap();
+    let text = "The office verification code is 4829. The delivery arrives tomorrow morning.";
+    let record = engine
+        .capture_local_text(text.into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let badge_deadline = record.otp_info.unwrap().badge_expires_at_ms.unwrap();
+    assert!(record.expires_at_ms.is_none());
+    engine.expire_otp_badges(badge_deadline).unwrap();
+    let saved = engine.storage.get_item(record.id).unwrap().unwrap();
+    assert!(saved.otp_info.is_none());
+    assert_eq!(saved.plain_text_preview().as_deref(), Some(text));
+    engine.shutdown();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn clear_unpinned_history_keeps_passive_otps_and_removes_badged_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "Clear codes"))
+        .await
+        .unwrap();
+    let otp = engine
+        .capture_otp(OtpCaptureInput {
+            raw_text: "482910 is your Facebook code".into(),
+            title: None,
+            sender: None,
+            app_id: None,
+            app_name: None,
+            channel: OtpChannel::Notification,
+            received_at_ms: now_unix_ms(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(otp.expires_at_ms.is_some());
+    let clip = engine
+        .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(clip.id, otp.id);
+    assert!(clip.expires_at_ms.is_none());
+    let (_, count, token) = engine
+        .storage
+        .preview_clear_unpinned_local(&engine.get_spaces_state())
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(engine.clear_unpinned_local(&token).unwrap(), 1);
+    let active = engine.list_active_otps().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, otp.id);
+    engine.shutdown();
+}
+
+#[cfg(test)]
 mod transfer_recovery_tests {
     use super::*;
     use tempfile::tempdir;
     use crate::transfer::stream_send_file;
     use unisync_protocol::TransferFileEntry;
+
+    #[test]
+    fn active_partial_is_reserved_while_another_attachment_prepares() {
+        let dir = tempdir().unwrap();
+        let active = format!("{}-{}.part", Uuid::new_v4(), "a".repeat(64));
+        let other = format!("{}-{}.part", Uuid::new_v4(), "b".repeat(64));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let resumes = AttachmentResumes::from([(active.clone(), (Arc::downgrade(&lock), 8))]);
+        std::fs::write(dir.path().join(&active), [1, 2]).unwrap();
+        assert!(prepare_clipboard_partial(dir.path(), &other, 4, 10, &resumes).unwrap().is_none());
+        assert!(dir.path().join(&active).exists());
+        assert!(prepare_clipboard_partial(dir.path(), &other, 2, 10, &resumes).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn clipboard_names_are_sanitized_only_when_materialized() {
+        let relative = "AUX/Report: final?.pdf";
+        assert!(unisync_protocol::validate_clipboard_relative_path(relative).is_ok());
+        let path = join_relative_path(Path::new("staging"), relative);
+        assert!(path.starts_with("staging"));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("pdf"));
+        assert!(path.components().all(|component| {
+            unisync_protocol::valid_windows_file_name(component.as_os_str().to_str().unwrap())
+        }));
+        assert_ne!(path.file_name(), Some(std::ffi::OsStr::new("Report: final?.pdf")));
+    }
 
     pub(super) fn config(root: &Path, name: &str) -> EngineConfig {
         let mut cfg =
@@ -6906,6 +7676,135 @@ mod transfer_recovery_tests {
 mod transfer_restart_tests;
 
 #[cfg(test)]
+mod private_save_tests {
+    use super::transfer_recovery_tests::config;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_private_save_never_joins_a_shared_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let probe = ClipboardProbe::default();
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .expect("captured");
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        // The shared record and its replica revision, as stored.
+        let stored = || {
+            let record = engine.storage.get_item(shared.id).unwrap().unwrap();
+            let revision = engine
+                .storage
+                .replica_for_delivery(circle, shared.id)
+                .unwrap()
+                .expect("shared revision");
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&(record, revision), &mut bytes).unwrap();
+            bytes
+        };
+        let before = stored();
+
+        let saved = engine
+            .capture_private_text("482910".into(), &probe)
+            .await
+            .unwrap()
+            .expect("saved");
+
+        assert_ne!(saved.id, shared.id);
+        assert!(stored() == before, "the shared item changed");
+        assert!(engine
+            .storage
+            .replica_for_delivery(circle, saved.id)
+            .unwrap()
+            .is_none());
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_shared_save_after_a_private_one_is_offered_to_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let probe = ClipboardProbe::default();
+        let private = engine
+            .capture_private_text("482910".into(), &probe)
+            .await
+            .unwrap()
+            .expect("saved");
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .expect("captured");
+        assert_ne!(shared.id, private.id);
+
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        let offered: Vec<Uuid> = engine
+            .storage
+            .pending_replicas(
+                circle,
+                DeviceId([9; 16]),
+                PlatformKind::Linux,
+                &crate::storage::ReplicaAudience::all(),
+                "",
+                32,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(_, state)| state.base.id)
+            .collect();
+        assert_eq!(offered, vec![shared.id]);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_local_only_capture_leaves_a_shared_code_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        let stored = || {
+            let record = engine.storage.get_item(shared.id).unwrap().unwrap();
+            let revision = engine
+                .storage
+                .replica_for_delivery(circle, shared.id)
+                .unwrap()
+                .expect("shared revision");
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&(record, revision), &mut bytes).unwrap();
+            bytes
+        };
+        let before = stored();
+
+        // A remote desktop's clipboard is captured automatically and kept on this device.
+        let remote_desktop = ClipboardProbe {
+            advertised_formats: vec!["dyn.com.rustdesk.owner".into()],
+            source_app_name: Some("Remote Desktop".into()),
+            ..Default::default()
+        };
+        let local = engine
+            .capture_local_text("482910".into(), None, None, &remote_desktop)
+            .await
+            .unwrap()
+            .expect("captured");
+
+        assert_ne!(local.id, shared.id);
+        assert!(stored() == before, "the shared item changed");
+        engine.shutdown();
+    }
+}
+
+#[cfg(test)]
 mod pairing_rotation_tests {
     use super::transfer_recovery_tests::config;
     use super::*;
@@ -6943,6 +7842,128 @@ mod pairing_rotation_tests {
 
         host.shutdown();
         joiner.shutdown();
+    }
+
+    /// Waits for `engine` to ask its user about a joining device.
+    async fn prompt(engine: &UniSyncEngine) -> NearbyPairingPrompt {
+        for _ in 0..200 {
+            if let Some(prompt) = engine.nearby_pairing_prompt() {
+                return prompt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("no pairing prompt appeared");
+    }
+
+    #[tokio::test]
+    async fn a_join_fails_when_the_circle_changed_after_it_was_confirmed() {
+        let dirs: Vec<_> = (0..3).map(|_| tempdir().unwrap()).collect();
+        let host = UniSyncEngine::start(config(dirs[0].path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(dirs[1].path(), "PeerBeta"))
+            .await
+            .unwrap();
+        let other = UniSyncEngine::start(config(dirs[2].path(), "GuestGamma"))
+            .await
+            .unwrap();
+        let shown = joiner.pairing_join_details(None).unwrap();
+        assert!(!shown.leaves_circle);
+
+        // The Circle changes while the host's user is still deciding.
+        let offer = host.offer_pairing(PairingMode::QrSecret, 60).unwrap();
+        let uri = offer.qr_uri.unwrap();
+        let link = joiner.pairing_join_details(Some(&uri)).unwrap();
+        assert_eq!(link.device_name.as_deref(), Some("DeskAlpha"));
+        let join = tokio::spawn({
+            let (joiner, uri) = (joiner.clone(), uri.clone());
+            async move {
+                let consent = JoinConsent {
+                    replace_circle: true,
+                    circle: Some(link.circle),
+                };
+                joiner.join_with_qr_uri(&uri, consent).await
+            }
+        });
+        let request = prompt(&host).await;
+        assert!(request.incoming && request.verification_code.is_empty());
+        assert_eq!(request.device_name, "PeerBeta");
+        assert_eq!(host.active_members().len(), 1, "nothing changes before approval");
+        joiner
+            .circle
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .add_member(&joiner.identity, other.local_profile())
+            .unwrap();
+        let changed = joiner.circle_snapshot();
+        host.respond_to_nearby_pairing(request.request_id, true)
+            .unwrap();
+        assert!(matches!(
+            join.await.unwrap(),
+            Err(EngineError::CircleChanged)
+        ));
+        assert_eq!(joiner.circle_snapshot(), changed);
+
+        // A confirmation of the earlier Circle is refused before anything is sent.
+        let pin = host.offer_pairing(PairingMode::Pin6, 60).unwrap().pin6.unwrap();
+        let address = host.local_quic_addr().to_string();
+        let stale = JoinConsent {
+            replace_circle: true,
+            circle: Some(shown.circle),
+        };
+        assert!(matches!(
+            joiner.join_with_pin(&address, &pin, None, stale).await,
+            Err(EngineError::CircleChanged)
+        ));
+        assert!(host.nearby_pairing_prompt().is_none());
+        // Leaving a shared Circle always needs its own agreement.
+        assert!(joiner.pair_with_pin(host.local_quic_addr(), &pin).await.is_err());
+        assert_eq!(joiner.circle_snapshot(), changed);
+
+        for engine in [host, joiner, other] {
+            engine.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_not_used_for_a_circle_that_changed_meanwhile() {
+        let dirs: Vec<_> = (0..3).map(|_| tempdir().unwrap()).collect();
+        let host = UniSyncEngine::start(config(dirs[0].path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(dirs[1].path(), "PeerBeta"))
+            .await
+            .unwrap();
+        let other = UniSyncEngine::start(config(dirs[2].path(), "GuestGamma"))
+            .await
+            .unwrap();
+        let before = joiner.circle_snapshot();
+        let pin = host.offer_pairing(PairingMode::Pin6, 60).unwrap().pin6.unwrap();
+        let address = host.local_quic_addr();
+        let join = tokio::spawn({
+            let joiner = joiner.clone();
+            async move { joiner.pair_with_pin(address, &pin).await }
+        });
+        let request = prompt(&host).await;
+        host.circle
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .add_member(&host.identity, other.local_profile())
+            .unwrap();
+        let changed = host.circle_snapshot();
+        host.respond_to_nearby_pairing(request.request_id, true)
+            .unwrap();
+        let error = join.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("changed during pairing"), "{error}");
+        assert_eq!(host.circle_snapshot(), changed);
+        assert_eq!(joiner.circle_snapshot(), before);
+        for engine in [host, joiner, other] {
+            engine.shutdown();
+        }
     }
 
     #[tokio::test]
@@ -7108,7 +8129,7 @@ mod pairing_rotation_tests {
         let payload_path = sender_dir.path().join("retry_payload.bin");
         std::fs::write(&payload_path, b"retry-content-verified").unwrap();
         let (entries, source_map, total_bytes) =
-            collect_transfer_entries(std::slice::from_ref(&payload_path)).unwrap();
+            crate::transfer::collect_transfer_entries(std::slice::from_ref(&payload_path)).unwrap();
         let transfer_id = Uuid::now_v7();
         let now = now_unix_ms();
         let failed_snap = TransferSnapshot {

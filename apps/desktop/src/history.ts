@@ -1459,9 +1459,9 @@ export function useHistory({
     const name = space === "work" ? "Work" : "Personal";
     confirm({
       title: space ? `Delete unpinned ${name} clips?` : "Delete unpinned clips?",
-      description: space
-        ? `All unpinned ${name} clips will be deleted. ${space === "work" ? "Personal" : "Work"} clips stay. You can undo this for 60 seconds.`
-        : `All unpinned clips will be deleted${spacesEnabled ? ", both Personal and Work" : ""}. You can undo this for 60 seconds.`,
+      description: `${space
+        ? `All unpinned ${name} clips will be deleted. ${space === "work" ? "Personal" : "Work"} clips stay.`
+        : `All unpinned clips will be deleted${spacesEnabled ? ", both Personal and Work" : ""}.`} Verification codes are kept. You can undo this for 60 seconds.`,
       action: "Delete unpinned",
       confirm: () => {
         void (async () => {
@@ -1469,7 +1469,10 @@ export function useHistory({
             const unpinned: PasteItemDto[] = [];
             for (let offset = 0; ; offset += 250) {
               const page = await api.searchItems({ limit: 250, offset });
-              unpinned.push(...page.filter(item => !item.is_pinned && (!space || resolveClipSpace(item) === space)));
+              unpinned.push(...page.filter(item => !item.is_pinned && (!space || resolveClipSpace(item) === space) && (
+                !item.otp_info || (item.otp_info.channel === "clipboard"
+                  && item.otp_info.badge_expires_at_ms != null && item.expires_at_ms == null)
+              )));
               if (page.length < 250) break;
             }
             if (!unpinned.length) notify(space ? `No unpinned ${name} clips` : "No unpinned clips");

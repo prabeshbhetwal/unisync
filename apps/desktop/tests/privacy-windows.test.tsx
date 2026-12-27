@@ -11,7 +11,9 @@ import { AmbientHudWindow } from "../src/AmbientHud";
 import { OtpPillWindow } from "../src/OtpPill";
 import { QuickOverlayHost } from "../src/QuickOverlayHost";
 import { ShelfPopoverWindow } from "../src/ShelfPopover";
+import { PairDeviceModal } from "../src/SettingsModal";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
+import type { StatusDto } from "../src/types";
 
 const clip = {
   id: "sample", primary_type: "Text", preview_text: "private clip", source_app_name: "Notes",
@@ -542,6 +544,67 @@ test("choosing Teams on a personal pairing prompt declines history access first"
     expect(calls).not.toContain("respond_team_nearby_join");
   } finally {
     replies.get_status = status;
+  }
+});
+
+test("the requesting device confirms the code before pairing goes on", async () => {
+  const prompt = {
+    incoming: false, request_id: "mine", device_name: "Desk", platform: "macOS", verification_code: "123456", approved: false,
+  };
+  replies.get_status = { ...status, nearby_pairing: prompt };
+  try {
+    await mount(<App />);
+    const dialog = document.querySelector('[aria-label="Confirm pairing"]')!;
+    expect(dialog.querySelector('[aria-label="Verification code 1 2 3 4 5 6"]')).toBeTruthy();
+    expect(dialog.textContent).not.toContain("Invite to Teams instead");
+    await clickButton("Sync my history");
+    expect(responses).toEqual([{ requestId: "mine", approve: true }]);
+  } finally {
+    replies.get_status = status;
+  }
+});
+
+test("a device that used the PIN or QR code is named without an empty code", async () => {
+  replies.get_status = { ...status, nearby_pairing: {
+    incoming: true, request_id: "joiner", device_name: "Tablet", platform: "Android", verification_code: "", approved: false,
+  } };
+  try {
+    await mount(<App />);
+    const dialog = document.querySelector('[aria-label="Incoming pairing request"]')!;
+    expect(dialog.textContent).toContain("Is Tablet your own device?");
+    expect(dialog.textContent).toContain("used your PIN or QR code");
+    expect(dialog.querySelector(".split-flap-row")).toBeNull();
+  } finally {
+    replies.get_status = status;
+  }
+});
+
+test("a pairing link is joined only after the device and the change are confirmed", async () => {
+  replies.pairing_join_details = {
+    device_name: "Desk", expired: false, leaves_circle: true, other_circle_members: 2, circle: "abc",
+  };
+  replies.pair_with_qr_uri = "Desk";
+  try {
+    await mount(<PairDeviceModal open onClose={() => {}} status={status as unknown as StatusDto} nearby={[]}
+      onRefreshNearby={async () => {}} onOpenTeamJoin={() => {}} notify={() => {}}
+      run={async task => { await task(); return true; }} />);
+    await clickButton("Enter PIN / Link");
+    await clickButton("Pairing Link");
+    const input = document.querySelector<HTMLInputElement>('[aria-label="Pairing link"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "unisync://pair/v1/x");
+      input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    await clickButton("Join Personal Circle");
+    expect(calls).not.toContain("pair_with_qr_uri");
+    expect(document.body.textContent).toContain("Join “Desk”?");
+    expect(document.body.textContent).toContain("stop syncing with 2 other devices");
+    await clickButton("Leave and join");
+    expect(callsWithArgs.find(c => c.command === "pair_with_qr_uri")?.args)
+      .toEqual({ uri: "unisync://pair/v1/x", replaceCircle: true, circle: "abc" });
+  } finally {
+    delete replies.pairing_join_details;
+    delete replies.pair_with_qr_uri;
   }
 });
 
