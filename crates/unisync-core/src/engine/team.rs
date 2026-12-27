@@ -16,7 +16,7 @@ use crate::network::{
     read_team_wire_message, write_team_wire_message, QUIC_ERR_UNTRUSTED_TEAM_PEER,
 };
 use crate::team_circle::{
-    open_user_identity_sync, seal_user_identity_sync, TeamChainMerge, TeamCircleError, TeamCircleManager,
+    open_user_identity_sync, seal_user_identity_sync, TeamCircleError, TeamCircleManager,
     TeamCircleRegistry, UserIdentityKeys,
 };
 use crate::team_join::{
@@ -38,7 +38,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 use tokio::sync::{oneshot, RwLock as AsyncRwLock};
 use tokio::time::timeout;
@@ -57,7 +57,10 @@ use zeroize::Zeroizing;
 mod files;
 #[cfg(test)]
 mod tests;
-use files::{has_room_for, inline_content_matches, matches_offered_size, payload_bytes, total_size, within_limits};
+use files::{
+    free_space, has_room_for, inline_content_matches, matches_offered_size, payload_bytes, reserve_space,
+    total_size, within_limits, CheckedDelivery,
+};
 
 const LOCAL_USER_SECRET_KV_KEY: &str = "team_user_identity_secret_v1";
 const SOLO_TEAM_IDENTITY: &str = "team_solo_identity_v1";
@@ -440,6 +443,13 @@ struct IncomingDispatchCollector {
     received_blobs: HashSet<ExpectedBlobKey>,
     inline_received: bool,
     finalized: bool,
+    /// Everything arrived after an automatic acceptance, but it looks
+    /// sensitive. The user decides before anything is published.
+    held_for_review: bool,
+    /// The user decided about this content, not only about its preview.
+    reviewed: bool,
+    /// Items the user did not want when deciding about held content.
+    left_out: HashSet<u32>,
 }
 
 impl PendingIncomingTeamOffer {
@@ -525,6 +535,9 @@ impl IncomingDispatchCollector {
             received_blobs: HashSet::new(),
             inline_received: false,
             finalized: false,
+            held_for_review: false,
+            reviewed: false,
+            left_out: HashSet::new(),
         })
     }
 }
@@ -608,6 +621,8 @@ pub(super) struct TeamRuntime {
     files_changed: AtomicBool,
     /// Held for reading while a received file has no inbox item yet.
     files_in_use: AsyncRwLock<()>,
+    /// Bytes promised to files that are arriving now.
+    incoming_bytes: Arc<AtomicU64>,
     active_room_codes: Mutex<HashMap<TeamCircleId, ActiveTeamJoinCredential>>,
     join_rate_limiter: Mutex<TeamJoinRateLimiter>,
     /// Counts wrong room codes per team, whatever address they come from.
@@ -868,6 +883,7 @@ impl TeamRuntime {
             data_dir: config.data_dir.clone(),
             files_changed: AtomicBool::new(true),
             files_in_use: AsyncRwLock::new(()),
+            incoming_bytes: Arc::new(AtomicU64::new(0)),
             active_room_codes: Mutex::new(HashMap::new()),
             join_rate_limiter: Mutex::new(TeamJoinRateLimiter::new()),
             room_code_limiter: Mutex::new(TeamJoinRateLimiter::with_limits(
@@ -1952,6 +1968,7 @@ impl UniSyncEngine {
         if summary.purged_inbox_items > 0 || summary.expired_circles > 0 {
             self.request_team_file_cleanup();
         }
+        self.release_finished_incoming(now);
         self.clean_up_team_files();
         if summary.expired_circles > 0 {
             let expired_ids: Vec<TeamCircleId> = {
@@ -3329,15 +3346,16 @@ impl UniSyncEngine {
             (epoch, peers)
         };
         self.withdraw_team_join_credential(team_circle_id);
-        self.finish_pending_separation();
-        self.discard_team_dispatches(team_circle_id);
-        self.request_team_file_cleanup();
 
+        // Tell the others before anything below closes the connections.
         if let Some(ep) = signed_epoch {
             let msg = TeamWireMessage::TeamEpochUpdate(ep);
             self.broadcast_team_messages(peers_to_notify, team_circle_id, vec![msg])
                 .await;
         }
+        self.finish_pending_separation();
+        self.discard_team_dispatches(team_circle_id);
+        self.request_team_file_cleanup();
 
         // Close all QUIC team links for this circle ONLY (other Team Circles stay intact!).
         {
@@ -3815,7 +3833,7 @@ impl UniSyncEngine {
 
     // Queued offers retain the reviewed records for reconnect. A terminal
     // dispatch must release them even on early returns or external expiry.
-    fn outgoing_finished(&self, id: DispatchId) -> bool {
+    fn dispatch_finished(&self, id: DispatchId) -> bool {
         match self.load_team_dispatch(id) {
             Ok(Some(row)) => !matches!(
                 row.status,
@@ -3861,7 +3879,7 @@ impl UniSyncEngine {
             .lock()
             .expect("outgoing dispatches lock");
         out.retain(|&id, st| {
-            if self.outgoing_finished(id) {
+            if self.dispatch_finished(id) {
                 st.cancel_flag.store(true, Ordering::Release);
                 st.cancel_notify.notify_waiters();
                 return false;
@@ -3975,7 +3993,7 @@ impl UniSyncEngine {
             self.try_outgoing_team_dispatch(dispatch_id, claim).await;
         }
 
-        let finished = self.outgoing_finished(dispatch_id);
+        let finished = self.dispatch_finished(dispatch_id);
         let resume_pending = {
             let mut out = self
                 .team_runtime
@@ -4680,7 +4698,7 @@ impl UniSyncEngine {
                 },
                 AcquireStep::Wait(dec) => {
                     if self.connectivity.stopped.load(Ordering::Acquire)
-                        || self.outgoing_finished(dispatch_id)
+                        || self.dispatch_finished(dispatch_id)
                     {
                         return;
                     }
@@ -4774,7 +4792,7 @@ impl UniSyncEngine {
         )
         .await;
 
-        if self.outgoing_finished(dispatch_id) {
+        if self.dispatch_finished(dispatch_id) {
             let mut out = self
                 .team_runtime
                 .outgoing_dispatches
@@ -5450,8 +5468,16 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         dispatch_id: DispatchId,
     ) -> Result<(), EngineError> {
+        self.cancel_team_dispatch_as(dispatch_id, "cancelled by user").await
+    }
+
+    async fn cancel_team_dispatch_as(
+        self: &Arc<Self>,
+        dispatch_id: DispatchId,
+        reason: &str,
+    ) -> Result<(), EngineError> {
         if !self.transition_team_dispatch(
-            dispatch_id, TeamDispatchStatus::Cancelled, Some("cancelled by user"),
+            dispatch_id, TeamDispatchStatus::Cancelled, Some(reason),
         )? {
             return Err(EngineError::State("Team dispatch is no longer active".into()));
         }
@@ -5480,10 +5506,11 @@ impl UniSyncEngine {
             .lock()
             .expect("incoming collectors lock")
             .remove(&dispatch_id);
+        self.request_team_file_cleanup();
 
         let cancel_msg = TeamWireMessage::TeamDispatchCancel {
             dispatch_id,
-            reason: Some("cancelled by user".into()),
+            reason: Some(reason.into()),
         };
         if offer_removed.is_some() {
             let _ = self.events.send(EngineEvent::TeamCirclesChanged);
@@ -5829,6 +5856,9 @@ impl UniSyncEngine {
         accepted_item_ids: Option<Vec<Uuid>>,
         auto_accept_sender: bool,
     ) -> Result<(), EngineError> {
+        if self.decide_held_content(dispatch_id, action, accepted_item_ids.as_deref(), auto_accept_sender).await? {
+            return Ok(());
+        }
         self.decide_incoming_offer(dispatch_id, action, accepted_item_ids, auto_accept_sender)?;
         // A periodic outbox worker can finish the response and the entire
         // transfer before the original user action gets scheduled again.
@@ -5839,6 +5869,51 @@ impl UniSyncEngine {
             Err(_) if self.storage.team_response_confirmed(dispatch_id)? => Ok(()),
             result => result,
         }
+    }
+
+    /// Answers a delivery that was accepted automatically and then held back,
+    /// because its content looks sensitive. Returns `false` for other offers.
+    async fn decide_held_content(
+        self: &Arc<Self>,
+        dispatch_id: DispatchId,
+        action: TeamOfferAction,
+        accepted_item_ids: Option<&[Uuid]>,
+        trust_sender: bool,
+    ) -> Result<bool, EngineError> {
+        let (accepted, team, sender) = {
+            let mut pending = self.team_runtime.pending_incoming_offers.lock().expect("pending offers lock");
+            let mut collectors = self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock");
+            let Some(col) = collectors.get_mut(&dispatch_id).filter(|c| c.held_for_review) else {
+                return Ok(false);
+            };
+            let left_out: HashSet<u32> = col.payloads.values()
+                .filter(|p| match action {
+                    TeamOfferAction::AcceptAll => false,
+                    TeamOfferAction::Decline => true,
+                    TeamOfferAction::AcceptSubset => !accepted_item_ids.unwrap_or_default().contains(&p.team_item_id),
+                })
+                .map(|p| p.item_index)
+                .collect();
+            let accepted = left_out.len() < col.payloads.len();
+            if accepted {
+                col.left_out = left_out;
+                col.reviewed = true;
+                col.held_for_review = false;
+                pending.remove(&dispatch_id);
+            }
+            (accepted, col.team_circle_id, col.sender_user_id)
+        };
+        if !accepted {
+            self.cancel_team_dispatch_as(dispatch_id, "declined by recipient").await?;
+            return Ok(true);
+        }
+        if !self.finalize_incoming_team_dispatch(dispatch_id).await {
+            return Err(EngineError::State("Team offer is no longer pending".into()));
+        }
+        if trust_sender {
+            self.set_team_sender_auto_accept(team, sender, true)?;
+        }
+        Ok(true)
     }
 
     fn decide_incoming_offer(
@@ -7697,6 +7772,7 @@ impl UniSyncEngine {
                     .lock()
                     .expect("incoming collectors lock")
                     .remove(&dispatch_id);
+                self.request_team_file_cleanup();
                 let _ = send.finish();
             }
             _ => {
@@ -7743,7 +7819,10 @@ impl UniSyncEngine {
                     *exp_hash == blob_hash && *exp_size == expected_remaining_bytes
                 })
         };
-        if !expected || !has_room_for(&self.team_runtime.data_dir, expected_remaining_bytes) {
+        let space = reserve_space(
+            free_space(&self.team_runtime.data_dir), &self.team_runtime.incoming_bytes, expected_remaining_bytes,
+        );
+        if !expected || space.is_none() {
             let _ = send.reset(1u32.into());
             return;
         }
@@ -7870,7 +7949,8 @@ impl UniSyncEngine {
         Some(commit(now))
     }
 
-    async fn finalize_incoming_team_dispatch(self: &Arc<Self>, dispatch_id: DispatchId) {
+    /// Publishes a complete delivery. Returns whether it reached the inbox.
+    async fn finalize_incoming_team_dispatch(self: &Arc<Self>, dispatch_id: DispatchId) -> bool {
         // The files have no inbox item until the commit below.
         let files_in_use = self.team_runtime.files_in_use.read().await;
         let col_opt = {
@@ -7880,15 +7960,15 @@ impl UniSyncEngine {
                 .lock()
                 .expect("incoming collectors lock");
             if let Some(c) = collectors.get_mut(&dispatch_id) {
-                if c.finalized {
-                    return;
+                if c.finalized || c.held_for_review {
+                    return false;
                 }
                 c.finalized = true;
             }
             collectors.remove(&dispatch_id)
         };
         let Some(col) = col_opt else {
-            return;
+            return false;
         };
 
         let now = now_unix_ms();
@@ -7896,7 +7976,24 @@ impl UniSyncEngine {
             || col.expires_at_ms.is_some_and(|exp| exp <= now)
             || !self.team_peer_active(col.team_circle_id, col.sender_user_id, col.sender_device_id)
         {
-            return;
+            self.request_team_file_cleanup();
+            return false;
+        }
+        // Do not rely on the sender to name the content or to point out that
+        // it is sensitive. Look at everything that arrived.
+        let (col, sensitive) = match self.check_incoming_content(col).await {
+            CheckedDelivery::Complete(col, sensitive) => (*col, sensitive),
+            CheckedDelivery::Refused(reason) => {
+                self.refuse_incoming(dispatch_id, reason).await;
+                return false;
+            }
+            CheckedDelivery::Stopped => return false,
+        };
+        if !sensitive.is_empty() && !col.reviewed
+            && !matches!(self.storage.team_consent(dispatch_id), Ok(Some((_, false))))
+        {
+            self.hold_for_review(dispatch_id, col, &sensitive);
+            return false;
         }
         let mut inbox_items = Vec::with_capacity(col.payloads.len());
         let mut verified_items = Vec::new();
@@ -7913,9 +8010,7 @@ impl UniSyncEngine {
             let title_preview = summary
                 .map(|s| s.title_preview.clone())
                 .unwrap_or_else(|| format!("{:?} item", payload.primary_type));
-            // Do not rely on the sender alone to point out sensitive content.
-            let marked_sensitive = summary.is_some_and(|s| s.marked_sensitive)
-                || crate::team_shield::payload_looks_sensitive(payload);
+            let marked_sensitive = summary.is_some_and(|s| s.marked_sensitive) || sensitive.contains(&idx);
 
             let inbox_row = TeamInboxItemRow {
                 team_item_id: payload.team_item_id,
@@ -7930,7 +8025,7 @@ impl UniSyncEngine {
                 total_size_bytes: payload.total_size_bytes,
                 marked_sensitive,
                 is_read: false,
-                is_dismissed: false,
+                is_dismissed: col.left_out.contains(&idx),
                 promoted_paste_id: None,
                 saved_file_dir: None,
                 expires_at_ms: col.expires_at_ms,
@@ -7949,29 +8044,21 @@ impl UniSyncEngine {
                 dispatch_id, &verified_items, total_bytes, &aggregate_blake3, commit_time,
                 Some((&col.team_name, &inbox_items)),
             ),
-        ) else { return };
+        ) else { return false };
         drop(files_in_use);
         match committed {
             Ok(true) => (),
-            Ok(false) => return,
-            Err(_) => {
-                let _ = self.transition_team_dispatch(
-                    dispatch_id,
-                    TeamDispatchStatus::Failed,
-                    Some("Could not save Team items"),
-                );
-                let nack = TeamWireMessage::TeamDispatchCompleteAck {
-                    dispatch_id,
-                    verified_items: Vec::new(),
-                    aggregate_blake3: [0u8; 32],
-                    ok: false,
-                    error: Some("Could not save Team items".into()),
-                };
-                let _ = self
-                    .send_team_message_to_peer(col.sender_device_id, col.team_circle_id, &nack)
-                    .await;
-                return;
+            Ok(false) => {
+                self.request_team_file_cleanup();
+                return false;
             }
+            Err(_) => {
+                self.refuse_incoming(dispatch_id, "Could not save Team items").await;
+                return false;
+            }
+        }
+        if !col.left_out.is_empty() {
+            self.request_team_file_cleanup();
         }
         let ack = TeamWireMessage::TeamDispatchCompleteAck {
             dispatch_id,
@@ -7995,6 +8082,7 @@ impl UniSyncEngine {
                 .await;
         }
         let _ = self.events.send(EngineEvent::TeamInboxChanged);
+        true
     }
 
     fn retry_pending_team_governance(&self) {
@@ -8033,26 +8121,10 @@ impl UniSyncEngine {
             let mut next = mgr.clone();
             let mut any_change = false;
             let mut grant_rejected = false;
-            let mut displaced = None;
             if !epochs.is_empty() {
                 if full_chain {
-                    let offered = epochs.clone();
-                    match next.reconcile_chain(epochs) {
-                        Ok(merge) => {
-                            any_change |= merge.changed_local();
-                            displaced = match merge {
-                                TeamChainMerge::SwitchedFork { fork_epoch, orphaned } => {
-                                    Some((fork_epoch, orphaned, true))
-                                }
-                                TeamChainMerge::LocalForkWins { fork_epoch } => Some((
-                                    fork_epoch,
-                                    offered[fork_epoch as usize..].to_vec(),
-                                    false,
-                                )),
-                                _ => None,
-                            };
-                        }
-                        Err(err) => warn!(%team_circle_id, "Refused a Team history: {err}"),
+                    if let Ok(merge) = next.reconcile_chain(epochs) {
+                        any_change |= merge.changed_local();
                     }
                 } else {
                     for ep in epochs {
@@ -8062,31 +8134,25 @@ impl UniSyncEngine {
                     }
                 }
             }
-            // Only somebody who may rotate the key may hand it out.
-            let may_grant = matches!(
+            // Any member can pass the key on to somebody who does not have it yet.
+            // Only somebody who may rotate it can replace the one in use.
+            let may_replace = matches!(
                 next.role_of_device(&from_peer),
                 Some(TeamRole::Host | TeamRole::CoHost)
             );
-            if let Some(grant) = key_grant.filter(|_| may_grant) {
+            if let Some(grant) = key_grant.filter(|grant| {
+                may_replace || !next.is_key_current()
+                    || grant.rotation_epoch_hash != next.snapshot().key_epoch_hash
+            }) {
                 if next.apply_key_grant(grant).is_ok() {
                     any_change = true;
                 } else {
                     grant_rejected = true;
                 }
             }
-            // Carry displaced changes over before anybody sees a roster
-            // without them, and before the new roster is saved.
-            if let Some((fork_epoch, orphaned, own_history)) = displaced {
-                let reissued =
-                    next.reissue_orphaned(&self.identity, fork_epoch, &orphaned, own_history, now);
-                follow_up.extend(reissued.epochs.into_iter().map(TeamWireMessage::TeamEpochUpdate));
-                follow_up.extend(reissued.key_grant.map(TeamWireMessage::TeamKeyGrant));
-            }
             if any_change && next.key_rotation_due(&self.device_id()) {
                 match next.rotate_key(&self.identity, "a member left", now) {
                     Ok((epoch, grant)) => {
-                        // Only the latest key is worth sending.
-                        follow_up.retain(|m| !matches!(m, TeamWireMessage::TeamKeyGrant(_)));
                         follow_up.push(TeamWireMessage::TeamEpochUpdate(epoch));
                         follow_up.push(TeamWireMessage::TeamKeyGrant(grant));
                     }
@@ -9375,7 +9441,7 @@ async fn exercise_shutdown_receipt(pause_decode: bool, recovery: bool) {
         host.purge_expired_team_state();
         assert!(!host.dispatch_recipient_current(&host.storage.get_team_dispatch(id).unwrap().unwrap()));
         host.flush_all_queued_team_dispatches().await;
-        assert!(!host.outgoing_finished(id));
+        assert!(!host.dispatch_finished(id));
         assert_eq!(host.unstaged_receipt(id), Some(digest));
         assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
         host.storage.with_conn(|db| {
@@ -9739,6 +9805,8 @@ async fn exercise_late_team_decisions() {
             // Disabling the lock keeps Work selected. Restore the fixture's
             // original capture destination for the next decision.
             host.set_active_space_scope(super::spaces::SpaceScope::Personal).unwrap();
+            // The next clips stay Personal. Without Spaces they need no review.
+            host.set_spaces_enabled(false).unwrap();
         } else if matches!(label, "finite in transit" | "finite lost reset") {
             assert!(!peer.team_runtime.lose_expiry_reset.load(Ordering::Acquire));
             for engine in [&host, &peer] {
@@ -10697,7 +10765,7 @@ async fn duplicate_offer_pk_collision_repopulates_pending_offers_and_reacks() {
 
     let clip = host
         .capture_manual_text(
-            "PRO124_DEFENSIVE_FALLBACK_CANARY".into(),
+            "defensive fallback canary for this test".into(),
             None,
             None,
             &ClipboardProbe::default(),

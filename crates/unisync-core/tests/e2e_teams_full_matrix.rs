@@ -2875,6 +2875,7 @@ async fn split_and_route_multi_recipient_batch_mixed_types_shield_outcomes_and_b
         .unwrap();
     let copies = tempfile::tempdir().unwrap();
     let saved = r_all.engine.save_team_item_files(all_file.row.team_item_id, copies.path()).unwrap();
+    assert_eq!(saved, [copies.path().join("release_notes.txt")]);
     assert_eq!(
         std::fs::read(&saved[0]).unwrap(),
         file_bytes

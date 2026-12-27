@@ -389,6 +389,22 @@ pub(crate) fn payload_looks_sensitive(payload: &TeamItemPayload) -> bool {
     content_looks_sensitive(payload.primary_type, text, payload.ocr_text.clone(), &files)
 }
 
+/// How much of one part is looked at again together with the next one.
+pub(crate) const SCREEN_OVERLAP_BYTES: usize = 4 * 1024;
+
+/// Screens a whole received text or its formatting, not only the beginning.
+pub(crate) fn text_looks_sensitive(bytes: &[u8]) -> bool {
+    let step = MAX_SHIELD_INSPECT_BYTES - SCREEN_OVERLAP_BYTES;
+    (0..bytes.len()).step_by(step).any(|start| {
+        let end = bytes.len().min(start + MAX_SHIELD_INSPECT_BYTES);
+        let part = String::from_utf8_lossy(&bytes[start..end]);
+        let mut found = Vec::new();
+        scan_jwt_or_bearer(&part, &mut found);
+        scan_secret_credentials(&part, &mut found);
+        found.iter().any(|m| matches!(m.severity, ShieldSeverity::Critical | ShieldSeverity::High))
+    })
+}
+
 fn content_looks_sensitive(
     primary_type: PasteType,
     text: Option<Vec<u8>>,

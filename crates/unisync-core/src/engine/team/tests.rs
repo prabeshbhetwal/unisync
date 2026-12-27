@@ -120,6 +120,49 @@ fn receipts_name_the_content_that_arrived() {
 }
 
 #[test]
+fn a_stored_part_does_not_hide_a_changed_text() {
+    let dir = tempdir().unwrap();
+    let store = BlobStore::new(dir.path().join("blobs"), [7; 32]).unwrap();
+    let html = "<p>hello</p>".repeat(10).into_bytes();
+    let mut clip = text_payload("hello");
+    clip.representations.push(PasteRepresentation {
+        rep_type: PasteType::Html,
+        mime_type: "text/html".into(),
+        size_bytes: html.len() as u64,
+        inline_data: None,
+        blob_ref: Some(BlobRef {
+            blob_hash: store.put_bytes(&html).unwrap(),
+            total_size_bytes: html.len() as u64,
+            file_name: None,
+            image_width: None,
+            image_height: None,
+            thumbnail_bytes: None,
+            file_manifest: Vec::new(),
+        }),
+    });
+    clip.content_hash = crate::storage::text_content_hash(b"hello", [(PasteType::Html, &html)]);
+    assert!(stored_content_matches(&clip, &store).unwrap());
+    let mut changed = clip.clone();
+    changed.representations[0].inline_data = Some(b"hullo".to_vec());
+    assert!(!stored_content_matches(&changed, &store).unwrap());
+    // The formatting alone does not stand for the clip.
+    clip.content_hash = *blake3::hash(&html).as_bytes();
+    assert!(!stored_content_matches(&clip, &store).unwrap());
+}
+
+#[test]
+fn transfers_do_not_count_on_the_same_free_space() {
+    const GB: u64 = 1024 * 1024 * 1024;
+    let reserved = Arc::new(AtomicU64::new(0));
+    let first = reserve_space(Some(4 * GB), &reserved, 2 * GB).unwrap();
+    assert!(reserve_space(Some(4 * GB), &reserved, 2 * GB).is_none());
+    drop(first);
+    assert_eq!(reserved.load(Ordering::Acquire), 0);
+    let _next = reserve_space(Some(4 * GB), &reserved, 2 * GB).unwrap();
+    assert!(reserve_space(None, &reserved, 2 * GB).is_some());
+}
+
+#[test]
 fn local_network_means_a_directly_attached_one() {
     let on = |ip: &str, local: &str, prefix| in_subnet(ip.parse().unwrap(), local.parse().unwrap(), prefix);
     assert!(on("192.168.1.77", "192.168.1.5", 24));
@@ -165,8 +208,11 @@ async fn sensitive_clips_need_a_review_and_stay_out_of_the_offer() {
     let plain = copy_text(&host, "Lunch at noon").await;
     let key = copy_text(&host, "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE").await;
     // Long text is stored as a file next to a short preview.
-    let long = format!("{}\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "meeting notes\n".repeat(2_000));
+    let notes = |lines| "meeting notes\n".repeat(lines);
+    let long = format!("{}AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n{}", notes(1_000), notes(5_000));
     let long = copy_text(&host, &long).await;
+    let stored = long.representations.iter().find(|r| r.blob_ref.is_some()).unwrap();
+    assert!(!String::from_utf8_lossy(stored.inline_data.as_deref().unwrap_or_default()).contains("AKIA"));
     let linked = host.capture_manual_text(
         "click here".into(),
         Some("<a href=\"https://example.org/?k=AKIAIOSFODNN7EXAMPLE\">click here</a>".into()),
@@ -321,19 +367,108 @@ async fn a_refused_departure_changes_nothing() {
 
 #[tokio::test]
 async fn a_cancelled_offer_disappears_from_a_device_that_was_offline() {
+    for cancelled_by_earlier_release in [false, true] {
+        let dir = tempdir().unwrap();
+        let (mut host, guest, tid, _) = team_of_two(dir.path()).await;
+        let clip = copy_text(&host, "Agenda").await;
+        let sent = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+        until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+        guest.shutdown();
+        drop(guest);
+        host.cancel_team_dispatch(sent.device_receipts[0].dispatch_id).await.unwrap();
+        if cancelled_by_earlier_release {
+            // Leave the database the way those releases did, then upgrade.
+            host.storage.with_conn(|conn| {
+                conn.execute_batch(
+                    "DELETE FROM team_dispatch_closures;
+                     DROP TRIGGER queue_team_dispatch_closure;",
+                )?;
+                Ok(())
+            }).unwrap();
+            host.shutdown();
+            drop(host);
+            host = start(dir.path(), "Host").await;
+        }
+        let guest = start(dir.path(), "Guest").await;
+        assert_eq!(guest.list_pending_team_offers().len(), 1);
+        guest.team_runtime.team_peer_addrs.lock().unwrap()
+            .insert((host.device_id(), tid), vec![host.local_quic_addr()]);
+        let _ = guest.ensure_team_connected(host.device_id(), tid).await;
+        until("the offer is withdrawn", || guest.list_pending_team_offers().is_empty()).await;
+        guest.shutdown();
+        host.shutdown();
+    }
+}
+
+/// The sender screens the beginning of a long text. The recipient has all of it.
+async fn copy_long_text_with_a_late_secret(host: &Arc<UniSyncEngine>) -> PasteRecord {
+    copy_text(host, &format!("{}AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n", "meeting notes\n".repeat(10_000))).await
+}
+
+#[tokio::test]
+async fn an_automatic_delivery_waits_when_its_content_looks_sensitive() {
     let dir = tempdir().unwrap();
     let (host, guest, tid, _) = team_of_two(dir.path()).await;
-    let clip = copy_text(&host, "Agenda").await;
-    let sent = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
-    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
-    guest.shutdown();
-    drop(guest);
-    host.cancel_team_dispatch(sent.device_receipts[0].dispatch_id).await.unwrap();
-    let guest = start(dir.path(), "Guest").await;
-    let _ = guest.ensure_team_connected(host.device_id(), tid).await;
-    until("the offer is withdrawn", || guest.list_pending_team_offers().is_empty()).await;
+    guest.set_team_sender_auto_accept(tid, host.user_identity().user_id, true).unwrap();
+    let plain = copy_text(&host, "Lunch at noon").await;
+    host.dispatch_team_batch(plan_for(tid, &guest, &[plain.id], &[])).await.unwrap();
+    until("the ordinary clip arrives", || guest.list_team_inbox(Some(tid)).unwrap().len() == 1).await;
+    assert!(guest.list_pending_team_offers().is_empty());
+
+    let clip = copy_long_text_with_a_late_secret(&host).await;
+    let status = |id| host.storage.get_team_dispatch(id).unwrap().unwrap().status;
+    let send = async || {
+        let sent = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+        until("the recipient is asked", || !guest.list_pending_team_offers().is_empty()).await;
+        let offer = guest.list_pending_team_offers().remove(0);
+        assert!(offer.has_sensitive_items);
+        assert_eq!(guest.list_team_inbox(Some(tid)).unwrap().len(), 1);
+        assert_ne!(status(offer.dispatch_id), TeamDispatchStatus::AcceptedVerified);
+        assert_eq!(offer.dispatch_id, sent.device_receipts[0].dispatch_id);
+        offer.dispatch_id
+    };
+    let declined = send().await;
+    guest.respond_team_offer(declined, TeamOfferAction::Decline, None, false).await.unwrap();
+    until("the sender learns about it", || status(declined) == TeamDispatchStatus::Cancelled).await;
+    assert!(guest.list_pending_team_offers().is_empty());
+    assert_eq!(guest.list_team_inbox(Some(tid)).unwrap().len(), 1);
+
+    let accepted = send().await;
+    guest.respond_team_offer(accepted, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    until("the receipt arrives", || status(accepted) == TeamDispatchStatus::AcceptedVerified).await;
+    let inbox = guest.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert!(inbox.iter().flat_map(|b| &b.items).any(|i| i.row.marked_sensitive));
     guest.shutdown();
     host.shutdown();
+}
+
+#[tokio::test]
+async fn an_expired_delivery_lets_go_of_its_files() {
+    let dir = tempdir().unwrap();
+    let (host, guest, tid, _) = team_of_two(dir.path()).await;
+    guest.set_team_sender_auto_accept(tid, host.user_identity().user_id, true).unwrap();
+    let clip = copy_long_text_with_a_late_secret(&host).await;
+    let id = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap()
+        .device_receipts[0].dispatch_id;
+    until("the recipient is asked", || !guest.list_pending_team_offers().is_empty()).await;
+    let kept = || guest.team_runtime.incoming_collectors.lock().unwrap().contains_key(&id);
+    guest.release_finished_incoming(u64::MAX);
+    assert!(kept());
+    guest.transition_team_dispatch(id, TeamDispatchStatus::Expired, None).unwrap();
+    guest.release_finished_incoming(u64::MAX);
+    assert!(!kept());
+    let files = || files_below(&guest.team_runtime.data_dir.join("team-blobs"));
+    assert_eq!(files(), 1);
+    guest.clean_up_team_files();
+    assert_eq!(files(), 0);
+    guest.shutdown();
+    host.shutdown();
+}
+
+fn files_below(dir: &Path) -> usize {
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .map(|e| if e.path().is_dir() { files_below(&e.path()) } else { 1 }).sum()
 }
 
 #[tokio::test]

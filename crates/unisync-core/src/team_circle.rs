@@ -36,20 +36,11 @@ pub const TEAM_LEAVE_USER_DOMAIN: &[u8] = b"unisync-team-leave-user-v1";
 
 /// Recorded when the host withdraws an admission that never completed.
 const JOIN_UNFINISHED_REASON: &str = "Join did not finish";
-/// Recorded when the host carries over somebody's own departure.
-const LEFT_TEAM_REASON: &str = "Left the team";
-
-/// The full history travels in one 16 MiB frame. Removals keep some room of
-/// their own so that a busy team can always be managed.
-const MAX_TEAM_HISTORY_BYTES: u64 = 14 * 1024 * 1024;
+/// The full history travels in one 16 MiB frame. Changes made on this device
+/// stop before that. Removals keep room of their own, so that a busy team can
+/// still be managed. Received histories are not limited here.
+const MAX_TEAM_HISTORY_BYTES: u64 = 16 * 1024 * 1024 - 256 * 1024;
 const ROUTINE_TEAM_HISTORY_BYTES: u64 = 12 * 1024 * 1024;
-
-/// Changes that had to be signed again after a fork, ready to send to peers.
-#[derive(Debug, Default)]
-pub(crate) struct ReissuedChanges {
-    pub epochs: Vec<TeamEpoch>,
-    pub key_grant: Option<TeamKeyGrant>,
-}
 
 #[derive(Debug, Error)]
 pub enum TeamCircleError {
@@ -762,8 +753,7 @@ impl TeamCircleManager {
     }
 
     /// A person or device that was removed on purpose needs a new decision by
-    /// the host. Withdrawing an unfinished join, or recording a departure on
-    /// behalf of someone who left, is not a removal in that sense.
+    /// the host. Withdrawing an unfinished join is not a removal in that sense.
     pub fn requires_host_approval(&self, user_id: Option<&UserId>, device_id: &DeviceId) -> bool {
         if !user_id.is_some_and(|id| self.is_revoked_user(id)) && !self.is_revoked_device(device_id) {
             return false;
@@ -781,7 +771,7 @@ impl TeamCircleManager {
                         }) => reason,
                 _ => continue,
             };
-            return reason != JOIN_UNFINISHED_REASON && reason != LEFT_TEAM_REASON;
+            return reason != JOIN_UNFINISHED_REASON;
         }
         true
     }
@@ -1089,23 +1079,15 @@ impl TeamCircleManager {
     /// Verifies and appends a single next epoch (`current_epoch + 1`).
     pub fn apply_remote_epoch(&mut self, epoch: TeamEpoch) -> Result<(), TeamCircleError> {
         verify_team_successor(&self.snapshot.epoch_chain, &epoch)?;
-        ensure_history_fits(&self.snapshot.epoch_chain, std::slice::from_ref(&epoch))?;
         self.snapshot.epoch_chain.push(epoch.clone());
         self.snapshot.latest_epoch = epoch;
         Ok(())
     }
 
-    /// Reconciles a full remote chain (from epoch 0) against our local chain.
-    ///
-    /// A branch never displaces another branch that removes its author. If both
-    /// remove each other's author, the more senior author decides. Every other
-    /// fork uses the order that earlier releases also use:
-    /// `Dissolve (0) > RevokeUser/RevokeDevice (1) > Other (2)`, then
+    /// Reconciles a full remote chain (from epoch 0) against our local chain using deterministic
+    /// fork choice: `Dissolve (0) > RevokeUser/RevokeDevice (1) > Other (2)`, then
     /// `Role (Host=0 < CoHost=1 < Member=2)`, then author seniority (earliest admission epoch on
     /// the shared prefix), then lexicographically smaller `epoch_hash()`.
-    ///
-    /// After [`TeamChainMerge::SwitchedFork`] the caller must pass the displaced
-    /// changes to [`Self::reissue_orphaned`] so that no membership change is lost.
     pub fn reconcile_chain(
         &mut self,
         remote_chain: Vec<TeamEpoch>,
@@ -1134,7 +1116,6 @@ impl TeamCircleManager {
             });
         }
 
-        ensure_history_fits(&remote_chain[..divergence], &remote_chain[divergence..])?;
         if divergence == local.len() {
             let applied = remote_chain.len() - local.len();
             let last = remote_chain.last().cloned().ok_or(TeamCircleError::EmptyChain)?;
@@ -1144,7 +1125,9 @@ impl TeamCircleManager {
         }
 
         let shared_prefix = &local[..divergence];
-        if remote_branch_wins(shared_prefix, &local[divergence..], &remote_chain[divergence..])? {
+        let local_rank = team_fork_rank(shared_prefix, &local[divergence])?;
+        let remote_rank = team_fork_rank(shared_prefix, &remote_chain[divergence])?;
+        if remote_rank < local_rank {
             let orphaned = local[divergence..].to_vec();
             let last = remote_chain.last().cloned().ok_or(TeamCircleError::EmptyChain)?;
             self.snapshot.epoch_chain = remote_chain;
@@ -1157,155 +1140,6 @@ impl TeamCircleManager {
             Ok(TeamChainMerge::LocalForkWins {
                 fork_epoch: divergence as u64,
             })
-        }
-    }
-
-    /// Signs changes from a displaced branch again on top of the adopted one.
-    ///
-    /// Only changes whose author is still a member are carried over, and never
-    /// against a decision the adopted branch made about the same subject. A
-    /// Host or CoHost carries over membership and policy changes. Any device
-    /// carries over its own profile. The result is an ordinary extension of the
-    /// adopted chain, so earlier releases accept it too.
-    ///
-    /// `own_history` is false for a branch that this device never followed. A
-    /// peer may offer such a branch repeatedly, so only arrivals and departures
-    /// the adopted branch says nothing about are taken from it.
-    pub(crate) fn reissue_orphaned(
-        &mut self,
-        me: &DeviceIdentity,
-        fork_epoch: u64,
-        orphaned: &[TeamEpoch],
-        own_history: bool,
-        now_ms: u64,
-    ) -> ReissuedChanges {
-        let adopted_len = self.snapshot.epoch_chain.len();
-        let adopted: Vec<TeamAction> = self.snapshot.epoch_chain[fork_epoch as usize..]
-            .iter()
-            .map(|e| e.body.action.clone())
-            .collect();
-        let mut key_grant = None;
-        for old in orphaned {
-            let Some(role) = self.role_of_device(&me.device_id()) else { break };
-            if self.is_dissolved() {
-                break;
-            }
-            let author = old.body.author_device_id;
-            let own = author == me.device_id();
-            let manages = matches!(role, TeamRole::Host | TeamRole::CoHost);
-            if !self.is_active_device(&author) || !(own || manages) {
-                continue;
-            }
-            if !own_history && !matches!(old.body.action, TeamAction::AddDevice { .. }
-                | TeamAction::LeaveDevice { .. } | TeamAction::LeaveUser { .. })
-            {
-                continue;
-            }
-            let readmitted = |device: Option<DeviceId>, user: Option<UserId>| {
-                adopted.iter().any(|a| matches!(a, TeamAction::AddDevice { user: u, device: d, .. }
-                    if device == Some(d.profile.device_id) || user == Some(u.user_id)))
-            };
-            let result = match &old.body.action {
-                TeamAction::AddDevice { user, role: old_role, device } => {
-                    let id = device.profile.device_id;
-                    let removed = adopted.iter().any(|a| match a {
-                        TeamAction::RevokeDevice { target_device_id, .. } => *target_device_id == id,
-                        TeamAction::RevokeUser { target_user_id, .. } => *target_user_id == user.user_id,
-                        TeamAction::LeaveDevice { leaving_device_id } => *leaving_device_id == id,
-                        TeamAction::LeaveUser { leaving_user_id, .. } => *leaving_user_id == user.user_id,
-                        _ => false,
-                    });
-                    let self_added = self.role_of_device(&author) == Some(TeamRole::Member);
-                    if removed || self.is_active_device(&id)
-                        || (self_added && !self.policy().allow_self_device_addition)
-                    {
-                        continue;
-                    }
-                    if manages {
-                        let assigned = self.role_of_user(&user.user_id).unwrap_or(
-                            if role == TeamRole::Host && *old_role == TeamRole::CoHost {
-                                TeamRole::CoHost
-                            } else {
-                                TeamRole::Member
-                            },
-                        );
-                        self.add_device(me, user.clone(), assigned, device.clone(), now_ms)
-                    } else {
-                        self.admit_self_device(me, device.clone(), now_ms)
-                    }
-                }
-                TeamAction::RevokeDevice { target_device_id, reason } => {
-                    if !self.is_active_device(target_device_id) {
-                        continue;
-                    }
-                    self.revoke_device(me, *target_device_id, reason.clone(), now_ms)
-                        .map(|out| { key_grant = Some(out.key_grant); out.epoch })
-                }
-                TeamAction::RevokeUser { target_user_id, reason } => {
-                    if !self.is_active_user(target_user_id) {
-                        continue;
-                    }
-                    self.revoke_user(me, *target_user_id, reason.clone(), now_ms)
-                        .map(|out| { key_grant = Some(out.key_grant); out.epoch })
-                }
-                // Nobody else can repeat a departure signature. Take the
-                // departed device off the roster in the host's name instead.
-                TeamAction::LeaveDevice { leaving_device_id }
-                    if !own && !readmitted(Some(*leaving_device_id), None) => self
-                    .revoke_device(me, *leaving_device_id, LEFT_TEAM_REASON, now_ms)
-                    .map(|out| { key_grant = Some(out.key_grant); out.epoch }),
-                TeamAction::LeaveUser { leaving_user_id, .. }
-                    if !own && !readmitted(None, Some(*leaving_user_id)) => self
-                    .revoke_user(me, *leaving_user_id, LEFT_TEAM_REASON, now_ms)
-                    .map(|out| { key_grant = Some(out.key_grant); out.epoch }),
-                TeamAction::SetRole { target_user_id, new_role } => {
-                    let decided = adopted.iter().any(|a| matches!(a,
-                        TeamAction::SetRole { target_user_id: t, .. } if t == target_user_id));
-                    if decided || role != TeamRole::Host
-                        || self.role_of_user(target_user_id).is_none_or(|r| r == *new_role)
-                    {
-                        continue;
-                    }
-                    self.set_role(me, *target_user_id, *new_role, now_ms)
-                }
-                TeamAction::TransferHost { new_host_user_id } if own && role == TeamRole::Host => {
-                    if adopted.iter().any(|a| matches!(a, TeamAction::TransferHost { .. })) {
-                        continue;
-                    }
-                    self.transfer_host(me, *new_host_user_id, now_ms)
-                }
-                TeamAction::UpdatePolicy { policy } => {
-                    if adopted.iter().any(|a| matches!(a, TeamAction::UpdatePolicy { .. })) {
-                        continue;
-                    }
-                    let mut wanted = policy.clone();
-                    if role != TeamRole::Host {
-                        wanted = self.policy().clone();
-                        wanted.join_policy = policy.join_policy;
-                    }
-                    if &wanted == self.policy() {
-                        continue;
-                    }
-                    self.update_policy(me, wanted, now_ms)
-                }
-                TeamAction::UpdateDeviceProfile { device } if own => {
-                    self.update_device_profile(me, device.clone(), now_ms)
-                }
-                TeamAction::UpdateUserProfile { profile } if own => {
-                    self.update_user_profile(me, profile.clone(), now_ms)
-                }
-                TeamAction::RotateKey { reason } if own => self
-                    .rotate_key(me, reason.clone(), now_ms)
-                    .map(|(epoch, grant)| { key_grant = Some(grant); epoch }),
-                _ => continue,
-            };
-            if let Err(err) = result {
-                tracing::warn!(epoch = old.body.epoch, "Could not carry over a Team change: {err}");
-            }
-        }
-        ReissuedChanges {
-            epochs: self.snapshot.epoch_chain[adopted_len..].to_vec(),
-            key_grant,
         }
     }
 
@@ -1322,9 +1156,6 @@ impl TeamCircleManager {
 
     /// Installs a hash-bound [`TeamKeyGrant`] after verifying that its `team_circle_id`,
     /// `key_epoch`, and `rotation_epoch_hash` match our chain's latest rotation epoch.
-    ///
-    /// The secret for one rotation never changes. A second, different value for
-    /// a rotation whose key is already installed is refused.
     pub fn apply_key_grant(&mut self, grant: TeamKeyGrant) -> Result<(), TeamCircleError> {
         if grant.team_circle_id != self.team_circle_id() {
             return Err(TeamCircleError::TeamCircleIdMismatch);
@@ -1335,15 +1166,6 @@ impl TeamCircleManager {
             return Err(TeamCircleError::InvalidState(
                 "key grant does not match latest rotation epoch hash".into(),
             ));
-        }
-        if self.is_key_current() {
-            return if self.snapshot.team_secret_epoch_key == grant.team_secret_epoch_key {
-                Ok(())
-            } else {
-                Err(TeamCircleError::InvalidState(
-                    "a different team key is already installed for this rotation".into(),
-                ))
-            };
         }
         self.snapshot.team_secret_epoch_key.zeroize();
         self.snapshot.team_secret_epoch_key = grant.team_secret_epoch_key;
@@ -1424,7 +1246,7 @@ impl TeamCircleManager {
         let signed = sign_team_epoch(body, author_identity)?;
         // Self-check against wire verifier to guarantee local commits always pass remote validation.
         verify_team_successor(&self.snapshot.epoch_chain, &signed)?;
-        ensure_history_fits(&self.snapshot.epoch_chain, std::slice::from_ref(&signed))?;
+        ensure_history_fits(&self.snapshot.epoch_chain, &signed)?;
         self.snapshot.epoch_chain.push(signed.clone());
         self.snapshot.latest_epoch = signed.clone();
         Ok(signed)
@@ -1575,19 +1397,6 @@ fn author_seniority(prefix: &[TeamEpoch], author_device_id: &DeviceId) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn author_role_rank(prefix: &[TeamEpoch], epoch: &TeamEpoch) -> u8 {
-    prefix
-        .last()
-        .and_then(|prev| {
-            prev.body
-                .users
-                .iter()
-                .find(|u| u.profile.user_id == epoch.body.author_user_id)
-        })
-        .map(|u| u.role.as_u8())
-        .unwrap_or(u8::MAX)
-}
-
 /// Deterministic total order over competing epochs at the same height (lower tuple wins):
 /// `(action_class, role_rank, author_seniority, epoch_hash)`.
 fn team_fork_rank(
@@ -1599,79 +1408,34 @@ fn team_fork_rank(
         TeamAction::RevokeUser { .. } | TeamAction::RevokeDevice { .. } => 1u8,
         _ => 2u8,
     };
-    let role_rank = author_role_rank(prefix, epoch);
+    let role_rank = prefix
+        .last()
+        .and_then(|prev| {
+            prev.body
+                .users
+                .iter()
+                .find(|u| u.profile.user_id == epoch.body.author_user_id)
+        })
+        .map(|u| u.role.as_u8())
+        .unwrap_or(u8::MAX);
     let seniority = author_seniority(prefix, &epoch.body.author_device_id);
     Ok((action_class, role_rank, seniority, epoch.epoch_hash()?))
 }
 
-/// Whether the remote branch replaces the local one after `prefix`.
-fn remote_branch_wins(
-    prefix: &[TeamEpoch],
-    local: &[TeamEpoch],
-    remote: &[TeamEpoch],
-) -> Result<bool, TeamCircleError> {
-    let local_removal = removal_of_other_author(prefix, local, remote);
-    let remote_removal = removal_of_other_author(prefix, remote, local);
-    match (local_removal, remote_removal) {
-        (Some(_), None) => return Ok(false),
-        (None, Some(_)) => return Ok(true),
-        (Some(ours), Some(theirs)) if ours != theirs => return Ok(theirs < ours),
-        _ => {}
-    }
-    Ok(team_fork_rank(prefix, &remote[0])? < team_fork_rank(prefix, &local[0])?)
-}
-
-/// The `(role, seniority)` on the shared prefix of the most senior author in
-/// `branch` who ended the membership of somebody that signed part of `other`.
-/// Dissolving a team ends every membership.
-fn removal_of_other_author(
-    prefix: &[TeamEpoch],
-    branch: &[TeamEpoch],
-    other: &[TeamEpoch],
-) -> Option<(u8, u64)> {
-    let head = branch.last()?;
-    branch
-        .iter()
-        .filter(|epoch| match &epoch.body.action {
-            TeamAction::Dissolve { .. } => true,
-            TeamAction::RevokeDevice { target_device_id, .. } => {
-                !head.body.users.iter().any(|u| {
-                    u.devices.iter().any(|d| d.profile.device_id == *target_device_id)
-                }) && other.iter().any(|e| e.body.author_device_id == *target_device_id)
-            }
-            TeamAction::RevokeUser { target_user_id, .. } => {
-                !head.body.users.iter().any(|u| u.profile.user_id == *target_user_id)
-                    && other.iter().any(|e| e.body.author_user_id == *target_user_id)
-            }
-            _ => false,
-        })
-        .map(|epoch| {
-            (
-                author_role_rank(prefix, epoch),
-                author_seniority(prefix, &epoch.body.author_device_id),
-            )
-        })
-        .min()
-}
-
 /// Keeps the history small enough to be sent in one sync frame. Routine member
 /// changes stop first, so that managing the team still works after that.
-/// A history that is already larger stays readable.
-fn ensure_history_fits(prefix: &[TeamEpoch], added: &[TeamEpoch]) -> Result<(), TeamCircleError> {
-    let mut total = 0u64;
-    for epoch in prefix {
+fn ensure_history_fits(chain: &[TeamEpoch], next: &TeamEpoch) -> Result<(), TeamCircleError> {
+    let mut total = encoded_len(next)?;
+    for epoch in chain {
         total = total.saturating_add(encoded_len(epoch)?);
     }
-    for epoch in added {
-        total = total.saturating_add(encoded_len(epoch)?);
-        let removes = matches!(epoch.body.action,
-            TeamAction::RevokeDevice { .. } | TeamAction::RevokeUser { .. }
-                | TeamAction::LeaveDevice { .. } | TeamAction::LeaveUser { .. }
-                | TeamAction::Dissolve { .. });
-        let limit = if removes { MAX_TEAM_HISTORY_BYTES } else { ROUTINE_TEAM_HISTORY_BYTES };
-        if total > limit {
-            return Err(TeamCircleError::HistoryFull);
-        }
+    let removes = matches!(next.body.action,
+        TeamAction::RevokeDevice { .. } | TeamAction::RevokeUser { .. }
+            | TeamAction::LeaveDevice { .. } | TeamAction::LeaveUser { .. }
+            | TeamAction::Dissolve { .. });
+    let limit = if removes { MAX_TEAM_HISTORY_BYTES } else { ROUTINE_TEAM_HISTORY_BYTES };
+    if total > limit {
+        return Err(TeamCircleError::HistoryFull);
     }
     Ok(())
 }
@@ -2810,61 +2574,6 @@ mod tests {
         ).unwrap()
     }
 
-    /// Follows `from` the way the engine does: adopt, then carry changes over.
-    fn follow(team: &mut TeamCircleManager, me: &Person, from: &TeamCircleManager) {
-        let offered = from.snapshot().epoch_chain.clone();
-        let (fork, orphaned, own) = match team.reconcile_chain(offered.clone()).unwrap() {
-            TeamChainMerge::SwitchedFork { fork_epoch, orphaned } => (fork_epoch, orphaned, true),
-            TeamChainMerge::LocalForkWins { fork_epoch } => {
-                (fork_epoch, offered[fork_epoch as usize..].to_vec(), false)
-            }
-            _ => return,
-        };
-        team.reissue_orphaned(&me.1, fork, &orphaned, own, 5000);
-    }
-
-    #[test]
-    fn a_competing_removal_keeps_later_members() {
-        let [host, cohost, member, extra] = ["H", "C", "M", "E"].map(Person::new);
-        let mut at_host = team_of(&host);
-        cohost.join(&mut at_host, &host, TeamRole::CoHost, 1001);
-        member.join(&mut at_host, &host, TeamRole::Member, 1002);
-        let mut at_cohost = at_host.clone();
-
-        extra.join(&mut at_host, &host, TeamRole::Member, 2000);
-        at_cohost.revoke_user(&cohost.1, member.0.user_id(), "gone", 2000).unwrap();
-
-        follow(&mut at_host, &host, &at_cohost);
-        assert!(!at_host.is_active_user(&member.0.user_id()));
-        assert!(at_host.is_active_user(&extra.0.user_id()));
-        // The result extends the adopted branch, so everybody ends up with it.
-        follow(&mut at_cohost, &cohost, &at_host);
-        assert_eq!(at_host.head_hash().unwrap(), at_cohost.head_hash().unwrap());
-    }
-
-    #[test]
-    fn a_removed_manager_cannot_displace_the_removal() {
-        let [host, cohost, member] = ["H", "C", "M"].map(Person::new);
-        let mut at_host = team_of(&host);
-        cohost.join(&mut at_host, &host, TeamRole::CoHost, 1001);
-        member.join(&mut at_host, &host, TeamRole::Member, 1002);
-        let before = at_host.clone();
-        at_host.revoke_user(&host.1, cohost.0.user_id(), "gone", 2000).unwrap();
-
-        // Whatever the hashes are, the outcome is the same.
-        for now in 2000..2020 {
-            let mut other = before.clone();
-            other.revoke_user(&cohost.1, member.0.user_id(), "gone", now).unwrap();
-            let mut team = at_host.clone();
-            follow(&mut team, &host, &other);
-            assert!(!team.is_active_user(&cohost.0.user_id()));
-            assert!(team.is_active_user(&member.0.user_id()));
-            let mut late = other;
-            assert!(matches!(late.reconcile_chain(at_host.snapshot().epoch_chain.clone()).unwrap(),
-                TeamChainMerge::SwitchedFork { .. }));
-        }
-    }
-
     #[test]
     fn only_a_deliberate_removal_asks_for_approval() {
         let [host, member] = ["H", "M"].map(Person::new);
@@ -2885,7 +2594,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_changes_after_a_departure_and_never_twice_for_one_rotation() {
+    fn the_key_changes_after_a_departure() {
         let [host, member] = ["H", "M"].map(Person::new);
         let mut team = team_of(&host);
         member.join(&mut team, &host, TeamRole::Member, 1001);
@@ -2893,13 +2602,8 @@ mod tests {
         team.leave_user(&member.1, &member.0, 1002).unwrap();
         assert!(team.key_rotation_due(&host.1.device_id()));
         assert!(!team.key_rotation_due(&member.1.device_id()));
-        let (_, grant) = team.rotate_key(&host.1, "a member left", 1003).unwrap();
+        team.rotate_key(&host.1, "a member left", 1003).unwrap();
         assert!(!team.key_rotation_due(&host.1.device_id()));
-
-        let mut other = grant.clone();
-        other.team_secret_epoch_key = [7; 32];
-        assert!(team.apply_key_grant(other).is_err());
-        team.apply_key_grant(grant).unwrap();
     }
 
     #[test]
@@ -2914,9 +2618,8 @@ mod tests {
             vec![routine.clone(); (limit / each) as usize]
         };
         let routine_full = filled(ROUTINE_TEAM_HISTORY_BYTES);
-        assert!(matches!(ensure_history_fits(&routine_full, std::slice::from_ref(&routine)),
-            Err(TeamCircleError::HistoryFull)));
-        ensure_history_fits(&routine_full, std::slice::from_ref(&removal)).unwrap();
-        assert!(ensure_history_fits(&filled(MAX_TEAM_HISTORY_BYTES), &[removal.clone(), removal]).is_err());
+        assert!(matches!(ensure_history_fits(&routine_full, &routine), Err(TeamCircleError::HistoryFull)));
+        ensure_history_fits(&routine_full, &removal).unwrap();
+        assert!(ensure_history_fits(&filled(MAX_TEAM_HISTORY_BYTES), &removal).is_err());
     }
 }
