@@ -6,28 +6,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.12.4] - 2026-12-27
+## [0.13.0] - 2026-12-28
+
+A reliability, privacy and safety release for every app. The look stays the same. It also contains the changes prepared for 0.12.2, 0.12.3 and 0.12.4, which were not published.
+
+### Added
+- Both devices now approve a pairing before anything is shared. You see which device is asking and what will change, and an existing Circle is never replaced without your agreement.
+- After restoring or exporting a backup, UniSync tells you which clips were left out.
+- On Android, clips copied on another device are ready to paste while UniSync is in the background. You can turn this off in Settings. Received files go to **Downloads/UniSync**.
+- On Linux with Wayland, choose whether to save copies when the source app cannot be identified. This is off by default.
+- Save the files of a Team Inbox item from the command line with `unisync team save <item> <folder>`.
+
+### Changed
+- An ordinary number or a longer text that contains a code stays in your history. Only its verification code label expires.
+- Verification codes are offered in the browser only on the site they were sent for.
+- Large or executable incoming files ask first. UniSync checks free disk space and reports skipped or renamed files.
+- Each attachment in a backup can be up to 32 MiB.
+- When clipboard storage is full, the oldest unpinned media from this device is removed first. Text, pinned and tagged clips are kept.
+- A Team file you have not saved is removed when its item is dismissed or expires. Files received by earlier versions stay where they are.
+- Someone removed from a Team needs the host's approval to join again.
+- Phone control permissions expire after 90 days and can be granted again.
+- The app refuses a new unencrypted `http://` relay address outside your own network or VPN. A saved address keeps working.
+- The standalone relay needs a token to serve other computers, unless you start it with `--allow-open`. The Cloudflare relay needs `RELAY_TOKEN` or `ALLOW_OPEN_RELAY` before you deploy it again.
+- Tools connected through MCP no longer see verification codes, expired clips or removed clips.
+- On the command line, `pull` and `backup export` need `--force` to replace a file. The `saved_file_dir` field is empty for newly received Team files.
 
 ### Fixed
+- Pinned clips no longer expire. Interrupted downloads continue for each attachment, and deleted clips stay deleted.
+- Pressing Enter right after typing a search no longer pastes a clip from the previous results. Holding a key acts once.
+- Paste and Paste Next check the target window first. If a paste fails, the clip stays in the queue and you see why.
+- Damaged desktop settings are backed up and reported instead of being lost.
+- Plain text is kept when a copied table or rich format is too large, and apps that mark a copy as private are respected before it is saved.
+- Copy and paste stay responsive on Windows while large files are prepared.
+- On Android, codes and clips stay hidden from the keyboard on a locked phone. Drafts, selections and tabs survive rotation.
+- On iPhone and iPad, actions report what actually happened, unsaved text is protected, and access codes you copy leave the clipboard after a limit.
+- Team deliveries and their results are recovered after a restart.
+- Mail codes work with more kinds of messages and report sign-in problems.
+- Web Companion keeps removed clips removed and shows relay problems.
+- Updates check the signed version, platform, size and contents of each download before installing.
 - Recover Team sharing decisions and retry pending responses when paired devices reconnect, even after a sender restarts on a new port.
-- Keep active transfers running when a connection is redialed and apply updated Team membership before retrying.
-- Improve relay restart recovery and check Work Space routing before publishing a clip.
-- Older Team offers that still need to send their contents may ask you to review the offer again after updating.
-- Keep cleared verification codes out of the browser extension after it restarts and retry a second desktop connection when the preferred one is unavailable.
-- Make Web Companion receives more reliable during uploads and keep the inactivity lock in effect when a delayed relay response arrives.
-- Preserve mobile clipboard updates when incoming items arrive faster than the app can process them.
-- On Android, receive Team offers while UniSync runs in the background and open them directly from the notification. Keep verification-code alerts separate when they show the same digits.
-- On iOS, reconnect and refresh Team Inbox when you reopen UniSync. Receive arrival notifications when iOS grants background execution.
-- On desktop, recover incoming verification codes and Team offers after a backlog. Keep Clipboard and Paste Stack actions in order when you use them quickly.
-- Restore the desktop verification-code banner layout. Dismiss one code without hiding the others, and validate custom rules before saving.
+- Keep active transfers running when a connection is redialed and improve recovery after a relay restarts.
+- On Android, receive Team offers while UniSync runs in the background and open them from the notification.
+- On iOS, reconnect and refresh Team Inbox when you reopen UniSync.
+
+### Before you update
+- Update all your devices to pair nearby. Nearby pairing works only between devices on this version. Devices that are already paired keep syncing with 0.12.x.
+- Older Team offers that still need to send their contents may ask you to review them again.
+
+## [0.12.4] - 2026-12-27
+
+This version was not published. Its changes ship in 0.13.0.
 
 ## [0.12.3] - 2026-12-27
 
-The hosted iOS compiler stopped before publication. Its changes ship in 0.12.4.
+The hosted iOS compiler stopped before publication. Its changes ship in 0.13.0.
 
 ## [0.12.2] - 2026-12-27
 
-Release verification stopped before publication. Its changes ship in 0.12.4.
+Release verification stopped before publication. Its changes ship in 0.13.0.
 
 ## [0.12.1] - 2026-12-21
 
