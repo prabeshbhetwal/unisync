@@ -103,6 +103,18 @@ fun CircleScreen(
     // The link is a secret, so it stays out of saved instance state.
     var scanned by remember { mutableStateOf<Pair<String, JoinReview>?>(null) }
 
+    fun reviewScan(uri: String) {
+        scope.launch {
+            reviewJoin(link = uri).fold(
+                onSuccess = { scanned = uri to it },
+                onFailure = {
+                    actions.rejectFeedback()
+                    actions.message(it.message ?: "Couldn't read that QR code.")
+                }
+            )
+        }
+    }
+
     scanned?.let { (uri, review) ->
         JoinConfirmationDialog(
             review = review,
@@ -125,6 +137,7 @@ fun CircleScreen(
                             res?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
                                 ?: "Couldn't pair with that QR code."
                         )
+                        if (circleChanged(res)) reviewScan(uri)
                     }
                 }
             }
@@ -135,15 +148,7 @@ fun CircleScreen(
         QrScannerScreen(
             onScanned = { scannedUri ->
                 showScanner = false
-                scope.launch {
-                    reviewJoin(link = scannedUri).fold(
-                        onSuccess = { scanned = scannedUri to it },
-                        onFailure = {
-                            actions.rejectFeedback()
-                            actions.message(it.message ?: "Couldn't read that QR code.")
-                        }
-                    )
-                }
+                reviewScan(scannedUri)
             },
             onDismiss = { showScanner = false },
             modifier = modifier

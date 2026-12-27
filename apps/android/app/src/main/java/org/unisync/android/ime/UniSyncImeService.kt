@@ -46,6 +46,8 @@ import org.unisync.android.nativebridge.DeliveryReceiptState
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.codeUseMessage
+import org.unisync.android.nativebridge.codeWasBurned
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.state.ClipKind
@@ -555,19 +557,19 @@ class UniSyncImeService : InputMethodService() {
         val code = item.otpInfo?.normalizedCode ?: return
         // Codes may go into password fields, but only the field they were shown for.
         if (clipsLocked(this) || currentInputEditorInfo !== shownFor) return refreshItems()
+        if (item.codeExpired()) {
+            Toast.makeText(this, "This code has expired", Toast.LENGTH_SHORT).show()
+            return refreshItems()
+        }
         if (currentInputConnection?.commitText(code, 1) != true) return
         val burn = UniSyncPrefs.otpBurnAfterPaste(this) && item.codeCanBeBurned
         scope.launch {
-            val burned = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burn = burn).optBoolean("ok") }.getOrDefault(false)
+            val response = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn = burn) }.getOrNull()
             }
             Toast.makeText(
                 this@UniSyncImeService,
-                when {
-                    !burn -> "Code inserted"
-                    burned -> "Code inserted & burned"
-                    else -> "Code inserted but could not be burned"
-                },
+                codeUseMessage("inserted", burn, codeWasBurned(response)),
                 Toast.LENGTH_SHORT
             ).show()
             refreshItems()
@@ -682,7 +684,7 @@ class UniSyncImeService : InputMethodService() {
         val banner = otpBannerContainer ?: return null
         banner.removeAllViews()
         val now = System.currentTimeMillis()
-        val otpItem = activeOtps.firstOrNull { it.otpInfo != null && !it.isExpired(now) }
+        val otpItem = activeOtps.firstOrNull { it.otpInfo != null && !it.codeExpired(now) }
         val otp = otpItem?.otpInfo
         if (otpItem == null || otp == null) {
             banner.visibility = View.GONE

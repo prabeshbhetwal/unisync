@@ -25,6 +25,8 @@ import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.codeUseMessage
+import org.unisync.android.nativebridge.codeWasBurned
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefsState
 
@@ -214,25 +216,20 @@ class ClipActions internal constructor(
             }
             hapticConfirm()
             val burn = burnAfterPaste && item.codeCanBeBurned
-            val consumed = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burn).optBoolean("ok") }.getOrDefault(false)
+            val response = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn) }.getOrNull()
             }
-            message(when {
-                !burn -> "Verification code copied"
-                consumed -> "Code copied & burned"
-                else -> "Code copied but could not be burned"
-            })
+            message(codeUseMessage("copied", burn, codeWasBurned(response)))
         }
     }
 
     fun burnOtp(item: PasteItem) {
         hapticConfirm()
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true).optBoolean("ok", false) }
-                    .getOrDefault(false)
+            val response = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }.getOrNull()
             }
-            if (ok) {
+            if (codeWasBurned(response)) {
                 message("Verification code burned")
             } else {
                 hapticReject()

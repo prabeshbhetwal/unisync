@@ -11,6 +11,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.screens.JoinReview
+import org.unisync.android.ui.screens.circleChanged
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -25,6 +26,14 @@ class JoinReviewTest {
                 .put("other_circle_members", others)
                 .put("circle", "abc")
         )
+
+    @Test
+    fun onlyAChangedCircleAsksAgain() {
+        val changed = "Your Circle changed. Check it, then confirm pairing again."
+        assertTrue(circleChanged(JSONObject().put("ok", false).put("error", changed)))
+        assertFalse(circleChanged(JSONObject().put("ok", false).put("error", "This pairing link has expired.")))
+        assertFalse(circleChanged(null))
+    }
 
     @Test
     fun namesTheDeviceAndSaysWhatChanges() {

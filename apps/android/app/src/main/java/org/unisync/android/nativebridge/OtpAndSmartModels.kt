@@ -202,6 +202,20 @@ internal fun parseStringArray(arr: JSONArray?): List<String> {
 
 private fun JSONArray?.toStringList(): List<String> = parseStringArray(this)
 
+/**
+ * Whether the engine deleted the code. It may keep one it was asked to burn, and its own setting may
+ * burn one it was only told was used.
+ */
+internal fun codeWasBurned(response: JSONObject?): Boolean =
+    response?.optBoolean("ok") == true && response.optJSONObject("data")?.optBoolean("burned") == true
+
+/** What to say after a code was copied or inserted ([verb]). */
+internal fun codeUseMessage(verb: String, burnRequested: Boolean, burned: Boolean): String = when {
+    burned -> "Code $verb & burned"
+    burnRequested -> "Code $verb but could not be burned"
+    else -> "Code $verb"
+}
+
 internal fun parseOtpInfo(obj: JSONObject?): OtpInfo? {
     if (obj == null) return null
     val code = obj.optCleanString("code") ?: return null

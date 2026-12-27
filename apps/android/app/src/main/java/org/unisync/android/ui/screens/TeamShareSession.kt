@@ -32,11 +32,12 @@ internal class TeamShareSession(
             state.error = "Review the clips and recipients again."
             return
         }
+        val targets = ShareSheetLogic.explicitTargets(selections, review.rosters, review.selfUserId)
         state.beginSend()
         pollJob = scope.launch {
             try {
                 val submission = repository.sendMultiTeam(
-                    selections, itemIds, review.reviewVersions, state.teamMessage,
+                    targets, itemIds, review.reviewVersions, state.teamMessage,
                     state.undoDelaySecs, review.overrideIds
                 )
                 deadline = pollDeadline(SystemClock.elapsedRealtime(), state.undoDelaySecs)

@@ -87,7 +87,11 @@ internal fun UnsavedTeamsDestination(
             color = colors.text.secondary
         )
         Button(
-            onClick = onContinue,
+            onClick = {
+                state.teamSelections =
+                    ShareSheetLogic.explicitTargets(state.teamSelections, loaded.teams, loaded.selfUserId)
+                onContinue()
+            },
             enabled = !state.busy && recipients > 0,
             modifier = Modifier.fillMaxWidth()
         ) {

@@ -119,6 +119,26 @@ internal object ShareSheetLogic {
         return TeamShareSelection(allMembers = false, userIds = next)
     }
 
+    /** Whole-team recipients. Members without a device can't receive anything, so the engine skips them. */
+    private fun wholeTeamIds(roster: TeamRoster, selfUserId: String?): Set<String> {
+        val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
+        return members.filter { it.devices.isNotEmpty() }.ifEmpty { members }.map { it.id }.toSet()
+    }
+
+    /**
+     * Names every recipient in [rosters], the list on screen, so someone who joins a team after the
+     * user pressed Send is not included.
+     */
+    fun explicitTargets(
+        selections: Map<String, TeamShareSelection>,
+        rosters: List<TeamRoster>,
+        selfUserId: String?
+    ): Map<String, TeamShareSelection> = selections.mapValues { (teamId, selection) ->
+        if (!selection.allMembers) return@mapValues selection
+        val roster = rosters.firstOrNull { it.id == teamId }
+        TeamShareSelection(userIds = roster?.let { wholeTeamIds(it, selfUserId) }.orEmpty())
+    }
+
     /** Live recipient count: distinct recipient users across every targeted team. */
     fun recipientCount(
         selections: Map<String, TeamShareSelection>,
@@ -131,7 +151,7 @@ internal object ShareSheetLogic {
             val roster = rosters.firstOrNull { it.id == teamId } ?: continue
             val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
             if (selection.allMembers) {
-                recipients += members.map { it.id }
+                recipients += wholeTeamIds(roster, selfUserId)
             } else {
                 recipients += selection.userIds.filter { uid -> members.any { it.id == uid } }
             }

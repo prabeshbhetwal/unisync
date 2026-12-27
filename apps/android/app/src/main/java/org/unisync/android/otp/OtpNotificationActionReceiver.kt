@@ -12,6 +12,8 @@ import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.codeUseMessage
+import org.unisync.android.nativebridge.codeWasBurned
 import org.unisync.android.ui.theme.UniSyncPrefs
 
 /**
@@ -45,15 +47,11 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
                 }
                 val burn = burnWanted && item.codeCanBeBurned
                 if (!copy && !burn) return@launch say(appContext, "This was copied text, so it stays in your history")
-                val success = runCatching {
-                    UniSyncBridge.consumeOtp(itemId, burn = burn).optBoolean("ok")
-                }.getOrDefault(false)
+                val burned = codeWasBurned(runCatching { UniSyncBridge.consumeOtp(itemId, burn = burn) }.getOrNull())
                 val text = when {
-                    !success && !copy -> "Couldn’t burn this code"
-                    !success && burn -> "Code copied but could not be burned"
-                    !copy -> "Verification code burned"
-                    burn -> "Code copied & burned"
-                    else -> "Verification code copied"
+                    copy -> codeUseMessage("copied", burn, burned)
+                    burned -> "Verification code burned"
+                    else -> "Couldn’t burn this code"
                 }
                 say(appContext, text)
             } finally {
@@ -70,7 +68,7 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
     companion object {
         internal fun copyCode(context: Context, item: PasteItem): Boolean {
             val code = item.otpInfo?.normalizedCode?.takeIf { it.isNotBlank() } ?: return false
-            if (item.codeExpiresAtMs?.let { it <= System.currentTimeMillis() } == true) return false
+            if (item.codeExpired()) return false
             return runCatching { context.writeTextClip("UniSync Code", code, sensitive = true) }.isSuccess
         }
 

@@ -55,6 +55,9 @@ data class PasteItem(
     /** When the code stops being offered. Only a received code is also deleted then. */
     val codeExpiresAtMs: Long? get() = expiresAtMs ?: otpInfo?.badgeExpiresAtMs
 
+    fun codeExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        codeExpiresAtMs?.let { it <= nowMs } == true
+
     /** Burning deletes a received code. Text the user copied is kept, so it can't be burned. */
     val codeCanBeBurned: Boolean get() = isOtp && expiresAtMs != null
 
