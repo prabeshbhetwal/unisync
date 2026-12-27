@@ -99,19 +99,35 @@ pub enum EngineError {
     TeamCircle(#[from] crate::team_circle::TeamCircleError),
     #[error("team join error: {0}")]
     TeamJoin(#[from] crate::team_join::TeamJoinError),
+    #[error("Your Circle changed. Check it, then confirm pairing again.")]
+    CircleChanged,
     #[error("engine state error: {0}")]
     State(String),
 }
 
-/// Shown to the user before joining from a pairing link or QR code.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct PairingLinkDetails {
-    /// Name written in the link by whoever made it. `None` if it cannot safely be shown.
+/// Shown to the user before this device joins another one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PairingJoinDetails {
+    /// Name written in the link by whoever made it. `None` for a PIN, or if it cannot safely be
+    /// shown.
     pub device_name: Option<String>,
     pub expired: bool,
     /// Joining would take this device out of its current Circle.
     pub leaves_circle: bool,
     pub other_circle_members: usize,
+    /// The Circle these details describe, for [`JoinConsent::circle`].
+    pub circle: String,
+}
+
+/// What the user agreed to when joining another device.
+#[derive(Clone, Debug, Default)]
+pub struct JoinConsent {
+    /// Leave the current Circle although it has other devices.
+    pub replace_circle: bool,
+    /// The Circle the user was shown ([`PairingJoinDetails::circle`]). The join fails with
+    /// [`EngineError::CircleChanged`] if it differs. `None` means the Circle as it is when the
+    /// join starts.
+    pub circle: Option<String>,
 }
 
 /// Inline text/HTML/RTF payload threshold (64 KiB) above which representations spill into
@@ -1469,30 +1485,57 @@ impl UniSyncEngine {
         self.active_members().len().saturating_sub(1)
     }
 
-    /// What a pairing link asks for, to show before the user decides to join. Nothing is contacted.
-    pub fn pairing_link_details(&self, uri: &str) -> Result<PairingLinkDetails, EngineError> {
-        let payload = QrPairingPayload::from_uri(uri)?;
-        Ok(PairingLinkDetails {
-            device_name: payload.display_name().map(str::to_owned),
-            expired: now_unix_ms() > payload.expires_at_ms.saturating_add(60_000),
-            leaves_circle: self
-                .check_circle_replacement(payload.device_id, false)
-                .is_err(),
-            other_circle_members: self.other_circle_members(),
+    /// What joining would do, to show before the user decides. `uri` is the pairing link, or `None`
+    /// for a PIN. Nothing is contacted.
+    pub fn pairing_join_details(
+        &self,
+        uri: Option<&str>,
+    ) -> Result<PairingJoinDetails, EngineError> {
+        let payload = uri.map(QrPairingPayload::from_uri).transpose()?;
+        let guard = self.circle.read().expect("circle lock");
+        let other_circle_members = guard
+            .as_ref()
+            .map_or(0, |c| c.active_members().len().saturating_sub(1));
+        let same_circle = payload.as_ref().is_some_and(|p| {
+            guard
+                .as_ref()
+                .is_some_and(|c| c.is_active_member(&p.device_id))
+        });
+        Ok(PairingJoinDetails {
+            device_name: payload
+                .as_ref()
+                .and_then(|p| p.display_name().map(str::to_owned)),
+            expired: payload
+                .as_ref()
+                .is_some_and(|p| now_unix_ms() > p.expires_at_ms.saturating_add(60_000)),
+            leaves_circle: other_circle_members > 0 && !same_circle,
+            other_circle_members,
+            circle: membership_tag(guard.as_ref()),
         })
     }
 
-    /// Refuses to leave a shared Circle unless the caller has the user's agreement.
-    fn check_circle_replacement(
+    /// Fixes which Circle the user agreed to change.
+    fn bind_consent(&self, mut consent: JoinConsent) -> JoinConsent {
+        consent.circle.get_or_insert_with(|| {
+            membership_tag(self.circle.read().expect("circle lock").as_ref())
+        });
+        consent
+    }
+
+    /// Refuses to change a Circle the user did not agree to change.
+    fn check_join_consent(
         &self,
         acceptor: DeviceId,
-        replace_circle: bool,
+        consent: &JoinConsent,
     ) -> Result<(), EngineError> {
         let guard = self.circle.read().expect("circle lock");
+        if consent.circle != Some(membership_tag(guard.as_ref())) {
+            return Err(EngineError::CircleChanged);
+        }
         let leaves_others = guard
             .as_ref()
             .is_some_and(|c| c.active_members().len() > 1 && !c.is_active_member(&acceptor));
-        if leaves_others && !replace_circle {
+        if leaves_others && !consent.replace_circle {
             return Err(leaves_circle_error());
         }
         Ok(())
@@ -1512,7 +1555,7 @@ impl UniSyncEngine {
             vec![PairCandidate::Direct(addr)],
             std::time::Duration::from_secs(15),
             None,
-            false,
+            JoinConsent::default(),
         )
         .await
     }
@@ -1528,7 +1571,8 @@ impl UniSyncEngine {
         pin: &str,
         fallback_iroh_node_id: Option<&str>,
     ) -> Result<DeviceProfile, EngineError> {
-        self.join_with_pin(target, pin, fallback_iroh_node_id, false).await
+        self.join_with_pin(target, pin, fallback_iroh_node_id, JoinConsent::default())
+            .await
     }
 
     /// [`Self::pair_with_pin_auto`] with the user's decision on leaving their current Circle.
@@ -1537,8 +1581,9 @@ impl UniSyncEngine {
         target: &str,
         pin: &str,
         fallback_iroh_node_id: Option<&str>,
-        replace_circle: bool,
+        consent: JoinConsent,
     ) -> Result<DeviceProfile, EngineError> {
+        let consent = self.bind_consent(consent);
         let trimmed = target.trim();
         let mut seeds: Vec<SocketAddr> = Vec::new();
         let mut iroh_target = fallback_iroh_node_id
@@ -1579,7 +1624,7 @@ impl UniSyncEngine {
             candidates,
             std::time::Duration::from_secs(3),
             None,
-            replace_circle,
+            consent,
         )
         .await
     }
@@ -1599,7 +1644,7 @@ impl UniSyncEngine {
                 vec![PairCandidate::Iroh(node_id.trim().to_string())],
                 std::time::Duration::from_secs(3),
                 None,
-                false,
+                JoinConsent::default(),
             )
             .await
         }
@@ -1617,7 +1662,7 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         uri: &str,
     ) -> Result<DeviceProfile, EngineError> {
-        self.join_with_qr_uri(uri, false).await
+        self.join_with_qr_uri(uri, JoinConsent::default()).await
     }
 
     /// [`Self::pair_with_qr_uri`] with the user's decision on leaving their current Circle.
@@ -1625,10 +1670,11 @@ impl UniSyncEngine {
     pub async fn join_with_qr_uri(
         self: &Arc<Self>,
         uri: &str,
-        replace_circle: bool,
+        consent: JoinConsent,
     ) -> Result<DeviceProfile, EngineError> {
+        let consent = self.bind_consent(consent);
         let payload = QrPairingPayload::from_uri(uri)?;
-        self.check_circle_replacement(payload.device_id, replace_circle)?;
+        self.check_join_consent(payload.device_id, &consent)?;
         // Allow up to 60 s of local wall-clock skew; the acceptor enforces authoritative expiry.
         if now_unix_ms() > payload.expires_at_ms.saturating_add(60_000) {
             return Err(PairingError::CredentialConsumed.into());
@@ -1649,7 +1695,7 @@ impl UniSyncEngine {
             candidates,
             std::time::Duration::from_secs(3),
             Some(payload.device_id),
-            replace_circle,
+            consent,
         )
         .await
     }
@@ -1714,8 +1760,12 @@ impl UniSyncEngine {
         candidates: Vec<PairCandidate>,
         direct_timeout: std::time::Duration,
         expected: Option<DeviceId>,
-        replace_circle: bool,
+        consent: JoinConsent,
     ) -> Result<DeviceProfile, EngineError> {
+        let consent = self.bind_consent(consent);
+        if consent.circle != Some(membership_tag(self.circle.read().expect("circle lock").as_ref())) {
+            return Err(EngineError::CircleChanged);
+        }
         let session = Mutex::new(PairingInitiatorSession::start(
             self.identity.clone(),
             self.local_profile(),
@@ -1735,12 +1785,12 @@ impl UniSyncEngine {
                     PairCandidate::Iroh(_) => std::time::Duration::from_secs(30),
                 };
                 match self
-                    .attempt_pairing_candidate(&session, cand, limit, expected, replace_circle)
+                    .attempt_pairing_candidate(&session, cand, limit, expected, &consent)
                     .await
                 {
                     Ok((joined, peer)) => {
                         return self
-                            .finalize_pairing_join(joined, peer, cand, replace_circle)
+                            .finalize_pairing_join(joined, peer, cand, &consent)
                             .await;
                     }
                     Err(e) if is_retryable_pairing_error(&e) => {
@@ -1760,12 +1810,12 @@ impl UniSyncEngine {
         cand: &PairCandidate,
         limit: std::time::Duration,
         expected: Option<DeviceId>,
-        replace_circle: bool,
+        consent: &JoinConsent,
     ) -> Result<(CircleManager, DeviceProfile), EngineError> {
         // `limit` covers reaching the device. Its user then gets time to approve.
         let (mut send, mut recv, _conn) = tokio::time::timeout(
             limit,
-            self.prove_pairing_secret(session, cand, expected, replace_circle),
+            self.prove_pairing_secret(session, cand, expected, consent),
         )
         .await
         .map_err(|_| NetworkError::Quic(format!("pairing via {cand:?} timed out")))??;
@@ -1796,7 +1846,7 @@ impl UniSyncEngine {
         session: &Mutex<PairingInitiatorSession>,
         cand: &PairCandidate,
         expected: Option<DeviceId>,
-        replace_circle: bool,
+        consent: &JoinConsent,
     ) -> Result<(PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>), EngineError> {
         // Keep the connection alive for the lifetime of the attempt.
         let (mut send, mut recv, conn): (PeerSendStream, PeerRecvStream, Box<dyn std::any::Any + Send>) =
@@ -1848,7 +1898,7 @@ impl UniSyncEngine {
             .lock()
             .expect("pairing session lock")
             .handle_offer(&offer)?;
-        self.check_circle_replacement(offer.acceptor_device_id, replace_circle)?;
+        self.check_join_consent(offer.acceptor_device_id, consent)?;
         send.write_wire(&WireMessage::Pairing(PairingMessage::Proof(proof)))
             .await?;
         Ok((send, recv, conn))
@@ -1861,17 +1911,21 @@ impl UniSyncEngine {
         joined: CircleManager,
         peer_profile: DeviceProfile,
         via: &PairCandidate,
-        replace_circle: bool,
+        consent: &JoinConsent,
     ) -> Result<DeviceProfile, EngineError> {
         let circle_id = joined.circle_id();
         let epoch = joined.current_epoch();
         let member_count = joined.active_members().len();
         {
             let mut guard = self.circle.write().expect("circle lock");
+            // The other user's approval can take a while. This Circle may have changed meanwhile.
+            if consent.circle != Some(membership_tag(guard.as_ref())) {
+                return Err(EngineError::CircleChanged);
+            }
             if let Some(current) = guard.as_ref() {
                 if current.circle_id() != circle_id
                     && current.active_members().len() > 1
-                    && !replace_circle
+                    && !consent.replace_circle
                 {
                     return Err(leaves_circle_error());
                 }
@@ -6616,6 +6670,10 @@ fn readable_peer_reason(reason: &str) -> String {
     }
 }
 
+fn membership_tag(circle: Option<&CircleManager>) -> String {
+    circle.map(CircleManager::membership_tag).unwrap_or_default()
+}
+
 fn leaves_circle_error() -> EngineError {
     EngineError::State(
         "This device already syncs with other devices. Joining would remove it from that Circle, \
@@ -7316,6 +7374,89 @@ mod pairing_rotation_tests {
 
         host.shutdown();
         joiner.shutdown();
+    }
+
+    /// Waits for `engine` to ask its user about a joining device.
+    async fn prompt(engine: &UniSyncEngine) -> NearbyPairingPrompt {
+        for _ in 0..200 {
+            if let Some(prompt) = engine.nearby_pairing_prompt() {
+                return prompt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("no pairing prompt appeared");
+    }
+
+    #[tokio::test]
+    async fn a_join_fails_when_the_circle_changed_after_it_was_confirmed() {
+        let dirs: Vec<_> = (0..3).map(|_| tempdir().unwrap()).collect();
+        let host = UniSyncEngine::start(config(dirs[0].path(), "DeskAlpha"))
+            .await
+            .unwrap();
+        let joiner = UniSyncEngine::start(config(dirs[1].path(), "PeerBeta"))
+            .await
+            .unwrap();
+        let other = UniSyncEngine::start(config(dirs[2].path(), "GuestGamma"))
+            .await
+            .unwrap();
+        let shown = joiner.pairing_join_details(None).unwrap();
+        assert!(!shown.leaves_circle);
+
+        // The Circle changes while the host's user is still deciding.
+        let offer = host.offer_pairing(PairingMode::QrSecret, 60).unwrap();
+        let uri = offer.qr_uri.unwrap();
+        let link = joiner.pairing_join_details(Some(&uri)).unwrap();
+        assert_eq!(link.device_name.as_deref(), Some("DeskAlpha"));
+        let join = tokio::spawn({
+            let (joiner, uri) = (joiner.clone(), uri.clone());
+            async move {
+                let consent = JoinConsent {
+                    replace_circle: true,
+                    circle: Some(link.circle),
+                };
+                joiner.join_with_qr_uri(&uri, consent).await
+            }
+        });
+        let request = prompt(&host).await;
+        assert!(request.incoming && request.verification_code.is_empty());
+        assert_eq!(request.device_name, "PeerBeta");
+        assert_eq!(host.active_members().len(), 1, "nothing changes before approval");
+        joiner
+            .circle
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .add_member(&joiner.identity, other.local_profile())
+            .unwrap();
+        let changed = joiner.circle_snapshot();
+        host.respond_to_nearby_pairing(request.request_id, true)
+            .unwrap();
+        assert!(matches!(
+            join.await.unwrap(),
+            Err(EngineError::CircleChanged)
+        ));
+        assert_eq!(joiner.circle_snapshot(), changed);
+
+        // A confirmation of the earlier Circle is refused before anything is sent.
+        let pin = host.offer_pairing(PairingMode::Pin6, 60).unwrap().pin6.unwrap();
+        let address = host.local_quic_addr().to_string();
+        let stale = JoinConsent {
+            replace_circle: true,
+            circle: Some(shown.circle),
+        };
+        assert!(matches!(
+            joiner.join_with_pin(&address, &pin, None, stale).await,
+            Err(EngineError::CircleChanged)
+        ));
+        assert!(host.nearby_pairing_prompt().is_none());
+        // Leaving a shared Circle always needs its own agreement.
+        assert!(joiner.pair_with_pin(host.local_quic_addr(), &pin).await.is_err());
+        assert_eq!(joiner.circle_snapshot(), changed);
+
+        for engine in [host, joiner, other] {
+            engine.shutdown();
+        }
     }
 
     #[tokio::test]

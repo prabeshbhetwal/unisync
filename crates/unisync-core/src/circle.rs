@@ -216,6 +216,18 @@ impl CircleManager {
         &self.snapshot.circle_secret_epoch_key
     }
 
+    /// Identifies this Circle and its set of members. Renames and other profile changes keep it.
+    pub fn membership_tag(&self) -> String {
+        let mut ids: Vec<_> = self.active_members().iter().map(|m| m.device_id).collect();
+        ids.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.circle_id().to_hex().as_bytes());
+        for id in ids {
+            hasher.update(id.to_hex().as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
     pub fn active_members(&self) -> &[DeviceProfile] {
         &self.snapshot.latest_epoch.body.members
     }

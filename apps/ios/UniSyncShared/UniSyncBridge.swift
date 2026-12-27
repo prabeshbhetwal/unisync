@@ -102,6 +102,9 @@ private let c_offer_pin = unisync_ffi_offer_ios_pin
 private let c_cancel_pin = unisync_ffi_cancel_ios_pin
 private let c_join_pin = unisync_ffi_join_ios_pin
 private let c_pair = unisync_ffi_pair_with_qr
+private let c_join_details = unisync_ffi_pairing_join_details
+private let c_join_with_pin = unisync_ffi_join_with_pin
+private let c_join_with_qr = unisync_ffi_join_with_qr
 private let c_request_nearby = unisync_ffi_request_nearby_pairing
 private let c_respond_nearby = unisync_ffi_respond_to_nearby_pairing
 private let c_revoke_device = unisync_ffi_revoke_device
@@ -153,6 +156,9 @@ private let c_free = unisync_ffi_free_string
 @_silgen_name("unisync_ffi_cancel_ios_pin") private func c_cancel_pin()
 @_silgen_name("unisync_ffi_join_ios_pin") private func c_join_pin(_ address: UnsafePointer<CChar>, _ pin: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_pairing_join_details") private func c_join_details(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_join_with_pin") private func c_join_with_pin(_ address: UnsafePointer<CChar>, _ pin: UnsafePointer<CChar>, _ replaceCircle: Bool, _ circle: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("unisync_ffi_join_with_qr") private func c_join_with_qr(_ uri: UnsafePointer<CChar>, _ replaceCircle: Bool, _ circle: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_request_nearby_pairing") private func c_request_nearby(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_respond_to_nearby_pairing") private func c_respond_nearby(_ id: UnsafePointer<CChar>, _ approve: Bool) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("unisync_ffi_revoke_device") private func c_revoke_device(_ deviceId: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
@@ -509,6 +515,43 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func pairWithQr(_ uri: String) -> String {
         #if UNISYNC_FFI_LINKED
         return uri.withCString { take(c_pair($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    /// What joining would do: the name in the link, whether it leaves the current Circle, and `circle`
+    /// to pass back when joining. Use an empty link for a PIN. Contacts no device.
+    func pairingJoinDetails(_ uri: String) -> String {
+        #if UNISYNC_FFI_LINKED
+        return uri.withCString { take(c_join_details($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    /// `replaceCircle` is the person's agreement to leave a Circle that has other devices. `circle` is the
+    /// Circle they were shown. If it changed, nothing is saved and the call fails.
+    func joinWithPin(address: String, pin: String, replaceCircle: Bool, circle: String? = nil) -> String {
+        #if UNISYNC_FFI_LINKED
+        return address.withCString { target in
+            pin.withCString { code in
+                guard let circle else { return take(c_join_with_pin(target, code, replaceCircle, nil)) }
+                return circle.withCString { take(c_join_with_pin(target, code, replaceCircle, $0)) }
+            }
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    /// See `joinWithPin`.
+    func joinWithQr(_ uri: String, replaceCircle: Bool, circle: String? = nil) -> String {
+        #if UNISYNC_FFI_LINKED
+        return uri.withCString { link in
+            guard let circle else { return take(c_join_with_qr(link, replaceCircle, nil)) }
+            return circle.withCString { take(c_join_with_qr(link, replaceCircle, $0)) }
+        }
         #else
         return unavailable
         #endif

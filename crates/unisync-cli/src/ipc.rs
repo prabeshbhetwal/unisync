@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use unisync_core::{
     classify_smart_lens, detect_entities, now_unix_ms,
-    ClipboardProbe, EngineEvent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
+    ClipboardProbe, EngineEvent, JoinConsent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
     ReliableEventStream, ShelfSearchFilter, TeamCircleRecord, TeamInboxItemRow, TransferStatus,
     UniSyncEngine,
 };
@@ -1059,7 +1059,11 @@ async fn dispatch_ipc(
             pin,
             replace_circle,
         } => {
-            match engine.join_with_pin(&addr, &pin, None, replace_circle).await {
+            let consent = JoinConsent {
+                replace_circle,
+                circle: None,
+            };
+            match engine.join_with_pin(&addr, &pin, None, consent).await {
                 Ok(peer) => ok_json(serde_json::json!({
                     "paired_with": peer.device_name,
                     "peer_device_id": peer.device_id.to_hex(),
@@ -1071,7 +1075,16 @@ async fn dispatch_ipc(
         IpcRequest::PairWithQr {
             uri,
             replace_circle,
-        } => match engine.join_with_qr_uri(&uri, replace_circle).await {
+        } => match engine
+            .join_with_qr_uri(
+                &uri,
+                JoinConsent {
+                    replace_circle,
+                    circle: None,
+                },
+            )
+            .await
+        {
             Ok(peer) => ok_json(serde_json::json!({
                 "paired_with": peer.device_name,
                 "peer_device_id": peer.device_id.to_hex(),

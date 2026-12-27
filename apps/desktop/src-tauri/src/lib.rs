@@ -4375,6 +4375,7 @@ async fn pair_with_pin(
     addr: String,
     pin: String,
     replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4394,7 +4395,10 @@ async fn pair_with_pin(
             trimmed,
             pin.trim(),
             fallback_iroh.as_deref(),
-            replace_circle.unwrap_or_default(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -4406,24 +4410,31 @@ async fn pair_with_qr_uri(
     state: State<'_, Arc<AppState>>,
     uri: String,
     replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let peer = state
         .engine
-        .join_with_qr_uri(uri.trim(), replace_circle.unwrap_or_default())
+        .join_with_qr_uri(
+            uri.trim(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
-/// Names the device in a pairing link, for the confirmation shown before joining.
+/// What joining would do, for the confirmation shown before it. `uri` is absent for a PIN.
 #[tauri::command]
-fn pairing_link_details(
+fn pairing_join_details(
     state: State<'_, Arc<AppState>>,
-    uri: String,
-) -> Result<unisync_core::PairingLinkDetails, String> {
+    uri: Option<String>,
+) -> Result<unisync_core::PairingJoinDetails, String> {
     state
         .engine
-        .pairing_link_details(uri.trim())
+        .pairing_join_details(uri.as_deref().map(str::trim))
         .map_err(|e| e.to_string())
 }
 
@@ -7811,7 +7822,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
-            pairing_link_details,
+            pairing_join_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,
