@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 
 enum NativeStoreState: Equatable, Sendable { case local, starting, ready, suspending, suspended, failed }
 
-struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
+struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let direction: String
     let peerDeviceId: String
@@ -96,6 +96,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
     @Published private(set) var loadingHistory = false
     @Published private(set) var historyError = false
+    /// The last refresh failed, so the clips on screen may be out of date.
+    @Published private(set) var refreshFailed = false
     @Published private(set) var historyCursor: String?
     private var historyTask: Task<Void, Never>?
     private var recentPage: ClipboardHistoryPage?
@@ -133,7 +135,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         didSet { updateCircleSyncingFlag() }
     }
     @Published private(set) var retryingBatchRecipients: Set<String> = []
-    @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = []
+    @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = InterruptedTransferLog.load() {
+        didSet { if oldValue != interruptedTransfers { InterruptedTransferLog.save(interruptedTransfers) } }
+    }
     @Published private(set) var autoAcceptTransfers: Bool
     @Published private(set) var updatingAutoAcceptTransfers = false
     @Published var updateInfo: NativeUpdateCheck?
@@ -195,8 +199,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var automaticPasteGeneration = 0
     private var lastAutoAppliedRemote: (id: UUID, updatedAt: Date)?
     private var pairingExpiration: Task<Void, Never>?
+    /// Offer and cancel calls run off the main thread, one after another, so a cancel never withdraws a newer offer.
+    private var pairingCalls: Task<Void, Never>?
+    private var pairingOffer: UUID?
     private var pairingRequestTask: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
+    /// Set while a copy the person asked for is still being prepared.
+    private var userCopy: UUID?
     private var appActive = false
     private var enteredBackground = false
     private var scheduledSyncRunning = false
@@ -228,7 +237,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     #endif
 
     private let sharedDefaults: UserDefaults
-    private let profileDirectory: URL
+    private var profileDirectory: URL
+    /// Copying a profile from before the App Group takes as long as the history is large.
+    private var profileMigration: Task<ProfileResolution, Never>?
+    @Published private(set) var movingProfile = false
     private let cacheDirectory = URL.cachesDirectory.appending(path: "UniSync", directoryHint: .isDirectory)
     private let bridge = UniSyncIOSBridge.shared
 
@@ -289,7 +301,17 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         self.deviceName = (storedName?.isEmpty == false ? storedName : nil) ?? defaultName
         self.relayURL = defaults.string(forKey: Self.relayURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.hasRelayToken = ((try? Self.relayTokenVault.load())?.isEmpty == false)
-        let resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
+        let resolution: ProfileResolution
+        if bridge.available, UniSyncSharedContainer.needsProfileMigration() {
+            profileMigration = Task { await NativeCalls.run { UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory() } }
+            movingProfile = true
+            resolution = ProfileResolution(
+                directory: UniSyncSharedContainer.sharedProfileDirectoryURL() ?? URL.applicationSupportDirectory,
+                isSharedAppGroup: true, migratedFromLegacy: false
+            )
+        } else {
+            resolution = UniSyncSharedContainer.resolveAndMigrateMainAppProfileDirectory()
+        }
         self.profileResolution = resolution
         self.profileDirectory = resolution.directory
         self.queueObserver = ShareQueueDarwinObserver { [weak self] in
@@ -375,9 +397,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 var cursor = start
                 // Rebuild the loaded range after mutations without losing the user's place.
                 repeat {
-                    let page = try await Task.detached(priority: .userInitiated) { [cursor] in
+                    let page = try await NativeCalls.run { [cursor] in
                         try Self.fetchHistory(request, cursor: cursor)
-                    }.value
+                    }
                     guard !Task.isCancelled, self.nativeReady, request == self.historyQuery else { return }
                     guard self.matchesWorkspace(page) else {
                         self.resetStaleHistory()
@@ -390,7 +412,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self.displayHistory(rows, cursor: cursor)
             } catch {
                 guard !Task.isCancelled else { return }
-                if refreshing { self?.displayHistory([], cursor: nil) }
+                // Keep the clips already on screen. A failed read says nothing about whether they still exist.
                 self?.historyError = true
             }
             self?.loadingHistory = false
@@ -399,6 +421,18 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self?.loadHistory(refreshing: true)
             }
         }
+    }
+
+    /// Whether a clip that left the loaded list was really removed. Paging, search and failed refreshes
+    /// also shorten the list, and those must not close a clip the person has open.
+    func isRemoved(_ id: UUID) async -> Bool {
+        if items.contains(where: { $0.id == id }) { return false }
+        if deletionWrites[id] != nil || pendingDeletes.contains(where: { $0.item.id == id }) { return true }
+        guard nativeMode else { return true }
+        guard nativeReady,
+              let result = try? await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
+        else { return false }
+        return result["visible"] as? Bool == false
     }
 
     private func resetStaleHistory() {
@@ -463,9 +497,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func refreshDeliveryStatus(for itemID: UUID) {
         guard nativeMode, nativeReady else { return }
         Task { [weak self] in
-            let status = await Task.detached(priority: .utility) {
+            let status = await NativeCalls.run {
                 UniSyncIOSBridge.parseDeliveryStatus(from: UniSyncIOSBridge.shared.clipboardDeliveryStatus(itemID))
-            }.value
+            }
             guard let self, let status,
                   let index = self.items.firstIndex(where: { $0.id == itemID }) else { return }
             var item = self.items[index]
@@ -601,12 +635,29 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         statusToastDismissTask?.cancel()
         let toast = StatusToast(text: text, symbol: symbol, kind: kind)
         statusToast = toast
+        Self.announce(text)
         statusToastDismissTask = Task { [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self, self.statusToast?.id == toast.id else { return }
             self.statusToast = nil
             self.statusToastDismissTask = nil
         }
+    }
+
+    /// Toasts are only visible, so VoiceOver has to be told about them.
+    private static func announce(_ text: String) {
+        var announcement = AttributedString(text)
+        announcement.accessibilitySpeechAnnouncementPriority = .high
+        AccessibilityNotification.Announcement(announcement).post()
+    }
+
+    /// A toast with an action must stay reachable while someone is still navigating to it by ear.
+    private static var keepsActionToasts: Bool {
+        #if canImport(UIKit)
+        UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
+        #else
+        false
+        #endif
     }
 
     func dismissStatusToast() {
@@ -619,6 +670,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         arrivalDismissTask?.cancel()
         let toast = ArrivalToast(item: item)
         arrival = toast
+        Self.announce("New clip from \(item.sourceDevice): \(item.type.title)")
+        guard !Self.keepsActionToasts else { return }
         arrivalDismissTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(3200))
             guard !Task.isCancelled, let self, self.arrival?.id == toast.id else { return }
@@ -668,6 +721,22 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard nativeState != .starting && nativeState != .ready else { return }
         let pendingStop = stopEngineTask
         nativeState = .starting
+        if let profileMigration {
+            startEngineTask = Task { [weak self] in
+                await pendingStop?.value
+                let resolution = await profileMigration.value
+                guard let self else { return }
+                self.profileMigration = nil
+                self.movingProfile = false
+                self.profileResolution = resolution
+                self.profileDirectory = resolution.directory
+                guard !Task.isCancelled, self.nativeState == .starting else { return }
+                self.nativeState = .suspended
+                self.startNativeEngine()
+                await self.startEngineTask?.value
+            }
+            return
+        }
         let directory = profileDirectory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -717,10 +786,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     }
 
                     let bridge = UniSyncIOSBridge.shared
-                    _ = bridge.registerSharedKeychainVault()
+                    guard bridge.registerSharedKeychainVault() else {
+                        lock.release()
+                        throw NativeError(message: "UniSync can't reach the Keychain. Unlock your iPhone and try again.")
+                    }
                     // Before starting the engine, rebase legacy SQLCipher file references once while DataDirOwnerLock is held.
-                    if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory),
-                       !receipt.referencesRebased {
+                    let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory)
+                    if let receipt, !receipt.referencesRebased {
                         let rebaseResponse = bridge.rebaseClipboardPaths(
                             oldDir: receipt.legacyProfilePath,
                             sharedDir: receipt.sharedProfilePath
@@ -740,7 +812,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         let startResult: NativeStart = try Self.decode(response)
                         if !savedRelayURL.isEmpty {
                             let storedToken: String?
-                            if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
+                            if !Self.isSecureRelay(savedRelayURL) {
+                                // Addresses saved by earlier versions may be http. Never send the token over those.
+                                storedToken = nil
+                            } else if var rawToken = try? Self.relayTokenVault.load(), !rawToken.isEmpty {
                                 defer { SharedKeychainVault.zeroize(&rawToken) }
                                 storedToken = String(data: rawToken, encoding: .utf8)
                             } else {
@@ -751,6 +826,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         UniSyncSharedContainer.hardenProfileDirectory(directory)
                         if startResult.already_running != true {
                             bridge.cleanupClipboardImports()
+                            UniSyncSharedContainer.removeMigratedLegacyProfile(receipt: receipt, sharedProfile: directory)
+                            UniSyncSharedContainer.sweepAbandonedMigrations()
+                            SharedImportQueue.sweepAbandonedStaging()
                             // Do not wipe transfer staging on launch: Rust's TransferJournal retains
                             // pending/resumable outgoing offers (`needs_sources`) across restarts.
                             // SendStageManager sweeps orphaned directories only after a confirmed idle snapshot.
@@ -772,10 +850,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
             guard let self, !Task.isCancelled else {
                 if case .success(let pair) = outcome {
-                    _ = await Task.detached(priority: .utility) {
+                    _ = await NativeCalls.run {
                         _ = UniSyncIOSBridge.shared.stop()
                         pair.0.release()
-                    }.value
+                    }
                 }
                 return
             }
@@ -797,7 +875,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             case .failure(let error):
                 if error is CancellationError { return }
                 self.nativeState = .failed
-                self.message = "Native engine could not start: \(error.localizedDescription)"
+                self.message = "UniSync couldn't start. \(error.localizedDescription)"
             }
         }
     }
@@ -825,7 +903,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             if appActive && (nativeReady || nativeState == .starting) { beginBackgroundTaskIfNeeded() }
             #endif
             appActive = false
-            copyTask?.cancel()
+            if userCopy == nil { copyTask?.cancel() }
             pendingArrival = nil
         case .background:
             handleDidEnterBackground()
@@ -841,7 +919,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         enteredBackground = true
         appActive = false
         captureTickets.removeAll()
-        copyTask?.cancel()
+        // A copy the person started may finish in the background time iOS grants.
+        if userCopy == nil { copyTask?.cancel() }
         eventRefresh?.cancel()
         eventRefresh = nil
         pendingArrival = nil
@@ -881,7 +960,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var hasLiveBackgroundWork: Bool {
         transfers.contains { $0.status == "transferring" } || preparingTransfers > 0
             || !retryingBatchRecipients.isEmpty || hasLiveTeamWork || streamingTeamTransfer
-            || !materializationTasks.isEmpty || capturing
+            || !materializationTasks.isEmpty || capturing || userCopy != nil
             || pairingSession != nil || joiningPairing || queueDrainTask != nil
             || nativeState == .starting
             || (lastSyncActivity.map { $0.duration(to: .now) < .seconds(5) } ?? false)
@@ -979,6 +1058,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         queueDrainTask?.cancel()
         queueDrainRequested = false
         for task in materializationTasks.values { task.cancel() }
+        if userCopy != nil {
+            userCopy = nil
+            copyTask?.cancel()
+            message = "The copy didn't finish before UniSync closed. Copy it again."
+        }
         resetStaleHistory()
 
         let stopTask = Task { [weak self] in
@@ -990,10 +1074,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             let lockToRelease = self.ownerLock
             self.ownerLock = nil
 
-            await Task.detached(priority: .utility) {
+            await NativeCalls.run {
                 _ = UniSyncIOSBridge.shared.stop()
                 lockToRelease?.release()
-            }.value
+            }
             await inFlightRefresh?.value
 
             // Only transition to `.suspended` AFTER stop() + lock.release() have completed.
@@ -1174,7 +1258,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     if policyState != self.clipboardPolicyState {
                         self.clipboardPolicyState = policyState
                     }
-                    self.policyLoaded = true
+                    if !self.policyLoaded { self.policyLoaded = true }
                 }
 
                 let otps: [NativeRecord]? = try? Self.decode(responses.4)
@@ -1199,9 +1283,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 if let history = responses.0, self.appActive {
                     do {
                         let page = try history.get()
-                        guard summary != nil, self.matchesWorkspace(page) else {
-                            throw NativeError(message: "Space changed. Refresh clipboard history.")
+                        guard summary != nil else { throw NativeError(message: "The current Space is unknown.") }
+                        guard self.matchesWorkspace(page) else {
+                            // The Space changed between the two reads. Never show clips from the previous one.
+                            self.resetStaleHistory()
+                            throw NativeError(message: "The current Space changed.")
                         }
+                        self.refreshFailed = false
                         let items = page.items
                         let changed = page != self.recentPage
                         let scopeChanged = self.recentPage.map { !self.matchesWorkspace($0) } ?? true
@@ -1232,12 +1320,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                             }
                         }
                     } catch {
-                        self.resetStaleHistory()
-                        self.activeOtps = []
-                        self.selected = []
-                        self.smartLensCounts = .empty
-                        self.dismissArrival()
-                        self.message = "Could not refresh clipboard history: \(error.localizedDescription)"
+                        // One failed read must not empty the feed, close an open clip or drop the selection.
+                        // Clips are cleared only when they belong to a Space that is no longer current.
+                        if summary != nil, let recentPage = self.recentPage, !self.matchesWorkspace(recentPage) {
+                            self.resetStaleHistory()
+                            self.dismissArrival()
+                        }
+                        self.refreshFailed = true
                     }
                 }
 
@@ -1271,7 +1360,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func refreshClipboardPolicy() {
         guard nativeReady else { return }
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.clipboardDownloadPolicy() }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.clipboardDownloadPolicy() }
             guard let self else { return }
             do {
                 let state: ClipboardDownloadPolicyState = try Self.decode(response)
@@ -1311,13 +1400,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard nativeReady, !savingPolicy else { return }
         savingPolicy = true
         Task { [weak self] in
-            let response = await Task.detached {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.setClipboardDownloadPolicy(
                     mode: normalized.mode.rawValue,
                     limitBytes: normalized.limitBytes,
                     applyToCircle: applyToCircle
                 )
-            }.value
+            }
             guard let self else { return }
             self.savingPolicy = false
             do {
@@ -1419,9 +1508,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
         let itemID = item.id
         do {
-            let result: NativeKeepOfflineResult = try await Task.detached(priority: .userInitiated) {
+            let result: NativeKeepOfflineResult = try await NativeCalls.run {
                 try Self.decode(UniSyncIOSBridge.shared.keepClipboardItemOffline(itemID))
-            }.value
+            }
             if let index = items.firstIndex(where: { $0.id == itemID }) {
                 items[index].keptOffline = result.kept_offline
                 if result.kept_offline {
@@ -1520,7 +1609,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         statusGeneration += 1
         let generation = statusGeneration
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.status() }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.status() }
             guard let self, generation == self.statusGeneration else { return }
             if let status: NativeStatus = try? Self.decode(response) { self.apply(status) }
         }
@@ -1530,20 +1619,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         if let id = status.device_id, !id.isEmpty {
             localDeviceID = id
         }
-        if let name = status.device_name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        if let name = status.device_name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, name != deviceName {
             deviceName = name
         }
         let remotePeers = status.peers.filter { !$0.is_self }.map(\.peer)
         relayConfigured = status.relay_configured ?? !relayURL.isEmpty
         let viaRelay = relayConfigured || remotePeers.contains { $0.online && $0.transportTier == .relay }
-        circle = CircleStatus(
+        // This runs every few seconds. Publishing an unchanged value redraws every open screen.
+        let updatedCircle = CircleStatus(
             peers: remotePeers,
             epoch: status.circle_id == nil ? nil : status.circle_epoch,
             syncing: capturing || hasActiveTransfers || !materializationTasks.isEmpty,
             viaRelay: viaRelay
         )
-        nearbyDevices = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
-        nearbyPairing = status.nearby_pairing
+        if updatedCircle != circle { circle = updatedCircle }
+        let updatedNearby = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
+        if updatedNearby != nearbyDevices { nearbyDevices = updatedNearby }
+        if status.nearby_pairing != nearbyPairing { nearbyPairing = status.nearby_pairing }
         publishRuntimeSnapshot(active: appActive)
     }
 
@@ -1630,10 +1722,10 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 for request in pending {
                     guard self.canDrainSharedQueue, self.nativeReady, !Task.isCancelled else { break }
                     do {
-                        try await Task.detached(priority: .userInitiated) {
+                        try await NativeCalls.run {
                             let _: NativeRecord? = try Self.decodeOptional(UniSyncIOSBridge.shared.captureOtp(request.input))
                             try SharedOtpQueue.acknowledge(request.id)
-                        }.value
+                        }
                     } catch { continue }
                 }
                 if !pending.isEmpty { self.refresh() }
@@ -1724,7 +1816,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func discardQueuedTransfer(_ entry: SharedQueueEntry) {
         Task { [weak self] in
             do {
-                try await Task.detached(priority: .userInitiated) {
+                try await NativeCalls.run {
                     let transfers: [NativeFileTransfer]
                     if entry.unconfirmedPeerIds.isEmpty {
                         transfers = []
@@ -1732,7 +1824,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                         transfers = try Self.decode(UniSyncIOSBridge.shared.listTransfers())
                     }
                     try SharedImportQueue.discardTransfer(entry, transfers: transfers)
-                }.value
+                }
             } catch {
                 self?.message = error.localizedDescription
             }
@@ -1765,7 +1857,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     func refreshOtpConfig() {
         guard nativeReady else { return }
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.getOtpConfig() }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.getOtpConfig() }
             guard let self else { return }
             if let cfg: OtpConfig = try? Self.decode(response) {
                 self.otpConfig = cfg
@@ -1774,17 +1866,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func updateOtpConfig(_ updated: OtpConfig) {
+        let previous = otpConfig
+        guard !nativeMode || nativeReady else {
+            message = "UniSync isn't ready, so the code settings weren't changed. Try again in a moment."
+            return
+        }
         otpConfig = updated
-        guard nativeReady else { return }
+        guard nativeMode else { return }
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.setOtpConfig(updated) }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.setOtpConfig(updated) }
             guard let self else { return }
             do {
                 let saved: OtpConfig = try Self.decode(response)
                 self.otpConfig = saved
                 await MailCodes.resume()
             } catch {
-                self.message = "Could not save OTP settings: \(error.localizedDescription)"
+                if self.otpConfig == updated { self.otpConfig = previous }
+                self.message = "Could not save code settings: \(error.localizedDescription)"
             }
         }
     }
@@ -1811,7 +1909,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 activeOtps.insert(item, at: 0)
                 if switchToCodes { requestedTab = .codes }
                 hapticSuccessCount += 1
-                let msg = OtpCaptureOutcome.synced(item: item).dialogMessage
+                let msg = OtpCaptureOutcome.saved(item: item).dialogMessage
                 otpStatusMessage = msg
                 showToast(msg, symbol: "key.fill", kind: .success)
             } else {
@@ -1822,9 +1920,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
 
         Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.captureOtp(input)
-            }.value
+            }
             guard let self else { return }
             do {
                 let record: NativeRecord? = try Self.decodeOptional(response)
@@ -1832,7 +1930,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                     self.items = PasteItem.promoteInList(self.items, promoted: item)
                     if switchToCodes { self.requestedTab = .codes }
                     self.hapticSuccessCount += 1
-                    let msg = OtpCaptureOutcome.synced(item: item).dialogMessage
+                    let msg = OtpCaptureOutcome.saved(item: item).dialogMessage
                     self.otpStatusMessage = msg
                     self.showToast(msg, symbol: "key.fill", kind: .success)
                     self.refresh()
@@ -1891,7 +1989,29 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func copyDerivedText(_ value: String, from item: PasteItem, toast: String) {
         whenVisible(item.id) {
-            self.writeLocalText(value, expirationDate: item.expiresAt, toastMessage: toast, promoteItemID: item.id)
+            self.writeLocalText(value, expirationDate: item.clipboardExpiration(), toastMessage: toast, promoteItemID: item.id)
+        }
+    }
+
+    /// Copies something worked out from the whole clip. The list holds only a preview of a large clip,
+    /// so a value built from `item.text` could be cut off without anyone noticing.
+    func copyDerived(from item: PasteItem, toast: String, _ derive: @escaping @Sendable (PasteItem) -> String?) {
+        Task {
+            do {
+                try await requireVisible(item.id)
+                var whole = item
+                whole.text = try await fullText(item)
+                let source = whole
+                guard let value = await NativeCalls.run({ derive(source) }) else {
+                    showToast("This clip has no such content to copy", symbol: "exclamationmark.circle", kind: .warning)
+                    return
+                }
+                copyDerivedText(value, from: item, toast: toast)
+            } catch is CancellationError {
+                return
+            } catch {
+                message = "Copy failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1908,16 +2028,14 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 return
                 #endif
                 if nativeReady {
-                    let response = await Task.detached(priority: .userInitiated) {
+                    let response = await NativeCalls.run {
                         UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn)
-                    }.value
+                    }
                     let _: NativeOtpConsumeResult = try Self.decode(response)
                     refresh()
                 }
                 if burn {
-                    items.removeAll { $0.id == item.id }
-                    activeOtps.removeAll { $0.id == item.id }
-                    otpMaskOverrides.removeValue(forKey: item.id)
+                    removeOtp(item.id)
                 }
                 showToast(burn ? "Copied & burned code" : "Copied verification code",
                           symbol: burn ? "flame.fill" : "key.fill", kind: .success)
@@ -1930,41 +2048,51 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
 
     func burnOtp(_ item: PasteItem) {
-        items.removeAll { $0.id == item.id }
-        activeOtps.removeAll { $0.id == item.id }
-        otpMaskOverrides.removeValue(forKey: item.id)
-        hapticWarningCount += 1
-        showToast("Verification code burned", symbol: "flame.fill", kind: .info)
-        guard nativeReady else { return }
-        Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
-                UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true)
-            }.value
-            guard let self else { return }
-            _ = try? Self.decode(response) as NativeOtpConsumeResult
-            self.refresh()
+        endOtp(item, failure: "Couldn't burn this code") {
+            let result: NativeOtpConsumeResult = try Self.decode(UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true))
+            guard result.burned else { throw NativeError(message: "The code is still in your history.") }
+            return "Verification code burned"
         }
     }
 
-    func dismissOtp(_ item: PasteItem, suppressSender: Bool = true) {
-        items.removeAll { $0.id == item.id }
-        activeOtps.removeAll { $0.id == item.id }
-        otpMaskOverrides.removeValue(forKey: item.id)
-        hapticSelectionCount += 1
-        showToast(
-            suppressSender ? "Dismissed & suppressed sender" : "Marked as not an OTP",
-            symbol: "hand.raised.slash",
-            kind: .info
-        )
-        guard nativeReady else { return }
-        Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
+    func dismissOtp(_ item: PasteItem, suppressSender: Bool) {
+        endOtp(item, failure: "Couldn't dismiss this code") {
+            let result: NativeOtpDismissResult = try Self.decode(
                 UniSyncIOSBridge.shared.dismissOtp(item.id, suppressSender: suppressSender)
-            }.value
-            guard let self else { return }
-            _ = try? Self.decode(response) as NativeOtpDismissResult
-            self.refresh()
+            )
+            guard result.dismissed else { throw NativeError(message: "The code is still in your history.") }
+            return result.suppressed ? "Dismissed. Codes from this sender will be ignored" : "Marked as not a code"
         }
+    }
+
+    /// Removes a code from the screen only after the engine confirms, so a failure never looks like success.
+    private func endOtp(_ item: PasteItem, failure: String, _ call: @escaping @Sendable () throws -> String) {
+        guard nativeMode else {
+            removeOtp(item.id)
+            return
+        }
+        guard nativeReady else {
+            message = "\(failure). UniSync isn't ready yet."
+            return
+        }
+        Task { [weak self] in
+            do {
+                let confirmation = try await NativeCalls.run(call)
+                guard let self else { return }
+                self.removeOtp(item.id)
+                self.hapticWarningCount += 1
+                self.showToast(confirmation, symbol: "key.slash", kind: .info)
+            } catch {
+                self?.message = "\(failure). \(error.localizedDescription)"
+            }
+            self?.refresh()
+        }
+    }
+
+    private func removeOtp(_ id: UUID) {
+        items.removeAll { $0.id == id }
+        activeOtps.removeAll { $0.id == id }
+        otpMaskOverrides.removeValue(forKey: id)
     }
 
     private nonisolated static func decodeOptional<T: Decodable & Sendable>(_ json: String) throws -> T? {
@@ -2027,12 +2155,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     private nonisolated static func currentCircle() async throws -> PairingCircle {
-        try await Task.detached(priority: .userInitiated) {
+        try await NativeCalls.run {
             let status: NativeStatus = try decode(UniSyncIOSBridge.shared.status())
             return PairingCircle(id: status.circle_id, members: status.peers.filter { !$0.is_self }.map {
                 .init(id: $0.device_id, name: PairingInvitation.displayName($0.device_name) ?? "Unnamed device")
             })
-        }.value
+        }
     }
 
     /// Joins only the request the person is looking at, and only while the Circle it describes is still current.
@@ -2081,7 +2209,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard nativeReady, !requestingPairing else { return }
         requestingPairing = true
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.requestNearbyPairing(deviceID) }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.requestNearbyPairing(deviceID) }
             guard let self else { return }
             self.requestingPairing = false
             do {
@@ -2095,9 +2223,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func respondToNearbyPairing(_ prompt: NativeNearbyPairing, approve: Bool) {
         Task { [weak self] in
-            let response = await Task.detached {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.respondToNearbyPairing(prompt.id, approve: approve)
-            }.value
+            }
             guard let self else { return }
             do { let _: NativeNearbyPairingDecision = try Self.decode(response) }
             catch { self.message = error.localizedDescription }
@@ -2223,7 +2351,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self.message = "Capture failed: \(error.localizedDescription)"
             }
             if native {
-                await Task.detached { UniSyncIOSBridge.shared.cleanupClipboardImports() }.value
+                await NativeCalls.run { UniSyncIOSBridge.shared.cleanupClipboardImports() }
                 self.refresh()
             } else if !self.materializedItems.values.joined().contains(where: { $0.deletingLastPathComponent() == staging }) {
                 try? FileManager.default.removeItem(at: staging)
@@ -2244,7 +2372,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     private func captureNative(_ payloads: [ClipboardPayload]) async throws {
-        let responses = await Task.detached {
+        let responses = await NativeCalls.run {
             let bridge = UniSyncIOSBridge.shared
             var responses: [String] = []
             let files = payloads.compactMap(\.fileURL)
@@ -2260,7 +2388,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 }
             }
             return responses
-        }.value
+        }
         let results = responses.map { response in Result { try Self.decode(response) as NativeCapture } }
         for result in results {
             if let capture = try? result.get(), let id = capture.id, let ticket = capture.capture_ticket {
@@ -2298,50 +2426,77 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func offerPairing() {
-        guard nativeReady, appActive, pairingSession == nil, !offeringPairing, !joiningPairing else { return }
-        offeringPairing = true
-        defer { offeringPairing = false }
-        do {
-            let result: NativePinOffer = try Self.decode(bridge.offerPin())
-            let session = result.session
-            pairingSession = session
-            pairingExpiration = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(max(0, session.expiresAt.timeIntervalSinceNow)))
-                guard !Task.isCancelled else { return }
-                self?.cancelPairing()
-            }
-        } catch { message = "Could not show a PIN: \(error.localizedDescription)" }
+        guard pairingSession == nil else { return }
+        offer(failure: "Could not show a PIN") {
+            let result: NativePinOffer = try Self.decode(UniSyncIOSBridge.shared.offerPin())
+            return result.session
+        }
     }
 
     func offerQrPairing() {
+        offer(failure: "Could not create a pairing QR code") {
+            let result: NativeStartPairingResult = try Self.decode(UniSyncIOSBridge.shared.startPairing(qrMode: true))
+            return result.session
+        }
+    }
+
+    private func offer(failure: String, _ start: @escaping @Sendable () throws -> PairingSession) {
         guard nativeReady, appActive, !offeringPairing, !joiningPairing else { return }
         cancelPairing()
+        let offer = UUID()
+        pairingOffer = offer
         offeringPairing = true
-        defer { offeringPairing = false }
-        do {
-            let result: NativeStartPairingResult = try Self.decode(bridge.startPairing(qrMode: true))
-            let session = result.session
-            pairingSession = session
-            pairingExpiration = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(max(0, session.expiresAt.timeIntervalSinceNow)))
-                guard !Task.isCancelled else { return }
-                self?.cancelPairing()
+        let earlier = pairingCalls
+        pairingCalls = Task { [weak self] in
+            await earlier?.value
+            let result = await NativeCalls.run { Result { try start() } }
+            guard let self else { return }
+            // The person may have left while the engine was preparing the offer.
+            guard self.pairingOffer == offer, self.appActive, self.nativeReady else {
+                if self.pairingOffer == offer {
+                    self.pairingOffer = nil
+                    self.offeringPairing = false
+                }
+                await NativeCalls.run { UniSyncIOSBridge.shared.cancelPin() }
+                return
             }
-        } catch { message = "Could not create a pairing QR code: \(error.localizedDescription)" }
+            self.offeringPairing = false
+            switch result {
+            case .success(let session):
+                self.pairingSession = session
+                self.pairingExpiration = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(max(0, session.expiresAt.timeIntervalSinceNow)))
+                    guard !Task.isCancelled else { return }
+                    self?.cancelPairing()
+                }
+            case .failure(let error):
+                self.pairingOffer = nil
+                self.message = "\(failure): \(error.localizedDescription)"
+            }
+        }
     }
 
     func cancelPairing() {
         pairingExpiration?.cancel()
         pairingExpiration = nil
-        if pairingSession != nil { bridge.cancelPin() }
+        offeringPairing = false
+        pairingOffer = nil
+        guard pairingSession != nil else { return }
         pairingSession = nil
+        let earlier = pairingCalls
+        pairingCalls = Task {
+            await earlier?.value
+            await NativeCalls.run { UniSyncIOSBridge.shared.cancelPin() }
+        }
     }
 
     /// Call only from `confirmPairing`, which owns `joiningPairing` and has checked the Circle.
     private func join(_ request: PairingRequest, _ connect: @escaping @Sendable () -> String) {
         cancelPairing()
+        let withdrawn = pairingCalls
         Task { [weak self] in
-            let response = await Task.detached(operation: connect).value
+            await withdrawn?.value
+            let response = await NativeCalls.run(connect)
             guard let self else { return }
             self.joiningPairing = false
             do {
@@ -2423,9 +2578,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func copySelected() {
         let copies = selected.compactMap { id in items.first { $0.id == id } }
-        selected = []
         #if canImport(UIKit)
-        copyItems(copies)
+        copyItems(copies) { [weak self] in self?.selected = [] }
         #endif
     }
 
@@ -2439,9 +2593,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             return
         }
         do {
-            let result: NativePromoteResult = try await Task.detached {
+            let result: NativePromoteResult = try await NativeCalls.run {
                 try Self.decode(UniSyncIOSBridge.shared.promoteItem(itemID))
-            }.value
+            }
             if let record = result.item {
                 items = PasteItem.promoteInList(items, promoted: record.item)
             }
@@ -2452,27 +2606,76 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     #if canImport(UIKit)
-    private func copyItems(_ copies: [PasteItem], plainText: Bool = false) {
+    private func copyItems(
+        _ copies: [PasteItem], plainText: Bool = false, onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
         guard appActive, !copies.isEmpty else { return }
         copyTask?.cancel()
+        let copy = UUID()
+        userCopy = copy
         copyTask = Task { [weak self] in
             guard let self else { return }
+            defer { if self.userCopy == copy { self.userCopy = nil } }
             do {
-                for (index, item) in copies.enumerated() {
-                    if index > 0 { try await Task.sleep(for: .seconds(1)) }
-                    try await self.writeClipboard(item, plainText: plainText)
-                    await self.promoteRecopiedItem(item.id)
+                let summary: String
+                if copies.count == 1 {
+                    try await self.writeClipboard(copies[0], plainText: plainText)
+                    summary = "Copied"
+                } else {
+                    summary = try await self.writeClipboard(copies)
                 }
+                onSuccess()
                 self.hapticSuccessCount += 1
-                self.showToast(
-                    copies.count == 1 ? "Copied" : "Copied \(copies.count) items",
-                    symbol: "doc.on.doc.fill",
-                    kind: .success
-                )
+                self.showToast(summary, symbol: "doc.on.doc.fill", kind: .success)
+                for item in copies { await self.promoteRecopiedItem(item.id) }
             } catch is CancellationError {
                 return
             } catch { self.message = "Copy failed: \(error.localizedDescription)" }
         }
+    }
+
+    /// Puts several clips on the clipboard in one write, because each write replaces the one before it.
+    private func writeClipboard(_ copies: [PasteItem]) async throws -> String {
+        let onlyText = copies.allSatisfy { $0.type != .file && $0.type != .image }
+        var texts: [String] = []
+        var providers: [NSItemProvider] = []
+        for item in copies {
+            try await requireVisible(item.id)
+            switch item.type {
+            case .file:
+                providers += try await prepareAttachments(item).map(ClipboardProvider.fileProvider)
+            case .image:
+                let image = try await imageRepresentation(item)
+                providers.append(ClipboardProvider.dataProvider(image.bytes, type: image.type))
+            default:
+                let text = try await fullText(item)
+                texts.append(text)
+                providers.append(ClipboardProvider.dataProvider(Data(text.utf8), type: .utf8PlainText))
+            }
+        }
+        // Loading can take a while. Check again that every clip may still be copied.
+        for item in copies { try await requireVisible(item.id) }
+        let expiration = copies.compactMap { $0.clipboardExpiration() }.min()
+        let pasteboard = UIPasteboard.general
+        if onlyText {
+            var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+            options[.expirationDate] = expiration
+            pasteboard.setItems([[
+                UTType.utf8PlainText.identifier: texts.joined(separator: "\n"), ClipboardProvider.origin: Data([1]),
+            ]], options: options)
+        } else {
+            pasteboard.setItemProviders(providers, localOnly: true, expirationDate: expiration)
+        }
+        ownPasteboardChange = pasteboard.changeCount
+        lastObservedPasteboardChangeCount = pasteboard.changeCount
+        return onlyText ? "Copied \(copies.count) clips as one text" : "Copied \(copies.count) clips together"
+    }
+
+    private func imageRepresentation(_ item: PasteItem) async throws -> (bytes: Data, type: UTType) {
+        let bytes = try await fullImageData(item)
+        let type = ClipboardProvider.imageType(bytes) ?? item.mimeType.flatMap { UTType(mimeType: $0) }
+        guard let type else { throw NativeError(message: "The image format could not be identified.") }
+        return (bytes, type)
     }
 
     func writeClipboard(
@@ -2483,6 +2686,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     ) async throws {
         try await requireVisible(item.id)
         let pasteboard = UIPasteboard.general
+        let expiration = item.clipboardExpiration()
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        options[.expirationDate] = expiration
         switch item.type {
         case .file:
             let urls = try await prepareAttachments(item)
@@ -2490,15 +2696,13 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             try await requireVisible(item.id)
             try await beforeWrite()
             try Task.checkCancellation()
-            pasteboard.setItemProviders(providers, localOnly: true, expirationDate: nil)
+            pasteboard.setItemProviders(providers, localOnly: true, expirationDate: expiration)
         case .image:
-            let bytes = try await fullImageData(item)
-            let type = ClipboardProvider.imageType(bytes) ?? item.mimeType.flatMap { UTType(mimeType: $0) }
-            guard let type else { throw NativeError(message: "The image format could not be identified.") }
+            let image = try await imageRepresentation(item)
             try await requireVisible(item.id)
             try await beforeWrite()
             try Task.checkCancellation()
-            pasteboard.setItems([[type.identifier: bytes, ClipboardProvider.origin: Data([1])]], options: [.localOnly: true])
+            pasteboard.setItems([[image.type.identifier: image.bytes, ClipboardProvider.origin: Data([1])]], options: options)
         default:
             let content = try await textRepresentations(item)
             let text = content.text ?? content.rtf_b64.flatMap(ClipboardProvider.plainTextFromRTF) ?? content.html
@@ -2518,7 +2722,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             try await beforeWrite()
             try Task.checkCancellation()
             guard canWriteText() else { return }
-            pasteboard.setItems([values], options: [.localOnly: true])
+            pasteboard.setItems([values], options: options)
         }
         ownPasteboardChange = pasteboard.changeCount
         lastObservedPasteboardChangeCount = pasteboard.changeCount
@@ -2529,7 +2733,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard !nativeMode || nativeReady else { throw NativeError(message: "The native engine is not ready.") }
         if !nativeReady { return NativeItemText(text: item.text, html: item.clipboardHTML, rtf_b64: item.clipboardRTF) }
         let id = item.id
-        return try await Task.detached { try Self.decode(UniSyncIOSBridge.shared.itemText(id)) }.value
+        return try await NativeCalls.run { try Self.decode(UniSyncIOSBridge.shared.itemText(id)) }
     }
 
     func fullText(_ item: PasteItem) async throws -> String {
@@ -2646,14 +2850,22 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     // MARK: - Pinning & Local Editing
 
     func togglePin(_ item: PasteItem) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        // A clip opened from Quick Shelf or search can sit outside the loaded pages.
+        let index = items.firstIndex(where: { $0.id == item.id })
         hapticSelectionCount += 1
-        guard nativeMode else { items[index].pinned.toggle(); return }
-        guard nativeReady, pinUpdates.insert(item.id).inserted else { return }
-        let pinned = !items[index].pinned
+        guard nativeMode else {
+            if let index { items[index].pinned.toggle() }
+            return
+        }
+        guard nativeReady else {
+            message = "Could not update pin. UniSync isn't ready yet."
+            return
+        }
+        guard pinUpdates.insert(item.id).inserted else { return }
+        let pinned = !(index.map { items[$0].pinned } ?? item.pinned)
         let id = item.id
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.setPinned(id, pinned: pinned) }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.setPinned(id, pinned: pinned) }
             guard let self else { return }
             self.pinUpdates.remove(id)
             do {
@@ -2692,7 +2904,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         let itemID = normalized.id
         let nextText = normalized.text
         Task { [weak self] in
-            let outcome: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let outcome: Result<Void, Error> = await NativeCalls.run {
                 do {
                     if textChanged {
                         let _: NativeEditTextResult = try Self.decode(
@@ -2708,7 +2920,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 } catch {
                     return .failure(error)
                 }
-            }.value
+            }
             guard let self else { return }
             switch outcome {
             case .success:
@@ -2729,9 +2941,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
         guard nativeMode, nativeReady else { return }
         Task { [weak self] in
-            let response = await Task.detached(priority: .utility) {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.setOcrText(itemID, ocrText: trimmed)
-            }.value
+            }
             guard let self else { return }
             if (try? Self.decode(response) as NativeUpdatedResult) != nil {
                 self.refresh()
@@ -2762,9 +2974,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 self.message = "The native engine is not ready."
                 return
             }
-            let response = await Task.detached(priority: .userInitiated) {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.setDeviceName(trimmed)
-            }.value
+            }
             do {
                 let updated: NativeDeviceNameResult = try Self.decode(response)
                 self.deviceName = updated.device_name
@@ -2794,9 +3006,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         let targetID = peer.deviceId
         let targetName = peer.name
         Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.revokeDevice(targetID, reason: "Revoked from iOS")
-            }.value
+            }
             guard let self else { return }
             do {
                 let _: NativeRevokeResult = try Self.decode(response)
@@ -2809,22 +3021,27 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         }
     }
 
+    nonisolated static func isSecureRelay(_ address: String) -> Bool {
+        guard let url = URL(string: address), let host = url.host else { return false }
+        return url.scheme?.lowercased() == "https" && !host.isEmpty
+    }
+
     func configureRelay(url: String, token: String?) {
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cleanURL.isEmpty {
-            guard let parsed = URL(string: cleanURL),
-                  let scheme = parsed.scheme?.lowercased(),
-                  scheme == "https" || scheme == "http",
-                  parsed.host != nil else {
-                message = "Enter a valid http:// or https:// relay URL."
+            guard Self.isSecureRelay(cleanURL) else {
+                message = "Enter a relay address that starts with https://."
                 return
             }
         }
 
         let effectiveToken: String?
         if cleanURL.isEmpty {
-            try? Self.relayTokenVault.delete()
+            do { try Self.relayTokenVault.delete() } catch {
+                message = "Couldn't remove the access token from the Keychain, so the relay wasn't changed. Unlock your iPhone and try again."
+                return
+            }
             hasRelayToken = false
             effectiveToken = nil
         } else if !cleanToken.isEmpty {
@@ -2834,7 +3051,8 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
                 try Self.relayTokenVault.save(raw)
                 hasRelayToken = true
             } catch {
-                // Keep in-memory token for this session even if Keychain is unavailable in an unsigned build.
+                message = "Couldn't save the access token in the Keychain, so the relay wasn't changed. Unlock your iPhone and try again."
+                return
             }
             effectiveToken = cleanToken
         } else if var stored = try? Self.relayTokenVault.load(), !stored.isEmpty {
@@ -2861,12 +3079,12 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             return
         }
         Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.configureRelay(
                     url: cleanURL.isEmpty ? nil : cleanURL,
                     token: effectiveToken
                 )
-            }.value
+            }
             guard let self else { return }
             do {
                 let _: NativeUpdatedResult = try Self.decode(response)
@@ -2899,9 +3117,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         pendingDeletes.append(toast)
         visibleDeleteToast = toast
         hapticWarningCount += 1
+        Self.announce("Item removed. Undo available")
 
         deleteToastDismissTask?.cancel()
-        deleteToastDismissTask = Task { [weak self] in
+        // The deletion's own 60-second limit removes the toast when it is kept for assistive technology.
+        deleteToastDismissTask = Self.keepsActionToasts ? nil : Task { [weak self] in
             try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled, let self, self.visibleDeleteToast?.id == toast.id else { return }
             self.visibleDeleteToast = nil
@@ -2922,9 +3142,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
             let itemID = item.id
             let localOnly = localOnlyDeletes
             deletionWrites[itemID] = Task { [weak self] in
-                let response = await Task.detached(priority: .userInitiated) {
+                let response = await NativeCalls.run {
                     UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: localOnly)
-                }.value
+                }
                 guard let self else { return false }
                 self.deletionWrites[itemID] = nil
                 do {
@@ -2968,9 +3188,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         let write = deletionWrites[itemID]
         Task { [weak self] in
             if let write, await !write.value { return }
-            let response = await Task.detached(priority: .userInitiated) {
+            let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.restoreItem(itemID)
-            }.value
+            }
             guard let self else { return }
             do {
                 let result: NativeRestoreResult = try Self.decode(response)
@@ -3323,12 +3543,15 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         let transferIDs = batch.cancellableTransferIds
         guard !transferIDs.isEmpty else { return }
         Task { [weak self] in
-            await Task.detached(priority: .userInitiated) {
-                let bridge = UniSyncIOSBridge.shared
-                for id in transferIDs {
-                    _ = bridge.cancelTransfer(id: id, reason: "Cancelled")
-                }
-            }.value
+            let failures = await NativeCalls.run {
+                transferIDs.filter { id in
+                    let reply = UniSyncIOSBridge.shared.cancelTransfer(id: id, reason: "Cancelled")
+                    return (try? Self.decode(reply) as NativeAcknowledgement) == nil
+                }.count
+            }
+            if failures > 0 {
+                self?.message = "\(failures) of \(transferIDs.count) transfers couldn't be cancelled. They may have finished already."
+            }
             self?.refresh()
         }
     }
@@ -3353,25 +3576,27 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     private func applyTransfers(_ list: [NativeFileTransfer], pairedPeerIDs: Set<String>? = nil) {
-        transfers = list
+        if list != transfers { transfers = list }
         let resolvedIDs = Set(
             list.filter { $0.isActive || $0.status == "completed" || $0.status == "cancelled" }
                 .map(\.id)
         )
-        if !resolvedIDs.isEmpty {
+        if interruptedTransfers.contains(where: { resolvedIDs.contains($0.id) }) {
             interruptedTransfers.removeAll { resolvedIDs.contains($0.id) }
         }
 
         var tokensToRelease: [(UUID, URL)] = []
-        for idx in sendBatches.indices {
-            sendBatches[idx].reconcile(with: list, pairedPeerIds: pairedPeerIDs)
-            if sendBatches[idx].isAllCompleted,
-               let token = sendBatches[idx].retainToken,
-               let stageDir = sendBatches[idx].stageDir {
-                sendBatches[idx].retainToken = nil
+        var batches = sendBatches
+        for idx in batches.indices {
+            batches[idx].reconcile(with: list, pairedPeerIds: pairedPeerIDs)
+            if batches[idx].isAllCompleted,
+               let token = batches[idx].retainToken,
+               let stageDir = batches[idx].stageDir {
+                batches[idx].retainToken = nil
                 tokensToRelease.append((token, stageDir))
             }
         }
+        if batches != sendBatches { sendBatches = batches }
 
         if !tokensToRelease.isEmpty {
             let nativeAvailable = nativeReady
@@ -3392,25 +3617,32 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     }
 
     func acceptTransfer(_ id: String) {
-        guard nativeReady else { return }
-        Task { [weak self] in
-            _ = await Task.detached { UniSyncIOSBridge.shared.acceptTransfer(id: id) }.value
-            self?.refresh()
-        }
+        answerTransfer(failure: "Couldn't accept this transfer") { UniSyncIOSBridge.shared.acceptTransfer(id: id) }
     }
 
     func declineTransfer(_ id: String) {
-        guard nativeReady else { return }
-        Task { [weak self] in
-            _ = await Task.detached { UniSyncIOSBridge.shared.declineTransfer(id: id, reason: "Declined") }.value
-            self?.refresh()
+        answerTransfer(failure: "Couldn't decline this transfer") {
+            UniSyncIOSBridge.shared.declineTransfer(id: id, reason: "Declined")
         }
     }
 
     func cancelTransfer(_ id: String) {
-        guard nativeReady else { return }
+        answerTransfer(failure: "Couldn't cancel this transfer") {
+            UniSyncIOSBridge.shared.cancelTransfer(id: id, reason: "Cancelled")
+        }
+    }
+
+    private func answerTransfer(failure: String, _ call: @escaping @Sendable () -> String) {
+        guard nativeReady else {
+            message = "\(failure). UniSync isn't ready yet."
+            return
+        }
         Task { [weak self] in
-            _ = await Task.detached { UniSyncIOSBridge.shared.cancelTransfer(id: id, reason: "Cancelled") }.value
+            do {
+                let _: NativeAcknowledgement = try await NativeCalls.run { try Self.decode(call()) }
+            } catch {
+                self?.message = "\(failure). \(error.localizedDescription)"
+            }
             self?.refresh()
         }
     }
@@ -3420,7 +3652,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         guard !updatingAutoAcceptTransfers else { return }
         updatingAutoAcceptTransfers = true
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.setAutoAcceptPreference(enabled) }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.setAutoAcceptPreference(enabled) }
             guard let self else { return }
             updatingAutoAcceptTransfers = false
             guard let result: NativeUpdatedResult = try? Self.decode(response), result.updated else {
@@ -3440,7 +3672,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         lastUpdateCheck = Date()
         checkingUpdates = true
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.checkForUpdates() }.value
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.checkForUpdates() }
             guard let self else { return }
             self.checkingUpdates = false
             do {
@@ -3642,6 +3874,17 @@ private enum ClipboardFiles {
         provider.registerDataRepresentation(forTypeIdentifier: origin, visibility: .all) { completion in
             completion(Data([1]), nil)
             return nil
+        }
+        return provider
+    }
+
+    static func dataProvider(_ bytes: Data, type: UTType) -> NSItemProvider {
+        let provider = NSItemProvider()
+        for (identifier, data) in [(type.identifier, bytes), (origin, Data([1]))] {
+            provider.registerDataRepresentation(forTypeIdentifier: identifier, visibility: .all) { completion in
+                completion(data, nil)
+                return nil
+            }
         }
         return provider
     }

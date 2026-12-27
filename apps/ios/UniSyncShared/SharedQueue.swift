@@ -350,11 +350,12 @@ public struct SharedRuntimeSnapshot: Codable, Equatable, Sendable {
 /// Persistent, crash-safe, cross-process queue inside the shared App Group container.
 ///
 /// The Share Extension stages real attachments into per-entry UUID folders and writes an atomic
-/// `manifest.json` under a POSIX `flock` + `NSFileCoordinator` critical section, without ever
-/// opening or mutating the main app's SQLCipher database or device identity.
+/// `manifest.json` under a POSIX `flock` + `NSFileCoordinator` critical section. The queue itself never
+/// touches the profile. The extension opens the shared profile separately, only while it holds
+/// `DataDirOwnerLock` and only after the main app has created it.
 public enum SharedImportQueue {
-    private static let manifestFileName = "manifest.json"
-    private static let filesDirectoryName = "files"
+    static let manifestFileName = "manifest.json"
+    static let filesDirectoryName = "files"
     private static let maxAutomaticAttempts = 3
 
     private static var encoder: JSONEncoder {
@@ -840,7 +841,7 @@ public enum SharedImportQueue {
         }
     }
 
-    private static func withQueueLock<T>(_ lockURL: URL, _ body: () throws -> T) throws -> T {
+    static func withQueueLock<T>(_ lockURL: URL, _ body: () throws -> T) throws -> T {
         let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -1023,23 +1024,24 @@ public enum SharedOtpQueue {
 // MARK: - OTP Capture Pipeline (Shared by AppIntent, Shortcuts, and Tests)
 
 public enum OtpCaptureOutcome: Equatable, Sendable {
-    case synced(item: PasteItem)
+    /// Stored on this iPhone. Delivery is only known once a device acknowledges it.
+    case saved(item: PasteItem)
     case queuedForSync(serviceName: String?)
     case noCodeFound
     case failed(String)
 
     public var dialogMessage: String {
         switch self {
-        case .synced(let item):
+        case .saved(let item):
             if let service = item.otpInfo?.serviceName, !service.isEmpty {
-                return "Synced verification code for \(service) to your Circle"
+                return "Saved verification code for \(service). It will sync when a device is reachable."
             }
-            return "Synced verification code to your Circle"
+            return "Saved verification code. It will sync when a device is reachable."
         case .queuedForSync(let service):
             if let service, !service.isEmpty {
-                return "Queued verification code for \(service) to sync with your Circle"
+                return "Saved verification code for \(service). It will sync when you open UniSync."
             }
-            return "Queued verification code to sync with your Circle"
+            return "Saved verification code. It will sync when you open UniSync."
         case .noCodeFound:
             return "No verification code found"
         case .failed(let message):
@@ -1073,8 +1075,8 @@ public enum OtpCapturePipeline {
         if bridge.available {
             let direct = decodeCaptureResponse(bridge.captureOtp(input))
             switch direct {
-            case .synced(let item):
-                return .synced(item: item)
+            case .saved(let item):
+                return .saved(item: item)
             case .noCodeFound:
                 return .noCodeFound
             case .engineUnavailable:
@@ -1110,7 +1112,7 @@ public enum OtpCapturePipeline {
     }
 
     private enum DirectDecodeResult {
-        case synced(PasteItem)
+        case saved(PasteItem)
         case noCodeFound
         case engineUnavailable
         case failed(String)
@@ -1123,7 +1125,7 @@ public enum OtpCapturePipeline {
         }
         if result.ok {
             if let record = result.data ?? nil {
-                return .synced(record.item)
+                return .saved(record.item)
             }
             return .noCodeFound
         }
@@ -1154,7 +1156,8 @@ public enum OtpCapturePipeline {
               !name.isEmpty else { return nil }
 
         UniSyncSharedContainer.hardenProfileDirectory(directory)
-        _ = bridge.registerSharedKeychainVault()
+        // Without the Keychain the profile cannot be opened safely; the App Group queue takes over.
+        guard bridge.registerSharedKeychainVault() else { return nil }
         if let receipt = UniSyncSharedContainer.loadMigrationReceipt(in: directory), !receipt.referencesRebased {
             let response = bridge.rebaseClipboardPaths(
                 oldDir: receipt.legacyProfilePath,
@@ -1170,10 +1173,10 @@ public enum OtpCapturePipeline {
         }
         let captureResp = bridge.captureOtp(input)
         switch decodeCaptureResponse(captureResp) {
-        case .synced(let item):
+        case .saved(let item):
             // Give the engine a brief beat to flush encrypted sync frames if peers are online.
             Thread.sleep(forTimeInterval: 0.35)
-            return .synced(item: item)
+            return .saved(item: item)
         case .noCodeFound:
             return .noCodeFound
         case .engineUnavailable:
@@ -1199,13 +1202,7 @@ public enum OtpCapturePipeline {
         guard otpKeywords.contains(where: { lower.contains($0) }) else {
             return nil
         }
-        guard let matchRange = rawText.range(
-            of: #"(?<![A-Za-z0-9])(?:[A-Z]-)?\d{4,8}(?![A-Za-z0-9])"#,
-            options: .regularExpression
-        ) else {
-            return nil
-        }
-        let code = String(rawText[matchRange])
+        guard let code = codeNearestKeyword(in: rawText) else { return nil }
         let normalized = code.filter { $0.isLetter || $0.isNumber }
         guard normalized.count >= 4 else { return nil }
 
@@ -1218,6 +1215,29 @@ public enum OtpCapturePipeline {
             senderLabel: sender,
             confidence: 88
         )
+    }
+
+    /// The number closest to a word such as "code" or "PIN", so a year or an order number elsewhere
+    /// in the message is not taken for the code. Without a number nearby, the first one is used.
+    private static func codeNearestKeyword(in text: String) -> String? {
+        let whole = NSRange(text.startIndex..., in: text)
+        func ranges(_ pattern: String, _ options: NSRegularExpression.Options = []) -> [NSRange] {
+            (try? NSRegularExpression(pattern: pattern, options: options))?
+                .matches(in: text, range: whole).map(\.range) ?? []
+        }
+        let candidates = ranges(#"(?<![A-Za-z0-9])(?:[A-Z]-)?\d{4,8}(?![A-Za-z0-9])"#)
+        let keywords = ranges(#"\b(?:pass)?codes?\b|\botp\b|\bpin\b|\bverif\w*|\b2fa\b|\bone[- ]time\b"#, .caseInsensitive)
+        func distance(_ candidate: NSRange) -> Int {
+            keywords.map { word in
+                max(candidate.location - NSMaxRange(word), word.location - NSMaxRange(candidate), 0)
+            }.min() ?? .max
+        }
+        let nearest = candidates
+            .map { (range: $0, distance: distance($0)) }
+            .filter { $0.distance <= 40 }
+            .min { $0.distance < $1.distance }
+        guard let range = nearest?.range ?? candidates.first, let match = Range(range, in: text) else { return nil }
+        return String(text[match])
     }
 
     private static func inferServiceName(from rawText: String, sender: String?) -> String? {

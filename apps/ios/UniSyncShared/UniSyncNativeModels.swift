@@ -146,7 +146,7 @@ struct NativeStatus: Decodable, Sendable {
     let relay_configured: Bool?
 }
 
-struct NativeNearbyDevice: Decodable, Identifiable, Sendable {
+struct NativeNearbyDevice: Decodable, Equatable, Identifiable, Sendable {
     let device_id: String
     let device_name: String
     let platform: String
@@ -163,6 +163,8 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     var id: String { request_id }
 }
 
+/// For replies where only success matters. Any payload is accepted.
+struct NativeAcknowledgement: Decodable, Sendable {}
 struct NativeNearbyPairingResult: Decodable, Sendable { let peer_name: String }
 struct NativeNearbyPairingDecision: Decodable, Sendable { let responded: Bool }
 struct NativeCapture: Decodable, Sendable {

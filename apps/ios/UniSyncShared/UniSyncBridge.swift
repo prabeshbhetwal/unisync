@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 // The native C ABI is available when the XCFramework is linked into the target (`UNISYNC_FFI_LINKED`).
 #if UNISYNC_FFI_LINKED && canImport(UniSyncFFI)
@@ -213,6 +214,14 @@ final class NativeCallGate: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// Stops the engine before waiting for running calls. The engine interrupts calls that wait for another
+    /// device, so waiting first could outlast the background time iOS grants.
+    func shutdown<Value>(_ stop: () -> Value) -> Value {
+        close()
+        defer { waitUntilIdle() }
+        return stop()
+    }
+
     func open() {
         condition.lock()
         accepting = true
@@ -249,15 +258,17 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
-    @discardableResult
+    /// Returns `false` when the Keychain can't be used right now. Do not start the engine then: it would
+    /// create a second identity in a file instead of reading the one in the Keychain.
     public func registerSharedKeychainVault() -> Bool {
         #if UNISYNC_FFI_LINKED
-        // Probe Keychain access first so unsigned test environments without Keychain entitlements
-        // fall back cleanly to the hardened 0600 excluded-from-backup file vault.
         do {
             _ = try sharedKeychainVaultInstance.load()
+        } catch SharedKeychainError.unexpectedStatus(errSecMissingEntitlement) {
+            // A build signed without Keychain access, such as a test host, never had an identity there.
+            // It always uses the hardened file vault, so its identity stays the same between starts.
+            return takeRaw(c_register_keychain_vault(nil, nil, nil)).contains(#""ok":true"#)
         } catch {
-            _ = takeRaw(c_register_keychain_vault(nil, nil, nil))
             return false
         }
         let resp = takeRaw(
@@ -297,9 +308,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func stop() -> String {
         #if UNISYNC_FFI_LINKED
-        calls.close()
-        calls.waitUntilIdle()
-        return takeRaw(c_stop())
+        return calls.shutdown { takeRaw(c_stop()) }
         #else
         return unavailable
         #endif

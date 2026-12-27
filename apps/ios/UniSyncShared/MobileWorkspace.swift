@@ -15,9 +15,9 @@ enum MobileWorkspace {
         }
         let arguments = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
         try Task.checkCancellation()
-        let reply = await Task.detached(priority: .userInitiated) {
+        let reply = await NativeCalls.run {
             UniSyncIOSBridge.shared.workspace(operation, arguments)
-        }.value
+        }
         guard let result = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any] else {
             throw RequestError(message: "Invalid workspace response")
         }

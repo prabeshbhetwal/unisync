@@ -243,9 +243,9 @@ struct ShareSheetView: View {
                 let existing = clips.first { $0.id == id }?.tags ?? []
                 let tags = ids.count == 1 ? draft.tags : existing + draft.tags.filter { !existing.contains($0) }
                 guard tags != existing else { continue }
-                let response: NativeUpdatedResult = try await Task.detached {
+                let response: NativeUpdatedResult = try await NativeCalls.run {
                     try SharedNativeCapture.decode(UniSyncIOSBridge.shared.setTags(id, tags: tags))
-                }.value
+                }
                 guard response.updated else { throw SharedBridgeError(message: "Tags weren’t updated.") }
             }
         }

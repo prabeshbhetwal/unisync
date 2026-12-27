@@ -135,7 +135,7 @@ struct CirclePairingView: View {
             }
             .refreshable {
                 if store.nativeReady {
-                    await Task.detached { _ = UniSyncIOSBridge.shared.refreshConnectivity() }.value
+                    await NativeCalls.run { _ = UniSyncIOSBridge.shared.refreshConnectivity() }
                     try? await Task.sleep(for: .milliseconds(350))
                 }
                 store.refresh()

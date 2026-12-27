@@ -725,7 +725,7 @@ public enum TransportTier: String, Codable, Sendable {
     public var colorToken: String { self == .seenOnLan ? "lan" : rawValue }
 }
 
-public struct CirclePeer: Identifiable, Codable, Sendable {
+public struct CirclePeer: Identifiable, Codable, Equatable, Sendable {
     public var deviceId: String
     public var name: String
     public var platform: String
@@ -1215,7 +1215,7 @@ public extension PasteItem {
     }
 }
 
-public struct CircleStatus: Sendable {
+public struct CircleStatus: Equatable, Sendable {
     public var peers: [CirclePeer] = []
     public var epoch: Int? = nil
     public var syncing = false
