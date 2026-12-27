@@ -23,9 +23,9 @@ Design assets and typefaces
      (Linear 1.75px resting register and BoldDuotone active/hero register)
      with UniSync 4-Plane semantic color tokens. See design/icons/manifest.json.
 
-2. Inter v4 Variable (@fontsource-variable/inter; also bundled as
-   apps/extension/fonts/inter-latin-wght-normal.woff2 in the browser extension
-   and the Web Companion)
+2. Inter v4 Variable (@fontsource-variable/inter, used by the Web Companion
+   build; the browser extension bundles
+   apps/extension/fonts/inter-latin-wght-normal.woff2)
    - Author: The Inter Project Authors (https://github.com/rsms/inter)
    - License: SIL Open Font License 1.1 (OFL-1.1)
    - Full license text: apps/extension/fonts/inter-LICENSE

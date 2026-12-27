@@ -586,7 +586,7 @@ Share Extension: compact sheet "Send to your Circle" — preview of incoming ite
 - Options page: same Settings IA (subset: Appearance, Capture, Storage, About) rendered at max-width 720.
 
 ### 12.2 Web companion (`apps/web`, new) — zero-knowledge Tier 4 relay client
-Purpose: view and send circle items from any browser (locked-down work PCs) via the user's **self-hosted** relay; the relay only ever sees ciphertext.
+Purpose: view and send circle items from any browser (locked-down work PCs) via the user's **self-hosted** relay; the relay sees only ciphertext plus routing metadata (routing tags, sizes, per-tag sequence numbers and timing).
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐

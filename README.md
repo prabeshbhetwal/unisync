@@ -56,7 +56,7 @@ Versions below are the ones CI uses. Newer stable releases are normally fine.
 - **Bun:** `1.3.10`, for the desktop app, the Web Companion and the relay Worker tests.
 - **Linux desktop build:** `sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev`. Runtime helpers: `tesseract-ocr` (Extract Text), `xdg-utils` (Open and Show in Folder), `wl-clipboard` and `xclip` for clipboard access, and `xdotool` (X11) or `wtype` (Wayland) for auto-paste.
 - **Android:** OpenJDK 17, Android SDK 35, NDK `27.3.13750724`, and `cargo-ndk`.
-- **iOS:** Xcode with the iOS 17 SDK. See [apps/ios/README.md](apps/ios/README.md).
+- **iOS:** Xcode 27 (the version CI builds with) and the iOS 17 deployment target. See [apps/ios/README.md](apps/ios/README.md).
 
 Contributor commands for building and testing are in [CONTRIBUTING.md](CONTRIBUTING.md).
 

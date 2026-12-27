@@ -164,7 +164,7 @@ listed under "Not protected" is a limit to plan around, not a bug to hide.
 
 - **Clip and file content in transit.** Every LAN, mesh, `iroh` and relay path carries content encrypted end-to-end. Direct QUIC connections use TLS 1.3 mutual authentication between Circle devices. Relay envelopes are encrypted with XChaCha20-Poly1305 before upload (see §3.4).
 - **Content on the relay.** The relay stores opaque ciphertext. It cannot read clip content, file names, device names or source apps.
-- **Local history at rest.** History lives in a SQLCipher 4 database. The key is held by the platform vault: DPAPI on Windows, the Keychain on macOS. Headless and mobile shells use `0600` vault files until a native store is used (see §3.1).
+- **Local history at rest.** History lives in a SQLCipher 4 database. The key is held by the platform vault: DPAPI on Windows, the Keychain on macOS and the shared Keychain access group on iOS, and the Android Keystore on Android. Headless shells and platforms without a native store use `0600` vault files (see §3.1).
 - **Local control API.** The CLI daemon's IPC and the MCP HTTP transport accept loopback connections only. MCP also checks `Host` and `Origin` and requires a 256-bit Bearer token stored with `0600` permissions.
 - **Revocation.** Revoking a device rotates the Circle epoch key for future traffic and drops that device's connections (see §3.3).
 
