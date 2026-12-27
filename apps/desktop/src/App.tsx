@@ -48,6 +48,7 @@ import {
   timeAgo,
 } from "./clips";
 import {
+  isExpiredClip,
   reconcileFocusMainItem,
   resolveClipSpace,
   useHistory,
@@ -1491,7 +1492,7 @@ export default function App() {
   const copyingLink = useRef(false);
   const copyClip = useCallback((item: PasteItemDto, plain = false) => {
     const clean = item.primary_type === "Url" && !plain ? stripTrackingParams(item.preview_text) : null;
-    if (!clean?.changed) {
+    if (!clean?.changed || isExpiredClip(item)) {
       history.actions.copy(item, plain, false);
       return;
     }

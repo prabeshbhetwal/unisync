@@ -796,6 +796,11 @@ export function resolveActiveId(params: {
   return ids[0];
 }
 
+/** True once the clip itself has expired. A clip whose code badge alone ran out is an ordinary clip. */
+export function isExpiredClip(item: Pick<PasteItemDto, "expires_at_ms">, now = Date.now()): boolean {
+  return Boolean(item.expires_at_ms && item.expires_at_ms <= now);
+}
+
 /** Promotes a re-copied clip into canonical history order (`is_pinned DESC, updated_ms DESC, id DESC`) without duplicates. */
 export function promoteClipInList(
   records: readonly PasteItemDto[],
@@ -1295,7 +1300,7 @@ export function useHistory({
       activeId: active,
       ids: items.map(item => item.id),
       previousIds: shownOrder.current.scopeKey === scopeKey ? shownOrder.current.ids : [],
-      expiredIds: new Set(items.filter(item => item.otp_info && item.expires_at_ms && item.expires_at_ms <= Date.now()).map(item => item.id)),
+      expiredIds: new Set(items.filter(item => item.otp_info && isExpiredClip(item)).map(item => item.id)),
     }),
     [items, active, scopeKey],
   );
@@ -1401,18 +1406,14 @@ export function useHistory({
   const copying = useRef(false);
   const copy = useCallback(async (item: PasteItemDto, plain = false, auto = false) => {
     if (copying.current) return;
+    // The list may show an expired clip a little longer.
+    if (isExpiredClip(item)) {
+      notify(auto ? "Couldn't paste clip" : "Couldn't copy clip", "It has expired.");
+      refresh();
+      return;
+    }
     copying.current = true;
     try {
-      if (item.otp_info) {
-        // These check that the code can still be used. The list may show it a little longer.
-        if (auto && nativeClipboard) await api.pasteOtpItem(item.id);
-        else {
-          await api.copyOtpItem(item.id);
-          notify("Verification code copied", "It isn't saved in your history");
-        }
-        refresh();
-        return;
-      }
       const scope = controller.generation;
       const promoted = await api.pasteItem(item.id, plain, auto && nativeClipboard, true);
       if (promoted && scope === controller.generation) {
@@ -1423,9 +1424,7 @@ export function useHistory({
       refresh();
       if (!auto || !nativeClipboard) notify(plain ? "Copied plain text" : "Copied to clipboard");
     } catch (error) {
-      const what = item.otp_info ? "verification code" : "clip";
-      notify(auto ? `Couldn't paste ${what}` : `Couldn't copy ${what}`, String(error));
-      if (item.otp_info) refresh();
+      notify(auto ? "Couldn't paste clip" : "Couldn't copy clip", String(error));
     } finally {
       copying.current = false;
     }
@@ -1436,23 +1435,32 @@ export function useHistory({
     if (!filtered.length) return;
     const schedule = async () => {
       try {
+        const usable = cut ? filtered.filter(item => !isExpiredClip(item)) : filtered;
+        const expired = filtered.length - usable.length;
+        if (!usable.length) {
+          notify(filtered.length === 1 ? "Couldn't cut clip" : "Couldn't cut these clips", filtered.length === 1 ? "It has expired." : "They have expired.");
+          refresh();
+          return;
+        }
         if (cut) {
-          if (filtered.length > 1) {
-            if (filtered.some(item => item.primary_type === "Image" || item.primary_type === "File")) {
+          if (usable.length > 1) {
+            if (usable.some(item => item.primary_type === "Image" || item.primary_type === "File")) {
               notify("Couldn't cut these clips together", "Cut images and files one at a time.");
               return;
             }
-            await api.copyValue(filtered.map(item => item.preview_text).join("\n"));
-          } else if (filtered[0].otp_info) {
-            await api.copyOtpItem(filtered[0].id);
+            await api.copyValue(usable.map(item => item.preview_text).join("\n"));
           } else {
-            await api.pasteItem(filtered[0].id, false, false, false);
+            await api.pasteItem(usable[0].id, false, false, false);
           }
         }
         const created = pendingRemovals.enqueue(
-          filtered.map(item => item.id),
+          usable.map(item => item.id),
           localOnly,
         );
+        if (expired) {
+          notify(expired === 1 ? "1 expired clip was left out" : `${expired} expired clips were left out`, "Only the others were cut.");
+          refresh();
+        }
         if (!created) return;
         const count = created.ids.length;
         setSelectedIds([]);
@@ -1476,7 +1484,7 @@ export function useHistory({
     } else {
       void schedule();
     }
-  }, [hidden, localOnly, confirm, notify, announce, pendingRemovals.enqueue]);
+  }, [hidden, localOnly, confirm, notify, announce, pendingRemovals.enqueue, refresh]);
 
   const clearUnpinned = useCallback(() => {
     // Clear only what the current Space shows, so clips hidden by Work Safe are never removed unseen.

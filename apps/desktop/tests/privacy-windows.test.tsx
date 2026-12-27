@@ -12,6 +12,7 @@ import { OtpPillWindow } from "../src/OtpPill";
 import { QuickOverlayHost } from "../src/QuickOverlayHost";
 import { ShelfPopoverWindow } from "../src/ShelfPopover";
 import { PairDeviceModal } from "../src/SettingsModal";
+import { useHistory } from "../src/history";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
 import type { StatusDto } from "../src/types";
 
@@ -589,30 +590,82 @@ test("Enter straight after typing in the main window never copies a clip from th
   }
 });
 
-test("the main window copies a code only through the check for expired codes", async () => {
+const otpInfo = { code: "482913", normalized_code: "482913", service_name: "GitHub", channel: "clipboard", confidence: 1 };
+
+test("the main window copies the whole text of a note with a code, and refuses an expired clip", async () => {
   const previous = replies.search_items_page;
-  const code = { ...clip, id: "code", preview_text: "Your code is 482913", expires_at_ms: Date.now() + 60_000,
-    otp_info: { code: "482913", normalized_code: "482913", service_name: "GitHub", channel: "sms", confidence: 1 } };
-  replies.search_items_page = { items: [code], next_cursor: null, has_more: false, total_count: 1 };
-  rejected = { copy_otp_item: "Verification code is no longer available" };
-  try {
-    await mount(<App />);
+  const text = "Notes for Monday. The door code is 482913, ask at the desk.";
+  const show = (more: object) => {
+    replies.search_items_page = { items: [{ ...clip, id: "note", preview_text: text, ...more }], next_cursor: null, has_more: false, total_count: 1 };
+  };
+  const enter = (shiftKey = false) => act(async () => {
     const search = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
     search.focus();
-    const enter = (shiftKey = false) => act(async () => {
-      search.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }) as unknown as Event);
-      await Bun.sleep(5);
-    });
+    search.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true, cancelable: true }) as unknown as Event);
+    await Bun.sleep(5);
+  });
+  const copies = () => callsWithArgs.filter(call => call.command === "paste_item").map(call => call.args);
+  replies.paste_item = clip;
+  try {
+    // The badge is live, then has run out. Neither says anything about the note itself.
+    for (const badge of [Date.now() + 60_000, Date.now() - 60_000]) {
+      show({ otp_info: { ...otpInfo, badge_expires_at_ms: badge } });
+      callsWithArgs.length = 0;
+      await mount(<div />);
+      await mount(<App />);
+      await enter();
+      await enter(true);
+      expect(copies()).toEqual([
+        { itemId: "note", plainTextOnly: false, autoPaste: false, promote: true },
+        { itemId: "note", plainTextOnly: true, autoPaste: false, promote: true },
+      ]);
+    }
+    // This clip runs out while it is on screen.
+    show({ otp_info: otpInfo, expires_at_ms: Date.now() + 400 });
+    callsWithArgs.length = 0;
+    await mount(<div />);
+    await mount(<App />);
+    expect(Boolean(document.getElementById("clip-note"))).toBe(true);
+    await act(async () => { await Bun.sleep(450); });
     await enter();
-    expect(callsWithArgs.filter(call => call.command === "copy_otp_item").map(call => call.args)).toEqual([{ itemId: "code" }]);
-    expect(document.body.textContent).toContain("Couldn't copy verification code");
-    expect(document.body.textContent).not.toContain("Verification code copied");
-    await enter(true);
-    expect(calls.filter(call => call === "copy_otp_item")).toHaveLength(2);
-    expect(calls).not.toContain("paste_item");
+    expect(document.body.textContent).toContain("Couldn't copy clip");
+    expect(document.body.textContent).toContain("It has expired.");
+    expect(copies()).toEqual([]);
+    expect(calls).not.toContain("copy_otp_item");
   } finally {
     replies.search_items_page = previous;
-    rejected = {};
+    delete replies.paste_item;
+  }
+});
+
+test("cutting several clips leaves an expired one out and says so", async () => {
+  const previous = replies.search_items_page;
+  const live = [{ ...clip, id: "a", preview_text: "first" }, { ...clip, id: "b", preview_text: "second 482913", otp_info: { ...otpInfo, badge_expires_at_ms: Date.now() - 1 } }];
+  const expired = { ...clip, id: "old", preview_text: "Your code is 111222", otp_info: otpInfo, expires_at_ms: Date.now() - 1 };
+  replies.search_items_page = { items: [...live, expired], next_cursor: null, has_more: false, total_count: 3 };
+  const notices: string[] = [];
+  let refreshes = 0;
+  let history!: ReturnType<typeof useHistory>;
+  const refresh = () => { refreshes += 1; };
+  const notify = (title: string) => { notices.push(title); };
+  const confirm = () => {};
+  function Harness() {
+    history = useHistory({ enabled: true, version: 0, localOnly: false, nativeClipboard: true, refresh, notify, confirm });
+    return null;
+  }
+  const cut = (items: unknown[]) => act(async () => { history.actions.remove(items as Parameters<typeof history.actions.remove>[0], true); await Bun.sleep(5); });
+  try {
+    await mount(<Harness />);
+    await cut([expired]);
+    expect(notices).toEqual(["Couldn't cut clip"]);
+    expect(calls).not.toContain("paste_item");
+    await cut([...live, expired]);
+    expect(callsWithArgs.filter(call => call.command === "copy_value").map(call => (call.args as { value: string }).value)).toEqual(["first\nsecond 482913"]);
+    expect(notices).toEqual(["Couldn't cut clip", "1 expired clip was left out"]);
+    expect(refreshes).toBe(2);
+    expect(history.items.map(item => item.id)).toEqual(["old"]);
+  } finally {
+    replies.search_items_page = previous;
   }
 });
 
