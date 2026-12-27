@@ -200,6 +200,16 @@ enum TeamDispatchWireState: String, CaseIterable, Hashable, Sendable {
         case .cancelled: "xmark.circle.fill"
         }
     }
+
+    /// Green only for a delivery the recipient accepted.
+    var dotToken: String {
+        switch self {
+        case .acceptedVerified: "status.success.solid"
+        case .failed, .declined: "status.danger.solid"
+        case .offering, .awaitingConsent, .streaming: "signal.amber"
+        case .queuedOffline, .cancelled: "text.disabled"
+        }
+    }
 }
 
 enum TeamDispatchBlobAvailability: String, Hashable, Sendable {
@@ -1295,6 +1305,28 @@ final class TeamDispatchViewModel: ObservableObject {
         }
     }
 
+    /// Selected clips the current filter does not show. They are still sent.
+    var hiddenSelectedSendCount: Int {
+        let visible = Set(filteredSendPool.map(\.id))
+        return sendSelectedClipIDs.filter { !visible.contains($0) }.count
+    }
+
+    /// What the confirmation names: how many clips leave this device, and who receives them.
+    var reviewSummary: (clips: Int, names: [String]) {
+        if activeTab == .splitRoute {
+            let entries = buildSplitRouteEntries()
+            let users = Set(entries.map(\.recipientUserID))
+            return (Set(entries.flatMap(\.itemIDs)).count, recipients.filter { users.contains($0.id) }.map(\.name))
+        }
+        let targets = recipients.filter { member in
+            switch sendRoutingScope {
+            case .wholeTeam: sendOnlineOnly ? member.onlineDeviceCount > 0 : !member.devices.isEmpty
+            case .individual: !(sendSelectedDevicesByUser[member.id] ?? []).isEmpty
+            }
+        }
+        return (sendEligibleClipCount, targets.map(\.name))
+    }
+
     var selectableSendIDs: [String] {
         filteredSendPool.filter(\.readyForDispatch).map(\.id)
     }
@@ -1645,7 +1677,7 @@ final class TeamDispatchViewModel: ObservableObject {
             if (firstLoad || preselectOnRefresh) && activeTeam != nil {
                 let valid = initialIDs.filter { available.contains($0) }
                 sendSelectedClipIDs = valid
-                splitStagedClipIDs = initialIDs.isEmpty ? Array(clips.filter(\.readyForDispatch).prefix(12).map(\.id)) : valid
+                splitStagedClipIDs = valid
                 if valid.count > 1 { activeTab = .splitRoute }
                 if valid.count + missingInitialIDs.count < initialIDs.count {
                     circleSwitchNotice = "Some attachments need a local download. Download in Clipboard, then refresh Dispatch."
@@ -1976,10 +2008,9 @@ final class TeamDispatchViewModel: ObservableObject {
         sending = true
         errorMessage = nil
         statusNotice = nil
-        let receipt: TeamDispatchBatchReceipt
+        let payload: [String: Any]
         do {
-            let payload = try await transport(operation, args)
-            receipt = try TeamDispatchWireCodec.decodeBatchReceipt(payload)
+            payload = try await transport(operation, args)
         } catch {
             sending = false
             // Never replay a rejected request. Re-read the pool and re-screen
@@ -1990,8 +2021,16 @@ final class TeamDispatchViewModel: ObservableObject {
         }
 
         sending = false
+        // The engine took the batch. Clear the draft so a second tap cannot send it again.
+        clearSentDraft(split: split)
         // Finish a queued reload before publishing the authoritative receipt.
         if refreshPending { await refreshAll() }
+        guard let receipt = try? TeamDispatchWireCodec.decodeBatchReceipt(payload) else {
+            activeTab = .receipts
+            await refreshReceipts(silent: true)
+            statusNotice = "Sent, but UniSync could not read the receipt. Check Receipts before sending again."
+            return
+        }
         guard teamID == activeTeam?.id, user == localUserID, device == localDeviceID else {
             statusNotice = "Dispatch accepted. Check Receipts before sending again."
             return
@@ -2010,6 +2049,22 @@ final class TeamDispatchViewModel: ObservableObject {
             statusNotice = "Dispatched batch \(String(receipt.batchID.prefix(8))) to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
         }
         await refreshHistory(silent: true)
+    }
+
+    private func clearSentDraft(split: Bool) {
+        if split {
+            splitStagedClipIDs = []
+            splitRoutes = [:]
+            splitDeviceOnlyRoutes = [:]
+            splitNotesByUser = [:]
+            splitCheckedIDs = []
+            peekUserID = nil
+            openOverlapClipID = nil
+        } else {
+            sendSelectedClipIDs = []
+            sendNote = ""
+        }
+        overriddenSecretIDs = []
     }
 
     // MARK: Split & Route Actions
@@ -2221,8 +2276,7 @@ final class TeamDispatchViewModel: ObservableObject {
             }
         } catch {
             guard revision == receiptsRevision else { return }
-            batches = []
-            selectedBatchID = nil
+            // Keep the last receipts, so one failed read does not hide them or stop the polling.
             if !silent {
                 errorMessage = "Could not load receipts: \(error.localizedDescription)"
             }
@@ -2252,7 +2306,6 @@ final class TeamDispatchViewModel: ObservableObject {
             historyEntries = try TeamDispatchWireCodec.decodeHistoryList(payload)
         } catch {
             guard revision == historyRevision else { return }
-            historyEntries = []
             if !silent {
                 errorMessage = "Could not load dispatch history: \(error.localizedDescription)"
             }
@@ -2422,6 +2475,16 @@ struct TeamDispatchView: View {
     @State private var reviewTitle = ""
     @State private var multiTeamShare: WorkspaceSelection?
 
+    /// Leaving ends a send that is counting down. Say so, because the person already confirmed it.
+    private func cancelForLeaving() {
+        if countdown != nil {
+            let text = "Send cancelled because you left Dispatch. Nothing was sent."
+            viewModel.circleSwitchNotice = text
+            store.showToast(text, symbol: "xmark.circle", kind: .warning, duration: .seconds(8))
+        }
+        cancelPending()
+    }
+
     private func cancelPending() {
         countdown?.cancel()
         countdown = nil
@@ -2475,10 +2538,9 @@ struct TeamDispatchView: View {
         let name = team?.name ?? "this circle"
         if retry {
             reviewTitle = "Retry for the original recipient?"
-        } else if tab == .teamSend && scope == .wholeTeam {
-            reviewTitle = onlineOnly ? "Send to everyone online in \(name)?" : "Send to everyone in \(name)?"
         } else {
-            reviewTitle = "Send to the selected recipients in \(name)?"
+            let summary = viewModel.reviewSummary
+            reviewTitle = TeamSendReview.title(clips: summary.clips, names: summary.names, team: name)
         }
         confirming = true
     }
@@ -2494,7 +2556,7 @@ struct TeamDispatchView: View {
                 remaining -= 1
             }
             guard !Task.isCancelled else { return }
-            guard scenePhase == .active, let send = pendingSend else {
+            guard scenePhase != .background, let send = pendingSend else {
                 cancelPending()
                 return
             }
@@ -2678,7 +2740,8 @@ struct TeamDispatchView: View {
             if phase == .active {
                 Task { await viewModel.refreshAll() }
             }
-            else { cancelPending() }
+            // Control Centre and alerts only make the app inactive. The countdown keeps running.
+            else if phase == .background { cancelForLeaving() }
         }
         .task(id: "\(viewModel.activeTab.rawValue)-\(viewModel.hasActiveReceipts)") {
             guard viewModel.activeTab == .receipts && viewModel.hasActiveReceipts else { return }
@@ -2727,7 +2790,7 @@ struct TeamDispatchView: View {
             }
         }
         .onDisappear {
-            cancelPending()
+            cancelForLeaving()
             viewModel.cancelPendingConfirmations()
         }
         .sheet(isPresented: $viewModel.showingPoolPicker) {
@@ -3153,6 +3216,12 @@ struct TeamDispatchView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                     .disabled(viewModel.selectableSendIDs.isEmpty)
+                }
+                if viewModel.hiddenSelectedSendCount > 0 {
+                    Text("\(viewModel.sendSelectedClipIDs.count) selected, \(viewModel.hiddenSelectedSendCount) hidden by filter")
+                        .font(.caption)
+                        .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
+                        .accessibilityIdentifier("dispatch.hiddenSelection")
                 }
 
                 searchField(placeholder: "Filter clips…", text: $viewModel.sendSearch)
@@ -3980,12 +4049,9 @@ struct TeamDispatchView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(
-                        dv.state == .queuedOffline
-                            ? UniSyncTokens.color("text.disabled", effectiveScheme)
-                            : UniSyncTokens.color("status.success.solid", effectiveScheme)
-                    )
+                    .fill(UniSyncTokens.color(dv.state.dotToken, effectiveScheme))
                     .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
                 Image(systemName: dv.platformSymbol)
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
