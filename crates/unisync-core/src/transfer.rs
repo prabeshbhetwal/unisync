@@ -199,8 +199,11 @@ pub(crate) fn prepare_incoming_names(
             }
             input.push_str(part);
             let name = mapped.entry(input.clone()).or_insert_with(|| {
-                let name =
-                    disambiguate_root_name(&safe, paths.get(input.as_str()) != Some(&false), used);
+                let name = if windows || cfg!(any(target_os = "macos", target_os = "ios")) {
+                    disambiguate_root_name(&safe, paths.get(input.as_str()) != Some(&false), used)
+                } else {
+                    safe
+                };
                 if output.is_empty() {
                     name
                 } else {
@@ -611,6 +614,10 @@ impl FileTransferStore {
             .and_then(|j| j.scope(snapshot.peer_device_id));
 
         let mut map = self.transfers.write().expect("transfers");
+        let transfer_id = snapshot.transfer_id;
+        if map.contains_key(&transfer_id) {
+            return Ok(None);
+        }
         if snapshot.direction == TransferDirection::Incoming {
             let active_entries: usize = map
                 .values()
@@ -642,10 +649,6 @@ impl FileTransferStore {
                 "too many pending file offers from this device".into(),
             ));
         }
-        let std::collections::hash_map::Entry::Vacant(slot) = map.entry(snapshot.transfer_id)
-        else {
-            return Ok(None);
-        };
         let record = TransferRecord {
             scope,
             snapshot,
@@ -661,11 +664,9 @@ impl FileTransferStore {
         self.save(&record)?;
         let mut state = TransferEntryState::from_record(record);
         state.response_tx = response_tx;
-        let inserted = slot.insert(state);
-        Ok(Some((
-            inserted.cancel_flag.clone(),
-            inserted.cancel_notify.clone(),
-        )))
+        let handle = (state.cancel_flag.clone(), state.cancel_notify.clone());
+        map.insert(transfer_id, state);
+        Ok(Some(handle))
     }
 
     pub(crate) fn insert_outgoing(
@@ -983,12 +984,14 @@ pub(crate) fn collect_transfer_manifest(paths: &[PathBuf]) -> std::io::Result<Co
     let mut used_roots = HashSet::new();
 
     for root_path in paths {
-        let Some(name) = root_path.file_name().and_then(|name| name.to_str()) else {
-            manifest.skip(
-                "selected item",
-                "filename is missing or is not valid Unicode",
-            );
-            continue;
+        let fallback = format!("item-{}", manifest.entries.len());
+        let name = match root_path.file_name().map(|name| name.to_str()) {
+            Some(Some(name)) => name,
+            None => fallback.as_str(),
+            Some(None) => {
+                manifest.skip("selected item", "filename is not valid Unicode");
+                continue;
+            }
         };
         match std::fs::symlink_metadata(root_path) {
             Ok(meta) => {
