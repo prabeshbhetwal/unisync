@@ -395,6 +395,7 @@ async function type(selector: string, value: string) {
 
 test("setup shows a failed PIN, and finishes only from the device step with what was chosen", async () => {
   replies.get_status = { ...status, setup_completed: false };
+  replies.pairing_join_details = { device_name: "Desk", expired: false, leaves_circle: false, other_circle_members: 0, circle: null };
   rejected = { pair_with_pin: "Invalid PIN", complete_setup: "Database is locked" };
   try {
     await mount(<App />);
@@ -403,6 +404,10 @@ test("setup shows a failed PIN, and finishes only from the device step with what
     await type('.setup-pin input:not([inputmode="numeric"])', "192.0.2.10:4242");
     await type('.setup-pin input[inputmode="numeric"]', "123456");
     await act(async () => document.querySelector<HTMLButtonElement>('.setup-pin button[type="submit"]')!.click());
+    // Nothing is joined before the device and the change have been read.
+    expect(calls).not.toContain("pair_with_pin");
+    expect(document.body.textContent).toContain("Join the device at 192.0.2.10:4242?");
+    await clickButton("Join");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("That PIN didn't work");
     await clickButton("Back");
     await clickButton("Just this device");
@@ -411,6 +416,7 @@ test("setup shows a failed PIN, and finishes only from the device step with what
     expect(callsWithArgs.find(call => call.command === "complete_setup")?.args).toMatchObject({ deviceName: "Test" });
     expect(document.querySelector('.toast-host [role="alert"]')?.textContent).toContain("Couldn't finish setup");
   } finally {
+    delete replies.pairing_join_details;
     replies.get_status = status;
     rejected = {};
   }
@@ -430,6 +436,117 @@ test("Enter in search copies the first result, and Backspace never removes a cli
   await press("Enter");
   expect(callsWithArgs.find(call => call.command === "paste_item")?.args).toMatchObject({ itemId: "sample" });
   delete replies.paste_item;
+});
+
+test("holding Enter or Delete acts once and never reaches the next clip", async () => {
+  const previous = replies.search_items_page;
+  replies.search_items_page = { items: [clip, { ...clip, id: "next" }, { ...clip, id: "third" }], next_cursor: null, has_more: false, total_count: 3 };
+  let finish!: (value: unknown) => void;
+  replies.paste_item = new Promise(resolve => { finish = resolve; });
+  try {
+    await mount(<App />);
+    const press = (key: string, repeat: boolean) => act(async () => {
+      document.body.dispatchEvent(new win.KeyboardEvent("keydown", { key, repeat, bubbles: true, cancelable: true }) as unknown as Event);
+    });
+    await press("Enter", false);
+    await press("Enter", true);
+    // A second press waits for the first copy.
+    await press("Enter", false);
+    expect(calls.filter(call => call === "paste_item")).toHaveLength(1);
+    await act(async () => finish(clip));
+    await press("Delete", false);
+    for (let i = 0; i < 5; i++) await press("Delete", true);
+    await act(async () => { await Bun.sleep(20); });
+    expect(Boolean(document.getElementById("clip-sample"))).toBe(false);
+    expect(document.getElementById("clip-next")).not.toBeNull();
+    expect(document.getElementById("clip-third")).not.toBeNull();
+  } finally {
+    replies.search_items_page = previous;
+    delete replies.paste_item;
+  }
+});
+
+test("a slow overlay paste runs once and leaves a later opening alone", async () => {
+  const finish: ((value: unknown) => void)[] = [];
+  const fail: ((error: unknown) => void)[] = [];
+  Object.defineProperty(replies, "paste_item", { configurable: true, enumerable: true, get: () => new Promise((resolve, reject) => { finish.push(resolve); fail.push(reject); }) });
+  try {
+    await mount(<QuickOverlayHost />);
+    const open = () => act(() => emit("unisync://overlay-open", { mode: "stack", privacy_veil: false }));
+    const enter = (repeat = false) => act(async () => {
+      win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", repeat, cancelable: true }));
+    });
+    await open();
+    await act(async () => { await Bun.sleep(20); });
+    await enter(); await enter(true); await enter();
+    expect(finish).toHaveLength(1);
+    // The window is opened again before the first paste answers, so that answer must not touch it.
+    await open();
+    await act(async () => { finish[0](null); await Bun.sleep(5); });
+    expect(calls).not.toContain("hide_quick_overlay");
+    await enter();
+    expect(finish).toHaveLength(2);
+    await open();
+    await act(async () => { fail[1](new Error("no target")); await Bun.sleep(5); });
+    expect(calls).not.toContain("open_quick_overlay");
+    await enter();
+    await act(async () => { finish[2](null); await Bun.sleep(5); });
+    expect(calls.filter(call => call === "hide_quick_overlay")).toHaveLength(1);
+  } finally {
+    delete replies.paste_item;
+  }
+});
+
+test("a click or Enter on a shortened Team text saves nothing, and the named action does", async () => {
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received",
+    sender_display_name: "Ana", received_at_ms: Date.now(), items: [{
+      team_item_id: "long", primary_type: "Text", preview_text: "a".repeat(160), marked_sensitive: false,
+      received_at_ms: Date.now(), total_size_bytes: 900,
+    }],
+  }];
+  replies.promote_team_item = "saved";
+  try {
+    await mount(<QuickOverlayHost />);
+    await act(() => emit("unisync://overlay-open", { mode: "shelf", privacy_veil: false }));
+    await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    const card = document.querySelector<HTMLElement>('[data-clip-id="long"]')!;
+    await act(async () => { card.focus(); card.click(); });
+    await act(async () => { win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", cancelable: true })); });
+    expect(calls.filter(call => ["promote_team_item", "paste_item", "copy_value"].includes(call))).toEqual([]);
+    expect(document.body.textContent).toContain("choose Save and copy all");
+    await act(async () => { card.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event); });
+    await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(entry => entry.textContent?.includes("Save and copy all"))!.click());
+    await act(async () => { await Bun.sleep(5); });
+    expect(calls.filter(call => ["promote_team_item", "paste_item"].includes(call))).toEqual(["promote_team_item", "paste_item"]);
+  } finally {
+    delete replies.list_team_inbox;
+    delete replies.promote_team_item;
+  }
+});
+
+test("the delivery dialog keeps its clip and closes when that clip is gone", async () => {
+  const previous = replies.search_items_page;
+  const newer = { ...clip, id: "newer", preview_text: "newer clip", created_ms: Date.now() + 1000, updated_ms: Date.now() + 1000 };
+  try {
+    await mount(<App />);
+    await act(async () => document.querySelector<HTMLButtonElement>(".meta-link")!.click());
+    const dialog = () => [...document.querySelectorAll('[role="dialog"]')].find(d => d.textContent?.includes("private clip"));
+    expect(Boolean(dialog())).toBe(true);
+    const reload = async (items: unknown[]) => {
+      replies.search_items_page = { items, next_cursor: null, has_more: false, total_count: items.length };
+      await act(() => emit("unisync://picker-shown", "standard"));
+      await act(async () => { await Bun.sleep(400); });
+    };
+    await reload([newer, clip]);
+    expect(document.getElementById("clip-newer")).not.toBeNull();
+    expect(Boolean(dialog())).toBe(true);
+    await reload([newer]);
+    expect(Boolean(document.getElementById("clip-sample"))).toBe(false);
+    expect(Boolean(document.querySelector('[role="dialog"]'))).toBe(false);
+  } finally {
+    replies.search_items_page = previous;
+  }
 });
 
 test("Delete leaves the clip alone while a toolbar button has focus", async () => {
@@ -564,6 +681,44 @@ test("the requesting device confirms the code before pairing goes on", async () 
   }
 });
 
+test("an expired pairing request hides its code and can't be approved", async () => {
+  replies.get_status = { ...status, nearby_pairing: {
+    incoming: true, request_id: "late", device_name: "Desk", platform: "macOS", verification_code: "123456",
+    expires_at_ms: Date.now() - 1000, approved: false,
+  } };
+  try {
+    await mount(<App />);
+    const dialog = document.querySelector('[aria-label="Incoming pairing request"]')!;
+    expect(dialog.querySelectorAll(".flap-digit").length).toBe(0);
+    expect(dialog.textContent).toContain("This request has expired");
+    expect([...dialog.querySelectorAll("button")].find(b => b.textContent?.includes("Sync my history"))?.disabled).toBe(true);
+  } finally {
+    replies.get_status = status;
+  }
+});
+
+test("an expired PIN or QR code is neither shown nor copied", async () => {
+  const offer = { mode: "Pin6", pin6: "482913", qr_uri: "unisync://pair/v1/x", expires_at_ms: Date.now() + 2100, listen_addr: "192.0.2.10:4242" };
+  replies.start_pairing_acceptor = offer;
+  const notices: string[] = [];
+  try {
+    await mount(<PairDeviceModal open onClose={() => {}} status={status as unknown as StatusDto} nearby={[]}
+      onRefreshNearby={async () => {}} onOpenTeamJoin={() => {}} notify={title => notices.push(title)}
+      run={async task => { await task(); return true; }} />);
+    await clickButton("Show PIN / QR");
+    await act(async () => { await Bun.sleep(20); });
+    expect(document.querySelectorAll(".flap-digit").length).toBe(6);
+    // The next offer is out of date as well, so nothing valid can be on screen.
+    replies.start_pairing_acceptor = { ...offer, expires_at_ms: Date.now() - 1 };
+    await act(async () => { await Bun.sleep(3300); });
+    expect(document.querySelectorAll(".flap-digit").length).toBe(0);
+    expect(document.body.textContent).not.toContain("Copy PIN");
+    expect(calls).not.toContain("copy_value");
+  } finally {
+    delete replies.start_pairing_acceptor;
+  }
+});
+
 test("a device that used the PIN or QR code is named without an empty code", async () => {
   replies.get_status = { ...status, nearby_pairing: {
     incoming: true, request_id: "joiner", device_name: "Tablet", platform: "Android", verification_code: "", approved: false,
@@ -595,7 +750,7 @@ test("a pairing link is joined only after the device and the change are confirme
       Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "unisync://pair/v1/x");
       input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
     });
-    await clickButton("Join Personal Circle");
+    await clickButton("Continue");
     expect(calls).not.toContain("pair_with_qr_uri");
     expect(document.body.textContent).toContain("Join “Desk”?");
     expect(document.body.textContent).toContain("stop syncing with 2 other devices");
@@ -952,6 +1107,27 @@ test("startup notices wait until hidden content is shown", async () => {
   initialHidden = true;
   await mount(<App />);
   expect(calls).not.toContain("take_startup_notices");
+});
+
+test("startup notices that arrive while content is being hidden are still shown afterwards", async () => {
+  let answer!: (notices: string[]) => void;
+  replies.take_startup_notices = new Promise<string[]>(resolve => { answer = resolve; });
+  try {
+    await mount(<App />);
+    await act(() => emit("unisync://content-hidden", true));
+    // The program has already forgotten them, so the window has to keep them.
+    await act(async () => answer(["Your settings were restored from a backup."]));
+    replies.take_startup_notices = [];
+    await act(() => emit("unisync://content-hidden", false));
+    await act(async () => { await Bun.sleep(20); });
+    expect(document.querySelector('.toast-host [role="alert"]')?.textContent).toContain("restored from a backup");
+    await act(() => emit("unisync://content-hidden", true));
+    await act(() => emit("unisync://content-hidden", false));
+    await act(async () => { await Bun.sleep(20); });
+    expect(document.querySelector('.toast-host [role="alert"]')?.textContent).toContain("restored from a backup");
+  } finally {
+    delete replies.take_startup_notices;
+  }
 });
 
 test("Retry on an out-of-date list also asks for the counts again", async () => {

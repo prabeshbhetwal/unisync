@@ -321,7 +321,7 @@ export function OtpPillWindow() {
         setEntries((prev) => {
           const next = prev.filter((entry) => entry.item.id !== expired.item_id);
           if (next.length === 0) {
-            void api.hideOtpPill().catch(() => {});
+            void api.hideOtpPill(expired.item_id).catch(() => {});
           }
           return next;
         });
@@ -345,8 +345,8 @@ export function OtpPillWindow() {
         const remaining = prev.filter(
           (entry) => !entry.item.expires_at_ms || entry.item.expires_at_ms > stamp,
         );
-        if (remaining.length !== prev.length && remaining.length === 0) {
-          void api.hideOtpPill().catch(() => {});
+        if (remaining.length === 0) {
+          for (const { item } of prev) void api.hideOtpPill(item.id).catch(() => {});
         }
         return remaining;
       });
@@ -410,7 +410,7 @@ export function OtpPillWindow() {
       await api.consumeOtp(current.item.id, true);
       setEntries((prev) => {
         const next = prev.filter((e) => e.item.id !== current.item.id);
-        if (next.length === 0) void api.hideOtpPill().catch(() => {});
+        if (next.length === 0) void api.hideOtpPill(current.item.id).catch(() => {});
         return next;
       });
     } catch (error) {
@@ -428,7 +428,7 @@ export function OtpPillWindow() {
       await api.dismissOtp(current.item.id, false);
       setEntries((prev) => {
         const next = prev.filter((e) => e.item.id !== current.item.id);
-        if (next.length === 0) void api.hideOtpPill().catch(() => {});
+        if (next.length === 0) void api.hideOtpPill(current.item.id).catch(() => {});
         return next;
       });
     } catch (error) {

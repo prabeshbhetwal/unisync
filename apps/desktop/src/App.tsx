@@ -135,7 +135,7 @@ import {
   parseJwtEntity,
 } from "./smart";
 import { formatColorModes, stripTrackingParams } from "./smart-actions";
-import { detectOs, formatShortcut, isFocusedControl, isPrimaryModifier, isTextField } from "./shortcuts";
+import { detectOs, formatShortcut, isFocusedControl, isHeldAction, isPrimaryModifier, isTextField } from "./shortcuts";
 import { moveClips } from "./space-moves";
 import { ToastHost, useToasts, type Notify, type Toast } from "./toasts";
 import { useVirtualRows, type VirtualEntry } from "./useVirtualRows";
@@ -481,7 +481,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [pairModalOpen, setPairModalOpen] = useState(false);
-  const [proofModalOpen, setProofModalOpen] = useState(false);
+  const [deliveryItemId, setDeliveryItemId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [pasteStack, setPasteStack] = useState<PasteStackStateDto | null>(null);
   const [clipCtxMenu, setClipCtxMenu] = useState<MainClipContextMenuState | null>(null);
@@ -745,7 +745,7 @@ export default function App() {
       setOpenImageId(null);
       setOcrLensOpen(false);
       setOcrLiveText(null);
-      setProofModalOpen(false);
+      setDeliveryItemId(null);
       pendingTeamSelection.current = null;
       setDispatchStudioOpen(false);
       setConfirm(null);
@@ -1488,15 +1488,18 @@ export default function App() {
   }, [editDrafts, updateDraft]);
 
   /** What Enter, double-click and the main button all do: links are copied without their trackers. */
+  const copyingLink = useRef(false);
   const copyClip = useCallback((item: PasteItemDto, plain = false) => {
     const clean = item.primary_type === "Url" && !plain ? stripTrackingParams(item.preview_text) : null;
     if (!clean?.changed) {
       history.actions.copy(item, plain, false);
       return;
     }
-    copyValue(clean.cleanUrl, notify, "Clean link copied", {
+    if (copyingLink.current) return;
+    copyingLink.current = true;
+    void copyValue(clean.cleanUrl, notify, "Clean link copied", {
       itemId: item.id, onPromoted: history.actions.promoteItem, refresh,
-    });
+    }).finally(() => { copyingLink.current = false; });
   }, [history.actions, notify, refresh]);
 
   // Reset detail-stage local state when active item changes
@@ -1574,6 +1577,7 @@ export default function App() {
     if (!selection) return;
     pendingTeamSelection.current = null;
     setDispatchStagedIds(selection);
+    setDispatchRecipientId(null);
     setDispatchStudioOpen(true);
   }, [teamCircleModal.open, circles, privacyVeil, status?.setup_completed]);
 
@@ -1674,7 +1678,7 @@ export default function App() {
     if (openImageId) setOpenImageId(null);
   }, [openImageId]);
 
-  const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
+  const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || deliveryItemId !== null || !!confirm;
   const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
   const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing || activity.requests.length);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
@@ -1839,7 +1843,7 @@ export default function App() {
 
     if (inSearch && key === "enter" && selectedItem && !mod && !event.altKey) {
       event.preventDefault();
-      copyClip(selectedItem, event.shiftKey);
+      if (!event.repeat) copyClip(selectedItem, event.shiftKey);
       return;
     }
 
@@ -1860,6 +1864,12 @@ export default function App() {
     }
 
     if (!selectedItem) return;
+
+    // Holding a key must not go on to the next clip. Only moving through the list repeats.
+    if (event.repeat) {
+      if (key === "enter" || isHeldAction(event, false)) event.preventDefault();
+      return;
+    }
 
     // Bare X (ONLY when list focused in Main Split per CD-03) or Shift+Space toggles multi-select
     if ((key === "x" && bare) || (event.shiftKey && key === " " && bare)) {
@@ -1953,6 +1963,15 @@ export default function App() {
     () => (selectedItem && status ? computeDeliveryReceipt(selectedItem, status.peers, status.clipboard_download_policy) : null),
     [selectedItem, status],
   );
+  // The delivery dialog keeps the clip it was opened for, and closes if that clip goes away.
+  const deliveryItem = deliveryItemId === null ? null : history.items.find(it => it.id === deliveryItemId) ?? null;
+  const deliveryReceipt = useMemo(
+    () => (deliveryItem && status ? computeDeliveryReceipt(deliveryItem, status.peers, status.clipboard_download_policy) : null),
+    [deliveryItem, status],
+  );
+  useEffect(() => {
+    if (deliveryItemId !== null && !deliveryItem) setDeliveryItemId(null);
+  }, [deliveryItemId, deliveryItem]);
   const selectedShieldFindings = useMemo(
     () =>
       selectedItem
@@ -2351,7 +2370,7 @@ export default function App() {
         break;
       case "delivery-proof":
         if (selectedItem?.id !== item.id) history.select(item.id);
-        setProofModalOpen(true);
+        setDeliveryItemId(item.id);
         break;
       case "toggle-select":
         history.toggle(item.id, true);
@@ -3465,7 +3484,7 @@ export default function App() {
                       <div className="meta-row">
                         <span className="meta-k">Delivery</span>
                         <span className="meta-v">
-                          <button type="button" className="meta-link" onClick={() => setProofModalOpen(true)}>
+                          <button type="button" className="meta-link" onClick={() => setDeliveryItemId(selectedItem.id)}>
                             {selectedReceipt?.summaryText}
                           </button>
                         </span>
@@ -3996,11 +4015,11 @@ export default function App() {
           </div>
         </footer>
 
-        {proofModalOpen && selectedItem && selectedReceipt && (
+        {deliveryItem && deliveryReceipt && (
           <DeliveryDialog
-            title={clipDisplayTitle(selectedItem, otpMasking.isMasked(selectedItem.id))}
-            receipt={selectedReceipt}
-            onClose={() => setProofModalOpen(false)}
+            title={clipDisplayTitle(deliveryItem, otpMasking.isMasked(deliveryItem.id))}
+            receipt={deliveryReceipt}
+            onClose={() => setDeliveryItemId(null)}
           />
         )}
 

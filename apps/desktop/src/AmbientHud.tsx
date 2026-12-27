@@ -608,13 +608,8 @@ export function AmbientHudWindow() {
     };
   }, [applyBackendOtps, refreshState, triggerStackJustDone]);
 
-  // Closes the window once its last card has gone, so an empty one never covers the screen.
-  const cardCount = activeOtps.length + pendingOffers.length + (pasteStack.armed || pasteStack.items.length || stackJustDone ? 1 : 0);
-  const hadCardsRef = useRef(false);
-  useEffect(() => {
-    if (hadCardsRef.current && cardCount === 0 && !hidden && !privacyVeil) void api.hideOtpPill().catch(() => {});
-    hadCardsRef.current = cardCount > 0;
-  }, [cardCount, hidden, privacyVeil]);
+  // One press pastes or joins once, however often it is pressed while that runs.
+  const queueBusyRef = useRef(false);
 
   // 1Hz OTP countdown & auto-expiry pruning
   useEffect(() => {
@@ -713,11 +708,15 @@ export function AmbientHudWindow() {
   };
 
   const handleCopyJoined = async (separator: string) => {
+    if (queueBusyRef.current) return;
+    queueBusyRef.current = true;
     try {
       const { state } = await copyQueueAsOneText(pasteStack, separator);
       applyStack(state);
     } catch (error) {
       report("queue", "Couldn't join the clips")(error);
+    } finally {
+      queueBusyRef.current = false;
     }
   };
 
@@ -775,12 +774,14 @@ export function AmbientHudWindow() {
           menuPlacement={!showOtp && visibleOffers.length > 0 ? "down" : "up"}
           problem={problemFor("queue")}
           onPasteNext={() => {
+            if (queueBusyRef.current) return;
+            queueBusyRef.current = true;
             void api.pasteStackNext(false).then((res) => {
               applyStack(res?.state);
               showQueueResult(res);
               // Nothing pasted means the queue emptied for another reason, already said above.
               if (res?.popped && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
-            }, report("queue", "Couldn't paste"));
+            }, report("queue", "Couldn't paste")).finally(() => { queueBusyRef.current = false; });
           }}
           onToggleMode={() => {
             void api.setPasteStackMode(pasteStack.mode === "fifo" ? "lifo" : "fifo")

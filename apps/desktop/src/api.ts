@@ -936,7 +936,7 @@ export const api = {
     invoke<NativeHostRegistrationDto>("register_browser_native_host", {
       chromeExtensionIds: chromeExtensionIds ?? null,
     }),
-  hideOtpPill: (itemId?: string) => invoke<void>("hide_otp_pill", itemId ? { itemId } : {}),
+  hideOtpPill: (itemId: string) => invoke<void>("hide_otp_pill", { itemId }),
   copyValue: (value: string, promoteItemId?: string | null) =>
     invoke<PasteItemDto | null>("copy_value", {
       value,
@@ -1865,6 +1865,19 @@ export const api = {
         };
         emitLocalEvent("unisync://paste-stack-changed", fallbackState.pasteStack);
         return { popped, state: { ...fallbackState.pasteStack, items: [...list] } };
+      },
+    ),
+
+  /** Copies the whole text of the queued clips as one, and takes those clips out of the queue. */
+  copyPasteStackJoined: (separator: string) =>
+    invokeWithFallback<PasteStackStateDto>(
+      "copy_paste_stack_joined",
+      { separator },
+      () => {
+        const joinable = (item: PasteStackItemDto) => !item.is_otp && item.primary_type !== "Image" && item.primary_type !== "File";
+        fallbackState.pasteStack = { ...fallbackState.pasteStack, items: fallbackState.pasteStack.items.filter(item => !joinable(item)) };
+        emitLocalEvent("unisync://paste-stack-changed", fallbackState.pasteStack);
+        return { ...fallbackState.pasteStack };
       },
     ),
 

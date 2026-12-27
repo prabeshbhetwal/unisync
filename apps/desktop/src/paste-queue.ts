@@ -18,26 +18,17 @@ export function queueItemTitle(item: PasteStackItemDto): string {
 }
 
 /**
- * Copies the queued text clips as one text. The clips copied leave the queue. Codes, images and
- * files can't be joined, so they stay in it.
+ * Copies the queued text clips as one text. The program reads each whole clip and takes only the
+ * copied ones out of the queue. Codes, images and files can't be joined, so they stay in it.
  */
 export async function copyQueueAsOneText(
   stack: PasteStackStateDto,
   separator: string,
 ): Promise<{ copied: number; left: number; state: PasteStackStateDto }> {
-  const clips = [];
-  for (const queued of queueInOrder(stack)) {
-    if (queued.is_otp || queued.primary_type === "Image" || queued.primary_type === "File") continue;
-    // The queue may hold a shortened preview, so read the whole clip.
-    const clip = await api.getItem(queued.item_id);
-    if (!clip.otp_info) clips.push(clip);
-  }
-  if (!clips.length) throw new Error("Only text clips can be joined.");
-  await api.copyValue(clips.map(clip => clip.preview_text).join(separator), null);
-  let state = stack;
-  if (clips.length === stack.items.length) state = await api.clearPasteStack();
-  else for (const clip of clips) state = await api.dequeuePasteStack(clip.id);
-  return { copied: clips.length, left: stack.items.length - clips.length, state };
+  const state = await api.copyPasteStackJoined(separator);
+  const queued = new Set(state.items.map(item => `${item.item_id} ${item.enqueued_at_ms}`));
+  const copied = stack.items.filter(item => !queued.has(`${item.item_id} ${item.enqueued_at_ms}`)).length;
+  return { copied, left: state.items.length, state };
 }
 
 export function joinedMessage({ copied, left }: { copied: number; left: number }): string {

@@ -132,7 +132,7 @@ test("a backup that fails to save keeps what was typed", async () => {
   await click("Save backup…");
   expect(calls.some(c => c.command === "export_backup")).toBe(true);
   expect(field("Backup passphrase").value).toBe("correct horse battery");
-  answers.export_backup = null;
+  answers.export_backup = [{ itemId: "x", fileName: "film.mov", reason: "too_large" }];
   await click("Save backup…");
   expect(field("Backup passphrase")).toBeNull();
 });

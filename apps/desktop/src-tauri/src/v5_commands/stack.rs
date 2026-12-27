@@ -10,6 +10,7 @@ use crate::paste_stack::{
 use crate::AppState;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use unisync_protocol::PasteType;
 use uuid::Uuid;
 
 fn notify_stack_changed(app: &AppHandle, state: &Arc<AppState>, dto: &PasteStackStateDto) {
@@ -282,6 +283,11 @@ pub async fn paste_stack_next(
     .await
 }
 
+/// Only text can be joined. Codes keep their own, shorter-lived way to the clipboard.
+fn can_join(primary_type: PasteType, is_code: bool) -> bool {
+    !is_code && !matches!(primary_type, PasteType::Image | PasteType::File)
+}
+
 #[tauri::command]
 pub async fn copy_paste_stack_joined(
     app: AppHandle,
@@ -300,33 +306,35 @@ pub async fn copy_paste_stack_joined(
     if snapshot.mode == PasteStackMode::Lifo {
         snapshot.items.reverse();
     }
-    let mut joined = String::new();
-    for (index, item) in snapshot.items.iter().enumerate() {
+    let mut texts = Vec::new();
+    let mut copied = Vec::new();
+    for item in snapshot.items {
+        if item.is_otp {
+            continue;
+        }
         let id = Uuid::parse_str(&item.item_id).map_err(|err| err.to_string())?;
-        let record = crate::load_stack_candidate(&state.engine, id, item.is_otp)?
+        let record = crate::load_stack_candidate(&state.engine, id, false)?
             .ok_or("An item in the stack is unavailable. Remove it and try again.")?;
-        let fallback_label = record
-            .representations
-            .iter()
-            .find_map(|rep| rep.blob_ref.as_ref().and_then(|blob| blob.file_name.clone()))
-            .unwrap_or_else(|| format!("{:?}", record.primary_type));
+        if !can_join(record.primary_type, record.otp_info.is_some()) {
+            continue;
+        }
         let text = crate::build_plugin_input(&state.engine, record)
             .await?
             .text
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or(fallback_label);
-        if index != 0 {
-            joined.push_str(&separator);
-        }
-        joined.push_str(&text);
+            .ok_or("The text of a queued clip is unavailable. Remove it and try again.")?;
+        texts.push(text);
+        copied.push(item);
+    }
+    if texts.is_empty() {
+        return Err("Only text clips can be joined.".into());
     }
     state.overlays.require_visible_content()?;
-    let record = crate::plain_clipboard_record(state.engine.device_id(), joined);
+    let record = crate::plain_clipboard_record(state.engine.device_id(), texts.join(&separator));
     state.write_to_os_clipboard(record, true).await?;
     let now = now_unix_ms();
     let dto = state.overlays.with_paste_stack(|stack| {
         let current = stack.to_state_dto(now);
-        for item in &snapshot.items {
+        for item in &copied {
             if current.items.iter().any(|queued| {
                 queued.item_id == item.item_id && queued.enqueued_at_ms == item.enqueued_at_ms
             }) {
@@ -412,5 +420,19 @@ pub async fn paste_sequential_via_stack(
         Err(first.message.unwrap_or_else(|| "The first item could not be pasted.".into()))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_text_that_is_not_a_code_can_be_joined() {
+        assert!(can_join(PasteType::Text, false));
+        assert!(can_join(PasteType::Url, false));
+        assert!(!can_join(PasteType::Text, true));
+        assert!(!can_join(PasteType::Image, false));
+        assert!(!can_join(PasteType::File, false));
     }
 }

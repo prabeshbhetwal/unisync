@@ -1392,7 +1392,10 @@ export function useHistory({
     void pendingRemovals.undo();
   }, [pendingRemovals.undo]);
 
+  const copying = useRef(false);
   const copy = useCallback(async (item: PasteItemDto, plain = false, auto = false) => {
+    if (copying.current) return;
+    copying.current = true;
     try {
       const scope = controller.generation;
       const promoted = await api.pasteItem(item.id, plain, auto && nativeClipboard, true);
@@ -1405,6 +1408,8 @@ export function useHistory({
       if (!auto || !nativeClipboard) notify(plain ? "Copied plain text" : "Copied to clipboard");
     } catch (error) {
       notify(auto ? "Couldn't paste clip" : "Couldn't copy clip", String(error));
+    } finally {
+      copying.current = false;
     }
   }, [controller, nativeClipboard, notify, promoteItem, refresh]);
 

@@ -1,5 +1,6 @@
 import { pasteProblem, queuePasteNotice } from "../src/paste-queue";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
 import { act, useRef } from "react";
@@ -13,7 +14,7 @@ import { resolveActiveId } from "../src/history";
 import { useOtpMasking, type OtpMasking } from "../src/otp-mask";
 import { describeOtherDevices } from "../src/presence";
 import { clampPreview } from "../src/preview-text";
-import { formatShortcut, isPrimaryModifier } from "../src/shortcuts";
+import { formatShortcut, isHeldAction, isPrimaryModifier, pressButtonsOnce } from "../src/shortcuts";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
 import { moveClips } from "../src/space-moves";
 import { ToastHost, trimToasts, useToasts, type Notify, type Toast } from "../src/toasts";
@@ -35,6 +36,20 @@ describe("shortcuts", () => {
     expect(isPrimaryModifier({ ctrlKey: true, metaKey: false }, "mac")).toBe(false);
     expect(isPrimaryModifier({ ctrlKey: false, metaKey: true }, "mac")).toBe(true);
     expect(isPrimaryModifier({ ctrlKey: true, metaKey: false }, "windows")).toBe(true);
+  });
+
+  test("holding a key repeats moving and typing, never pasting, copying or deleting", () => {
+    const held = (key: string, editing: boolean, more = {}) =>
+      isHeldAction({ key, repeat: true, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...more }, editing);
+    for (const key of ["ArrowDown", "ArrowUp", "PageDown", "Tab", "a"]) expect(held(key, false)).toBe(false);
+    for (const key of ["Backspace", "Delete", " ", "x"]) expect(held(key, true)).toBe(false);
+    expect(held("Backspace", true, { ctrlKey: true })).toBe(false);
+    for (const key of ["Enter", "Delete", "Backspace"]) expect(held(key, false)).toBe(true);
+    expect(held("Enter", true)).toBe(true);
+    expect(held("1", true, { ctrlKey: true })).toBe(true);
+    expect(held("Backspace", false, { metaKey: true })).toBe(true);
+    expect(held("V", true, { ctrlKey: true, altKey: true, shiftKey: true })).toBe(true);
+    expect(isHeldAction({ key: "Enter", repeat: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }, false)).toBe(false);
   });
 });
 
@@ -213,6 +228,37 @@ describe("in a window", () => {
     await act(async () => masking.toggle("a"));
     expect(masking.isMasked("a")).toBe(false);
     expect(masking.isMasked("b")).toBe(true);
+  });
+
+  test("turning masking on hides a code that was shown before", async () => {
+    ipc.get_otp_config = () => ({ ...DEFAULT_OTP_CONFIG, mask_by_default: false });
+    let masking!: OtpMasking;
+    function Harness() { masking = useOtpMasking(); return null; }
+    await act(async () => root.render(<Harness />));
+    await act(async () => { await Bun.sleep(5); });
+    expect(masking.isMasked("a")).toBe(false);
+    await act(async () => masking.toggle("a"));
+    await act(async () => masking.toggle("a"));
+    expect(masking.isMasked("a")).toBe(false);
+    await act(async () => { await emit("otp-config-changed", { ...DEFAULT_OTP_CONFIG, mask_by_default: true }); });
+    expect(masking.isMasked("a")).toBe(true);
+  });
+
+  test("holding Enter on a button presses it once", () => {
+    const stop = pressButtonsOnce(window);
+    const button = document.body.appendChild(document.createElement("button"));
+    const seen: boolean[] = [];
+    button.addEventListener("keydown", event => { seen.push(event.repeat); });
+    const enter = (repeat: boolean) => {
+      const event = new (window as unknown as { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+      button.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(enter(false)).toBe(false);
+    expect(enter(true)).toBe(true);
+    expect(seen).toEqual([false]);
+    stop();
+    button.remove();
   });
 
   test("Escape closes only the dialog on top, and focus returns to what opened it", async () => {

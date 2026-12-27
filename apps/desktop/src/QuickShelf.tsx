@@ -44,7 +44,7 @@ import { useOverlayMessage } from "./OverlayMessage";
 import { useModifierHeld } from "./useModifierHeld";
 import { describeOtherDevices } from "./presence";
 import { computeDeliveryReceipt, receiptMark } from "./receipts";
-import { detectOs, formatShortcut, isComposing, isFocusedControl, isPrimaryModifier } from "./shortcuts";
+import { detectOs, formatShortcut, isComposing, isFocusedControl, isHeldAction, isPrimaryModifier } from "./shortcuts";
 import { stripTrackingParams } from "./smart-actions";
 import { moveClips } from "./space-moves";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
@@ -931,24 +931,35 @@ function VisibleQuickShelf({
     [workSafe, showToast, onEscalateMain],
   );
 
+  const teamCopyBusyRef = useRef(false);
   const copyTeamInboxItem = useCallback(
-    (item: TeamInboxItemDto, explicitCopyValue?: string) => {
+    (item: TeamInboxItemDto, { copyValue, maySave = false }: { copyValue?: string; maySave?: boolean } = {}) => {
+      if (teamCopyBusyRef.current) return;
       if (item.marked_sensitive && !revealedTeamIds[item.team_item_id]) {
         showToast("Reveal this item before copying it");
         return;
       }
       if (teamTextIsCut(item)) {
-        // The whole text exists only as a clip, so it has to be saved to be copied.
+        // The whole text exists only as a clip, so it has to be saved to be copied. Only the
+        // action that says so may save it.
+        if (!item.promoted_paste_id && !maySave) {
+          showToast("Only the start is shown here. To copy all of it, right-click it and choose Save and copy all.");
+          return;
+        }
+        teamCopyBusyRef.current = true;
         const saved = item.promoted_paste_id
           ? Promise.resolve(item.promoted_paste_id)
           : api.promoteTeamItem(item.team_item_id, spacesEnabled ? (effectiveSpace === "work" ? "work" : "personal") : null);
         void saved.then(id => api.pasteItem(id, false, false)).then(
           () => showToast(item.promoted_paste_id ? "Copied" : "Saved to your clips and copied"),
           failed("Couldn't copy team clip"),
-        ).finally(() => { if (!item.promoted_paste_id) onRefresh?.(); });
+        ).finally(() => {
+          teamCopyBusyRef.current = false;
+          if (!item.promoted_paste_id) onRefresh?.();
+        });
         return;
       }
-      const payload = resolveTeamCopyPayload(item, explicitCopyValue);
+      const payload = resolveTeamCopyPayload(item, copyValue);
       if (!payload) {
         showToast(
           item.primary_type === "Image"
@@ -957,10 +968,11 @@ function VisibleQuickShelf({
         );
         return;
       }
+      teamCopyBusyRef.current = true;
       void api.copyValue(payload.value, null).then(
         () => showToast(`${payload.toastTitle}`),
         failed("Couldn't copy team clip"),
-      );
+      ).finally(() => { teamCopyBusyRef.current = false; });
     },
     [revealedTeamIds, showToast, failed, spacesEnabled, effectiveSpace, onRefresh],
   );
@@ -1413,7 +1425,7 @@ function VisibleQuickShelf({
       const { item } = resolvedTeamMenu;
       switch (entry.id) {
         case "team-copy":
-          copyTeamInboxItem(item, entry.meta?.copyValue);
+          copyTeamInboxItem(item, { copyValue: entry.meta?.copyValue, maySave: true });
           break;
         case "team-save":
           if (!item.promoted_paste_id && (!item.marked_sensitive || resolvedTeamMenu.revealed)) {
@@ -1481,6 +1493,11 @@ function VisibleQuickShelf({
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement;
+
+      if (isHeldAction(e, inInput) || (e.repeat && bareDigitsFastPaste && !query && /^[1-9]$/.test(e.key))) {
+        e.preventDefault();
+        return;
+      }
 
       // Keyboard context-menu invocation (Shift+F10 / ContextMenu) on focused card
       if (isContextMenuKeyboardShortcut(e)) {

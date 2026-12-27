@@ -138,6 +138,14 @@ export function QuickOverlayHost() {
   localOnlyDeleteRef.current = localOnlyDelete;
   spaceScopeRef.current = spaceScope;
 
+  // Counts openings. A result that arrives late must not close or reopen a later one.
+  const sessionRef = useRef(0);
+  const pastingSessionRef = useRef<number | null>(null);
+  const closeOverlay = useCallback(() => {
+    sessionRef.current += 1;
+    return api.hideQuickOverlay();
+  }, []);
+
   const showOverlayNotice = useCallback(
     (message: string, opts?: { detail?: string; tone?: "info" | "error" }) => {
       const tone = opts?.tone ?? "info";
@@ -271,6 +279,7 @@ export function QuickOverlayHost() {
     document.addEventListener("visibilitychange", onVisible);
     const stops = [
       api.onOverlayOpen((payload: OverlayOpenPayload) => {
+        sessionRef.current += 1;
         setMode(payload.mode);
         setSessionNonce((n) => n + 1);
         setPendingDeleteConfirm(null);
@@ -321,23 +330,28 @@ export function QuickOverlayHost() {
 
   const handlePasteItem = useCallback(
     (item: PasteItemDto, opts: { plainTextOnly: boolean; autoPaste: boolean }) => {
+      const session = sessionRef.current;
+      if (pastingSessionRef.current === session) return;
+      pastingSessionRef.current = session;
       const effectiveAutoPaste = opts.autoPaste && targetMeta.canAutoPaste && !targetMeta.isElevated;
       const promise = item.otp_info
         ? effectiveAutoPaste
           ? api.pasteOtpItem(item.id)
           : api.copyOtpItem(item.id)
         : api.pasteItem(item.id, opts.plainTextOnly, effectiveAutoPaste, true);
-      void promise.then(
-        () => api.hideQuickOverlay(),
+      void promise.finally(() => {
+        if (pastingSessionRef.current === session) pastingSessionRef.current = null;
+      }).then(
+        () => { if (sessionRef.current === session) return closeOverlay(); },
         (error) => {
           const problem = pasteProblem(error, effectiveAutoPaste ? "Couldn't paste" : "Couldn't copy");
           showOverlayNotice(problem.title, { detail: problem.detail, tone: problem.copied ? "info" : "error" });
           // Pasting hides this window first, so it comes back to say what went wrong.
-          if (effectiveAutoPaste) return api.openQuickOverlay({ mode, initial_space: spaceScopeRef.current });
+          if (effectiveAutoPaste && sessionRef.current === session) return api.openQuickOverlay({ mode, initial_space: spaceScopeRef.current });
         },
       ).catch(() => {});
     },
-    [mode, showOverlayNotice, targetMeta.canAutoPaste, targetMeta.isElevated],
+    [mode, showOverlayNotice, closeOverlay, targetMeta.canAutoPaste, targetMeta.isElevated],
   );
 
   const handlePinItem = useCallback(
@@ -556,11 +570,11 @@ export function QuickOverlayHost() {
         }
       }
       void api.focusMainItem(trimmedId ?? "").then(
-        () => api.hideQuickOverlay(),
+        () => closeOverlay(),
         (error) => showOverlayNotice("Couldn't open UniSync", { detail: describeError(error).message, tone: "error" }),
       ).catch(() => {});
     },
-    [workSafe, showOverlayNotice],
+    [workSafe, showOverlayNotice, closeOverlay],
   );
 
   const activeUndoBatch =
@@ -632,7 +646,7 @@ export function QuickOverlayHost() {
             onDeleteItems={requestDeleteItems}
             onSwitchToShelf={() => handleSwitchMode("shelf")}
             onEscalateMain={handleEscalateMain}
-            onDismiss={() => void api.hideQuickOverlay()}
+            onDismiss={() => void closeOverlay()}
             onRefresh={() => void refreshWarmCache()}
           />
         </div>
@@ -670,7 +684,7 @@ export function QuickOverlayHost() {
           onDeleteItems={requestDeleteItems}
           onSwitchToStack={() => handleSwitchMode("stack")}
           onEscalateMain={handleEscalateMain}
-          onDismiss={() => void api.hideQuickOverlay()}
+          onDismiss={() => void closeOverlay()}
           onRefresh={() => void refreshWarmCache()}
         />
       )}

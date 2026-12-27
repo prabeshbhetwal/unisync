@@ -293,8 +293,8 @@ export function copyValue(
   notify: Notify,
   label = "Copied to clipboard",
   promote?: { itemId: string; onPromoted?: (item: PasteItemDto) => void; refresh?: () => void },
-) {
-  void api.copyValue(value, promote?.itemId).then(
+): Promise<void> {
+  return api.copyValue(value, promote?.itemId).then(
     promoted => {
       if (promoted) promote?.onPromoted?.(promoted);
       if (promote) promote.refresh?.();

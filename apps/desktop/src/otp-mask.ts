@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import type { OtpConfigDto } from "./types";
 
@@ -41,6 +41,11 @@ export function useOtpMasking(enabled = true): OtpMasking {
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   const maskByDefault = config?.mask_by_default ?? true;
+  // A change of the setting wins over codes shown or hidden before it.
+  useLayoutEffect(() => {
+    window.clearTimeout(timer.current);
+    setOverride(null);
+  }, [maskByDefault]);
   const isMasked = useCallback(
     (itemId: string) => override !== null && override.itemId === itemId ? override.masked : maskByDefault,
     [override, maskByDefault],

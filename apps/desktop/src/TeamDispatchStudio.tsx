@@ -229,6 +229,12 @@ function computeReceiptProgress(receipt: TeamDispatchBatchReceiptDto): {
   };
 }
 
+/** The devices a person gets things on unless others are picked: those online, or else the first. */
+function defaultDeviceIds(member: TeamCircleDto["members"][number]): string[] {
+  const online = member.devices.filter(d => d.online);
+  return (online.length ? online : member.devices.slice(0, 1)).map(d => d.device_id);
+}
+
 type PendingSend = {
   review: ReviewedSend;
   retryId?: string;
@@ -238,7 +244,7 @@ type PendingSend = {
 export function TeamDispatchStudio(props: TeamDispatchStudioProps) {
   // Keep a minimized delivery alive. A normal close discards all private draft
   // state. Polling may produce fresh arrays with exactly the same selection.
-  const key = JSON.stringify([props.activeCircleId, [...new Set(props.stagedItemIds)].sort()]);
+  const key = JSON.stringify([props.activeCircleId, [...new Set(props.stagedItemIds)].sort(), props.initialRecipientId ?? null]);
   const [minimizedKey, setMinimizedKey] = useState<string | null>(null);
   const clearBar = useEffectEvent(() => props.onMinimizeToBar?.(null));
   useLayoutEffect(() => {
@@ -271,6 +277,7 @@ function Sender({
   open,
   onClose,
   stagedItemIds,
+  initialRecipientId,
   items,
   circles,
   activeCircle,
@@ -282,6 +289,8 @@ function Sender({
   const [circleMenuOpen, setCircleMenuOpen] = useState(false);
   const membership = membershipKey(activeCircle);
   const recipients = useMemo(() => activeCircle ? teammates(activeCircle) : [], [activeCircle]);
+
+  const initialRecipient = recipients.find(member => member.user_id === initialRecipientId);
 
   // Staged item list (initialized from stagedItemIds; user can remove offline items or add files)
   const [localStagedIds, setLocalStagedIds] = useState(() => [...new Set(stagedItemIds)]);
@@ -304,9 +313,11 @@ function Sender({
   const [poolSearch, setPoolSearch] = useState("");
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [lastCheckedAnchor, setLastCheckedAnchor] = useState<string | null>(null);
-  const [routes, setRoutes] = useState<Record<string, string[]>>({}); // itemId -> userId[]
+  const [routes, setRoutes] = useState<Record<string, string[]>>(() => // itemId -> userId[]
+    initialRecipient ? Object.fromEntries(localStagedIds.map(id => [id, [initialRecipient.user_id]])) : {});
   const [deviceOnlyRoutes, setDeviceOnlyRoutes] = useState<Record<string, Record<string, string>>>({}); // itemId -> { userId: deviceId }
-  const [selectedDevicesByUser, setSelectedDevicesByUser] = useState<Record<string, string[]>>({});
+  const [selectedDevicesByUser, setSelectedDevicesByUser] = useState<Record<string, string[]>>(() =>
+    initialRecipient ? { [initialRecipient.user_id]: defaultDeviceIds(initialRecipient) } : {});
   const [notesByUser, setNotesByUser] = useState<Record<string, string>>({});
   const [peekUserId, setPeekUserId] = useState<string | null>(null);
   const [openOverlapItemId, setOpenOverlapItemId] = useState<string | null>(null);
@@ -581,9 +592,7 @@ function Sender({
     if (!member) return;
     setSelectedDevicesByUser(prev => {
       if (prev[userId]?.length) return prev;
-      const online = member.devices.filter(d => d.online);
-      const defaults = online.length ? online : member.devices.slice(0, 1);
-      return { ...prev, [userId]: defaults.map(d => d.device_id) };
+      return { ...prev, [userId]: defaultDeviceIds(member) };
     });
   }, [recipients]);
 

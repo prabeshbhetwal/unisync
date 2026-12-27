@@ -28,7 +28,7 @@ import { resolveClipSpace } from "./history";
 import { useOtpMasking } from "./otp-mask";
 import { useOverlayMessage } from "./OverlayMessage";
 import { copyQueueAsOneText, joinedMessage, queueOrderLabel, queuePasteNotice } from "./paste-queue";
-import { detectOs, formatShortcut, isComposing, isFocusedControl, isPrimaryModifier } from "./shortcuts";
+import { detectOs, formatShortcut, isComposing, isFocusedControl, isHeldAction, isPrimaryModifier } from "./shortcuts";
 import { useModifierHeld } from "./useModifierHeld";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
 import {
@@ -460,21 +460,27 @@ function VisibleCopiedStack({
     void api.setPasteStackMode(nextMode).then(onPasteStackChange, failed("Couldn't reverse the queue"));
   }, [pasteStack.mode, onPasteStackChange, failed]);
 
+  // One press pastes or joins once, however often it is pressed while that runs.
+  const queueBusyRef = useRef(false);
   const popNext = useCallback(() => {
+    if (queueBusyRef.current) return;
+    queueBusyRef.current = true;
     void api.pasteStackNext(false).then((result) => {
       onPasteStackChange(result.state);
       const notice = queuePasteNotice(result);
       if (notice) showToast(notice.title, { detail: notice.detail });
-    }, failed("Couldn't paste the next clip"));
+    }, failed("Couldn't paste the next clip")).finally(() => { queueBusyRef.current = false; });
   }, [onPasteStackChange, showToast, failed]);
 
   const copyJoined = useCallback(
     (separator: string) => {
       setJoinMenuOpen(false);
+      if (queueBusyRef.current) return;
+      queueBusyRef.current = true;
       void copyQueueAsOneText(pasteStack, separator).then((result) => {
         onPasteStackChange(result.state);
         showToast(joinedMessage(result));
-      }, failed("Couldn't join the queued clips"));
+      }, failed("Couldn't join the queued clips")).finally(() => { queueBusyRef.current = false; });
     },
     [pasteStack, onPasteStackChange, showToast, failed],
   );
@@ -923,6 +929,11 @@ function VisibleCopiedStack({
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement;
+
+      if (isHeldAction(e, inInput) || (e.repeat && bareDigitsFastPaste && !query && /^[1-9]$/.test(e.key))) {
+        e.preventDefault();
+        return;
+      }
 
       // Keyboard context-menu invocation (Shift+F10 / ContextMenu) on focused row
       if (isContextMenuKeyboardShortcut(e)) {

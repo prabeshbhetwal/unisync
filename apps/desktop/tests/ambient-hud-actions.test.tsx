@@ -166,7 +166,7 @@ test("standalone OTP window pages, reveals, copies, pastes and consumes the sele
   expect(calls).toContainEqual({ command: "consume_otp", args: { itemId: "second", burn: true } });
   await clickText("Not a code");
   expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
-  expect(calls.some(call => call.command === "hide_otp_pill")).toBe(true);
+  expect(calls.filter(call => call.command === "hide_otp_pill")).toEqual([{ command: "hide_otp_pill", args: { itemId: "otp" } }]);
 });
 
 for (const satellite of ["stack", "offer"] as const) {
@@ -253,7 +253,7 @@ test("a refresh started before OTP dismissal cannot restore stale codes", async 
   expect(document.querySelector(".fifo-hud")).not.toBeNull();
 });
 
-test("closing OTP during stackJustDone hides the HUD window once the toast expires", async () => {
+test("closing a code while the queue notice shows closes that code only", async () => {
   const calls: { command: string; args: unknown }[] = [];
   const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
   const activeStack = {
@@ -308,9 +308,9 @@ test("closing OTP during stackJustDone hides the HUD window once the toast expir
   expect(calls).toContainEqual({ command: "hide_otp_pill", args: { itemId: "otp" } });
   expect(document.querySelector(".fifo-hud")).not.toBeNull();
 
-  // Once the 1.2s stackJustDone toast expires with zero satellites remaining, hide_otp_pill runs immediately.
+  // An empty strip is hidden by the program. A call without a code would also dismiss one that just arrived.
   await act(async () => { doneCallbacks[0]!(); });
-  expect(calls.map((c) => c.command)).toContain("hide_otp_pill");
+  expect(calls.filter((c) => c.command === "hide_otp_pill")).toEqual([{ command: "hide_otp_pill", args: { itemId: "otp" } }]);
   expect(document.querySelector(".fifo-hud")).toBeNull();
   expect(document.querySelector(".otp-pill-hud")).toBeNull();
 });
@@ -506,23 +506,32 @@ test("joining the queue copies whole text clips and leaves codes and files queue
   const queued = (item_id: string, more: object) => ({ item_id, preview_text: "short", primary_type: "Text", origin_device_name: "Mac", is_otp: false, enqueued_at_ms: 1, ...more });
   const items = [queued("a", {}), queued("code", { is_otp: true, preview_text: "482913" }), queued("b", {}), queued("file", { primary_type: "File" })];
   const stack = { ...quietStack, armed: true, items } as PasteStackStateDto;
-  const calls = await openHud({ get_paste_stack_state: stack, get_item: null, dequeue_paste_stack: { ...stack, items: [items[1], items[3]] } }, {});
+  const added = queued("new", { enqueued_at_ms: 2 });
+  const calls = await openHud({ get_paste_stack_state: stack, copy_paste_stack_joined: { ...stack, items: [items[1], items[3], added] } }, {});
   const { copyQueueAsOneText } = await import("../src/paste-queue");
-  mockIPC((command, args) => {
-    calls.push({ command, args });
-    const { itemId } = args as { itemId?: string };
-    if (command === "get_item") return { id: itemId, primary_type: "Text", preview_text: `whole ${itemId}` };
-    if (command === "dequeue_paste_stack") return { ...stack, items: [items[1], items[3]] };
-    return null;
-  });
   const result = await copyQueueAsOneText(stack, "\n");
-  expect(calls.find(call => call.command === "copy_value")?.args).toEqual({ value: "whole a\nwhole b", promoteItemId: null });
-  expect(calls.filter(call => call.command === "dequeue_paste_stack")).toHaveLength(2);
-  expect(calls.some(call => call.command === "clear_paste_stack")).toBe(false);
-  expect(result).toMatchObject({ copied: 2, left: 2 });
+  // The program reads the whole clips and removes only those. A clip added meanwhile stays.
+  expect(calls.find(call => call.command === "copy_paste_stack_joined")?.args).toEqual({ separator: "\n" });
+  expect(calls.some(call => ["copy_value", "clear_paste_stack", "dequeue_paste_stack"].includes(call.command))).toBe(false);
+  expect(result).toMatchObject({ copied: 2, left: 3 });
+  expect(result.state.items.map(item => item.item_id)).toEqual(["code", "file", "new"]);
   await render(<PasteStackHudPill stack={{ ...stack, items: [items[1]] } as PasteStackStateDto} onPasteNext={mock()} onToggleMode={mock()} onUndo={mock()} onDisarm={mock()} />);
   expect(document.body.textContent).toContain("Verification code");
   expect(document.body.textContent).not.toContain("482913");
+});
+
+test("pressing Paste next again while it runs does not paste the clip after it", async () => {
+  const items = ["a", "b"].map(item_id => ({ item_id, preview_text: item_id, primary_type: "Text", enqueued_at_ms: 1 }));
+  const stack = { ...quietStack, armed: true, items } as unknown as PasteStackStateDto;
+  let finish!: (value: unknown) => void;
+  const calls = await openHud({ get_paste_stack_state: stack, paste_stack_next: new Promise(resolve => { finish = resolve; }) }, {});
+  const next = () => [...document.querySelectorAll("button")].find(b => b.textContent?.includes("Paste next"))!;
+  await act(async () => { next().click(); next().click(); });
+  await act(async () => next().click());
+  expect(calls.filter(call => call.command === "paste_stack_next")).toHaveLength(1);
+  await act(async () => finish({ popped: items[0], state: { ...stack, items: [items[1]] }, outcome: "pasted" }));
+  await act(async () => next().click());
+  expect(calls.filter(call => call.command === "paste_stack_next")).toHaveLength(2);
 });
 
 test("a queue paste that was refused says the clip was copied and keeps the queue", async () => {

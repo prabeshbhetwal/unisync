@@ -68,6 +68,37 @@ export function isFocusedControl(target: EventTarget | null): boolean {
     Boolean(target.closest('button, a[href], summary, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"], [role="switch"]'));
 }
 
+/** Shortcuts a text box repeats by itself: deleting, pasting, undoing and the like. */
+const TEXT_REPEATS = ["backspace", "delete", "a", "c", "v", "x", "y", "z"];
+
+/**
+ * True when a key held down would run an action again. Moving, typing and editing text may repeat.
+ * Pasting, copying, deleting and switching happen once for each press.
+ */
+export function isHeldAction(
+  event: Pick<KeyboardEvent, "repeat" | "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
+  editing: boolean,
+): boolean {
+  if (!event.repeat || /^(Arrow|Page|Home|End|Tab)/.test(event.key)) return false;
+  const key = event.key.toLowerCase();
+  if (key === "enter") return true;
+  if (event.ctrlKey || event.metaKey) {
+    return !editing || event.altKey || (event.shiftKey && key === "v") || !TEXT_REPEATS.includes(key);
+  }
+  return !editing && ["backspace", "delete", " "].includes(key);
+}
+
+/** Holding Enter on a button presses it once, not again and again. Returns a function that stops this. */
+export function pressButtonsOnce(target: Window): () => void {
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Enter" || !event.repeat || !isFocusedControl(event.target) || isTextField(event.target)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  target.addEventListener("keydown", onKeyDown, true);
+  return () => target.removeEventListener("keydown", onKeyDown, true);
+}
+
 /** Everyday shortcuts that a system-wide binding would take away from every other app. */
 const EVERYDAY_KEYS = "ACFNOPQRSTVWXYZ";
 const MODIFIER_KEYS = ["Control", "Shift", "Alt", "Meta", "AltGraph", "OS"];

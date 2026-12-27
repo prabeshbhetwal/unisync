@@ -160,6 +160,7 @@ commands.allow = [
     "consume_otp",
     "copy_image_bytes",
     "copy_otp_item",
+    "copy_paste_stack_joined",
     "copy_value",
     "dequeue_paste_stack",
     "delete_item",
