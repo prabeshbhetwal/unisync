@@ -28,7 +28,7 @@
     "default_popup": "popup.html"
   },
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["psl.js", "background.js"],
     "service_worker": "background.js"
   },
   "content_scripts": [

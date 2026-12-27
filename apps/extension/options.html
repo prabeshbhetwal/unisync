@@ -88,7 +88,7 @@
       <div class="options-hero">
         <h1>Extension settings</h1>
         <p class="hint">
-          End-to-end encrypted Aether v5.1 clipboard companion · Personal &amp; Work Spaces
+          Clipboard history kept encrypted in this browser, with Personal and Work Spaces
         </p>
       </div>
       <section>
@@ -215,6 +215,24 @@
         </div>
         <p id="bridge" role="status">Checking UniSync Desktop…</p>
         <button id="test" type="button">Check again</button>
+        <h3>Connect UniSync Desktop</h3>
+        <ol class="connect-steps">
+          <li id="connect-id-step">
+            Copy this extension's ID:
+            <code id="extension-id"></code>
+            <button id="copy-extension-id" type="button">Copy ID</button>
+          </li>
+          <li>
+            On this computer, open UniSync Desktop settings and find <b>Browser Extension Native
+            Messaging</b>. Paste the ID if asked, then press <b>Register Host</b>.
+          </li>
+          <li>
+            The browser also needs the <code>unisync</code> command-line tool from the same release,
+            next to the desktop app or on your PATH. Installers do not include it yet.
+          </li>
+          <li>Keep UniSync Desktop running, then press <b>Check again</b>.</li>
+        </ol>
+        <p id="connect-status" class="hint" role="status" aria-live="polite"></p>
       </section>
       <section>
         <div class="section-title-row">
@@ -231,7 +249,7 @@
       </section>
       <section>
         <h2>About</h2>
-        <p>UniSync is free and open source (GPL-3.0). End-to-end encrypted with keys only your devices hold.</p>
+        <p>UniSync is free and open source (GPL-3.0). History here is encrypted in this browser profile; syncing between devices is done by UniSync Desktop.</p>
       </section>
     </main>
     <script src="options.js" type="module"></script>

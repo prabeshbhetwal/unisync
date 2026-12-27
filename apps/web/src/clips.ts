@@ -1595,8 +1595,8 @@ export function deriveReceiptState(
       shortLabel: itemBytes > 0 ? `Lazy · ${bytes(itemBytes)}` : "Metadata only",
       detail:
         itemBytes > 0
-          ? `Metadata synced · ${bytes(itemBytes)} exceeds auto-sync limit`
-          : "Metadata synced · Payload held on origin device until downloaded",
+          ? `Metadata received · ${bytes(itemBytes)} exceeds auto-sync limit`
+          : "Metadata received · Payload held on origin device until downloaded",
       devices: [
         { name: originName, status: "Origin · Cached", state: "all" },
         { name: localName, status: "Lazy (> limit)", state: "limit" },
@@ -1634,7 +1634,7 @@ export function deriveReceiptState(
           : `${ackedIds.length} online`,
       detail:
         pendingCount > 0
-          ? `Delivered to ${ackedIds.length} online ${ackedIds.length === 1 ? "peer" : "peers"} · ${pendingCount} sleeping queued`
+          ? `Delivered to ${ackedIds.length} online ${ackedIds.length === 1 ? "peer" : "peers"} · ${pendingCount} not yet confirmed`
           : `Delivered to ${ackedIds.length} online ${ackedIds.length === 1 ? "peer" : "peers"}`,
       devices: [
         { name: localName, status: "Cached · local", state: "all" },
@@ -1646,8 +1646,8 @@ export function deriveReceiptState(
         ...(pendingCount > 0
           ? [
               {
-                name: pendingCount === 1 ? "1 sleeping peer" : `${pendingCount} sleeping peers`,
-                status: "Sleeping · Queued",
+                name: pendingCount === 1 ? "1 other device" : `${pendingCount} other devices`,
+                status: "Not yet confirmed",
                 state: "local" as ReceiptState,
               },
             ]
@@ -1656,67 +1656,47 @@ export function deriveReceiptState(
     };
   }
 
-  const fromCircle =
-    Boolean(item.syncedViaRelay) ||
-    Boolean(item.fromDesktop) ||
-    Boolean(item.source && item.source.startsWith("Circle"));
-
-  if (fromCircle && (context.desktopActive || context.relayConnected || item.syncedViaRelay || item.fromDesktop)) {
-    const allOnline =
-      context.circleSize && context.onlinePeers !== undefined
-        ? context.onlinePeers >= context.circleSize
-        : Boolean(item.syncedViaRelay || item.fromDesktop);
-    if (allOnline) {
-      const via = item.fromDesktop
-        ? "UniSync Desktop"
-        : context.relayConnected
-          ? "Encrypted Relay"
-          : "Circle";
-      return {
-        state: "all",
-        label: "Synced across Circle",
-        shortLabel: "Circle synced",
-        detail: `End-to-end encrypted · Confirmed via ${via}`,
-        devices: [
-          { name: localName, status: "Cached · E2EE", state: "all" },
-          { name: via, status: "Confirmed · acked", state: "all" },
-        ],
-      };
-    }
+  // Each receipt states only what this program has seen happen. A relay upload
+  // is not delivery: no UniSync app reads what a browser uploads yet.
+  const here = (state: ReceiptState, status: string) => ({ name: localName, status, state });
+  if (item.fromDesktop) {
     return {
       state: "online",
-      label: "Synced with online peers",
-      shortLabel: "Online peers",
-      detail: "Delivered to online peers · Sleeping Circle devices queued",
-      devices: [
-        { name: localName, status: "Cached · E2EE", state: "all" },
-        { name: "Circle relay", status: "Encrypted · queued", state: "online" },
-      ],
+      label: "Held by UniSync Desktop",
+      shortLabel: "On desktop",
+      detail: "Read from UniSync Desktop on this computer",
+      devices: [{ name: "UniSync Desktop", status: "Has this clip", state: "online" }],
     };
   }
-
-  if (context.relayConnected || context.desktopActive) {
-    const channel = context.desktopActive ? "UniSync Desktop" : "Relay mailbox";
+  if (item.syncedViaRelay) {
+    const received = Boolean(item.source?.startsWith("Circle"));
     return {
-      state: "online",
-      label: context.desktopActive ? "Desktop bridge active" : "Relay connected",
-      shortLabel: context.desktopActive ? "Desktop linked" : "Relay ready",
-      detail: context.desktopActive
-        ? "Local encrypted vault · Desktop host active for Circle sync"
-        : "Saved locally · Ready to send over encrypted relay",
-      devices: [
-        { name: localName, status: "Cached · E2EE", state: "all" },
-        { name: channel, status: "Connected · ready", state: "online" },
-      ],
+      state: received ? "online" : "local",
+      label: received ? "Received from the relay" : "Uploaded to the relay",
+      shortLabel: received ? "From relay" : "On relay",
+      detail: received
+        ? "Read from your relay mailbox"
+        : "Browsers using the same key can read it. UniSync apps cannot yet.",
+      devices: [here("local", "Saved here")],
     };
   }
-
+  if (context.desktopActive) {
+    return {
+      state: "local",
+      label: "Saved in this browser",
+      shortLabel: "In browser",
+      detail: "Kept in this browser. UniSync Desktop is running.",
+      devices: [here("local", "Saved here")],
+    };
+  }
   return {
     state: "local",
-    label: "Saved locally on this device",
+    label: "Saved in this browser",
     shortLabel: "Local only",
-    detail: "Encrypted locally in this browser · Connect relay or desktop to sync",
-    devices: [{ name: localName, status: "Origin · Encrypted", state: "local" }],
+    detail: context.relayConnected
+      ? "Kept in this browser. Not uploaded to the relay."
+      : "Kept in this browser only",
+    devices: [here("local", "Saved here")],
   };
 }
 

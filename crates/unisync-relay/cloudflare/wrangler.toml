@@ -14,10 +14,22 @@ bindings = [
 tag = "v1"
 new_sqlite_classes = ["MailboxDurableObject"]
 
-# Optional Bearer token secret:
+# Requests per client address per minute (needs Wrangler 4.36 or later).
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+[ratelimits.simple]
+limit = 600
+period = 60
+
+# Required: the access token clients send. Until it is set every request is refused.
 #   wrangler secret put RELAY_TOKEN
 #
-# Optional comma-separated CORS origins for browser Web Companion (apps/web):
+# To run a relay anyone can use instead, set this under [vars]:
+# ALLOW_OPEN_RELAY = "true"
+#
+# Comma-separated CORS origins for the Web Companion (apps/web). Unset allows
+# only http://localhost, 127.0.0.1 and [::1]; set it if you host the app elsewhere.
 # [vars]
 # ALLOWED_ORIGINS = "https://app.unisync.org,http://localhost:5173"
 #
