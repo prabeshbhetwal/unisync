@@ -1922,6 +1922,7 @@ impl Storage {
                          WHERE is_otp = 1 AND otp_normalized_code = ?1
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?4
+                           AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
                            AND updated_phys_ms >= ?3
                          ORDER BY updated_phys_ms DESC, updated_logical DESC
@@ -1931,6 +1932,7 @@ impl Storage {
                             ref_now_ms as i64,
                             cutoff_ms,
                             target_space_i,
+                            replication::scope_value(scope),
                         ],
                         |r| r.get(0),
                     )

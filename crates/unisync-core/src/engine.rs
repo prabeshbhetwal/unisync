@@ -6991,6 +6991,86 @@ mod private_save_tests {
             .is_none());
         engine.shutdown();
     }
+
+    #[tokio::test]
+    async fn a_shared_save_after_a_private_one_is_offered_to_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let probe = ClipboardProbe::default();
+        let private = engine
+            .capture_private_text("482910".into(), &probe)
+            .await
+            .unwrap()
+            .expect("saved");
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &probe)
+            .await
+            .unwrap()
+            .expect("captured");
+        assert_ne!(shared.id, private.id);
+
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        let offered: Vec<Uuid> = engine
+            .storage
+            .pending_replicas(
+                circle,
+                DeviceId([9; 16]),
+                PlatformKind::Linux,
+                &crate::storage::ReplicaAudience::all(),
+                "",
+                32,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(_, state)| state.base.id)
+            .collect();
+        assert_eq!(offered, vec![shared.id]);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_local_only_capture_leaves_a_shared_code_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(config(dir.path(), "Code"))
+            .await
+            .unwrap();
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+        let (circle, _) = engine.circle_id_and_epoch().unwrap();
+        let stored = || {
+            let record = engine.storage.get_item(shared.id).unwrap().unwrap();
+            let revision = engine
+                .storage
+                .replica_for_delivery(circle, shared.id)
+                .unwrap()
+                .expect("shared revision");
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&(record, revision), &mut bytes).unwrap();
+            bytes
+        };
+        let before = stored();
+
+        // A remote desktop's clipboard is captured automatically and kept on this device.
+        let remote_desktop = ClipboardProbe {
+            advertised_formats: vec!["dyn.com.rustdesk.owner".into()],
+            source_app_name: Some("Remote Desktop".into()),
+            ..Default::default()
+        };
+        let local = engine
+            .capture_local_text("482910".into(), None, None, &remote_desktop)
+            .await
+            .unwrap()
+            .expect("captured");
+
+        assert_ne!(local.id, shared.id);
+        assert!(stored() == before, "the shared item changed");
+        engine.shutdown();
+    }
 }
 
 #[cfg(test)]

@@ -956,13 +956,16 @@ fn paste_text(data: &serde_json::Value) -> Result<&str, String> {
             "this item is not text; save it with `unisync pull {id} <path>`"
         ));
     }
-    let partial = |format: &str| {
-        data.get("truncated_formats")
-            .and_then(|v| v.as_array())
-            .is_some_and(|formats| formats.iter().any(|v| v == format))
+    let cut_off = match data.get("truncated_formats").and_then(|v| v.as_array()) {
+        // The plain text is what gets printed; HTML only stands in when there is none.
+        Some(formats) => {
+            let partial = |format: &str| formats.iter().any(|v| v == format);
+            partial("text") || (text.is_none() && partial("html"))
+        }
+        // A running app that does not list the formats only says that something is cut off.
+        None => data.get("truncated").and_then(|v| v.as_bool()) == Some(true),
     };
-    // The plain text is what gets printed; HTML only stands in when there is none.
-    if partial("text") || (text.is_none() && partial("html")) {
+    if cut_off {
         return Err(format!(
             "the full text is not available here; save it with `unisync pull {id} <path>`"
         ));
@@ -2032,6 +2035,8 @@ mod tests {
         let partial =
             serde_json::json!({ "type": "Text", "text": "start", "truncated_formats": ["text"] });
         assert!(paste_text(&partial).is_err());
+        let unlisted = serde_json::json!({ "type": "Text", "text": "start", "truncated": true });
+        assert!(paste_text(&unlisted).is_err());
         let markup = serde_json::json!({ "type": "Html", "html": "<p>", "truncated_formats": ["html"] });
         assert!(paste_text(&markup).is_err());
         let plain_complete = serde_json::json!({
