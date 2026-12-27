@@ -46,6 +46,8 @@ beforeEach(async () => {
     if (command === rejected) throw new Error("offline");
     if (command === "create_team_circle" || command === "join_team_circle_code") return circle;
     if (command === "respond_team_nearby_join") return "circle";
+    if (command === "promote_team_item") return "saved-clip";
+    if (command === "get_item") return { id: "saved-clip", preview_text: "the whole message" };
     if (command === "validate_otp_regex") {
       if ((args as { pattern: string }).pattern === "[") throw new Error("invalid pattern");
       return null;
@@ -301,6 +303,21 @@ test("IMAP test and enable send the current connection settings and clear the pa
   expect(document.body.textContent).toContain("Stop watching");
 });
 
+test("an incoming share names what is offered and stays accepted when the list cannot refresh", async () => {
+  const items = [
+    { file_name: "plan.pdf", preview_text: "File item" }, { preview_text: "secret words", marked_sensitive: true },
+    { preview_text: "third" }, { preview_text: "fourth" },
+  ];
+  const share = { ...offer, has_sensitive_items: false, items } as unknown as TeamArrivalOfferDto;
+  await mount(<IncomingShare offer={share} refresh={async () => { throw new Error("offline"); }} />);
+  expect(document.body.textContent).toContain("plan.pdf, Private item and 2 more");
+  expect(document.body.textContent).not.toContain("secret words");
+  await click("Accept into inbox");
+  expect(calls.filter(c => c.command === "respond_team_offer")).toHaveLength(1);
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  expect(button("Accept into inbox").disabled).toBe(true);
+});
+
 test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {
   const inboxItem = { team_item_id: "item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
   const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [inboxItem] } as TeamInboxBundleDto;
@@ -310,13 +327,50 @@ test("Team Inbox hides private previews until reveal and dispatches copy, save a
   expect(button("Save All").disabled).toBe(true);
   await click("Reveal item");
   expect(document.body.textContent).toContain("private text");
-  await click("Copy Preview");
+  await click("Copy");
   expect(calls).toContainEqual({ command: "copy_value", args: { value: "private text", promoteItemId: null } });
   await click("Save to My Clips");
   expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "item", targetSpace: "work" } });
   await click("Dismiss");
+  expect(document.body.textContent).not.toContain("private text");
+  expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
+  // Leaving the inbox finishes the dismissal.
+  await act(async () => root.render(null));
   expect(calls).toContainEqual({ command: "dismiss_team_inbox_item", args: { teamItemId: "item" } });
   expect(refresh).toHaveBeenCalledTimes(2); expect(history).toHaveBeenCalledTimes(1);
+});
+
+const teamItem = { team_item_id: "item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), expires_at_ms: null as number | null, primary_type: "Text", preview_text: "Lunch at one", total_size_bytes: 12, marked_sensitive: false, promoted_paste_id: null as string | null };
+const teamBundle = (...items: object[]) => ({ dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items }) as TeamInboxBundleDto;
+
+test("dismissing a Team Inbox item can be undone and is then never sent", async () => {
+  const notify = mock((_title: string, _detail?: string, _options?: { onAction?: () => void }) => {});
+  await mount(<TeamInbox bundles={[teamBundle(teamItem)]} spacesEnabled={false} defaultPromoteSpace="personal" onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify} />);
+  await click("Dismiss");
+  expect(document.body.textContent).not.toContain("Lunch at one");
+  await act(async () => notify.mock.calls[0][2]!.onAction!());
+  expect(document.body.textContent).toContain("Lunch at one");
+  await act(async () => root.render(null));
+  expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
+});
+
+test("Team Inbox says when text is cut short and copies all of it from the saved clip", async () => {
+  const cut = { ...teamItem, preview_text: "a".repeat(160), total_size_bytes: 500, expires_at_ms: Date.now() + 3 * 3_600_000 + 5_000 };
+  const notify = mock();
+  const inbox = (item: object) => <TeamInbox bundles={[teamBundle(item)]} spacesEnabled={false} defaultPromoteSpace="personal" onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify} />;
+  await mount(inbox(cut));
+  expect(document.body.textContent).toContain("This is only the beginning");
+  expect(document.body.textContent).toContain("Expires in 3 h");
+  await click("Save and copy all");
+  const used = calls.filter(c => ["promote_team_item", "paste_item", "copy_value"].includes(c.command));
+  expect(used).toEqual([
+    { command: "promote_team_item", args: { teamItemId: "item", targetSpace: null } },
+    { command: "paste_item", args: { itemId: "saved-clip", plainTextOnly: false, autoPaste: false, promote: true } },
+  ]);
+  expect(notify).toHaveBeenCalledWith("Saved to My Clips and copied", "From Alex");
+  await act(async () => root.render(inbox({ ...cut, promoted_paste_id: "saved-clip" })));
+  expect(document.body.textContent).toContain("the whole message");
+  expect(document.body.textContent).not.toContain("only the beginning");
 });
 
 test("Team Inbox Save All promotes each item into Personal and preserves history on native failure", async () => {
@@ -327,7 +381,7 @@ test("Team Inbox Save All promotes each item into Personal and preserves history
   rejected = "promote_team_item";
   await click("Save All");
   expect(history).not.toHaveBeenCalled();
-  expect(notify).toHaveBeenCalledWith("Couldn't save bundle", expect.any(String));
+  expect(notify).toHaveBeenCalledWith("Couldn't save these items", expect.any(String));
   rejected = null;
   await click("Save All");
   const promotions = calls.filter(c => c.command === "promote_team_item").slice(-2);

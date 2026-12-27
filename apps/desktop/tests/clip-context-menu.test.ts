@@ -1040,33 +1040,24 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     expect(unnamedFileEntries.some(e => e.id === "team-copy")).toBe(false);
     expect(unnamedFileEntries.map(e => e.id)).toEqual(["team-save", "team-dismiss"]);
 
-    // 4. Truncated 160-char Text item: labels "Copy preview" with preview_text payload
-    const truncatedText = "A".repeat(160);
-    const teamLongText = makeTeamItem({
-      primary_type: "Text",
-      preview_text: truncatedText,
-      total_size_bytes: 4096,
-    });
-    const textEntries = buildTeamInboxContextMenuSections(teamLongText, { revealed: true }).flatMap(
-      s => s.entries,
-    );
-    const textCopy = textEntries.find(e => e.id === "team-copy");
-    expect(textCopy?.label).toBe("Copy preview");
-    expect(textCopy?.meta?.copyValue).toBe(truncatedText);
+    // 4. Text cut at 160 characters: never offered as if it were the whole clip
+    const cutText = makeTeamItem({ primary_type: "Text", preview_text: "A".repeat(160), total_size_bytes: 4096 });
+    const copyOf = (item: ReturnType<typeof makeTeamItem>) =>
+      buildTeamInboxContextMenuSections(item, { revealed: true }).flatMap(s => s.entries).find(e => e.id === "team-copy");
+    expect(copyOf(cutText)?.label).toBe("Save and copy all");
+    expect(copyOf(cutText)?.meta?.copyValue).toBeUndefined();
+    expect(copyOf({ ...cutText, promoted_paste_id: "saved" })?.label).toBe("Copy");
 
-    // 5. Truncated 160-char URL item: labels "Copy link preview" (never misrepresenting as full URL)
-    const truncatedUrl = `https://unisync.dev/releases/${"segment-".repeat(20)}`.slice(0, 160);
-    const teamLongUrl = makeTeamItem({
+    // 5. The same for a link; a whole one copies as it is
+    const cutUrl = makeTeamItem({
       primary_type: "Url",
-      preview_text: truncatedUrl,
+      preview_text: `https://unisync.dev/releases/${"segment-".repeat(20)}`.slice(0, 160),
       total_size_bytes: 280,
     });
-    const urlEntries = buildTeamInboxContextMenuSections(teamLongUrl, { revealed: true }).flatMap(
-      s => s.entries,
-    );
-    const urlCopy = urlEntries.find(e => e.id === "team-copy");
-    expect(urlCopy?.label).toBe("Copy link preview");
-    expect(urlCopy?.meta?.copyValue).toBe(truncatedUrl);
+    expect(copyOf(cutUrl)?.label).toBe("Save and copy all");
+    expect(copyOf(cutUrl)?.meta?.copyValue).toBeUndefined();
+    const wholeUrl = makeTeamItem({ primary_type: "Url", preview_text: "https://unisync.dev", total_size_bytes: 19 });
+    expect(copyOf(wholeUrl)).toMatchObject({ label: "Copy link", meta: { copyValue: "https://unisync.dev" } });
 
     // 6. Empty/whitespace preview_text on Text/Url omits `team-copy`
     const emptyText = makeTeamItem({ primary_type: "Text", preview_text: "   \n  " });
@@ -2030,31 +2021,14 @@ describe("Shared Pending Removal Safeguard, Privacy Redaction, Team Copy & Focus
     });
     expect(resolveTeamCopyPayload(emptyFile)).toBeNull();
 
-    const truncatedText = "T".repeat(160);
-    const textItem = makeTeamItem({
-      primary_type: "Text",
-      preview_text: truncatedText,
-    });
-    const textCopyEntry = buildTeamInboxContextMenuSections(textItem, { revealed: true })
-      .flatMap(s => s.entries)
-      .find(e => e.id === "team-copy");
-    expect(resolveTeamCopyPayload(textItem, textCopyEntry?.meta?.copyValue)).toEqual({
-      value: truncatedText,
-      toastTitle: "Copied preview",
-    });
+    const whole = makeTeamItem({ primary_type: "Text", preview_text: "Meet at noon", total_size_bytes: 12 });
+    expect(resolveTeamCopyPayload(whole)).toEqual({ value: "Meet at noon", toastTitle: "Copied" });
+    expect(resolveTeamCopyPayload({ ...whole, primary_type: "Url" })?.toastTitle).toBe("Copied link");
 
-    const truncatedUrl = `https://unisync.dev/releases/${"item-".repeat(30)}`.slice(0, 160);
-    const urlItem = makeTeamItem({
-      primary_type: "Url",
-      preview_text: truncatedUrl,
-    });
-    const urlCopyEntry = buildTeamInboxContextMenuSections(urlItem, { revealed: true })
-      .flatMap(s => s.entries)
-      .find(e => e.id === "team-copy");
-    expect(resolveTeamCopyPayload(urlItem, urlCopyEntry?.meta?.copyValue)).toEqual({
-      value: truncatedUrl,
-      toastTitle: "Copied link preview",
-    });
+    // A clip of exactly 160 characters is whole; one more byte means it was cut.
+    const limit = makeTeamItem({ primary_type: "Text", preview_text: "é".repeat(160), total_size_bytes: 320 });
+    expect(resolveTeamCopyPayload(limit)?.value).toBe(limit.preview_text);
+    expect(resolveTeamCopyPayload({ ...limit, total_size_bytes: 321 })).toBeNull();
   });
 
   test("Defect #10: reconcileFocusMainItem clears conflicting filters/tab/space to reveal clip B and strictly blocks Personal clips under Work Safe", () => {

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "./api";
+import { describeError } from "./errors";
 import type { TeamArrivalOfferDto, TeamCircleDto, TeamNearbyJoinRequestDto } from "./types";
 
 export type TeamActivity = {
@@ -91,9 +92,19 @@ export function TeamRequestDialog({ request, circles, onDecision, onFailure }: {
   );
 }
 
+/** The first two things being offered and how many more there are. */
+export function offerContents(offer: TeamArrivalOfferDto): string {
+  const names = offer.items.slice(0, 2).map(item => item.marked_sensitive
+    ? "Private item"
+    : (item.file_name || item.preview_text || "").replace(/\s+/g, " ").trim().slice(0, 60) || "Item");
+  const more = offer.items.length - names.length;
+  return names.join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
 export function IncomingShare({ offer, refresh }: { offer: TeamArrivalOfferDto; refresh: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [answered, setAnswered] = useState(false);
   const [review, setReview] = useState(false);
   async function respond(accept: boolean) {
     if (accept && offer.has_sensitive_items && !review) {
@@ -101,11 +112,13 @@ export function IncomingShare({ offer, refresh }: { offer: TeamArrivalOfferDto; 
       return;
     }
     setBusy(true);
+    setError(null);
     try {
       await api.respondTeamOffer({ dispatchId: offer.dispatch_id, action: accept ? "accept_all" : "decline" });
-      await refresh();
-    } catch {
-      setError(true);
+      // The answer has been given. A list that cannot refresh yet does not undo it.
+      await refresh().catch(() => setAnswered(true));
+    } catch (reason) {
+      setError(describeError(reason).message);
     } finally {
       setBusy(false);
     }
@@ -116,10 +129,11 @@ export function IncomingShare({ offer, refresh }: { offer: TeamArrivalOfferDto; 
         <strong className="trunc">{offer.sender_display_name} · {offer.sender_device_name}</strong>
         <small>{offer.items.length} {offer.items.length === 1 ? "item" : "items"} for {offer.team_circle_name}
           {offer.has_sensitive_items ? " · May contain private information" : ""}</small>
-        {error && <small role="alert">Couldn’t respond. Check that both devices are connected.</small>}
+        <small className="trunc">{offerContents(offer)}</small>
+        {error && <small role="alert">Couldn’t respond. {error}</small>}
       </div>
-      <button className="btn xs" disabled={busy} onClick={() => void respond(false)}>Decline</button>
-      <button className="btn xs cyan-pri" disabled={busy} onClick={() => void respond(true)}>
+      <button className="btn xs" disabled={busy || answered} onClick={() => void respond(false)}>Decline</button>
+      <button className="btn xs cyan-pri" disabled={busy || answered} onClick={() => void respond(true)}>
         {review ? "Confirm receipt" : "Accept into inbox"}
       </button>
     </div>

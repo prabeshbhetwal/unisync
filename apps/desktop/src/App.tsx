@@ -2469,7 +2469,8 @@ export default function App() {
     );
   }
 
-  const notifyTeams: Notify = (title, detail) => notify(title, detail, isFailureTitle(title) ? undefined : { tone: "cyan" });
+  const notifyTeams: Notify = (title, detail, options) =>
+    notify(title, detail, isFailureTitle(title) ? options : { tone: "cyan", ...options });
   const request = activity.requests[0];
   const waiting = activity.waiting[0];
   async function cancelTeamRequest(id: string) {
