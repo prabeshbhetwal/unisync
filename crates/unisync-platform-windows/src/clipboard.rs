@@ -4477,6 +4477,7 @@ mod tests {
                 sender_label: Some("GitHub".into()),
                 confidence: 95,
                 consumed_at_ms: None,
+                badge_expires_at_ms: None,
             }),
         };
 

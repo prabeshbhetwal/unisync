@@ -1,7 +1,10 @@
 //! Direct personal-session RPC. No offline queue, replica, relay, or Team handler.
 use super::*;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 const REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const REMOTE_GRANT_LIFETIME_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+const REMOTE_ACTIVITY_LIMIT: usize = 64;
 #[cfg(test)]
 mod tests;
 use unisync_protocol::{
@@ -41,11 +44,40 @@ pub enum RemoteHostError {
 pub trait RemoteHostControlDelegate: Send + Sync {
     fn settings(&self) -> RemoteHostSettings;
     fn apply(&self, change: RemoteHostChange) -> Result<(), RemoteHostError>;
+    fn remote_change_recorded(&self, _activity: &RemoteHostActivity) {}
 }
 
 #[derive(Default)]
 pub(super) struct RemoteControl {
     host: Mutex<Option<Arc<dyn RemoteHostControlDelegate>>>,
+    activity: Mutex<Option<VecDeque<RemoteHostActivity>>>,
+}
+
+/// Bounded local record of a committed setting change from a paired phone.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteHostActivity {
+    pub controller_device_id: DeviceId,
+    pub controller_name: String,
+    pub at_ms: u64,
+    pub setting: String,
+}
+
+fn grant_is_active(grant: &RemoteControlGrant, now: u64) -> bool {
+    grant.granted_at_ms != 0
+        && grant.granted_at_ms <= now
+        && now - grant.granted_at_ms < REMOTE_GRANT_LIFETIME_MS
+}
+
+fn load_activity(path: &Path) -> VecDeque<RemoteHostActivity> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return Default::default();
+    };
+    if file.take(64 * 1024).read_to_end(&mut data).is_err() {
+        return Default::default();
+    }
+    serde_json::from_slice(&data).unwrap_or_default()
 }
 
 #[derive(serde::Serialize)]
@@ -115,9 +147,52 @@ impl UniSyncEngine {
         let Some(circle) = guard.as_ref() else {
             return Ok(Vec::new());
         };
+        let now = now_unix_ms();
         Ok(self
             .storage
-            .remote_grants(self.device_id(), circle.circle_id())?)
+            .remote_grants(self.device_id(), circle.circle_id())?
+            .into_iter()
+            .filter(|grant| grant_is_active(grant, now))
+            .collect())
+    }
+
+    pub fn recent_remote_host_activity(&self) -> Vec<RemoteHostActivity> {
+        let path = self
+            .config
+            .read()
+            .expect("config lock")
+            .data_dir
+            .join("remote-host-activity.json");
+        self.remote_control
+            .activity
+            .lock()
+            .expect("remote host activity")
+            .get_or_insert_with(|| load_activity(&path))
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn record_remote_change(&self, entry: RemoteHostActivity) {
+        let directory = self.config.read().expect("config lock").data_dir.clone();
+        let path = directory.join("remote-host-activity.json");
+        let mut log = self
+            .remote_control
+            .activity
+            .lock()
+            .expect("remote host activity");
+        let log = log.get_or_insert_with(|| load_activity(&path));
+        log.push_front(entry);
+        log.truncate(REMOTE_ACTIVITY_LIMIT);
+        let saved = tempfile::NamedTempFile::new_in(directory).and_then(|mut file| {
+            serde_json::to_writer(&mut file, log)?;
+            file.as_file().sync_all()?;
+            file.persist(path).map_err(|error| error.error)?;
+            Ok(())
+        });
+        if saved.is_err() {
+            warn!("Could not persist the local remote settings activity record");
+        }
     }
 
     /// Local API only. Pairing, Team invitations and remote RPC cannot call it.
@@ -196,7 +271,8 @@ impl UniSyncEngine {
             .map_err(|_| Status::Declined)?;
         let guard = self.circle.read().expect("circle lock");
         let circle = guard.as_ref().ok_or(Status::Unauthorized)?;
-        if !phone(self.remote_peer(circle, peer)?.platform) {
+        let controller = self.remote_peer(circle, peer)?;
+        if !phone(controller.platform) {
             return Err(Status::Unauthorized);
         }
         let scopes = self
@@ -204,7 +280,11 @@ impl UniSyncEngine {
             .remote_grants(self.device_id(), circle.circle_id())
             .map_err(|_| Status::Unauthorized)?
             .into_iter()
-            .find(|g| g.controller_device_id == peer && !g.granted_scopes.is_empty())
+            .find(|g| {
+                g.controller_device_id == peer
+                    && !g.granted_scopes.is_empty()
+                    && grant_is_active(g, now_unix_ms())
+            })
             .ok_or(Status::Unauthorized)?
             .granted_scopes;
         if request.target_device_id != self.device_id() || request.request_id.is_nil() {
@@ -293,9 +373,35 @@ impl UniSyncEngine {
                 .expect("spaces lock")
                 .work_safe
         });
+        let activity = required.map(|scope| RemoteHostActivity {
+            controller_device_id: peer,
+            controller_name: controller.device_name.clone(),
+            at_ms: now_unix_ms(),
+            setting: match scope {
+                Scope::Startup => "Launch at login",
+                Scope::Hotkeys => "Keyboard shortcuts",
+                Scope::WorkSafe => "Work Safe",
+                Scope::SyncPolicy if matches!(request.action, Action::SetAutoSync(_)) => {
+                    "Automatic sync"
+                }
+                Scope::SyncPolicy => "Incoming downloads",
+                Scope::DiagnosticsRead => "Diagnostics",
+            }
+            .into(),
+        });
+        let delegate = activity.as_ref().and(host.as_ref()).cloned();
         drop(guard);
+        drop(host);
         if let Some(next) = changed_spaces {
             self.finish_work_safe(&next);
+        }
+        if let Some(activity) = activity {
+            self.record_remote_change(activity.clone());
+            if let Some(delegate) = delegate {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    delegate.remote_change_recorded(&activity)
+                }));
+            }
         }
         let settings = settings?;
         let incoming = incoming.map_err(|_| Status::Declined)?;

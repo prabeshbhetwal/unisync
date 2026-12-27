@@ -13,9 +13,12 @@ struct Args {
     /// Listen address (e.g. 0.0.0.0:8787)
     #[arg(long, env = "UNISYNC_RELAY_BIND", default_value = "0.0.0.0:8787")]
     bind: SocketAddr,
-    /// Optional Bearer authentication token required on /v1/envelopes and /v1/mailboxes requests
+    /// Bearer token clients must send. Required unless the relay listens on 127.0.0.1 only
     #[arg(long, env = "UNISYNC_RELAY_TOKEN")]
     token: Option<String>,
+    /// Serve other machines without a token, so anyone who can reach the relay can use it
+    #[arg(long, env = "UNISYNC_RELAY_ALLOW_OPEN", default_value_t = false)]
+    allow_open: bool,
     /// Persistent on-disk mailbox directory (survives restarts; ignored if --in-memory is set)
     #[arg(
         long,
@@ -39,7 +42,11 @@ struct Args {
     /// Maximum concurrent client connections
     #[arg(long, env = "UNISYNC_RELAY_MAX_CONNECTIONS", default_value_t = 256)]
     max_connections: usize,
-    /// Per-IP request rate limit per minute (0 disables)
+    /// Maximum concurrent connections per IPv4 address or IPv6 /64 (0 disables; behind a proxy
+    /// every client shares the proxy's address)
+    #[arg(long, env = "UNISYNC_RELAY_MAX_CONNECTIONS_PER_IP", default_value_t = 64)]
+    max_connections_per_ip: usize,
+    /// Request rate limit per IPv4 address or IPv6 /64 per minute (0 disables)
     #[arg(long, env = "UNISYNC_RELAY_RATE_LIMIT_PER_MIN", default_value_t = 600)]
     rate_limit_per_min: u32,
     /// Maximum TTL accepted in seconds (default 7 days)
@@ -95,6 +102,7 @@ async fn main() {
     let cfg = RelayConfig {
         bind_addr: args.bind,
         bearer_token: args.token,
+        allow_open: args.allow_open,
         storage_dir: if args.in_memory {
             None
         } else {
@@ -103,6 +111,7 @@ async fn main() {
         max_envelopes_per_tag: args.max_per_tag,
         max_total_bytes: args.max_total_bytes,
         max_concurrent_connections: args.max_connections,
+        max_connections_per_ip: args.max_connections_per_ip,
         rate_limit_per_ip_per_min: args.rate_limit_per_min,
         max_ttl_secs: args.max_ttl_secs,
         allowed_origins,
@@ -112,7 +121,7 @@ async fn main() {
     let running = match spawn_relay_server(cfg).await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Failed to bind unisync-relay on {}: {e}", args.bind);
+            eprintln!("Failed to start unisync-relay on {}: {e}", args.bind);
             std::process::exit(1);
         }
     };

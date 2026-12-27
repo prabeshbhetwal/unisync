@@ -251,7 +251,9 @@ impl McpHandler {
             .visible_item(id)
             .map_err(|e| e.to_string())?
             .filter(|(rec, space)| {
-                !rec.is_deleted && rec.otp_info.is_none() && limit.is_none_or(|only| only == *space)
+                !rec.is_deleted
+                    && !is_one_time_code(rec)
+                    && limit.is_none_or(|only| only == *space)
             })
             .map(|(rec, _)| rec)
             .ok_or_else(|| "item not found".to_string())
@@ -278,7 +280,7 @@ impl McpHandler {
                 .search_items_page(&filter, cursor.as_ref(), false)
                 .map_err(|e| e.to_string())?;
             for rec in page.items {
-                if rec.otp_info.is_none() && !visit(rec) {
+                if !is_one_time_code(&rec) && !visit(rec) {
                     return Ok(());
                 }
             }
@@ -519,14 +521,10 @@ impl McpHandler {
         }
         let (primary_type, is_code_snippet, code_language, color_info) =
             unisync_core::classify_text(&text);
-        let otp = if primary_type == PasteType::Text && !is_code_snippet {
+        let otp_info = if primary_type == PasteType::Text && !is_code_snippet {
             self.detect_code(&text)
         } else {
             None
-        };
-        let (otp_info, expires_at_ms) = match otp {
-            Some(found) => (Some(found.otp_info), Some(found.expires_at_ms)),
-            None => (None, None),
         };
         let bytes = text.into_bytes();
         let size = bytes.len() as u64;
@@ -578,7 +576,7 @@ impl McpHandler {
             ocr_text: None,
             url_title: None,
             total_size_bytes: size,
-            expires_at_ms,
+            expires_at_ms: None,
             relay_seen: vec![device_id],
             otp_info,
         };
@@ -597,7 +595,7 @@ impl McpHandler {
     }
 
     /// One-time code detection with the profile's saved settings, as the engine applies it.
-    fn detect_code(&self, text: &str) -> Option<unisync_core::ExtractedOtp> {
+    fn detect_code(&self, text: &str) -> Option<unisync_protocol::OtpInfo> {
         let config = match &self.backend {
             McpBackend::Standalone(s) => s.data_dir.as_deref(),
             McpBackend::Embedded { .. } => None,
@@ -617,10 +615,20 @@ impl McpHandler {
             channel: unisync_protocol::OtpChannel::Clipboard,
             received_at_ms: unisync_core::now_unix_ms(),
         };
-        unisync_core::extract_otp(&input, &config).filter(|found| {
-            found.otp_info.confidence >= 80 || unisync_core::is_clean_single_token_otp(text)
-        })
+        unisync_core::clipboard_otp(&input, &config)
     }
+}
+
+/// True for an item marked as a one-time code, and for one whose whole text is a code. The mark on
+/// copied text goes away after a guessed time, while the code itself may still be valid.
+fn is_one_time_code(rec: &PasteRecord) -> bool {
+    rec.otp_info.is_some()
+        || rec.representations.iter().any(|rep| {
+            rep.inline_data
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .is_some_and(unisync_core::is_clean_single_token_otp)
+        })
 }
 
 fn add_result(id: Uuid, size: u64, synced: bool, queued: bool) -> Value {
@@ -1472,6 +1480,7 @@ async fn write_http(
 mod tests {
     use super::*;
     use unisync_core::ClipboardProbe;
+    use unisync_protocol::PasteMutation;
     use tempfile::tempdir;
 
     #[test]
@@ -1522,7 +1531,8 @@ mod tests {
             .unwrap();
         let id = Uuid::parse_str(code["id"].as_str().unwrap()).unwrap();
         let stored = handler.storage().get_item(id).unwrap().unwrap();
-        assert!(stored.otp_info.is_some() && stored.expires_at_ms.is_some());
+        let badge = stored.otp_info.as_ref().unwrap().badge_expires_at_ms;
+        assert!(badge.is_some() && stored.expires_at_ms.is_none());
         assert!(handler.readable_item(id).is_err());
 
         // A private save of a code that is already shared stays separate from it.
@@ -1542,6 +1552,20 @@ mod tests {
             .unwrap();
         assert_ne!(own["id"], shared.id.to_string());
         assert_eq!(handler.storage().get_item(shared.id).unwrap().unwrap(), before);
+
+        // The code stays hidden from MCP readers after its badge is gone.
+        let mut hlc = stored.updated_hlc;
+        hlc.physical_ms += 1;
+        assert!(handler
+            .storage()
+            .apply_mutation(&PasteMutation::DismissOtp { item_id: id, hlc }, false)
+            .unwrap());
+        let kept = handler.storage().get_item(id).unwrap().unwrap();
+        assert!(kept.otp_info.is_none());
+        assert_eq!(kept.plain_text_preview().as_deref(), Some("482910"));
+        assert!(handler.readable_item(id).is_err());
+        let found = handler.tool_search_clipboard(&json!({})).unwrap().to_string();
+        assert!(found.contains("same") && !found.contains("482910"), "{found}");
 
         // Validation guards: empty text & excessive tags rejected
         assert!(handler
@@ -1825,10 +1849,12 @@ mod tests {
         plain.tags = vec!["kept-tag".into()];
         let mut expired = test_record(device, "expired note");
         expired.expires_at_ms = Some(1);
-        expired.tags = vec!["expired-tag".into()];
+        let mut retained = test_record(device, "retained tagged note");
+        retained.expires_at_ms = Some(1);
+        retained.tags = vec!["retained-tag".into()];
         let mut removed = test_record(device, "removed note");
         removed.tags = vec!["removed-tag".into()];
-        for rec in [&plain, &expired, &removed] {
+        for rec in [&plain, &expired, &retained, &removed] {
             store(rec);
         }
         engine.delete_item(removed.id, true).await.unwrap();
@@ -1848,19 +1874,49 @@ mod tests {
 
         let get = |id: Uuid| handler.tool_get_paste_item(&json!({ "item_id": id.to_string() }));
         assert!(get(plain.id).is_ok());
+        assert!(get(retained.id).is_ok());
         for hidden in [expired.id, removed.id, code.id] {
             assert_eq!(get(hidden).unwrap_err(), "item not found");
         }
         let found = handler.tool_search_clipboard(&json!({})).unwrap().to_string();
         assert!(found.contains("ordinary note"));
+        assert!(found.contains("retained tagged note"));
         for secret in ["expired note", "removed note", "482913"] {
             assert!(!found.contains(secret), "{secret} leaked");
         }
-        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 1);
+        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 2);
         assert_eq!(
             handler.tool_list_tags().unwrap()["tags"],
-            json!({ "kept-tag": 1 })
+            json!({ "kept-tag": 1, "retained-tag": 1 })
         );
+
+        // Copied text keeps its place in the history when its code badge expires. AI clients still
+        // cannot read a copied code then, while a note that only mentions one is readable again.
+        let copied = |text: &str| {
+            let mut rec = test_record(device, text);
+            rec.otp_info = handler.detect_code(text).map(|mut otp| {
+                otp.badge_expires_at_ms = Some(1);
+                otp
+            });
+            store(&rec);
+            rec
+        };
+        let copied_code = copied("613 248");
+        assert!(copied_code.otp_info.is_some());
+        let mention = copied("Your Example verification code is 640275. Parcel at the desk.");
+        engine.purge_expired_items().unwrap();
+        for rec in [&copied_code, &mention] {
+            let kept = engine.storage().get_item(rec.id).unwrap().unwrap();
+            assert!(kept.otp_info.is_none());
+            assert_eq!(kept.plain_text_preview(), rec.plain_text_preview());
+        }
+        assert_eq!(get(copied_code.id).unwrap_err(), "item not found");
+        assert!(get(mention.id).is_ok());
+        for query in [json!({}), json!({ "query": "613" })] {
+            let found = handler.tool_search_clipboard(&query).unwrap().to_string();
+            assert!(!found.contains("613 248"), "{found}");
+        }
+        assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 3);
 
         // The fixtures live in the Personal Space, which Work-Safe hides.
         engine.set_spaces_enabled(true).unwrap();

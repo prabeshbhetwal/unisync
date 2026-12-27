@@ -10,8 +10,7 @@ use std::{
     time::Duration,
 };
 use unisync_core::{
-    import_encrypted_backup, BackupArchive, ShelfSearchFilter, UniSyncEngine, BACKUP_MAGIC,
-    SPILLED_MANIFEST_MIME,
+    import_encrypted_backup, BackupArchive, UniSyncEngine, BACKUP_MAGIC, SPILLED_MANIFEST_MIME,
 };
 use unisync_protocol::{validate_relative_path, FileEntry};
 use uuid::Uuid;
@@ -126,16 +125,18 @@ fn run(
     }
     match op {
         "export" => {
-            check_export_size(engine, MAX_BYTES)?;
-            let sealed = engine
-                .export_backup(passphrase)
+            let backup = engine
+                .export_backup_with_report(passphrase, MAX_BYTES)
                 .map_err(|_| "Could not encrypt the vault.")?;
             if engine.get_spaces_state().work_safe {
                 return Err(LOCKED);
             }
             let path = staged_path(dir, Uuid::new_v4());
-            write_new(&path, &sealed)?;
-            Ok(json!({"path": path, "bytes": sealed.len()}))
+            write_new(&path, &backup.value)?;
+            Ok(json!({
+                "path": path, "bytes": backup.value.len(),
+                "skippedCount": backup.skipped.len(), "skipped": backup.skipped
+            }))
         }
         "restore" => {
             if args["confirmMerge"] != true {
@@ -152,83 +153,21 @@ fn run(
             {
                 let archive = import_encrypted_backup(&sealed, passphrase)
                     .map_err(|_| "Check the passphrase and backup file.")?;
-                validate_archive(engine, &archive)?;
+                validate_archive(&archive)?;
             }
             if engine.get_spaces_state().work_safe {
                 return Err(LOCKED);
             }
             // A failed merge can still have changed history. Returning an explicit
             // outcome lets the Android bridge invalidate its feed in both cases.
-            match engine.import_backup(&sealed, passphrase) {
-                Ok(imported) => Ok(json!({"imported": imported})),
+            match engine.import_backup_with_report(&sealed, passphrase) {
+                Ok(backup) => Ok(json!({
+                    "imported": backup.value, "skippedCount": backup.skipped.len(), "skipped": backup.skipped
+                })),
                 Err(_) => Ok(json!({"mergeInterrupted": true})),
             }
         }
         _ => Err("Unknown backup operation."),
-    }
-}
-
-// Match export_backup's hash deduplication and cache-only collection. A folder's
-// primary digest can represent many GiB on a peer with no local payload at all.
-fn check_export_size(engine: &UniSyncEngine, limit: u64) -> Result<(), &'static str> {
-    let filter = ShelfSearchFilter {
-        limit: 64,
-        ..Default::default()
-    };
-    let mut cursor = None;
-    let mut seen = HashSet::new();
-    let mut manifests = HashSet::new();
-    let mut remaining = limit;
-    loop {
-        let page = engine
-            .storage()
-            .search_items_page(&filter, cursor.as_ref(), false)
-            .map_err(|_| STORAGE)?;
-        for item in page.items {
-            for rep in &item.representations {
-                if let Some(inline) = &rep.inline_data {
-                    remaining = remaining
-                        .checked_sub(inline.len() as u64)
-                        .ok_or(TOO_LARGE)?;
-                }
-                let Some(blob) = &rep.blob_ref else { continue };
-                if let Some(thumbnail) = &blob.thumbnail_bytes {
-                    remaining = remaining
-                        .checked_sub(thumbnail.len() as u64)
-                        .ok_or(TOO_LARGE)?;
-                }
-                let mut account = |hash, size| -> Result<(), &'static str> {
-                    if seen.insert(hash) && engine.blob_store().has_blob(&hash) {
-                        remaining = remaining.checked_sub(size).ok_or(TOO_LARGE)?;
-                    }
-                    Ok(())
-                };
-                account(blob.blob_hash, blob.total_size_bytes)?;
-                let mut children = Vec::new();
-                if rep.mime_type == SPILLED_MANIFEST_MIME
-                    && engine.blob_store().has_blob(&blob.blob_hash)
-                    && manifests.insert(blob.blob_hash)
-                {
-                    if blob.total_size_bytes > MAX_MANIFEST_BYTES {
-                        return Err(TOO_LARGE);
-                    }
-                    let raw = engine
-                        .read_local_blob(blob.blob_hash, blob.total_size_bytes)
-                        .map_err(|_| INVALID)?
-                        .ok_or(INVALID)?;
-                    children = decode_manifest(&raw)?;
-                }
-                for entry in blob.file_manifest.iter().chain(&children) {
-                    if !entry.is_dir {
-                        account(entry.blake3, entry.size_bytes)?;
-                    }
-                }
-            }
-        }
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(());
-        }
     }
 }
 
@@ -286,7 +225,7 @@ fn read_sealed(path: &Path) -> Result<Vec<u8>, &'static str> {
 
 // Core authenticates the archive, verifies BLAKE3 digests and checks inline
 // paths. Also check nested folder manifests before the engine indexes them.
-fn validate_archive(engine: &UniSyncEngine, archive: &BackupArchive) -> Result<(), &'static str> {
+fn validate_archive(archive: &BackupArchive) -> Result<(), &'static str> {
     let blobs: HashMap<_, _> = archive
         .blobs
         .iter()
@@ -308,18 +247,8 @@ fn validate_archive(engine: &UniSyncEngine, archive: &BackupArchive) -> Result<(
                 return Err(INVALID);
             }
             found_manifest = true;
-            // A desktop backup can legitimately omit an uncached attachment.
-            // Check any local copy that import_backup would index in its place.
-            let local;
-            let bytes = if let Some(bytes) = blobs.get(&descriptor.blob_hash) {
-                *bytes
-            } else if engine.blob_store().has_blob(&descriptor.blob_hash) {
-                local = engine
-                    .read_local_blob(descriptor.blob_hash, descriptor.total_size_bytes)
-                    .map_err(|_| INVALID)?
-                    .ok_or(INVALID)?;
-                local.as_slice()
-            } else {
+            // The core restore reports clips whose manifest is absent.
+            let Some(bytes) = blobs.get(&descriptor.blob_hash) else {
                 continue;
             };
             if bytes.len() as u64 != descriptor.total_size_bytes {
@@ -404,7 +333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spilled_export_counts_only_cached_manifest_and_unique_local_children() {
+    async fn spilled_export_reports_a_folder_with_an_oversized_component() {
         let dir = tempdir().unwrap();
         let src = engine(&dir.path().join("source")).await;
         let dst = engine(&dir.path().join("destination")).await;
@@ -453,16 +382,12 @@ mod tests {
             .insert_or_merge_paste(&item, &[], false)
             .unwrap();
 
-        assert_eq!(check_export_size(&dst, 0), Ok(()));
         assert_eq!(dst.blob_store().put_bytes(&raw).unwrap(), hash);
-        assert_eq!(check_export_size(&dst, len), Ok(()));
-        assert_eq!(check_export_size(&dst, len - 1), Err(TOO_LARGE));
         assert_eq!(dst.blob_store().put_bytes(payload).unwrap(), child.blake3);
-        assert_eq!(check_export_size(&dst, len + child.size_bytes), Ok(()));
-        assert_eq!(
-            check_export_size(&dst, len + child.size_bytes - 1),
-            Err(TOO_LARGE)
-        );
+        let report = dst.export_backup_with_report("synthetic-passphrase", MAX_BYTES).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].item_id, item.id);
+        assert_eq!(report.skipped[0].reason, "sizeLimit");
         src.shutdown();
         dst.shutdown();
     }
@@ -521,10 +446,15 @@ mod tests {
             run(&dst, root, "restore", &args, secret).unwrap()["imported"],
             1
         );
+        let restored = dst.storage().all_visible_items().unwrap().into_iter()
+            .find(|item| item.content_hash == record.content_hash)
+            .expect("restored file");
+        assert_ne!(restored.id, record.id);
         assert_eq!(
-            dst.storage().get_item_space(record.id).unwrap(),
+            dst.storage().get_item_space(restored.id).unwrap(),
             Some((SpaceId::Personal, false))
         );
+        assert_eq!(run(&dst, root, "restore", &args, secret).unwrap()["imported"], 0);
         assert!(dst.storage().get_item(local.id).unwrap().is_some());
         assert_eq!(
             dst.blob_store().get_bytes(&record.content_hash).unwrap(),
@@ -553,10 +483,9 @@ mod tests {
             blake3: digest,
             bytes,
         });
-        assert_eq!(validate_archive(&dst, &decoded), Err(INVALID));
+        assert_eq!(validate_archive(&decoded), Err(INVALID));
         decoded.blobs.pop();
-        assert!(validate_archive(&dst, &decoded).is_ok());
-        assert_eq!(validate_archive(&src, &decoded), Err(INVALID));
+        assert!(validate_archive(&decoded).is_ok());
         src.shutdown();
         dst.shutdown();
     }
