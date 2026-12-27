@@ -334,13 +334,12 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
     }
 
     // 4. Keyword proximity & scored candidate extraction
-    let lower = combined.to_lowercase();
-    let keyword_spans = find_verification_keywords(&lower);
+    let keyword_spans = find_verification_keywords(&combined);
     let has_keyword = !keyword_spans.is_empty();
     let clean_single = is_clean_single_token_otp(input.raw_text.trim())
         && input.title.as_deref().unwrap_or("").trim().is_empty();
 
-    let mut candidates = collect_candidates(&combined, &lower, &keyword_spans, allowlisted, clean_single);
+    let mut candidates = collect_candidates(&combined, &keyword_spans, allowlisted, clean_single);
     if candidates.is_empty() {
         return None;
     }
@@ -388,6 +387,29 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
         otp_info,
         ttl_secs,
         expires_at_ms,
+    })
+}
+
+pub(crate) fn has_explicit_code_context(text: &str, code: &str) -> bool {
+    if code.is_empty() {
+        return false;
+    }
+    if match_web_otp(text).is_some_and(|(_, candidate)| candidate == code) {
+        return true;
+    }
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let label = LABEL.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?:\b(?:one[- ]time (?:code|password|passcode|pin)|",
+            r"(?:verification|authentication|security|login|sign[- ]in|2fa) code|otp)\b",
+            r"|验证码|驗證碼|認証コード|인증\s*코드|सत्यापन कोड)",
+            r"(?:\s+is)?[\s:：=#-]*$"
+        )).expect("valid verification label pattern")
+    });
+    text.match_indices(code).any(|(start, end)| {
+        let next = text[start + end.len()..].chars().next();
+        !next.is_some_and(|c| c.is_ascii_alphanumeric())
+            && label.is_match(slice_before_chars(text, start, 80))
     })
 }
 
@@ -697,20 +719,28 @@ const VERIFICATION_KEYWORDS: &[(&str, u8)] = &[
     ("pramanikaran", 24),
 ];
 
-fn find_verification_keywords(lower: &str) -> Vec<(usize, usize, u8)> {
+fn find_verification_keywords(text: &str) -> Vec<(usize, usize, u8)> {
+    static KEYWORDS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let patterns = KEYWORDS.get_or_init(|| {
+        VERIFICATION_KEYWORDS.iter().map(|(keyword, _)| {
+            regex::RegexBuilder::new(&regex::escape(keyword))
+                .case_insensitive(true)
+                .build()
+                .expect("verification keyword is a literal")
+        }).collect()
+    });
     let mut hits = Vec::new();
-    for &(kw, weight) in VERIFICATION_KEYWORDS {
-        let mut search_start = 0;
-        while let Some(pos) = lower[search_start..].find(kw) {
-            let abs = search_start + pos;
-            let end = abs + kw.len();
+    for (&(kw, weight), pattern) in VERIFICATION_KEYWORDS.iter().zip(patterns) {
+        for found in pattern.find_iter(text) {
+            let abs = found.start();
+            let end = found.end();
             // For short ASCII keywords (like "otp", "2fa", "mfa", "tan"), verify word boundaries
             let ascii_only = kw.is_ascii();
             let boundary_ok = if ascii_only && kw.len() <= 6 {
                 let left_ok = abs == 0
-                    || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
-                let right_ok = end >= lower.len()
-                    || !lower.as_bytes()[end].is_ascii_alphanumeric();
+                    || !text.as_bytes()[abs - 1].is_ascii_alphanumeric();
+                let right_ok = end >= text.len()
+                    || !text.as_bytes()[end].is_ascii_alphanumeric();
                 left_ok && right_ok
             } else {
                 true
@@ -718,7 +748,6 @@ fn find_verification_keywords(lower: &str) -> Vec<(usize, usize, u8)> {
             if boundary_ok {
                 hits.push((abs, end, weight));
             }
-            search_start = end;
         }
     }
     hits
@@ -754,7 +783,6 @@ fn nearest_keyword_bonus(start: usize, end: usize, keywords: &[(usize, usize, u8
 
 fn collect_candidates(
     text: &str,
-    lower: &str,
     keywords: &[(usize, usize, u8)],
     allowlisted: bool,
     clean_single: bool,
@@ -788,7 +816,7 @@ fn collect_candidates(
         if is_non_otp_prefix(prefix) {
             continue;
         }
-        if is_false_positive_context(text, lower, m.start(), m.end(), m.as_str(), keywords) {
+        if is_false_positive_context(text, m.start(), m.end(), m.as_str(), keywords) {
             continue;
         }
         let known_otp_prefix = matches!(
@@ -821,7 +849,7 @@ fn collect_candidates(
             continue;
         }
         let raw = m.as_str();
-        if is_false_positive_context(text, lower, m.start(), m.end(), raw, keywords) {
+        if is_false_positive_context(text, m.start(), m.end(), raw, keywords) {
             continue;
         }
         let (kw_bonus, kw_dist) = nearest_keyword_bonus(m.start(), m.end(), keywords);
@@ -856,7 +884,7 @@ fn collect_candidates(
             continue;
         }
         let raw = m.as_str();
-        if is_false_positive_context(text, lower, m.start(), m.end(), raw, keywords) {
+        if is_false_positive_context(text, m.start(), m.end(), raw, keywords) {
             continue;
         }
         let (kw_bonus, kw_dist) = nearest_keyword_bonus(m.start(), m.end(), keywords);
@@ -886,7 +914,7 @@ fn collect_candidates(
         if len == 4 {
             if let Ok(year) = raw.parse::<u32>() {
                 if (1990..=2099).contains(&year) {
-                    if kw_bonus < 22 || kw_dist > 25 || is_year_context(lower, m.start(), m.end()) {
+                    if kw_bonus < 22 || kw_dist > 25 || is_year_context(text, m.start(), m.end()) {
                         continue;
                     }
                     score = score.saturating_sub(10);
@@ -918,7 +946,7 @@ fn collect_candidates(
             if !(has_letter && has_digit) {
                 continue;
             }
-            if is_false_positive_context(text, lower, m.start(), m.end(), raw, keywords) {
+            if is_false_positive_context(text, m.start(), m.end(), raw, keywords) {
                 continue;
             }
             let (kw_bonus, kw_dist) = nearest_keyword_bonus(m.start(), m.end(), keywords);
@@ -1007,9 +1035,9 @@ fn is_non_otp_alnum_token(tok: &str) -> bool {
         || low.starts_with("202") && low.contains('q')
 }
 
-fn is_year_context(lower: &str, start: usize, end: usize) -> bool {
-    let before = slice_before_chars(lower, start, 28);
-    let after = slice_after_chars(lower, end, 20);
+fn is_year_context(text: &str, start: usize, end: usize) -> bool {
+    let before = slice_before_chars(text, start, 28).to_lowercase();
+    let after = slice_after_chars(text, end, 20).to_lowercase();
     before.contains('©')
         || before.contains("copyright")
         || before.contains("year")
@@ -1035,7 +1063,6 @@ fn is_year_context(lower: &str, start: usize, end: usize) -> bool {
 /// dates/times, postal/ZIP codes, order/invoice/tracking numbers, URLs, emails, and IPs.
 fn is_false_positive_context(
     text: &str,
-    lower: &str,
     start: usize,
     end: usize,
     raw: &str,
@@ -1051,12 +1078,12 @@ fn is_false_positive_context(
         if prev_char == Some(':') {
             let before_colon = text[..start.saturating_sub(1)].chars().next_back();
             let looks_like_time_or_host = before_colon.is_some_and(|c| c.is_ascii_digit())
-                || slice_before_chars(lower, start, 12).contains("http")
-                || slice_before_chars(lower, start, 16).contains("localhost")
-                || slice_before_chars(lower, start, 16).contains(".com")
-                || slice_before_chars(lower, start, 16).contains(".org")
-                || slice_before_chars(lower, start, 16).contains(".net")
-                || slice_before_chars(lower, start, 16).contains(".io");
+                || slice_before_chars(text, start, 12).to_lowercase().contains("http")
+                || slice_before_chars(text, start, 16).to_lowercase().contains("localhost")
+                || slice_before_chars(text, start, 16).to_lowercase().contains(".com")
+                || slice_before_chars(text, start, 16).to_lowercase().contains(".org")
+                || slice_before_chars(text, start, 16).to_lowercase().contains(".net")
+                || slice_before_chars(text, start, 16).to_lowercase().contains(".io");
             if looks_like_time_or_host {
                 return true;
             }
@@ -1075,7 +1102,7 @@ fn is_false_positive_context(
 
     // 2. CSS hex color (`#482910`, `#123456`, `#AABBCC`)
     if prev_char == Some('#') {
-        let before_hash = slice_before_chars(lower, start.saturating_sub(1), 24);
+        let before_hash = slice_before_chars(text, start.saturating_sub(1), 24).to_lowercase();
         let explicitly_code_label = before_hash.trim_end().ends_with("code")
             || before_hash.trim_end().ends_with("otp")
             || before_hash.trim_end().ends_with("pin");
@@ -1116,8 +1143,8 @@ fn is_false_positive_context(
         }
     }
 
-    let before_ctx = slice_before_chars(lower, start, 36);
-    let after_ctx = slice_after_chars(lower, end, 28);
+    let before_ctx = slice_before_chars(text, start, 36).to_lowercase();
+    let after_ctx = slice_after_chars(text, end, 28).to_lowercase();
     let before_trim = before_ctx.trim_end();
     let after_trim = after_ctx.trim_start();
 
@@ -1136,7 +1163,7 @@ fn is_false_positive_context(
     if prev_char == Some('+') {
         return true;
     }
-    if is_part_of_phone_number(text, lower, start, end, raw) {
+    if is_part_of_phone_number(text, start, end, raw) {
         return true;
     }
 
@@ -1246,7 +1273,7 @@ fn is_false_positive_context(
     for neg in NEGATIVE_LABELS {
         // Look at the immediate phrase right before the candidate (within 24 chars),
         // skipping an optional `#`, `:`, `is`, `no.` connector.
-        let near_before = slice_before_chars(lower, start, 28);
+        let near_before = slice_before_chars(text, start, 28).to_lowercase();
         let cleaned_before = near_before
             .trim_end()
             .trim_end_matches(['#', ':', '-', '.'])
@@ -1310,7 +1337,6 @@ fn is_inside_url_token(text: &str, start: usize, end: usize) -> bool {
 
 fn is_part_of_phone_number(
     text: &str,
-    lower: &str,
     start: usize,
     end: usize,
     raw: &str,
@@ -1362,7 +1388,7 @@ fn is_part_of_phone_number(
 
     // 7-8 digits starting with typical phone context words
     if raw.len() >= 7 {
-        let low_before = slice_before_chars(lower, start, 24);
+        let low_before = slice_before_chars(text, start, 24).to_lowercase();
         if low_before.contains("call ")
             || low_before.contains("phone")
             || low_before.contains("tel")
@@ -1873,6 +1899,36 @@ fn build_safe_sender_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_context_uses_original_unicode_offsets() {
+        let cfg = OtpConfig::default();
+        for text in [
+            "İstanbul — 验证码：482910",
+            "ẞ und K — verification code: 482910",
+            "İ code：482910",
+            "İ：482910",
+        ] {
+            let _ = extract_otp(&sms(text), &cfg);
+        }
+        let otp = extract_otp(&sms("İstanbul — 验证码：482910"), &cfg).expect("labeled code");
+        assert_eq!(otp.normalized_code, "482910");
+    }
+
+    #[test]
+    fn expiry_requires_an_explicit_verification_label() {
+        for text in [
+            "Confirmation number: 482910",
+            "Error code: 482910",
+            "the OTP library has 482910 downloads",
+            "482910",
+        ] {
+            assert!(!has_explicit_code_context(text, "482910"));
+        }
+        assert!(has_explicit_code_context("Your verification code is 482910.", "482910"));
+        assert!(has_explicit_code_context("验证码：482910", "482910"));
+        assert!(!has_explicit_code_context("verification code: 4829100", "482910"));
+    }
 
     fn sms(text: &str) -> OtpCaptureInput {
         OtpCaptureInput {

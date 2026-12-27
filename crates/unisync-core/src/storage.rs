@@ -1974,7 +1974,7 @@ impl Storage {
                     }
                     existing.expires_at_ms = match (existing.expires_at_ms, record.expires_at_ms) {
                         (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
+                        _ => None,
                     };
                     if existing.source_app_name.is_none() && record.source_app_name.is_some() {
                         existing.source_app_name = record.source_app_name.clone();
@@ -3158,7 +3158,10 @@ impl Storage {
         let expired_rows: Vec<(String, bool)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, is_otp != 0 FROM paste_items
-                 WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                 WHERE expires_at_ms <= ?1 AND is_pinned = 0
+                   AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = paste_items.id)
+                   AND NOT EXISTS (SELECT 1 FROM clipboard_downloads
+                                   WHERE item_id = paste_items.id AND kept_offline = 1)",
             )?;
             let rows = stmt.query_map(params![now_ms as i64], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
