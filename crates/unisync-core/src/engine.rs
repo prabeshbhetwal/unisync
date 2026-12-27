@@ -2415,11 +2415,6 @@ impl UniSyncEngine {
             false,
         )
         .await
-        .inspect(|saved| {
-            if let Some(record) = saved {
-                self.storage.note_current_clipboard(record.id);
-            }
-        })
     }
 
     /// Explicitly captures a user-initiated image paste even when automatic capture is paused,
@@ -2461,6 +2456,10 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let extra = crate::storage::PasteSideIndex {
+            clipboard_image_capture: (!manual).then(|| self.storage.clipboard_image_capture()),
+            ..Default::default()
+        };
         let size = raw_bytes.len() as u64;
         let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
@@ -2509,7 +2508,7 @@ impl UniSyncEngine {
             otp_info: None,
         };
 
-        self.commit_and_broadcast_local(rec, &[], decision, None)
+        self.commit_and_broadcast_local_with_index(rec, &[], &extra, decision, None, true)
             .await
     }
 
@@ -2839,6 +2838,7 @@ impl UniSyncEngine {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
             stored_media_bytes: Some(bundle.stored_media_bytes),
+            clipboard_image_capture: None,
         };
         if team_only {
             // This is an explicit attachment selection, not a clipboard capture.
@@ -2860,24 +2860,6 @@ impl UniSyncEngine {
             &extra,
             decision,
             None,
-            true,
-        )
-        .await
-    }
-
-    async fn commit_and_broadcast_local(
-        self: &Arc<Self>,
-        rec: PasteRecord,
-        local_refs: &[(usize, PathBuf)],
-        decision: CaptureDecision,
-        explicit_space: Option<unisync_protocol::SpaceId>,
-    ) -> Result<Option<PasteRecord>, EngineError> {
-        self.commit_and_broadcast_local_with_index(
-            rec,
-            local_refs,
-            &crate::storage::PasteSideIndex::default(),
-            decision,
-            explicit_space,
             true,
         )
         .await
@@ -3615,6 +3597,7 @@ impl UniSyncEngine {
         blob_hash: [u8; 32],
         expected_size: u64,
     ) -> Result<Option<Vec<u8>>, EngineError> {
+        let _read = self.storage.protect_clipboard_read(None);
         if expected_size > crate::blob_store::MAX_MEMORY_BLOB_BYTES {
             return Err(EngineError::State(
                 "blob exceeds in-memory limit; fetch to a file".into(),
@@ -3652,11 +3635,15 @@ impl UniSyncEngine {
         expected_size: u64,
         preferred_peer: Option<DeviceId>,
     ) -> Result<Vec<u8>, EngineError> {
+        let read = self.storage.protect_clipboard_read(Some(item_id));
+        let local_read = Arc::clone(&read);
         let eng_local = Arc::clone(self);
-        if let Some(bytes) =
-            tokio::task::spawn_blocking(move || eng_local.read_local_blob(blob_hash, expected_size))
-                .await
-                .map_err(|e| EngineError::State(e.to_string()))??
+        if let Some(bytes) = tokio::task::spawn_blocking(move || {
+            let _read = local_read;
+            eng_local.read_local_blob(blob_hash, expected_size)
+        })
+        .await
+        .map_err(|e| EngineError::State(e.to_string()))??
         {
             return Ok(bytes);
         }
@@ -3700,6 +3687,7 @@ impl UniSyncEngine {
         record: &PasteRecord,
         root: &Path,
     ) -> Result<Vec<PathBuf>, EngineError> {
+        let _read = self.storage.protect_clipboard_read(Some(record.id));
         let blob = record
             .representations
             .iter()
@@ -3846,11 +3834,14 @@ impl UniSyncEngine {
         preferred_peer: Option<DeviceId>,
         dest_path: impl AsRef<Path>,
     ) -> Result<PathBuf, EngineError> {
+        let read = self.storage.protect_clipboard_read(Some(item_id));
         let dest = dest_path.as_ref().to_path_buf();
         if self.blob_store.has_blob(&blob_hash) {
             let store = self.blob_store.clone();
             let dest_clone = dest.clone();
+            let local_read = Arc::clone(&read);
             if let Ok(Ok(path)) = tokio::task::spawn_blocking(move || {
+                let _read = local_read;
                 store.materialize_sized(&blob_hash, expected_size, &dest_clone)
             })
             .await
@@ -3861,8 +3852,10 @@ impl UniSyncEngine {
         let local_paths = self.storage.local_ref_paths(&blob_hash)?;
         if !local_paths.is_empty() {
             let dest_clone = dest.clone();
+            let local_read = Arc::clone(&read);
             if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
                 use std::io::Read;
+                let _read = local_read;
                 for path in local_paths {
                     let verified_copy = || -> Result<PathBuf, BlobError> {
                         let mut file = std::fs::File::open(&path)?;
@@ -5827,6 +5820,7 @@ impl UniSyncEngine {
                     .is_some_and(|link| link.supports_spaces);
                 let eng = Arc::clone(self);
                 let chunk = tokio::task::spawn_blocking(move || {
+                    let _read = eng.storage.protect_clipboard_read(Some(item_id));
                     let allowed = eng.replica_peer(from_peer).is_some_and(|(circle, peer)| {
                         eng.can_replicate_item_to_peer(item_id, &peer, supports_spaces)
                             .0
@@ -7175,6 +7169,68 @@ mod transfer_recovery_tests {
     use tempfile::tempdir;
     use crate::transfer::stream_send_file;
     use unisync_protocol::TransferFileEntry;
+
+    #[tokio::test]
+    async fn replacing_clipboard_image_can_reclaim_unprotected_previous_image() {
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "image replacement");
+        cfg.max_storage_bytes = 100 * 1024;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let probe = ClipboardProbe::default();
+        let capture = |byte| {
+            engine.capture_local_image(
+                vec![byte; 60 * 1024], "image/png".into(), None, None, None, &probe,
+            )
+        };
+        let previous = capture(1).await.unwrap().unwrap();
+
+        let read = engine.storage.protect_clipboard_read(Some(previous.id));
+        let blocked = capture(2).await.unwrap_err();
+        assert!(blocked.to_string().contains("storage is full"));
+        assert!(engine.storage.get_item(previous.id).unwrap().is_some());
+        drop(read);
+
+        let manual = engine.capture_manual_image(
+            vec![2; 60 * 1024], "image/png".into(), None, None, None, &probe,
+        ).await.unwrap_err();
+        assert!(manual.to_string().contains("storage is full"));
+        let current = capture(2).await.unwrap().unwrap();
+        assert!(engine.storage.get_item(previous.id).unwrap().is_none());
+        assert!(engine.storage.get_item(current.id).unwrap().is_some());
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn failed_image_replacement_rolls_back_eviction() {
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "failed image replacement");
+        cfg.max_storage_bytes = 100 * 1024;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let probe = ClipboardProbe::default();
+        let capture = |byte| {
+            engine.capture_local_image(
+                vec![byte; 60 * 1024], "image/png".into(), None, None, None, &probe,
+            )
+        };
+        let previous = capture(1).await.unwrap().unwrap();
+        engine.storage.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER reject_clipboard_image BEFORE INSERT ON paste_items
+                 BEGIN SELECT RAISE(ABORT, 'synthetic clipboard insert failure'); END;",
+            )?;
+            Ok(())
+        }).unwrap();
+
+        let error = capture(2).await.unwrap_err();
+        assert!(error.to_string().contains("synthetic clipboard insert failure"));
+        let saved = engine.storage.get_item(previous.id).unwrap().unwrap();
+        assert_eq!(
+            engine.load_representation_bytes(saved.id, &saved.representations[0], None)
+                .await.unwrap(),
+            vec![1; 60 * 1024],
+        );
+        engine.shutdown();
+    }
 
     #[test]
     fn active_partial_is_reserved_while_another_attachment_prepares() {

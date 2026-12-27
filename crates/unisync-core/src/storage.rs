@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use unisync_protocol::{
     CircleAction, CircleSnapshot, DeviceId, DeviceProfile, HlcTimestamp, PasteMutation,
@@ -506,7 +506,55 @@ pub struct Storage {
     conn: Mutex<Connection>,
     membership_revision: AtomicU64,
     media_capture_budget: AtomicU64,
-    current_clipboard: Mutex<Option<Uuid>>,
+    clipboard_usage: Mutex<ClipboardUsage>,
+}
+
+#[derive(Default)]
+struct ClipboardUsage {
+    current: Option<Uuid>,
+    generation: u64,
+    readers: HashMap<String, usize>,
+    raw_readers: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClipboardImageCapture {
+    previous: Option<Uuid>,
+    generation: u64,
+}
+
+impl ClipboardUsage {
+    fn note_current(&mut self, id: Uuid) {
+        self.current = Some(id);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn finish_image_capture(&mut self, capture: ClipboardImageCapture, id: Uuid) {
+        if self.generation == capture.generation {
+            self.note_current(id);
+        }
+    }
+}
+
+pub(crate) struct ClipboardRead {
+    storage: Arc<Storage>,
+    item: Option<String>,
+}
+
+impl Drop for ClipboardRead {
+    fn drop(&mut self) {
+        let mut clipboard = self.storage.clipboard_usage.lock().expect("clipboard usage lock");
+        if let Some(item) = &self.item {
+            if let Some(readers) = clipboard.readers.get_mut(item) {
+                *readers -= 1;
+                if *readers == 0 {
+                    clipboard.readers.remove(item);
+                }
+            }
+        } else {
+            clipboard.raw_readers -= 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -514,6 +562,7 @@ pub(crate) struct PasteSideIndex<'a> {
     pub manifest_hashes: &'a [[u8; 32]],
     pub component_sources: &'a [([u8; 32], PathBuf)],
     pub stored_media_bytes: Option<u64>,
+    pub clipboard_image_capture: Option<ClipboardImageCapture>,
 }
 
 pub(crate) struct BackupRestoreRow {
@@ -894,7 +943,7 @@ impl Storage {
             conn: Mutex::new(conn),
             membership_revision: AtomicU64::new(0),
             media_capture_budget: AtomicU64::new(u64::MAX),
-            current_clipboard: Mutex::new(None),
+            clipboard_usage: Mutex::default(),
         };
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
@@ -1773,6 +1822,7 @@ impl Storage {
             manifest_hashes: local_blob_refs,
             component_sources: &[],
             stored_media_bytes: None,
+            clipboard_image_capture: None,
         };
         self.insert_paste_inner(
             rec,
@@ -2264,6 +2314,10 @@ impl Storage {
                         tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1 AND kept_offline = 0", [promoted.id.to_string()])?;
                         update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                         tx.commit()?;
+                        if let Some(capture) = extra.clipboard_image_capture {
+                            self.clipboard_usage.lock().expect("clipboard usage lock")
+                                .finish_image_capture(capture, promoted.id);
+                        }
                         return Ok(InsertOutcome::PromotedExisting(promoted));
                     }
                 }
@@ -2406,12 +2460,21 @@ impl Storage {
         }
 
         // Persist the audience and initial revision in the same transaction.
+        let mut clipboard = None;
         if is_local_capture {
             if record.primary_type.is_media_or_file() {
                 let bytes = extra.stored_media_bytes.unwrap_or({
                     if local_ref_paths.is_empty() { record.total_size_bytes } else { 0 }
                 });
-                if !self.ensure_media_capacity(&tx, record.origin_device_id, bytes, true)? {
+                // Readers and the current clipboard cannot change while the eviction commits.
+                clipboard = Some(self.clipboard_usage.lock().expect("clipboard usage lock"));
+                let eviction = clipboard.as_deref().map(|usage| {
+                    let replacement = extra.clipboard_image_capture
+                        .filter(|capture| capture.generation == usage.generation)
+                        .and_then(|capture| capture.previous);
+                    (usage, replacement)
+                });
+                if !self.ensure_media_capacity(&tx, record.origin_device_id, bytes, eviction)? {
                     return Err(StorageError::Replication("clipboard media storage is full; free space or raise the storage limit".into()));
                 }
             }
@@ -2440,6 +2503,9 @@ impl Storage {
         write_side_index(&tx, record.id, extra)?;
         update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
         tx.commit()?;
+        if let (Some(usage), Some(capture)) = (clipboard.as_deref_mut(), extra.clipboard_image_capture) {
+            usage.finish_image_capture(capture, record.id);
+        }
         Ok(InsertOutcome::Inserted(record.clone()))
     }
 
@@ -3789,11 +3855,31 @@ impl Storage {
     }
 
     pub(crate) fn note_current_clipboard(&self, id: Uuid) {
-        *self.current_clipboard.lock().expect("current clipboard lock") = Some(id);
+        self.clipboard_usage.lock().expect("clipboard usage lock").note_current(id);
+    }
+
+    pub(crate) fn clipboard_image_capture(&self) -> ClipboardImageCapture {
+        let clipboard = self.clipboard_usage.lock().expect("clipboard usage lock");
+        ClipboardImageCapture { previous: clipboard.current, generation: clipboard.generation }
+    }
+
+    pub(crate) fn protect_clipboard_read(self: &Arc<Self>, id: Option<Uuid>) -> Arc<ClipboardRead> {
+        let item = id.map(|id| id.to_string());
+        let mut clipboard = self.clipboard_usage.lock().expect("clipboard usage lock");
+        if let Some(item) = &item {
+            *clipboard.readers.entry(item.clone()).or_default() += 1;
+        } else {
+            clipboard.raw_readers += 1;
+        }
+        Arc::new(ClipboardRead { storage: Arc::clone(self), item })
     }
 
     fn ensure_media_capacity(
-        &self, tx: &rusqlite::Transaction<'_>, owner: DeviceId, additional: u64, replace_oldest: bool,
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        owner: DeviceId,
+        additional: u64,
+        eviction: Option<(&ClipboardUsage, Option<Uuid>)>,
     ) -> Result<bool, StorageError> {
         let limit = self.media_capture_budget.load(AtomicOrdering::Relaxed);
         if limit == u64::MAX || additional == 0 {
@@ -3814,8 +3900,13 @@ impl Storage {
         if excess == 0 {
             return Ok(true);
         }
-        if replace_oldest && additional <= limit {
-            let current = self.current_clipboard.lock().expect("current clipboard lock").map(|id| id.to_string());
+        if let Some((clipboard, replacement)) = eviction.filter(|_| additional <= limit) {
+            // A raw blob read has no item ID. Keep all candidates until it finishes.
+            if clipboard.raw_readers != 0 {
+                return Ok(false);
+            }
+            let current = clipboard.current.map(|id| id.to_string());
+            let replacement = replacement.map(|id| id.to_string());
             let mut stmt = tx.prepare(
                 "SELECT p.id, COALESCE(m.stored_bytes, CASE
                     WHEN EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
@@ -3826,15 +3917,19 @@ impl Storage {
                    AND p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.is_pinned = 0
                    AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                    AND NOT EXISTS (SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1)
-                   AND (?2 IS NULL OR p.id != ?2)
+                   AND (?2 IS NULL OR p.id != ?2 OR (p.id = ?3 AND p.primary_type = ?4))
                    AND stored > 0
                  ORDER BY p.updated_phys_ms, p.updated_logical, p.id",
             )?;
-            let mut rows = stmt.query(params![owner.to_hex(), current])?;
+            let mut rows = stmt.query(params![owner.to_hex(), current, replacement, PasteType::Image.as_u8()])?;
             let mut victims = Vec::new();
             while excess > 0 {
                 let Some(row) = rows.next()? else { break };
-                victims.push(row.get::<_, String>(0)?);
+                let id = row.get::<_, String>(0)?;
+                if clipboard.readers.contains_key(&id) {
+                    continue;
+                }
+                victims.push(id);
                 excess = excess.saturating_sub(row.get::<_, i64>(1)?.max(0) as u64);
             }
             if excess == 0 {
@@ -4146,7 +4241,7 @@ impl Storage {
                 continue;
             }
             if record.primary_type.is_media_or_file()
-                && !self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes, false)?
+                && !self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes, None)?
             {
                 out_of_space.insert(*source);
                 continue;
@@ -4165,6 +4260,7 @@ impl Storage {
                 manifest_hashes: hashes,
                 component_sources: &[],
                 stored_media_bytes: record.primary_type.is_media_or_file().then_some(record.total_size_bytes),
+                clipboard_image_capture: None,
             })?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
             tx.execute("INSERT OR REPLACE INTO backup_restore_sources VALUES (?1, ?2, ?3, ?4, ?5)",
