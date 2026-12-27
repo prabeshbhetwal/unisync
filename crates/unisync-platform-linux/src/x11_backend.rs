@@ -64,7 +64,7 @@ struct X11Atoms {
     multiple: Atom,
     incr: Atom,
     atom_pair: Atom,
-    sel_prop: Atom,
+    password_hint: Atom,
     ts_prop: Atom,
     origin_marker: Atom,
     net_wm_pid: Atom,
@@ -87,7 +87,7 @@ impl X11Atoms {
             multiple: intern("MULTIPLE")?,
             incr: intern("INCR")?,
             atom_pair: intern("ATOM_PAIR")?,
-            sel_prop: intern("_UNISYNC_SEL_PROP")?,
+            password_hint: intern("x-kde-passwordManagerHint")?,
             ts_prop: intern("_UNISYNC_TS_PROP")?,
             origin_marker: intern(ORIGIN_MARKER_MIME)?,
             net_wm_pid: intern("_NET_WM_PID")?,
@@ -449,7 +449,7 @@ struct ActiveIncrTransfer {
     target: Atom,
     data: Arc<Vec<u8>>,
     offset: usize,
-    started_at: Instant,
+    last_progress: Instant,
 }
 
 struct ServedPayload {
@@ -590,7 +590,7 @@ async fn run_x11_owner_loop(
         if !incr_transfers.is_empty() {
             let stale_keys: Vec<(Window, Atom)> = incr_transfers
                 .iter()
-                .filter(|(_, tr)| tr.started_at.elapsed() >= INCR_STALE_TIMEOUT)
+                .filter(|(_, tr)| tr.last_progress.elapsed() >= INCR_STALE_TIMEOUT)
                 .map(|(k, _)| *k)
                 .collect();
             for key in stale_keys {
@@ -756,6 +756,7 @@ async fn run_x11_owner_loop(
                         {
                             finished = true;
                         } else {
+                            tr.last_progress = Instant::now();
                             let _ = conn.flush();
                         }
                     }
@@ -789,12 +790,7 @@ async fn run_x11_owner_loop(
                 current = None;
                 shared.has_payload.store(false, Ordering::Release);
                 *lock_unpoisoned(&shared.otp) = Weak::new();
-                let windows: Vec<Window> = incr_transfers.keys().map(|(w, _)| *w).collect();
-                incr_transfers.clear();
-                for w in windows {
-                    unsubscribe_requestor(&conn, w);
-                }
-                let _ = conn.flush();
+                // An accepted transfer keeps its own payload until the requestor finishes.
                 debug!("UniSync lost X11 CLIPBOARD ownership to another application");
             }
             _ => {}
@@ -1062,7 +1058,7 @@ fn fulfill_single_target(
             target,
             data: data.clone(),
             offset: 0,
-            started_at: Instant::now(),
+            last_progress: Instant::now(),
         },
     );
     true
@@ -1340,7 +1336,27 @@ fn read_owner_attribution(
             _ => break,
         }
     }
-    (None, None)
+    // Selection owners often use a hidden window with no WM_CLASS or _NET_WM_PID.
+    // XRes can identify the local client that created that window.
+    use x11rb::protocol::res::{query_client_ids, ClientIdMask, ClientIdSpec};
+    let spec = [ClientIdSpec {
+        client: start_win,
+        mask: ClientIdMask::LOCAL_CLIENT_PID,
+    }];
+    let process_name = query_client_ids(conn, &spec)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| {
+            reply
+                .ids
+                .into_iter()
+                .find(|id| id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID)
+                .and_then(|id| id.value.first().copied())
+        })
+        .filter(|pid| *pid > 0)
+        .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
+    (process_name.clone(), process_name)
 }
 
 fn read_selection_target_raw(
@@ -1350,8 +1366,13 @@ fn read_selection_target_raw(
     owner_before: Window,
     target: Atom,
 ) -> Result<Option<(Atom, u8, Vec<u8>)>, LinuxPlatformError> {
-    let _ = conn.delete_property(req_win, atoms.sel_prop);
-    conn.convert_selection(req_win, atoms.clipboard, target, atoms.sel_prop, CURRENT_TIME)
+    // This private request window can use the target atom as its reply property.
+    // Different targets therefore cannot overwrite one another's replies.
+    let property = target;
+    let metadata =
+        target == atoms.targets || target == atoms.password_hint || target == atoms.timestamp;
+    let _ = conn.delete_property(req_win, property);
+    conn.convert_selection(req_win, atoms.clipboard, target, property, CURRENT_TIME)
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("convert_selection: {e}")))?;
     conn.flush()
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
@@ -1372,7 +1393,7 @@ fn read_selection_target_raw(
                     if sn.property == NONE {
                         return Ok(None);
                     }
-                    if sn.property == atoms.sel_prop {
+                    if sn.property == property {
                         break 'wait sn.property;
                     }
                 }
@@ -1409,9 +1430,9 @@ fn read_selection_target_raw(
         ));
     }
     if reply.bytes_after != 0 {
-        if target == atoms.targets {
+        if metadata {
             return Err(LinuxPlatformError::InvalidPayload(
-                "X11 TARGETS exceeded the clipboard read limit".into(),
+                "X11 selection metadata exceeded the clipboard read limit".into(),
             ));
         }
         return Ok(None);
@@ -1456,10 +1477,13 @@ fn read_selection_target_raw(
             if chunk_reply.bytes_after != 0
                 || accumulated.len().saturating_add(chunk_reply.value.len()) > MAX_READ_BYTES
             {
-                // An unfinished INCR transfer cannot share this property with another request.
-                return Err(LinuxPlatformError::InvalidPayload(
-                    "X11 INCR selection exceeded the clipboard read limit".into(),
-                ));
+                if metadata {
+                    return Err(LinuxPlatformError::InvalidPayload(
+                        "X11 INCR metadata exceeded the clipboard read limit".into(),
+                    ));
+                }
+                // Each requested format has its own property. Other formats may still fit.
+                return Ok(None);
             }
             final_type = chunk_reply.type_;
             final_format = chunk_reply.format;
@@ -1629,6 +1653,53 @@ pub fn read_x11_snapshot(
     result
 }
 
+fn read_selection_timestamp(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    window: Window,
+    owner: Window,
+) -> Result<Option<u32>, LinuxPlatformError> {
+    match read_selection_target_raw(conn, atoms, window, owner, atoms.timestamp)? {
+        Some((kind, 32, bytes)) if kind == u32::from(AtomEnum::INTEGER) => {
+            let bytes = bytes.try_into().map_err(|_| {
+                LinuxPlatformError::InvalidPayload("invalid X11 selection timestamp".into())
+            })?;
+            Ok(Some(u32::from_ne_bytes(bytes)))
+        }
+        Some(_) => Err(LinuxPlatformError::InvalidPayload("invalid X11 TIMESTAMP format".into())),
+        None => Ok(None),
+    }
+}
+
+fn verify_selection_unchanged(
+    conn: &RustConnection,
+    atoms: X11Atoms,
+    window: Window,
+    owner: Window,
+    timestamp: Option<u32>,
+) -> Result<(), LinuxPlatformError> {
+    if timestamp.is_some() && read_selection_timestamp(conn, atoms, window, owner)? != timestamp {
+        return Err(LinuxPlatformError::TornRead);
+    }
+    let actual = conn
+        .get_selection_owner(atoms.clipboard)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.owner);
+    if actual != Some(owner) {
+        return Err(LinuxPlatformError::TornRead);
+    }
+    Ok(())
+}
+
+fn decode_x11_text(kind: Atom, bytes: &[u8]) -> String {
+    if kind == u32::from(AtomEnum::STRING) {
+        bytes.iter().copied().map(char::from).collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 fn read_x11_snapshot_with_window(
     conn: &RustConnection,
     atoms: X11Atoms,
@@ -1637,6 +1708,8 @@ fn read_x11_snapshot_with_window(
     policy: &PrivacyPolicyConfig,
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
     let (source_app_id, source_app_name) = read_owner_attribution(conn, atoms, owner_before);
+
+    let timestamp = read_selection_timestamp(conn, atoms, req_win, owner_before)?;
 
     // Get the advertised formats before asking the owner for any clipboard content.
     let targets = read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?;
@@ -1664,14 +1737,8 @@ fn read_x11_snapshot_with_window(
     } else {
         // Some older selection owners explicitly refuse TARGETS. Probe the KDE privacy
         // marker before falling back to a legacy text target.
-        let hint = conn
-            .intern_atom(true, b"x-kde-passwordManagerHint")
-            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("X11 privacy format: {e}")))?
-            .reply()
-            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("X11 privacy format: {e}")))?
-            .atom;
-        if hint != NONE
-            && read_selection_target_raw(conn, atoms, req_win, owner_before, hint)?.is_some()
+        if read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.password_hint)?
+            .is_some()
         {
             return Err(LinuxPlatformError::ProtectedSelection);
         }
@@ -1731,14 +1798,7 @@ fn read_x11_snapshot_with_window(
 
     // If file formats are advertised (and confirmed file://), do not waste work reading images/text
     if advertised_has_gnome_file_format(&advertised_formats) || has_file_uri {
-        let owner_after = conn
-            .get_selection_owner(atoms.clipboard)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.owner);
-        if owner_after != Some(owner_before) {
-            return Err(LinuxPlatformError::TornRead);
-        }
+        verify_selection_unchanged(conn, atoms, req_win, owner_before, timestamp)?;
         return match resolve_linux_snapshot_disposition(
             &advertised_formats,
             has_file_uri,
@@ -1789,10 +1849,10 @@ fn read_x11_snapshot_with_window(
         "TEXT",
     ] {
         if let Some((_, atom)) = find_advertised_atom(&advertised, &[text_target]) {
-            if let Some((_, _, bytes)) =
+            if let Some((kind, _, bytes)) =
                 read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
             {
-                let s = String::from_utf8_lossy(&bytes).into_owned();
+                let s = decode_x11_text(kind, &bytes);
                 if !s.is_empty() {
                     plain_text = Some(s);
                     break;
@@ -1826,10 +1886,10 @@ fn read_x11_snapshot_with_window(
                 .map(|c| c.reply())
             {
                 if let Ok(atom) = atom_reply.map(|r| r.atom) {
-                    if let Some((_, _, bytes)) =
+                    if let Some((kind, _, bytes)) =
                         read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
                     {
-                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                        let s = decode_x11_text(kind, &bytes);
                         if !s.is_empty() {
                             plain_text = Some(s);
                             break;
@@ -1840,15 +1900,7 @@ fn read_x11_snapshot_with_window(
         }
     }
 
-    // Torn-read check
-    let owner_after = conn
-        .get_selection_owner(atoms.clipboard)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| r.owner);
-    if owner_after != Some(owner_before) {
-        return Err(LinuxPlatformError::TornRead);
-    }
+    verify_selection_unchanged(conn, atoms, req_win, owner_before, timestamp)?;
 
     match resolve_linux_snapshot_disposition(
         &advertised_formats,

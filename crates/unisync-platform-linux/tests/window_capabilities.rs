@@ -168,21 +168,21 @@ fn capability_matrix_is_exhaustive_and_never_overpromises() {
                 name: "Hyprland".into(),
             }),
             true,
-            LinuxOverlayAnchorStrategy::LayerShellCentered,
-            true, // wtype works
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
+            false, // wtype works
         ),
         (
             Some(WaylandCompositor::Wlroots {
                 name: "Sway".into(),
             }),
             true,
-            LinuxOverlayAnchorStrategy::LayerShellCentered,
-            true,
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
+            false,
         ),
         (
             Some(WaylandCompositor::KdeKWin),
-            true,
-            LinuxOverlayAnchorStrategy::LayerShellCentered,
+            false,
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
             false, // KWin blocks wtype
         ),
         (
@@ -193,8 +193,8 @@ fn capability_matrix_is_exhaustive_and_never_overpromises() {
         ),
         (
             Some(WaylandCompositor::Cosmic),
-            true,
-            LinuxOverlayAnchorStrategy::LayerShellCentered,
+            false,
+            LinuxOverlayAnchorStrategy::CompositorCenteredFallback,
             false, // COSMIC copy-only
         ),
         (

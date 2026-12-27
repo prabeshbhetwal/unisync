@@ -680,6 +680,20 @@ pub fn fingerprint_files(paths: &[PathBuf]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uri_lists_ignore_non_file_schemes_with_multibyte_characters() {
+        let parsed = parse_uri_list("smb://équipe/share\r\nfile:///tmp/local.txt\r\n".as_bytes());
+        assert!(parsed.has_file_uri);
+        assert_eq!(parsed.paths, vec![PathBuf::from("/tmp/local.txt")]);
+    }
+
+    #[test]
+    fn rtf_padding_removal_preserves_interior_binary_nul() {
+        let input = b"{\\rtf1\\bin3 A\0B}\0\0";
+        let expected = b"{\\rtf1\\bin3 A\0B}";
+        assert_eq!(trim_rtf_nul_padding(input.to_vec()).as_deref(), Some(expected.as_slice()));
+    }
     use image::{ImageBuffer, Rgb};
     use unisync_protocol::{BlobRef, DeviceId, HlcTimestamp, PasteRepresentation};
     use uuid::Uuid;

@@ -21,7 +21,7 @@ unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 tokio.workspace = true
 tracing.workspace = true
 wl-clipboard-rs = "0.9.5"
-x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
+x11rb = { version = "0.13", default-features = false, features = ["res", "xfixes"] }
 zeroize.workspace = true
 
 [dev-dependencies]

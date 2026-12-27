@@ -391,10 +391,13 @@ pub fn escape_xdg_desktop_exec(exec_path: &str) -> String {
     for ch in unquoted.chars() {
         match ch {
             '%' => escaped.push_str("%%"),
-            '\\' | '"' | '`' | '$' if needs_quotes => {
-                escaped.push('\\');
+            '\\' if needs_quotes => escaped.push_str(r"\\\\"),
+            '"' | '`' | '$' if needs_quotes => {
+                // The desktop-entry string parser consumes one level before Exec quoting.
+                escaped.push_str(r"\\");
                 escaped.push(ch);
             }
+            '\t' => escaped.push_str(r"\t"),
             _ => escaped.push(ch),
         }
     }
@@ -1115,6 +1118,14 @@ pub fn classify_wayland_watch_stderr(stderr: &str) -> WaylandWatchExitKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_clipboard_write_advances_local_revision() {
+        let mut guard = LinuxRemoteRevisionGuard::new();
+        let baseline = guard.local_generation();
+        guard.note_self_write(vec![[1; 32]], None);
+        assert_ne!(guard.local_generation(), baseline);
+    }
     use crate::media::{fingerprint_files, fingerprint_image};
     use std::path::PathBuf;
 
@@ -1506,7 +1517,11 @@ mod tests {
         );
         assert_eq!(
             escape_xdg_desktop_exec("/opt/My Apps/UniSync 100%/$bin/unisync"),
-            "\"/opt/My Apps/UniSync 100%%/\\$bin/unisync\" --minimized"
+            r#""/opt/My Apps/UniSync 100%%/\\$bin/unisync" --minimized"#
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec(r"/opt/a\b"),
+            r#""/opt/a\\\\b" --minimized"#
         );
         assert_eq!(
             escape_xdg_desktop_exec("/usr/bin/unisync --minimized"),

@@ -389,6 +389,11 @@ mod platform {
     }
 
     fn publish_otp(id: Option<u128>, code: &str) -> Result<(), LinuxPlatformError> {
+        let generation = begin_explicit_write();
+        commit_explicit_write(generation, || publish_otp_current(id, code))
+    }
+
+    fn publish_otp_current(id: Option<u128>, code: &str) -> Result<(), LinuxPlatformError> {
         let code = code.trim();
         if code.is_empty() {
             return Err(LinuxPlatformError::InvalidPayload("empty OTP".into()));
@@ -462,7 +467,8 @@ mod platform {
                     targets.push(("UTF8_STRING".into(), b.clone()));
                     targets.push(("text/plain;charset=utf-8".into(), b.clone()));
                     targets.push(("text/plain".into(), b.clone()));
-                    targets.push(("STRING".into(), b.clone()));
+                    let latin1 = plain.chars().map(|ch| u8::try_from(u32::from(ch)).unwrap_or(b'?')).collect();
+                    targets.push(("STRING".into(), latin1));
                     targets.push(("TEXT".into(), b));
                 }
                 if let Some(html) = &txt.html {
@@ -585,36 +591,40 @@ mod platform {
         res
     }
 
+    static CLIPBOARD_WRITE_GATE: Mutex<()> = Mutex::new(());
+    static EXPLICIT_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn explicit_generation() -> u64 {
+        EXPLICIT_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn begin_explicit_write() -> u64 {
+        EXPLICIT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1)
+    }
+
+    fn commit_explicit_write<T>(
+        generation: u64,
+        write: impl FnOnce() -> Result<T, LinuxPlatformError>,
+    ) -> Result<T, LinuxPlatformError> {
+        let _gate = lock_unpoisoned(&CLIPBOARD_WRITE_GATE);
+        if generation != explicit_generation() {
+            return Err(LinuxPlatformError::ActionFailed(
+                "A newer clipboard copy superseded this request".into(),
+            ));
+        }
+        write()
+    }
+
     /// Writes UTF-8 text to the Linux clipboard (X11 or Wayland), suppressing self-echoes.
     pub fn write_clipboard_text(text: &str) -> Result<(), LinuxPlatformError> {
-        let write_gen = begin_global_self_write(text);
+        let generation = begin_explicit_write();
         let prepared = PreparedLinuxWrite::Text(PreparedLinuxTextWrite {
             plain: Some(text.to_string()),
             html: None,
             rtf: None,
         });
-        let res = match effective_clipboard_backend_live() {
-            DisplayBackend::Wayland => match write_wayland_prepared(&prepared) {
-                Ok(()) => Ok(()),
-                Err(LinuxPlatformError::CompositorUnsupported(msg)) => {
-                    mark_wayland_data_control_unsupported();
-                    if has_x11_display() {
-                        write_x11_prepared(&prepared, "unisync-text")
-                    } else {
-                        Err(LinuxPlatformError::CompositorUnsupported(msg))
-                    }
-                }
-                Err(LinuxPlatformError::NoClipboardBackend) if has_x11_display() => {
-                    write_x11_prepared(&prepared, "unisync-text")
-                }
-                Err(err) => Err(err),
-            },
-            DisplayBackend::X11 => write_x11_prepared(&prepared, "unisync-text"),
-        };
-        if res.is_err() {
-            abort_global_self_write(write_gen);
-        }
-        res
+        commit_explicit_write(generation, || apply_prepared_write_blocking(&prepared, "unisync-text"))
     }
 
     /// Writes raw image bytes (PNG/JPEG/BMP/TIFF) to the Linux clipboard, validating and
@@ -624,9 +634,12 @@ mod platform {
         declared_mime: &str,
         origin_tag: &str,
     ) -> Result<(), LinuxPlatformError> {
+        let generation = begin_explicit_write();
         let img = prepare_linux_image_write(bytes, declared_mime)
             .map_err(LinuxPlatformError::InvalidPayload)?;
-        apply_prepared_write_blocking(&PreparedLinuxWrite::Image(img), origin_tag)
+        commit_explicit_write(generation, || {
+            apply_prepared_write_blocking(&PreparedLinuxWrite::Image(img), origin_tag)
+        })
     }
 
     /// Writes file paths (`text/uri-list` + `x-special/gnome-copied-files`) to the Linux clipboard.
@@ -634,12 +647,15 @@ mod platform {
         paths: Vec<PathBuf>,
         origin_tag: &str,
     ) -> Result<(), LinuxPlatformError> {
+        let generation = begin_explicit_write();
         if paths.is_empty() {
             return Err(LinuxPlatformError::InvalidPayload(
                 "file list must not be empty".into(),
             ));
         }
-        apply_prepared_write_blocking(&PreparedLinuxWrite::Files(paths), origin_tag)
+        commit_explicit_write(generation, || {
+            apply_prepared_write_blocking(&PreparedLinuxWrite::Files(paths), origin_tag)
+        })
     }
 
     async fn prepare_record_write(
@@ -765,7 +781,12 @@ mod platform {
                 LinuxPlatformError::BackendUnavailable(format!("read task failed: {e}"))
             })?;
             match res {
-                Err(LinuxPlatformError::TornRead | LinuxPlatformError::ReadTimedOut)
+                Err(
+                    LinuxPlatformError::TornRead
+                    | LinuxPlatformError::ReadTimedOut
+                    | LinuxPlatformError::BackendUnavailable(_)
+                    | LinuxPlatformError::Io(_),
+                )
                     if attempt < MAX_TORN_READ_RETRIES =>
                 {
                     tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
@@ -966,12 +987,15 @@ mod platform {
                 }
             }
 
-            let Some(poll_res) = session
+            let Some(mut poll_res) = session
                 .while_active(read_snapshot_with_torn_retry(policy, &session))
                 .await
             else {
                 continue;
             };
+            if wayland_watcher.as_ref().is_some_and(|watcher| watcher.has_pending_change()) {
+                poll_res = Err(LinuxPlatformError::TornRead);
+            }
             let saw_torn_read = matches!(poll_res, Err(LinuxPlatformError::TornRead));
             if saw_torn_read {
                 // Re-arm event watcher so a copy from a slow X11/Wayland app is retried instead of dropped!
@@ -1059,7 +1083,9 @@ mod platform {
                     recovered,
                     next_delay,
                 } => {
-                    baseline_needed = false;
+                    if !saw_torn_read {
+                        baseline_needed = false;
+                    }
                     if recovered {
                         info!("linux clipboard monitor recovered");
                     }
@@ -1187,6 +1213,7 @@ mod platform {
                             let prep_policy = privacy_policy.clone();
                             let prep_guard = revision_guard.clone();
                             let prep_hlc = record.updated_hlc;
+                            let manual_baseline = explicit_generation();
                             let prep_task = tokio::spawn(async move {
                                 let Some(Ok(live_hash_before)) = session
                                     .while_active(probe_live_clipboard_fingerprint(
@@ -1240,6 +1267,10 @@ mod platform {
                                             else {
                                                 return Ok(());
                                             };
+                                            let _gate = lock_unpoisoned(&CLIPBOARD_WRITE_GATE);
+                                            if manual_baseline != explicit_generation() {
+                                                return Ok(());
+                                            }
                                             session
                                                 .commit(|| {
                                                     if !evaluate_engine_remote_policy(
@@ -1419,6 +1450,7 @@ mod platform {
             record: PasteRecord,
             plain_text_only: bool,
         ) -> Result<(), LinuxPlatformError> {
+            let generation = begin_explicit_write();
             let prepared = prepare_record_write(
                 &self.engine,
                 &self.staging_root,
@@ -1433,8 +1465,13 @@ mod platform {
 
             let written_hashes = fingerprints_for_prepared(&prepared);
             let origin = record.id.to_string();
+            let revision = self.revision_guard.clone();
             let res = tokio::task::spawn_blocking(move || {
-                apply_prepared_write_blocking(&prepared, &origin)
+                commit_explicit_write(generation, || {
+                    apply_prepared_write_blocking(&prepared, &origin)?;
+                    lock_unpoisoned(&revision).note_self_write(written_hashes, None);
+                    Ok(())
+                })
             })
             .await
             .map_err(|e| {
@@ -1444,7 +1481,6 @@ mod platform {
                 // Record materialization only AFTER the OS clipboard write succeeded.
                 self.engine
                     .note_clipboard_materialized(&record, plain_text_only);
-                lock_unpoisoned(&self.revision_guard).note_self_write(written_hashes, None);
             }
             res
         }
