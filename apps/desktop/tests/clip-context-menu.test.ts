@@ -959,6 +959,10 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     expect(workSafeEntries.some(e => e.id === "batch-pin")).toBe(false);
     expect(workSafeEntries.some(e => e.id === "batch-move-work")).toBe(false);
     expect(workSafeEntries.some(e => e.id === "batch-move-personal")).toBe(false);
+    const canPaste = buildClipContextMenuSections({
+      mode: "multi", items: allPinnedWork, primaryItem: allPinnedWork[0], surface: "quick-shelf", capabilities: fullCaps,
+    }).flatMap(section => section.entries);
+    expect(canPaste.find(e => e.id === "paste-sequential")?.label).toBe("Paste the first of 2, queue the rest");
     // paste-sequential requires canAutoPaste
     expect(workSafeEntries.some(e => e.id === "paste-sequential")).toBe(false);
   });

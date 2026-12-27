@@ -980,7 +980,7 @@ function buildSingleOtpSections(
   const cleanupEntries: ContextMenuEntry<ClipContextActionId>[] = [
     {
       id: "burn-otp",
-      label: "Burn code everywhere",
+      label: "Delete code on all devices",
       icon: "burn",
       danger: true,
     },
@@ -991,7 +991,7 @@ function buildSingleOtpSections(
     },
     {
       id: "dismiss-otp-suppress",
-      label: "Dismiss and mute sender",
+      label: "Stop detecting codes from this sender",
       icon: "bell-off",
     },
   ];
@@ -1020,7 +1020,7 @@ function buildMultiClipSections(
   if (capabilities.canSequentialPaste && capabilities.canAutoPaste) {
     pasteEntries.push({
       id: "paste-sequential",
-      label: `Paste ${count} sequentially`,
+      label: `Paste the first of ${count}, queue the rest`,
       icon: "paste",
     });
   }
