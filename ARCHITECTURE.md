@@ -175,7 +175,7 @@ listed under "Not protected" is a limit to plan around, not a bug to hide.
 
 ### Not protected, or protected only if you configure it
 
-- **The Rust relay is open unless a token is set.** The Rust relay (`--token`, or `UNISYNC_RELAY_TOKEN`) accepts mailbox requests from anyone who can reach it when no token is configured. The Cloudflare Worker refuses mailbox requests without `RELAY_TOKEN` unless `ALLOW_OPEN_RELAY=true` is set. The Worker's `/healthz` and `/health` probes are always open. Set the token before the relay is reachable from the internet. Treat an unauthenticated relay as a public storage service that can be abused.
+- **Relays need a token to serve other machines.** The Rust relay refuses to start on an address other machines can reach unless a token is set (`--token`, or `UNISYNC_RELAY_TOKEN`). With `--allow-open` it accepts mailbox requests from anyone who can reach it. The Cloudflare Worker refuses mailbox requests without `RELAY_TOKEN` unless `ALLOW_OPEN_RELAY=true` is set. The Worker's `/healthz` and `/health` probes are always open. Set the token before the relay is reachable from the internet. Treat an unauthenticated relay as a public storage service that can be abused.
 - **Relay metadata is visible even with a token.** The relay operator, and for the Worker the Cloudflare account holder, can see routing tags, envelope sizes, per-tag sequence numbers, timing and time-to-live. Tags are blind to the Circle members, but activity patterns are not hidden.
 - **Delivery is not guaranteed by the relay.** An operator can drop, delay or refuse envelopes.
 - **Transport fallbacks reveal network metadata.** Tier 3 `iroh` can use public relay servers for NAT traversal. Those servers see IP addresses and connection timing, not content.
