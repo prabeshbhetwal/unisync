@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.12.2] - 2026-12-22
+## [0.12.2] - 2026-12-27
 
 ### Fixed
 - Recover Team sharing decisions and retry pending responses when paired devices reconnect, even after a sender restarts on a new port.
@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - On Android, receive Team offers while UniSync runs in the background and open them directly from the notification. Keep verification-code alerts separate when they show the same digits.
 - On iOS, reconnect and refresh Team Inbox when you reopen UniSync. Receive arrival notifications when iOS grants background execution.
 - On desktop, recover incoming verification codes and Team offers after a backlog. Keep Clipboard and Paste Stack actions in order when you use them quickly.
+- Restore the desktop verification-code banner layout. Dismiss one code without hiding the others, and validate custom rules before saving.
 
 ## [0.12.1] - 2026-12-21
 
