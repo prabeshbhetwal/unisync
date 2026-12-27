@@ -89,10 +89,39 @@ else
   fail "Cannot find $main_ref; fetch the main branch before running this check"
 fi
 
-# Build numbers must increase over the previous release tag, when one exists.
-previous=$(git tag --merged HEAD --list 'v*' --sort=-v:refname | grep -vxF "$tag" | head -n 1 || true)
+# Effective iOS build number per shipping target ("bundle-id number" lines) read from
+# a project.pbxproj on stdin. A target without its own CURRENT_PROJECT_VERSION
+# inherits the project-level value.
+ios_build_numbers() {
+  awk '
+    /isa = XCBuildConfiguration;/ { inblock = 1; bid = ""; ver = ""; next }
+    inblock && /^[[:space:]]*PRODUCT_BUNDLE_IDENTIFIER = / { bid = $3; sub(/;$/, "", bid) }
+    inblock && /^[[:space:]]*CURRENT_PROJECT_VERSION = / { ver = $3; sub(/;$/, "", ver) }
+    inblock && /^[[:space:]][[:space:]]};/ {
+      inblock = 0
+      if (bid == "") { if (ver != "") project = ver }
+      else if (ver != "") { target[bid] = ver }
+      else if (!(bid in target)) { target[bid] = "" }
+    }
+    END { for (b in target) { v = target[b]; if (v == "") v = project; print b, v } }
+  '
+}
+
+# The previous release is the highest stable vX.Y.Z tag on this commit's history
+# that is strictly lower than this version. Pre-release tags and the tag itself do not count.
+previous=$(
+  git tag --merged HEAD --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$tag" |
+  while read -r candidate; do
+    older=$(printf '%s\n%s\n' "${candidate#v}" "$version" | sort -V | head -n 1)
+    if [ "$older" = "${candidate#v}" ] && [ "${candidate#v}" != "$version" ]; then
+      echo "$candidate"
+    fi
+  done | sort -V | tail -n 1
+) || true
+
+# Build numbers must increase over that previous release, when one exists.
 if [ -z "$previous" ]; then
-  echo "note no earlier release tag; build number increase not checked"
+  echo "note no earlier stable release tag; build number increase not checked"
 else
   current_code=$(awk -F' = ' '/versionCode = /{print $2; exit}' apps/android/app/build.gradle.kts)
   previous_code=$(git show "$previous:apps/android/app/build.gradle.kts" | awk -F' = ' '/versionCode = /{print $2; exit}')
@@ -102,13 +131,19 @@ else
     echo "ok   Android versionCode $current_code (previous $previous_code)"
   fi
 
-  current_build=$(grep -o 'CURRENT_PROJECT_VERSION = [0-9]*;' apps/ios/UniSync.xcodeproj/project.pbxproj | grep -o '[0-9]*' | sort -n | tail -n 1)
-  previous_build=$(git show "$previous:apps/ios/UniSync.xcodeproj/project.pbxproj" 2>/dev/null | grep -o 'CURRENT_PROJECT_VERSION = [0-9]*;' | grep -o '[0-9]*' | sort -n | tail -n 1 || true)
-  if [ -n "$previous_build" ] && [ "$current_build" -le "$previous_build" ]; then
-    fail "iOS CURRENT_PROJECT_VERSION $current_build must be greater than $previous_build from $previous"
-  else
-    echo "ok   iOS CURRENT_PROJECT_VERSION $current_build (previous ${previous_build:-none})"
-  fi
+  current_ios=$(ios_build_numbers < apps/ios/UniSync.xcodeproj/project.pbxproj)
+  previous_ios=$(git show "$previous:apps/ios/UniSync.xcodeproj/project.pbxproj" 2>/dev/null | ios_build_numbers || true)
+  for bundle in org.unisync.ios org.unisync.ios.share; do
+    current_build=$(printf '%s\n' "$current_ios" | awk -v b="$bundle" '$1 == b { print $2 }')
+    previous_build=$(printf '%s\n' "$previous_ios" | awk -v b="$bundle" '$1 == b { print $2 }')
+    if [ -z "$current_build" ]; then
+      fail "iOS target $bundle has no CURRENT_PROJECT_VERSION"
+    elif [ -n "$previous_build" ] && [ "$current_build" -le "$previous_build" ]; then
+      fail "iOS $bundle CURRENT_PROJECT_VERSION $current_build must be greater than $previous_build from $previous"
+    else
+      echo "ok   iOS $bundle CURRENT_PROJECT_VERSION $current_build (previous ${previous_build:-none})"
+    fi
+  done
 fi
 
 if [ "$failures" -gt 0 ]; then
