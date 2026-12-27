@@ -68,14 +68,14 @@ import org.unisync.android.ui.state.discardStagedBackup
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.mergeVaultBackup
 import org.unisync.android.ui.state.pickerResolver
-import org.unisync.android.ui.state.restoredMessage
+import org.unisync.android.ui.state.skippedNote
 import org.unisync.android.ui.state.stageBackup
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.io.File
 import java.io.IOException
 import java.io.Serializable
 
-private data class VaultExport(val file: File, val bytes: Long) : Serializable
+private data class VaultExport(val file: File, val bytes: Long, val skipped: String = "") : Serializable
 private fun backupLocked() = UniSyncBridge.workspace("backup.status").getBoolean("work_safe")
 
 @Composable
@@ -189,7 +189,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         if (backupLocked()) throw BackupNotice(LOCKED)
                         saveBackup(context, encrypted, uri)
                     }
-                    VaultWork.success = "Encrypted backup saved · ${formatBytes(encrypted.bytes)}"
+                    VaultWork.success = "Encrypted backup saved · ${formatBytes(encrypted.bytes)}${if (encrypted.skipped.isEmpty()) "" else ".${encrypted.skipped}"}"
                     actions.confirmFeedback()
                 } finally {
                     encrypted.file.discardStagedBackup()
@@ -223,13 +223,12 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         perform("Encrypting history…", "Couldn’t create a backup. Check available space and try again.") {
             var file: File? = null
             try {
-                val bytes = withContext(Dispatchers.IO) {
-                    val result = UniSyncBridge.workspace("backup.export", JSONObject().put("passphrase", secret))
-                    file = File(result.getString("path"))
-                    result.getLong("bytes")
+                val result = withContext(Dispatchers.IO) {
+                    UniSyncBridge.workspace("backup.export", JSONObject().put("passphrase", secret))
+                        .also { file = File(it.getString("path")) }
                 }
                 val encrypted = checkNotNull(file)
-                pendingExport = VaultExport(encrypted, bytes)
+                pendingExport = VaultExport(encrypted, result.getLong("bytes"), skippedNote(result))
                 try {
                     save.launch(encrypted.name)
                 } catch (_: IllegalStateException) {
@@ -252,10 +251,10 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         clearSecret()
         perform("Verifying and merging…", "Couldn’t restore. Check the passphrase and backup file.") {
             try {
-                val count = withContext(Dispatchers.IO) { mergeVaultBackup(source, secret) }
+                val restored = withContext(Dispatchers.IO) { mergeVaultBackup(source, secret) }
                 source.file.discardStagedBackup()
                 selected = null
-                VaultWork.success = restoredMessage(count)
+                VaultWork.success = restored.message
             } finally {
                 if (!VaultWork.visible) source.file.discardStagedBackup()
             }

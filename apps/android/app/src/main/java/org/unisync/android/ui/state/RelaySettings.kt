@@ -43,9 +43,12 @@ internal fun saveRelay(
     if (!prefs.updateRelay(url, if (keepsToken) null else enteredToken)) {
         return RelayResult(false, "Couldn't save the relay securely")
     }
-    val ok = configured(url, if (keepsToken) saved.token else enteredToken, configure)
+    val response = runCatching { configure(url, if (keepsToken) saved.token else enteredToken) }.getOrNull()
+    val ok = response?.optBoolean("ok") == true
     prefs.updateRelayActive(ok)
-    RelayResult(ok, if (ok) "Relay saved" else "Couldn't apply relay")
+    // The engine's optional warning (for example about a plain http:// address) is shown, not hidden.
+    val warning = response?.optString("warning").orEmpty()
+    RelayResult(ok, if (!ok) "Couldn't apply relay" else if (warning.isEmpty()) "Relay saved" else "Relay saved. $warning")
 }
 
 /** Gives the engine the saved relay when sync starts. Blocking. */

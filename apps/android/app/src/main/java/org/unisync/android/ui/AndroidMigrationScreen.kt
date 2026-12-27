@@ -60,7 +60,8 @@ import org.unisync.android.ui.state.BackupNotice
 import org.unisync.android.ui.state.discardStagedBackup
 import org.unisync.android.ui.state.isVaultBackup
 import org.unisync.android.ui.state.mergeVaultBackup
-import org.unisync.android.ui.state.restoredMessage
+import org.unisync.android.ui.state.VaultRestored
+import org.unisync.android.ui.state.skippedNote
 import org.unisync.android.ui.state.stageBackup
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -123,14 +124,14 @@ internal class AndroidMigrationModel : ViewModel() {
                         val profile = UniSyncForegroundService.profileDirectory(context)
                         val response = UniSyncBridge.restoreMigration(it, profile.absolutePath, passphrase)
                         check(response.optBoolean("ok")) { response.optString("error", "Restore failed") }
+                        VaultRestored(null, skippedNote(response)).takeIf { it.skipped.isNotEmpty() }
                     }
-                    null
                 }.onSuccess { UniSyncPrefs.setSetupUnfinished(context, false) }
             }
             restoring = false
-            result.onSuccess { count ->
-                if (count != null) {
-                    Toast.makeText(context, "${restoredMessage(count)} Pair your devices again.", Toast.LENGTH_LONG).show()
+            result.onSuccess { restored ->
+                if (restored != null) {
+                    Toast.makeText(context, "${restored.message} Pair your devices again.", Toast.LENGTH_LONG).show()
                 }
                 completed = true
             }.onFailure {
@@ -140,7 +141,7 @@ internal class AndroidMigrationModel : ViewModel() {
     }
 
     /** A clip backup is merged into an open vault, so this phone is set up first. */
-    private suspend fun restoreClips(context: Context, archive: Uri, passphrase: String): Int {
+    private suspend fun restoreClips(context: Context, archive: Uri, passphrase: String): VaultRestored {
         val profile = UniSyncForegroundService.profileDirectory(context)
         if (!profile.isDirectory) UniSyncPrefs.setSetupUnfinished(context, true)
         check(profile.mkdirs() || profile.isDirectory) { "The UniSync profile folder could not be created" }

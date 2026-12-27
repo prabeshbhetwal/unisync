@@ -99,6 +99,15 @@ class RelaySettingsTest {
     }
 
     @Test
+    fun anEngineWarningIsShownWithTheSavedMessage() {
+        val warned = saveRelay(prefs, "http://relay.example/sync", "t") { _, _ ->
+            JSONObject().put("ok", true).put("warning", "This address isn't encrypted.")
+        }
+        assertEquals("Relay saved. This address isn't encrypted.", warned.message)
+        assertEquals("Relay saved", saveRelay(prefs, "wss://relay.example/sync", "t") { _, _ -> JSONObject().put("ok", true) }.message)
+    }
+
+    @Test
     fun serversDifferByHostPortOrScheme() {
         assertTrue(sameRelayServer("https://a.example", "https://a.example:443/x"))
         assertFalse(sameRelayServer("https://a.example", "https://b.example"))

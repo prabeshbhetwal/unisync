@@ -61,14 +61,14 @@ internal fun isVaultBackup(context: Context, uri: Uri): Boolean {
     return header.contentEquals(VAULT_HEADER)
 }
 
-/** Merges a staged backup into the open vault and returns how many clips were added or updated. */
-internal fun mergeVaultBackup(source: VaultImport, passphrase: String): Int {
+/** Merges a staged backup into the open vault: how many clips were added or updated, and what was left out. */
+internal fun mergeVaultBackup(source: VaultImport, passphrase: String): VaultRestored {
     val args = JSONObject().put("id", source.id).put("passphrase", passphrase).put("confirmMerge", true)
     val result = UniSyncBridge.workspace("backup.restore", args)
     if (result.optBoolean("mergeInterrupted")) {
         throw BackupNotice("Merge interrupted. Some clips may have been restored.")
     }
-    return result.getInt("imported")
+    return VaultRestored(result.getInt("imported"), skippedNote(result))
 }
 
 internal fun restoredMessage(count: Int): String = when (count) {
