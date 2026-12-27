@@ -237,6 +237,7 @@ struct NativeEditTextResult: Decodable, Sendable {
 
 struct NativeUpdatedResult: Decodable, Sendable {
     let updated: Bool
+    let warning: String?
 }
 
 struct NativeDeviceNameResult: Decodable, Sendable {

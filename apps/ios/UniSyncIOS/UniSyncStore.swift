@@ -3169,14 +3169,19 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             }
             guard let self else { return }
             do {
-                let _: NativeUpdatedResult = try Self.decode(response)
+                let result: NativeUpdatedResult = try Self.decode(response)
                 self.relayConfigured = !cleanURL.isEmpty
-                self.hapticSuccessCount += 1
-                self.showToast(
-                    cleanURL.isEmpty ? "Offline relay cleared" : "Offline relay saved",
-                    symbol: "checkmark.circle.fill",
-                    kind: .success
-                )
+                if let warning = result.warning {
+                    self.hapticWarningCount += 1
+                    self.message = "Offline relay saved. \(warning)"
+                } else {
+                    self.hapticSuccessCount += 1
+                    self.showToast(
+                        cleanURL.isEmpty ? "Offline relay cleared" : "Offline relay saved",
+                        symbol: "checkmark.circle.fill",
+                        kind: .success
+                    )
+                }
                 self.refreshPresence()
             } catch {
                 self.message = "Could not configure relay: \(error.localizedDescription)"
