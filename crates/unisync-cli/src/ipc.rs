@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use unisync_core::{
-    classify_smart_lens, detect_entities, now_unix_ms, resolve_capture_space, CaptureContext,
+    classify_smart_lens, detect_entities, now_unix_ms,
     ClipboardProbe, EngineEvent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
     ReliableEventStream, ShelfSearchFilter, TeamCircleRecord, TeamInboxItemRow, TransferStatus,
     UniSyncEngine,
@@ -641,44 +641,20 @@ async fn dispatch_ipc(
             tab_domain,
             space,
         } => {
-            let spaces_state = engine.get_spaces_state();
-            let focus_lock = if spaces_state.enabled && spaces_state.work_safe {
-                Some(SpaceId::Work)
-            } else {
-                space
-            };
-            let rules = engine.storage().list_space_routing_rules().unwrap_or_default();
-            let capture_ctx = CaptureContext {
-                focus_lock,
-                device_role: engine.local_profile().space_role(),
-                browser_profile: browser_profile_hint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                active_domain: tab_domain
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                fallback_space: SpaceId::Personal,
-                ..Default::default()
-            };
-            let decision = resolve_capture_space(&capture_ctx, &rules);
             match engine
-                .capture_local_text_in_space(
+                .capture_local_text_with_hints(
                     text,
-                    None,
-                    None,
                     &ClipboardProbe {
                         source_app_name: Some("unisync-cli".into()),
                         ..Default::default()
                     },
-                    decision.space,
+                    browser_profile_hint,
+                    tab_domain,
+                    space,
                 )
                 .await
             {
-                Ok(Some(rec)) => {
+                Ok(Some((rec, decision))) => {
                     let resolved_space = engine
                         .storage()
                         .get_item_space(rec.id)
@@ -1658,6 +1634,8 @@ pub struct DaemonEventStats {
     pub team_offers_received: u64,
     pub direct_offers_received: u64,
     pub transfers_completed: u64,
+    pub urgent_lag_recoveries: u64,
+    pub urgent_skipped: u64,
     pub non_urgent_lag_recoveries: u64,
     pub non_urgent_skipped: u64,
     pub last_reconciled_connected_peers: usize,
@@ -1669,7 +1647,7 @@ pub struct DaemonEventStats {
 ///
 /// Consumes [`UniSyncEngine::subscribe_reliable`] so urgent OTP, Team Offer, Direct File Offer,
 /// Personal Clip, and Peer lifecycle arrivals are never dropped even if a burst overflows the
-/// non-urgent broadcast ring, and reconciles live snapshots whenever non-urgent lag occurs.
+/// non-urgent broadcast ring. Reconcile snapshots on either kind of lag.
 pub struct DaemonEventMonitor {
     stats: Arc<Mutex<DaemonEventStats>>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -1687,7 +1665,12 @@ impl DaemonEventMonitor {
         let stats = Arc::new(Mutex::new(DaemonEventStats::default()));
         let stats_task = Arc::clone(&stats);
         let task = tokio::spawn(async move {
+            let mut reconciled_gap = None;
             while let Some(item) = stream.recv().await {
+                let urgent_gap = matches!(&item, ReliableEngineEvent::UrgentLagged { .. });
+                if matches!(&item, ReliableEngineEvent::Event(_)) {
+                    reconciled_gap = None;
+                }
                 match item {
                     ReliableEngineEvent::Event(ev) => match *ev {
                         EngineEvent::RemotePasteReceived(rec) => {
@@ -1766,21 +1749,47 @@ impl DaemonEventMonitor {
                         }
                         _ => {}
                     },
-                    ReliableEngineEvent::NonUrgentLagged { skipped } => {
-                        let connected_peers = engine.connected_peers().await.len();
-                        let active_otps = engine.list_active_otps().map(|v| v.len()).unwrap_or(0);
-                        let pending_team_offers = engine.list_pending_team_offers().len();
+                    ReliableEngineEvent::UrgentLagged { skipped }
+                    | ReliableEngineEvent::NonUrgentLagged { skipped } => {
+                        // Adjacent evicted matrices may report individual gaps. Count
+                        // each one, but only take one snapshot per contiguous gap.
                         {
                             let mut st = stats_task.lock().unwrap_or_else(|e| e.into_inner());
-                            st.non_urgent_lag_recoveries += 1;
-                            st.non_urgent_skipped = st.non_urgent_skipped.saturating_add(skipped);
-                            st.last_reconciled_connected_peers = connected_peers;
-                            st.last_reconciled_active_otps = active_otps;
-                            st.last_reconciled_pending_team_offers = pending_team_offers;
+                            let counter = if urgent_gap {
+                                &mut st.urgent_skipped
+                            } else {
+                                &mut st.non_urgent_skipped
+                            };
+                            *counter = counter.saturating_add(skipped);
                         }
-                        info!(
-                            "non-urgent broadcast stream lagged by {skipped}; urgent lane lossless (reconciled peers={connected_peers} active_otps={active_otps} pending_team_offers={pending_team_offers})"
-                        );
+                        if reconciled_gap == Some(urgent_gap) {
+                            continue;
+                        }
+                        if urgent_gap {
+                            warn!(skipped, "urgent arrivals unavailable after replay");
+                        }
+                        let connected_peers = engine.connected_peers().await.len();
+                        let snapshots = Arc::clone(&engine);
+                        let result = tokio::task::spawn_blocking(move || {
+                            let otps = snapshots.list_active_otps().map(|v| v.len()).ok();
+                            (otps, snapshots.list_pending_team_offers().len())
+                        })
+                        .await;
+                        let Ok((Some(active_otps), pending_team_offers)) = result else {
+                            warn!("could not reconcile event snapshots after lag");
+                            continue;
+                        };
+                        reconciled_gap = Some(urgent_gap);
+                        let mut st = stats_task.lock().unwrap_or_else(|e| e.into_inner());
+                        if urgent_gap {
+                            st.urgent_lag_recoveries += 1;
+                        } else {
+                            st.non_urgent_lag_recoveries += 1;
+                        }
+                        st.last_reconciled_connected_peers = connected_peers;
+                        st.last_reconciled_active_otps = active_otps;
+                        st.last_reconciled_pending_team_offers = pending_team_offers;
+                        info!(skipped, urgent_gap, "reconciled daemon snapshots after event lag");
                     }
                 }
             }
@@ -1845,7 +1854,9 @@ pub async fn transact(data_dir: &Path, req: IpcRequest) -> Result<IpcResponse, i
     })?;
     let ep: CliEndpointFile = serde_json::from_str(&raw).map_err(|error| {
         eprintln!("corrupt cli-endpoint.json: {error}");
-        1
+        // No request has been sent. Offline-capable commands can attempt recovery
+        // under instance.lock, just as for a missing or unreachable endpoint.
+        3
     })?;
     let mut stream =
         match tokio::time::timeout(IPC_CLIENT_CONNECT_TIMEOUT, TcpStream::connect(&ep.addr)).await {
@@ -2742,6 +2753,7 @@ mod tests {
         .unwrap();
         assert!(clamped.ok);
         assert_eq!(clamped.data["space"], "work");
+        assert_eq!(clamped.data["space_routing_reason"], "focus_lock:work");
 
         drop(ipc_a);
         engine_a.shutdown();
@@ -2821,6 +2833,86 @@ mod tests {
         }
 
         drop(ipc);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ipc_copy_text_combines_scope_url_and_schedule_with_browser_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_owned(),
+            "IpcRouting".into(),
+            PlatformKind::Windows,
+        );
+        cfg.bind_addr = ([127, 0, 0, 1], 0).into();
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        engine.set_spaces_enabled(true).unwrap();
+        let copy = |text: &str, profile: Option<&str>, domain: Option<&str>| {
+            dispatch_ipc_local(
+                engine.clone(),
+                IpcRequest::CopyText {
+                    text: text.into(),
+                    browser_profile_hint: profile.map(str::to_owned),
+                    tab_domain: domain.map(str::to_owned),
+                    space: None,
+                },
+            )
+        };
+        let check_work = |resp: IpcResponse, tier: &str| {
+            assert!(resp.ok, "{resp:?}");
+            assert_eq!(resp.data["space"], "work");
+            assert_eq!(resp.data["space_routing_tier"], tier);
+            let id = Uuid::parse_str(resp.data["id"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                engine.storage().get_item_space(id).unwrap(),
+                Some((SpaceId::Work, false))
+            );
+        };
+        engine
+            .set_active_space_scope(unisync_core::SpaceScope::Work)
+            .unwrap();
+        check_work(copy("ordinary CLI copy", None, None).await, "fallback");
+        check_work(
+            copy("neutral hint", Some("Default"), None).await,
+            "fallback",
+        );
+        engine
+            .set_active_space_scope(unisync_core::SpaceScope::Both)
+            .unwrap();
+        check_work(
+            copy("https://linear.app/issue", None, None).await,
+            "default_heuristic",
+        );
+        check_work(
+            copy("https://linear.app/blank", None, Some(" ")).await,
+            "default_heuristic",
+        );
+        let tab = copy("https://linear.app/other", None, Some("example.invalid")).await;
+        assert!(tab.ok, "{tab:?}");
+        assert_eq!(tab.data["space"], "personal");
+        engine.update_spaces_preferences(Some(false), None).unwrap();
+        let disabled = copy("https://linear.app/disabled", None, None).await;
+        assert!(disabled.ok, "{disabled:?}");
+        assert_eq!(disabled.data["space"], "personal");
+        engine.update_spaces_preferences(Some(true), None).unwrap();
+
+        engine
+            .upsert_space_routing_rule(unisync_core::SpaceRoutingRule {
+                rule_id: "all-day".into(),
+                match_kind: unisync_core::SpaceRuleMatchKind::Schedule,
+                pattern: "daily 00:00-24:00".into(),
+                target_space: SpaceId::Work,
+                priority: 1,
+                enabled: true,
+            })
+            .unwrap();
+        check_work(copy("scheduled copy", None, None).await, "rule_match");
+        check_work(
+            copy("scheduled browser copy", Some("Personal"), None).await,
+            "rule_match",
+        );
         engine.shutdown();
     }
 
@@ -2928,8 +3020,14 @@ mod tests {
             }
         });
 
-        // 1. Explicit space=Work, browser_profile_hint=Work, and tab_domain=linear.app
+        // 1. Exercise explicit, browser-hinted and ordinary unhinted CLI routing.
         let work_reqs = [
+            IpcRequest::CopyText {
+                text: "https://linear.app/confidential-work".into(),
+                browser_profile_hint: None,
+                tab_domain: None,
+                space: None,
+            },
             IpcRequest::CopyText {
                 text: "CONFIDENTIAL-WORK-EXPLICIT-PAYLOAD".into(),
                 browser_profile_hint: None,
@@ -2979,7 +3077,7 @@ mod tests {
         assert!(control_resp.ok);
         let control_id = Uuid::parse_str(control_resp.data["id"].as_str().unwrap()).unwrap();
 
-        // Wait for WorkOnly peer to receive all 3 Work clips AND PersonalOnly peer to receive control.
+        // Wait for WorkOnly peer to receive all Work clips AND PersonalOnly peer to receive control.
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let work_ok = work_ids

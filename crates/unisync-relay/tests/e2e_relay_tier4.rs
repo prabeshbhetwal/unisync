@@ -1,8 +1,9 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use unisync_core::{
@@ -265,31 +266,45 @@ async fn e2e_relay_binary_auth_persistence_across_restart_and_decrypt() {
     let relay_bin = env!("CARGO_BIN_EXE_unisync-relay");
     let token = "relay-binary-bearer-token-e2e-2026";
 
-    // Reserve an ephemeral loopback port cleanly before starting the binary
-    let bind_addr = {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap()
-    };
-    let base_url = format!("http://{bind_addr}");
     let http = reqwest::Client::new();
 
     async fn spawn_relay_bin(
         bin: &str,
-        addr: SocketAddr,
         token: &str,
         data_dir: &Path,
         http: &reqwest::Client,
-    ) -> tokio::process::Child {
+    ) -> (tokio::process::Child, String) {
         let mut cmd = Command::new(bin);
-        cmd.args(["--bind", &addr.to_string(), "--token", token, "--data-dir"])
+        cmd.args(["--bind", "127.0.0.1:0", "--token", token, "--data-dir"])
             .arg(data_dir)
             .env_remove("UNISYNC_RELAY_IN_MEMORY")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let child = cmd.spawn().expect("spawn unisync-relay binary");
-        let health_url = format!("http://{addr}/healthz");
+        let mut child = cmd.spawn().expect("spawn unisync-relay binary");
+        // Read the actual bound address from this child, including after restart.
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let addr = timeout(Duration::from_secs(10), async {
+            while let Some(line) = output.next_line().await.unwrap() {
+                if let Some((_, rest)) = line.split_once("listening on http://") {
+                    return rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<SocketAddr>()
+                        .unwrap();
+                }
+            }
+            panic!("relay exited before reporting its listening address");
+        })
+        .await
+        .expect("relay reported its bound address");
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(addr.port(), 0);
+        tokio::spawn(async move { while let Ok(Some(_)) = output.next_line().await {} });
+        let base_url = format!("http://{addr}");
+        let health_url = format!("{base_url}/healthz");
         timeout(Duration::from_secs(10), async {
             loop {
                 if let Ok(resp) = http.get(&health_url).send().await {
@@ -302,11 +317,11 @@ async fn e2e_relay_binary_auth_persistence_across_restart_and_decrypt() {
         })
         .await
         .expect("unisync-relay binary became healthy");
-        child
+        (child, base_url)
     }
 
     // 1. Start binary instance #1
-    let mut proc1 = spawn_relay_bin(relay_bin, bind_addr, token, &data_dir, &http).await;
+    let (mut proc1, base_url) = spawn_relay_bin(relay_bin, token, &data_dir, &http).await;
 
     let circle_id = CircleId([0x77; 16]);
     let epoch = 4u64;
@@ -374,7 +389,7 @@ async fn e2e_relay_binary_auth_persistence_across_restart_and_decrypt() {
     proc1.kill().await.unwrap();
     let _ = proc1.wait().await;
 
-    let mut proc2 = spawn_relay_bin(relay_bin, bind_addr, token, &data_dir, &http).await;
+    let (mut proc2, base_url) = spawn_relay_bin(relay_bin, token, &data_dir, &http).await;
 
     // 3. Recipient pulls sequenced mailbox entries after relay restart & decrypts exact payload
     let tag_hex = hex::encode(compute_relay_routing_tag(circle_id, epoch));

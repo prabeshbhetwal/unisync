@@ -302,6 +302,47 @@ fn sync_directory(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Make each new storage directory entry durable before descending into it.
+/// A bare relative storage name has the current directory as its parent.
+#[cfg(unix)]
+fn create_storage_root(
+    root: &Path,
+    mut sync_parent: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let root = std::path::absolute(root)?;
+    let mut missing = Vec::new();
+    for dir in root.ancestors() {
+        if dir.try_exists()? {
+            break;
+        }
+        missing.push(dir);
+    }
+    for dir in missing.into_iter().rev() {
+        let parent = dir
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing filesystem root"))?;
+        let created = match fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => false,
+            Err(e) => return Err(e),
+        };
+        if let Err(err) = sync_parent(parent) {
+            // Leave a retry able to recreate and sync the entry. Never remove
+            // a pre-existing directory or anything another writer put inside.
+            if created {
+                fs::remove_dir(dir).map_err(|cleanup| {
+                    std::io::Error::new(
+                        err.kind(),
+                        format!("parent sync failed: {err}. Directory cleanup failed: {cleanup}"),
+                    )
+                })?;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 fn persist_state_atomic(
     storage_dir: &Path,
     legacy_global_floor: u64,
@@ -475,6 +516,9 @@ impl MailboxStore {
             return Ok(store);
         };
 
+        #[cfg(unix)]
+        create_storage_root(&root, sync_directory)?;
+        // The root sync below also commits the envelopes directory entry.
         let env_root = envelopes_root(&root);
         fs::create_dir_all(&env_root)?;
 
@@ -2604,6 +2648,32 @@ mod tests {
         }
         fs::write(&path, r#"{"schema_version":1,"last_sequence":42}"#).unwrap();
         assert_eq!(load_persisted_state(dir.path()).unwrap().0, 42);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nested_storage_root_syncs_each_new_entry_and_propagates_failure() {
+        let dir = tempdir().unwrap();
+        let base = std::path::absolute(dir.path()).unwrap();
+        let root = base.join("a/b/relay");
+        let mut synced = Vec::new();
+        create_storage_root(&root, |parent| {
+            synced.push(parent.to_owned());
+            sync_directory(parent)
+        })
+        .unwrap();
+        assert_eq!(synced, [base.clone(), base.join("a"), base.join("a/b")]);
+        create_storage_root(&root, |_| panic!("existing directories need no creation")).unwrap();
+
+        let failed = root.join("new/store");
+        FAIL_NEXT_SYNC.set(true);
+        let result = MailboxStore::open(Some(failed.clone()), 1000, 8, 60);
+        assert!(
+            matches!(result, Err(e) if e.to_string().contains("injected directory sync failure"))
+        );
+        assert!(!root.join("new").exists());
+        MailboxStore::open(Some(failed.clone()), 1000, 8, 60).unwrap();
+        assert!(envelopes_root(&failed).is_dir());
     }
 
     #[test]

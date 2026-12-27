@@ -29,9 +29,9 @@ use crate::team_shield::{
     DEFAULT_OVERRIDDEN_SECRET_TTL_MS,
 };
 use crate::team_storage::{
-    PeerConsentOutcome, StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
+    PeerConsentOutcome, PendingTeamRemoval, StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
     TeamDispatchItemDecision, TeamDispatchItemRow, TeamDispatchRow, TeamDispatchStatus,
-    TeamInboxItemRow,
+    TeamInboxItemRow, TeamStreamGrant,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -65,7 +65,14 @@ const TEAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 // a circle. Never use this value for membership, signing or dispatch.
 const HOST_CHOOSES: TeamCircleId = TeamCircleId([0; 16]);
 const TEAM_NEARBY_APPROVAL_WINDOW: Duration = Duration::from_secs(60);
-const TEAM_CONSENT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const TEAM_DISPATCH_CLOSED: u32 = 0x5444;
+const TEAM_DISPATCH_EXPIRED: u32 = 0x5445;
+
+enum InlineReply {
+    Received,
+    Expired,
+    Incompatible,
+}
 const TEAM_COMPLETE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 const TEAM_AUTO_ACCEPT_UNDER_10MB_BYTES: u64 = 10 * 1024 * 1024;
 const TEAM_ASSIGNMENT_SLOTS: [u8; 6] = [0, 1, 2, 4, 5, 6];
@@ -309,6 +316,7 @@ struct ActiveTeamPeerLink {
     peer_ed25519: [u8; 32],
     remote_addr: SocketAddr,
     superseded: Arc<tokio::sync::Notify>,
+    peer_boot_id: Uuid,
     latency_ms: Option<f64>,
 }
 
@@ -335,9 +343,16 @@ enum NearbyApproval {
     Create(Box<TeamCircleManager>, oneshot::Sender<TeamCircleId>),
 }
 
+// A reasonless cancellation is also sent by pre-recovery peers for a
+// completed offer. Only use this explicit marker for a confirmed cancellation.
+const TEAM_RECOVERY_CANCELLED: &str = "Recipient cancelled this delivery";
+const TEAM_RECOVERY_EXPIRED: &str = "Recipient expired this delivery";
+const TEAM_RECOVERY_REJECTED: &str = "Recipient rejected delivery recovery";
+
 enum OfferReply {
     Ack,
     Replay,
+    Recovery(Box<TeamWireMessage>),
     Reject,
 }
 
@@ -358,10 +373,6 @@ struct OutgoingDispatchState {
     batch_id: BatchId,
     team_circle_id: TeamCircleId,
     recipient_device_id: DeviceId,
-    source_records: HashMap<u32, PasteRecord>,
-    item_primary_blob_hashes: HashMap<u32, [u8; 32]>,
-    item_blobs: HashMap<u32, Vec<PlannedBlobSlice>>,
-    overridden_indices: HashSet<u32>,
     consent_tx: Option<oneshot::Sender<TeamConsentDecision>>,
     pending_decision: Option<TeamConsentDecision>,
     complete_tx: Option<oneshot::Sender<TeamCompleteAckResult>>,
@@ -373,6 +384,7 @@ struct OutgoingDispatchState {
 struct ApplyTeamEpochsOutcome {
     key_grant_rejected: bool,
     self_removed: bool,
+    persistence_failed: bool,
 }
 
 struct TeamCompleteAckResult {
@@ -401,6 +413,35 @@ struct IncomingDispatchCollector {
 }
 
 impl IncomingDispatchCollector {
+    // Validate the entire accepted subset before installing any part of the
+    // manifest. A retransmission may reuse completed blobs only for an exact replay.
+    fn receive_inline(&mut self, payloads: Vec<TeamItemPayload>) -> bool {
+        if self.finalized || payloads.len() != self.accepted_indices.len() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        for p in &payloads {
+            if !seen.insert(p.item_index) || !self.accepted_indices.contains(&p.item_index)
+                || self.summaries.get(&p.item_index).is_none_or(|s| {
+                    s.team_item_id != p.team_item_id || s.content_hash != p.content_hash
+                        || s.primary_type != p.primary_type || s.total_size_bytes != p.total_size_bytes
+                })
+                || p.validate_file_paths().is_err()
+                || (self.inline_received && self.payloads.get(&p.item_index) != Some(p))
+            {
+                return false;
+            }
+        }
+        if !self.inline_received {
+            for payload in payloads {
+                self.expected_blobs.extend(expected_blobs_for_payload(payload.item_index, &payload));
+                self.payloads.insert(payload.item_index, payload);
+            }
+            self.inline_received = true;
+        }
+        true
+    }
+
     fn from_decision(
         offer: &PendingIncomingTeamOffer,
         decision: &TeamConsentDecision,
@@ -443,7 +484,68 @@ impl IncomingDispatchCollector {
     }
 }
 
+type TeamDial = tokio::sync::Mutex<Option<String>>;
+
+// Reserve capacity before spawning. A slow peer must not fill the runtime
+// with waiters, or prevent consent replies from making progress behind offers.
+const TEAM_RETRIES_PER_KIND: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TeamRetryKind {
+    Offer,
+    Response,
+    Closure,
+}
+
+struct TeamRetryClaim {
+    runtime: Arc<TeamRuntime>,
+    id: DispatchId,
+}
+
+impl Drop for TeamRetryClaim {
+    fn drop(&mut self) {
+        self.runtime.retrying.lock().expect("team retry lock").remove(&self.id);
+    }
+}
+
+// Reserve capacity before streaming, so a storage outage can never turn
+// acknowledged deliveries into an unbounded queue of payloads. Each slot
+// retains at most the already-validated aggregate, never clipboard data.
+const TEAM_RECEIPT_CAPACITY: usize = 256;
+const TEAM_RECEIPTS_PER_PEER: usize = TEAM_RECEIPT_CAPACITY / 4;
+struct ReceiptSlot {
+    peer: DeviceId,
+    digest: Option<([u8; 32], u64)>,
+}
+type ReceiptQueue = Mutex<HashMap<DispatchId, ReceiptSlot>>;
+
+// Only active work needs a reservation. After a timeout, a late ACK is
+// still validated against the durable selection and payload hashes.
+struct ReceiptAttempt<'a>(&'a ReceiptQueue, DispatchId);
+
+impl Drop for ReceiptAttempt<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.0.lock().expect("receipt queue");
+        if entries.get(&self.1).is_some_and(|slot| slot.digest.is_none()) {
+            entries.remove(&self.1);
+        }
+    }
+}
+
+#[cfg(test)]
+struct ReceiptPause {
+    recovery: bool,
+    decoded: oneshot::Sender<[u8; 32]>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 pub(super) struct TeamRuntime {
+    unstaged_receipts: ReceiptQueue,
+    receipt_handlers: RwLock<()>,
+    #[cfg(test)]
+    receipt_pause: Mutex<Option<ReceiptPause>>,
+    #[cfg(test)]
+    lose_expiry_reset: AtomicBool,
     user_keys: RwLock<UserIdentityKeys>,
     user_profile: RwLock<TeamUserProfile>,
     user_updated_at_ms: RwLock<u64>,
@@ -454,6 +556,13 @@ pub(super) struct TeamRuntime {
     pending_nearby_joins: Mutex<HashMap<Uuid, PendingTeamNearbyJoin>>,
     /// Strictly keyed by `(peer_device_id, team_circle_id)` per Wave 2 firewall spec.
     team_links: AsyncRwLock<HashMap<(DeviceId, TeamCircleId), ActiveTeamPeerLink>>,
+    team_dials: Mutex<HashMap<(DeviceId, TeamCircleId), std::sync::Weak<TeamDial>>>,
+    retrying: Mutex<HashMap<DispatchId, (TeamRetryKind, DeviceId)>>,
+    inflight_changed: Notify,
+    roster_changed: tokio::sync::watch::Sender<()>,
+    // Under the registry lock, None means retry the current signed snapshot.
+    // Some(status) is a credential wipe for a removed local member.
+    pending_governance: Mutex<HashMap<TeamCircleId, Option<TeamCircleStatus>>>,
     team_peer_addrs: Mutex<HashMap<(DeviceId, TeamCircleId), Vec<SocketAddr>>>,
     discovered_team_rooms: RwLock<HashMap<TeamCircleId, DiscoveredTeamRoom>>,
     pending_incoming_offers: Mutex<HashMap<DispatchId, PendingIncomingTeamOffer>>,
@@ -466,6 +575,34 @@ pub(super) struct TeamRuntime {
 }
 
 impl TeamRuntime {
+    fn claim_retry(
+        self: &Arc<Self>, id: DispatchId, kind: TeamRetryKind, peer: DeviceId,
+    ) -> Option<TeamRetryClaim> {
+        let mut active = self.retrying.lock().expect("team retry lock");
+        let lane = active.values().filter(|(k, _)| *k == kind);
+        if active.contains_key(&id)
+            || lane.clone().count() >= TEAM_RETRIES_PER_KIND
+            || lane.filter(|(_, device)| *device == peer).count() >= TEAM_RETRIES_PER_KIND / 4
+        {
+            return None;
+        }
+        active.insert(id, (kind, peer));
+        Some(TeamRetryClaim { runtime: self.clone(), id })
+    }
+
+    // Concurrent callers for a peer share one attempt, including its failure.
+    // The next independent attempt gets a fresh slot after the last waiter exits.
+    fn dial_slot(&self, peer: DeviceId, team: TeamCircleId) -> Arc<TeamDial> {
+        let mut dials = self.team_dials.lock().expect("team dials lock");
+        dials.retain(|_, slot| slot.strong_count() > 0);
+        let slot = dials.entry((peer, team)).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let dial = Arc::new(TeamDial::new(None));
+            *slot = Arc::downgrade(&dial);
+            dial
+        })
+    }
+
     pub(super) fn load_or_init(
         storage: &Storage,
         identity: &DeviceIdentity,
@@ -487,11 +624,41 @@ impl TeamRuntime {
 
         // Hydrate active Team Circles from SQLCipher into the shared `TeamCircleRegistry`.
         let _ = storage.purge_expired_team_data(now);
+        // A verified removal can outlive a failed roster write. Replay it
+        // before loading any old roster or allowing a peer to authenticate.
+        let mut pending_governance = HashMap::new();
+        let mut replacements = Vec::new();
+        for (tid, change) in storage.pending_team_removals()? {
+            match change {
+                PendingTeamRemoval::Replace(snapshot) => {
+                    let mgr = TeamCircleManager::from_snapshot(*snapshot)?;
+                    let role = mgr.role_of_device(&identity.device_id()).unwrap_or(TeamRole::Member);
+                    if storage.save_team_circle_snapshot(mgr.snapshot(), role).is_err() {
+                        pending_governance.insert(tid, None);
+                        replacements.push(mgr);
+                    }
+                }
+                PendingTeamRemoval::Wipe(status) => {
+                    if storage.wipe_team_circle_credentials(tid, status, now).is_err() {
+                        pending_governance.insert(tid, Some(status));
+                    }
+                }
+            }
+        }
         let stored_circles = storage.list_team_circles(true)?;
         {
             let mut reg = team_circles.write().expect("team_circles lock");
+            for mgr in replacements {
+                if !mgr.is_dissolved() && mgr.is_active_device(&identity.device_id())
+                    && mgr.policy().expires_at_ms.is_none_or(|exp| exp > now)
+                {
+                    reg.insert(mgr);
+                }
+            }
             for rec in stored_circles {
-                if rec.expires_at_ms.is_some_and(|exp| exp <= now) {
+                if pending_governance.contains_key(&rec.team_circle_id)
+                    || rec.expires_at_ms.is_some_and(|exp| exp <= now)
+                {
                     continue;
                 }
                 if let Ok(Some(snap)) = storage.load_team_circle_snapshot(rec.team_circle_id) {
@@ -518,8 +685,9 @@ impl TeamRuntime {
         let mut outgoing_dispatches = HashMap::new();
         let mut incoming_collectors = HashMap::new();
         let mut batch_receipts = HashMap::new();
-        storage.recover_team_consents()?;
         let self_device_id = identity.device_id();
+        storage.retire_unbound_team_offers(self_device_id, now)?;
+        storage.recover_team_consents(self_device_id, now)?;
         {
             let reg = team_circles.read().expect("team_circles lock");
             {
@@ -597,40 +765,6 @@ impl TeamRuntime {
                     if item_rows.is_empty() || item_rows.len() != row.total_items as usize {
                         continue;
                     }
-                    let mut source_records = HashMap::with_capacity(item_rows.len());
-                    let mut item_primary_blob_hashes = HashMap::new();
-                    let mut item_blobs = HashMap::new();
-                    let mut overridden_indices = HashSet::new();
-                    let mut valid = true;
-                    for it in &item_rows {
-                        if it.sender_overridden_secret {
-                            overridden_indices.insert(it.item_index);
-                        }
-                        let Some(src_id) = it.source_paste_id else {
-                            valid = false;
-                            break;
-                        };
-                        let Ok(Some((rec, _))) = storage.get_visible_item_with_space(src_id, now)
-                        else {
-                            valid = false;
-                            break;
-                        };
-                        if rec.content_hash != it.content_hash {
-                            valid = false;
-                            break;
-                        }
-                        let (ph, bl) = extract_planned_blobs(&rec);
-                        if let Some(h) = ph {
-                            item_primary_blob_hashes.insert(it.item_index, h);
-                        }
-                        if !bl.is_empty() {
-                            item_blobs.insert(it.item_index, bl);
-                        }
-                        source_records.insert(it.item_index, rec);
-                    }
-                    if !valid || source_records.len() != item_rows.len() {
-                        continue;
-                    }
                     if let Some(batch_id) = row.batch_id {
                         if let std::collections::hash_map::Entry::Vacant(slot) =
                             batch_receipts.entry(batch_id)
@@ -666,20 +800,21 @@ impl TeamRuntime {
                             });
                         }
                     }
+                    // Pending consent and interrupted streams need only the durable
+                    // manifest until a peer decision calls for an actual transfer.
+                    if row.accepted_items != 0 || row.status == TeamDispatchStatus::AwaitingConsent {
+                        continue;
+                    }
                     outgoing_dispatches.insert(
                         row.dispatch_id,
                         OutgoingDispatchState {
                             batch_id: row.batch_id.unwrap_or_default(),
                             team_circle_id: row.team_circle_id,
                             recipient_device_id: row.recipient_device_id,
-                            source_records,
-                            item_primary_blob_hashes,
-                            item_blobs,
-                            overridden_indices,
                             consent_tx: None,
-                            pending_decision: storage
-                                .team_consent(row.dispatch_id)?
-                                .map(|(d, _)| d),
+                            // Reload durable decisions on every retry. Only live responses
+                            // may bypass reconciliation via the pending-decision handoff.
+                            pending_decision: None,
                             complete_tx: None,
                             cancel_flag: Arc::new(AtomicBool::new(false)),
                             cancel_notify: Arc::new(Notify::new()),
@@ -698,7 +833,18 @@ impl TeamRuntime {
             active_room_codes: Mutex::new(HashMap::new()),
             join_rate_limiter: Mutex::new(TeamJoinRateLimiter::new()),
             pending_nearby_joins: Mutex::new(HashMap::new()),
+            unstaged_receipts: Mutex::new(HashMap::new()),
+            receipt_handlers: RwLock::new(()),
+            #[cfg(test)]
+            receipt_pause: Mutex::new(None),
+            #[cfg(test)]
+            lose_expiry_reset: AtomicBool::new(false),
             team_links: AsyncRwLock::new(HashMap::new()),
+            team_dials: Mutex::new(HashMap::new()),
+            retrying: Mutex::new(HashMap::new()),
+            inflight_changed: Notify::new(),
+            roster_changed: tokio::sync::watch::channel(()).0,
+            pending_governance: Mutex::new(pending_governance),
             team_peer_addrs: Mutex::new(HashMap::new()),
             discovered_team_rooms: RwLock::new(HashMap::new()),
             pending_incoming_offers: Mutex::new(pending_incoming_offers),
@@ -994,6 +1140,15 @@ fn build_sanitized_team_payload(
     }
 }
 
+// Bind the complete sanitized payload, including OCR and other derived
+// metadata that can change independently of the primary content hash.
+fn team_payload_digest(payload: &TeamItemPayload) -> Result<[u8; 32], EngineError> {
+    let mut digest = blake3::Hasher::new();
+    ciborium::into_writer(payload, &mut digest)
+        .map_err(|e| EngineError::State(format!("Could not bind Team payload: {e}")))?;
+    Ok(*digest.finalize().as_bytes())
+}
+
 fn extract_planned_blobs(rec: &PasteRecord) -> (Option<[u8; 32]>, Vec<PlannedBlobSlice>) {
     let mut primary_hash = None;
     let mut slices = Vec::new();
@@ -1026,6 +1181,70 @@ fn extract_planned_blobs(rec: &PasteRecord) -> (Option<[u8; 32]>, Vec<PlannedBlo
         }
     }
     (primary_hash, slices)
+}
+
+fn valid_team_manifest(row: &TeamDispatchRow, items: &[TeamDispatchItemRow]) -> bool {
+    let mut ids = HashSet::new();
+    !items.is_empty()
+        && items.len() <= MAX_TEAM_DISPATCH_ITEMS
+        && items.len() == row.total_items as usize
+        && items.iter().enumerate().all(|(idx, item)| {
+            let summary = &item.summary;
+            item.dispatch_id == row.dispatch_id
+                && item.item_index as usize == idx
+                && item.item_index == summary.item_index
+                && item.team_item_id == summary.team_item_id
+                && ids.insert(item.team_item_id)
+                && item.content_hash == summary.content_hash
+                && item.primary_type == summary.primary_type
+                && item.total_size_bytes == summary.total_size_bytes
+                && item.sender_overridden_secret == summary.marked_sensitive
+        })
+}
+
+// Check the durable choice against each ledger independently. Unselected
+// incoming items remain Pending, while the sender marks them Skipped.
+fn matches_saved_receipt(
+    row: &TeamDispatchRow,
+    items: &[TeamDispatchItemRow],
+    decision: &TeamConsentDecision,
+    verified: &[(u32, [u8; 32])],
+    aggregate: [u8; 32],
+) -> bool {
+    let selected: HashSet<_> = match decision {
+        TeamConsentDecision::AcceptAll => items.iter().map(|i| i.item_index).collect(),
+        TeamConsentDecision::AcceptSubset { accepted_indices } => {
+            let indices: HashSet<_> = accepted_indices.iter().copied().collect();
+            if indices.len() != accepted_indices.len() {
+                return false;
+            }
+            indices
+        }
+        TeamConsentDecision::Declined { .. } => return false,
+    };
+    if verified.is_empty()
+        || selected.len() != verified.len()
+        || row.accepted_items as usize != verified.len()
+        || compute_aggregate_blake3(verified) != aggregate
+    {
+        return false;
+    }
+    let mut receipts = verified.iter();
+    items.iter().all(|item| {
+        let accepted = selected.contains(&item.item_index);
+        if accepted && receipts.next() != Some(&(item.item_index, item.content_hash)) {
+            return false;
+        }
+        let (expected, hash) = match (row.direction, accepted) {
+            (TeamDispatchDirection::Incoming, true) => {
+                (TeamDispatchItemDecision::Verified, Some(item.content_hash))
+            }
+            (TeamDispatchDirection::Incoming, false) => (TeamDispatchItemDecision::Pending, None),
+            (TeamDispatchDirection::Outgoing, true) => (TeamDispatchItemDecision::Accepted, None),
+            (TeamDispatchDirection::Outgoing, false) => (TeamDispatchItemDecision::Skipped, None),
+        };
+        item.decision == expected && item.verified_blake3 == hash
+    }) && receipts.next().is_none()
 }
 
 fn compute_aggregate_blake3(verified_items: &[(u32, [u8; 32])]) -> [u8; 32] {
@@ -1352,6 +1571,80 @@ impl UniSyncEngine {
         }
     }
 
+    // A receiver with no pending local work still needs to announce its
+    // new port to senders that only know the addresses from admission.
+    pub(super) fn reconnect_teams_after_port_change(self: &Arc<Self>) {
+        let me = self.device_id();
+        let port = self.local_quic_addr().port();
+        let mut contacts = Vec::new();
+        {
+            let reg = self.team_circles.read().expect("team_circles lock");
+            for tid in reg.circle_ids() {
+                let Some(team) = reg.get(&tid) else { continue };
+                let Some((_, local)) = team.find_device(&me) else { continue };
+                if team.is_dissolved() || team.policy().expires_at_ms.is_some_and(|t| t <= now_unix_ms())
+                    || local.profile.endpoints.iter().any(|ep| ep.port == port)
+                {
+                    continue;
+                }
+                for entry in team.active_devices() {
+                    let peer = entry.profile.device_id;
+                    if peer != me {
+                        contacts.push((peer, tid));
+                    }
+                }
+            }
+        }
+        if contacts.is_empty() {
+            return;
+        }
+        let mut stop = self.shutdown_tx.subscribe();
+        let engine = Arc::downgrade(self);
+        tokio::spawn(async move {
+            // A successful announcement only lasts for the lifetime of the
+            // peer's route cache. Watch the connection without occupying a
+            // dial permit, and announce again after the sender restarts.
+            let slots = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut workers = tokio::task::JoinSet::new();
+            for (peer, tid) in contacts {
+                let slots = slots.clone();
+                let engine = engine.clone();
+                workers.spawn(async move {
+                    let mut backoff = Duration::from_secs(1);
+                    loop {
+                        let Ok(permit) = slots.acquire().await else { return };
+                        let Some(eng) = engine.upgrade() else { return };
+                        if eng.connectivity.stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let active = eng.team_circles.read().expect("team_circles lock")
+                            .get(&tid).is_some_and(|team| {
+                                !team.is_dissolved() && team.is_active_device(&me)
+                                    && team.is_active_device(&peer)
+                                    && team.policy().expires_at_ms.is_none_or(|t| t > now_unix_ms())
+                            });
+                        if !active {
+                            return;
+                        }
+                        let result = eng.ensure_team_connected(peer, tid).await;
+                        drop(eng);
+                        drop(permit);
+                        if let Ok(conn) = result {
+                            conn.closed().await;
+                            backoff = Duration::from_secs(1);
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(60));
+                    }
+                });
+            }
+            tokio::select! {
+                _ = stop.recv() => (),
+                _ = async { while workers.join_next().await.is_some() {} } => (),
+            }
+        });
+    }
+
     // ── Team mDNS Background Lifecycle ──────────────────────────────────────────────────────────
 
     pub(super) fn start_team_mdns(self: &Arc<Self>) {
@@ -1473,6 +1766,24 @@ impl UniSyncEngine {
         rooms
     }
 
+    // Run before the final WAL checkpoint, after signalling the workers.
+    // Serialize with staging and keep unsuccessful writes for a later
+    // shutdown call if local storage is still unavailable.
+    pub(super) fn flush_team_receipts_on_shutdown(&self) {
+        // A handler that has decoded a completion must finish validation and
+        // its first journal attempt before the last flush. No async waits.
+        let _drained = self.team_runtime.receipt_handlers.write().expect("receipt handlers");
+        let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+        entries.retain(|&id, slot| {
+            let Some((digest, verified_at)) = &slot.digest else { return false };
+            if let Err(err) = self.storage.remember_team_receipt(id, digest, *verified_at) {
+                warn!(%id, "Could not journal verified Team receipt on shutdown: {err}");
+                return true;
+            }
+            false
+        });
+    }
+
     pub(super) fn shutdown_team_runtime(&self) {
         if let Some(disc) = self
             .team_runtime
@@ -1492,8 +1803,18 @@ impl UniSyncEngine {
 
     pub(super) fn purge_expired_team_state(&self) {
         let now = now_unix_ms();
-        let Ok(summary) = self.storage.purge_expired_team_data(now) else {
-            return;
+        // Use the same lock order as staging. A receipt that has already
+        // passed validation must survive a temporary journal failure. Only
+        // dispatch TTL is deferred, never circle expiry or revocation.
+        let summary = {
+            let entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+            let protected: Vec<_> = entries.iter()
+                .filter_map(|(id, slot)| slot.digest.map(|_| id.0))
+                .collect();
+            let Ok(summary) = self.storage.purge_team_data_preserving_receipts(now, &protected) else {
+                return;
+            };
+            summary
         };
         if summary.expired_dispatches > 0 {
             self.prune_finished_outgoing();
@@ -2637,14 +2958,7 @@ impl UniSyncEngine {
             (target_devices, outcome, remaining)
         };
 
-        // Immediately revoke active blob-pull capability grants & outbox dispatches for revoked devices.
-        for &revoked_dev in &revoked_devices {
-            let _ = self
-                .storage
-                .purge_outbox_for_device(team_circle_id, revoked_dev, now);
-        }
-
-        self.prune_finished_outgoing();
+        self.prune_revoked_team_dispatches(team_circle_id);
 
         // Send key-free revocation notice to revoked device(s), then immediately sever their links.
         let notice = TeamWireMessage::TeamRevocationNotice {
@@ -2668,6 +2982,7 @@ impl UniSyncEngine {
                     .close(QUIC_ERR_UNTRUSTED_TEAM_PEER.into(), b"revoked");
             }
         }
+        self.team_runtime.roster_changed.send_replace(());
 
         // Broadcast signed revocation epoch + hash-bound rotated key grant concurrently to remaining active members.
         let ep_msg = TeamWireMessage::TeamEpochUpdate(outcome.epoch);
@@ -2953,7 +3268,7 @@ impl UniSyncEngine {
         })?;
 
         let mut device_receipts = Vec::new();
-        let mut dispatch_jobs: Vec<DispatchId> = Vec::new();
+        let mut dispatch_jobs = Vec::new();
 
         for route in &plan.routes {
             if route.item_ids.is_empty() {
@@ -3008,26 +3323,17 @@ impl UniSyncEngine {
 
                 let dispatch_id = DispatchId::new();
                 let mut item_rows = Vec::with_capacity(records.len());
-                let mut source_records = HashMap::with_capacity(records.len());
-                let mut item_primary_blob_hashes = HashMap::new();
-                let mut item_blobs = HashMap::new();
-                let mut overridden_indices = HashSet::new();
                 let mut total_bytes = 0u64;
+                let mut bindings = Vec::with_capacity(records.len());
 
                 for (idx, rec) in records.iter().enumerate() {
                     let idx_u32 = idx as u32;
                     let is_overridden = overridden_set.contains(&rec.id);
-                    if is_overridden {
-                        overridden_indices.insert(idx_u32);
-                    }
                     let summary = build_team_offer_summary(idx_u32, rec, is_overridden)?;
-                    let (primary_blob_hash, planned_blobs) = extract_planned_blobs(rec);
-                    if let Some(h) = primary_blob_hash {
-                        item_primary_blob_hashes.insert(idx_u32, h);
-                    }
-                    if !planned_blobs.is_empty() {
-                        item_blobs.insert(idx_u32, planned_blobs);
-                    }
+                    bindings.push(team_payload_digest(&build_sanitized_team_payload(
+                        idx_u32, summary.team_item_id, rec,
+                    ))?);
+                    let (primary_blob_hash, _) = extract_planned_blobs(rec);
                     total_bytes = total_bytes.saturating_add(summary.total_size_bytes);
                     item_rows.push(TeamDispatchItemRow {
                         dispatch_id,
@@ -3044,7 +3350,6 @@ impl UniSyncEngine {
                         verified_blake3: None,
                         summary,
                     });
-                    source_records.insert(idx_u32, rec.clone());
                 }
 
                 let dispatch_row = TeamDispatchRow {
@@ -3072,10 +3377,11 @@ impl UniSyncEngine {
                     created_at_ms: now,
                     updated_at_ms: now,
                 };
-                self.storage.insert_team_dispatch_with_items(
+                self.storage.insert_bound_dispatch(
                     &dispatch_row,
                     &item_rows,
                     review.as_ref().map(|(_, target)| (&source_spaces, *target)),
+                    &bindings,
                 )?;
 
                 self.team_runtime
@@ -3088,10 +3394,6 @@ impl UniSyncEngine {
                             batch_id,
                             team_circle_id: plan.team_circle_id,
                             recipient_device_id,
-                            source_records,
-                            item_primary_blob_hashes,
-                            item_blobs,
-                            overridden_indices,
                             consent_tx: None,
                             pending_decision: None,
                             complete_tx: None,
@@ -3101,7 +3403,7 @@ impl UniSyncEngine {
                     );
 
                 device_receipts.push(device_receipt(&dispatch_row, dev_entry.profile.platform));
-                dispatch_jobs.push(dispatch_id);
+                dispatch_jobs.push((dispatch_id, recipient_device_id));
             }
         }
 
@@ -3128,11 +3430,8 @@ impl UniSyncEngine {
             .events
             .send(EngineEvent::TeamReceiptUpdated(batch_receipt.clone()));
 
-        for dispatch_id in dispatch_jobs {
-            let eng = self.clone();
-            tokio::spawn(async move {
-                eng.run_outgoing_team_dispatch(dispatch_id).await;
-            });
+        for (dispatch_id, peer) in dispatch_jobs {
+            self.schedule_team_retry(dispatch_id, TeamRetryKind::Offer, peer);
         }
 
         Ok(batch_receipt)
@@ -3141,6 +3440,7 @@ impl UniSyncEngine {
     // A local leave or remote revocation invalidates both directions, even
     // when an offline send has no worker that can observe the cancellation.
     fn discard_team_dispatches(&self, team: TeamCircleId) {
+        self.team_runtime.roster_changed.send_replace(());
         self.team_runtime
             .outgoing_dispatches
             .lock()
@@ -3181,6 +3481,31 @@ impl UniSyncEngine {
         }
     }
 
+    fn prune_revoked_team_dispatches(&self, team: TeamCircleId) {
+        self.prune_finished_outgoing();
+        let active: HashSet<_> = {
+            let reg = self.team_circles.read().expect("team_circles lock");
+            let Some(mgr) = reg.get(&team) else { return };
+            mgr.active_devices().into_iter().map(|d| d.profile.device_id).collect()
+        };
+        // The snapshot transaction may have failed. Do not rely on terminal
+        // rows alone to revoke a grant that is already streaming.
+        self.team_runtime.outgoing_dispatches.lock().expect("outgoing dispatches lock")
+            .retain(|_, state| {
+                if state.team_circle_id == team && !active.contains(&state.recipient_device_id) {
+                    state.cancel_flag.store(true, Ordering::Release);
+                    state.cancel_notify.notify_waiters();
+                    return false;
+                }
+                true
+            });
+        self.team_runtime.pending_incoming_offers.lock().expect("pending offers lock")
+            .retain(|_, offer| offer.snapshot.team_circle_id != team
+                || active.contains(&offer.snapshot.sender_device_id));
+        self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock")
+            .retain(|_, col| col.team_circle_id != team || active.contains(&col.sender_device_id));
+    }
+
     fn prune_finished_outgoing(&self) {
         let mut out = self
             .team_runtime
@@ -3197,7 +3522,69 @@ impl UniSyncEngine {
         });
     }
 
-    async fn run_outgoing_team_dispatch(self: &Arc<Self>, dispatch_id: DispatchId) {
+    fn schedule_team_retry(self: &Arc<Self>, id: DispatchId, kind: TeamRetryKind, peer: DeviceId) -> bool {
+        if self.connectivity.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(claim) = self.team_runtime.claim_retry(id, kind, peer) else {
+            return false;
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            match kind {
+                TeamRetryKind::Offer => engine.run_outgoing_team_dispatch(id, claim).await,
+                TeamRetryKind::Closure => {
+                    let _claim = claim;
+                    engine.deliver_team_closure(id, peer).await;
+                }
+                TeamRetryKind::Response => {
+                    let _claim = claim;
+                    if let Err(err) = engine.deliver_team_response(id).await {
+                        debug!(%id, "Team consent pending: {err}");
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    fn flush_team_closures(self: &Arc<Self>, target: Option<(DeviceId, TeamCircleId)>) {
+        if let Ok(closures) = self.storage.pending_team_closures(target, now_unix_ms()) {
+            for (id, peer) in closures {
+                self.schedule_team_retry(id, TeamRetryKind::Closure, peer);
+            }
+        }
+    }
+
+    async fn deliver_team_closure(self: &Arc<Self>, id: DispatchId, peer: DeviceId) {
+        if !matches!(self.storage.record_team_closure_attempt(id, now_unix_ms()), Ok(true)) {
+            return;
+        }
+        let Ok(Some(row)) = self.load_team_dispatch(id) else { return };
+        if row.status != TeamDispatchStatus::Failed || row.direction != TeamDispatchDirection::Outgoing
+            || row.sender_device_id != self.device_id() || row.recipient_device_id != peer
+            || !self.dispatch_recipient_current(&row)
+        {
+            return;
+        }
+        let Ok(conn) = self.ensure_team_connected(peer, row.team_circle_id).await else { return };
+        let msg = TeamWireMessage::TeamDispatchCancel {
+            dispatch_id: id,
+            reason: Some("Sender closed this offer. Ask them to review and resend.".into()),
+        };
+        if self.dispatch_recipient_current(&row)
+            && !self.connectivity.stopped.load(Ordering::Acquire)
+            && send_team_message_on_conn(&conn, &msg).await.is_ok()
+        {
+            let _ = self.storage.confirm_team_closure(id);
+        }
+    }
+
+    async fn run_outgoing_team_dispatch(
+        self: &Arc<Self>,
+        dispatch_id: DispatchId,
+        claim: TeamRetryClaim,
+    ) {
         {
             let mut inflight = self
                 .team_runtime
@@ -3226,11 +3613,15 @@ impl UniSyncEngine {
                 } else if let Ok(mut set) = self.0.inflight_outgoing_dispatches.lock() {
                     set.remove(&self.1);
                 }
+                self.0.inflight_changed.notify_waiters();
             }
         }
         let mut inflight_guard = InflightGuard(&self.team_runtime, dispatch_id, true);
 
-        self.try_outgoing_team_dispatch(dispatch_id).await;
+        {
+            let _attempt = ReceiptAttempt(&self.team_runtime.unstaged_receipts, dispatch_id);
+            self.try_outgoing_team_dispatch(dispatch_id, claim).await;
+        }
 
         let finished = self.outgoing_finished(dispatch_id);
         let resume_pending = {
@@ -3245,6 +3636,7 @@ impl UniSyncEngine {
                 .lock()
                 .expect("inflight dispatches lock");
             inflight.remove(&dispatch_id);
+            self.team_runtime.inflight_changed.notify_waiters();
             inflight_guard.2 = false;
             if finished {
                 if let Some(st) = out.remove(&dispatch_id) {
@@ -3276,7 +3668,7 @@ impl UniSyncEngine {
         }
     }
 
-    fn validate_and_load_outgoing_dispatch_items(
+    fn load_outgoing_manifest(
         &self,
         dispatch_id: DispatchId,
         row: &TeamDispatchRow,
@@ -3286,15 +3678,23 @@ impl UniSyncEngine {
         };
 
         // A queued or recovered dispatch cannot inherit consent for edited content.
-        if items.is_empty() || items.len() != row.total_items as usize {
+        if !valid_team_manifest(row, &items) {
             self.fail_outgoing_dispatch(dispatch_id, "Incomplete manifest. Review and send again.");
             return None;
         }
+        Some(items)
+    }
+
+    fn validate_outgoing_sources(
+        &self,
+        dispatch_id: DispatchId,
+        items: &[TeamDispatchItemRow],
+    ) -> Option<()> {
         let Ok(reviewed) = self.storage.dispatch_review_spaces(dispatch_id) else {
             self.fail_outgoing_dispatch(dispatch_id, "Cannot verify the original Spaces.");
             return None;
         };
-        for item in &items {
+        for item in items {
             let current = item.source_paste_id.and_then(|id| {
                 self.storage
                     .get_visible_item_with_space(id, now_unix_ms())
@@ -3314,7 +3714,7 @@ impl UniSyncEngine {
                 return None;
             }
         }
-        Some(items)
+        Some(())
     }
 
     /// Revalidates cancellation state, active Team membership/TTL, and persisted DB status
@@ -3339,7 +3739,6 @@ impl UniSyncEngine {
     fn attach_outgoing_dispatch_channels(
         &self,
         row: &TeamDispatchRow,
-        items: &[TeamDispatchItemRow],
         consent_tx: Option<oneshot::Sender<TeamConsentDecision>>,
         complete_tx: oneshot::Sender<TeamCompleteAckResult>,
         allow_awaiting_consent: bool,
@@ -3375,46 +3774,6 @@ impl UniSyncEngine {
             let pending = st.pending_decision.take();
             Some((st.cancel_flag.clone(), st.cancel_notify.clone(), pending))
         } else {
-            // Rehydrate from storage if recovered from offline queue / restart
-            let mut source_records = HashMap::new();
-            let mut item_primary_blob_hashes = HashMap::new();
-            let mut item_blobs = HashMap::new();
-            let mut overridden_indices = HashSet::new();
-            for it in items {
-                if it.sender_overridden_secret {
-                    overridden_indices.insert(it.item_index);
-                }
-                if let Some(src_id) = it.source_paste_id {
-                    if let Ok(Some((rec, _))) =
-                        self.storage.get_visible_item_with_space(src_id, now_unix_ms())
-                    {
-                        if rec.content_hash != it.content_hash {
-                            drop(out);
-                            self.fail_outgoing_dispatch(
-                                dispatch_id,
-                                "Source changed. Review and send again.",
-                            );
-                            return None;
-                        }
-                        let (ph, bl) = extract_planned_blobs(&rec);
-                        if let Some(h) = ph {
-                            item_primary_blob_hashes.insert(it.item_index, h);
-                        }
-                        if !bl.is_empty() {
-                            item_blobs.insert(it.item_index, bl);
-                        }
-                        source_records.insert(it.item_index, rec);
-                    }
-                }
-            }
-            if source_records.len() != items.len() {
-                drop(out);
-                self.fail_outgoing_dispatch(
-                    dispatch_id,
-                    "Source unavailable. Review and send again.",
-                );
-                return None;
-            }
             let flag = Arc::new(AtomicBool::new(false));
             let notify = Arc::new(Notify::new());
             out.insert(
@@ -3423,10 +3782,6 @@ impl UniSyncEngine {
                     batch_id: row.batch_id.unwrap_or_default(),
                     team_circle_id: row.team_circle_id,
                     recipient_device_id: row.recipient_device_id,
-                    source_records,
-                    item_primary_blob_hashes,
-                    item_blobs,
-                    overridden_indices,
                     consent_tx,
                     pending_decision: None,
                     complete_tx: Some(complete_tx),
@@ -3434,11 +3789,16 @@ impl UniSyncEngine {
                     cancel_notify: notify.clone(),
                 },
             );
+            self.team_runtime.inflight_changed.notify_waiters();
             Some((flag, notify, None))
         }
     }
 
-    async fn try_outgoing_team_dispatch(self: &Arc<Self>, dispatch_id: DispatchId) {
+    async fn try_outgoing_team_dispatch(
+        self: &Arc<Self>,
+        dispatch_id: DispatchId,
+        claim: TeamRetryClaim,
+    ) {
         let mut stop = self.shutdown_tx.subscribe();
         if self.connectivity.stopped.load(Ordering::Acquire) {
             return;
@@ -3452,12 +3812,34 @@ impl UniSyncEngine {
         ) {
             return;
         }
+        if row.direction != TeamDispatchDirection::Outgoing
+            || row.sender_device_id != self.device_id()
+            || row.sender_user_id != self.user_identity().user_id
+        {
+            return;
+        }
         let _ = self
             .storage
             .mark_team_dispatch_attempted(dispatch_id, now_unix_ms());
-        let Some(items) = self.validate_and_load_outgoing_dispatch_items(dispatch_id, &row) else {
+        let Some(items) = self.load_outgoing_manifest(dispatch_id, &row) else {
             return;
         };
+
+        let recovering = row.accepted_items != 0
+            || items.iter().any(|item| item.decision == TeamDispatchItemDecision::Accepted);
+        let Ok(saved) = self.storage.team_consent(dispatch_id) else {
+            return;
+        };
+        if let Some((TeamConsentDecision::Declined { reason }, _)) = &saved {
+            self.finish_outgoing_decline(dispatch_id, reason.as_deref());
+            return;
+        }
+        if recovering && self.finish_recovered_receipt(&row, &items, saved.as_ref().map(|(d, _)| d), None) {
+            return;
+        }
+        if !recovering && saved.is_none() && self.validate_outgoing_sources(dispatch_id, &items).is_none() {
+            return;
+        }
 
         // Ensure /unisync/team/1 connection strictly keyed by (recipient_device_id, team_circle_id).
         let connect_res = tokio::select! {
@@ -3480,12 +3862,133 @@ impl UniSyncEngine {
             }
         };
 
+        let offer = TeamWireMessage::TeamDispatchOffer {
+            team_circle_id: row.team_circle_id,
+            dispatch_id,
+            sender_user_id: row.sender_user_id,
+            sender_user_name: row.sender_user_name.clone(),
+            sender_device_id: row.sender_device_id,
+            sender_device_name: row.sender_device_name.clone(),
+            items: items.iter().map(|i| i.summary.clone()).collect(),
+            total_bytes: row.total_bytes,
+            note: row.note.clone(),
+            expires_at_ms: row.expires_at_ms,
+            created_at_ms: row.created_at_ms,
+        };
+
+        // Reconcile from the durable manifest and consent before consulting
+        // clipboard history. Deletion never authorizes a new payload transfer.
+        if recovering {
+            let (cancel_flag, cancel_notify) = self.team_runtime.outgoing_dispatches
+                .lock().expect("outgoing dispatches lock").get(&dispatch_id)
+                .map(|st| (st.cancel_flag.clone(), st.cancel_notify.clone()))
+                .unwrap_or_default();
+            let Some((decision, _)) = saved.as_ref() else {
+                self.fail_outgoing_dispatch(dispatch_id, "Missing saved Team decision");
+                return;
+            };
+            // A replay can yield the only copy of a legacy receipt. Reserve
+            // before requesting it, including on the first retry after boot.
+            if !self.can_send_outgoing_offer(&row, &cancel_flag)
+                || !self.reserve_team_receipt(dispatch_id, row.recipient_device_id)
+            {
+                return;
+            }
+            let result = tokio::select! {
+                biased;
+                _ = stop.recv() => return,
+                _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => return,
+                reply = send_team_offer_frames(&conn, &offer, Some((self, row.recipient_device_id, decision))) => reply,
+            };
+            if self.connectivity.stopped.load(Ordering::Acquire)
+                || !self.can_send_outgoing_offer(&row, &cancel_flag)
+            {
+                return;
+            }
+            // A completion can arrive on another stream while the recovery
+            // reply is in flight. It takes precedence over the ordinary ACK
+            // or cancellation returned by an older peer.
+            if self.finish_recovered_receipt(&row, &items, Some(decision), None) {
+                return;
+            }
+            match result {
+                // Valid recovery receipts were journaled while decoding and
+                // handled above. Any remaining completion is invalid.
+                Ok(TeamWireMessage::TeamDispatchCompleteAck { .. }) => {
+                    self.finish_recovered_receipt(
+                        &row, &items, Some(decision),
+                        Some((TeamDispatchStatus::Failed, "Invalid saved Team receipt")),
+                    );
+                    return;
+                }
+                Ok(TeamWireMessage::TeamDispatchResponse {
+                    dispatch_id: id,
+                    decision: confirmed,
+                    ..
+                }) if id == dispatch_id && &confirmed == decision => {
+                    // The receiver still owns the original incomplete collector.
+                    if self
+                        .load_outgoing_manifest(dispatch_id, &row)
+                        .as_deref()
+                        != Some(items.as_slice())
+                    {
+                        self.finish_recovered_receipt(&row, &items, Some(decision), Some((TeamDispatchStatus::Failed, "Source changed during recovery")));
+                        return;
+                    }
+                }
+                Err(TeamOfferAttemptError::ConnectionLost(_)) => {
+                    self.evict_team_link(
+                        row.recipient_device_id,
+                        row.team_circle_id,
+                        conn.stable_id(),
+                    )
+                    .await;
+                    return;
+                }
+                Err(TeamOfferAttemptError::StreamFailed(_)) => return,
+                Ok(TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: Some(reason) })
+                    if id == dispatch_id && reason == TEAM_RECOVERY_EXPIRED =>
+                {
+                    let _ = self.transition_team_dispatch(id, TeamDispatchStatus::Expired, None);
+                    return;
+                }
+                Ok(TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: Some(reason) })
+                    if id == dispatch_id && reason == TEAM_RECOVERY_CANCELLED =>
+                {
+                    self.finish_recovered_receipt(
+                        &row, &items, Some(decision),
+                        Some((TeamDispatchStatus::Cancelled, TEAM_RECOVERY_CANCELLED)),
+                    );
+                    return;
+                }
+                Ok(TeamWireMessage::TeamDispatchOfferAck { dispatch_id: id, .. }
+                    | TeamWireMessage::TeamDispatchCancel { dispatch_id: id, reason: None })
+                    if id == dispatch_id =>
+                {
+                    // Older receivers only answer the offer, even if their
+                    // original completion is in flight on a separate stream.
+                    // Keep the original grants eligible for a validated ACK.
+                    // Only an explicit matching recovery decision above may
+                    // authorize a retransmission. Pace further probes.
+                    if matches!(self.storage.defer_team_confirmation(id, now_unix_ms()), Ok(true)) {
+                        self.refresh_team_receipt(id);
+                    }
+                    return;
+                }
+                Ok(_) => {
+                    self.finish_recovered_receipt(
+                        &row, &items, Some(decision), Some((TeamDispatchStatus::Failed, "Peer could not confirm Team delivery")),
+                    );
+                    return;
+                }
+            }
+        }
+
         let (consent_tx, mut consent_rx) = oneshot::channel();
         let (complete_tx, complete_rx) = oneshot::channel();
         let Some((cancel_flag, cancel_notify, early_decision)) = self
             .attach_outgoing_dispatch_channels(
                 &row,
-                &items,
                 Some(consent_tx),
                 complete_tx,
                 false,
@@ -3493,10 +3996,12 @@ impl UniSyncEngine {
         else {
             return;
         };
+        let early_decision = saved.map(|(decision, _)| decision).or(early_decision);
 
         // If the recipient already sent TeamDispatchResponse while we were reconnecting,
         // clear the unused `consent_tx` and advance cleanly to consent execution.
         if let Some(decision) = early_decision {
+            drop(claim);
             consent_rx.close();
             if let Some(st) = self
                 .team_runtime
@@ -3541,20 +4046,6 @@ impl UniSyncEngine {
         // or evict a healthy shared QUIC connection due to a single offer's stream failure.
         // Review #3: Revalidate cancellation, active membership, and DB status before every
         // offer send (including right after redial/reconnect).
-        let offer = TeamWireMessage::TeamDispatchOffer {
-            team_circle_id: row.team_circle_id,
-            dispatch_id,
-            sender_user_id: row.sender_user_id,
-            sender_user_name: row.sender_user_name.clone(),
-            sender_device_id: row.sender_device_id,
-            sender_device_name: row.sender_device_name.clone(),
-            items: items.iter().map(|i| i.summary.clone()).collect(),
-            total_bytes: row.total_bytes,
-            note: row.note.clone(),
-            expires_at_ms: row.expires_at_ms,
-            created_at_ms: row.created_at_ms,
-        };
-
         let mut offer_acked = false;
         for attempt in 0..2 {
             if self.connectivity.stopped.load(Ordering::Acquire)
@@ -3650,6 +4141,9 @@ impl UniSyncEngine {
                 }
             }
         }
+        // The dispatch remains in flight, but waiting for the user's choice
+        // or transferring its payload must not occupy a retry slot.
+        drop(claim);
         if !offer_acked {
             // Linearization point: close `consent_rx` and clear `st.consent_tx = None` under
             // lock so no stale closed sender remains in `outgoing_dispatches` (Window A) and
@@ -3704,8 +4198,30 @@ impl UniSyncEngine {
             return;
         }
 
-        // Step 3: Await recipient's TeamDispatchResponse (AcceptAll / AcceptSubset / Declined).
-        // Exit cleanly on engine shutdown without mutating persisted DB state or leaking Arc<Self>.
+        // Acknowledged offers live in the database. Release the task and its
+        // source records for an unlimited wait. A decision which raced the
+        // close either reached this channel or returns to the response handler.
+        if row.expires_at_ms.is_none() {
+            let arrived = {
+                let mut out = self.team_runtime.outgoing_dispatches.lock().expect("outgoing dispatches lock");
+                consent_rx.close();
+                let arrived = consent_rx.try_recv().ok().or_else(|| {
+                    out.get_mut(&dispatch_id).and_then(|st| st.pending_decision.take())
+                });
+                if arrived.is_none() {
+                    out.remove(&dispatch_id);
+                }
+                arrived
+            };
+            if let Some(decision) = arrived {
+                self.execute_outgoing_dispatch_decision(
+                    dispatch_id, &row, &items, decision, complete_rx, &cancel_flag, &cancel_notify,
+                ).await;
+            }
+            return;
+        }
+
+        // Step 3: Await the recipient on a finite offer until the durable TTL sweep.
         let consent_res = tokio::select! {
             biased;
             _ = stop.recv() => {
@@ -3721,27 +4237,23 @@ impl UniSyncEngine {
                 }
                 return;
             }
-            res = timeout(TEAM_CONSENT_WAIT_TIMEOUT, &mut consent_rx) => res,
+            // The persisted deadline is shared with the recipient. The expiry
+            // sweep cancels this waiter, including offers with no fixed TTL
+            // whose Team itself expires. Never race a separate local timer.
+            _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => return,
+            res = &mut consent_rx => res,
         };
         if self.connectivity.stopped.load(Ordering::Acquire) {
             return;
         }
         let decision = match consent_res {
-            Ok(Ok(d)) => d,
-            Ok(Err(_)) => {
+            Ok(d) => d,
+            Err(_) => {
                 // Cancellation owns the terminal state. Dropping its sender also
                 // wakes this waiter and must not erase a newer status or reason.
                 if !cancel_flag.load(Ordering::Acquire) {
                     self.fail_outgoing_dispatch(dispatch_id, "Consent channel closed");
                 }
-                return;
-            }
-            Err(_) => {
-                let _ = self.transition_team_dispatch(
-                    dispatch_id,
-                    TeamDispatchStatus::Expired,
-                    Some("timed out waiting for recipient consent"),
-                );
                 return;
             }
         };
@@ -3774,8 +4286,10 @@ impl UniSyncEngine {
                 Acquired(TeamConsentDecision),
                 Send(oneshot::Sender<TeamConsentDecision>, TeamConsentDecision),
                 Buffered,
-                Yield(TeamConsentDecision),
+                Wait(TeamConsentDecision),
             }
+            // Register before inspecting ownership to avoid missing a release.
+            let changed = self.team_runtime.inflight_changed.notified();
             let step = {
                 let mut out = self
                     .team_runtime
@@ -3802,7 +4316,7 @@ impl UniSyncEngine {
                         AcquireStep::Buffered
                     }
                 } else {
-                    AcquireStep::Yield(decision)
+                    AcquireStep::Wait(decision)
                 }
             };
             match step {
@@ -3812,12 +4326,14 @@ impl UniSyncEngine {
                     Ok(()) => return,
                     Err(unsent) => decision = unsent,
                 },
-                AcquireStep::Yield(dec) => {
-                    if self.connectivity.stopped.load(Ordering::Acquire) {
+                AcquireStep::Wait(dec) => {
+                    if self.connectivity.stopped.load(Ordering::Acquire)
+                        || self.outgoing_finished(dispatch_id)
+                    {
                         return;
                     }
                     decision = dec;
-                    tokio::task::yield_now().await;
+                    changed.await;
                 }
             }
         };
@@ -3836,9 +4352,11 @@ impl UniSyncEngine {
                 } else if let Ok(mut set) = self.0.inflight_outgoing_dispatches.lock() {
                     set.remove(&self.1);
                 }
+                self.0.inflight_changed.notify_waiters();
             }
         }
         let _inflight = InflightGuard(&self.team_runtime, dispatch_id);
+        let _attempt = ReceiptAttempt(&self.team_runtime.unstaged_receipts, dispatch_id);
 
         let Ok(Some(row)) = self.load_team_dispatch(dispatch_id) else {
             return;
@@ -3855,10 +4373,21 @@ impl UniSyncEngine {
         {
             return;
         }
-        if !self.dispatch_recipient_current(&row) {
+        // An independent consent frame is enough for the initial offer.
+        // After a grant it can only be a duplicate. Resume exclusively via
+        // the bound recovery exchange, after checking for a late receipt.
+        if row.accepted_items != 0
+            || !self.dispatch_recipient_current(&row)
+            || self.unstaged_receipt(dispatch_id).is_some()
+            || !matches!(self.storage.pending_team_receipt(dispatch_id), Ok(None))
+        {
             return;
         }
-        let Some(items) = self.validate_and_load_outgoing_dispatch_items(dispatch_id, &row) else {
+        if let TeamConsentDecision::Declined { reason } = &decision {
+            self.finish_outgoing_decline(dispatch_id, reason.as_deref());
+            return;
+        }
+        let Some(items) = self.load_outgoing_manifest(dispatch_id, &row) else {
             return;
         };
         if matches!(
@@ -3877,7 +4406,7 @@ impl UniSyncEngine {
 
         let (complete_tx, complete_rx) = oneshot::channel();
         let Some((cancel_flag, cancel_notify, _)) =
-            self.attach_outgoing_dispatch_channels(&row, &items, None, complete_tx, true)
+            self.attach_outgoing_dispatch_channels(&row, None, complete_tx, true)
         else {
             return;
         };
@@ -3906,6 +4435,13 @@ impl UniSyncEngine {
         }
     }
 
+    fn finish_outgoing_decline(&self, id: DispatchId, reason: Option<&str>) {
+        if matches!(self.storage.decline_outgoing_dispatch(id, reason, now_unix_ms()), Ok(true)) {
+            self.refresh_team_receipt(id);
+            self.team_runtime.outgoing_dispatches.lock().expect("outgoing dispatches lock").remove(&id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_outgoing_dispatch_decision(
         self: &Arc<Self>,
@@ -3921,20 +4457,10 @@ impl UniSyncEngine {
             return;
         }
 
+        let recovery = (row.accepted_items != 0).then(|| decision.clone());
         let accepted_indices: HashSet<u32> = match decision {
             TeamConsentDecision::Declined { reason } => {
-                for item in items {
-                    let _ = self.storage.update_dispatch_item_decision(
-                        dispatch_id,
-                        item.item_index,
-                        TeamDispatchItemDecision::Skipped,
-                    );
-                }
-                let _ = self.transition_team_dispatch(
-                    dispatch_id,
-                    TeamDispatchStatus::Declined,
-                    reason.as_deref(),
-                );
+                self.finish_outgoing_decline(dispatch_id, reason.as_deref());
                 return;
             }
             TeamConsentDecision::AcceptAll => items.iter().map(|i| i.item_index).collect(),
@@ -3952,128 +4478,159 @@ impl UniSyncEngine {
             return;
         }
 
-        // Persist per-item capability grants BEFORE entering `Streaming` status.
-        for item in items {
-            let dec = if accepted_indices.contains(&item.item_index) {
-                TeamDispatchItemDecision::Accepted
-            } else {
-                TeamDispatchItemDecision::Skipped
-            };
-            let _ = self
-                .storage
-                .update_dispatch_item_decision(dispatch_id, item.item_index, dec);
-        }
-        let accepted_count = accepted_indices.len() as u32;
-        if !matches!(
-            self.storage.update_team_dispatch_status(
-                dispatch_id,
-                TeamDispatchStatus::Streaming,
-                None,
-                now_unix_ms(),
-            ),
-            Ok(true)
-        ) || !matches!(
-            self.storage.update_team_dispatch_progress(
-                dispatch_id,
-                accepted_count,
-                0,
-                now_unix_ms(),
-            ),
-            Ok(true)
-        ) {
-            return;
-        }
-        self.refresh_team_receipt(dispatch_id);
-
-        // Step 4: Send sanitized inline payloads ONLY for accepted items.
-        let (payloads, blob_jobs) = {
-            let out = self
-                .team_runtime
-                .outgoing_dispatches
-                .lock()
-                .expect("outgoing dispatches lock");
-            let Some(st) = out.get(&dispatch_id) else {
-                return;
-            };
-            let mut payloads = Vec::new();
-            let mut jobs = Vec::new();
-            for item in items {
-                if !accepted_indices.contains(&item.item_index) {
-                    continue;
-                }
-                if let Some(rec) = st.source_records.get(&item.item_index) {
-                    payloads.push(build_sanitized_team_payload(
-                        item.item_index,
-                        item.team_item_id,
-                        rec,
-                    ));
-                    if let Some(slices) = st.item_blobs.get(&item.item_index) {
-                        let primary_hash = st
-                            .item_primary_blob_hashes
-                            .get(&item.item_index)
-                            .copied();
-                        for sl in slices {
-                            jobs.push((
-                                item.item_index,
-                                primary_hash.unwrap_or(sl.blob_hash),
-                                sl.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-            (payloads, jobs)
-        };
-
-        if cancel_flag.load(Ordering::Acquire) {
+        if items
+            .iter()
+            .filter(|item| accepted_indices.contains(&item.item_index))
+            .count()
+            != accepted_indices.len()
+        {
+            self.fail_outgoing_dispatch(dispatch_id, "Invalid Team selection");
             return;
         }
 
-        // PRO-124 Item 2: ALWAYS re-acquire a live Team connection after consent resolves
-        // (never reuse a stale pre-consent QUIC `conn`!).
-        let mut live_conn = match self
+        // Consent can outlive the original connection. Reconnect before
+        // reading the payload, so edits during the dial are visible too.
+        let Ok(live_conn) = self
             .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
             .await
+        else {
+            // The saved consent is retried by the queue without a new offer.
+            return;
+        };
+        if cancel_flag.load(Ordering::Acquire)
+            || !self.dispatch_recipient_current(row)
+            || self.connectivity.stopped.load(Ordering::Acquire)
         {
-            Ok(c) => c,
-            Err(err) => {
-                self.fail_outgoing_dispatch(
-                    dispatch_id,
-                    &format!("failed reconnecting after consent: {err}"),
-                );
+            return;
+        }
+
+        if !self.reserve_team_receipt(dispatch_id, row.recipient_device_id) {
+            if recovery.is_some() {
+                self.finish_recovered_receipt(row, items, recovery.as_ref(), None);
+            }
+            // Leave consent durable and let the regular retry sweep resume it.
+            return;
+        }
+        let accepted_count = accepted_indices.len() as u32;
+        // Read the selected records at consent, under the same SQL snapshot
+        // as the grants. No payload is retained while the offer is pending.
+        let selected: Vec<_> = items.iter()
+            .filter(|item| accepted_indices.contains(&item.item_index))
+            .map(|item| (item.item_index, item.team_item_id))
+            .collect();
+        let storage = self.storage.clone();
+        let spaces = self.spaces_runtime.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // Use the same Spaces -> database order as persist_work_safe.
+            // A change queued before this worker starts must win the grant.
+            let policy = spaces.state.read().expect("spaces lock");
+            let mut payloads = Vec::with_capacity(selected.len());
+            let mut jobs = Vec::new();
+            let granted = storage.begin_team_stream(
+                dispatch_id, &selected, policy.work_safe,
+                |index, team_item_id, record| {
+                    let payload = build_sanitized_team_payload(index, team_item_id, record);
+                    let digest = team_payload_digest(&payload).ok()?;
+                    payloads.push(payload);
+                    let (primary, slices) = extract_planned_blobs(record);
+                    for slice in slices {
+                        jobs.push((index, primary.unwrap_or(slice.blob_hash), slice));
+                    }
+                    Some(digest)
+                },
+            );
+            (granted, payloads, jobs)
+        }).await;
+        let Ok((granted, payloads, blob_jobs)) = result else { return };
+        // The original stream can finish while the blocking worker waits
+        // for the Spaces lock or reloads the selected records. A receipt
+        // outranks both a stale source error and another transmission.
+        if recovery.is_some() && self.finish_recovered_receipt(row, items, recovery.as_ref(), None) {
+            return;
+        }
+        match granted {
+            Ok(TeamStreamGrant::Granted) => self.refresh_team_receipt(dispatch_id),
+            Ok(TeamStreamGrant::Inactive) => return,
+            Ok(TeamStreamGrant::Expired) => {
+                let _ = self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Expired, None);
                 return;
             }
-        };
+            Ok(TeamStreamGrant::PayloadChanged) => {
+                if !self.dispatch_recipient_current(row) {
+                    return;
+                }
+                let reason = match self.storage.has_team_payload_bindings(dispatch_id) {
+                    Ok(false) => "Offer predates this upgrade. Review and send again.",
+                    Ok(true) => "Team payload changed. Review and send again.",
+                    Err(_) => return,
+                };
+                self.finish_recovered_receipt(
+                    row, items, recovery.as_ref(), Some((TeamDispatchStatus::Failed, reason)),
+                );
+                if self.load_team_dispatch(dispatch_id).ok().flatten()
+                    .is_some_and(|r| r.status == TeamDispatchStatus::Failed)
+                {
+                    self.schedule_team_retry(dispatch_id, TeamRetryKind::Closure, row.recipient_device_id);
+                }
+                return;
+            }
+            Err(err) => {
+                // The durable consent is intact. The periodic worker can
+                // resume this decision after the current owner drops.
+                warn!(%dispatch_id, "Could not commit Team grants: {err}");
+                return;
+            }
+        }
+
+        if cancel_flag.load(Ordering::Acquire)
+            || !self.dispatch_recipient_current(row)
+            || self.connectivity.stopped.load(Ordering::Acquire)
+        {
+            return;
+        }
 
         let inline_msg = TeamWireMessage::TeamDispatchInlineBatch {
             dispatch_id,
             payloads,
         };
-        let mut inline_sent = false;
-        for attempt in 0..2 {
-            if cancel_flag.load(Ordering::Acquire) {
-                return;
+        let inline_res = timeout(TEAM_HANDSHAKE_TIMEOUT, async {
+            let (mut send, mut recv) = live_conn
+                .open_bi()
+                .await
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+            write_team_wire_message(&mut send, &inline_msg).await?;
+            send.finish()
+                .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            // A reset can indicate expiry in transit, independently of a
+            // manifest mismatch. Do not tell the sender to edit a valid item.
+            match recv.read_to_end(64).await {
+                Ok(_) => Ok(InlineReply::Received),
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
+                    if code == TEAM_DISPATCH_EXPIRED.into() => Ok(InlineReply::Expired),
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
+                    if code == TEAM_DISPATCH_CLOSED.into() => Ok(InlineReply::Incompatible),
+                Err(err) => Err(NetworkError::Quic(err.to_string())),
             }
-            let inline_res = timeout(TEAM_HANDSHAKE_TIMEOUT, async {
-                let (mut send, mut recv) = live_conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
-                let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
-                write_team_wire_message(&mut send, &inline_msg).await?;
-                send.finish()
-                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
-                // Wait for recipient to consume inline batch before opening blob streams (zero race!).
-                recv.read_to_end(64)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string()))?;
-                Ok::<(), NetworkError>(())
-            })
-            .await;
-            if matches!(inline_res, Ok(Ok(()))) {
-                inline_sent = true;
-                break;
+        })
+        .await;
+        if matches!(inline_res, Ok(Ok(InlineReply::Expired))) {
+            let _ = self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Expired, None);
+            return;
+        }
+        if matches!(inline_res, Ok(Ok(InlineReply::Incompatible))) {
+            if self.dispatch_recipient_current(row) {
+                self.fail_outgoing_dispatch(dispatch_id, "Team manifest changed. Review and send again.");
             }
+            return;
+        }
+        if let Ok(Err(NetworkError::Protocol(err))) = &inline_res {
+            self.fail_outgoing_dispatch(dispatch_id, &err.to_string());
+            return;
+        }
+        if !matches!(inline_res, Ok(Ok(InlineReply::Received))) {
+            // A lost FIN can mean a committed text-only batch. Reconcile first
+            // instead of blindly sending the payload again after redial.
             if live_conn.close_reason().is_some() {
                 self.evict_team_link(
                     row.recipient_device_id,
@@ -4081,20 +4638,8 @@ impl UniSyncEngine {
                     live_conn.stable_id(),
                 )
                 .await;
-                if attempt == 0 && !cancel_flag.load(Ordering::Acquire) {
-                    if let Ok(fresh) = self
-                        .ensure_team_connected(row.recipient_device_id, row.team_circle_id)
-                        .await
-                    {
-                        live_conn = fresh;
-                        continue;
-                    }
-                }
             }
-            break;
-        }
-        if !inline_sent {
-            self.fail_outgoing_dispatch(dispatch_id, "failed delivering inline team payload");
+            self.retry_interrupted_team_stream(row);
             return;
         }
 
@@ -4126,8 +4671,8 @@ impl UniSyncEngine {
                 .await
             {
                 Ok(c) => c,
-                Err(err) => {
-                    self.fail_outgoing_dispatch(dispatch_id, &err.to_string());
+                Err(_) => {
+                    self.retry_interrupted_team_stream(row);
                     return;
                 }
             };
@@ -4142,7 +4687,11 @@ impl UniSyncEngine {
                 )
                 .await
             {
-                self.fail_outgoing_dispatch(dispatch_id, &err.to_string());
+                if matches!(err, EngineError::Network(_)) {
+                    self.retry_interrupted_team_stream(row);
+                } else {
+                    self.fail_outgoing_dispatch(dispatch_id, &err.to_string());
+                }
                 return;
             }
             transferred_bytes = transferred_bytes.saturating_add(slice.size_bytes);
@@ -4184,19 +4733,12 @@ impl UniSyncEngine {
                     );
                     return;
                 }
-                match self.storage.complete_team_dispatch_verified(
-                    dispatch_id,
+                self.commit_outgoing_receipt(
+                    row,
                     &ack.verified_items,
-                    row.total_bytes.max(transferred_bytes),
                     &ack.aggregate_blake3,
-                    now_unix_ms(),
-                    None,
-                ) {
-                    Ok(true) => self.refresh_team_receipt(dispatch_id),
-                    Ok(false) => (), // Cancellation or expiry already won.
-                    Err(_) => self
-                        .fail_outgoing_dispatch(dispatch_id, "Invalid Team verification receipt"),
-                }
+                    items,
+                );
             }
             Ok(Ok(ack)) => {
                 self.fail_outgoing_dispatch(
@@ -4208,11 +4750,188 @@ impl UniSyncEngine {
             }
             _ => {
                 if !cancel_flag.load(Ordering::Acquire) {
-                    self.fail_outgoing_dispatch(
-                        dispatch_id,
-                        "timed out waiting for BLAKE3 verification receipt",
-                    );
+                    self.retry_interrupted_team_stream(row);
                 }
+            }
+        }
+    }
+
+    fn retry_interrupted_team_stream(&self, row: &TeamDispatchRow) {
+        if !self.connectivity.stopped.load(Ordering::Acquire)
+            && self.dispatch_recipient_current(row)
+            && matches!(
+                self.storage
+                    .retry_team_stream(row.dispatch_id, now_unix_ms()),
+                Ok(true)
+            )
+        {
+            self.refresh_team_receipt(row.dispatch_id);
+        }
+    }
+
+    // The attempt guard releases unused reservations. A verified digest
+    // awaiting a successful journal write keeps its slot across retries.
+    fn reserve_team_receipt(&self, id: DispatchId, peer: DeviceId) -> bool {
+        let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+        if !matches!(self.storage.pending_team_receipt(id), Ok(None)) {
+            return false;
+        }
+        if let Some(slot) = entries.get(&id) {
+            return slot.peer == peer && slot.digest.is_none();
+        }
+        if entries.len() >= TEAM_RECEIPT_CAPACITY
+            || entries.values().filter(|slot| slot.peer == peer).count() >= TEAM_RECEIPTS_PER_PEER
+        {
+            return false;
+        }
+        entries.insert(id, ReceiptSlot { peer, digest: None });
+        true
+    }
+
+    /// Resolve a staged receipt or defer until local storage recovers. When
+    /// processing a terminal recovery reply, serialize the check and failure
+    /// transition with stage_verified_digest. No network waits under this lock.
+    fn finish_recovered_receipt(
+        &self,
+        row: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+        decision: Option<&TeamConsentDecision>,
+        terminal: Option<(TeamDispatchStatus, &str)>,
+    ) -> bool {
+        let id = row.dispatch_id;
+        let aggregate = {
+            let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+            if let Some((digest, verified_at)) = entries.get(&id).and_then(|slot| slot.digest) {
+                if !matches!(self.storage.remember_team_receipt(id, &digest, verified_at), Ok(true)) {
+                    return true;
+                }
+                entries.remove(&id);
+            }
+            match self.storage.pending_team_receipt(id) {
+                Ok(Some(aggregate)) => aggregate,
+                Err(_) => return true,
+                Ok(None) => {
+                    if let Some((status, reason)) = terminal {
+                        if matches!(self.transition_team_dispatch(id, status, Some(reason)), Ok(true)) {
+                            entries.remove(&id);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        };
+        let verified: Vec<_> = items.iter()
+            .filter(|item| item.decision == TeamDispatchItemDecision::Accepted)
+            .map(|item| (item.item_index, item.content_hash))
+            .collect();
+        if !decision.is_some_and(|d| matches_saved_receipt(row, items, d, &verified, aggregate)) {
+            self.fail_outgoing_dispatch(id, "Invalid saved Team receipt");
+        } else {
+            // Finalize the saved receipt directly. Never reopen blob grants.
+            self.commit_outgoing_receipt(row, &verified, &aggregate, items);
+        }
+        true
+    }
+
+    fn unstaged_receipt(&self, id: DispatchId) -> Option<[u8; 32]> {
+        self.team_runtime.unstaged_receipts.lock().expect("receipt queue")
+            .get(&id).and_then(|slot| slot.digest.map(|(digest, _)| digest))
+    }
+
+    fn stage_verified_digest(&self, id: DispatchId, peer: DeviceId, digest: [u8; 32]) -> Result<bool, EngineError> {
+        let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+        let verified_at = entries.get(&id).and_then(|slot| slot.digest)
+            .map_or_else(now_unix_ms, |(_, at)| at);
+        let mut result = self.storage.remember_team_receipt(id, &digest, verified_at);
+        // A delayed ACK may arrive after the attempt released its slot.
+        // Give it one immediate retry if there is no active reservation.
+        if result.is_err() && !entries.contains_key(&id) {
+            result = self.storage.remember_team_receipt(id, &digest, verified_at);
+        }
+        if result.is_ok() {
+            entries.remove(&id);
+        } else if let Some(slot) = entries.get_mut(&id) {
+            slot.digest = Some((digest, verified_at));
+        } else if entries.len() < TEAM_RECEIPT_CAPACITY + TEAM_RECEIPTS_PER_PEER {
+            // Keep bounded headroom for late completions even if all
+            // ordinary reservations are in use. Never evict a live grant.
+            entries.insert(id, ReceiptSlot { peer, digest: Some((digest, verified_at)) });
+        }
+        Ok(result?)
+    }
+
+    // Validate the peer, selection and hashes before recording the aggregate
+    // in its own transaction. Only a durable receipt earns a stream FIN.
+    fn stage_outgoing_receipt(
+        &self, id: DispatchId, team: TeamCircleId, peer: DeviceId,
+        verified: &[(u32, [u8; 32])], aggregate: &[u8; 32],
+    ) -> Result<bool, EngineError> {
+        let Some(row) = self.load_team_dispatch(id)? else { return Ok(false) };
+        if row.direction != TeamDispatchDirection::Outgoing || row.team_circle_id != team
+            || row.recipient_device_id != peer || row.sender_device_id != self.device_id()
+        {
+            return Ok(false);
+        }
+        if row.status == TeamDispatchStatus::AcceptedVerified {
+            return Ok(row.aggregate_blake3.as_ref() == Some(aggregate));
+        }
+        let Some((decision, _)) = self.storage.team_consent(id)? else { return Ok(false) };
+        let items = self.storage.list_dispatch_items(id)?;
+        if !valid_team_manifest(&row, &items)
+            || !matches_saved_receipt(&row, &items, &decision, verified, *aggregate)
+        {
+            return Ok(false);
+        }
+        if !self.dispatch_recipient_current(&row) {
+            return Ok(false);
+        }
+        let result = self.stage_verified_digest(id, peer, *aggregate);
+        if result.is_err() {
+            // Release the waiting owner into the normal offline retry lane
+            // immediately. Do not wait for another ACK or a network timeout.
+            if let Some(st) = self.team_runtime.outgoing_dispatches.lock()
+                .expect("outgoing dispatches lock").get_mut(&id)
+            {
+                st.complete_tx.take();
+            }
+        }
+        result
+    }
+
+    fn commit_outgoing_receipt(
+        &self,
+        row: &TeamDispatchRow,
+        verified_items: &[(u32, [u8; 32])],
+        aggregate: &[u8; 32],
+        items: &[TeamDispatchItemRow],
+    ) {
+        // Admission already checked the dispatch deadline. A timely receipt
+        // can finish after expiry, but cannot override revocation or closure.
+        if !self.team_peer_active(row.team_circle_id, row.recipient_user_id, row.recipient_device_id) {
+            return;
+        }
+        let transferred_bytes = verified_items.iter()
+            .filter_map(|(index, _)| items.get(*index as usize))
+            .fold(0u64, |bytes, item| bytes.saturating_add(item.total_size_bytes));
+        match self.storage.complete_team_dispatch_verified(
+            row.dispatch_id,
+            verified_items,
+            transferred_bytes,
+            aggregate,
+            now_unix_ms(),
+            None,
+        ) {
+            Ok(true) => self.refresh_team_receipt(row.dispatch_id),
+            Ok(false) => (), // Cancellation or expiry already won.
+            Err(crate::storage::StorageError::Sqlite(err)) => {
+                // The local receipt survives this rollback. Retry without
+                // requiring a second delivery or a receiver upgrade.
+                warn!("Could not save Team receipt: {err}");
+                self.retry_interrupted_team_stream(row);
+            }
+            Err(_) => {
+                self.fail_outgoing_dispatch(row.dispatch_id, "Invalid Team verification receipt")
             }
         }
     }
@@ -4317,8 +5036,11 @@ impl UniSyncEngine {
         })
         .await
         .map_err(|_| NetworkError::Quic("team blob finish timed out".into()))??;
-        let _ = send.finish();
-        let _ = timeout(Duration::from_secs(10), recv.read_to_end(64)).await;
+        send.finish().map_err(|e| NetworkError::Quic(e.to_string()))?;
+        timeout(Duration::from_secs(10), recv.read_to_end(64))
+            .await
+            .map_err(|_| NetworkError::Quic("Team blob ACK timed out".into()))?
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
         Ok(())
     }
 
@@ -4332,9 +5054,17 @@ impl UniSyncEngine {
         status: TeamDispatchStatus,
         reason: Option<&str>,
     ) -> Result<bool, EngineError> {
-        let changed = self.storage.update_team_dispatch_status(
-            dispatch_id, status, reason, now_unix_ms(),
-        )?;
+        let changed = {
+            // Serialize the on-demand deadline check with receipt admission,
+            // just as in the periodic sweep. Cancellation still wins.
+            let entries = (status == TeamDispatchStatus::Expired).then(|| {
+                self.team_runtime.unstaged_receipts.lock().expect("receipt queue")
+            });
+            if entries.as_ref().and_then(|q| q.get(&dispatch_id)).is_some_and(|slot| slot.digest.is_some()) {
+                return Ok(false);
+            }
+            self.storage.update_team_dispatch_status(dispatch_id, status, reason, now_unix_ms())?
+        };
         if changed {
             self.refresh_team_receipt(dispatch_id);
         }
@@ -4403,6 +5133,9 @@ impl UniSyncEngine {
             dispatch_id,
             reason: Some("cancelled by user".into()),
         };
+        if offer_removed.is_some() {
+            let _ = self.events.send(EngineEvent::TeamCirclesChanged);
+        }
         if let Some((peer_id, tid)) = peer_target {
             let _ = self
                 .send_team_message_to_peer(peer_id, tid, &cancel_msg)
@@ -4528,6 +5261,7 @@ impl UniSyncEngine {
         item_rows: &[TeamDispatchItemRow],
         offer: PendingIncomingTeamOffer,
         auto_accept: bool,
+        recovery: Option<TeamConsentDecision>,
     ) -> Result<OfferReply, EngineError> {
         let id = row.dispatch_id;
         let circles = self.team_circles.read().expect("team_circles lock");
@@ -4536,7 +5270,7 @@ impl UniSyncEngine {
             row.team_circle_id,
             row.sender_user_id,
             row.sender_device_id,
-        ) || row.expires_at_ms.is_some_and(|exp| exp <= now_unix_ms())
+        ) || (recovery.is_none() && row.expires_at_ms.is_some_and(|exp| exp <= now_unix_ms()))
         {
             return Ok(OfferReply::Reject);
         }
@@ -4545,7 +5279,12 @@ impl UniSyncEngine {
             .pending_incoming_offers
             .lock()
             .expect("pending offers lock");
+        if self.storage.team_offer_already_cancelled(row.team_circle_id, row.sender_device_id, id)? {
+            return Ok(OfferReply::Reject);
+        }
         match self.load_team_dispatch(id)? {
+            // A recovery request can never insert an offer or adopt today's trust.
+            None if recovery.is_some() => return Ok(OfferReply::Reject),
             None if auto_accept => {
                 let collector = IncomingDispatchCollector::from_decision(
                     &offer,
@@ -4564,15 +5303,23 @@ impl UniSyncEngine {
                 .storage
                 .insert_team_dispatch_with_items(row, item_rows, None)?,
             Some(existing) => {
-                if !existing.matches_offer_metadata(row)
-                    || !self
-                        .storage
-                        .list_dispatch_items(id)?
-                        .iter()
-                        .map(|i| &i.summary)
-                        .eq(offer.items.iter())
-                {
+                if !existing.matches_offer_metadata(row) {
                     return Ok(OfferReply::Reject);
+                }
+                let stored = self.storage.list_dispatch_items(id)?;
+                if !stored.iter().map(|i| &i.summary).eq(offer.items.iter()) {
+                    return Ok(OfferReply::Reject);
+                }
+                if let Some(decision) = recovery {
+                    if !valid_team_manifest(&existing, &stored)
+                        || self
+                            .storage
+                            .team_consent(id)?
+                            .is_none_or(|(d, _)| d != decision)
+                    {
+                        return Ok(OfferReply::Reject);
+                    }
+                    return self.recover_incoming_offer(&existing, &stored, &offer, decision);
                 }
                 if !existing.matches_pending_offer(row) {
                     let Some((decision, automatic)) = self.storage.team_consent(id)? else {
@@ -4617,6 +5364,96 @@ impl UniSyncEngine {
         Ok(OfferReply::Ack)
     }
 
+    fn recover_incoming_offer(
+        &self,
+        row: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+        offer: &PendingIncomingTeamOffer,
+        decision: TeamConsentDecision,
+    ) -> Result<OfferReply, EngineError> {
+        let dispatch_id = row.dispatch_id;
+        // Reconciliation has already matched the original peer, manifest
+        // and decision. Expiry cannot authorize another inline batch.
+        let expired = row.status == TeamDispatchStatus::Expired
+            || (row.status == TeamDispatchStatus::Streaming
+                && row.expires_at_ms.is_some_and(|limit| limit <= now_unix_ms()));
+        if expired {
+            if row.status == TeamDispatchStatus::Streaming {
+                if !self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Expired, None)? {
+                    return Err(EngineError::State("Team dispatch changed during reconciliation".into()));
+                }
+                self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock")
+                    .remove(&dispatch_id);
+            }
+            return Ok(OfferReply::Recovery(Box::new(TeamWireMessage::TeamDispatchCancel {
+                dispatch_id,
+                reason: Some(TEAM_RECOVERY_EXPIRED.into()),
+            })));
+        }
+        let reply = match row.status {
+            TeamDispatchStatus::Cancelled => TeamWireMessage::TeamDispatchCancel {
+                dispatch_id,
+                reason: Some(TEAM_RECOVERY_CANCELLED.into()),
+            },
+            TeamDispatchStatus::AcceptedVerified => {
+                let Some(aggregate_blake3) = row.aggregate_blake3 else {
+                    return Ok(OfferReply::Reject);
+                };
+                let verified_items: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| Some((item.item_index, item.verified_blake3?)))
+                    .collect();
+                if !matches_saved_receipt(row, items, &decision, &verified_items, aggregate_blake3)
+                {
+                    return Ok(OfferReply::Reject);
+                }
+                TeamWireMessage::TeamDispatchCompleteAck {
+                    dispatch_id,
+                    verified_items,
+                    aggregate_blake3,
+                    ok: true,
+                    error: None,
+                }
+            }
+            TeamDispatchStatus::Streaming => {
+                let Some(expected) = IncomingDispatchCollector::from_decision(offer, &decision)
+                else {
+                    return Ok(OfferReply::Reject);
+                };
+                let collectors = self
+                    .team_runtime
+                    .incoming_collectors
+                    .lock()
+                    .expect("incoming collectors lock");
+                // Finalization removes the collector before committing. Reset
+                // and retry instead of racing that commit with another payload.
+                let Some(col) = collectors.get(&dispatch_id) else {
+                    return Err(EngineError::State("Team receiver is finalizing".into()));
+                };
+                if col.team_circle_id != row.team_circle_id
+                    || col.sender_device_id != row.sender_device_id
+                    || col.sender_user_id != row.sender_user_id
+                    || col.accepted_indices != expected.accepted_indices
+                    || col.summaries != expected.summaries
+                {
+                    return Ok(OfferReply::Reject);
+                }
+                if col.finalized
+                    || (col.inline_received && col.received_blobs.len() == col.expected_blobs.len())
+                {
+                    return Err(EngineError::State("Team receiver is finalizing".into()));
+                }
+                TeamWireMessage::TeamDispatchResponse {
+                    dispatch_id,
+                    decision,
+                    resume_offsets: Vec::new(),
+                }
+            }
+            _ => return Ok(OfferReply::Reject),
+        };
+        Ok(OfferReply::Recovery(Box::new(reply)))
+    }
+
     /// Responds to a pending incoming Team dispatch offer (`AcceptAll`, `AcceptSubset`, or `Decline`),
     /// optionally saving per-sender `"Auto-accept from <User>"` preference.
     pub async fn respond_team_offer(
@@ -4627,7 +5464,15 @@ impl UniSyncEngine {
         auto_accept_sender: bool,
     ) -> Result<(), EngineError> {
         self.decide_incoming_offer(dispatch_id, action, accepted_item_ids, auto_accept_sender)?;
-        self.deliver_team_response(dispatch_id).await
+        // A periodic outbox worker can finish the response and the entire
+        // transfer before the original user action gets scheduled again.
+        if self.storage.team_response_confirmed(dispatch_id)? {
+            return Ok(());
+        }
+        match self.deliver_team_response(dispatch_id).await {
+            Err(_) if self.storage.team_response_confirmed(dispatch_id)? => Ok(()),
+            result => result,
+        }
     }
 
     fn decide_incoming_offer(
@@ -4706,6 +5551,16 @@ impl UniSyncEngine {
     /// A successful stream completion acknowledges durable receipt by the sender.
     /// Interrupted responses remain queued across reconnects and process restarts.
     async fn deliver_team_response(self: &Arc<Self>, id: DispatchId) -> Result<(), EngineError> {
+        // Both manual and automatic decisions publish their collector under
+        // this mutex. A retry cannot join the sending cohort mid-commit.
+        {
+            let _pending = self.team_runtime.pending_incoming_offers.lock().expect("pending offers lock");
+            if self.load_team_dispatch(id)?.is_some_and(|r| r.status == TeamDispatchStatus::Streaming)
+                && !self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock").contains_key(&id)
+            {
+                return Err(EngineError::State("Team response awaits a live collector".into()));
+            }
+        }
         type Responses = Mutex<HashMap<DispatchId, tokio::sync::watch::Receiver<bool>>>;
         struct Sending<'a>(&'a Responses, DispatchId);
         impl Drop for Sending<'_> {
@@ -4772,10 +5627,26 @@ impl UniSyncEngine {
             {
                 break;
             }
-            if send_team_message_on_conn(&conn, &resp).await.is_ok() {
-                self.storage.mark_team_response_delivered(id)?;
-                tx.send_replace(true);
-                return Ok(());
+            if row.status == TeamDispatchStatus::Streaming
+                && !self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock")
+                    .get(&id).is_some_and(|col| col.team_circle_id == tid
+                        && col.sender_device_id == peer && !col.finalized)
+            {
+                break;
+            }
+            match send_team_message_on_conn(&conn, &resp).await {
+                Ok(()) => {
+                    self.storage.mark_team_response_delivered(id)?;
+                    tx.send_replace(true);
+                    return Ok(());
+                }
+                Err(NetworkError::TeamDispatchClosed) => {
+                    self.transition_team_dispatch(id, TeamDispatchStatus::Cancelled, Some("Sender closed offer"))?;
+                    self.storage.mark_team_response_delivered(id)?;
+                    self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock").remove(&id);
+                    return Err(NetworkError::TeamDispatchClosed.into());
+                }
+                Err(_) => {}
             }
             if conn.close_reason().is_some() {
                 self.evict_team_link(peer, tid, conn.stable_id()).await;
@@ -5043,6 +5914,8 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         team_circle_id: TeamCircleId,
     ) -> Result<quinn::Connection, EngineError> {
+        let slot = self.team_runtime.dial_slot(peer_id, team_circle_id);
+        let mut failure = slot.lock().await;
         if let Some(existing) = self
             .team_runtime
             .team_links
@@ -5054,6 +5927,27 @@ impl UniSyncEngine {
             return Ok(existing.conn.clone());
         }
 
+        if let Some(msg) = failure.as_ref() {
+            return Err(NetworkError::Quic(msg.clone()).into());
+        }
+        let result = self.dial_team_peer(peer_id, team_circle_id).await;
+        // The peer may have dialled us in parallel. Return the agreed winner.
+        if let Some(link) = self.team_runtime.team_links.read().await
+            .get(&(peer_id, team_circle_id)).filter(|l| !l.is_closed())
+        {
+            return Ok(link.conn.clone());
+        }
+        if let Err(err) = &result {
+            *failure = Some(err.to_string());
+        }
+        result
+    }
+
+    async fn dial_team_peer(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        team_circle_id: TeamCircleId,
+    ) -> Result<quinn::Connection, EngineError> {
         let (peer_pub, mut addrs, policy) = {
             let reg = self.team_circles.read().expect("team_circles lock");
             let mgr = reg
@@ -5073,6 +5967,14 @@ impl UniSyncEngine {
                 .get(&(peer_id, team_circle_id))
                 .cloned()
                 .unwrap_or_default();
+            // The admission snapshot can predate both peers' most recent
+            // restarts. Try the last authenticated address before that snapshot.
+            // It still passes the same route policy and TLS/Team hello checks.
+            if let Ok(Some(addr)) = self.storage.team_endpoint(team_circle_id, peer_id, &dev.profile.ed25519_pub) {
+                if !candidates.contains(&addr) {
+                    candidates.push(addr);
+                }
+            }
             for ep in &dev.profile.endpoints {
                 if let Ok(ip) = ep.ip.parse::<IpAddr>() {
                     let sock = SocketAddr::new(ip, ep.port);
@@ -5153,6 +6055,7 @@ impl UniSyncEngine {
             team_epoch,
             head_hash,
             sender_device,
+            boot_id,
             ..
         }) = peer_hello
         else {
@@ -5174,6 +6077,7 @@ impl UniSyncEngine {
             Some(latency_ms),
             team_epoch,
             head_hash,
+            boot_id,
         )
         .await;
         Ok(())
@@ -5222,6 +6126,7 @@ impl UniSyncEngine {
             team_epoch,
             head_hash,
             sender_device,
+            boot_id,
             ..
         }))) = timeout(TEAM_HANDSHAKE_TIMEOUT, read_team_wire_message(&mut recv)).await
         else {
@@ -5274,8 +6179,26 @@ impl UniSyncEngine {
             None,
             team_epoch,
             head_hash,
+            boot_id,
         )
         .await;
+    }
+
+    fn remember_team_endpoint(&self, team: TeamCircleId, peer: DeviceId, key: &[u8; 32], addr: SocketAddr) {
+        let registry = self.team_circles.read().expect("team_circles lock");
+        if registry.verify_peer_for_circle(team, key) != Some(peer) {
+            return;
+        }
+        {
+            let mut routes = self.team_runtime.team_peer_addrs.lock().expect("team peer addrs lock");
+            let addrs = routes.entry((peer, team)).or_default();
+            addrs.retain(|old| *old != addr);
+            addrs.insert(0, addr);
+            addrs.truncate(12);
+        }
+        if let Err(err) = self.storage.save_team_endpoint(team, peer, key, addr) {
+            warn!("Could not save authenticated Team return address: {err}");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5288,10 +6211,12 @@ impl UniSyncEngine {
         latency_ms: Option<f64>,
         remote_epoch: u64,
         remote_head_hash: [u8; 32],
+        peer_boot_id: Uuid,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
         let remote_addr = conn.remote_address();
         let superseded = Arc::new(tokio::sync::Notify::new());
+        let mut roster = self.team_runtime.roster_changed.subscribe();
         let link = ActiveTeamPeerLink {
             conn: conn.clone(),
             peer_id,
@@ -5300,14 +6225,36 @@ impl UniSyncEngine {
             remote_addr,
             superseded: superseded.clone(),
             latency_ms,
+            peer_boot_id,
         };
-        {
+        let fallback = {
             let mut links = self.team_runtime.team_links.write().await;
-            if let Some(prev) = links.insert((peer_id, team_circle_id), link) {
-                if prev.conn.stable_id() != conn.stable_id() {
-                    prev.superseded.notify_one();
+            let key = (peer_id, team_circle_id);
+            // When both ends dial the same boot, prefer the link initiated
+            // by the smaller device ID regardless of registration order.
+            let outbound = latency_ms.is_some();
+            let keep_existing = links.get(&key).is_some_and(|prev| {
+                !prev.is_closed() && prev.peer_boot_id == peer_boot_id
+                    && prev.latency_ms.is_some() != outbound
+                    && outbound != (self.device_id().0 < peer_id.0)
+            });
+            if keep_existing {
+                // Do not retire a working reverse dial on the strength of a
+                // cached QUIC handle alone. Its peer may have gone half-open.
+                Some((links[&key].conn.clone(), link))
+            } else {
+                if let Some(prev) = links.insert(key, link) {
+                    if prev.conn.stable_id() != conn.stable_id() {
+                        prev.superseded.notify_one();
+                    }
                 }
+                None
             }
+        };
+        // The authenticated Team hello establishes a dialable return route
+        // even when multicast discovery is disabled. Retain a bounded set.
+        if fallback.is_none() {
+            self.remember_team_endpoint(team_circle_id, peer_id, &peer_ed25519, remote_addr);
         }
         let _ = self.touch_team_member_last_seen(team_circle_id, peer_id, now_unix_ms());
         let _ = self.events.send(EngineEvent::TeamCirclesChanged);
@@ -5339,9 +6286,24 @@ impl UniSyncEngine {
                 }
             };
             tokio::pin!(drained);
+            // A draining reader is no longer in team_links. Recheck on roster
+            // changes even if it is blocked waiting for stream capacity.
+            let revoked = async {
+                loop {
+                    if eng.team_circles.read().expect("team_circles lock")
+                        .verify_peer_for_circle(team_circle_id, &peer_ed25519) != Some(peer_id)
+                    {
+                        conn.close(QUIC_ERR_UNTRUSTED_TEAM_PEER.into(), b"revoked");
+                        break;
+                    }
+                    if roster.changed().await.is_err() { break; }
+                }
+            };
+            tokio::pin!(revoked);
             loop {
                 let permit = tokio::select! {
                     _ = stop.recv() => break,
+                    _ = &mut revoked => break,
                     _ = &mut drained => break,
                     p = control_slots.clone().acquire_owned() => match p {
                         Ok(p) => p,
@@ -5350,6 +6312,7 @@ impl UniSyncEngine {
                 };
                 tokio::select! {
                     _ = stop.recv() => break,
+                    _ = &mut revoked => break,
                     _ = &mut drained => break,
                     bi = conn.accept_bi() => {
                         let Ok((send, recv)) = bi else { break; };
@@ -5396,6 +6359,34 @@ impl UniSyncEngine {
         });
 
         // Reconcile epochs if behind or diverged, and flush any queued offline dispatches.
+        if let Some((preferred, candidate)) = fallback {
+            let eng = self.clone();
+            tokio::spawn(async move {
+                let probe = eng.check_team_connection(&preferred, team_circle_id);
+                let healthy = matches!(timeout(Duration::from_secs(3), probe).await, Ok(true));
+                let mut links = eng.team_runtime.team_links.write().await;
+                let key = (peer_id, team_circle_id);
+                if (healthy && preferred.close_reason().is_none())
+                    || candidate.is_closed()
+                    || links.get(&key).is_some_and(|current|
+                        current.conn.stable_id() != preferred.stable_id())
+                    || eng.connectivity.stopped.load(Ordering::Acquire)
+                    || eng.team_circles.read().expect("team_circles lock")
+                        .verify_peer_for_circle(team_circle_id, &peer_ed25519) != Some(peer_id)
+                {
+                    candidate.superseded.notify_one();
+                    return;
+                }
+                if let Some(previous) = links.insert(key, candidate) {
+                    previous.superseded.notify_one();
+                }
+                drop(links);
+                eng.remember_team_endpoint(team_circle_id, peer_id, &peer_ed25519, remote_addr);
+                eng.flush_queued_team_dispatches_for(peer_id, team_circle_id).await;
+                eng.request_team_epoch_sync(peer_id, team_circle_id).await;
+            });
+            return;
+        }
         let needs_sync = {
             let reg = self.team_circles.read().expect("team_circles lock");
             reg.get(&team_circle_id).is_some_and(|m| {
@@ -5423,20 +6414,15 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         team_circle_id: TeamCircleId,
     ) {
+        self.flush_team_closures(Some((peer_id, team_circle_id)));
         let Ok(queued) = self
             .storage
-            .list_queued_offline_dispatches(peer_id, now_unix_ms())
+            .queued_dispatches_for_team(peer_id, Some(team_circle_id), now_unix_ms())
         else {
             return;
         };
         for row in queued {
-            if row.team_circle_id == team_circle_id {
-                let eng = self.clone();
-                let did = row.dispatch_id;
-                tokio::spawn(async move {
-                    eng.run_outgoing_team_dispatch(did).await;
-                });
-            }
+            self.schedule_team_retry(row.dispatch_id, TeamRetryKind::Offer, peer_id);
         }
     }
 
@@ -5447,16 +6433,33 @@ impl UniSyncEngine {
         if self.connectivity.stopped.load(Ordering::Acquire) {
             return;
         }
-        let now = now_unix_ms();
-        if let Ok(ids) = self.storage.pending_team_responses(now) {
-            for id in ids {
-                let eng = self.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = eng.deliver_team_response(id).await {
-                        debug!(%id, "Team consent pending: {err}");
-                    }
-                });
+        self.retry_pending_team_governance();
+        // An expired dispatch cannot be selected for network retries. Retry
+        // its local journal independently so it can complete with both peers
+        // offline. A closed row rejects the insert and releases its slot.
+        let waiting: Vec<_> = self.team_runtime.unstaged_receipts.lock().expect("receipt queue")
+            .keys().copied().collect();
+        for id in waiting {
+            let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+            if let Some((digest, at)) = entries.get(&id).and_then(|slot| slot.digest) {
+                if self.storage.remember_team_receipt(id, &digest, at).is_ok() {
+                    entries.remove(&id);
+                }
             }
+        }
+        self.flush_team_closures(None);
+        let now = now_unix_ms();
+        {
+            let owners = self.team_runtime.inflight_outgoing_dispatches.lock().expect("inflight dispatches lock");
+            if let Err(err) = self.storage.recover_idle_team_consents(self.device_id(), now, &owners) {
+                warn!("Could not recover pending Team decisions: {err}");
+            }
+        }
+        if let Ok(ids) = self.storage.pending_team_responses(now) {
+            let selected: Vec<_> = ids.into_iter()
+                .filter_map(|(id, peer)| self.schedule_team_retry(id, TeamRetryKind::Response, peer).then_some(id))
+                .collect();
+            let _ = self.storage.mark_team_dispatches_attempted(&selected, now);
         }
         let Ok(queued) = self.storage.list_all_queued_offline_dispatches(now) else {
             return;
@@ -5464,10 +6467,7 @@ impl UniSyncEngine {
         if queued.is_empty() {
             return;
         }
-        let selected_ids: Vec<DispatchId> = queued.iter().map(|r| r.dispatch_id).collect();
-        let _ = self
-            .storage
-            .mark_team_dispatches_attempted(&selected_ids, now);
+        let mut selected_ids = Vec::new();
 
         let active_circles: HashSet<TeamCircleId> = self
             .team_circles
@@ -5488,12 +6488,11 @@ impl UniSyncEngine {
             {
                 continue;
             }
-            let eng = self.clone();
-            let did = row.dispatch_id;
-            tokio::spawn(async move {
-                eng.run_outgoing_team_dispatch(did).await;
-            });
+            if self.schedule_team_retry(row.dispatch_id, TeamRetryKind::Offer, row.recipient_device_id) {
+                selected_ids.push(row.dispatch_id);
+            }
         }
+        let _ = self.storage.mark_team_dispatches_attempted(&selected_ids, now);
     }
 
     /// Evicts a cached Team link ONLY when it is already closed at the transport/connection
@@ -5581,26 +6580,39 @@ impl UniSyncEngine {
             .await;
     }
 
+    // Require an application reply. Transport keepalives can succeed even
+    // after the peer has stopped reading Team streams on this connection.
+    async fn check_team_connection(&self, conn: &quinn::Connection, team: TeamCircleId) -> bool {
+        let Some(request) = self.team_epoch_request(team) else { return false };
+        let Ok((mut send, mut recv)) = conn.open_bi().await else { return false };
+        let _ = send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+        if write_team_wire_message(&mut send, &request).await.is_err() || send.finish().is_err() {
+            return false;
+        }
+        matches!(read_team_wire_message(&mut recv).await,
+            Ok(Some(TeamWireMessage::TeamEpochSyncResponse { team_circle_id, .. }))
+            if team_circle_id == team)
+    }
+
+    fn team_epoch_request(&self, team_circle_id: TeamCircleId) -> Option<TeamWireMessage> {
+        let reg = self.team_circles.read().expect("team_circles lock");
+        let mgr = reg.get(&team_circle_id)?;
+        Some(TeamWireMessage::TeamEpochSyncRequest {
+            team_circle_id,
+            head_epoch: mgr.current_epoch(),
+            head_hash: mgr.head_hash().ok()?,
+            key_epoch_hash: mgr.snapshot().key_epoch_hash,
+        })
+    }
+
     async fn request_team_epoch_sync_on(
         self: &Arc<Self>,
         peer_id: DeviceId,
         team_circle_id: TeamCircleId,
         fallback_conn: Option<quinn::Connection>,
     ) {
-        let req = {
-            let reg = self.team_circles.read().expect("team_circles lock");
-            let Some(mgr) = reg.get(&team_circle_id) else {
-                return;
-            };
-            let Ok(head_hash) = mgr.head_hash() else {
-                return;
-            };
-            TeamWireMessage::TeamEpochSyncRequest {
-                team_circle_id,
-                head_epoch: mgr.current_epoch(),
-                head_hash,
-                key_epoch_hash: mgr.snapshot().key_epoch_hash,
-            }
+        let Some(req) = self.team_epoch_request(team_circle_id) else {
+            return;
         };
         let cached = self
             .team_runtime
@@ -5642,6 +6654,52 @@ impl UniSyncEngine {
         }
     }
 
+    // Both the original completion stream and a replay on the offer stream
+    // must stage the validated receipt before shutdown can flush the journal.
+    // The caller has read the complete frame. No I/O awaits under this guard.
+    fn decode_team_control(
+        &self,
+        payload: &[u8],
+        team: TeamCircleId,
+        peer: DeviceId,
+        recovery: Option<DispatchId>,
+    ) -> Result<TeamWireMessage, NetworkError> {
+        let _handler = self.team_runtime.receipt_handlers.read().expect("receipt handlers");
+        if self.connectivity.stopped.load(Ordering::Acquire) {
+            return Err(NetworkError::Quic("Team engine stopped".into()));
+        }
+        let msg = decode_team_payload(payload)?;
+        if let TeamWireMessage::TeamDispatchCompleteAck {
+            dispatch_id, verified_items, aggregate_blake3, ok: true, error,
+        } = &msg {
+            if recovery.is_some_and(|expected| expected != *dispatch_id) || error.is_some() {
+                return Err(NetworkError::Quic("Unexpected Team completion".into()));
+            }
+            #[cfg(test)]
+            {
+                let mut hook = self.team_runtime.receipt_pause.lock().unwrap();
+                if hook.as_ref().is_some_and(|pause| pause.recovery && recovery.is_none()) {
+                    // Suppress the independent ACK and wake the real stream
+                    // owner as on a lost completion. The receiver stays live.
+                    if let Some(state) = self.team_runtime.outgoing_dispatches.lock().unwrap().get_mut(dispatch_id) {
+                        state.complete_tx.take();
+                    }
+                    return Err(NetworkError::Quic("Simulated lost completion".into()));
+                }
+                if let Some(pause) = hook.take() {
+                    let _ = pause.decoded.send(*aggregate_blake3);
+                    pause.resume.recv_timeout(Duration::from_secs(15)).unwrap();
+                }
+            }
+            match self.stage_outgoing_receipt(*dispatch_id, team, peer, verified_items, aggregate_blake3) {
+                Ok(true) => (),
+                Ok(false) if recovery.is_some() => (), // Owner reports invalid saved receipts.
+                _ => return Err(NetworkError::Quic("Team receipt was not journaled".into())),
+            }
+        }
+        Ok(msg)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_team_bidi_stream(
         self: &Arc<Self>,
@@ -5653,9 +6711,12 @@ impl UniSyncEngine {
         control_permit: tokio::sync::OwnedSemaphorePermit,
         blob_slots: Arc<tokio::sync::Semaphore>,
     ) {
-        let Ok(Ok(Some(msg))) =
-            timeout(Duration::from_secs(20), read_team_wire_message(&mut recv)).await
-        else {
+        let engine = self.clone();
+        let read = crate::network::read_team_frame_with(&mut recv, move |payload| {
+            engine.decode_team_control(payload, team_circle_id, from_peer, None)
+        });
+        let Ok(Ok(Some(msg))) = timeout(Duration::from_secs(20), read).await else {
+            let _ = send.reset(1u32.into());
             return;
         };
         if let TeamWireMessage::TeamDispatchStreamOpen {
@@ -5727,8 +6788,19 @@ impl UniSyncEngine {
             {
                 let index = usize::try_from(epoch.body.epoch).ok();
                 let announced_hash = epoch.epoch_hash().ok();
-                self.apply_remote_team_epochs(team_circle_id, false, vec![epoch], None)
+                let outcome = self.apply_remote_team_epochs(team_circle_id, false, vec![epoch], None)
                     .await;
+                if outcome.persistence_failed {
+                    let _ = send.reset(1u32.into());
+                    // A failed removal commit stops the ordered broadcast before
+                    // the grant. Fetch the matching key on the authenticated link.
+                    if self.team_runtime.pending_governance.lock().expect("pending governance lock")
+                        .contains_key(&team_circle_id)
+                    {
+                        self.request_team_epoch_sync_on(from_peer, team_circle_id, Some(conn)).await;
+                    }
+                    return;
+                }
                 let _ = send.finish();
                 // A peer can have a different signed change at this height,
                 // even if its own chain is longer. Request the missing prefix
@@ -5750,6 +6822,10 @@ impl UniSyncEngine {
                 let outcome = self
                     .apply_remote_team_epochs(team_circle_id, false, Vec::new(), Some(grant))
                     .await;
+                if outcome.persistence_failed {
+                    let _ = send.reset(1u32.into());
+                    return;
+                }
                 let _ = send.finish();
                 // Review #5: If a rotated key grant was rejected/stale due to epoch mismatch
                 // or ordering (even if our older local epoch's key was current!), trigger
@@ -5795,13 +6871,17 @@ impl UniSyncEngine {
                 team_circle_id: notice_tid,
                 epochs_until_revocation,
             } if notice_tid == team_circle_id => {
-                self.apply_remote_team_epochs(
+                let outcome = self.apply_remote_team_epochs(
                     team_circle_id,
                     true,
                     epochs_until_revocation,
                     None,
                 )
                 .await;
+                if outcome.persistence_failed {
+                    let _ = send.reset(1u32.into());
+                    return;
+                }
                 let _ = send.finish();
             }
             TeamWireMessage::TeamDispatchOffer {
@@ -5824,6 +6904,39 @@ impl UniSyncEngine {
                     let _ = send.finish();
                     return;
                 }
+                // Normal offers end at FIN. Only a copy of the recorded decision
+                // on this same authenticated stream requests reconciliation.
+                // Bound the trailer to one decision (at most 256 u32 indices)
+                // and require FIN. It cannot carry blobs or arbitrary extra frames.
+                let Ok(Ok(trailer)) = timeout(TEAM_HANDSHAKE_TIMEOUT, recv.read_to_end(2048)).await
+                else {
+                    let _ = send.reset(1u32.into());
+                    return;
+                };
+                let recovery = if trailer.is_empty() {
+                    None
+                } else {
+                    let Some((length, payload)) = trailer.split_first_chunk::<4>() else {
+                        let _ = send.reset(1u32.into());
+                        return;
+                    };
+                    match decode_team_payload(payload) {
+                        Ok(TeamWireMessage::TeamDispatchResponse {
+                            dispatch_id: id,
+                            decision,
+                            resume_offsets,
+                        }) if id == dispatch_id
+                            && resume_offsets.is_empty()
+                            && u32::from_be_bytes(*length) as usize == payload.len() =>
+                        {
+                            Some(decision)
+                        }
+                        _ => {
+                            let _ = send.reset(1u32.into());
+                            return;
+                        }
+                    }
+                };
                 let now = now_unix_ms();
                 let (team_name, team_monogram, auto_accept_policy, auto_accept_sender) = {
                     let reg = self.team_circles.read().expect("team_circles lock");
@@ -5914,11 +7027,13 @@ impl UniSyncEngine {
 
                 let snapshot =
                     build_arrival_offer_snapshot(&incoming_row, team_name, team_monogram, &items);
+                let is_recovery = recovery.is_some();
                 let action = match self.register_incoming_offer(
                     &incoming_row,
                     &item_rows,
                     PendingIncomingTeamOffer { snapshot, items },
                     should_auto_accept,
+                    recovery,
                 ) {
                     Ok(action) => action,
                     Err(err) => {
@@ -5927,10 +7042,16 @@ impl UniSyncEngine {
                         return;
                     }
                 };
+                if let OfferReply::Recovery(reply) = action {
+                    if write_team_wire_message(&mut send, &reply).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                    return;
+                }
                 let reply = if matches!(action, OfferReply::Reject) {
                     TeamWireMessage::TeamDispatchCancel {
                         dispatch_id,
-                        reason: None,
+                        reason: is_recovery.then(|| TEAM_RECOVERY_REJECTED.into()),
                     }
                 } else {
                     TeamWireMessage::TeamDispatchOfferAck {
@@ -5946,12 +7067,7 @@ impl UniSyncEngine {
                     let _ = timeout(Duration::from_secs(2), send.stopped()).await;
                 }
                 if respond {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = eng.deliver_team_response(dispatch_id).await {
-                            debug!(%dispatch_id, "Team response pending: {err}");
-                        }
-                    });
+                    self.schedule_team_retry(dispatch_id, TeamRetryKind::Response, from_peer);
                 }
             }
             TeamWireMessage::TeamDispatchResponse {
@@ -5969,6 +7085,10 @@ impl UniSyncEngine {
                     now_unix_ms(),
                 ) {
                     Ok(PeerConsentOutcome::Recorded) => {}
+                    Ok(PeerConsentOutcome::Closed) => {
+                        let _ = send.reset(TEAM_DISPATCH_CLOSED.into());
+                        return;
+                    }
                     Ok(PeerConsentOutcome::Duplicate) => {
                         let _ = send.finish();
                         return;
@@ -6071,40 +7191,38 @@ impl UniSyncEngine {
                         .incoming_collectors
                         .lock()
                         .expect("incoming collectors lock");
-                    if let Some(col) = collectors.get_mut(&dispatch_id) {
-                        if col.team_circle_id == team_circle_id
-                            && col.sender_device_id == from_peer
-                        {
-                            for payload in payloads {
-                                if !col.accepted_indices.contains(&payload.item_index) {
-                                    continue;
-                                }
-                                if col
-                                    .summaries
-                                    .get(&payload.item_index)
-                                    .is_none_or(|summary| {
-                                        summary.team_item_id != payload.team_item_id
-                                            || summary.content_hash != payload.content_hash
-                                    })
-                                    || payload.validate_file_paths().is_err()
-                                {
-                                    continue;
-                                }
-                                for (key, info) in
-                                    expected_blobs_for_payload(payload.item_index, &payload)
-                                {
-                                    col.expected_blobs.insert(key, info);
-                                }
-                                col.payloads.insert(payload.item_index, payload);
-                            }
-                            col.inline_received = true;
-                            !col.finalized && col.expected_blobs.len() == col.received_blobs.len()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
+                    let Some(col) = collectors.get_mut(&dispatch_id) else {
+                        let _ = send.reset(1u32.into());
+                        return;
+                    };
+                    if col.team_circle_id != team_circle_id || col.sender_device_id != from_peer {
+                        let _ = send.reset(1u32.into());
+                        return;
                     }
+                    let rejection = if col.expires_at_ms.is_some_and(|deadline| deadline <= now_unix_ms()) {
+                        Some((TeamDispatchStatus::Expired, None, TEAM_DISPATCH_EXPIRED))
+                    } else if !col.receive_inline(payloads) {
+                        Some((TeamDispatchStatus::Failed, Some("Team manifest changed"), TEAM_DISPATCH_CLOSED))
+                    } else {
+                        None
+                    };
+                    if let Some((status, reason, reset)) = rejection {
+                        // Leave the collector retryable on a storage fault.
+                        if self.transition_team_dispatch(dispatch_id, status, reason).is_err() {
+                            let _ = send.reset(1u32.into());
+                            return;
+                        }
+                        collectors.remove(&dispatch_id);
+                        #[cfg(test)]
+                        if reset == TEAM_DISPATCH_EXPIRED && self.team_runtime.lose_expiry_reset.swap(false, Ordering::AcqRel) {
+                            // Simulate losing the reason before it reaches the sender.
+                            let _ = send.reset(1u32.into());
+                            return;
+                        }
+                        let _ = send.reset(reset.into());
+                        return;
+                    }
+                    col.expected_blobs.len() == col.received_blobs.len()
                 };
                 let _ = send.finish();
                 if ready_to_finalize {
@@ -6118,6 +7236,7 @@ impl UniSyncEngine {
                 ok,
                 error,
             } => {
+                // Successful acknowledgements have already been journaled.
                 let tx = {
                     let mut out = self
                         .team_runtime
@@ -6145,18 +7264,45 @@ impl UniSyncEngine {
                 dispatch_id,
                 reason,
             } => {
-                let is_counterparty = self.load_team_dispatch(dispatch_id).ok().flatten()
-                    .is_some_and(|row| row.team_circle_id == team_circle_id
-                        && match row.direction {
-                            TeamDispatchDirection::Incoming => row.sender_device_id == from_peer,
-                            TeamDispatchDirection::Outgoing => row.recipient_device_id == from_peer,
-                        });
-                if !is_counterparty || !matches!(
-                    self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Cancelled, reason.as_deref()),
-                    Ok(true)
-                ) {
+                // Serialize a close arriving on an independent QUIC stream
+                // with offer registration, including a not-yet-inserted row.
+                let mut pending = self.team_runtime.pending_incoming_offers.lock().expect("pending offers lock");
+                let Ok(row) = self.load_team_dispatch(dispatch_id) else {
+                    let _ = send.reset(1u32.into());
+                    return;
+                };
+                if row.is_none() {
+                    if self.storage.remember_early_team_cancel(team_circle_id, from_peer, dispatch_id).is_ok() {
+                        let _ = send.finish();
+                    } else {
+                        let _ = send.reset(1u32.into());
+                    }
+                    return;
+                }
+                if !row.is_some_and(|row| row.team_circle_id == team_circle_id
+                    && match row.direction {
+                        TeamDispatchDirection::Incoming => row.sender_device_id == from_peer,
+                        TeamDispatchDirection::Outgoing => row.recipient_device_id == from_peer,
+                    })
+                {
                     let _ = send.finish();
                     return;
+                }
+                match self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Cancelled, reason.as_deref()) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        let _ = send.finish();
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = send.reset(1u32.into());
+                        return;
+                    }
+                }
+                let removed = pending.remove(&dispatch_id).is_some();
+                drop(pending);
+                if removed {
+                    let _ = self.events.send(EngineEvent::TeamCirclesChanged);
                 }
                 if let Some(st) = self
                     .team_runtime
@@ -6168,11 +7314,6 @@ impl UniSyncEngine {
                     st.cancel_flag.store(true, Ordering::Release);
                     st.cancel_notify.notify_waiters();
                 }
-                self.team_runtime
-                    .pending_incoming_offers
-                    .lock()
-                    .expect("pending offers lock")
-                    .remove(&dispatch_id);
                 self.team_runtime
                     .incoming_collectors
                     .lock()
@@ -6201,7 +7342,7 @@ impl UniSyncEngine {
         mut recv: quinn::RecvStream,
     ) {
         if start_offset != 0 {
-            let _ = send.finish();
+            let _ = send.reset(1u32.into());
             return;
         }
         let expected_rel_path: Option<Option<String>> = {
@@ -6215,6 +7356,8 @@ impl UniSyncEngine {
                 .filter(|c| {
                     c.team_circle_id == team_circle_id
                         && c.sender_device_id == from_peer
+                        && c.inline_received && !c.finalized
+                        && c.expires_at_ms.is_none_or(|deadline| deadline > now_unix_ms())
                         && c.accepted_indices.contains(&item_index)
                 })
                 .and_then(|c| c.expected_blobs.get(&(item_index, file_index)))
@@ -6225,7 +7368,7 @@ impl UniSyncEngine {
         };
 
         let Some(rel_path_opt) = expected_rel_path else {
-            let _ = send.finish();
+            let _ = send.reset(1u32.into());
             return;
         };
 
@@ -6239,7 +7382,7 @@ impl UniSyncEngine {
                 timeout(TEAM_BLOB_READ_TIMEOUT, recv.read_exact(&mut len_buf)).await,
                 Ok(Ok(()))
             ) {
-                let _ = send.finish();
+                let _ = send.reset(1u32.into());
                 return;
             }
             let chunk_len = u32::from_be_bytes(len_buf) as usize;
@@ -6249,7 +7392,7 @@ impl UniSyncEngine {
             if chunk_len > STREAM_CHUNK_SIZE * 4
                 || total_read.saturating_add(chunk_len as u64) > expected_remaining_bytes
             {
-                let _ = send.finish();
+                let _ = send.reset(1u32.into());
                 return;
             }
             let mut chunk = vec![0u8; chunk_len];
@@ -6257,7 +7400,7 @@ impl UniSyncEngine {
                 timeout(TEAM_BLOB_READ_TIMEOUT, recv.read_exact(&mut chunk)).await,
                 Ok(Ok(()))
             ) {
-                let _ = send.finish();
+                let _ = send.reset(1u32.into());
                 return;
             }
             hasher.update(&chunk);
@@ -6274,7 +7417,7 @@ impl UniSyncEngine {
                 ..
             }))) if cid == dispatch_id && cidx == item_index && cfidx == file_index => blake3_hash,
             _ => {
-                let _ = send.finish();
+                let _ = send.reset(1u32.into());
                 return;
             }
         };
@@ -6282,7 +7425,7 @@ impl UniSyncEngine {
         let computed = *hasher.finalize().as_bytes();
         if total_read != expected_remaining_bytes || computed != blob_hash || computed != complete_msg
         {
-            let _ = send.finish();
+            let _ = send.reset(1u32.into());
             return;
         }
 
@@ -6312,7 +7455,7 @@ impl UniSyncEngine {
         .await;
 
         let Ok(Ok(saved_dir_opt)) = saved_dir else {
-            let _ = send.finish();
+            let _ = send.reset(1u32.into());
             return;
         };
 
@@ -6322,7 +7465,12 @@ impl UniSyncEngine {
                 .incoming_collectors
                 .lock()
                 .expect("incoming collectors lock");
-            if let Some(col) = collectors.get_mut(&dispatch_id) {
+            if let Some(col) = collectors.get_mut(&dispatch_id).filter(|col| {
+                col.team_circle_id == team_circle_id && col.sender_device_id == from_peer
+                    && col.inline_received && !col.finalized
+                    && col.expected_blobs.get(&(item_index, file_index))
+                        .is_some_and(|(hash, size, _)| *hash == blob_hash && *size == total_read)
+            }) {
                 col.received_blobs.insert((item_index, file_index));
                 if let Some(dir) = saved_dir_opt {
                     col.saved_file_dirs.insert(item_index, dir);
@@ -6331,7 +7479,8 @@ impl UniSyncEngine {
                     && col.inline_received
                     && col.expected_blobs.len() == col.received_blobs.len()
             } else {
-                false
+                let _ = send.reset(1u32.into());
+                return;
             }
         };
         let _ = send.finish();
@@ -6339,6 +7488,22 @@ impl UniSyncEngine {
         if ready_to_finalize {
             self.finalize_incoming_team_dispatch(dispatch_id).await;
         }
+    }
+
+    // A signed departure and inbox publication must have a single order even
+    // if saving the new roster fails. The callback is synchronous.
+    fn with_active_team_sender<T>(
+        &self, team: TeamCircleId, user: UserId, device: DeviceId, expires: Option<u64>,
+        commit: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
+        let reg = self.team_circles.read().expect("team_circles lock");
+        let now = now_unix_ms();
+        if !self.team_peer_active_in(&reg, team, user, device)
+            || expires.is_some_and(|deadline| deadline <= now)
+        {
+            return None;
+        }
+        Some(commit(now))
     }
 
     async fn finalize_incoming_team_dispatch(self: &Arc<Self>, dispatch_id: DispatchId) {
@@ -6410,14 +7575,14 @@ impl UniSyncEngine {
         }
 
         let aggregate_blake3 = compute_aggregate_blake3(&verified_items);
-        match self.storage.complete_team_dispatch_verified(
-            dispatch_id,
-            &verified_items,
-            total_bytes,
-            &aggregate_blake3,
-            now,
-            Some((&col.team_name, &inbox_items)),
-        ) {
+        let Some(committed) = self.with_active_team_sender(
+            col.team_circle_id, col.sender_user_id, col.sender_device_id, col.expires_at_ms,
+            |commit_time| self.storage.complete_team_dispatch_verified(
+                dispatch_id, &verified_items, total_bytes, &aggregate_blake3, commit_time,
+                Some((&col.team_name, &inbox_items)),
+            ),
+        ) else { return };
+        match committed {
             Ok(true) => (),
             Ok(false) => return,
             Err(_) => {
@@ -6463,6 +7628,24 @@ impl UniSyncEngine {
         let _ = self.events.send(EngineEvent::TeamInboxChanged);
     }
 
+    fn retry_pending_team_governance(&self) {
+        let reg = self.team_circles.read().expect("team_circles lock");
+        let mut pending = self.team_runtime.pending_governance.lock().expect("pending governance lock");
+        pending.retain(|&tid, wipe| {
+            match (reg.get(&tid), *wipe) {
+                (Some(mgr), None) => {
+                    let role = mgr.role_of_device(&self.device_id()).unwrap_or(TeamRole::Member);
+                    self.storage.save_team_circle_snapshot(mgr.snapshot(), role).is_err()
+                }
+                (None, Some(status)) => self.storage.wipe_team_circle_credentials(
+                    tid, status, now_unix_ms(),
+                ).is_err(),
+                // A later local leave or fresh admission superseded the pending change.
+                _ => false,
+            }
+        });
+    }
+
     async fn apply_remote_team_epochs(
         self: &Arc<Self>,
         team_circle_id: TeamCircleId,
@@ -6471,7 +7654,7 @@ impl UniSyncEngine {
         key_grant: Option<TeamKeyGrant>,
     ) -> ApplyTeamEpochsOutcome {
         let now = now_unix_ms();
-        let (changed, self_removed_status, key_grant_rejected) = {
+        let (changed, self_removed_status, key_grant_rejected, persistence_failed) = {
             let mut reg = self.team_circles.write().expect("team_circles lock");
             let Some(mgr) = reg.get_mut(&team_circle_id) else {
                 return ApplyTeamEpochsOutcome::default();
@@ -6511,27 +7694,54 @@ impl UniSyncEngine {
                 None
             };
 
+            let mut persistence_failed = false;
+            let mut pending = self.team_runtime.pending_governance.lock().expect("pending governance lock");
+            let removed: Vec<_> = mgr.active_devices().into_iter()
+                .map(|dev| dev.profile.device_id)
+                .filter(|id| !next.is_active_device(id))
+                .collect();
+            if removed_status.is_some() || !removed.is_empty() || pending.contains_key(&team_circle_id) {
+                if let Err(err) = self.storage.stage_team_removal(next.snapshot(), removed_status) {
+                    // Still attempt the primary write and enforce the removal in memory.
+                    tracing::error!(%team_circle_id, "Could not journal Team removal: {err}");
+                }
+            }
             if let Some(status) = removed_status {
                 reg.remove(&team_circle_id);
-                let _ = self
-                    .storage
-                    .wipe_team_circle_credentials(team_circle_id, status, now);
-            } else if any_change {
-                let role = next
-                    .role_of_device(&self_id)
-                    .unwrap_or(TeamRole::Member);
-                if self
-                    .storage
-                    .save_team_circle_snapshot(next.snapshot(), role)
-                    .is_ok()
-                {
-                    *mgr = next;
+                if let Err(err) = self.storage.wipe_team_circle_credentials(team_circle_id, status, now) {
+                    tracing::error!(%team_circle_id, "Team credential wipe failed: {err}");
+                    persistence_failed = true;
+                    pending.insert(team_circle_id, Some(status));
+                } else {
+                    pending.remove(&team_circle_id);
                 }
+            } else if any_change || pending.contains_key(&team_circle_id) {
+                let role = next.role_of_device(&self_id).unwrap_or(TeamRole::Member);
+                if let Err(err) = self.storage.save_team_circle_snapshot(next.snapshot(), role) {
+                    tracing::error!(%team_circle_id, "Team snapshot save failed: {err}");
+                    if removed.is_empty() && !pending.contains_key(&team_circle_id) {
+                        return ApplyTeamEpochsOutcome {
+                            persistence_failed: true,
+                            ..Default::default()
+                        };
+                    }
+                    // Enforce the verified removal immediately, even on a failed
+                    // disk. Reset the control stream until the roster is durable.
+                    persistence_failed = true;
+                    pending.insert(team_circle_id, None);
+                    for id in removed {
+                        let _ = self.storage.purge_outbox_for_device(team_circle_id, id, now);
+                    }
+                } else {
+                    pending.remove(&team_circle_id);
+                }
+                *mgr = next;
             }
             (
                 any_change || removed_status.is_some(),
                 removed_status,
                 grant_rejected,
+                persistence_failed,
             )
         };
 
@@ -6549,6 +7759,8 @@ impl UniSyncEngine {
                 }
             });
         } else if changed {
+            self.prune_revoked_team_dispatches(team_circle_id);
+            self.team_runtime.roster_changed.send_replace(());
             // Sever any live team_links whose peers were revoked by the adopted epoch.
             let reg_snap = self
                 .team_circles
@@ -6576,6 +7788,7 @@ impl UniSyncEngine {
         }
         ApplyTeamEpochsOutcome {
             key_grant_rejected,
+            persistence_failed,
             self_removed: self_removed_status.is_some(),
         }
     }
@@ -7110,6 +8323,16 @@ async fn send_team_offer_attempt(
     conn: &quinn::Connection,
     offer: &TeamWireMessage,
 ) -> Result<TeamWireMessage, TeamOfferAttemptError> {
+    send_team_offer_frames(conn, offer, None).await
+}
+
+// Recovery appends the sender's copy of the original response to the offer.
+// A plain OfferAck (including one from an older peer) never authorizes a resend.
+async fn send_team_offer_frames(
+    conn: &quinn::Connection,
+    offer: &TeamWireMessage,
+    recovery: Option<(&UniSyncEngine, DeviceId, &TeamConsentDecision)>,
+) -> Result<TeamWireMessage, TeamOfferAttemptError> {
     let framed = {
         let heavy = matches!(
             offer,
@@ -7147,6 +8370,20 @@ async fn send_team_offer_attempt(
             }
             other => TeamOfferAttemptError::StreamFailed(other.to_string()),
         })?;
+        if let (Some((_, _, decision)), TeamWireMessage::TeamDispatchOffer { dispatch_id, .. }) =
+            (recovery, offer)
+        {
+            write_team_wire_message(
+                &mut send,
+                &TeamWireMessage::TeamDispatchResponse {
+                    dispatch_id: *dispatch_id,
+                    decision: decision.clone(),
+                    resume_offsets: Vec::new(),
+                },
+            )
+            .await
+            .map_err(|e| TeamOfferAttemptError::StreamFailed(e.to_string()))?;
+        }
         send.finish().map_err(|e| {
             if conn.close_reason().is_some() {
                 TeamOfferAttemptError::ConnectionLost(e.to_string())
@@ -7187,8 +8424,15 @@ async fn send_team_offer_attempt(
                 return Err(TeamOfferAttemptError::StreamFailed(other.to_string()));
             }
         }
-        decode_team_payload(&payload)
-            .map_err(|e| TeamOfferAttemptError::StreamFailed(e.to_string()))
+        if let (Some((engine, peer, _)), TeamWireMessage::TeamDispatchOffer {
+            team_circle_id, dispatch_id, ..
+        }) = (recovery, offer) {
+            engine.decode_team_control(&payload, *team_circle_id, peer, Some(*dispatch_id))
+                .map_err(|e| TeamOfferAttemptError::StreamFailed(e.to_string()))
+        } else {
+            decode_team_payload(&payload)
+                .map_err(|e| TeamOfferAttemptError::StreamFailed(e.to_string()))
+        }
     };
 
     match timeout(TEAM_HANDSHAKE_TIMEOUT, fut).await {
@@ -7228,7 +8472,11 @@ async fn send_team_message_on_conn(
         // Review #5: Propagate stream errors instead of discarding them!
         recv.read_to_end(64)
             .await
-            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+            .map_err(|e| match e {
+                quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))
+                    if code == TEAM_DISPATCH_CLOSED.into() => NetworkError::TeamDispatchClosed,
+                err => NetworkError::Quic(err.to_string()),
+            })?;
         Ok(())
     })
     .await
@@ -7255,6 +8503,751 @@ async fn revocation_fixture(dir: &tempfile::TempDir) -> [Arc<UniSyncEngine>; 3] 
         UniSyncEngine::start(cfg)
     };
     [start("Host").await.unwrap(), start("Peer").await.unwrap(), start("Guest").await.unwrap()]
+}
+
+#[tokio::test]
+async fn opposite_dials_keep_the_same_team_connection_and_bound_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    let (first, second) = if host.device_id().0 < peer.device_id().0 {
+        (&host, &peer)
+    } else {
+        (&peer, &host)
+    };
+    // Force the losing direction to register last at both endpoints.
+    for (from, to) in [(first, second), (second, first)] {
+        let key = to.local_profile().ed25519_pub;
+        let conn = from.quic.connect_team_peer(to.local_quic_addr(), tid, key).await.unwrap();
+        from.perform_outbound_team_hello(&conn, to.device_id(), key, tid, 0.1).await.unwrap();
+    }
+    for (from, to, outbound) in [(first, second, true), (second, first, false)] {
+        let links = from.team_runtime.team_links.read().await;
+        let link = &links[&(to.device_id(), tid)];
+        assert_eq!(link.latency_ms.is_some(), outbound);
+        assert!(!link.is_closed());
+    }
+
+    // Only the second endpoint has forgotten the primary. The first still
+    // has an authenticated, transport-live connection with no Team reader.
+    let silent = crate::network::QuicTransport::bind_with_teams(
+        "127.0.0.1:0".parse().unwrap(), second.identity.clone(),
+        Arc::new(RwLock::new(None)), second.team_circles.clone(),
+    ).unwrap();
+    let key = second.local_profile().ed25519_pub;
+    let (stale, silent_peer) = tokio::join!(
+        first.quic.connect_team_peer(silent.local_addr(), tid, key),
+        async { silent.endpoint().accept().await.unwrap().await.unwrap() }
+    );
+    let stale = stale.unwrap();
+    first.team_runtime.team_links.write().await.get_mut(&(second.device_id(), tid)).unwrap().conn =
+        stale.clone();
+    second.team_runtime.team_links.write().await.remove(&(first.device_id(), tid));
+    let key = first.local_profile().ed25519_pub;
+    let reverse = second.quic.connect_team_peer(first.local_quic_addr(), tid, key).await.unwrap();
+    second.perform_outbound_team_hello(&reverse, first.device_id(), key, tid, 0.1).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let conn = first.ensure_team_connected(second.device_id(), tid).await.unwrap();
+            if conn.stable_id() != stale.stable_id() {
+                assert!(first.check_team_connection(&conn, tid).await);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(silent_peer.close_reason().is_none());
+    let rt = &host.team_runtime;
+    let slot = rt.dial_slot(peer.device_id(), tid);
+    assert!(Arc::ptr_eq(&slot, &rt.dial_slot(peer.device_id(), tid)));
+    assert!(!Arc::ptr_eq(&slot, &rt.dial_slot(guest.device_id(), tid)));
+    let claims: Vec<_> = (0..TEAM_RETRIES_PER_KIND)
+        .map(|i| rt.claim_retry(DispatchId(Uuid::now_v7()), TeamRetryKind::Response, DeviceId([i as u8; 16])).unwrap())
+        .collect();
+    let id = DispatchId(Uuid::now_v7());
+    assert!(rt.claim_retry(id, TeamRetryKind::Response, peer.device_id()).is_none());
+    assert!(rt.claim_retry(id, TeamRetryKind::Offer, peer.device_id()).is_some());
+    let retry = claims[0].id;
+    assert!(rt.claim_retry(retry, TeamRetryKind::Offer, peer.device_id()).is_none());
+    drop(claims);
+    assert!(rt.claim_retry(retry, TeamRetryKind::Response, peer.device_id()).is_some());
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn blocked_peer_leaves_capacity_and_unlimited_consent_resumes_without_a_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, healthy, stalled] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    let code = team.room_code.unwrap();
+    for peer in [&healthy, &stalled] {
+        peer.join_team_circle_room_code(tid, host.local_quic_addr(), &code).await.unwrap();
+    }
+    let item = host.capture_manual_text("delayed consent".into(), None, None,
+        &ClipboardProbe::default()).await.unwrap().unwrap();
+    let plan = |peer: &UniSyncEngine| TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 0,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: peer.user_identity().user_id,
+            recipient_device_ids: vec![peer.device_id()],
+            item_ids: vec![item.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    };
+    // Hold the real dial slot across all attempts. No OS routing or arbitrary
+    // timeout is needed to keep the unavailable device from making progress.
+    let slot = host.team_runtime.dial_slot(stalled.device_id(), tid);
+    let held = slot.lock().await;
+    for _ in 0..TEAM_RETRIES_PER_KIND {
+        host.dispatch_team_batch(plan(&stalled)).await.unwrap();
+    }
+    assert_eq!(host.team_runtime.retrying.lock().unwrap().len(), TEAM_RETRIES_PER_KIND / 4);
+    let batch = host.dispatch_team_batch(plan(&healthy)).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let row = host.storage.get_team_dispatch(id).unwrap().unwrap();
+            assert!(row.expires_at_ms.is_none());
+            if row.status == TeamDispatchStatus::AwaitingConsent
+                && !host.team_runtime.inflight_outgoing_dispatches.lock().unwrap().contains(&id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(!host.team_runtime.outgoing_dispatches.lock().unwrap().contains_key(&id));
+    // Ambiguous replies and stream timeouts release their reservations
+    // before another attempt to the same peer needs to start.
+    for _ in 0..TEAM_RECEIPTS_PER_PEER {
+        let old = DispatchId::new();
+        let _attempt = ReceiptAttempt(&host.team_runtime.unstaged_receipts, old);
+        assert!(host.reserve_team_receipt(old, healthy.device_id()));
+    }
+    assert!(host.team_runtime.unstaged_receipts.lock().unwrap().is_empty());
+    // Active transfers to a stalled peer stay capped independently.
+    for _ in 0..TEAM_RECEIPTS_PER_PEER {
+        assert!(host.reserve_team_receipt(DispatchId::new(), stalled.device_id()));
+    }
+    assert!(!host.reserve_team_receipt(DispatchId::new(), stalled.device_id()));
+    healthy.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while host.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::AcceptedVerified {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(slot.try_lock().is_err());
+    host.shutdown();
+    drop(held);
+    healthy.shutdown();
+    stalled.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_journals_a_verified_receipt_before_the_retry_sweep() {
+    exercise_shutdown_receipt(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn shutdown_drains_an_already_decoded_completion_before_flushing() {
+    exercise_shutdown_receipt(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn recovery_reply_survives_shutdown_then_offline_restart_after_expiry() {
+    exercise_shutdown_receipt(true, true).await;
+}
+
+#[cfg(test)]
+async fn exercise_shutdown_receipt(pause_decode: bool, recovery: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, other] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    let item = host.capture_manual_text("shutdown handoff".into(), None, None, &ClipboardProbe::default())
+        .await.unwrap().unwrap();
+    let batch = host.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 600,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: peer.user_identity().user_id,
+            recipient_device_ids: vec![peer.device_id()],
+            item_ids: vec![item.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    timeout(Duration::from_secs(10), async {
+        while peer.list_pending_team_offers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let digest = if pause_decode {
+        host.storage.with_conn(|db| {
+            db.execute_batch("CREATE TEMP TABLE attempts (n INTEGER);
+                INSERT INTO attempts VALUES(0);
+                CREATE TEMP TRIGGER first_write BEFORE INSERT ON team_pending_receipts
+                BEGIN
+                    UPDATE attempts SET n=n+1;
+                    SELECT RAISE(FAIL, 'first staging fault') WHERE (SELECT n FROM attempts)=1;
+                END")?;
+            Ok(())
+        }).unwrap();
+        let (decoded, seen) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *host.team_runtime.receipt_pause.lock().unwrap() = Some(ReceiptPause { recovery, decoded, resume });
+        peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+        let digest = timeout(Duration::from_secs(20), seen).await.unwrap().unwrap();
+        assert!(host.team_runtime.receipt_handlers.try_write().is_err());
+        let mut stopping = host.shutdown_tx.subscribe();
+        let closing = host.clone();
+        let done = tokio::task::spawn_blocking(move || closing.shutdown());
+        timeout(Duration::from_secs(10), stopping.recv()).await.unwrap().unwrap();
+        assert!(!done.is_finished());
+        release.send(()).unwrap();
+        done.await.unwrap();
+        assert_eq!(host.storage.with_conn(|db| {
+            Ok(db.query_row("SELECT n FROM attempts", [], |r| r.get::<_, i64>(0))?)
+        }).unwrap(), 2);
+        digest
+    } else {
+        host.storage.with_conn(|db| {
+            db.execute_batch("CREATE TEMP TRIGGER fail_staging BEFORE INSERT ON team_pending_receipts
+                BEGIN SELECT RAISE(ABORT, 'staging unavailable'); END")?;
+            Ok(())
+        }).unwrap();
+        peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            while host.unstaged_receipt(id).is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let digest = host.unstaged_receipt(id).unwrap();
+        assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
+        // The first insert failed. Move expiry between validation and the
+        // retry, then exercise both paths while writes still fail.
+        let (_, verified_at) = host.team_runtime.unstaged_receipts.lock().unwrap()[&id].digest.unwrap();
+        let deadline = verified_at + 1;
+        host.storage.with_conn(|db| {
+            db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                rusqlite::params![id.0.to_string(), deadline as i64])?;
+            Ok(())
+        }).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while now_unix_ms() <= deadline {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        host.purge_expired_team_state();
+        assert!(!host.dispatch_recipient_current(&host.storage.get_team_dispatch(id).unwrap().unwrap()));
+        host.flush_all_queued_team_dispatches().await;
+        assert!(!host.outgoing_finished(id));
+        assert_eq!(host.unstaged_receipt(id), Some(digest));
+        assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
+        host.storage.with_conn(|db| {
+            db.execute_batch("DROP TRIGGER fail_staging")?;
+            Ok(())
+        }).unwrap();
+        // No yield or retry sweep between recovery of the disk and shutdown.
+        host.shutdown();
+        digest
+    };
+    peer.shutdown();
+    other.shutdown();
+    assert_eq!(host.storage.pending_team_receipt(id).unwrap(), Some(digest));
+    if recovery {
+        // Advance this deadline across the offline interval, after the
+        // validated receipt was journaled and before the startup sweep.
+        let verified_at = host.storage.with_conn(|db| {
+            Ok(db.query_row("SELECT verified_at_ms FROM team_pending_receipts WHERE dispatch_id=?1",
+                [id.0.to_string()], |r| r.get::<_, i64>(0))?)
+        }).unwrap();
+        let deadline = u64::try_from(verified_at).unwrap() + 1;
+        host.storage.with_conn(|db| {
+            db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                rusqlite::params![id.0.to_string(), deadline as i64])?;
+            Ok(())
+        }).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while now_unix_ms() <= deadline {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(!host.storage.remember_team_receipt(id, &digest, deadline).unwrap());
+        assert!(!host.storage.update_team_dispatch_status(id, TeamDispatchStatus::Expired, None, now_unix_ms()).unwrap());
+    }
+    let mut cfg = host.config.read().unwrap().clone();
+    cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    drop(host);
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let row = restarted.storage.get_team_dispatch(id).unwrap().unwrap();
+            if row.status == TeamDispatchStatus::AcceptedVerified {
+                assert_eq!(row.aggregate_blake3, Some(digest));
+                assert!(restarted.storage.pending_team_receipt(id).unwrap().is_none());
+                assert_eq!(restarted.storage.list_dispatch_items(id).unwrap()[0].decision,
+                           TeamDispatchItemDecision::Verified);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    restarted.shutdown();
+}
+
+#[test]
+fn durable_consent_retries_a_failed_stream_commit_and_binds_late_payloads() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build().unwrap()
+        .block_on(exercise_late_team_decisions());
+}
+
+#[cfg(test)]
+async fn exercise_late_team_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+
+    for (label, expected) in [
+        ("retry", TeamDispatchStatus::AcceptedVerified),
+        ("edited", TeamDispatchStatus::Failed),
+        ("finite edit", TeamDispatchStatus::Failed),
+        ("finite deletion", TeamDispatchStatus::Failed),
+        ("finite focus", TeamDispatchStatus::Failed),
+        ("finite expiry", TeamDispatchStatus::Expired),
+        ("finite in transit", TeamDispatchStatus::Expired),
+        ("finite lost reset", TeamDispatchStatus::Expired),
+        ("expired legacy", TeamDispatchStatus::Expired),
+        ("gone", TeamDispatchStatus::Declined),
+        ("legacy", TeamDispatchStatus::Failed),
+        ("receipt", TeamDispatchStatus::AcceptedVerified),
+    ] {
+        let item = host.capture_manual_text(label.into(), None, None, &ClipboardProbe::default())
+            .await.unwrap().unwrap();
+        let retry = label == "retry";
+        let finite = retry || label.starts_with("finite");
+        let batch = host.dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: if finite { 600 } else { 0 },
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: peer.user_identity().user_id,
+                recipient_device_ids: vec![peer.device_id()],
+                item_ids: vec![item.id],
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        }).await.unwrap();
+        let id = batch.device_receipts[0].dispatch_id;
+        let owned = || host.team_runtime.inflight_outgoing_dispatches.lock().unwrap().contains(&id);
+        let status = || host.storage.get_team_dispatch(id).unwrap().unwrap().status;
+        timeout(Duration::from_secs(10), async {
+            while status() != TeamDispatchStatus::AwaitingConsent || owned() != finite {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        if label == "expired legacy" {
+            let now = now_unix_ms();
+            host.storage.with_conn(|db| {
+                db.execute("DELETE FROM team_dispatch_payloads WHERE dispatch_id=?1", [id.0.to_string()])?;
+                db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                    rusqlite::params![id.0.to_string(), now as i64])?;
+                Ok(())
+            }).unwrap();
+            host.storage.retire_unbound_team_offers(host.device_id(), now).unwrap();
+            host.purge_expired_team_state();
+            assert_eq!(status(), TeamDispatchStatus::Expired);
+            peer.cancel_team_dispatch(id).await.unwrap();
+            continue;
+        }
+        if label == "legacy" {
+            // Start with a displayed offer. A closure must trigger a new
+            // snapshot after removing it even if the link stays connected.
+            assert!(peer.list_pending_team_offers().iter().any(|o| o.dispatch_id == id));
+            let mut events = peer.subscribe();
+            // Simulate a pending pre-upgrade offer. No consent or payload was sent.
+            host.storage.with_conn(|db| {
+                db.execute("DELETE FROM team_dispatch_payloads WHERE dispatch_id=?1", [id.0.to_string()])?;
+                Ok(())
+            }).unwrap();
+            host.storage.retire_unbound_team_offers(host.device_id(), now_unix_ms()).unwrap();
+            let row = host.storage.get_team_dispatch(id).unwrap().unwrap();
+            assert_eq!(row.status, TeamDispatchStatus::Failed);
+            assert!(row.error_reason.unwrap().contains("predates this upgrade"));
+            host.flush_all_queued_team_dispatches().await;
+            timeout(Duration::from_secs(10), async {
+                while peer.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::Cancelled {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !matches!(events.recv().await.unwrap(), EngineEvent::TeamCirclesChanged) {}
+            }).await.unwrap();
+            assert!(peer.list_pending_team_offers().is_empty());
+            continue;
+        }
+        let mut resume_grant = None;
+        let action = match label {
+            "receipt" => {
+                host.storage.with_conn(|db| {
+                    // RAISE(FAIL) preserves the counter update in this autocommit
+                    // statement. Keep blocking inserts until the peer is offline.
+                    db.execute_batch("CREATE TEMP TABLE receipt_attempts (n INTEGER);
+                        INSERT INTO receipt_attempts VALUES(0);
+                        CREATE TEMP TRIGGER fail_staging BEFORE INSERT ON team_pending_receipts
+                        BEGIN
+                            UPDATE receipt_attempts SET n=n+1;
+                            SELECT RAISE(FAIL, 'transient staging fault');
+                        END;
+                        CREATE TEMP TRIGGER fail_receipt AFTER UPDATE OF status ON team_dispatches
+                        WHEN NEW.status='accepted_verified' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+                    Ok(())
+                }).unwrap();
+                TeamOfferAction::AcceptAll
+            }
+            "retry" => {
+                host.storage.with_conn(|db| {
+                    db.execute_batch("CREATE TEMP TRIGGER fail_grants AFTER UPDATE OF status ON team_dispatches
+                        WHEN NEW.status='streaming' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+                    Ok(())
+                }).unwrap();
+                TeamOfferAction::AcceptAll
+            }
+            "finite focus" | "finite expiry" | "finite in transit" | "finite lost reset" => {
+                assert_eq!(host.storage.get_item_space(item.id).unwrap().unwrap().0, SpaceId::Personal);
+                // Occupy the only blocking worker before consent. On this
+                // single-thread runtime, observing the reservation means
+                // the async owner has queued the grant and yielded.
+                let (release, wait) = std::sync::mpsc::channel();
+                let (started, ready) = oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = wait.recv_timeout(Duration::from_secs(15));
+                });
+                ready.await.unwrap();
+                resume_grant = Some(release);
+                TeamOfferAction::AcceptAll
+            }
+            "finite edit" => {
+                assert!(host.set_ocr_text(item.id, "later annotation".into()).await.unwrap());
+                TeamOfferAction::AcceptAll
+            }
+            "finite deletion" => {
+                assert!(host.delete_item(item.id, true).await.unwrap());
+                TeamOfferAction::AcceptAll
+            }
+            "edited" => {
+                // The first closing message must not get FIN on a failed save.
+                peer.storage.with_conn(|db| {
+                    db.execute_batch("CREATE TEMP TRIGGER fail_close AFTER UPDATE OF status ON team_dispatches
+                        WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+                    Ok(())
+                }).unwrap();
+                assert!(host.set_ocr_text(item.id, "post-review OCR".into()).await.unwrap());
+                TeamOfferAction::AcceptAll
+            }
+            _ => {
+                assert!(host.delete_item(item.id, true).await.unwrap());
+                TeamOfferAction::Decline
+            }
+        };
+        peer.respond_team_offer(id, action, None, false).await.unwrap();
+        if let Some(release) = resume_grant {
+            timeout(Duration::from_secs(10), async {
+                while !host.team_runtime.unstaged_receipts.lock().unwrap().contains_key(&id) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            if matches!(label, "finite in transit" | "finite lost reset") {
+                peer.team_runtime.lose_expiry_reset.store(label == "finite lost reset", Ordering::Release);
+                // Advance the receiver clock for this collector only, after
+                // accepting and before the blocked sender can send inline.
+                let mut collectors = peer.team_runtime.incoming_collectors.lock().unwrap();
+                collectors.get_mut(&id).unwrap().expires_at_ms = Some(now_unix_ms() - 1);
+            } else if label == "finite expiry" {
+                // Advance just this dispatch past its deadline while the
+                // grant is queued. Do not wait for a periodic expiry sweep.
+                host.storage.with_conn(|db| {
+                    db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                        rusqlite::params![id.0.to_string(), now_unix_ms() as i64 - 1])?;
+                    Ok(())
+                }).unwrap();
+            } else {
+                host.set_work_safe(true).unwrap();
+            }
+            release.send(()).unwrap();
+        }
+        if label == "edited" {
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let attempted = host.storage.with_conn(|db| Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM team_dispatch_closures WHERE dispatch_id=?1 AND attempted_ms>0)",
+                        [id.0.to_string()], |r| r.get::<_, bool>(0),
+                    )?)).unwrap();
+                    if attempted && !host.team_runtime.retrying.lock().unwrap().contains_key(&id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(peer.storage.team_response_confirmed(id).unwrap());
+            assert_eq!(peer.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Streaming);
+            let conn = host.ensure_team_connected(peer.device_id(), tid).await.unwrap();
+            conn.close(0u32.into(), b"restart link");
+            peer.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_close")?;
+                Ok(())
+            }).unwrap();
+            let new_conn = host.ensure_team_connected(peer.device_id(), tid).await.unwrap();
+            assert_ne!(conn.stable_id(), new_conn.stable_id());
+        }
+        if label == "receipt" {
+            timeout(Duration::from_secs(10), async {
+                while status() != TeamDispatchStatus::QueuedOffline || owned() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(peer.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::AcceptedVerified);
+            assert!(host.unstaged_receipt(id).is_some());
+            assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
+            peer.shutdown();
+            // Model an ACK delayed until after the ambiguous stream owner
+            // returned. Fill every other slot before replaying the exact
+            // verified receipt while the journal is still unavailable.
+            let digest = host.unstaged_receipt(id).unwrap();
+            let verified = [(0, item.content_hash)];
+            assert_eq!(compute_aggregate_blake3(&verified), digest);
+            {
+                let mut queue = host.team_runtime.unstaged_receipts.lock().unwrap();
+                queue.get_mut(&id).unwrap().digest = None;
+                while queue.len() < TEAM_RECEIPT_CAPACITY {
+                    let peer = DeviceId([(queue.len() / TEAM_RECEIPTS_PER_PEER) as u8; 16]);
+                    queue.insert(DispatchId::new(), ReceiptSlot { peer, digest: None });
+                }
+            }
+            assert!(!host.reserve_team_receipt(DispatchId::new(), peer.device_id()));
+            assert!(host.reserve_team_receipt(id, peer.device_id()));
+            assert!(host.stage_outgoing_receipt(id, tid, peer.device_id(), &verified, &digest).is_err());
+            assert_eq!(host.unstaged_receipt(id), Some(digest));
+            host.team_runtime.unstaged_receipts.lock().unwrap().retain(|key, _| *key == id);
+            // Repeat beyond the previous two six-write ACK retry budgets.
+            // Neither peer reconciliation nor a new grant may be attempted.
+            let failures = || host.storage.with_conn(|db| {
+                Ok(db.query_row("SELECT n FROM receipt_attempts", [], |r| r.get::<_, i64>(0))?)
+            }).unwrap();
+            timeout(Duration::from_secs(10), async {
+                while failures() < 13 || owned() {
+                    host.flush_all_queued_team_dispatches().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(status(), TeamDispatchStatus::QueuedOffline);
+            assert!(host.unstaged_receipt(id).is_some());
+            // Reproduce a delayed completion after the receiver has agreed
+            // to resume, before the fresh source can be revalidated.
+            assert!(host.transition_team_dispatch(id, TeamDispatchStatus::AwaitingConsent, None).unwrap());
+            assert!(host.delete_item(item.id, true).await.unwrap());
+            host.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_staging; DROP TABLE receipt_attempts")?;
+                Ok(())
+            }).unwrap();
+            let row = host.storage.get_team_dispatch(id).unwrap().unwrap();
+            assert_eq!(row.status, TeamDispatchStatus::AwaitingConsent);
+            assert!(host.stage_outgoing_receipt(id, tid, peer.device_id(), &verified, &digest).unwrap());
+            let items = host.storage.list_dispatch_items(id).unwrap();
+            assert!(host.finish_recovered_receipt(
+                &row, &items, Some(&TeamConsentDecision::AcceptAll), Some((TeamDispatchStatus::Failed, "source removed during retry"))
+            ));
+            timeout(Duration::from_secs(10), async {
+                while host.storage.pending_team_receipt(id).unwrap().is_none() || owned() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(host.unstaged_receipt(id).is_none());
+            host.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_receipt")?;
+                Ok(())
+            }).unwrap();
+            host.flush_all_queued_team_dispatches().await;
+        }
+        if retry {
+            timeout(Duration::from_secs(10), async {
+                while owned() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(host.storage.team_consent(id).unwrap().is_some());
+            assert!(peer.storage.team_response_confirmed(id).unwrap());
+            assert_eq!(host.storage.list_dispatch_items(id).unwrap()[0].decision, TeamDispatchItemDecision::Pending);
+            assert_ne!(status(), TeamDispatchStatus::Streaming);
+            host.storage.with_conn(|db| {
+                db.execute_batch("DROP TRIGGER fail_grants")?;
+                Ok(())
+            }).unwrap();
+            host.flush_all_queued_team_dispatches().await;
+        }
+        timeout(Duration::from_secs(12), async {
+            while status() != expected || (expected == TeamDispatchStatus::Failed &&
+                peer.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::Cancelled)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{label}: {:?}", status()));
+        if label == "finite focus" {
+            host.set_work_safe(false).unwrap();
+            // Disabling the lock keeps Work selected. Restore the fixture's
+            // original capture destination for the next decision.
+            host.set_active_space_scope(super::spaces::SpaceScope::Personal).unwrap();
+        } else if matches!(label, "finite in transit" | "finite lost reset") {
+            assert!(!peer.team_runtime.lose_expiry_reset.load(Ordering::Acquire));
+            for engine in [&host, &peer] {
+                let expired = engine.storage.get_team_dispatch(id).unwrap().unwrap();
+                assert_eq!(expired.status, TeamDispatchStatus::Expired);
+                assert!(expired.error_reason.is_none());
+            }
+        } else if label == "finite expiry" {
+            let expired = host.storage.get_team_dispatch(id).unwrap().unwrap();
+            assert_eq!(expired.accepted_items, 0);
+            assert!(!expired.error_reason.as_deref().unwrap_or_default().contains("payload changed"));
+        }
+        assert_eq!(peer.list_team_inbox(Some(tid)).unwrap().len(), if label == "receipt" { 2 } else { 1 });
+    }
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn failed_epoch_commit_resets_the_stream_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    let conn = host.ensure_team_connected(peer.device_id(), tid).await.unwrap();
+    let mut staged = host.team_circles.read().unwrap().get(&tid).unwrap().clone();
+    let old = staged.current_epoch();
+    let mut policy = staged.policy().clone();
+    policy.join_policy = TeamJoinPolicy::Locked;
+    let msg = TeamWireMessage::TeamEpochUpdate(
+        staged.update_policy(&host.identity, policy, now_unix_ms()).unwrap()
+    );
+    peer.storage.with_conn(|db| {
+        db.execute_batch("CREATE TEMP TRIGGER fail_save BEFORE INSERT ON team_circles
+                          BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+        Ok(())
+    }).unwrap();
+    assert!(send_team_message_on_conn(&conn, &msg).await.is_err());
+    assert_eq!(peer.team_circles.read().unwrap().get(&tid).unwrap().current_epoch(), old);
+    assert_eq!(peer.storage.load_team_circle_snapshot(tid).unwrap().unwrap().epoch_chain.len(), old as usize + 1);
+    peer.storage.with_conn(|db| {
+        db.execute_batch("DROP TRIGGER fail_save")?;
+        Ok(())
+    }).unwrap();
+    send_team_message_on_conn(&conn, &msg).await.unwrap();
+    assert_eq!(peer.team_circles.read().unwrap().get(&tid).unwrap().current_epoch(), old + 1);
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
+async fn signed_departure_cancels_live_work_when_snapshot_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap()).await.unwrap();
+    let conn = peer.ensure_team_connected(host.device_id(), tid).await.unwrap();
+    let clip = host.capture_manual_text(
+        "pending transfer".into(), None, None, &ClipboardProbe::default(),
+    ).await.unwrap().unwrap();
+    let batch = host.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 300,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: peer.user_identity().user_id,
+            recipient_device_ids: vec![peer.device_id()],
+            item_ids: vec![clip.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    let cancelled = host.team_runtime.outgoing_dispatches.lock().unwrap()[&id].cancel_flag.clone();
+    timeout(Duration::from_secs(6), async {
+        while peer.list_pending_team_offers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    // Pause manual acceptance exactly between the transaction and collector
+    // installation. The outbox must keep the decision pending in this window.
+    assert!(peer.storage.decide_team_offer(id, &TeamConsentDecision::AcceptAll, false, now_unix_ms()).unwrap());
+    assert!(peer.deliver_team_response(id).await.is_err());
+    assert!(host.storage.team_consent(id).unwrap().is_none());
+    assert!(peer.storage.pending_team_responses(now_unix_ms()).unwrap().contains(&(id, host.device_id())));
+    let mut circle = peer.team_circles.read().unwrap().get(&tid).unwrap().clone();
+    // A finalizer detached its collector while this member was still active.
+    let sender = peer.user_identity().user_id;
+    assert!(host.team_peer_active(tid, sender, peer.device_id()));
+    let leave = circle.leave_user(
+        &peer.identity, &peer.team_runtime.user_keys.read().unwrap(), now_unix_ms(),
+    ).unwrap();
+    host.storage.with_conn(|db| {
+        db.execute_batch("CREATE TEMP TRIGGER fail_removal BEFORE INSERT ON team_circles
+                          BEGIN SELECT RAISE(ABORT, 'fault'); END")?;
+        Ok(())
+    }).unwrap();
+    assert!(send_team_message_on_conn(&conn, &TeamWireMessage::TeamEpochUpdate(leave)).await.is_err());
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(host.with_active_team_sender(tid, sender, peer.device_id(), None, |_| {
+        panic!("a stale finalizer must not enter the inbox transaction")
+    }).is_none());
+    assert!(!host.team_circles.read().unwrap().get(&tid).unwrap().is_active_device(&peer.device_id()));
+    assert_eq!(host.storage.get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Cancelled);
+    assert!(host.team_runtime.pending_governance.lock().unwrap().contains_key(&tid));
+    assert_eq!(host.storage.pending_team_removals().unwrap().len(), 1);
+    // Restart before the periodic retry can succeed. The fault only affects
+    // the old SQLite connection. Startup must not authorize the stale roster.
+    let original = host.device_id();
+    let peer_id = peer.device_id();
+    host.shutdown();
+    drop(host);
+    let mut cfg = EngineConfig::default_for(dir.path().join("Host"), "Host".into(), PlatformKind::Linux);
+    cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.enable_mdns = false;
+    cfg.enable_iroh = false;
+    let restarted = UniSyncEngine::start(cfg).await.unwrap();
+    assert_eq!(restarted.device_id(), original);
+    assert!(!restarted.team_peer_active(tid, sender, peer_id));
+    assert!(restarted.storage.pending_team_removals().unwrap().is_empty());
+    let saved = restarted.storage.load_team_circle_snapshot(tid).unwrap().unwrap();
+    assert!(!TeamCircleManager::from_snapshot(saved).unwrap().is_active_device(&peer_id));
+    restarted.shutdown();
+    peer.shutdown();
+    guest.shutdown();
 }
 
 #[tokio::test]
@@ -8156,6 +10149,19 @@ async fn duplicate_offer_pk_collision_repopulates_pending_offers_and_reacks() {
         created_at_ms: row.created_at_ms,
     };
     let conn = host.ensure_team_connected(guest.device_id(), tid).await.unwrap();
+    // A different dispatch arrives on two independently scheduled streams.
+    // Deliver the closure first, then let the delayed offer reach registration.
+    let early_id = DispatchId(Uuid::now_v7());
+    let close = TeamWireMessage::TeamDispatchCancel { dispatch_id: early_id, reason: None };
+    send_team_message_on_conn(&conn, &close).await.unwrap();
+    let mut late = dup_offer.clone();
+    if let TeamWireMessage::TeamDispatchOffer { dispatch_id, .. } = &mut late {
+        *dispatch_id = early_id;
+    }
+    assert!(matches!(send_team_offer_attempt(&conn, &late).await.unwrap(),
+        TeamWireMessage::TeamDispatchCancel { dispatch_id, .. } if dispatch_id == early_id));
+    assert!(guest.storage.get_team_dispatch(early_id).unwrap().is_none());
+    assert!(guest.list_pending_team_offers().is_empty());
     let reply = send_team_offer_attempt(&conn, &dup_offer)
         .await
         .expect("duplicate matching offer must receive reply");
