@@ -316,8 +316,8 @@ export function Inspector({
               {item.lazy && (
                 <p className="muted detail-note">
                   {item.kind === "image"
-                    ? "Preview synced over your relay. View or copy the full-resolution image on a paired desktop or mobile device."
-                    : "File details synced over your relay. Open or download the full file on a paired desktop or mobile device."}
+                    ? "Preview received from the relay. View or copy the full-resolution image on a paired desktop or mobile device."
+                    : "File details received from the relay. Open or download the full file on a paired desktop or mobile device."}
                 </p>
               )}
 
@@ -478,7 +478,7 @@ export function Inspector({
                       onClick={() => send(item)}
                     >
                       <SendIcon size={12} />
-                      {syncing ? "Encrypting…" : "Send to Circle"}
+                      {syncing ? "Uploading…" : "Upload to relay"}
                     </button>
                   )}
                   <button
@@ -675,7 +675,7 @@ export function Inspector({
               </div>
               <div className="meta-row">
                 <span className="meta-k">Storage</span>
-                <span className="meta-v">Encrypted on device</span>
+                <span className="meta-v">This browser</span>
               </div>
               {receipt && (
                 <div className="meta-row">

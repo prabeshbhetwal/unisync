@@ -4,11 +4,37 @@ import tailwind from "@tailwindcss/vite";
 
 import { version } from "./package.json";
 
+// The relay is user-hosted, so any HTTPS origin and local HTTP must stay reachable.
+const csp = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join("; ");
+
 export default defineConfig({
   base: "./",
   plugins: [
     react(),
     tailwind(),
+    {
+      // Added to the built page only: the dev server needs inline scripts.
+      name: "content-security-policy",
+      apply: "build",
+      transformIndexHtml: () => [
+        {
+          tag: "meta",
+          attrs: { "http-equiv": "Content-Security-Policy", content: csp },
+          injectTo: "head-prepend",
+        },
+      ],
+    },
     {
       name: "deployment-version",
       generateBundle() {

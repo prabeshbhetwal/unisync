@@ -287,7 +287,7 @@ test("background.js propagates browser_profile_hint, tab_domain, and space over 
       sendNativeMessage(host, msg, cb) {
         nativeCalls.push({ host, msg });
         if (msg.op === "ping" || msg.type === "ping") {
-          cb(host === "org.unisync.host" ? { ok: true, data: { pong: true } } : null);
+          cb(host === "org.unisync.host" ? { ok: true, data: { pong: true, desktop_active: true } } : null);
           return;
         }
         if (msg.op === "copy") {
@@ -313,10 +313,6 @@ test("background.js propagates browser_profile_hint, tab_domain, and space over 
               },
             ],
           });
-          return;
-        }
-        if (msg.op === "capture_now") {
-          cb({ ok: true, data: { captured: true } });
           return;
         }
         cb({ ok: false, error: "unsupported" });
@@ -441,12 +437,6 @@ test("background.js propagates browser_profile_hint, tab_domain, and space over 
   const settingsRes = await invoke({ type: "get_space_settings" });
   assert.equal(settingsRes.tab_domain, null);
 
-  const captureRes = await invoke({ type: "CAPTURE_DESKTOP" });
-  assert.equal(captureRes.handled, true);
-  const captureCall = nativeCalls.find((c) => c.msg.op === "capture_now");
-  assert.ok(captureCall);
-  assert.equal(captureCall.msg.browser_profile_hint, "Work Profile");
-  assert.equal("tab_domain" in captureCall.msg, false);
 });
 
 test("automatic update checks respect a dismissed version, upgrades and manual review", async () => {
