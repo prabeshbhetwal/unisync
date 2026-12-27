@@ -2074,7 +2074,8 @@ kbd {
 
 .toast-host {
   position: fixed;
-  bottom: 52px;
+  /* Clear of the footer and the Copy row, because error notices stay until closed. */
+  bottom: 96px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
