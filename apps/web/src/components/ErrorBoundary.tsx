@@ -50,7 +50,7 @@ export class ErrorBoundary extends Component<Props, State> {
           <h1>Workspace paused to recover</h1>
           <p>
             The browser interface encountered an unexpected error. Your
-            encrypted local clips remain safe in this browser’s storage.
+            your clips are still in this browser’s storage.
           </p>
           <p className="row">
             <ShieldCheckIcon size={15} active color="var(--us-sig-em)" />

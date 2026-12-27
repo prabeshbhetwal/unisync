@@ -62,6 +62,7 @@ async fn local_clear_requires_current_confirmed_preview_and_never_crosses_spaces
         sender_label: None,
         confidence: 100,
         consumed_at_ms: None,
+        badge_expires_at_ms: None,
     });
     engine
         .storage()

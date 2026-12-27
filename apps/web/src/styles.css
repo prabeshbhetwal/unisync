@@ -2723,3 +2723,41 @@ dialog::backdrop {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Phones: the Space filter and the search field each get their own row. */
+@media (max-width: 420px) {
+  .top-bar,
+  .dash-toolbar {
+    height: auto;
+    max-height: none;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .top-left {
+    display: contents;
+  }
+  .space-filter-seg {
+    order: 3;
+    width: 100%;
+  }
+  .space-filter-seg button {
+    flex: 1;
+    justify-content: center;
+  }
+  .dash-toolbar > * {
+    flex-basis: 100%;
+  }
+  .dash-toolbar .filter-strip {
+    flex-wrap: wrap;
+  }
+}
+
+.vault-reset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+}

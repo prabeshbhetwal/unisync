@@ -250,7 +250,7 @@ impl Default for DesktopPrefs {
             device_name: None,
             url_previews_enabled: false,
             incoming_sync_toasts: true,
-            auto_accept_files: true,
+            auto_accept_files: false,
             download_dir: None,
             media_ttl_days: default_media_ttl_days(),
             max_storage_mb: default_max_storage_mb(),
@@ -1998,8 +1998,10 @@ fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
         "Desktop notification OTP capture is available on Windows; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
     );
 
-    let imap_running = state.imap_running.load(Ordering::Relaxed);
-    let imap_last_error = lock_unpoisoned(&state.imap_last_error).clone();
+    let watcher = state.engine.imap_watcher_status();
+    let imap_running = watcher.running;
+    let imap_last_error = watcher.last_error.map(str::to_owned)
+        .or_else(|| lock_unpoisoned(&state.imap_last_error).clone());
     let imap_summary = match otp_bridge::load_sealed_imap_config(&state.data_dir) {
         Ok(Some(cfg)) => {
             otp_bridge::ImapOtpSummaryDto::from_config(&cfg, imap_running, imap_last_error)
@@ -3787,7 +3789,8 @@ async fn test_imap_otp(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
     test_imap_connection(&merged)
         .await
         .map_err(|e| e.to_string())
@@ -3808,7 +3811,8 @@ async fn configure_imap_otp(
     .await
     .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
 
     if merged.enabled {
         merged.validate().map_err(|e| e.to_string())?;
@@ -3820,7 +3824,7 @@ async fn configure_imap_otp(
         if state.engine.otp_config().enabled {
             state
                 .engine
-                .start_imap_watcher(merged.clone())
+                .start_imap_watcher((*merged).clone())
                 .map_err(|e| e.to_string())?;
             state.imap_running.store(true, Ordering::Relaxed);
             *lock_unpoisoned(&state.imap_last_error) = None;
@@ -3847,10 +3851,12 @@ async fn configure_imap_otp(
         .map_err(|e| e.to_string())??;
     }
 
+    let watcher = state.engine.imap_watcher_status();
     let summary = otp_bridge::ImapOtpSummaryDto::from_config(
         &merged,
-        state.imap_running.load(Ordering::Relaxed),
-        lock_unpoisoned(&state.imap_last_error).clone(),
+        watcher.running,
+        watcher.last_error.map(str::to_owned)
+            .or_else(|| lock_unpoisoned(&state.imap_last_error).clone()),
     );
     let _ = app.emit("unisync://changed", ());
     Ok(summary)

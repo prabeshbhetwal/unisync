@@ -74,6 +74,7 @@ async fn e2e_otp_cross_device_sync_consume_burn_and_dismiss() {
         .expect("OTP captured");
 
     assert_eq!(saved_otp.plain_text_preview().as_deref(), Some("482910"));
+    assert!(saved_otp.expires_at_ms.is_some());
     let cbor_bytes = {
         let mut buf = Vec::new();
         ciborium::into_writer(&saved_otp, &mut buf).unwrap();
@@ -317,6 +318,7 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         }),
     };
     engine
@@ -424,6 +426,108 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
 }
 
 #[tokio::test]
+async fn copied_note_keeps_its_text_while_passive_code_expires() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(test_config(dir.path(), "OTP expiry", PlatformKind::Linux))
+        .await
+        .unwrap();
+    let body = "The office verification code is 4829 and the delivery is due tomorrow morning.";
+    let note = engine
+        .capture_local_text(body.into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.plain_text_preview().as_deref(), Some(body));
+    assert!(note.expires_at_ms.is_none());
+    let badge = note.otp_info.as_ref().unwrap();
+    assert_eq!(badge.normalized_code, "4829");
+    assert!(badge.badge_expires_at_ms.is_some());
+
+    let passive = engine
+        .capture_otp(OtpCaptureInput {
+            raw_text: "Your Uber code is 4829.".into(),
+            title: None,
+            sender: None,
+            app_id: None,
+            app_name: None,
+            channel: OtpChannel::Sms,
+            received_at_ms: now_unix_ms(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(passive.id, note.id);
+    assert!(passive.expires_at_ms.is_some());
+    assert!(engine.consume_otp(note.id, true).await.unwrap());
+    assert_eq!(
+        engine
+            .storage()
+            .get_item(note.id)
+            .unwrap()
+            .unwrap()
+            .plain_text_preview()
+            .as_deref(),
+        Some(body)
+    );
+    assert!(engine.consume_otp(passive.id, true).await.unwrap());
+    assert!(
+        engine
+            .storage()
+            .get_item(passive.id)
+            .unwrap()
+            .unwrap()
+            .is_deleted
+    );
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn clipboard_and_sms_codes_keep_separate_lifetimes_in_both_orders() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(test_config(dir.path(), "Separate OTPs", PlatformKind::Linux))
+        .await
+        .unwrap();
+    let probe = ClipboardProbe::default();
+    for (code, sms_first) in [("482910", true), ("482911", false)] {
+        let capture_copy = || engine.capture_local_text(code.into(), None, None, &probe);
+        let capture_sms = || engine.capture_otp(OtpCaptureInput {
+            raw_text: format!("{code} is your verification code"),
+            title: None,
+            sender: None,
+            app_id: None,
+            app_name: None,
+            channel: OtpChannel::Sms,
+            received_at_ms: now_unix_ms(),
+        });
+        let (copy, sms) = if sms_first {
+            let sms = capture_sms().await.unwrap().unwrap();
+            (capture_copy().await.unwrap().unwrap(), sms)
+        } else {
+            let copy = capture_copy().await.unwrap().unwrap();
+            (copy, capture_sms().await.unwrap().unwrap())
+        };
+        assert_ne!(copy.id, sms.id);
+        assert_eq!(copy.content_hash, sms.content_hash);
+        assert!(copy.expires_at_ms.is_none());
+        assert!(sms.expires_at_ms.is_some());
+        if sms_first {
+            let note = "I edited this into a note to keep.";
+            assert!(engine.edit_text(sms.id, note.into(), None).await.unwrap());
+            let edited = engine.storage().get_item(sms.id).unwrap().unwrap();
+            assert!(edited.expires_at_ms.is_none());
+            assert!(edited.otp_info.is_none());
+            assert_eq!(edited.plain_text_preview().as_deref(), Some(note));
+        } else {
+            engine.consume_otp(sms.id, true).await.unwrap();
+        }
+        let saved_copy = engine.storage().get_item(copy.id).unwrap().unwrap();
+        assert!(!saved_copy.is_deleted);
+        assert_eq!(saved_copy.plain_text_preview().as_deref(), Some(code));
+    }
+    engine.shutdown();
+}
+
+#[tokio::test]
 async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
     let dir = tempdir().unwrap();
     let engine = UniSyncEngine::start(test_config(dir.path(), "SmartHost", PlatformKind::Linux))
@@ -439,6 +543,12 @@ async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
         .unwrap();
     assert!(clip_otp.otp_info.is_some());
     assert!(clip_otp.expires_at_ms.is_none());
+    assert!(clip_otp
+        .otp_info
+        .as_ref()
+        .unwrap()
+        .badge_expires_at_ms
+        .is_some());
 
     // Color -> DevDesign
     engine
@@ -522,8 +632,7 @@ async fn e2e_imap_watcher_captures_from_mock_tcp_server_into_engine() {
                     let _ = reader
                         .get_mut()
                         .write_all(
-                            format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n")
-                                .as_bytes(),
+                            format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes(),
                         )
                         .await;
                 } else if upper.starts_with("LOGIN") {
@@ -531,10 +640,10 @@ async fn e2e_imap_watcher_captures_from_mock_tcp_server_into_engine() {
                         .get_mut()
                         .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
                         .await;
-                } else if upper.starts_with("SELECT") {
+                } else if upper.starts_with("EXAMINE") {
                     let _ = reader
                         .get_mut()
-                        .write_all(format!("* 1 EXISTS\r\n{tag} OK SELECT\r\n").as_bytes())
+                        .write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK [READ-ONLY] EXAMINE\r\n").as_bytes())
                         .await;
                 } else if upper.starts_with("UID SEARCH UNSEEN") {
                     let _ = reader
@@ -542,15 +651,18 @@ async fn e2e_imap_watcher_captures_from_mock_tcp_server_into_engine() {
                         .write_all(format!("* SEARCH 99\r\n{tag} OK SEARCH\r\n").as_bytes())
                         .await;
                 } else if upper.starts_with("UID FETCH 99") {
-                    let hdr = "From: Linear <auth@linear.app>\r\nSubject: Linear login code\r\n\r\n";
-                    let body = "PRIVATE_EMAIL_BODY: Enter verification code 314159 to sign in to Linear.";
+                    assert!(upper.contains("BODY.PEEK[]<0."));
+                    let message = "From: Linear <auth@linear.app>\r\nSubject: Linear login code\r\n\r\nPRIVATE_EMAIL_BODY: Enter verification code 314159 to sign in to Linear.";
+                    let seconds = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let received = chrono::DateTime::from_timestamp(seconds as i64 - 30, 0)
+                        .unwrap()
+                        .format("%e-%b-%Y %T %z");
                     let resp = format!(
-                        "* 1 FETCH (UID 99 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {{{}}}\r\n{} BODY[TEXT]<0> {{{}}}\r\n{})\r\n{} OK FETCH\r\n",
-                        hdr.len(),
-                        hdr,
-                        body.len(),
-                        body,
-                        tag
+                        "* 1 FETCH (UID 99 INTERNALDATE \"{received}\" BODY[]<0> {{{}}}\r\n{message})\r\n{tag} OK FETCH\r\n",
+                        message.len(),
                     );
                     let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                 } else if upper.starts_with("LOGOUT") {

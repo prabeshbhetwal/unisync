@@ -312,6 +312,9 @@ pub struct OtpInfo {
     /// Unix timestamp in milliseconds when the code was pasted/consumed on any Circle device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_at_ms: Option<u64>,
+    /// Deadline for a code badge attached to a clipboard record that must be retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_expires_at_ms: Option<u64>,
 }
 
 /// Intent-driven Smart View lens classification layered over UniSync's lossless 7-type model.
@@ -948,6 +951,7 @@ mod otp_protocol_tests {
                 sender_label: Some("Google".into()),
                 confidence: 96,
                 consumed_at_ms: None,
+                badge_expires_at_ms: None,
             }),
         };
 

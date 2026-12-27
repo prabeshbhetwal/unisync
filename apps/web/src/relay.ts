@@ -142,7 +142,9 @@ export async function connect(
     throw Error(
       response.status === 401
         ? "Relay rejected the bearer token (HTTP 401)."
-        : "Mailbox access failed (HTTP " + response.status + ").",
+        : response.status === 503
+          ? "The relay is not set up: its owner must set an access token."
+          : "Mailbox access failed (HTTP " + response.status + ").",
     );
   }
   const probe = await parseJsonSafe(response, "Mailbox probe");
@@ -280,16 +282,20 @@ export async function sealClip(session: Session, item: Clip) {
     ttl_secs: 86400,
   };
 }
-export async function send(session: Session, item: Clip) {
+/** Uploads one clip. `dropped` counts older items the relay removed to make room. */
+export async function send(session: Session, item: Clip): Promise<{ dropped: number }> {
   const body = JSON.stringify(await sealClip(session, item));
   if (body.length > 2 * 1024 * 1024)
     throw Error("Encrypted clip exceeds the relay upload limit.");
   const response = await request(session, "/v1/envelopes", "POST", body);
+  if (response.status === 507)
+    throw Error("The relay mailbox is full. Nothing was removed; try again after older items expire.");
   if (!response.ok)
     throw Error("Relay rejected the clip (HTTP " + response.status + ").");
   const ack = await parseJsonSafe(response, "Relay upload");
   if (!ack?.accepted)
     throw Error("Relay did not accept the clip.");
+  return { dropped: Number(ack.dropped) || 0 };
 }
 type Envelope = Awaited<ReturnType<typeof sealClip>>;
 function toByteArray(value: unknown): Uint8Array<ArrayBuffer> | null {
@@ -338,6 +344,7 @@ function formatUuid(rawHex: string) {
 export async function openClip(
   session: Session,
   envelope: Envelope,
+  onDelete?: (id: string) => void,
 ): Promise<Clip | undefined> {
   if (
     envelope.epoch !== session.epoch ||
@@ -352,9 +359,12 @@ export async function openClip(
   const decoded = decode(box.decrypt(Uint8Array.from(envelope.ciphertext)));
   const spaced = decoded?.SpacedPaste ?? decoded?.PushSpacedPaste;
   const r = spaced?.record ?? decoded?.PushPaste;
-  if (!r || r.is_deleted || (r.expires_at_ms && r.expires_at_ms <= Date.now()))
+  if (!r || !(r.id instanceof Uint8Array) || r.id.length !== 16) return;
+  if (r.is_deleted) {
+    onDelete?.(formatUuid(hex(r.id)));
     return;
-  if (!(r.id instanceof Uint8Array) || r.id.length !== 16) return;
+  }
+  if (r.expires_at_ms && r.expires_at_ms <= Date.now()) return;
   const captured = Number(r.created_hlc?.physical_ms);
   if (!Number.isFinite(new Date(captured).getTime())) return;
   const updatedRaw = Number(r.updated_hlc?.physical_ms);
@@ -504,6 +514,8 @@ export interface ReceiveResult {
   skipped: number;
   nextSeq: number;
   hasMore: boolean;
+  /** Ids of clips the sender deleted. */
+  deleted?: string[];
 }
 
 export async function receive(session: Session): Promise<ReceiveResult> {
@@ -511,6 +523,20 @@ export async function receive(session: Session): Promise<ReceiveResult> {
   let skipped = 0;
   let nextSeq = session.afterSeq ?? 0;
   let hasMore = false;
+  const deleted: string[] = [];
+  const open = async (envelope: Envelope) => {
+    let removal = false;
+    try {
+      const item = await openClip(session, envelope, (id) => {
+        removal = true;
+        deleted.push(id);
+      });
+      if (item) clips.push(item);
+      else if (!removal) skipped++;
+    } catch {
+      skipped++;
+    }
+  };
 
   // Prefer sequenced mailbox polling so refreshes only fetch newly arrived envelopes.
   const firstPath = `/v1/mailboxes/${session.tag}?after_seq=${nextSeq}&limit=100`;
@@ -521,16 +547,8 @@ export async function receive(session: Session): Promise<ReceiveResult> {
     if (!legacyResp.ok) throw Error("Mailbox returned HTTP " + legacyResp.status);
     const envelopes = await parseJsonSafe(legacyResp, "Mailbox fetch");
     if (!Array.isArray(envelopes)) throw Error("Mailbox returned an unexpected payload.");
-    for (const envelope of envelopes) {
-      try {
-        const item = await openClip(session, envelope);
-        if (item) clips.push(item);
-        else skipped++;
-      } catch {
-        skipped++;
-      }
-    }
-    return { clips, skipped, nextSeq, hasMore: false };
+    for (const envelope of envelopes) await open(envelope);
+    return { clips, skipped, nextSeq, hasMore: false, deleted };
   }
 
   if (!firstResp.ok) throw Error("Mailbox returned HTTP " + firstResp.status);
@@ -544,14 +562,7 @@ export async function receive(session: Session): Promise<ReceiveResult> {
         nextSeq = seq;
         progressed = true;
       }
-      const envelope = entry?.envelope ?? entry;
-      try {
-        const item = await openClip(session, envelope);
-        if (item) clips.push(item);
-        else skipped++;
-      } catch {
-        skipped++;
-      }
+      await open(entry?.envelope ?? entry);
     }
     if (page.length < 100 || !progressed) break;
     if (round === 9) {
@@ -567,7 +578,7 @@ export async function receive(session: Session): Promise<ReceiveResult> {
     }
     page = await parseJsonSafe(more, "Mailbox fetch");
   }
-  return { clips, skipped, nextSeq, hasMore };
+  return { clips, skipped, nextSeq, hasMore, deleted };
 }
 
 export interface RelayReceiveSweepMeta {
@@ -598,6 +609,8 @@ export interface RelaySyncControllerOptions {
   onSyncingChange?: (syncing: boolean) => void;
   visibleIntervalMs?: number;
   hiddenIntervalMs?: number;
+  /** Longest wait between checks of a mailbox that stays empty. */
+  idleIntervalMs?: number;
   receiveImpl?: (session: Session) => Promise<ReceiveResult>;
   isHidden?: () => boolean;
   now?: () => number;
@@ -622,6 +635,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     onSyncingChange,
     visibleIntervalMs = 5_000,
     hiddenIntervalMs = 15_000,
+    idleIntervalMs = 20_000,
     receiveImpl = receive,
     isHidden = () =>
       typeof document !== "undefined" && document.visibilityState === "hidden",
@@ -668,8 +682,14 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
     }
   };
 
-  const activeIntervalMs = () =>
-    isHidden() ? hiddenIntervalMs : visibleIntervalMs;
+  // After six empty checks the wait doubles, then doubles again, to spare the
+  // relay's request quota. Anything received restores the normal pace.
+  let emptyChecks = 0;
+  const activeIntervalMs = () => {
+    const base = isHidden() ? hiddenIntervalMs : visibleIntervalMs;
+    const backedOff = base * 2 ** Math.floor(emptyChecks / 6);
+    return Math.max(base, Math.min(backedOff, idleIntervalMs));
+  };
 
   const isPollOverdue = () => now() - lastPollAtMs >= activeIntervalMs();
 
@@ -698,6 +718,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       skipped: acc.skipped + next.skipped,
       nextSeq: Math.max(acc.nextSeq, next.nextSeq),
       hasMore: next.hasMore,
+      deleted: [...(acc.deleted ?? []), ...(next.deleted ?? [])],
     };
   };
 
@@ -717,6 +738,7 @@ export function createRelaySyncController(options: RelaySyncControllerOptions) {
       if (result.hasMore) {
         catchUpPending = true;
       }
+      emptyChecks = result.clips.length || result.deleted?.length ? 0 : emptyChecks + 1;
       return result;
     } finally {
       lastPollAtMs = now();

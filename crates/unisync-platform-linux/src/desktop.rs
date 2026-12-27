@@ -296,8 +296,12 @@ pub fn recognize_text_from_image_bytes(bytes: &[u8]) -> Result<String, LinuxPlat
             "Image data is empty".into(),
         ));
     }
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", "3"])
+    let mut command = Command::new("tesseract");
+    command.args(["stdin", "stdout", "--psm", "3"]);
+    if let Some(language) = installed_ocr_language() {
+        command.args(["-l", language]);
+    }
+    let mut child = command
         .env("OMP_THREAD_LIMIT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -341,6 +345,45 @@ pub fn recognize_text_from_image_bytes(bytes: &[u8]) -> Result<String, LinuxPlat
     Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
+fn installed_ocr_language() -> Option<&'static str> {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
+    let language = match locale.split(['_', '.', '@']).next()? {
+        "ar" => "ara",
+        "bn" => "ben",
+        "de" => "deu",
+        "es" => "spa",
+        "fr" => "fra",
+        "hi" => "hin",
+        "it" => "ita",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "ne" => "nep",
+        "nl" => "nld",
+        "pl" => "pol",
+        "pt" => "por",
+        "ru" => "rus",
+        "tr" => "tur",
+        "uk" => "ukr",
+        "vi" => "vie",
+        "zh" if locale.starts_with("zh_TW") || locale.starts_with("zh_HK") => "chi_tra",
+        "zh" => "chi_sim",
+        _ => return None,
+    };
+    let child = Command::new("tesseract")
+        .arg("--list-langs")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let (status, stdout, _) =
+        wait_child_with_timeout(child, Duration::from_secs(2), "tesseract --list-langs").ok()?;
+    (status.success() && String::from_utf8_lossy(&stdout).lines().any(|line| line.trim() == language))
+        .then_some(language)
+}
+
 /// Enables or disables XDG login autostart (`~/.config/autostart/unisync.desktop`).
 pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPlatformError> {
     let dir = resolve_xdg_autostart_dir(
@@ -350,6 +393,13 @@ pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPla
     .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
     let desktop_file = dir.join("unisync.desktop");
     if enabled {
+        let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+        let exec_path = match appimage.as_deref().filter(|path| path.is_absolute()) {
+            Some(path) => path.to_str().ok_or_else(|| {
+                LinuxPlatformError::ActionFailed("AppImage path is not valid UTF-8".into())
+            })?,
+            None => exec_path,
+        };
         let content = render_xdg_autostart_desktop_entry(exec_path)
             .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
         std::fs::create_dir_all(&dir)?;
