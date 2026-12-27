@@ -45,7 +45,15 @@ pub(super) fn apply(
 }
 
 pub(super) fn requires_confirmation(path: &Path) -> bool {
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .trim_end_matches(['.', ' ']);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
     matches!(
         extension.to_ascii_lowercase().as_str(),
         "app"
@@ -291,7 +299,13 @@ mod tests {
 
     #[test]
     fn received_programs_and_macro_documents_require_confirmation() {
-        for name in ["program.EXE", "Installer.pkg", "Shortcut.lnk", "sheet.XLSM"] {
+        for name in [
+            "program.EXE",
+            "program.EXE. ",
+            "Installer.pkg",
+            "Shortcut.lnk",
+            "sheet.XLSM",
+        ] {
             assert!(requires_confirmation(Path::new(name)));
         }
         assert!(!requires_confirmation(Path::new("readme.txt")));
@@ -368,7 +382,7 @@ mod tests {
             fs::read(personal.join("notes.txt")).unwrap(),
             b"personal notes"
         );
-        assert_eq!(fs::read_dir(folder.path(), false).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
 
         fs::write(&second, b"another file").unwrap();
         let saved = download(&[first.clone(), second], &first, folder.path(), false).unwrap();

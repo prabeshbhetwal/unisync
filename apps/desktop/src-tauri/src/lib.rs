@@ -19,7 +19,7 @@ use unisync_core::{
     download_and_verify_update, pinned_sparkle_public_key, test_imap_connection,
     ClipKindFilter, ClipboardDownloadPolicy, ClipboardDownloadPolicyState, ClipboardProbe,
     DiscoveredPeer, EngineConfig, HistoryCursor, ImapTestResult, ItemSpaceInfo,
-    OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, SearchFilter, ShelfSearchFilter, SortOrder,
+    OtpCaptureInput, OtpConfig, PrivacyPolicyConfig, ShelfSearchFilter, SortOrder,
     TransferDirection, TransferSnapshot, TransferStatus, UniSyncEngine, UpdateTarget,
     DEFAULT_PIN_PAIRING_TTL_SECS, DEFAULT_QR_PAIRING_TTL_SECS, DEFAULT_SPARKLE_FEED_URL,
 };
@@ -3530,7 +3530,7 @@ async fn history_summary(state: State<'_, Arc<AppState>>) -> Result<HistorySumma
             pinned: 0,
         };
         let mut tags = HashMap::new();
-        let filter = SearchFilter {
+        let filter = ShelfSearchFilter {
             limit: 200,
             ..Default::default()
         };
@@ -5186,7 +5186,7 @@ async fn build_plugin_input(
             .load_representation_bytes(record.id, representation, Some(record.origin_device_id))
             .await
             .map_err(|_| "The full clipboard item is unavailable. Try again when it is online.")?;
-        if std::str::from_utf8(&bytes).is_err() {
+        if representation.rep_type != PasteType::Rtf && std::str::from_utf8(&bytes).is_err() {
             return Err("The clipboard item's text is damaged.".into());
         }
         representation.inline_data = Some(bytes);
@@ -7965,7 +7965,11 @@ pub fn run() {
                     "../icons/tray.png"
                 ))?)
             } else {
-                tray.icon(app.default_window_icon().cloned().expect("default icon"))
+                let icon = app
+                    .default_window_icon()
+                    .cloned()
+                    .ok_or("The UniSync tray icon is unavailable.")?;
+                tray.icon(icon)
             };
             let _tray = tray
                 .tooltip("UniSync — Encrypted Clipboard & File Sharing")
@@ -8126,6 +8130,9 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
             if let Err(error) = setup(app) {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    state.shutting_down.store(true, Ordering::Release);
+                }
                 startup::fail(&setup_log_dir, &error.to_string());
             }
             Ok(())

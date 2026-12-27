@@ -88,6 +88,14 @@ pub(super) async fn send(
     {
         return Err("Copied to the clipboard. UniSync is shutting down.".into());
     }
+    #[cfg(target_os = "macos")]
+    if target.is_none() && !unisync_platform_macos::is_accessibility_trusted(false) {
+        let _ = tokio::task::spawn_blocking(|| {
+            unisync_platform_macos::is_accessibility_trusted(true)
+        })
+        .await;
+        return Err(MAC_ACCESSIBILITY_REQUIRED.into());
+    }
     let target = target.ok_or_else(|| COPY_ONLY.to_string())?;
 
     if source == Some(overlay_windows::MAIN_WINDOW_LABEL) || source.is_none() {
@@ -130,7 +138,7 @@ pub(super) async fn send(
                 deactivate_and_restore_previous_app, is_accessibility_trusted,
             };
             if !is_accessibility_trusted(true) {
-                return Err("Copied to the clipboard. Accessibility permission is needed for automatic paste. Use Command+V.".into());
+                return Err(MAC_ACCESSIBILITY_REQUIRED.into());
             }
             if macos::focused_pid() != Some(pid) {
                 if !deactivate_and_restore_previous_app() {
@@ -162,6 +170,9 @@ pub(super) async fn send(
 
 const COPY_ONLY: &str =
     "Copied to the clipboard. UniSync could not verify the target's focus. Use your system paste shortcut.";
+#[cfg(target_os = "macos")]
+const MAC_ACCESSIBILITY_REQUIRED: &str =
+    "Copied to the clipboard. Accessibility permission is needed for automatic paste. Use Command+V.";
 
 #[cfg(any(windows, target_os = "linux", test))]
 fn send_if_focused(
