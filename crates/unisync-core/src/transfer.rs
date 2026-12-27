@@ -452,6 +452,7 @@ pub(crate) struct TransferEntryState {
     pub receive_lock: Arc<tokio::sync::Mutex<()>>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
     pub active_file_bytes: u64,
+    last_file_snapshot: Instant,
     pub restart_worker: bool,
 }
 
@@ -479,6 +480,7 @@ impl TransferEntryState {
             receive_lock: Default::default(),
             response_tx: None,
             active_file_bytes: 0,
+            last_file_snapshot: Instant::now(),
             restart_worker: false,
         }
     }
@@ -1648,6 +1650,15 @@ mod tests {
         assert!(unique.contains("doc (2).txt"));
         assert!(unique.contains("shared/inner.txt"));
         assert!(unique.contains("shared (2)/inner.txt"));
+        let mut names = HashSet::new();
+        assert_eq!(
+            disambiguate_root_name("backup.tar.gz", false, &mut names),
+            "backup.tar.gz"
+        );
+        assert_eq!(
+            disambiguate_root_name("backup.tar.gz", false, &mut names),
+            "backup (2).tar.gz"
+        );
     }
 
     #[test]
@@ -1700,6 +1711,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let save_dir = dir.path().canonicalize().unwrap();
         let store = FileTransferStore::new(save_dir.clone(), true);
+        std::fs::create_dir(save_dir.join("Photos")).unwrap();
+        std::fs::write(save_dir.join("Photos/existing.txt"), b"existing").unwrap();
+        assert!(check_transfer_space(&save_dir, u64::MAX).is_err());
 
         // Incoming transfer cancellation discards .unisync-part temp files.
         let in_id = Uuid::new_v4();
@@ -1711,7 +1725,7 @@ mod tests {
             peer_device_name: "Peer".into(),
             entries: vec![TransferFileEntry {
                 file_index: 0,
-                relative_path: "secret.bin".into(),
+                relative_path: "Photos/secret.bin".into(),
                 size_bytes: 1024,
                 is_dir: false,
                 mime_type: None,
@@ -1733,9 +1747,16 @@ mod tests {
             updated_at_ms: 1,
         };
         assert!(store.insert_incoming(in_snap).unwrap());
-        store
+        let accepted = store
             .decide_incoming(in_id, Some(save_dir.clone()), None)
             .unwrap();
+        assert_eq!(accepted.entries[0].relative_path, "Photos (2)/secret.bin");
+        assert_eq!(
+            std::fs::read(save_dir.join("Photos/existing.txt"))
+                .unwrap()
+                .as_slice(),
+            b"existing"
+        );
         let part_path = store.partial_path(in_id, 0).unwrap();
         std::fs::write(&part_path, b"partial-data").unwrap();
         assert!(part_path.exists());

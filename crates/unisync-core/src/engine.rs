@@ -31,7 +31,10 @@ use crate::otp::{
     extract_otp, has_explicit_code_context, is_clean_single_token_otp, validate_otp_regex,
     OtpCaptureInput, OtpConfig,
 };
-use crate::otp_imap::{spawn_imap_watcher_with_checkpoint, ImapCheckpoint, ImapError, ImapOtpConfig, ImapOtpWatcherHandle, ImapWatcherStatus};
+use crate::otp_imap::{
+    spawn_imap_watcher_with_checkpoint, ImapCheckpoint, ImapError, ImapOtpConfig,
+    ImapOtpWatcherHandle, ImapWatcherStatus,
+};
 use crate::pairing::{
     generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
     PairingInitiatorSession,
@@ -3153,7 +3156,11 @@ impl UniSyncEngine {
             previous.stop();
         }
         let eng = Arc::clone(self);
-        let checkpoint = ImapCheckpoint::new(&config, self.storage.clone(), self.identity.db_master_key());
+        let checkpoint = ImapCheckpoint::new(
+            &config,
+            self.storage.clone(),
+            self.identity.db_master_key(),
+        );
         let handle = spawn_imap_watcher_with_checkpoint(config, Some(checkpoint), move |input| {
             let eng = Arc::clone(&eng);
             async move {
@@ -3861,7 +3868,7 @@ impl UniSyncEngine {
         Ok(snapshot)
     }
 
-    /// Sends files/folders to multiple connected Circle devices simultaneously.
+    /// Sends files and folders to connected Circle devices in recipient order.
     pub async fn send_files_to_peers(
         self: &Arc<Self>,
         peer_ids: Vec<DeviceId>,
@@ -4546,7 +4553,9 @@ impl UniSyncEngine {
 
         match outcome {
             Ok(updated) => {
-                self.emit_transfer_updated(updated);
+                if let Some(updated) = updated {
+                    self.emit_transfer_updated(updated);
+                }
                 ack_file(&mut send, transfer_id, file_index).await;
             }
             Err(err) => {
@@ -5520,7 +5529,10 @@ impl UniSyncEngine {
                     eta_secs: None,
                     current_file: None,
                     status: TransferStatus::Offered,
-                    note: crate::transfer::append_transfer_note(note, "Renamed paths include", &renamed),
+                    note: crate::transfer::append_transfer_note(note.map(|mut text| {
+                        text.truncate(text.floor_char_boundary(2048));
+                        text
+                    }), "Renamed paths include", &renamed),
                     save_dir: None,
                     saved_paths: Vec::new(),
                     error: None,
@@ -6354,7 +6366,7 @@ fn invalid_otp_settings_pause_detection_and_preserve_the_original() {
     let malformed = br#"{"enabled":true,"suppressed_senders":["#;
     std::fs::write(&path, malformed).unwrap();
     assert!(!load_otp_config_file(dir.path()).enabled);
-    assert_eq!(std::fs::read(path.with_extension("json.corrupt")).unwrap(), malformed);
+    assert_eq!(std::fs::read(path.with_extension("json.corrupt")).unwrap().as_slice(), malformed.as_slice());
     assert!(!load_otp_config_file(dir.path()).enabled);
 }
 

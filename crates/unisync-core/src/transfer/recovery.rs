@@ -523,7 +523,7 @@ impl FileTransferStore {
         index: u32,
         part: &Path,
         digest: [u8; 32],
-    ) -> Result<TransferSnapshot, String> {
+    ) -> Result<Option<TransferSnapshot>, String> {
         let mut map = self.transfers.write().expect("transfers");
         let state = map.get_mut(&id).ok_or("missing transfer")?;
         if !self.authorized(state) || state.cancel_flag.load(Ordering::Acquire) {
@@ -557,14 +557,20 @@ impl FileTransferStore {
         temp.disable_cleanup(true);
         temp.persist_noclobber(&path)
             .map_err(|e| e.error.to_string())?;
-        self.record_install(state, receipt)
+        self.record_install(state, receipt)?;
+        if state.snapshot.is_terminal() || state.last_file_snapshot.elapsed().as_millis() >= 120 {
+            state.last_file_snapshot = Instant::now();
+            Ok(Some(state.snapshot.clone()))
+        } else {
+            Ok(None)
+        }
     }
 
     fn record_install(
         &self,
         state: &mut TransferEntryState,
         receipt: InstallReceipt,
-    ) -> Result<TransferSnapshot, String> {
+    ) -> Result<(), String> {
         let mut next = state.record.clone();
         let size = next
             .snapshot
@@ -598,7 +604,7 @@ impl FileTransferStore {
         }
         state.record = next;
         state.active_file_bytes = 0;
-        Ok(state.snapshot.clone())
+        Ok(())
     }
 
     pub(crate) fn reconcile_install(&self, id: Uuid) -> Result<(), String> {
