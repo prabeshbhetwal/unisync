@@ -56,6 +56,30 @@ mod rich_text_tests {
 
         assert_eq!(staged_file_bytes(root).unwrap(), 7);
     }
+
+    #[test]
+    fn automatic_staging_evicts_oldest_and_leaves_clipboard_files_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let automatic = temp.path().join("automatic-clipboard");
+        let older = automatic.join("a-older");
+        let newer = automatic.join("b-newer");
+        let published = automatic.join("c-published");
+        let manual = temp.path().join("manual");
+        for dir in [&older, &newer, &published, &manual] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file"), b"abc").unwrap();
+        }
+
+        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 6).unwrap();
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(published.exists());
+        assert!(manual.exists());
+
+        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 0).unwrap();
+        assert!(!newer.exists());
+        assert_eq!(std::fs::read(published.join("file")).unwrap(), b"abc");
+    }
 }
 
 /// Fetch complete text representations while allowing rich formats to be unavailable.
@@ -125,14 +149,53 @@ pub fn file_clipboard_text_fallback(record: &PasteRecord) -> Option<PasteRecord>
 const AUTOMATIC_FILE_STAGING_LIMIT: u64 = 512 * 1024 * 1024;
 static AUTOMATIC_STAGING: Mutex<()> = Mutex::const_new(());
 
-/// Stages a passive offer within the disk budget of the desktop staging root.
-/// The desktop's existing staging sweep expires these directories.
+#[derive(Default)]
+struct ClipboardStagingRetention {
+    preparing: Vec<PathBuf>,
+    published: Vec<PathBuf>,
+}
+
+static STAGING_RETENTION: std::sync::LazyLock<std::sync::Mutex<ClipboardStagingRetention>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ClipboardStagingRetention::default()));
+
+pub struct AutomaticStagedFiles {
+    paths: Vec<PathBuf>,
+    bundle: PathBuf,
+}
+
+impl AutomaticStagedFiles {
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    pub fn mark_published(&self) {
+        let mut retention = STAGING_RETENTION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        retention
+            .published
+            .retain(|path| path.parent() != self.bundle.parent());
+        retention.published.push(self.bundle.clone());
+    }
+}
+
+impl Drop for AutomaticStagedFiles {
+    fn drop(&mut self) {
+        STAGING_RETENTION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .preparing
+            .retain(|path| path != &self.bundle);
+    }
+}
+
+/// Keep recently staged automatic offers within the budget while allowing
+/// the current and next policy-approved offers to coexist.
 pub async fn stage_automatic_clipboard_files(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
     staging_root: &Path,
-    bundle_root: &Path,
-) -> Result<Vec<PathBuf>, unisync_core::EngineError> {
+) -> Result<AutomaticStagedFiles, unisync_core::EngineError> {
     let requested = record
         .representations
         .iter()
@@ -147,18 +210,86 @@ pub async fn stage_automatic_clipboard_files(
             total.saturating_add(blob.total_size_bytes.max(manifest_size))
         });
     let _reservation = AUTOMATIC_STAGING.lock().await;
-    let root = staging_root.to_path_buf();
-    let used = tokio::task::spawn_blocking(move || staged_file_bytes(root))
-        .await
-        .map_err(|error| {
-            unisync_core::EngineError::State(format!("staging size check failed: {error}"))
-        })??;
-    if used.saturating_add(requested) > AUTOMATIC_FILE_STAGING_LIMIT {
-        return Err(unisync_core::EngineError::State(
-            "Automatic clipboard file staging is at its size limit".into(),
+    let root = staging_root.join("automatic-clipboard");
+    let cleanup_root = root.clone();
+    tokio::task::spawn_blocking(move || {
+        let protected: Vec<_> = {
+            let retention = STAGING_RETENTION
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            retention.preparing.iter().chain(&retention.published).cloned().collect()
+        };
+        evict_automatic_bundles(
+            &cleanup_root,
+            &protected,
+            AUTOMATIC_FILE_STAGING_LIMIT.saturating_sub(requested),
+        )
+    })
+    .await
+    .map_err(|error| {
+        unisync_core::EngineError::State(format!("staging cleanup task failed: {error}"))
+    })??;
+    let paths = engine.stage_file_bundle(record, &root).await?;
+    let bundle = paths
+        .first()
+        .and_then(|path| path.strip_prefix(&root).ok())
+        .and_then(|relative| relative.components().next())
+        .map(|name| root.join(name))
+        .ok_or_else(|| unisync_core::EngineError::State("File staging produced no bundle".into()))?;
+    STAGING_RETENTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .preparing
+        .push(bundle.clone());
+    Ok(AutomaticStagedFiles { bundle, paths })
+}
+
+fn evict_automatic_bundles(root: &Path, protected: &[PathBuf], target: u64) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let resolved_root = root.canonicalize()?;
+    let resolved_parent = root.parent().map(std::fs::canonicalize).transpose()?;
+    if resolved_root.parent() != resolved_parent.as_deref()
+        || resolved_root.file_name() != root.file_name()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "automatic staging directory redirects outside its expected path",
         ));
     }
-    engine.stage_file_bundle(record, bundle_root).await
+    let mut used = 0u64;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let size = staged_file_bytes(path.clone())?;
+        used = used.saturating_add(size);
+        if !protected.contains(&path) {
+            candidates.push((entry.metadata()?.modified()?, path, size));
+        }
+    }
+    candidates.sort_unstable();
+    for (_, path, size) in candidates {
+        if used <= target {
+            break;
+        }
+        let Ok(resolved) = path.canonicalize() else {
+            continue;
+        };
+        if resolved.parent() == Some(resolved_root.as_path())
+            && resolved.file_name() == path.file_name()
+            && std::fs::remove_dir_all(resolved).is_ok()
+        {
+            used = used.saturating_sub(size);
+        }
+    }
+    Ok(())
 }
 
 fn staged_file_bytes(root: PathBuf) -> std::io::Result<u64> {
@@ -177,9 +308,6 @@ fn staged_file_bytes(root: PathBuf) -> std::io::Result<u64> {
                 directories.push(entry.path());
             } else if kind.is_file() {
                 bytes = bytes.saturating_add(entry.metadata()?.len());
-                if bytes >= AUTOMATIC_FILE_STAGING_LIMIT {
-                    return Ok(bytes);
-                }
             }
         }
     }

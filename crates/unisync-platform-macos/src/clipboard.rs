@@ -1594,7 +1594,7 @@ fn compress_tiff_capture(mut captured: CapturedImage) -> CapturedImage {
 }
 
 enum PreparedMacosRemoteWrite {
-    Files(Vec<PathBuf>),
+    Files(unisync_desktop_clipboard::AutomaticStagedFiles),
     Image {
         bytes: Vec<u8>,
         mime_type: String,
@@ -1623,17 +1623,10 @@ async fn prepare_passive_macos_remote_write(
                 .validate_file_paths()
                 .map_err(PlatformError::InvalidArgument)?;
             // Advertise the file URLs only after the bundle is ready for its first paste.
-            let paths = unisync_desktop_clipboard::stage_automatic_clipboard_files(
-                engine,
-                record,
-                staging_root,
-                staging_root,
-            )
-            .await?;
-            if paths.is_empty() {
-                return Err(PlatformError::Pasteboard("No staged files are available".into()));
-            }
-            Ok(PreparedMacosRemoteWrite::Files(paths))
+            let files = unisync_desktop_clipboard::stage_automatic_clipboard_files(
+                engine, record, staging_root,
+            ).await?;
+            Ok(PreparedMacosRemoteWrite::Files(files))
         }
         PasteType::Image => {
             let img_rep = record
@@ -1992,7 +1985,6 @@ async fn run_remote_paste_applier(
                 return;
             };
             let record = fallback.as_ref().unwrap_or(&record);
-            let native_record = fallback.as_ref().unwrap_or(native_record);
             let prepared = match prepared {
                 Ok(prepared) => {
                     if !lock_unpoisoned(&prep_pending).can_commit_generation(prep_gen) {
@@ -2036,7 +2028,7 @@ async fn run_remote_paste_applier(
                     );
                     return;
                 }
-                if !evaluate_engine_remote_policy(&prep_engine, &record).should_apply() {
+                if !evaluate_engine_remote_policy(&prep_engine, record).should_apply() {
                     lock_unpoisoned(&prep_pending).finish_prepare(prep_gen, attempt_id);
                     debug!(
                         item_id = %record.id,
@@ -2076,8 +2068,12 @@ async fn run_remote_paste_applier(
 
                 let origin_tag = record.id.to_string();
                 let write_res = match prepared {
-                    PreparedMacosRemoteWrite::Files(paths) => {
-                        write_staged_file_urls(&origin_tag, &paths, current_cc)
+                    PreparedMacosRemoteWrite::Files(files) => {
+                        let written = write_staged_file_urls(&origin_tag, files.paths(), current_cc);
+                        if written.is_ok() {
+                            files.mark_published();
+                        }
+                        written
                     }
                     PreparedMacosRemoteWrite::Image { bytes, mime_type } => {
                         write_image_if_unchanged(&origin_tag, &bytes, &mime_type, Some(current_cc))
@@ -2099,7 +2095,7 @@ async fn run_remote_paste_applier(
 
                 match write_res {
                     Ok(change_count) => {
-                        prep_engine.note_clipboard_materialized(&record, false);
+                        prep_engine.note_clipboard_materialized(record, false);
                         lock_unpoisoned(&prep_poller)
                             .record_remote_applied(change_count, record.updated_hlc);
                     }

@@ -167,7 +167,9 @@ fn retain_clipboard_context(html: &str) -> std::borrow::Cow<'_, str> {
         return html.into();
     };
     let Some(head_end) = lower[head_start..].find("</head>").map(|end| head_start + end) else {
-        return html[..head_start].into();
+        let body = find_opening_tag(&lower[head_start..], "<body")
+            .map_or("", |start| &html[head_start + start..]);
+        return format!("{}{body}", &html[..head_start]).into();
     };
     let mut context = html[..head_start].to_owned();
     let mut remaining = head_start;
@@ -264,6 +266,12 @@ mod tests {
         assert!(fragment.contains("<style>td{color:red}</style>"));
         assert!(!fragment.contains("file:"));
         assert!(!fragment.contains("<link"));
+
+        let incomplete = "<html><head><link href=\"file:///private\"><body class=\"doc\"><p>Keep this</p></body></html>";
+        let parsed = parse_cf_html(&build_cf_html(incomplete)).unwrap();
+        assert!(parsed.contains("<body class=\"doc\">"));
+        assert!(parsed.contains("<p>Keep this</p>"));
+        assert!(!parsed.contains("file:"));
     }
 
     #[test]

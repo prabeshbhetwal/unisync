@@ -1877,9 +1877,12 @@ fn read_x11_snapshot_with_window(
     if !text_preempts_linux_image(plain_text.as_deref(), html.as_deref(), rtf.is_some()) {
         for mime in ["image/png", "image/jpeg", "image/tiff", "image/bmp", "image/x-ms-bmp"] {
             if let Some((_, atom)) = find_advertised_atom(&advertised, &[mime]) {
-                if let Some((_, _, bytes)) =
+                let image_read = if plain_text.is_some() || html.is_some() || rtf.is_some() {
+                    read_optional_selection_target(conn, atoms, req_win, owner_before, atom)?
+                } else {
                     read_selection_target_raw(conn, atoms, req_win, owner_before, atom)?
-                {
+                };
+                if let Some((_, _, bytes)) = image_read {
                     if let Some(decoded) = decode_and_normalize_captured_image(&bytes) {
                         image = Some(decoded);
                         break;
