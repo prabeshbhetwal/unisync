@@ -71,7 +71,8 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 #[cfg(windows)]
 use unisync_platform_windows::{
-    clear_otp_item_if_matches, disable_process_power_throttling, notification_access_status,
+    clear_otp_item_if_matches, clipboard::write_needs_blob_preparation,
+    disable_process_power_throttling, notification_access_status,
     request_notification_access as win_request_notification_access,
     set_autostart as platform_set_autostart, write_otp_item_to_clipboard, NotificationStatusReport,
     WindowsClipboardService, WindowsNotificationWatcher,
@@ -231,6 +232,7 @@ fn load_desktop_prefs(data_dir: &Path) -> Result<(DesktopPrefs, Option<SettingsR
         .unwrap_or_default();
     recovered.capture_enabled = false;
     recovered.automatic_clipboard_sync = false;
+    recovered.wayland_capture_unknown_source = false;
     Ok((recovered, Some(SettingsRecovery { backup_path, new_backup })))
 }
 
@@ -244,6 +246,7 @@ pub(crate) struct DesktopPrefs {
     pub(crate) autostart: bool,
     pub(crate) capture_enabled: bool,
     pub(crate) automatic_clipboard_sync: bool,
+    pub(crate) wayland_capture_unknown_source: bool,
     pub(crate) excluded_apps: Vec<String>,
     pub(crate) relay_url: Option<String>,
     pub(crate) relay_token: Option<String>,
@@ -295,6 +298,7 @@ impl Default for DesktopPrefs {
             autostart: false,
             capture_enabled: true,
             automatic_clipboard_sync: true,
+            wayland_capture_unknown_source: false,
             excluded_apps: Vec::new(),
             relay_url: None,
             relay_token: None,
@@ -656,6 +660,7 @@ struct StatusDto {
     relay_token_configured: bool,
     hotkey_registered: bool,
     wayland_exclusion_limited: bool,
+    wayland_capture_unknown_source: bool,
     excluded_apps: Vec<String>,
     all_tags: Vec<String>,
     peers: Vec<PeerDto>,
@@ -1353,6 +1358,7 @@ impl AppState {
             relay_token_configured,
             hotkey_registered: self.hotkey_registered.load(Ordering::Relaxed),
             wayland_exclusion_limited,
+            wayland_capture_unknown_source: prefs.wayland_capture_unknown_source,
             excluded_apps: prefs.excluded_apps,
             all_tags,
             peers,
@@ -1392,6 +1398,7 @@ impl AppState {
         }
         #[cfg(windows)]
         {
+            let needs_preparation = write_needs_blob_preparation(&rec, plain_text_only);
             let rx = {
                 let guard = lock_unpoisoned(&self.clipboard);
                 let Some(svc) = guard.as_ref() else {
@@ -1399,11 +1406,16 @@ impl AppState {
                 };
                 svc.enqueue_write_and_wait(rec, plain_text_only)
             };
-            tokio::time::timeout(Duration::from_secs(2), rx)
-                .await
-                .map_err(|_| {
-                    "The clipboard did not respond. Try again when it is available.".to_string()
-                })?
+            let result = if needs_preparation {
+                rx.await
+            } else {
+                tokio::time::timeout(Duration::from_secs(2), rx)
+                    .await
+                    .map_err(|_| {
+                        "The clipboard did not respond. Try again when it is available.".to_string()
+                    })?
+            };
+            result
                 .map_err(|_| "The Windows clipboard service stopped".to_string())?
                 .map_err(|e| e.to_string())
         }
@@ -5743,6 +5755,38 @@ async fn set_excluded_apps(
     Ok(())
 }
 
+#[tauri::command]
+async fn set_wayland_capture_unknown_source(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    if window.label() != overlay_windows::MAIN_WINDOW_LABEL {
+        return Err("This setting is available only in the main UniSync window.".into());
+    }
+    if !cfg!(target_os = "linux") {
+        return Err("This setting is available only on Linux.".into());
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        mutate_privacy_prefs_transactional(
+            &st.prefs,
+            &st.prefs_writer,
+            &st.data_dir,
+            |prefs| prefs.wayland_capture_unknown_source = enabled,
+            |_| {
+                #[cfg(target_os = "linux")]
+                unisync_platform_linux::set_wayland_capture_unknown_source(enabled);
+            },
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    let _ = app.emit("unisync://changed", ());
+    Ok(())
+}
+
 #[allow(dead_code)]
 const MAX_AUTOSTART_ENTRY_BYTES: u64 = 64 * 1024;
 
@@ -6235,6 +6279,27 @@ fn validate_macos_launch_agent_plist(content: &str, expected_exe: &Path) -> bool
 }
 
 #[allow(dead_code)]
+fn unescape_xdg_desktop_string(raw: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        decoded.push(if ch == '\\' {
+            match chars.next()? {
+                '\\' => '\\',
+                's' => ' ',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                _ => return None,
+            }
+        } else {
+            ch
+        });
+    }
+    Some(decoded)
+}
+
+#[allow(dead_code)]
 fn extract_xdg_exec_program(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
@@ -6249,6 +6314,9 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
             match ch {
                 '\\' => {
                     let escaped = chars.next()?;
+                    if !matches!(escaped, '\\' | '"' | '$' | '\x60') {
+                        return None;
+                    }
                     out.push(escaped);
                 }
                 '"' => {
@@ -6264,7 +6332,7 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
                 other => out.push(other),
             }
         }
-        if !closed {
+        if !closed || chars.peek().is_some_and(|ch| !ch.is_ascii_whitespace()) {
             return None;
         }
     } else {
@@ -6288,7 +6356,7 @@ fn extract_xdg_exec_program(raw: &str) -> Option<String> {
 /// Validates a Linux XDG `.desktop` autostart entry's contents against `expected_exe`.
 #[allow(dead_code)]
 fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
-    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy().replace('\\', "/"));
+    let expected_norm = normalize_unix_path_str(&expected_exe.to_string_lossy());
     if expected_norm.is_empty() {
         return false;
     }
@@ -6335,10 +6403,25 @@ fn validate_linux_desktop_entry(content: &str, expected_exe: &Path) -> bool {
     let Some(exec_str) = exec_val else {
         return false;
     };
-    let Some(program) = extract_xdg_exec_program(exec_str) else {
-        return false;
-    };
-    normalize_unix_path_str(&program) == expected_norm
+    unescape_xdg_desktop_string(exec_str)
+        .and_then(|decoded| extract_xdg_exec_program(&decoded))
+        // Older UniSync versions wrote only the Exec quote escapes.
+        .or_else(|| extract_xdg_exec_program(exec_str))
+        .is_some_and(|program| normalize_unix_path_str(&program) == expected_norm)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_executable(
+    appimage: Option<std::ffi::OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    match appimage
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        Some(path) => Ok(path),
+        None => current_exe(),
+    }
 }
 
 #[allow(dead_code)]
@@ -6546,7 +6629,8 @@ fn detect_os_autostart_enabled() -> Option<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        let exe = std::env::current_exe().ok()?;
+        let exe = linux_autostart_executable(std::env::var_os("APPIMAGE"), std::env::current_exe)
+            .ok()?;
         let dir = unisync_platform_linux::resolve_xdg_autostart_dir(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -7541,6 +7625,9 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             let linux_clipboard_service = {
+                unisync_platform_linux::set_wayland_capture_unknown_source(
+                    prefs.wayland_capture_unknown_source,
+                );
                 let staging = data_dir.join("staging");
                 let eng_clone = engine.clone();
                 let automatic_sync = prefs.automatic_clipboard_sync;
@@ -8348,6 +8435,7 @@ pub fn run() {
             set_incoming_sync_toasts,
             set_retention_policy,
             set_excluded_apps,
+            set_wayland_capture_unknown_source,
             set_autostart,
             configure_relay,
             export_backup,
@@ -8536,6 +8624,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("desktop_prefs.json");
         let mut saved = DesktopPrefs::default();
+        saved.wayland_capture_unknown_source = true;
         saved.excluded_apps.push("Private editor".into());
         write_desktop_prefs_to_dir(root.path(), &saved).unwrap();
         write_desktop_prefs_to_dir(root.path(), &DesktopPrefs::default()).unwrap();
@@ -8546,6 +8635,7 @@ mod tests {
         assert_eq!(prefs.excluded_apps, saved.excluded_apps);
         assert!(!prefs.capture_enabled);
         assert!(!prefs.automatic_clipboard_sync);
+        assert!(!prefs.wayland_capture_unknown_source);
         let original = original.unwrap();
         assert!(original.new_backup);
         assert_eq!(std::fs::read(&original.backup_path).unwrap(), damaged);
@@ -10052,6 +10142,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn linux_autostart_validates_desktop_entry_and_exec_escapes() {
+        let entry = r#"[Desktop Entry]
+Type=Application
+Exec="/opt/My\sApps/Uni\\\\Sync 100%%/\\$bin\\`\\".AppImage" --minimized
+"#;
+        let expected = Path::new(concat!(r#"/opt/My Apps/Uni\Sync 100%/$bin"#, "\x60\".AppImage"));
+        assert!(validate_linux_desktop_entry(entry, expected));
+        assert!(!validate_linux_desktop_entry(
+            entry,
+            Path::new(concat!(r#"/opt/My Apps/Uni\\Sync 100%/$bin"#, "\x60\".AppImage"))
+        ));
+
+        let legacy = r#"[Desktop Entry]
+Type=Application
+Exec="/opt/Uni\\Sync/\$bin.AppImage" --minimized
+"#;
+        assert!(validate_linux_desktop_entry(
+            legacy,
+            Path::new(r"/opt/Uni\Sync/$bin.AppImage")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_targets_the_appimage_instead_of_its_mount() {
+        let appimage = Path::new(r"/opt/My Apps/Uni\Sync 100%/$bin.AppImage");
+        let mounted_exe = Path::new("/tmp/.mount_UniSync/usr/bin/unisync-desktop");
+        assert_eq!(
+            linux_autostart_executable(Some(appimage.as_os_str().to_owned()), || {
+                panic!("an absolute APPIMAGE path should not need current_exe")
+            })
+            .unwrap(),
+            appimage
+        );
+        for invalid_appimage in [None, Some("relative.AppImage".into())] {
+            assert_eq!(
+                linux_autostart_executable(invalid_appimage, || Ok(mounted_exe.to_path_buf()))
+                    .unwrap(),
+                mounted_exe
+            );
+        }
+        let entry =
+            unisync_platform_linux::render_xdg_autostart_desktop_entry(appimage.to_str().unwrap())
+                .unwrap();
+        assert!(validate_linux_desktop_entry(&entry, appimage));
+        assert!(!validate_linux_desktop_entry(&entry, mounted_exe));
     }
 
     #[test]

@@ -31,7 +31,9 @@ use unisync_core::{
     SearchFilter, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncSession};
-use unisync_protocol::{HlcTimestamp, PasteRecord, PasteType, PlatformKind};
+use unisync_protocol::{
+    HlcTimestamp, PasteRecord, PasteType, PlatformKind, DEFAULT_LOCAL_REF_THRESHOLD_BYTES,
+};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, SetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -2064,6 +2066,9 @@ fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
             explicit_generation,
             completion,
         } = req;
+        if completion.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            continue;
+        }
         if explicit_generation.is_some_and(|generation| {
             generation != state.explicit_generation.load(Ordering::Acquire)
         }) {
@@ -2079,6 +2084,7 @@ fn drain_write_queue(hwnd: HWND, state: &SharedHookState) {
             plain_text_only,
             prepared,
             passive_remote,
+            completion.as_ref(),
         );
         if let Err(ref e) = res {
             warn!("failed writing remote/history item to Windows clipboard: {e}");
@@ -2095,6 +2101,39 @@ enum PreparedClipboardWrite {
     AutomaticFiles(unisync_desktop_clipboard::AutomaticStagedFiles),
     Image(PreparedWindowsImageWrite),
     Text(PreparedTextWrite),
+}
+
+fn needs_text_blob_hydration(record: &PasteRecord, plain_text_only: bool) -> bool {
+    record.representations.iter().any(|rep| {
+        matches!(
+            rep.rep_type,
+            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
+        ) && rep.blob_ref.is_some()
+            && !(plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf))
+    })
+}
+
+/// Whether an acknowledged write may need blob hydration or file staging before clipboard dispatch.
+pub fn write_needs_blob_preparation(record: &PasteRecord, plain_text_only: bool) -> bool {
+    if !plain_text_only {
+        match record.primary_type {
+            PasteType::File => return true,
+            PasteType::Image => {
+                return record
+                    .representations
+                    .iter()
+                    .find(|rep| rep.rep_type == PasteType::Image)
+                    .is_some_and(|rep| {
+                        rep.blob_ref.as_ref().is_some_and(|blob| {
+                            rep.inline_data.is_none()
+                                || blob.total_size_bytes > DEFAULT_LOCAL_REF_THRESHOLD_BYTES
+                        })
+                    });
+            }
+            _ => {}
+        }
+    }
+    needs_text_blob_hydration(record, plain_text_only)
 }
 
 /// Fetches/stages any remote blob and validates/decodes image or rich-text payloads BEFORE
@@ -2195,14 +2234,7 @@ async fn prepare_clipboard_write_async(
 
     // Plain text / HTML / RTF multi-representation write (hydrating any >64 KiB spilled blobs,
     // including plain text that also carries an 8 KiB inline preview alongside `blob_ref`).
-    let needs_hydration = rec.representations.iter().any(|rep| {
-        matches!(
-            rep.rep_type,
-            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
-        ) && rep.blob_ref.is_some()
-            && !(plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf))
-    });
-    let text_write = if needs_hydration {
+    let text_write = if needs_text_blob_hydration(rec, plain_text_only) {
         let hydrated =
             unisync_desktop_clipboard::hydrate_clipboard_text(&state.engine, rec, plain_text_only)
                 .await?;
@@ -2220,6 +2252,7 @@ fn apply_prepared_write_now(
     plain_text_only: bool,
     prepared: PreparedClipboardWrite,
     passive_remote: Option<PassiveRemoteGuard>,
+    completion: Option<&oneshot::Sender<Result<(), PlatformError>>>,
 ) -> Result<(), PlatformError> {
     if let Some(guard) = &passive_remote {
         if !guard.session.is_active() {
@@ -2248,6 +2281,10 @@ fn apply_prepared_write_now(
     open_clipboard_with_retry(hwnd)?;
     let clipboard = ClipboardCloseGuard;
     let write = || {
+        // The waiter can time out while OpenClipboard is being retried.
+        if completion.is_some_and(oneshot::Sender::is_closed) {
+            return Ok(());
+        }
         let marker = Uuid::now_v7();
         let complete = write_to_open_clipboard(
             state,
@@ -3643,6 +3680,7 @@ mod tests {
                 baseline_seq,
                 session: first_session,
             }),
+            None,
         )
         .unwrap();
         assert_eq!(read_plain_text_now().unwrap().as_deref(), Some(remote_text));
@@ -3952,6 +3990,7 @@ mod tests {
                 baseline_seq: stale_baseline_seq,
                 session: receiver_svc.shared.automatic_sync.session().unwrap(),
             }),
+            None,
         )
         .expect("guarded passive write returns Ok without clobbering");
         assert_eq!(
@@ -4145,6 +4184,23 @@ mod tests {
             otp_info: None,
         };
         let prepared = prepare_text_write(&queued_rec, true).unwrap();
+        let before_cancelled_write = read_plain_text_now().unwrap();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        drop(cancelled_rx);
+        lock_unpoisoned(&svc.shared.write_queue).push_back(QueuedWrite {
+            record: queued_rec.clone(),
+            plain_text_only: true,
+            prepared: PreparedClipboardWrite::Text(prepare_text_write(&queued_rec, true).unwrap()),
+            passive_remote: None,
+            explicit_generation: None,
+            completion: Some(cancelled_tx),
+        });
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WATCHDOG_TIMER_ID, 0);
+        }
+        assert!(lock_unpoisoned(&svc.shared.write_queue).is_empty());
+        assert_eq!(read_plain_text_now().unwrap(), before_cancelled_write);
+
         let (done_tx, done_rx) = oneshot::channel();
         lock_unpoisoned(&svc.shared.write_queue).push_back(QueuedWrite {
             record: queued_rec,
@@ -4471,6 +4527,7 @@ mod tests {
                 baseline_seq: sentinel_seq,
                 session: svc.shared.automatic_sync.session().unwrap(),
             }),
+            None,
         )
         .expect("guarded passive OTP write returns Ok without clobbering");
         assert_eq!(
