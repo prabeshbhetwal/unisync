@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.R
@@ -484,7 +485,7 @@ class UniSyncImeService : InputMethodService() {
             if (field?.isPasswordField() == true) {
                 // One-time codes are often typed into password fields, so only the code stays available.
                 showNotice(c, "Clips are hidden in password fields.")
-                renderActiveOtpBanner(c, activeOtps)
+                refreshAtExpiry(activeOtps, renderActiveOtpBanner(c, activeOtps))
                 return@launch
             }
             clipPanels.forEach { it.visibility = View.VISIBLE }
@@ -492,7 +493,15 @@ class UniSyncImeService : InputMethodService() {
             val clips = items.filter { it.id != bannerId }
             renderClipStrip(c, status, clips)
             renderItems(c, status, clips)
+            refreshAtExpiry(activeOtps, bannerId)
         }
+    }
+
+    /** Takes the shown code away when it ends. Runs in [refreshJob], so closing the keyboard cancels it. */
+    private suspend fun refreshAtExpiry(codes: List<PasteItem>, bannerId: String?) {
+        val end = codes.firstOrNull { it.id == bannerId }?.codeExpiresAtMs ?: return
+        delay((end - System.currentTimeMillis()).coerceAtLeast(0L))
+        refreshItems()
     }
 
     private fun showSyncOff(c: UniSyncExtendedColors) = showNotice(c, "Sync is off", "Start") {

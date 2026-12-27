@@ -644,7 +644,7 @@ private fun TeamsDestination(
                     selfUserId = selfUserId,
                     selection = state.teamSelections[roster.id] ?: TeamShareSelection(),
                     expanded = roster.id in state.expandedTeamIds,
-                    enabled = !busy && TeamDispatchLogic.nonSelfMembers(roster, selfUserId).isNotEmpty(),
+                    enabled = !busy && ShareSheetLogic.receivers(roster, selfUserId).isNotEmpty(),
                     onToggleExpanded = { state.toggleTeamExpanded(roster.id) },
                     onToggleWholeTeam = { state.toggleWholeTeam(roster.id) },
                     onToggleMember = { userId -> state.toggleTeamMember(roster.id, userId) }

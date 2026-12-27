@@ -591,7 +591,26 @@ class ShareSheetLogicTest {
         assertEquals(1, ShareSheetLogic.recipientCount(shown, listOf(team), selfUserId))
         assertEquals(setOf(mayaUserId),
             ShareSheetLogic.explicitTargets(shown, listOf(team), selfUserId).getValue(teamAId).userIds)
+        val picked = mapOf(teamAId to TeamShareSelection(userIds = setOf(mayaUserId, arjunUserId)))
+        assertEquals(1, ShareSheetLogic.recipientCount(picked, listOf(team), selfUserId))
+        assertFalse(reviewOf(team).validTargets(picked))
+        assertTrue(reviewOf(team).validTargets(shown))
     }
+
+    @Test
+    fun `a team where nobody has a device can't be sent to`() {
+        val team = TeamRoster(teamAId, "Design Lab", listOf(member(selfUserId, "Me"), member(mayaUserId, "Maya", devices = 0)))
+        for (selection in listOf(TeamShareSelection(allMembers = true), TeamShareSelection(userIds = setOf(mayaUserId)))) {
+            val selections = mapOf(teamAId to selection)
+            assertTrue(ShareSheetLogic.receivers(team, selfUserId).isEmpty())
+            assertEquals(0, ShareSheetLogic.recipientCount(selections, listOf(team), selfUserId))
+            assertTrue(ShareSheetLogic.explicitTargets(selections, listOf(team), selfUserId).getValue(teamAId).isEmpty)
+            assertFalse(reviewOf(team).validTargets(selections))
+        }
+    }
+
+    private fun reviewOf(team: TeamRoster) =
+        TeamShareReview(listOf(team), selfUserId, mapOf("clip" to "a".repeat(64)), emptyList(), emptySet())
 
     @Test
     fun `unavailable identity and self-only teams have no recipients`() {

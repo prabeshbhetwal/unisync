@@ -72,6 +72,7 @@ internal fun TeamShareRow(
 ) {
     val colors = LocalUniSyncColors.current
     val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
+    val receiverIds = ShareSheetLogic.receivers(roster, selfUserId).map { it.id }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -86,6 +87,7 @@ internal fun TeamShareRow(
                 Text(roster.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(
                     when {
+                        members.isNotEmpty() && receiverIds.isEmpty() -> "Nobody in this team can receive yet"
                         selection.allMembers -> "Whole team"
                         selection.userIds.isNotEmpty() -> "${selection.userIds.size} selected"
                         else -> "${members.size} members"
@@ -107,11 +109,11 @@ internal fun TeamShareRow(
             members.forEach { member ->
                 ShareCheckRow(
                     label = member.name,
-                    checked = selection.allMembers || member.id in selection.userIds,
-                    enabled = enabled,
+                    checked = member.id in receiverIds && (selection.allMembers || member.id in selection.userIds),
+                    enabled = enabled && member.id in receiverIds,
                     onToggle = { onToggleMember(member.id) },
                     modifier = indent,
-                    detail = "${member.devices.count { it.online }} of ${member.devices.size} devices online"
+                    detail = if (member.devices.isEmpty()) "No devices, so can't receive" else "${member.devices.count { it.online }} of ${member.devices.size} devices online"
                 )
             }
         }

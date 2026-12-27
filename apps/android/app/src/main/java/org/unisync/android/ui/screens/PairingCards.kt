@@ -464,6 +464,49 @@ internal fun JoinCircleCard(
         }
     }
 
+    fun joinByPin(target: String, code: String) {
+        confirm(address = target) { agreed -> scope.launch {
+            busyPin = true
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.joinWithPin(target, code, agreed.leavesCircle, agreed.circle)
+                }.getOrNull()
+            }
+            busyPin = false
+            if (res?.optBoolean("ok", false) == true) {
+                pin = ""
+                addr = ""
+                actions.confirmFeedback()
+                actions.message("Paired — device joined your Circle")
+            } else {
+                actions.rejectFeedback()
+                actions.message(res?.errorText("Pairing failed. Check the PIN and address.") ?: "Pairing failed. Check the PIN and address.")
+                // The input stays the same; only the Circle it would change is different.
+                if (circleChanged(res)) joinByPin(target, code)
+            }
+        } }
+    }
+
+    fun joinByLink(link: String) {
+        confirm(link = link) { agreed -> scope.launch {
+            busyUri = true
+            val res = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.joinWithQr(link, agreed.leavesCircle, agreed.circle) }.getOrNull()
+            }
+            busyUri = false
+            if (res?.optBoolean("ok", false) == true) {
+                uri = ""
+                actions.confirmFeedback()
+                actions.message("Joined your Circle")
+            } else {
+                actions.rejectFeedback()
+                actions.message(res?.errorText("Couldn't join with that link.") ?: "Couldn't join with that link.")
+                // The input stays the same; only the Circle it would change is different.
+                if (circleChanged(res)) joinByLink(link)
+            }
+        } }
+    }
+
     UniSyncCard(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(UniSyncIcons.Circle, null, tint = c.accent.fg, modifier = Modifier.size(20.dp))
@@ -520,26 +563,7 @@ internal fun JoinCircleCard(
             enabled = pin.length == 6 && addr.isNotBlank(),
             busy = busyPin,
             onClick = {
-                val target = addr.trim()
-                val code = pin.trim()
-                confirm(address = target) { agreed -> scope.launch {
-                    busyPin = true
-                    val res = withContext(Dispatchers.IO) {
-                        runCatching {
-                            UniSyncBridge.joinWithPin(target, code, agreed.leavesCircle, agreed.circle)
-                        }.getOrNull()
-                    }
-                    busyPin = false
-                    if (res?.optBoolean("ok", false) == true) {
-                        pin = ""
-                        addr = ""
-                        actions.confirmFeedback()
-                        actions.message("Paired — device joined your Circle")
-                    } else {
-                        actions.rejectFeedback()
-                        actions.message(res?.errorText("Pairing failed. Check the PIN and address.") ?: "Pairing failed. Check the PIN and address.")
-                    }
-                } }
+                joinByPin(addr.trim(), pin.trim())
             }
         )
 
@@ -584,22 +608,7 @@ internal fun JoinCircleCard(
             enabled = uri.trim().startsWith("unisync://"),
             busy = busyUri,
             onClick = {
-                val link = uri.trim()
-                confirm(link = link) { agreed -> scope.launch {
-                    busyUri = true
-                    val res = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.joinWithQr(link, agreed.leavesCircle, agreed.circle) }.getOrNull()
-                    }
-                    busyUri = false
-                    if (res?.optBoolean("ok", false) == true) {
-                        uri = ""
-                        actions.confirmFeedback()
-                        actions.message("Joined your Circle")
-                    } else {
-                        actions.rejectFeedback()
-                        actions.message(res?.errorText("Couldn't join with that link.") ?: "Couldn't join with that link.")
-                    }
-                } }
+                joinByLink(uri.trim())
             }
         )
     }
