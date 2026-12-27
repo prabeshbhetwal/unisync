@@ -1422,9 +1422,14 @@ async fn dispatch_ipc(
                 if !force && std::fs::symlink_metadata(&path).is_ok() {
                     return Err(already_exists(&path));
                 }
-                let bytes = eng.export_backup(&passphrase).map_err(|e| e.to_string())?;
-                write_new_file(&path, &bytes, force)?;
-                Ok::<_, String>(serde_json::json!({ "path": path, "bytes": bytes.len() }))
+                let report = eng
+                    .export_backup_with_report(&passphrase, unisync_core::backup::DEFAULT_BACKUP_PAYLOAD_LIMIT)
+                    .map_err(|e| e.to_string())?;
+                write_new_file(&path, &report.value, force)?;
+                Ok::<_, String>(serde_json::json!({
+                    "path": path, "bytes": report.value.len(),
+                    "skippedCount": report.skipped.len(), "skipped": report.skipped
+                }))
             })
             .await
             {
@@ -1437,10 +1442,12 @@ async fn dispatch_ipc(
             let eng = engine.clone();
             match tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let count = eng
-                    .import_backup(&bytes, &passphrase)
+                let report = eng
+                    .import_backup_with_report(&bytes, &passphrase)
                     .map_err(|e| e.to_string())?;
-                Ok::<_, String>(serde_json::json!({ "imported": count }))
+                Ok::<_, String>(serde_json::json!({
+                    "imported": report.value, "skippedCount": report.skipped.len(), "skipped": report.skipped
+                }))
             })
             .await
             {
