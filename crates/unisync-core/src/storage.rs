@@ -2220,6 +2220,7 @@ impl Storage {
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
+                           AND (expires_at_ms IS NULL) = ?7
                            AND updated_phys_ms >= ?3 AND is_pinned = 0
                            AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                            AND origin_device_id = ?4
@@ -2236,6 +2237,7 @@ impl Storage {
                             record.origin_device_id.to_hex(),
                             replication::scope_value(scope),
                             target_space_i,
+                            record.expires_at_ms.is_none(),
                         ],
                         |r| r.get(0),
                     )

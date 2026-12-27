@@ -452,6 +452,7 @@ export interface TeamDispatchStudioProps {
 // =============================================================================
 
 export interface OtpInfoDto {
+  badge_expires_at_ms?: number | null;
   code: string;
   normalized_code: string;
   service_name?: string | null;

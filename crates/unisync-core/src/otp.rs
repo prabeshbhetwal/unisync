@@ -628,7 +628,7 @@ fn detect_code(text: &str, allowlisted: bool, clean_single: bool) -> Option<Cand
     });
     static CODE_ON_NEXT_LINE: OnceLock<Regex> = OnceLock::new();
     let code_on_next_line = CODE_ON_NEXT_LINE.get_or_init(|| {
-        Regex::new(&format!(r"(?i)(?:\b(?:enter|type|use)[ \t]+this[ \t]+code|(?:{VERIFICATION_LABEL})[ \t]+is[ \t]+below)[ \t]*[:：]?[ \t]*\r?\n\s*\z"))
+        Regex::new(&format!(r"(?i)(?:\b(?:enter|type|use)[ \t]+this[ \t]+code|(?:{VERIFICATION_LABEL})[ \t]+is[ \t]+below|\b(?:enter|type|use)[ \t]+the[ \t]+(?:verification[ \t]+code[ \t]+below|following[ \t]+code)[ \t]+to[ \t]+(?:sign[ -]?in|log[ -]?in|authenticate))[ \t]*[.:：]?[ \t]*\r?\n\s*\z"))
             .expect("next-line code regex")
     });
     let negative_before = NEGATIVE_BEFORE.get_or_init(|| Regex::new(
@@ -1222,6 +1222,8 @@ mod tests {
                 "482910",
             ),
             ("Steam Guard code: R7K2P", "R7K2P", "R7K2P"),
+            ("Use the verification code below to sign in.\n\n482910", "482910", "482910"),
+            ("Please use the following code to sign in:\n\n482910", "482910", "482910"),
             ("Code 482910", "482910", "482910"),
             ("PIN: 4821", "4821", "4821"),
             ("Your PIN is 4821", "4821", "4821"),

@@ -482,6 +482,52 @@ async fn copied_note_keeps_its_text_while_passive_code_expires() {
 }
 
 #[tokio::test]
+async fn clipboard_and_sms_codes_keep_separate_lifetimes_in_both_orders() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(test_config(dir.path(), "Separate OTPs", PlatformKind::Linux))
+        .await
+        .unwrap();
+    let probe = ClipboardProbe::default();
+    for (code, sms_first) in [("482910", true), ("482911", false)] {
+        let capture_copy = || engine.capture_local_text(code.into(), None, None, &probe);
+        let capture_sms = || engine.capture_otp(OtpCaptureInput {
+            raw_text: format!("{code} is your verification code"),
+            title: None,
+            sender: None,
+            app_id: None,
+            app_name: None,
+            channel: OtpChannel::Sms,
+            received_at_ms: now_unix_ms(),
+        });
+        let (copy, sms) = if sms_first {
+            let sms = capture_sms().await.unwrap().unwrap();
+            (capture_copy().await.unwrap().unwrap(), sms)
+        } else {
+            let copy = capture_copy().await.unwrap().unwrap();
+            (copy, capture_sms().await.unwrap().unwrap())
+        };
+        assert_ne!(copy.id, sms.id);
+        assert_eq!(copy.content_hash, sms.content_hash);
+        assert!(copy.expires_at_ms.is_none());
+        assert!(sms.expires_at_ms.is_some());
+        if sms_first {
+            let note = "I edited this into a note to keep.";
+            assert!(engine.edit_text(sms.id, note.into(), None).await.unwrap());
+            let edited = engine.storage().get_item(sms.id).unwrap().unwrap();
+            assert!(edited.expires_at_ms.is_none());
+            assert!(edited.otp_info.is_none());
+            assert_eq!(edited.plain_text_preview().as_deref(), Some(note));
+        } else {
+            engine.consume_otp(sms.id, true).await.unwrap();
+        }
+        let saved_copy = engine.storage().get_item(copy.id).unwrap().unwrap();
+        assert!(!saved_copy.is_deleted);
+        assert_eq!(saved_copy.plain_text_preview().as_deref(), Some(code));
+    }
+    engine.shutdown();
+}
+
+#[tokio::test]
 async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
     let dir = tempdir().unwrap();
     let engine = UniSyncEngine::start(test_config(dir.path(), "SmartHost", PlatformKind::Linux))

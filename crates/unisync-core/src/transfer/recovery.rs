@@ -237,7 +237,9 @@ impl FileTransferStore {
                     }
                 }
             }
+            let volume = record.snapshot.save_dir.as_deref().and_then(transfer_volume);
             let mut state = TransferEntryState::from_record(record);
+            state.destination_volume = volume;
             state.restart_worker = state.needs_outgoing_sources();
             store
                 .transfers
@@ -434,9 +436,9 @@ impl FileTransferStore {
         destination: Option<PathBuf>,
         reason: Option<String>,
     ) -> Result<TransferSnapshot, String> {
+        let volume = destination.as_deref().and_then(transfer_volume);
         let mut map = self.transfers.write().expect("transfers");
-        let reserved = destination.as_deref().map_or(0, |dir| {
-            let volume = transfer_volume(dir);
+        let reserved = destination.as_deref().map_or(0, |_| {
             map.values()
                 .filter(|state| {
                     state.snapshot.direction == TransferDirection::Incoming
@@ -444,9 +446,8 @@ impl FileTransferStore {
                             state.snapshot.status,
                             TransferStatus::Transferring | TransferStatus::Failed
                         )
-                        && state.snapshot.save_dir.as_deref().is_some_and(|other_dir| {
-                            shares_transfer_volume(volume, transfer_volume(other_dir))
-                        })
+                        && state.snapshot.save_dir.is_some()
+                        && shares_transfer_volume(volume, state.destination_volume)
                 })
                 .fold(0u64, |reserved, state| {
                     reserved.saturating_add(
@@ -502,6 +503,7 @@ impl FileTransferStore {
             return Err(error.to_string());
         }
         state.record = next;
+        state.destination_volume = volume;
         state.cancel_flag.store(
             state.snapshot.status == TransferStatus::Declined,
             Ordering::Release,

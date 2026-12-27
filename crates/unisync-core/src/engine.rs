@@ -1882,8 +1882,6 @@ impl UniSyncEngine {
                         }
                         _ => (None, None),
                     }
-                    _ => (None, None),
-                }
             } else {
                 (None, None)
             }
@@ -6530,7 +6528,7 @@ async fn expiring_an_otp_badge_keeps_the_copied_note() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn clear_unpinned_history_includes_passive_otps() {
+async fn clear_unpinned_history_keeps_passive_otps_and_removes_badged_clips() {
     let dir = tempfile::tempdir().unwrap();
     let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "Clear codes"))
         .await
@@ -6549,13 +6547,22 @@ async fn clear_unpinned_history_includes_passive_otps() {
         .unwrap()
         .unwrap();
     assert!(otp.expires_at_ms.is_some());
+    let clip = engine
+        .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(clip.id, otp.id);
+    assert!(clip.expires_at_ms.is_none());
     let (_, count, token) = engine
         .storage
         .preview_clear_unpinned_local(&engine.get_spaces_state())
         .unwrap();
     assert_eq!(count, 1);
     assert_eq!(engine.clear_unpinned_local(&token).unwrap(), 1);
-    assert!(engine.list_active_otps().unwrap().is_empty());
+    let active = engine.list_active_otps().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, otp.id);
     engine.shutdown();
 }
 
