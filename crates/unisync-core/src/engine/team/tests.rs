@@ -303,7 +303,7 @@ async fn a_refused_departure_changes_nothing() {
     // The only host cannot leave the others without one.
     assert!(host.leave_team_circle(tid, false).await.is_err());
     assert_eq!(guest.list_team_circles().unwrap().len(), 1);
-    assert_eq!(host.list_team_circles().unwrap()[0].users.len(), 2);
+    assert_eq!(host.list_team_circles().unwrap()[0].members.len(), 2);
 
     // After a hand-over the first host can go, and the team keeps working.
     host.transfer_team_host(tid, guest.user_identity().user_id).await.unwrap();

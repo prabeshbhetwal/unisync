@@ -84,9 +84,9 @@ impl Reader {
     }
 }
 
-/// Seals an incoming file one chunk at a time. Neither the whole file nor any
-/// plaintext reaches memory or disk, and nothing is stored under its hash until
-/// size and BLAKE3 digest match.
+/// Seals an incoming file one chunk at a time. Memory holds one chunk, the disk
+/// never holds plaintext, and nothing is stored under its hash until size and
+/// BLAKE3 digest match.
 pub(crate) struct SealedWriter {
     store: BlobStore,
     hash: [u8; 32],
