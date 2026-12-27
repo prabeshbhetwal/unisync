@@ -720,7 +720,8 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
             }
         }
         Commands::Search { query, limit, json } => {
-            format_history_text = !json;
+            // Piped output stays JSON, as scripts expect; a terminal gets the history layout.
+            format_history_text = !json && io::stdout().is_terminal();
             IpcRequest::History {
                 query: Some(query),
                 smart_lens: None,
