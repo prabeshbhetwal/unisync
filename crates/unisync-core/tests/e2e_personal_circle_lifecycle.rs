@@ -377,6 +377,7 @@ async fn three_node_pin_and_qr_pairing_epoch_and_rename_propagation() {
 // ── Test 2: Nearby Pairing End-to-End (Denial + Approval into 3-Node Circle) ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a LAN that supports IPv4 multicast discovery and peer-to-peer connections"]
 async fn nearby_pairing_end_to_end_denial_and_approval_into_three_node_circle() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();

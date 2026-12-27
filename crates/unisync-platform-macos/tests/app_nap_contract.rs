@@ -22,6 +22,7 @@ fn read_crate_file(rel: &str) -> String {
     let path = manifest_dir().join(rel);
     fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// Extracts all `extern "C"` function names declared in `src/ffi.rs`.

@@ -90,6 +90,11 @@ jobs:
         run: cargo clippy --workspace --exclude unisync-desktop --all-targets -- -D warnings
       - name: Run workspace unit & E2E tests
         run: cargo test --workspace --exclude unisync-desktop
+      - name: Verify nearby pairing over real LAN multicast
+        # Hosted macOS did not reliably discover or reach peers on the LAN.
+        # The workspace suite still tests nearby approval over real loopback QUIC on every OS.
+        if: runner.os != 'macOS'
+        run: cargo test --locked -p unisync-core --test e2e_personal_circle_lifecycle nearby_pairing_end_to_end_denial_and_approval_into_three_node_circle -- --ignored --exact
       - name: Verify native desktop code before release
         if: runner.os == 'Linux'
         run: |
