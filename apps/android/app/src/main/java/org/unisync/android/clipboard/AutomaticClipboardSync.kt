@@ -92,7 +92,11 @@ internal class IncomingPasteQueue {
         }
         if (allowsText) {
             if (canInspectClipboard()) {
-                apply(entry.item, entry.revision, entry.accessAtArrival == currentAccessVersion)
+                // A clip that could not be written stays queued for the next attempt.
+                val applied = runCatching {
+                    apply(entry.item, entry.revision, entry.accessAtArrival == currentAccessVersion)
+                }
+                if (applied.isFailure) return false
             } else if (!applyWithoutReading(entry)) {
                 return false
             }

@@ -80,6 +80,25 @@ class ImeClipAccessTest {
     }
 
     @Test
+    fun aClipOnlyGoesIntoTheUnlockedFieldItWasShownFor() {
+        keyguard.setIsDeviceLocked(false)
+        keyguard.setKeyguardLocked(false)
+        val field = EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT }
+        val next = EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT }
+        val password = EditorInfo().apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        assertTrue(canInsertClip(context, field, field))
+        assertFalse(canInsertClip(context, field, next))
+        assertFalse(canInsertClip(context, field, password))
+        assertFalse(canInsertClip(context, password, password))
+        assertFalse(canInsertClip(context, null, null))
+
+        keyguard.setKeyguardLocked(true)
+        assertFalse(canInsertClip(context, field, field))
+    }
+
+    @Test
     fun longClipsAreInsertedWholeOrNotAtAll() {
         val long = testClip("The first part").copy(totalSizeBytes = 100_000)
         assertEquals("The whole text", loadWholeText(long) { ItemText("The whole text", null, null) })

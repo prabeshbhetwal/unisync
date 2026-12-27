@@ -1,9 +1,11 @@
 package org.unisync.android.ime
 
+import android.content.BroadcastReceiver
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -18,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.inputmethod.EditorInfoCompat
@@ -90,6 +93,14 @@ class UniSyncImeService : InputMethodService() {
     private var clipPanels: List<View> = emptyList()
     private var showPinned = false
     private var refreshJob: Job? = null
+    // The field the clips on screen were loaded for.
+    private var shownFor: EditorInfo? = null
+    private val lockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) hideClips()
+            else if (isInputViewShown) refreshItems()
+        }
+    }
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         // Only one observer reads a change. Keep the IME as the fallback when sync isn't running.
         if (!UniSyncForegroundService.observingClipboard) captureCurrentClipboard()
@@ -106,6 +117,15 @@ class UniSyncImeService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
+        ContextCompat.registerReceiver(
+            this,
+            lockReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         scope.launch {
             UniSyncBridge.stateVersion.collect {
                 if (isInputViewShown) refreshItems()
@@ -121,6 +141,7 @@ class UniSyncImeService : InputMethodService() {
 
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
+        hideClips()
         captureCurrentClipboard()
         UniSyncForegroundService.clipboardAccessChanged()
     }
@@ -136,7 +157,13 @@ class UniSyncImeService : InputMethodService() {
         refreshItems()
     }
 
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        hideClips()
+    }
+
     override fun onDestroy() {
+        unregisterReceiver(lockReceiver)
         clipboardManager(this).removePrimaryClipChangedListener(clipboardListener)
         scope.cancel()
         super.onDestroy()
@@ -366,10 +393,13 @@ class UniSyncImeService : InputMethodService() {
     private fun pasteAttachment(item: PasteItem) {
         val connection = currentInputConnection ?: return
         val editor = currentInputEditorInfo ?: return
+        if (!canInsertClip(this, shownFor, editor)) return refreshItems()
         scope.launch {
             try {
                 val files = ClipboardFiles.get(this@UniSyncImeService, item)
-                if (currentInputConnection !== connection || currentInputEditorInfo !== editor) return@launch
+                if (currentInputConnection !== connection ||
+                    !canInsertClip(this@UniSyncImeService, editor, currentInputEditorInfo)
+                ) return@launch
                 val file = files.singleOrNull()
                 val accepted = file != null && EditorInfoCompat.getContentMimeTypes(editor).any {
                     ClipDescription.compareMimeTypes(file.mimeType, it)
@@ -424,6 +454,9 @@ class UniSyncImeService : InputMethodService() {
             showSyncOff(c)
             return
         }
+        val field = currentInputEditorInfo
+        // Nothing that was loaded for another field stays on screen while this one's clips load.
+        if (field !== shownFor) hideClips()
         refreshJob = scope.launch {
             if (!UniSyncForegroundService.awaitEngine()) {
                 showSyncOff(c)
@@ -435,8 +468,8 @@ class UniSyncImeService : InputMethodService() {
                 val otps = runCatching { UniSyncBridge.listActiveOtps() }.getOrDefault(emptyList())
                 Triple(s, list, otps)
             }
-            // The phone may have locked while the clips were loading.
-            if (clipsLocked(this@UniSyncImeService)) {
+            // The phone may have locked, or the field changed, while the clips were loading.
+            if (clipsLocked(this@UniSyncImeService) || currentInputEditorInfo !== field) {
                 refreshItems()
                 return@launch
             }
@@ -445,7 +478,8 @@ class UniSyncImeService : InputMethodService() {
                 UniSyncPrefs.relayActive(this@UniSyncImeService)
             val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
             e2eeLabel?.text = chip.label
-            if (currentInputEditorInfo?.isPasswordField() == true) {
+            shownFor = field
+            if (field?.isPasswordField() == true) {
                 // One-time codes are often typed into password fields, so only the code stays available.
                 showNotice(c, "Clips are hidden in password fields.")
                 renderActiveOtpBanner(c, activeOtps)
@@ -462,6 +496,13 @@ class UniSyncImeService : InputMethodService() {
     private fun showSyncOff(c: UniSyncExtendedColors) = showNotice(c, "Sync is off", "Start") {
         if (UniSyncForegroundService.start(this)) refreshItems()
         else Toast.makeText(this, "Couldn't start background sync", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Takes every clip and code off the keyboard at once and stops any that are still loading. */
+    private fun hideClips() {
+        refreshJob?.cancel()
+        shownFor = null
+        showNotice(colors ?: return, "")
     }
 
     /** Replaces every clip and code on the keyboard with a message. */
@@ -495,10 +536,13 @@ class UniSyncImeService : InputMethodService() {
     private fun insertText(item: PasteItem, transform: (String) -> String = { it }) {
         val connection = currentInputConnection ?: return
         val editor = currentInputEditorInfo
+        if (!canInsertClip(this, shownFor, editor)) return refreshItems()
         scope.launch {
             val text = withContext(Dispatchers.IO) { loadWholeText(item) }
-            // The user may have moved to another field while the text was loading.
-            if (currentInputConnection !== connection || currentInputEditorInfo !== editor) return@launch
+            // The user may have moved to another field, or locked the phone, while the text was loading.
+            if (currentInputConnection !== connection ||
+                !canInsertClip(this@UniSyncImeService, editor, currentInputEditorInfo)
+            ) return@launch
             if (text == null || !connection.commitText(transform(text), 1)) {
                 Toast.makeText(this@UniSyncImeService, "Couldn't insert this clip", Toast.LENGTH_SHORT).show()
                 return@launch
@@ -509,6 +553,8 @@ class UniSyncImeService : InputMethodService() {
 
     private fun insertCode(item: PasteItem) {
         val code = item.otpInfo?.normalizedCode ?: return
+        // Codes may go into password fields, but only the field they were shown for.
+        if (clipsLocked(this) || currentInputEditorInfo !== shownFor) return refreshItems()
         if (currentInputConnection?.commitText(code, 1) != true) return
         val burn = UniSyncPrefs.otpBurnAfterPaste(this)
         scope.launch {

@@ -2,9 +2,11 @@ package org.unisync.android.clipboard
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.annotation.RequiresApi
 import org.unisync.android.nativebridge.FileTransfer
 import java.io.File
@@ -24,7 +26,10 @@ internal object ReceivedFiles {
 
     private fun settledKey(transfer: FileTransfer) = "${transfer.transferId}:${transfer.status}"
 
-    /** Where a file received in [transferId] is now. The engine keeps reporting its original [path]. */
+    /**
+     * The path or content URI of a file received in [transferId], for [receivedAttachment]. The engine
+     * keeps reporting its original [path].
+     */
     fun locate(context: Context, transferId: String, path: String): String =
         prefs(context).getString(movedKey(transferId, path), null) ?: path
 
@@ -64,7 +69,7 @@ internal object ReceivedFiles {
     fun moveToDownloads(
         context: Context,
         transfer: FileTransfer,
-        save: (File, String) -> File? = { file, folder ->
+        save: (File, String) -> String? = { file, folder ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveToDownloads(context, file, folder) else null
         }
     ): Boolean {
@@ -77,15 +82,18 @@ internal object ReceivedFiles {
             val folder = file.parentFile?.relativeTo(root)?.path.orEmpty()
             val saved = runCatching { save(file, folder) }.getOrNull() ?: return@map false
             // Record the new place before removing the original, so the file is always reachable.
-            val recorded = prefs(context).edit().putString(key, saved.path).commit()
+            val recorded = prefs(context).edit().putString(key, saved).commit()
             if (recorded) file.delete()
             recorded
         }.all { it }
     }
 
-    /** Copies [source] through MediaStore. Returns null when the copy can't be read back as a file. */
+    /**
+     * Copies [source] through MediaStore and returns the copy's content URI, or null when the copy is
+     * incomplete. The copy is only read through that URI: Android 10 can refuse its file path.
+     */
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun saveToDownloads(context: Context, source: File, folder: String): File? {
+    private fun saveToDownloads(context: Context, source: File, folder: String): String? {
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val values = ContentValues().apply {
@@ -103,12 +111,23 @@ internal object ReceivedFiles {
                 source.inputStream().use { it.copyTo(output, 256 * 1024) }
             }
             resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-            @Suppress("DEPRECATION")
-            resolver.query(uri, arrayOf(MediaStore.Downloads.DATA), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0)?.let(::File) else null
-            }?.takeIf { it.canRead() && it.length() == source.length() }
+            uri.takeIf { publishedSize(context, it) == source.length() }
         }.getOrNull()
         if (saved == null) runCatching { resolver.delete(uri, null, null) }
-        return saved
+        return saved?.toString()
     }
+}
+
+internal const val CONTENT_PREFIX = "content://"
+
+/** Opens the file, so a missing or unreadable one throws. */
+private fun publishedSize(context: Context, uri: Uri): Long =
+    checkNotNull(context.contentResolver.openFileDescriptor(uri, "r")).use { it.statSize }
+
+/** A file UniSync put in Downloads. Throws when it has been deleted since. */
+internal fun publishedAttachment(context: Context, uri: Uri): LocalAttachment {
+    publishedSize(context, uri)
+    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
+    return LocalAttachment(File(name), mimeForName(name), uri)
 }

@@ -52,7 +52,8 @@ import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.state.PendingShare
-import org.unisync.android.ui.state.stageAttachments
+import org.unisync.android.ui.state.stage
+import org.unisync.android.ui.state.storedForCircle
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
@@ -76,6 +77,13 @@ internal class ShareSheetRepository(
         val clips = loadSharedItems(itemIds)
         val screen = dispatch.screenItems(itemIds, DispatchTargetSpace.WORK)
         return ShareSheetLogic.review(itemIds, clips, screen, dispatch.listTeams())
+    }
+
+    /** Who a share can go to, before there is a stored clip to review. */
+    suspend fun rosters(): ShareRosters {
+        val selfUserId = dispatch.loadClips(limit = 1).localUserId
+        check(selfUserId.isNotBlank()) { "Could not verify your team identity." }
+        return ShareRosters(dispatch.listTeams(), selfUserId)
     }
 
     /** Loads the shared items (review versions + local user id for self-exclusion). */
@@ -140,7 +148,7 @@ internal class ShareSheetRepository(
         } else if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
     }
 
-    /** Sends files another app shared straight to [targets], without adding them to UniSync. */
+    /** Sends what another app shared straight to [targets], without adding it to UniSync. */
     suspend fun sendCircle(
         context: Context,
         share: PendingShare,
@@ -149,7 +157,7 @@ internal class ShareSheetRepository(
     ): String = withContext(Dispatchers.IO) {
         require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
         check(UniSyncForegroundService.awaitEngine()) { CaptureResult.UNAVAILABLE.message }
-        offerFiles(context, targets, note, { true }) { share.stageAttachments(context) }
+        offerFiles(context, targets, note, { true }) { share.stage(context) }
     }
 
     private suspend fun offerFiles(
@@ -361,9 +369,12 @@ private fun SharePayload(
                     busy = state.busy,
                     attachment = pending?.attachments?.isNotEmpty() ?: (item?.isAttachment == true),
                     canSaveLocalNote = editable,
+                    unsavedText = batch == null && pending?.attachments?.isEmpty() == true,
                     onSend = { targets ->
                         send {
-                            if (pending != null && pending.attachments.isNotEmpty()) {
+                            if (pending != null && (pending.attachments.isNotEmpty() ||
+                                    batch == null && !pending.storedForCircle(targets, peers))
+                            ) {
                                 repository.sendCircle(context, pending, targets, state.circleNote)
                             } else {
                                 repository.sendCircle(context, saved(), targets, state.circleNote)
@@ -380,22 +391,12 @@ private fun SharePayload(
                         session = session
                     )
                 } else {
-                    // The team checks work on a stored clip, so storing it is the user's choice.
-                    Text(
-                        "This is added to UniSync before it is checked for your teams.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.text.secondary
-                    )
-                    Button(
-                        onClick = {
-                            state.beginSend()
-                            scope.launch {
-                                state.stop(runCatching { saved() }.exceptionOrNull()?.message)
-                            }
-                        },
-                        enabled = !state.busy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (state.busy) "Adding…" else "Add and choose teams") }
+                    UnsavedTeamsDestination(state, repository) {
+                        state.beginSend()
+                        scope.launch {
+                            state.stop(runCatching { saved() }.exceptionOrNull()?.message)
+                        }
+                    }
                 }
             }
         }
@@ -456,9 +457,13 @@ private fun CircleDestination(
     busy: Boolean,
     attachment: Boolean,
     canSaveLocalNote: Boolean,
+    unsavedText: Boolean,
     onSend: (List<PeerInfo>) -> Unit
 ) {
     val colors = LocalUniSyncColors.current
+    val selectedPeers = peers.filter { it.deviceId in state.circleDeviceIds }
+    val textFile = unsavedText && selectedPeers.size < peers.size
+    val transfer = attachment || textFile
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (peers.isEmpty()) {
             Text(
@@ -485,23 +490,26 @@ private fun CircleDestination(
                 )
             }
         }
-        if (attachment || canSaveLocalNote) {
+        if (transfer || canSaveLocalNote) {
             ShareTextField(
                 text = state.circleNote,
                 onChange = { state.circleNote = it },
-                label = if (attachment) "Transfer note (optional)" else "Local description (optional)",
+                label = if (transfer) "Transfer note (optional)" else "Local description (optional)",
                 enabled = !busy
             )
         }
-        if (!attachment) {
+        if (!attachment && peers.isNotEmpty()) {
             Text(
-                if (canSaveLocalNote) "A description is saved on this phone only. Devices receive just the clip."
-                else "Devices receive the clip without a note.",
+                when {
+                    textFile -> "Sent as a text file, only to the devices you choose. Choose all of them to sync it as a clip instead."
+                    unsavedText -> "This saves the text to UniSync, which syncs it with all your devices. A description is saved on this phone only."
+                    canSaveLocalNote -> "A description is saved on this phone only. Devices receive just the clip."
+                    else -> "Devices receive the clip without a note."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.text.secondary
             )
         }
-        val selectedPeers = peers.filter { it.deviceId in state.circleDeviceIds }
         Button(
             onClick = { onSend(selectedPeers) },
             enabled = !busy && selectedPeers.isNotEmpty() && ShareSheetLogic.messageFits(state.circleNote),

@@ -71,6 +71,7 @@ import org.unisync.android.shizuku.ShizukuStatus
 import org.unisync.android.shizuku.cleanBridgeCache
 import org.unisync.android.shizuku.shizukuSupported
 import org.unisync.android.ui.MainActivity
+import org.unisync.android.ui.state.applySavedRelay
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -423,6 +424,8 @@ class UniSyncForegroundService : Service() {
                     },
                     apply = { _, revision, allowEmpty ->
                         runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty) }
+                            .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this, hydratedItem) }
+                            .getOrThrow()
                     }
                 )
             }
@@ -635,16 +638,7 @@ class UniSyncForegroundService : Service() {
             runCatching { UniSyncBridge.setDeviceName(savedDeviceName) }
         }
 
-        val savedRelayUrl = UniSyncPrefs.relayUrl(this)
-        if (savedRelayUrl.isNotBlank()) {
-            val token = UniSyncPrefs.relayToken(this)
-            val ok = runCatching {
-                UniSyncBridge.configureRelay(savedRelayUrl, token).optBoolean("ok", false)
-            }.getOrDefault(false)
-            UniSyncPrefs.setRelayActive(this, ok)
-        } else {
-            UniSyncPrefs.setRelayActive(this, false)
-        }
+        applySavedRelay(this)
 
         val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
         val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath

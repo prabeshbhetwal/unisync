@@ -25,8 +25,13 @@ import java.util.ArrayList
 import java.util.Locale
 import java.util.UUID
 
-internal data class LocalAttachment(val file: File, val mimeType: String) {
-    fun uri(context: Context): Uri = FileProvider.getUriForFile(context, fileProviderAuthority(context), file)
+/** [published] is set for a file in shared storage. Read that one through its URI: [file] is only its name. */
+internal data class LocalAttachment(val file: File, val mimeType: String, val published: Uri? = null) {
+    fun uri(context: Context): Uri =
+        published ?: FileProvider.getUriForFile(context, fileProviderAuthority(context), file)
+
+    /** What [saveAttachment] reads. */
+    val source: String get() = published?.toString() ?: file.path
 }
 
 internal fun fileProviderAuthority(context: Context): String = "${context.packageName}.fileprovider"
@@ -35,6 +40,7 @@ internal fun receivedFilesDirectory(context: Context): File =
     UniSyncForegroundService.profileDirectory(context).resolve("received-files")
 
 internal fun receivedAttachment(context: Context, path: String): LocalAttachment {
+    if (path.startsWith(CONTENT_PREFIX)) return publishedAttachment(context, Uri.parse(path))
     val file = File(path).canonicalFile
     @Suppress("DEPRECATION")
     val legacy = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "UniSync")
@@ -273,8 +279,12 @@ internal fun Context.applyIncomingClipboard(
 
 internal suspend fun Context.saveAttachment(path: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
     runCatching {
-        val output = checkNotNull(contentResolver.openOutputStream(target, "wt"))
-        output.use { stream -> File(path).inputStream().use { it.copyTo(stream, 256 * 1024) } }
+        val input = if (path.startsWith(CONTENT_PREFIX)) checkNotNull(contentResolver.openInputStream(Uri.parse(path)))
+        else File(path).inputStream()
+        input.use {
+            val output = checkNotNull(contentResolver.openOutputStream(target, "wt"))
+            output.use { stream -> input.copyTo(stream, 256 * 1024) }
+        }
     }.isSuccess
 }
 

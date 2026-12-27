@@ -1,8 +1,10 @@
 package org.unisync.android.ui.state
 
+import android.content.Context
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import java.net.URI
 
@@ -26,35 +28,50 @@ internal fun sameRelayServer(first: String, second: String): Boolean =
 private fun configured(url: String, token: String, configure: (String, String) -> JSONObject): Boolean =
     runCatching { configure(url, token).optBoolean("ok") }.getOrDefault(false)
 
+/** Held while the relay is saved or applied, so the engine never gets a token meant for another server. */
+private val relayLock = Any()
+
 /** A saved token belongs to the server it was entered for and is never sent to another one. Blocking. */
 internal fun saveRelay(
     prefs: UniSyncPrefsState,
     url: String,
     enteredToken: String,
     configure: (String, String) -> JSONObject = UniSyncBridge::configureRelay
-): RelayResult {
-    val keepsToken = enteredToken.isEmpty() && sameRelayServer(prefs.relayUrl, url)
-    val token = if (keepsToken) prefs.readRelayToken() else enteredToken
-    if (!keepsToken && !prefs.updateRelayToken(enteredToken)) {
-        return RelayResult(false, "Couldn't save relay token securely")
+): RelayResult = synchronized(relayLock) {
+    val saved = prefs.readRelay()
+    val keepsToken = enteredToken.isEmpty() && sameRelayServer(saved.url, url)
+    if (!prefs.updateRelay(url, if (keepsToken) null else enteredToken)) {
+        return RelayResult(false, "Couldn't save the relay securely")
     }
-    prefs.updateRelayUrl(url)
-    val ok = configured(url, token, configure)
+    val ok = configured(url, if (keepsToken) saved.token else enteredToken, configure)
     prefs.updateRelayActive(ok)
-    return RelayResult(ok, if (ok) "Relay saved" else "Couldn't apply relay")
+    RelayResult(ok, if (ok) "Relay saved" else "Couldn't apply relay")
+}
+
+/** Gives the engine the saved relay when sync starts. Blocking. */
+internal fun applySavedRelay(
+    context: Context,
+    configure: (String, String) -> JSONObject = UniSyncBridge::configureRelay
+) = synchronized(relayLock) {
+    val saved = UniSyncPrefs.relay(context)
+    UniSyncPrefs.setRelayActive(context, saved.url.isNotBlank() && configured(saved.url, saved.token, configure))
+}
+
+/** An engine that is still starting may already have been given the relay. */
+private fun engineMayRun() = UniSyncForegroundService.engineState.value.let {
+    it == UniSyncForegroundService.EngineState.STARTING || it == UniSyncForegroundService.EngineState.READY
 }
 
 /** Forgets the relay. When sync isn't running there is no engine left to tell. Blocking. */
 internal fun clearRelay(
     prefs: UniSyncPrefsState,
-    engineRunning: Boolean = UniSyncForegroundService.engineState.value == UniSyncForegroundService.EngineState.READY,
+    engineRunning: Boolean = engineMayRun(),
     configure: (String, String) -> JSONObject = UniSyncBridge::configureRelay
-): RelayResult {
-    prefs.updateRelayUrl("")
-    prefs.updateRelayToken("")
+): RelayResult = synchronized(relayLock) {
+    prefs.updateRelay("", "")
     val ok = !engineRunning || configured("", "", configure)
     if (ok) prefs.updateRelayActive(false)
-    return RelayResult(
+    RelayResult(
         ok,
         if (ok) "Relay cleared" else "Relay removed from settings, but sync may still use it. Stop and start sync to finish."
     )

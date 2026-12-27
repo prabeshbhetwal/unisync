@@ -403,7 +403,7 @@ fun SettingsScreen(
                     title = "Put new copies on this phone's clipboard",
                     subtitle = when {
                         !prefs.automaticClipboardSync -> "Paused while Automatic clipboard sync is off on this device."
-                        prefs.pasteIncomingClips -> "Text copied on your other devices is ready to paste here, even when UniSync isn't on screen. The newest copy wins."
+                        prefs.pasteIncomingClips -> "Text copied on your other devices is ready to paste here, even when UniSync isn't on screen. It replaces what is on this phone's clipboard, including something you just copied here."
                         else -> "New text is announced quietly, with a Copy button."
                     },
                     modifier = Modifier

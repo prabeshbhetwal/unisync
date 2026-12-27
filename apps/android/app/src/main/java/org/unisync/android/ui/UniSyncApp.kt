@@ -336,7 +336,7 @@ private fun MainScaffold(
     }
 
     fun chooseDestination(file: LocalAttachment) {
-        toSave = file.file.path
+        toSave = file.source
         try {
             savePicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)

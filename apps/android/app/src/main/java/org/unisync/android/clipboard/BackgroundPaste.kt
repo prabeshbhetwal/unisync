@@ -10,7 +10,8 @@ import org.unisync.android.ui.theme.UniSyncPrefs
 /**
  * Android 10+ hides the clipboard from background apps, but still lets them write to it
  * (`ClipboardService`: "Writing is allowed without focus"). Without a read, UniSync cannot see a
- * copy made in another app, so only a clip that has just been copied elsewhere may be written.
+ * copy made in another app, so an arriving clip replaces it. Settings says so, and only a clip that
+ * has just been copied elsewhere may be written.
  */
 internal const val BACKGROUND_PASTE_MAX_AGE_MS = 5 * 60 * 1_000L
 
@@ -37,7 +38,7 @@ internal object LastLocalCopy {
 internal val PendingRemotePaste.isJustCopied: Boolean
     get() = arrivedMs - revision <= BACKGROUND_PASTE_MAX_AGE_MS
 
-/** Last copy wins. Returns false when a newer local copy was kept instead. */
+/** Returns false when a newer copy that UniSync saw being made on this phone was kept instead. */
 internal fun Context.pasteIncomingWithoutReading(item: PasteItem, revision: Long): Boolean {
     if (!item.canPasteAsText || item.isOtp || revision <= LastLocalCopy.atMs(this)) return false
     writeRemoteClip(item, revision)
@@ -58,7 +59,8 @@ internal fun Context.writeRemoteClip(item: PasteItem, revision: Long) {
 
 /**
  * Settles an arrival while UniSync can't inspect the clipboard: writes it, or announces it when the
- * user has turned automatic writes off. Returns false to keep it queued until UniSync can look again.
+ * user has turned automatic writes off or Android refuses the write. Returns false to keep it queued
+ * until UniSync can look again.
  */
 internal fun Context.settleIncomingInBackground(
     entry: PendingRemotePaste,
@@ -70,8 +72,10 @@ internal fun Context.settleIncomingInBackground(
         return true
     }
     if (isPhoneLocked(this) || !entry.isJustCopied) return false
-    runCatching { pasteIncomingWithoutReading(item, entry.revision) }
-    return true
+    val written = runCatching { pasteIncomingWithoutReading(item, entry.revision) }
+    if (written.isFailure && !appInFocus) IncomingClipNotification.post(this, item)
+    if (written.getOrDefault(false)) IncomingClipNotification.cancel(this)
+    return written.isSuccess
 }
 
 internal fun isPhoneLocked(context: Context): Boolean =

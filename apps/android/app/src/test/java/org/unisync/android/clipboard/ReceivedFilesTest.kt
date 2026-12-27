@@ -2,7 +2,9 @@ package org.unisync.android.clipboard
 
 import android.app.Notification
 import android.content.Context
+import androidx.core.content.FileProvider
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -56,7 +58,7 @@ class ReceivedFilesTest {
         val save = { file: File, folder: String ->
             downloads.root.resolve(folder).apply { mkdirs() }
                 .let { File.createTempFile(file.nameWithoutExtension, ".${file.extension}", it) }
-                .also { file.copyTo(it, overwrite = true) }
+                .also { file.copyTo(it, overwrite = true) }.path
         }
         val first = transfer("a", paths = listOf(received("trip/plan.txt", "first").path))
         assertTrue(ReceivedFiles.moveToDownloads(context, first, save))
@@ -82,6 +84,27 @@ class ReceivedFilesTest {
         assertEquals("Received photo.jpg from Office PC", notification.extras.getString(Notification.EXTRA_TITLE))
         assertEquals(listOf("Open", "Share"), notification.actions.map { it.title.toString() })
         assertEquals("File received", notification.publicVersion.extras.getString(Notification.EXTRA_TITLE))
+    }
+
+    @Test
+    fun aMovedFileIsReadThroughItsContentUriAndNotItsPath() = runBlocking {
+        val published = received("published/plan.txt", "the plan")
+        val uri = FileProvider.getUriForFile(context, fileProviderAuthority(context), published)
+        val original = received("plan.txt", "the plan")
+        val transfer = transfer("a", paths = listOf(original.path))
+        assertTrue(ReceivedFiles.moveToDownloads(context, transfer) { _, _ -> uri.toString() })
+        assertFalse(original.exists())
+
+        val file = receivedAttachment(context, ReceivedFiles.locate(context, "a", original.path))
+        assertEquals("plan.txt", file.file.name)
+        assertEquals("text/plain", file.mimeType)
+        assertEquals(uri, file.uri(context))
+        val copy = received("copy.txt", "")
+        assertTrue(context.saveAttachment(file.source, FileProvider.getUriForFile(context, fileProviderAuthority(context), copy)))
+        assertEquals("the plan", copy.readText())
+
+        assertTrue(published.delete())
+        assertTrue(runCatching { receivedAttachment(context, uri.toString()) }.isFailure)
     }
 
     @Test

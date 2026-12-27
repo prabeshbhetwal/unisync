@@ -186,7 +186,7 @@ internal class ShareCaptureModel(
                 else -> null
             }
             val pending = if (problem == null) {
-                PendingShare(payload.attachments, payload.caption) { save(context, payload) }
+                PendingShare(payload.attachments, payload.caption, payload.text.map { it.text }) { save(context, payload) }
             } else {
                 null
             }

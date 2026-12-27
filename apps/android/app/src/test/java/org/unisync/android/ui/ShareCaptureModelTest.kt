@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -23,10 +24,15 @@ import org.robolectric.annotation.Config
 import org.unisync.android.clipboard.CaptureOutcome
 import org.unisync.android.clipboard.CapturePayload
 import org.unisync.android.clipboard.CaptureResult
+import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.ShareCaptureDetails
 import org.unisync.android.clipboard.notEnoughSpace
+import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.testClip
+import org.unisync.android.ui.state.stage
+import org.unisync.android.ui.state.storedForCircle
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -80,6 +86,23 @@ class ShareCaptureModelTest {
         assertTrue(save().isSuccess)
         assertEquals("a second destination reuses the stored clip", 1, captured.size)
         assertNotNull(model.saved.value)
+    }
+
+    @Test
+    fun textForSomeDevicesIsStagedAsAFileAndNeverStored() {
+        open(text)
+        val pending = checkNotNull(model.outcome.value?.pending)
+        val peers = listOf("self", "laptop", "tablet").map {
+            PeerInfo(it, it, "linux", isSelf = it == "self", connected = true, transportTier = null)
+        }
+        assertFalse(pending.storedForCircle(peers.filter { it.deviceId == "laptop" }, peers))
+        assertTrue(pending.storedForCircle(peers.filterNot { it.isSelf }, peers))
+
+        val stage = pending.stage(context)
+        assertEquals(listOf("hello"), stage.stagedPaths.map { File(it).readText() })
+        assertTrue(captured.isEmpty())
+        SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
+        assertFalse(stage.stageDir.exists())
     }
 
     @Test

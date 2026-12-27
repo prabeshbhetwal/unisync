@@ -11,6 +11,10 @@ internal fun clipsLocked(context: Context): Boolean {
     return keyguard.isDeviceLocked || keyguard.isKeyguardLocked
 }
 
+/** Checked right before a clip goes into a field, which may have changed since the clip was shown or tapped. */
+internal fun canInsertClip(context: Context, shownFor: EditorInfo?, now: EditorInfo?): Boolean =
+    now != null && shownFor === now && !now.isPasswordField() && !clipsLocked(context)
+
 internal fun EditorInfo.isPasswordField(): Boolean {
     val variation = inputType and InputType.TYPE_MASK_VARIATION
     return when (inputType and InputType.TYPE_MASK_CLASS) {

@@ -75,6 +75,9 @@ fun defaultDeviceName(
     return "$prettyManufacturer $cleanModel"
 }
 
+/** A relay address and the token that belongs to it. */
+class SavedRelay(val url: String, val token: String)
+
 /**
  * Plain `SharedPreferences("UniSyncPrefs")` access. Safe to call from non-Compose code
  * (e.g. [org.unisync.android.ime.UniSyncImeService] and [org.unisync.android.service.UniSyncForegroundService]).
@@ -164,10 +167,6 @@ object UniSyncPrefs {
     fun relayUrl(context: Context): String =
         prefs(context).getString(KEY_RELAY_URL, "").orEmpty().trim()
 
-    fun setRelayUrl(context: Context, url: String) {
-        prefs(context).edit().putString(KEY_RELAY_URL, url.trim()).apply()
-    }
-
     fun tileAdded(context: Context): Boolean = prefs(context).getBoolean(KEY_TILE_REQUESTED, false)
 
     /** Set by the tile service, which is told when the tile is added or removed. */
@@ -182,25 +181,29 @@ object UniSyncPrefs {
         prefs(context).edit().putBoolean(KEY_RELAY_ACTIVE, active).apply()
     }
 
-    /** Encrypts and persists the relay access token via [AndroidKeystoreVault]. Never stores plaintext. */
-    fun setRelayToken(context: Context, token: String): Boolean {
-        val trimmed = token.trim()
-        if (trimmed.isEmpty()) {
-            prefs(context).edit().remove(KEY_RELAY_TOKEN_ENC).apply()
-            return true
+    /**
+     * Saves the relay address and its access token in one write, so neither is ever stored with the
+     * other's old value. A null [token] keeps the saved one. The token is encrypted via
+     * [AndroidKeystoreVault] and never stored as plain text.
+     */
+    fun setRelay(context: Context, url: String, token: String?): Boolean = runCatching {
+        val edit = prefs(context).edit().putString(KEY_RELAY_URL, url.trim())
+        val trimmed = token?.trim()
+        if (trimmed != null) {
+            if (trimmed.isEmpty()) edit.remove(KEY_RELAY_TOKEN_ENC)
+            else edit.putString(KEY_RELAY_TOKEN_ENC, AndroidKeystoreVault.encryptString(trimmed))
         }
-        return runCatching {
-            val encrypted = AndroidKeystoreVault.encryptString(trimmed)
-            prefs(context).edit().putString(KEY_RELAY_TOKEN_ENC, encrypted).apply()
-            true
-        }.getOrDefault(false)
-    }
+        edit.commit()
+    }.getOrDefault(false)
 
-    /** Decrypts the stored relay access token via [AndroidKeystoreVault], or returns empty string. */
-    fun relayToken(context: Context): String {
-        val encoded = prefs(context).getString(KEY_RELAY_TOKEN_ENC, null) ?: return ""
-        if (encoded.isBlank()) return ""
-        return runCatching { AndroidKeystoreVault.decryptString(encoded) }.getOrDefault("")
+    /** The saved relay address with the token entered for it, read together. The token is empty when unreadable. */
+    fun relay(context: Context): SavedRelay {
+        val saved = prefs(context).all
+        val encoded = (saved[KEY_RELAY_TOKEN_ENC] as? String).orEmpty()
+        return SavedRelay(
+            url = (saved[KEY_RELAY_URL] as? String).orEmpty().trim(),
+            token = if (encoded.isBlank()) "" else runCatching { AndroidKeystoreVault.decryptString(encoded) }.getOrDefault("")
+        )
     }
 
     fun hasRelayToken(context: Context): Boolean =
@@ -424,9 +427,11 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, value)
     }
 
-    fun updateRelayUrl(value: String) {
-        relayUrl = value
-        UniSyncPrefs.setRelayUrl(appContext, value)
+    fun updateRelay(url: String, token: String?): Boolean {
+        val ok = UniSyncPrefs.setRelay(appContext, url, token)
+        relayUrl = UniSyncPrefs.relayUrl(appContext)
+        hasRelayToken = UniSyncPrefs.hasRelayToken(appContext)
+        return ok
     }
 
     fun updateRelayActive(active: Boolean) {
@@ -434,13 +439,7 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.setRelayActive(appContext, relayActive)
     }
 
-    fun updateRelayToken(token: String): Boolean {
-        val ok = UniSyncPrefs.setRelayToken(appContext, token)
-        hasRelayToken = UniSyncPrefs.hasRelayToken(appContext)
-        return ok
-    }
-
-    fun readRelayToken(): String = UniSyncPrefs.relayToken(appContext)
+    internal fun readRelay(): SavedRelay = UniSyncPrefs.relay(appContext)
 
     fun updateAutoAcceptTransfers(enabled: Boolean) {
         autoAcceptTransfers = enabled

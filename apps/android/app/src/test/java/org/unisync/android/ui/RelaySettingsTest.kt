@@ -14,11 +14,17 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.unisync.android.InMemoryAesKeyProvider
 import org.unisync.android.security.AndroidKeystoreVault
+import org.unisync.android.security.VaultKeyProvider
+import org.unisync.android.ui.state.applySavedRelay
 import org.unisync.android.ui.state.clearRelay
 import org.unisync.android.ui.state.sameRelayServer
 import org.unisync.android.ui.state.saveRelay
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncPrefsState
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.crypto.SecretKey
+import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -49,6 +55,47 @@ class RelaySettingsTest {
         assertTrue(saveRelay(prefs, "wss://other.example/sync", "", engine).ok)
         assertEquals("wss://other.example/sync" to "", sent.last())
         assertFalse(prefs.hasRelayToken)
+    }
+
+    @Test
+    fun startingSyncDuringASaveNeverMixesTwoServers() {
+        val prefs = UniSyncPrefsState(context)
+        assertTrue(saveRelay(prefs, "wss://old.example", "old-token", engine).ok)
+        val saving = CountDownLatch(1)
+        val starting = CountDownLatch(1)
+        val save = thread {
+            saveRelay(prefs, "wss://new.example", "new-token") { url, token ->
+                saving.countDown()
+                starting.await(5, TimeUnit.SECONDS)
+                Thread.sleep(100)
+                engine(url, token)
+            }
+        }
+        assertTrue(saving.await(5, TimeUnit.SECONDS))
+        val start = thread {
+            starting.countDown()
+            applySavedRelay(context, engine)
+        }
+        save.join(10_000)
+        start.join(10_000)
+        assertEquals(
+            listOf("wss://old.example" to "old-token", "wss://new.example" to "new-token", "wss://new.example" to "new-token"),
+            sent.toList()
+        )
+    }
+
+    @Test
+    fun aTokenThatCannotBeEncryptedChangesNothing() {
+        val prefs = UniSyncPrefsState(context)
+        assertTrue(saveRelay(prefs, "wss://old.example", "old-token", engine).ok)
+        AndroidKeystoreVault.setKeyProviderForTesting(object : VaultKeyProvider {
+            override fun getOrCreateKey(alias: String): SecretKey = error("keystore unavailable")
+            override fun hasKey(alias: String) = false
+            override fun deleteKey(alias: String) = Unit
+        })
+        assertFalse(saveRelay(prefs, "wss://new.example", "new-token", engine).ok)
+        assertEquals("wss://old.example", prefs.relayUrl)
+        assertEquals(1, sent.size)
     }
 
     @Test

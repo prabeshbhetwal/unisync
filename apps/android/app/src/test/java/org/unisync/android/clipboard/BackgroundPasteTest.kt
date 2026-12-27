@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -98,19 +99,42 @@ class BackgroundPasteTest {
         assertEquals(0, alerts.size())
     }
 
+    @Test
+    fun aRefusedWriteIsAnnouncedAndStaysQueued() {
+        val refusing = object : ContextWrapper(context) {
+            override fun getSystemService(name: String): Any? =
+                if (name == CLIPBOARD_SERVICE) null else super.getSystemService(name)
+        }
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("From the computer", now - 1_000), now, true, null)!!
+        assertFalse(process(queue, entry, from = refusing))
+        assertNotNull(queue.pending.value)
+        assertEquals(1, alerts.size())
+
+        assertTrue(process(queue, entry))
+        assertEquals("From the computer", clipText)
+        assertNull(queue.pending.value)
+        assertEquals(0, alerts.size())
+    }
+
     private fun arrive(text: String, copiedMs: Long, appInFocus: Boolean = false): Boolean {
         val queue = IncomingPasteQueue()
         return process(queue, queue.onRemotePaste(testClip(text, copiedMs), now, true, null)!!, appInFocus)
     }
 
-    private fun process(queue: IncomingPasteQueue, entry: PendingRemotePaste, appInFocus: Boolean = false) = runBlocking {
+    private fun process(
+        queue: IncomingPasteQueue,
+        entry: PendingRemotePaste,
+        appInFocus: Boolean = false,
+        from: Context = context
+    ) = runBlocking {
         queue.processPending(
             entry = entry,
             currentAccessVersion = 1L,
             automaticSyncEnabled = { true },
             allowsTextPaste = { true },
             canInspectClipboard = { false },
-            applyWithoutReading = { context.settleIncomingInBackground(it, it.item, appInFocus) },
+            applyWithoutReading = { from.settleIncomingInBackground(it, it.item, appInFocus) },
             apply = { _, _, _ -> error("The clipboard can't be read in the background") }
         )
     }

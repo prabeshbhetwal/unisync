@@ -135,8 +135,7 @@ class HardeningAndPrefsTest {
         assertFalse(state.relayActive)
         assertFalse(state.hasRelayToken)
 
-        state.updateRelayUrl("https://relay.example.dev")
-        assertTrue(state.updateRelayToken("s3cr3t-token-value"))
+        assertTrue(state.updateRelay("https://relay.example.dev", "s3cr3t-token-value"))
         state.updateRelayActive(true)
         state.updateAutoAcceptTransfers(false)
 
@@ -149,18 +148,18 @@ class HardeningAndPrefsTest {
         assertEquals("https://relay.example.dev", reloaded.relayUrl)
         assertTrue(reloaded.relayActive)
         assertTrue(reloaded.hasRelayToken)
-        assertEquals("s3cr3t-token-value", reloaded.readRelayToken())
+        assertEquals("s3cr3t-token-value", reloaded.readRelay().token)
         assertFalse(reloaded.autoAcceptTransfers)
 
         // Clearing URL clears active flag.
-        reloaded.updateRelayUrl("")
+        assertTrue(reloaded.updateRelay("", null))
         reloaded.updateRelayActive(true)
         assertFalse(reloaded.relayActive)
 
         // Clearing token removes encrypted value.
-        assertTrue(reloaded.updateRelayToken(""))
+        assertTrue(reloaded.updateRelay("", ""))
         assertFalse(reloaded.hasRelayToken)
-        assertEquals("", reloaded.readRelayToken())
+        assertEquals("", reloaded.readRelay().token)
 
         // Manufacturer prefix deduplication
         assertEquals("Google Pixel 9", defaultDeviceName("Google", "Google Pixel 9"))
