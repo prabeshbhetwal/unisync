@@ -2978,6 +2978,9 @@ impl UniSyncEngine {
         if existing.is_deleted {
             return Ok(None);
         }
+        if let Some(latest_visible) = self.storage.max_visible_updated_hlc()? {
+            self.clock.observe(latest_visible);
+        }
         let promoted_hlc = self.item_mutation_timestamp(item_id)?;
         let scope = self.storage.item_replication_scope(item_id)?;
         let (peers, browser_relay_key) = match (scope, self.storage.outbound_space(item_id)?) {
