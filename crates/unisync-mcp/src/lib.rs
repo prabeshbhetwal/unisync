@@ -465,7 +465,6 @@ impl McpHandler {
 
     async fn tool_add_to_clipboard_async(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
         let (text, tags, sync_to_circle) = parse_add_args(args)?;
-        let size = text.len() as u64;
 
         match &self.backend {
             McpBackend::Embedded { engine } => {
