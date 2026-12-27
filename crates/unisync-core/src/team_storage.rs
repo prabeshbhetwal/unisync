@@ -2974,14 +2974,6 @@ impl Storage {
         })
     }
 
-    /// Received files are no longer kept in a readable folder.
-    pub(crate) fn forget_team_file_dirs(&self) -> Result<(), StorageError> {
-        self.with_conn(|conn| {
-            conn.execute("UPDATE team_inbox_items SET saved_file_dir = NULL WHERE saved_file_dir IS NOT NULL", [])?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn save_team_farewell(
         &self,
         team: TeamCircleId,

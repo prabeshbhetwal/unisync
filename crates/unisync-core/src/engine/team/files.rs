@@ -1,8 +1,9 @@
 //! Files received from teammates: size limits, sealed storage and cleanup.
 //!
-//! A received file exists only as a sealed blob in `<data_dir>/team-blobs`. It
-//! is written in readable form when somebody asks for a copy, and removed as
-//! soon as no visible Team Inbox item needs it.
+//! A received file is kept as a sealed blob in `<data_dir>/team-blobs`. It is
+//! written in readable form when somebody asks for a copy, and removed as soon
+//! as no visible Team Inbox item needs it. Readable copies that an earlier
+//! release made in `<data_dir>/team-inbox` stay where they are.
 use super::*;
 
 /// Limits apply to what actually arrives, not to what the sender declares.
@@ -159,69 +160,30 @@ fn read_stored(
     Ok(())
 }
 
-pub(super) enum CheckedDelivery {
-    /// The indices of the items that look sensitive.
-    Complete(Box<IncomingDispatchCollector>, HashSet<u32>),
-    Refused(&'static str),
-    /// The engine is closing. The sender delivers this again later.
-    Stopped,
-}
-
-/// Text beyond this size is not searched. The recipient is asked instead.
-const MAX_SCREENED_TEXT_BYTES: u64 = 32 * 1024 * 1024;
-
-/// Whether anything in a received clip suggests sensitive content, including
-/// formatting and text that is stored as a file.
-pub(super) fn received_content_looks_sensitive(
-    payload: &TeamItemPayload,
-    store: &BlobStore,
-) -> Result<bool, EngineError> {
-    if crate::team_shield::payload_looks_sensitive(payload) {
-        return Ok(true);
-    }
-    for rep in payload.representations.iter().filter(|r| is_text(r.rep_type)) {
-        let mut found = false;
-        if let Some(blob) = &rep.blob_ref {
-            if blob.total_size_bytes > MAX_SCREENED_TEXT_BYTES {
-                return Ok(true);
-            }
-            // Keep the end of each part, so that a secret across two parts is seen.
-            let mut carried = Vec::new();
-            read_stored(store, blob, |bytes| {
-                carried.extend_from_slice(bytes);
-                found = crate::team_shield::text_looks_sensitive(&carried);
-                let keep = carried.len().saturating_sub(crate::team_shield::SCREEN_OVERLAP_BYTES);
-                carried.drain(..keep);
-                !found
-            })?;
-        } else if let Some(bytes) = &rep.inline_data {
-            found = crate::team_shield::text_looks_sensitive(bytes);
-        }
-        if found {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Space set aside for a file that is arriving. Several transfers must not
 /// count on the same free space.
-pub(super) struct ReservedSpace(Arc<AtomicU64>, u64);
+pub(super) struct ReservedSpace(Arc<Mutex<u64>>, u64);
 
 impl Drop for ReservedSpace {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Ordering::AcqRel);
+        *self.0.lock().expect("reserved space lock") -= self.1;
     }
 }
 
 pub(super) fn reserve_space(
-    free: Option<u64>,
-    reserved: &Arc<AtomicU64>,
+    free: impl FnOnce() -> Option<u64>,
+    reserved: &Arc<Mutex<u64>>,
     bytes: u64,
 ) -> Option<ReservedSpace> {
-    let total = reserved.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
-    let space = ReservedSpace(reserved.clone(), bytes);
-    free.is_none_or(|free| free >= total.saturating_add(FREE_SPACE_RESERVE)).then_some(space)
+    let mut total = reserved.lock().expect("reserved space lock");
+    let wanted = total.checked_add(bytes)?;
+    // Measured under the lock. A transfer that ends has then either written its
+    // file already or still counts as reserved.
+    if free().is_some_and(|free| free < wanted.saturating_add(FREE_SPACE_RESERVE)) {
+        return None;
+    }
+    *total = wanted;
+    Some(ReservedSpace(reserved.clone(), bytes))
 }
 
 pub(super) fn has_room_for(dir: &Path, bytes: u64) -> bool {
@@ -261,18 +223,8 @@ pub(super) fn free_space(dir: &Path) -> Option<u64> {
     Some((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
 }
 
-/// Earlier releases kept readable copies next to the sealed ones. Remove them,
-/// and any partial file from an interrupted transfer, before the engine starts.
-pub(super) fn clean_up_after_restart(storage: &Storage, data_dir: &Path) {
-    let readable = data_dir.join("team-inbox");
-    if readable.exists() {
-        if let Err(err) = std::fs::remove_dir_all(&readable) {
-            warn!("Could not remove readable Team files: {err}");
-        }
-    }
-    if let Err(err) = storage.forget_team_file_dirs() {
-        warn!("Could not update Team Inbox items: {err}");
-    }
+/// Removes partial files of interrupted transfers before the engine starts.
+pub(super) fn remove_partial_files(data_dir: &Path) {
     for path in blob_files(&data_dir.join("team-blobs")) {
         if path.extension().is_none_or(|ext| ext != "enc") {
             let _ = std::fs::remove_file(path);
@@ -291,28 +243,30 @@ impl UniSyncEngine {
         self.team_runtime.files_changed.store(true, Ordering::Release);
     }
 
-    /// Verifies and screens a complete delivery before it is published.
-    pub(super) async fn check_incoming_content(&self, col: IncomingDispatchCollector) -> CheckedDelivery {
+    /// Checks texts that arrived as files before a delivery is published. The
+    /// error is the reason to refuse it, or `None` when the engine is closing.
+    pub(super) async fn check_stored_texts(
+        &self,
+        payloads: &HashMap<u32, TeamItemPayload>,
+    ) -> Result<(), Option<&'static str>> {
         let store = self.team_runtime.team_blob_store.clone();
-        let check = move || -> Result<CheckedDelivery, EngineError> {
-            let mut sensitive = HashSet::new();
-            for (index, payload) in &col.payloads {
+        let texts: Vec<_> = payloads.values().filter(|p| has_stored_text(p)).cloned().collect();
+        let check = move || -> Result<bool, EngineError> {
+            for payload in &texts {
                 if !stored_content_matches(payload, &store)? {
-                    return Ok(CheckedDelivery::Refused("Team content does not match its receipt"));
-                }
-                if received_content_looks_sensitive(payload, &store)? {
-                    sensitive.insert(*index);
+                    return Ok(false);
                 }
             }
-            Ok(CheckedDelivery::Complete(Box::new(col), sensitive))
+            Ok(true)
         };
         match tokio::task::spawn_blocking(check).await {
-            Ok(Ok(checked)) => checked,
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(Some("Team content does not match its receipt")),
             Ok(Err(err)) => {
                 warn!("Could not check received Team items: {err}");
-                CheckedDelivery::Refused("Could not read Team items")
+                Err(Some("Could not read Team items"))
             }
-            Err(_) => CheckedDelivery::Stopped,
+            Err(_) => Err(None),
         }
     }
 
@@ -333,41 +287,6 @@ impl UniSyncEngine {
             error: Some(reason.into()),
         };
         let _ = self.send_team_message_to_peer(row.sender_device_id, row.team_circle_id, &nack).await;
-    }
-
-    /// Asks the user about a delivery that was accepted automatically. The
-    /// sender gets no receipt until the user decides.
-    pub(super) fn hold_for_review(
-        &self,
-        dispatch_id: DispatchId,
-        mut col: IncomingDispatchCollector,
-        sensitive: &HashSet<u32>,
-    ) {
-        let monogram = self.team_circles.read().expect("team_circles lock")
-            .get(&col.team_circle_id).map(|mgr| mgr.policy().monogram.clone()).unwrap_or_default();
-        // A cancellation takes this lock too, so it either stops this or
-        // removes the question again.
-        let mut pending = self.team_runtime.pending_incoming_offers.lock().expect("pending offers lock");
-        let row = match self.load_team_dispatch(dispatch_id) {
-            Ok(Some(row)) if row.status == TeamDispatchStatus::Streaming => row,
-            _ => {
-                self.request_team_file_cleanup();
-                return;
-            }
-        };
-        let mut items: Vec<_> = col.summaries.values().cloned().collect();
-        items.sort_by_key(|i| i.item_index);
-        for item in &mut items {
-            item.marked_sensitive |= sensitive.contains(&item.item_index);
-        }
-        let snapshot = build_arrival_offer_snapshot(&row, col.team_name.clone(), monogram, &items);
-        col.finalized = false;
-        col.held_for_review = true;
-        self.team_runtime.incoming_collectors.lock().expect("incoming collectors lock")
-            .insert(dispatch_id, col);
-        pending.insert(dispatch_id, PendingIncomingTeamOffer { snapshot: snapshot.clone(), items });
-        drop(pending);
-        let _ = self.events.send(EngineEvent::TeamOfferArrived(snapshot));
     }
 
     /// Lets go of deliveries that ended without arriving completely, together
@@ -433,8 +352,10 @@ impl UniSyncEngine {
         for (_, (hash, size, name)) in expected_blobs_for_payload(0, &item.payload) {
             let Some(name) = name else { continue };
             validate_relative_path(&name).map_err(EngineError::State)?;
-            let path = unused_path(join_relative_path(dest, &name));
-            saved.push(self.team_runtime.team_blob_store.materialize_sized(&hash, size, &path)?);
+            let path = join_relative_path(dest, &name);
+            let staged = path.with_file_name(format!(".{}.unisync_part", Uuid::new_v4()));
+            let staged = self.team_runtime.team_blob_store.materialize_sized(&hash, size, &staged)?;
+            saved.push(publish_as_new(tempfile::TempPath::try_from_path(staged)?, &path)?);
         }
         Ok(saved)
     }
@@ -460,14 +381,25 @@ impl UniSyncEngine {
     }
 }
 
-fn unused_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+/// Moves a finished file to `path`, or to the next free name beside it. Another
+/// program can take a name at any time, so the move itself must not replace.
+pub(super) fn publish_as_new(mut staged: tempfile::TempPath, path: &Path) -> std::io::Result<PathBuf> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..)
-        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .expect("an unused name")
+    let mut number = 1u32;
+    loop {
+        let candidate = match number {
+            1 => path.to_path_buf(),
+            n => path.with_file_name(format!("{stem} ({n}){ext}")),
+        };
+        number += 1;
+        if candidate.symlink_metadata().is_ok() {
+            continue;
+        }
+        match staged.persist_noclobber(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => staged = err.path,
+            Err(err) => return Err(err.error),
+        }
+    }
 }

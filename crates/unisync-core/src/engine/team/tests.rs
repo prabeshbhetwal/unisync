@@ -153,13 +153,41 @@ fn a_stored_part_does_not_hide_a_changed_text() {
 #[test]
 fn transfers_do_not_count_on_the_same_free_space() {
     const GB: u64 = 1024 * 1024 * 1024;
-    let reserved = Arc::new(AtomicU64::new(0));
-    let first = reserve_space(Some(4 * GB), &reserved, 2 * GB).unwrap();
-    assert!(reserve_space(Some(4 * GB), &reserved, 2 * GB).is_none());
+    let reserved = Arc::default();
+    let first = reserve_space(|| Some(4 * GB), &reserved, 2 * GB).unwrap();
+    // The space is measured while no other transfer can reserve or finish.
+    let measured = || {
+        assert!(reserved.try_lock().is_err());
+        Some(4 * GB)
+    };
+    assert!(reserve_space(measured, &reserved, 2 * GB).is_none());
     drop(first);
-    assert_eq!(reserved.load(Ordering::Acquire), 0);
-    let _next = reserve_space(Some(4 * GB), &reserved, 2 * GB).unwrap();
-    assert!(reserve_space(None, &reserved, 2 * GB).is_some());
+    assert_eq!(*reserved.lock().unwrap(), 0);
+    let _next = reserve_space(|| Some(4 * GB), &reserved, 2 * GB).unwrap();
+    assert!(reserve_space(|| None, &reserved, 2 * GB).is_some());
+}
+
+#[test]
+fn saving_never_replaces_a_file() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("report.txt");
+    std::fs::write(&target, "mine").unwrap();
+    // Several copies want the same name at the same time.
+    let saved: Vec<PathBuf> = std::thread::scope(|scope| {
+        let copies: Vec<_> = (0..8).map(|n| {
+            let (part, target) = (dir.path().join(format!("part{n}")), &target);
+            scope.spawn(move || {
+                std::fs::write(&part, n.to_string()).unwrap();
+                publish_as_new(tempfile::TempPath::try_from_path(part).unwrap(), target).unwrap()
+            })
+        }).collect();
+        copies.into_iter().map(|copy| copy.join().unwrap()).collect()
+    });
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+    for (n, path) in saved.iter().enumerate() {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), n.to_string());
+    }
+    assert_eq!(files_below(dir.path()), 9);
 }
 
 #[test]
@@ -287,12 +315,19 @@ async fn received_files_are_sealed_and_removed_with_their_item() {
     guest.clean_up_team_files();
     until("the unused file is removed", || sealed().is_empty()).await;
 
-    // Readable copies made by an earlier release go away at the next start.
+    // Readable copies made by an earlier release stay available after an upgrade.
     let old = data.join("team-inbox").join("copy");
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("figures.txt"), content).unwrap();
-    clean_up_after_restart(&guest.storage, &data);
-    assert!(!data.join("team-inbox").exists());
+    guest.storage.with_conn(|conn| {
+        conn.execute("UPDATE team_inbox_items SET saved_file_dir = 'copy'", [])?;
+        Ok(())
+    }).unwrap();
+    guest.shutdown();
+    drop(guest);
+    let guest = start(dir.path(), "Guest").await;
+    assert_eq!(std::fs::read(old.join("figures.txt")).unwrap(), content);
+    assert_eq!(guest.load_team_inbox_item(item).unwrap().unwrap().saved_file_dir.as_deref(), Some("copy"));
     guest.shutdown();
     host.shutdown();
 }
@@ -400,68 +435,53 @@ async fn a_cancelled_offer_disappears_from_a_device_that_was_offline() {
     }
 }
 
-/// The sender screens the beginning of a long text. The recipient has all of it.
-async fn copy_long_text_with_a_late_secret(host: &Arc<UniSyncEngine>) -> PasteRecord {
-    copy_text(host, &format!("{}AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n", "meeting notes\n".repeat(10_000))).await
-}
-
 #[tokio::test]
-async fn an_automatic_delivery_waits_when_its_content_looks_sensitive() {
+async fn a_key_is_taken_from_current_members_only() {
     let dir = tempdir().unwrap();
     let (host, guest, tid, _) = team_of_two(dir.path()).await;
-    guest.set_team_sender_auto_accept(tid, host.user_identity().user_id, true).unwrap();
-    let plain = copy_text(&host, "Lunch at noon").await;
-    host.dispatch_team_batch(plan_for(tid, &guest, &[plain.id], &[])).await.unwrap();
-    until("the ordinary clip arrives", || guest.list_team_inbox(Some(tid)).unwrap().len() == 1).await;
-    assert!(guest.list_pending_team_offers().is_empty());
-
-    let clip = copy_long_text_with_a_late_secret(&host).await;
-    let status = |id| host.storage.get_team_dispatch(id).unwrap().unwrap().status;
-    let send = async || {
-        let sent = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
-        until("the recipient is asked", || !guest.list_pending_team_offers().is_empty()).await;
-        let offer = guest.list_pending_team_offers().remove(0);
-        assert!(offer.has_sensitive_items);
-        assert_eq!(guest.list_team_inbox(Some(tid)).unwrap().len(), 1);
-        assert_ne!(status(offer.dispatch_id), TeamDispatchStatus::AcceptedVerified);
-        assert_eq!(offer.dispatch_id, sent.device_receipts[0].dispatch_id);
-        offer.dispatch_id
-    };
-    let declined = send().await;
-    guest.respond_team_offer(declined, TeamOfferAction::Decline, None, false).await.unwrap();
-    until("the sender learns about it", || status(declined) == TeamDispatchStatus::Cancelled).await;
-    assert!(guest.list_pending_team_offers().is_empty());
-    assert_eq!(guest.list_team_inbox(Some(tid)).unwrap().len(), 1);
-
-    let accepted = send().await;
-    guest.respond_team_offer(accepted, TeamOfferAction::AcceptAll, None, false).await.unwrap();
-    until("the receipt arrives", || status(accepted) == TeamDispatchStatus::AcceptedVerified).await;
-    let inbox = guest.list_team_inbox(Some(tid)).unwrap();
-    assert_eq!(inbox.len(), 2);
-    assert!(inbox.iter().flat_map(|b| &b.items).any(|i| i.row.marked_sensitive));
-    guest.shutdown();
     host.shutdown();
+    let mut team = host.team_circles.read().unwrap().get(&tid).unwrap().clone();
+    let (epoch, grant) = team.rotate_key(&host.identity, "test", now_unix_ms()).unwrap();
+    let has_key = || guest.team_circles.read().unwrap().get(&tid).unwrap().is_key_current();
+    assert!(has_key());
+    let stranger = DeviceId([9; 16]);
+    guest.apply_remote_team_epochs(tid, false, vec![epoch], Some(grant.clone()), stranger).await;
+    assert!(!has_key());
+    guest.apply_remote_team_epochs(tid, false, Vec::new(), Some(grant), host.device_id()).await;
+    assert!(has_key());
+    guest.shutdown();
 }
 
 #[tokio::test]
 async fn an_expired_delivery_lets_go_of_its_files() {
     let dir = tempdir().unwrap();
     let (host, guest, tid, _) = team_of_two(dir.path()).await;
-    guest.set_team_sender_auto_accept(tid, host.user_identity().user_id, true).unwrap();
-    let clip = copy_long_text_with_a_late_secret(&host).await;
+    let clip = copy_text(&host, "Agenda").await;
     let id = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap()
         .device_receipts[0].dispatch_id;
-    until("the recipient is asked", || !guest.list_pending_team_offers().is_empty()).await;
+    until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
+    // One file of the delivery has arrived so far.
+    let content = b"the first of several files";
+    let hash = guest.team_runtime.team_blob_store.put_bytes(content).unwrap();
+    let mut col = IncomingDispatchCollector::from_decision(
+        &guest.team_runtime.pending_incoming_offers.lock().unwrap()[&id],
+        &TeamConsentDecision::AcceptAll,
+    ).unwrap();
+    col.expected_blobs.insert((0, 0), (hash, content.len() as u64, None));
+    guest.team_runtime.incoming_collectors.lock().unwrap().insert(id, col);
+
     let kept = || guest.team_runtime.incoming_collectors.lock().unwrap().contains_key(&id);
+    let files = || files_below(&guest.team_runtime.data_dir.join("team-blobs"));
     guest.release_finished_incoming(u64::MAX);
+    guest.request_team_file_cleanup();
+    guest.clean_up_team_files();
     assert!(kept());
+    assert_eq!(files(), 1);
     guest.transition_team_dispatch(id, TeamDispatchStatus::Expired, None).unwrap();
     guest.release_finished_incoming(u64::MAX);
     assert!(!kept());
-    let files = || files_below(&guest.team_runtime.data_dir.join("team-blobs"));
-    assert_eq!(files(), 1);
     guest.clean_up_team_files();
-    assert_eq!(files(), 0);
+    until("the file is removed", || files() == 0).await;
     guest.shutdown();
     host.shutdown();
 }
