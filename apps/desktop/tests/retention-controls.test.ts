@@ -23,7 +23,7 @@ test("the retention form groups both fields with Save and keeps Clear Unpinned s
   expect(matches('form input[type="number"][min="128"][max="102400"][value="4096"]')).toBe(1);
   expect(matches('form button.btn[type="submit"]:not(.sm)')).toBe(1);
   expect(matches('> .setting-row button.btn.rose[type="button"]:not(.sm)')).toBe(1);
-  expect(html).toContain("60-second undo");
+  expect(html).toContain("undo this for 60 seconds");
 });
 
 test("retention buttons use the same height as settings inputs", async () => {

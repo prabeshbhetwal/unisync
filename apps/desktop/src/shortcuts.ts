@@ -18,6 +18,12 @@ const MODIFIER_NAMES: Record<string, string> = {
   super: "super", meta: "super", cmd: "super", command: "super", win: "super",
 };
 
+const KEY_LABELS: Record<string, string> = {
+  plus: "+", backquote: "`", minus: "-", equal: "=", bracketleft: "[", bracketright: "]", backslash: "\\", semicolon: ";",
+  quote: "'", comma: ",", period: ".", slash: "/", arrowup: "↑", arrowdown: "↓", arrowleft: "←", arrowright: "→",
+  pageup: "Page Up", pagedown: "Page Down",
+};
+
 /** Writes a stored binding such as `Ctrl+Shift+V` the way the current system shows shortcuts. */
 export function formatShortcut(binding: string | null | undefined, os: DesktopOs = detectOs()): string {
   if (!binding?.trim()) return "";
@@ -30,7 +36,7 @@ export function formatShortcut(binding: string | null | undefined, os: DesktopOs
     if (name) {
       modifiers.push({ rank: MODIFIERS[name].rank, label: MODIFIERS[name][os] });
     } else if (part) {
-      key = lower === "plus" ? "+" : part.replace(/^(Key|Digit)(?=.$)/, "");
+      key = KEY_LABELS[lower] ?? part.replace(/^(Key|Digit)(?=.$)/, "");
       if (key.length === 1) key = key.toUpperCase();
     }
   }
@@ -60,4 +66,44 @@ export function isTextField(target: EventTarget | null): boolean {
 export function isFocusedControl(target: EventTarget | null): boolean {
   return target instanceof HTMLElement &&
     Boolean(target.closest('button, a[href], summary, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"], [role="switch"]'));
+}
+
+/** Everyday shortcuts that a system-wide binding would take away from every other app. */
+const EVERYDAY_KEYS = "ACFNOPQRSTVWXYZ";
+const MODIFIER_KEYS = ["Control", "Shift", "Alt", "Meta", "AltGraph", "OS"];
+
+export type RecordedShortcut = { binding: string } | { problem: string } | null;
+
+/**
+ * Turns a key press into a system-wide binding, or says why it can't be one.
+ * Returns null while only modifiers are held.
+ */
+export function recordShortcut(
+  event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">,
+  os: DesktopOs = detectOs(),
+): RecordedShortcut {
+  if (MODIFIER_KEYS.includes(event.key)) return null;
+  // The physical key: Option turns "S" into "ß" on macOS, and Shift turns "1" into "!".
+  const key = (event.code || event.key.toUpperCase()).replace(/^(Key|Digit)(?=.$)/, "");
+  const command = os === "mac" ? "⌘" : os === "windows" ? "Win" : "Super";
+  if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+    return { problem: `Hold ${os === "mac" ? "⌘, ⌥ or ⌃" : `Ctrl, Alt or ${command}`} as well, so typing isn't interrupted.` };
+  }
+  const binding = [
+    event.metaKey && (os === "mac" ? "Command" : "Super"),
+    event.ctrlKey && (os === "mac" ? "Control" : "Ctrl"),
+    event.altKey && "Alt",
+    event.shiftKey && "Shift",
+    key,
+  ].filter(Boolean).join("+");
+  if (!/^([A-Z0-9]|F\d{1,2}|Space|Tab|Enter|Backspace|Delete|Insert|Home|End|Page(Up|Down)|Arrow(Up|Down|Left|Right)|Backquote|Minus|Equal|Bracket(Left|Right)|Backslash|Semicolon|Quote|Comma|Period|Slash|Pause)$/.test(key)) {
+    return { problem: "That key can't be used. Try a letter, a number or a function key." };
+  }
+  const everyday = !event.altKey && !event.shiftKey && EVERYDAY_KEYS.includes(key) && isPrimaryModifier(event, os);
+  const closes = key === "F4" && event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey;
+  const quits = key === "Q" && !event.altKey && !event.shiftKey;
+  if (everyday || closes || quits) {
+    return { problem: `${formatShortcut(binding, os)} is used by other apps. Add another key, such as Shift.` };
+  }
+  return { binding };
 }

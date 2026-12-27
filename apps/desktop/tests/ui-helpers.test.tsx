@@ -39,14 +39,17 @@ describe("shortcuts", () => {
 
 test("a steady stream of events cannot postpone a refresh for ever", async () => {
   let runs = 0;
+  let events = 0;
   const refresh = createCoalescer(() => { runs += 1; }, { waitMs: 40, maxWaitMs: 100 });
-  const stream = setInterval(refresh.schedule, 10);
-  await Bun.sleep(400);
+  const stream = setInterval(() => { events += 1; refresh.schedule(); }, 10);
+  // Events keep arriving until it has run twice, so a call that waits for quiet never gets there.
+  const giveUp = Date.now() + 15_000;
+  while (runs < 2 && Date.now() < giveUp) await Bun.sleep(20);
   clearInterval(stream);
   refresh.cancel();
-  expect(runs).toBeGreaterThanOrEqual(1);
-  expect(runs).toBeLessThan(10);
-});
+  expect(runs).toBeGreaterThanOrEqual(2);
+  expect(events).toBeGreaterThan(runs);
+}, 20_000);
 
 describe("long lists", () => {
   const entries: VirtualEntry[] = Array.from({ length: 5000 }, (_, index) => ({ key: `k${index}`, kind: index % 100 ? "row" : "header" }));

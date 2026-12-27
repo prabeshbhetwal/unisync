@@ -209,10 +209,10 @@ test("OTP settings switches, expiry and suppression removal send the updated con
   const config = { ...DEFAULT_OTP_CONFIG, enabled: true, suppressed_senders: ["sender"], suppressed_apps: ["app"] };
   await mount(<OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />);
   for (const [label, field] of [
-    ["Auto-copy incoming codes to clipboard", "auto_copy_incoming"],
-    ["Auto-clear clipboard on expiry", "auto_clear_clipboard_on_expiry"],
-    ["Burn after paste across Circle", "burn_after_paste"],
-    ["Mask codes by default", "mask_by_default"],
+    ["Auto-copy incoming codes", "auto_copy_incoming"],
+    ["Clear the clipboard when a code expires", "auto_clear_clipboard_on_expiry"],
+    ["Delete codes after pasting", "burn_after_paste"],
+    ["Hide codes until you show them", "mask_by_default"],
   ] as const) {
     const input = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
     const next = !input.checked;
@@ -222,20 +222,20 @@ test("OTP settings switches, expiry and suppression removal send the updated con
   }
   await click("10m");
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: { default_ttl_secs: number } }).config.default_ttl_secs).toBe(600);
-  await click("Unsuppress sender sender"); await click("Unsuppress app app");
+  await click("Stop ignoring sender"); await click("Stop ignoring the app app");
   const saved = (calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof config }).config;
   expect(saved.suppressed_senders).toEqual([]); expect(saved.suppressed_apps).toEqual([]);
-  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Enable smart OTP sync"]')!.click());
-  expect(document.querySelector<HTMLInputElement>('[aria-label="Mask codes by default"]')!.disabled).toBe(true);
+  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Find verification codes"]')!.click());
+  expect(document.querySelector<HTMLInputElement>('[aria-label="Hide codes until you show them"]')!.disabled).toBe(true);
 });
 
 test("OTP rules accept the advertised Rust case-insensitive syntax, reject malformed patterns and support removal", async () => {
   await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }}
     run={async task => { await task(); return true; }} notify={mock()} />);
   await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
-  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!;
   await change(pattern, "["); await click("Add rule");
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("This pattern doesn't work");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
   await change(pattern, "(?i)netcode[:\\s]+(\\d{6})"); await click("Add rule");
   const saved = (calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: { custom_rules: { name: string; pattern: string; enabled: boolean }[] } }).config;
@@ -250,9 +250,9 @@ test("OTP rules accept the advertised Rust case-insensitive syntax, reject malfo
 test("OTP rules retain a draft after validation or save failure", async () => {
   await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true }} run={async task => { await task(); return true; }} notify={mock()} />);
   const name = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
-  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!;
   await change(name, "Bank"); await change(pattern, "["); await click("Add rule");
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("This pattern doesn't work");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
   await change(pattern, "(?im)code[0-9]+");
   rejected = "set_otp_config";
@@ -267,7 +267,7 @@ for (const prefix of ["(?i)", "(?m)", "(?s)", "(?im)", "(?x)"]) {
   test(`OTP rule permits native inline flag ${prefix}`, async () => {
     await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }} run={async task => { await task(); return true; }} notify={mock()} />);
     await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
-    await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, `${prefix}code([0-9]+)`);
+    await change(document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!, `${prefix}code([0-9]+)`);
     await click("Add rule");
     expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(1);
   });
@@ -278,7 +278,7 @@ test("OTP rules enforce the native pattern byte limit", async () => {
   const section = (config: typeof initial) => <OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />;
   await mount(section(initial));
   await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
-  await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, "é".repeat(257));
+  await change(document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!, "é".repeat(257));
   await click("Add rule");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("512 bytes");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
@@ -293,12 +293,12 @@ test("IMAP test and enable send the current connection settings and clear the pa
   await change(document.querySelector<HTMLInputElement>('input[placeholder="you@example.com"]')!, " person@example.com ");
   await change(document.querySelector<HTMLInputElement>('input[type="password"]')!, "test-password");
   const payload = { enabled: true, host: "imap.example.com", port: 993, username: "person@example.com", password: "test-password", clear_password: false, mailbox: "INBOX", poll_interval_secs: 15, use_idle: true, use_tls: true };
-  await click("Test Connection");
+  await click("Test connection");
   expect(calls).toContainEqual({ command: "test_imap_otp", args: { config: payload } });
-  await click("Enable IMAP Bridge");
+  await click("Start watching");
   expect(calls).toContainEqual({ command: "configure_imap_otp", args: { config: payload } });
   expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe("");
-  expect(document.body.textContent).toContain("Save & Restart Bridge");
+  expect(document.body.textContent).toContain("Stop watching");
 });
 
 test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {

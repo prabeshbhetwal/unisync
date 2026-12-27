@@ -526,7 +526,7 @@ describe("Component smoke renders", () => {
         onNotify: () => {},
       }),
     );
-    expect(otpSettingsHtml).toContain("2FA");
+    expect(otpSettingsHtml).toContain("Find verification codes");
 
     const badgeHtml = renderToStaticMarkup(
       React.createElement(OtpCountdownBadge, { expiresAtMs: now + 90_000, initialNow: now }),
@@ -536,6 +536,6 @@ describe("Component smoke renders", () => {
     const transportHtml = renderToStaticMarkup(
       React.createElement(Transport, { peer: makePeer({ transport_tier: "Lan" }), showTier: true }),
     );
-    expect(transportHtml).toContain("Direct LAN");
+    expect(transportHtml).toContain("Your network");
   });
 });

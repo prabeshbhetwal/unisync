@@ -27,6 +27,8 @@ export function createCoalescer(run: () => void, { waitMs, maxWaitMs }: { waitMs
     schedule: () => {
       const now = Date.now();
       if (!deadline) deadline = now + maxWaitMs;
+      // Past the deadline the pending timer must be left to fire, however busy the event loop is.
+      else if (now >= deadline) return;
       clearTimeout(timer);
       timer = setTimeout(flush, Math.max(0, Math.min(waitMs, deadline - now)));
     },

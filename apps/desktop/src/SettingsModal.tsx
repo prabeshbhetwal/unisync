@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
-import { api, getDeviceTint, getDeviceTintSlot } from "./api";
+import { api, getDeviceTintSlot } from "./api";
 import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
 import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./clips";
+import { useDialog } from "./dialog";
+import { describeError } from "./errors";
 import {
   ArrowRightIcon,
   CheckIcon,
@@ -40,8 +42,9 @@ import {
 } from "./icons";
 import { VerificationMotif } from "./motif";
 import { OtpSettingsSection } from "./OtpSettingsSection";
-import { privacyShortcutLabel } from "./PrivacyToggle";
 import { RemotePhoneControlsCard } from "./RemotePhoneControlsCard";
+import { resolveDeviceTintColor } from "./ShelfPopover";
+import { detectOs, formatShortcut, recordShortcut } from "./shortcuts";
 import { UNLIMITED_ATTACHMENT_BYTES } from "./clipboard-policy";
 import type {
   Appearance,
@@ -70,11 +73,29 @@ type Notify = (title: string, detail?: string) => void;
 type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
 
 export const MIB_BYTES = 1024 * 1024;
-const PIN_ROTATION_DEFAULT_SECS = 30;
-const QR_OFFER_DEFAULT_SECS = 180;
 const TRANSPORT_ORDER = ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null] as const;
-const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
-const IS_LINUX = typeof navigator !== "undefined" && /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
+const OS = detectOs();
+const IS_MAC = OS === "mac";
+const IS_LINUX = OS === "linux";
+const THIS_COMPUTER = IS_MAC ? "This Mac" : OS === "windows" ? "This PC" : "This computer";
+const MIN_BACKUP_PASSPHRASE = 12;
+const MATCH_KIND_LABELS: Record<SpaceRoutingMatchKind, string> = {
+  app_id: "App",
+  domain: "Website",
+  browser_profile: "Browser profile",
+  wifi_ssid: "Wi-Fi network",
+  os_focus: "Focus mode",
+  schedule: "Hours",
+};
+const TRANSFER_LABELS: Record<string, string> = {
+  offered: "Waiting for an answer",
+  accepted: "Starting",
+  transferring: "In progress",
+  completed: "Finished",
+  declined: "Declined",
+  cancelled: "Cancelled",
+  failed: "Failed",
+};
 
 export type SettingsTabId =
   | "general"
@@ -202,13 +223,13 @@ export function peerPresenceSummary(peer: PeerDto, now = Date.now()) {
   if (peer.connected) {
     const tier =
       peer.transport_tier === "Lan"
-        ? "Direct LAN"
+        ? "On your network"
         : peer.transport_tier === "MeshVpn"
-          ? "Mesh VPN"
+          ? "Connected by VPN"
           : peer.transport_tier === "P2pIroh"
-            ? "Direct P2P"
+            ? "Connected over the internet"
             : peer.transport_tier === "OfflineRelay"
-              ? "Encrypted Relay"
+              ? "Connected by relay"
               : "Online";
     const latency = peer.latency_ms != null ? ` · ${peer.latency_ms.toFixed(1)} ms` : "";
     return { statusLabel: tier, detail: `${peer.platform} · ${tier}${latency}`, online: true };
@@ -217,7 +238,7 @@ export function peerPresenceSummary(peer: PeerDto, now = Date.now()) {
     return { statusLabel: "Update needed", detail: `${peer.platform} · Update and reopen UniSync on this device`, online: false };
   }
   if (peer.seen_on_lan) {
-    return { statusLabel: "Nearby", detail: `${peer.platform} · Seen on LAN`, online: false };
+    return { statusLabel: "Nearby", detail: `${peer.platform} · Nearby, not connected`, online: false };
   }
   const lastTs = peer.last_seen_ms ?? peer.last_connected_ms;
   return {
@@ -247,7 +268,9 @@ function passphraseStrength(passphrase: string): { label: string; color: string 
   if (/[a-z]/.test(trimmed) && /[A-Z]/.test(trimmed)) score += 1;
   if (/\d/.test(trimmed)) score += 1;
   if (/[^a-zA-Z0-9\s]/.test(trimmed)) score += 1;
-  if (trimmed.length < 8 || score <= 1) return { label: "Weak passphrase (use 12+ characters)", color: "var(--sig-rose)" };
+  if (trimmed.length < MIN_BACKUP_PASSPHRASE) {
+    return { label: `Use at least ${MIN_BACKUP_PASSPHRASE} characters`, color: "var(--sig-rose)" };
+  }
   if (score <= 3) return { label: "Good passphrase", color: "var(--sig-amber)" };
   return { label: "Strong passphrase", color: "var(--sig-em)" };
 }
@@ -287,24 +310,17 @@ export function ConfirmModal({
   cancel: () => void;
   action?: string;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        cancel();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [cancel]);
+  const dialog = useRef<HTMLDivElement>(null);
+  const descriptionId = useId();
+  useDialog(dialog, { onClose: cancel });
 
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label={title} onClick={cancel}>
+    <div ref={dialog} className="modal-scrim" role="alertdialog" aria-modal="true" aria-label={title} aria-describedby={descriptionId} onClick={cancel}>
       <div className="modal-glass" style={{ maxWidth: 420 }} onClick={e => e.stopPropagation()}>
         <strong style={{ fontSize: 14 }}>{title}</strong>
-        <p style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>{description}</p>
+        <p id={descriptionId} style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>{description}</p>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 4 }}>
-          <button type="button" className="btn sm" onClick={cancel}>Cancel</button>
+          <button type="button" className="btn sm" data-autofocus onClick={cancel}>Cancel</button>
           <button type="button" className="btn sm rose" onClick={confirm}>{action}</button>
         </div>
       </div>
@@ -315,6 +331,9 @@ export function ConfirmModal({
 export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPairingPrompt; run: Run; onTeam: () => void }) {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  // This can open while someone is typing, so no button takes focus and Escape is not an answer.
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialog(dialog, { onClose: () => {} });
   const remainingSecs = prompt.expires_at_ms
     ? Math.max(0, Math.ceil((prompt.expires_at_ms - now) / 1000))
     : null;
@@ -334,7 +353,7 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
   const digits = prompt.verification_code.replace(/\s+/g, "").split("");
 
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Incoming pairing request">
+    <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="Incoming pairing request">
       <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <VerificationMotif seed={prompt.verification_code} size={42} />
@@ -400,7 +419,7 @@ export function PairDeviceModal({
   const [offer, setOffer] = useState<PairingOfferDto | null>(null);
   const [qrUrl, setQrUrl] = useState("");
   const [offerBusy, setOfferBusy] = useState(false);
-  const [offerError, setOfferError] = useState("");
+  const [offerError, setOfferError] = useState<{ message: string; locked: boolean } | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [refreshing, setRefreshing] = useState(false);
   const [requestingId, setRequestingId] = useState<string | null>(null);
@@ -410,18 +429,22 @@ export function PairDeviceModal({
   const [uri, setUri] = useState("");
   const [joining, setJoining] = useState(false);
 
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialog(dialog, { open: isOpen, onClose });
+
   const pairedIds = useMemo(() => new Set(status.peers.map(p => p.device_id)), [status.peers]);
   const unpairedNearby = useMemo(() => sortNearbyPeers(nearby, pairedIds), [nearby, pairedIds]);
 
   const issueOffer = useCallback(async (mode: "QrSecret" | "Pin6") => {
     setOfferBusy(true);
-    setOfferError("");
+    setOfferError(null);
     try {
       const next = await api.startPairingAcceptor(mode);
       setOffer(next);
       setNow(Date.now());
     } catch (err) {
-      setOfferError(String(err));
+      const { message, raw } = describeError(err);
+      setOfferError({ message, locked: /lockout|locked/i.test(raw) });
       setOffer(null);
     } finally {
       setOfferBusy(false);
@@ -430,18 +453,10 @@ export function PairDeviceModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("keydown", onKey, true);
       void api.cancelPairingAcceptor(null).catch(() => {});
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen || tab !== "offer") return;
@@ -492,7 +507,7 @@ export function PairDeviceModal({
         joinMode === "pin"
           ? await api.pairWithPin(addr.trim(), pin.trim())
           : await api.pairWithQrUri(uri.trim());
-      notify("Device paired to Personal Circle", name);
+      notify("Device paired", name);
       setAddr("");
       setPin("");
       setUri("");
@@ -502,7 +517,7 @@ export function PairDeviceModal({
   }
 
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Sync my own devices" onClick={onClose}>
+    <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="Sync my own devices" onClick={onClose}>
       <div className="modal-glass" style={{ maxWidth: 500, borderColor: "var(--sig-em-bdr)" }} onClick={e => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13.5, fontWeight: 650 }}>
@@ -536,8 +551,13 @@ export function PairDeviceModal({
                 disabled={refreshing}
                 onClick={async () => {
                   setRefreshing(true);
-                  await onRefreshNearby();
-                  setRefreshing(false);
+                  try {
+                    await onRefreshNearby();
+                  } catch (err) {
+                    notify("Couldn't look for nearby devices", describeError(err).message);
+                  } finally {
+                    setRefreshing(false);
+                  }
                 }}
               >
                 <RefreshIcon size={11} /> {refreshing ? "Scanning…" : "Refresh"}
@@ -604,19 +624,19 @@ export function PairDeviceModal({
                 </button>
               </div>
               <button type="button" className="btn xs" disabled={offerBusy} onClick={() => void issueOffer(offerMode)}>
-                <RefreshIcon size={11} /> Rotate
+                <RefreshIcon size={11} /> New code
               </button>
             </div>
             {offerError && (
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, color: "var(--sig-rose)", fontSize: 12 }}>
-                <span>{offerError}</span>
-                {/lockout|locked/i.test(offerError) && (
+                <span role="alert">{offerError.message}</span>
+                {offerError.locked && (
                   <button
                     type="button"
                     className="btn xs amb"
-                    onClick={() => void run(() => api.resetPairingLockout(), "Lockout reset").then(ok => { if (ok) void issueOffer(offerMode); })}
+                    onClick={() => void run(() => api.resetPairingLockout(), "You can pair again").then(ok => { if (ok) void issueOffer(offerMode); })}
                   >
-                    Reset Lockout
+                    Allow pairing again
                   </button>
                 )}
               </div>
@@ -633,7 +653,7 @@ export function PairDeviceModal({
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                    Rotates in {formatCountdown(expirySecs || PIN_ROTATION_DEFAULT_SECS)}
+                    {expirySecs > 0 ? `Changes in ${formatCountdown(expirySecs)}` : "Getting a new PIN…"}
                   </span>
                   <button type="button" className="btn xs" onClick={() => copyValue(offer.pin6!, notify, "Pairing PIN copied")}>
                     <CopyIcon size={11} /> Copy PIN
@@ -653,10 +673,10 @@ export function PairDeviceModal({
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
                   <strong style={{ fontSize: 12 }}>Scan with UniSync mobile or desktop</strong>
                   <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                    Expires in {formatCountdown(expirySecs || QR_OFFER_DEFAULT_SECS)}
+                    {!offer ? "Making a code…" : expirySecs > 0 ? `Expires in ${formatCountdown(expirySecs)}` : "This code has expired. Choose New code."}
                   </span>
                   {offer?.qr_uri && (
-                    <button type="button" className="btn xs" onClick={() => copyValue(offer.qr_uri!, notify, "Pairing URI copied")}>
+                    <button type="button" className="btn xs" onClick={() => copyValue(offer.qr_uri!, notify, "Pairing link copied")}>
                       <CopyIcon size={11} /> Copy Pairing Link
                     </button>
                   )}
@@ -665,7 +685,7 @@ export function PairDeviceModal({
             )}
             <div className="dev-row">
               <div style={{ minWidth: 0 }}>
-                <div className="caps">This Device Address</div>
+                <div className="caps">This device's address</div>
                 <div className="mono trunc" style={{ fontSize: 12 }}>{selfEndpoint}</div>
               </div>
               <button type="button" className="btn xs" onClick={() => copyValue(selfEndpoint, notify, "Address copied")}>
@@ -696,7 +716,7 @@ export function PairDeviceModal({
                 <input
                   value={addr}
                   onChange={e => setAddr(e.target.value)}
-                  placeholder="Device address (e.g. 192.168.1.42:41833) or iroh ID"
+                  placeholder="Device address (e.g. 192.168.1.42:41833) or remote ID"
                   aria-label="Device address"
                 />
                 <input
@@ -713,7 +733,7 @@ export function PairDeviceModal({
                 className="mono"
                 value={uri}
                 onChange={e => setUri(e.target.value)}
-                placeholder="Paste unisync:// pairing URI"
+                placeholder="Paste the pairing link (unisync://…)"
                 aria-label="Pairing link"
               />
             )}
@@ -722,7 +742,7 @@ export function PairDeviceModal({
               className="btn sm pri"
               disabled={joining || (joinMode === "pin" ? pin.length !== 6 || !addr.trim() : !uri.trim())}
             >
-              {joining ? "Pairing…" : "Join Personal Circle"} <ArrowRightIcon size={12} />
+              {joining ? "Pairing…" : "Pair this device"} <ArrowRightIcon size={12} />
             </button>
           </form>
         )}
@@ -787,48 +807,32 @@ const HOTKEY_PRESETS: Record<
 > = {
   standard: {
     name: "Standard (Recommended)",
-    subtitle: IS_LINUX ? "Alt+Shift+V Stack · Super+Shift+V Shelf" : IS_MAC ? "⌥⇧V Stack · ⌘⇧V Shelf · ⌃⇧V Next" : "Alt+Shift+V Stack · Ctrl+Shift+V Shelf",
+    subtitle: "Shortcuts for recent clips, the Quick Shelf and pasting the next queued clip",
     copied_stack: "Alt+Shift+V",
     quick_shelf: IS_MAC ? "Command+Shift+V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
   },
   plain_text_purist: {
     name: "Plain-Text Purist",
-    subtitle: "Frees Ctrl+Shift+V / ⌘⇧V for plain-text paste; binds Shelf to Alt+Shift+S",
+    subtitle: `Leaves ${formatShortcut("CmdOrCtrl+Shift+V", OS)} for plain-text paste in your apps`,
     copied_stack: "Alt+Shift+V",
     quick_shelf: "Alt+Shift+S",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
   },
   stack_only: {
     name: "Stack Only",
-    subtitle: "Minimal single-hotkey setup focused on cursor-anchored Copied Stack",
+    subtitle: "No shortcut for the Quick Shelf",
     copied_stack: "Alt+Shift+V",
     quick_shelf: "",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
   },
 };
 
-function formatRecordedShortcut(event: KeyboardEvent): string | null {
-  const key = event.key;
-  if (["Control", "Shift", "Alt", "Meta"].includes(key)) return null;
-  const parts: string[] = [];
-  if (event.metaKey) parts.push(IS_MAC ? "Command" : "Super");
-  if (event.ctrlKey) parts.push(IS_MAC ? "Control" : "Ctrl");
-  if (event.altKey) parts.push("Alt");
-  if (event.shiftKey) parts.push("Shift");
-  if (parts.length === 0) return null;
-  const normalized = key.length === 1 ? key.toUpperCase() : key;
-  // CD-04: Permanently block OS quit shortcut!
-  if (normalized === "Q" && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
-    return "__BANNED_QUIT__";
-  }
-  parts.push(normalized);
-  return parts.join("+");
-}
-
 export function canSubmitSpaceRoutingRule(pattern: string, adding = false): boolean {
   return !adding && pattern.trim().length > 0;
 }
+
+type ShortcutField = "copied_stack" | "quick_shelf" | "paste_next" | "main_window";
 
 export function SettingsModal({
   open: isOpen,
@@ -869,7 +873,7 @@ export function SettingsModal({
   const [capturingNow, setCapturingNow] = useState(false);
 
   // Hotkey Recorder & Save State
-  const [recordingField, setRecordingField] = useState<"copied_stack" | "quick_shelf" | "paste_next" | "main_window" | null>(null);
+  const [recordingField, setRecordingField] = useState<ShortcutField | null>(null);
   const [hotkeySaving, setHotkeySaving] = useState(false);
   const [hotkeyError, setHotkeyError] = useState("");
   const hotkeyMountedRef = useRef(true);
@@ -976,7 +980,7 @@ export function SettingsModal({
         }
         return applied;
       } catch (err) {
-        const detail = String(err);
+        const detail = describeError(err).message;
         if (hotkeyMountedRef.current) {
           setHotkeyError(detail);
         }
@@ -997,6 +1001,7 @@ export function SettingsModal({
   const [rulePattern, setRulePattern] = useState("");
   const [ruleTarget, setRuleTarget] = useState<SpaceId>("work");
   const [addingRule, setAddingRule] = useState(false);
+  const [editingRule, setEditingRule] = useState<SpaceRoutingRuleDto | null>(null);
   const rulePatternInput = useRef<HTMLInputElement>(null);
 
   // Clipboard download policy
@@ -1038,6 +1043,7 @@ export function SettingsModal({
   // Encrypted Backup
   const [backupMode, setBackupMode] = useState<"export" | "import" | null>(null);
   const [backupPassphrase, setBackupPassphrase] = useState("");
+  const [backupRepeat, setBackupRepeat] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [pendingImport, setPendingImport] = useState<{ path: string; passphrase: string } | null>(null);
 
@@ -1060,40 +1066,45 @@ export function SettingsModal({
     });
   }, [remotePeers]);
 
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialog(dialog, {
+    open: isOpen,
+    onClose: () => {
+      if (recordingField) setRecordingField(null);
+      else onClose();
+    },
+  });
+
+  const bindShortcut = useCallback((field: ShortcutField, binding: string) => {
+    setRecordingField(null);
+    void saveHotkeyPrefs({ ...hotkeyPrefs, [field]: binding }, {
+      successTitle: binding ? "Shortcut changed" : "Shortcut removed",
+      successDetail: binding ? formatShortcut(binding, OS) : undefined,
+      errorTitle: "Couldn't change the shortcut",
+    });
+  }, [hotkeyPrefs, saveHotkeyPrefs]);
+
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !recordingField) return;
     const onKey = (e: KeyboardEvent) => {
-      if (recordingField) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.key === "Escape") {
-          setRecordingField(null);
-          return;
-        }
-        const recorded = formatRecordedShortcut(e);
-        if (recorded === "__BANNED_QUIT__") {
-          notify("Shortcut blocked (CD-04)", "Quit shortcut is permanently reserved by the OS.");
-          return;
-        }
-        if (recorded) {
-          const nextPrefs: HotkeyPrefsDto = { ...hotkeyPrefs, [recordingField]: recorded };
-          void saveHotkeyPrefs(nextPrefs, {
-            successTitle: "Hotkey updated",
-            successDetail: recorded,
-            errorTitle: "Couldn't update hotkey",
-          });
-          setRecordingField(null);
-        }
+      if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        setRecordingField(null);
         return;
       }
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
+      e.preventDefault();
+      e.stopPropagation();
+      if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        bindShortcut(recordingField, "");
+        return;
       }
+      const recorded = recordShortcut(e, OS);
+      if (!recorded) return;
+      if ("problem" in recorded) setHotkeyError(recorded.problem);
+      else bindShortcut(recordingField, recorded.binding);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isOpen, onClose, recordingField, hotkeyPrefs, saveHotkeyPrefs, notify]);
+  }, [isOpen, recordingField, bindShortcut]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1115,7 +1126,7 @@ export function SettingsModal({
   async function saveClipboardPolicy(applyToCircle: boolean, mode = draftPolicyMode, limitEnabled = limited) {
     const built = buildClipboardPolicy(mode, draftPolicyLimitMib, limitEnabled);
     if (!built.policy) {
-      setPolicyError(built.error || "Invalid policy");
+      setPolicyError(built.error || "Check the limit and try again.");
       return;
     }
     setPolicyError("");
@@ -1124,10 +1135,10 @@ export function SettingsModal({
       const saved = await api.setClipboardDownloadPolicy(built.policy, applyToCircle);
       policyLimitEdited.current = false;
       onClipboardPolicyChange(saved);
-      notify(applyToCircle ? "Applied clipboard rule to Circle" : "Clipboard rule updated");
+      notify(applyToCircle ? "Rule applied to all your devices" : "Clipboard rule updated");
     } catch (err) {
-      setPolicyError(String(err));
-      notify("Couldn't save clipboard rule", String(err));
+      setPolicyError(describeError(err).message);
+      notify("Couldn't save clipboard rule", describeError(err).message);
     } finally {
       setPolicySaving(null);
     }
@@ -1157,19 +1168,20 @@ export function SettingsModal({
     setAddingRule(true);
     try {
       const rule: SpaceRoutingRuleDto = {
-        rule_id: `rule-${Date.now().toString(36)}`,
+        rule_id: editingRule?.rule_id ?? `rule-${Date.now().toString(36)}`,
         match_kind: ruleKind,
         pattern: rulePattern.trim(),
         target_space: ruleTarget,
-        priority: spacesState.routing_rules.length * 10 + 10,
-        enabled: true,
+        priority: editingRule?.priority ?? spacesState.routing_rules.length * 10 + 10,
+        enabled: editingRule?.enabled ?? true,
       };
       const next = await api.upsertSpaceRoutingRule(rule);
       onSpacesStateChange(next);
       setRulePattern("");
-      notify("Space routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+      setEditingRule(null);
+      notify(editingRule ? "Routing rule changed" : "Routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
     } catch (err) {
-      notify("Couldn't add routing rule", String(err));
+      notify(editingRule ? "Couldn't change the rule" : "Couldn't add the rule", describeError(err).message);
     } finally {
       setAddingRule(false);
       // Disabling a focused submit button can send focus to the document.
@@ -1187,7 +1199,7 @@ export function SettingsModal({
         setSendPaths(prev => Array.from(new Set([...prev, ...paths])));
       }
     } catch (err) {
-      notify("Couldn't open file picker", String(err));
+      notify("Couldn't open file picker", describeError(err).message);
     }
   }
 
@@ -1196,17 +1208,30 @@ export function SettingsModal({
     setSendingFiles(true);
     try {
       const res = await api.sendFiles(sendPeerIds, sendPaths, sendNote.trim() || null);
-      const errs = res.filter(r => r.error);
-      if (errs.length) {
-        notify("Some transfers failed", errs.map(e => e.error).join("; "));
+      const failed = res.filter(r => r.error);
+      const names = (ids: string[]) => ids.map(id => remotePeers.find(p => p.device_id === id)?.device_name ?? "a device").join(", ");
+      if (failed.length) {
+        const failedIds = failed.map(r => r.peer_device_id);
+        const sentIds = sendPeerIds.filter(id => !failedIds.includes(id));
+        // Keep only what still needs sending, so Send again reaches nobody twice.
+        sendPeersManuallySelected.current = true;
+        setSendPeerIds(failedIds);
+        notify(
+          `Couldn't send to ${names(failedIds)}`,
+          [...new Set(failed.map(r => describeError(r.error).message))].join(" ") +
+            (sentIds.length ? ` Offered to ${names(sentIds)}.` : "") + " Choose Send to try again.",
+        );
       } else {
-        notify("File transfer started", `${sendPaths.length} item(s) sent over QUIC BLAKE3`);
+        notify(
+          `Offered to ${names(sendPeerIds)}`,
+          `${sendPaths.length} ${sendPaths.length === 1 ? "item" : "items"}. Progress is shown below.`,
+        );
         setSendPaths([]);
         setSendNote("");
       }
       await run(async () => {});
     } catch (err) {
-      notify("Couldn't send files", String(err));
+      notify("Couldn't send files", describeError(err).message);
     } finally {
       setSendingFiles(false);
     }
@@ -1219,32 +1244,39 @@ export function SettingsModal({
         await run(() => api.setTransferPrefs(status.auto_accept_files, picked.trim()), "Download folder updated");
       }
     } catch (err) {
-      notify("Couldn't change download folder", String(err));
+      notify("Couldn't change download folder", describeError(err).message);
     }
   }
 
+  function openBackupForm(mode: "export" | "import" | null, passphrase = "") {
+    setBackupMode(mode);
+    setBackupPassphrase(passphrase);
+    setBackupRepeat("");
+  }
+
+  const backupReady = backupMode === "export"
+    ? [...backupPassphrase.trim()].length >= MIN_BACKUP_PASSPHRASE && backupPassphrase === backupRepeat
+    : Boolean(backupPassphrase.trim());
+
   async function handleBackupAction() {
-    if (!backupMode || !backupPassphrase.trim() || backupBusy) return;
+    if (!backupMode || !backupReady || backupBusy) return;
     setBackupBusy(true);
     try {
       const filters = [{ name: "UniSync backup", extensions: ["unisync"] }];
       if (backupMode === "export") {
         const dest = await save({ defaultPath: "unisync-backup.unisync", filters });
-        if (dest) {
-          await run(() => api.exportBackup(dest, backupPassphrase), "Encrypted backup exported");
-          setBackupMode(null);
-          setBackupPassphrase("");
+        if (dest && await run(() => api.exportBackup(dest, backupPassphrase), "Encrypted backup saved")) {
+          openBackupForm(null);
         }
       } else {
         const src = await open({ filters, multiple: false, directory: false });
         if (typeof src === "string") {
           setPendingImport({ path: src, passphrase: backupPassphrase });
-          setBackupMode(null);
-          setBackupPassphrase("");
+          openBackupForm(null);
         }
       }
     } catch (err) {
-      notify("Backup dialog error", String(err));
+      notify("Couldn't open the file window", describeError(err).message);
     } finally {
       setBackupBusy(false);
     }
@@ -1264,14 +1296,15 @@ export function SettingsModal({
     { id: "spaces", label: "Spaces & Routing", Icon: LayersIcon },
     { id: "hotkeys", label: "Hotkeys & Stack", Icon: KeyboardIcon },
     { id: "clipboard", label: "Sync & Privacy", Icon: ClipboardIcon },
-    { id: "otp", label: "OTP, IMAP & Regex", Icon: ShieldKeyholeIcon },
+    { id: "otp", label: "Verification codes", Icon: ShieldKeyholeIcon },
     { id: "transfers", label: "Devices & Transfers", Icon: UsersGroupIcon },
     { id: "developer", label: "MCP & Plugins", Icon: TerminalIcon },
     { id: "updates", label: "Updates & Backup", Icon: SparklesIcon },
   ];
 
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="UniSync Settings" onClick={onClose}>
+    <>
+    <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="UniSync Settings" onClick={onClose}>
       <div className="settings-modal" onClick={e => e.stopPropagation()}>
         <header className="settings-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1309,7 +1342,7 @@ export function SettingsModal({
               <>
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Device Identity &amp; Startup</strong>
+                    <strong>This device</strong>
                     <span className="ws-section-meta mono">{status.platform}</span>
                   </div>
                   <form
@@ -1351,14 +1384,14 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Aether Material &amp; Appearance</strong>
+                    <strong>Appearance</strong>
                   </div>
                   <AppearanceControls value={appearance} change={changeAppearance} />
                 </div>
 
                 <div className="settings-card retention-card">
                   <div className="ws-section-head">
-                    <strong>Vault Retention &amp; Storage</strong>
+                    <strong>History and storage</strong>
                   </div>
                   <form
                     onSubmit={e => {
@@ -1384,33 +1417,33 @@ export function SettingsModal({
                   <div className="setting-row">
                     <span className="setting-label">
                       <span>Clear unpinned clipboard history</span>
-                      <small>Includes 60-second undo grace window.</small>
+                      <small>You can undo this for 60 seconds.</small>
                     </span>
                     <button type="button" className="btn rose" onClick={removeUnpinned}>
-                      <TrashIcon size={12} /> Clear Unpinned…
+                      <TrashIcon size={12} /> Clear unpinned…
                     </button>
                   </div>
                 </div>
               </>
             )}
 
-            {/* TAB 2: SPACES & AUTO-ROUTING (CD-16 – CD-19) */}
+            {/* TAB 2: SPACES & ROUTING RULES */}
             {tab === "spaces" && (
               <>
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                       <SpaceGlyph space="both" size={12} />
-                      <strong>UniSync Spaces (Personal vs. Work)</strong>
+                      <strong>Personal and Work spaces</strong>
                     </div>
                     <span className={`btn xs ${spacesState.enabled ? "work" : ""}`} style={{ cursor: "default" }}>
-                      {spacesState.enabled ? "Active" : "Off (Day-1 Default)"}
+                      {spacesState.enabled ? "On" : "Off"}
                     </span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Enable Personal &amp; Work Spaces</span>
-                      <small>Separates Signal Emerald Personal and Executive Cobalt Work with domain-separated keys and ⌘` instant peek.</small>
+                      <span>Use separate spaces</span>
+                      <small>Keeps work clips apart from personal ones. Press {formatShortcut("CmdOrCtrl+`", OS)} to switch.</small>
                     </span>
                     <input
                       className="switch"
@@ -1421,17 +1454,17 @@ export function SettingsModal({
                         try {
                           const next = await api.setSpacesEnabled(e.target.checked);
                           onSpacesStateChange(next);
-                          notify(next.enabled ? "UniSync Spaces enabled" : "UniSync Spaces disabled");
+                          notify(next.enabled ? "Spaces turned on" : "Spaces turned off");
                         } catch (err) {
-                          notify("Couldn't update Spaces", String(err));
+                          notify("Couldn't update Spaces", describeError(err).message);
                         }
                       }}
                     />
                   </label>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Work Safe Screen-Share Lock</span>
-                      <small>Locks Personal Space behind a shield across Main Split, Quick Shelf, and Copied Stack.</small>
+                      <span>Work Safe</span>
+                      <small>Hides personal clips in every UniSync window. Use it before you share your screen.</small>
                     </span>
                     <input
                       className="switch"
@@ -1443,9 +1476,9 @@ export function SettingsModal({
                         try {
                           const next = await api.setWorkSafe(e.target.checked);
                           onSpacesStateChange(next);
-                          notify(next.work_safe ? "Work Safe engaged" : "Work Safe released");
+                          notify(next.work_safe ? "Work Safe is on" : "Work Safe is off");
                         } catch (err) {
-                          notify("Couldn't update Work Safe", String(err));
+                          notify("Couldn't update Work Safe", describeError(err).message);
                         }
                       }}
                     />
@@ -1454,8 +1487,8 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Device Space Roles (Cryptographic Sync Wall)</strong>
-                    <span className="ws-section-meta">Work-only devices never receive Personal frames</span>
+                    <strong>What each device receives</strong>
+                    <span className="ws-section-meta">Work-only devices never receive personal clips</span>
                   </div>
                   <div className="dev-list" style={{ maxHeight: 180 }}>
                     {sortCirclePeers(status.peers).map(peer => {
@@ -1476,13 +1509,14 @@ export function SettingsModal({
                               <button
                                 key={r}
                                 type="button"
+                                aria-pressed={role === r}
                                 className={role === r ? (r === "work" ? "on-work" : r === "personal" ? "on-em" : "on") : ""}
                                 onClick={() => void run(async () => {
                                   const next = await api.setDeviceSpaceRole(peer.device_id, r);
                                   onSpacesStateChange(next);
-                                }, `${peer.device_name} set to ${r}`)}
+                                }, `${peer.device_name} now gets ${r === "dual" ? "personal and work" : r} clips`)}
                               >
-                                {r === "personal" ? "Personal" : r === "work" ? "Work" : "Dual"}
+                                {r === "personal" ? "Personal" : r === "work" ? "Work" : "Both"}
                               </button>
                             ))}
                           </div>
@@ -1494,7 +1528,7 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>4-Tier Auto-Routing Rules ({spacesState.routing_rules.length})</strong>
+                    <strong>Routing rules ({spacesState.routing_rules.length})</strong>
                   </div>
                   <div className="dev-list" style={{ maxHeight: 168 }}>
                     {spacesState.routing_rules.map(rule => (
@@ -1503,30 +1537,47 @@ export function SettingsModal({
                           <span className={`space-pip ${rule.target_space}`}>
                             {rule.target_space === "work" ? "■ Work" : "● Personal"}
                           </span>
-                          <span className="kbd">{rule.match_kind}</span>
+                          <span className="kbd">{MATCH_KIND_LABELS[rule.match_kind] ?? "Other"}</span>
                           <span className="mono trunc" style={{ fontSize: 12 }}>{rule.pattern}</span>
                         </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn xs"
+                          aria-label={`Edit the rule for ${rule.pattern}`}
+                          onClick={() => {
+                            setEditingRule(rule);
+                            setRuleKind(rule.match_kind);
+                            setRulePattern(rule.pattern);
+                            setRuleTarget(rule.target_space);
+                            rulePatternInput.current?.focus();
+                          }}
+                        >
+                          Edit
+                        </button>
                         <input
                           className="switch"
                           type="checkbox"
                           role="switch"
+                          aria-label={`Use the rule for ${rule.pattern}`}
                           checked={rule.enabled}
                           onChange={async e => {
                             try {
                               const next = await api.upsertSpaceRoutingRule({ ...rule, enabled: e.target.checked });
                               onSpacesStateChange(next);
                             } catch (err) {
-                              notify("Couldn't update routing rule", String(err));
+                              notify("Couldn't change the rule", describeError(err).message);
                             }
                           }}
                         />
+                        </div>
                       </div>
                     ))}
                   </div>
                   <div className="routing-controls-wrap">
                     <form
                       className="routing-controls-form"
-                      aria-label="Add auto-routing rule"
+                      aria-label={editingRule ? "Edit routing rule" : "Add routing rule"}
                       onSubmit={e => {
                         e.preventDefault();
                         void handleAddSpaceRule();
@@ -1540,11 +1591,11 @@ export function SettingsModal({
                           onChange={e => setRuleKind(e.target.value as SpaceRoutingMatchKind)}
                         >
                           <option value="app_id">App</option>
-                          <option value="domain">Domain</option>
-                          <option value="browser_profile">Browser Profile</option>
-                          <option value="wifi_ssid">Wi-Fi SSID</option>
-                          <option value="os_focus">OS Focus</option>
-                          <option value="schedule">Work Hours</option>
+                          <option value="domain">Website</option>
+                          <option value="browser_profile">Browser profile</option>
+                          <option value="wifi_ssid">Wi-Fi network</option>
+                          <option value="os_focus">Focus mode</option>
+                          <option value="schedule">Hours</option>
                         </select>
                         <ChevronDownIcon size={12} aria-hidden="true" />
                       </div>
@@ -1558,7 +1609,7 @@ export function SettingsModal({
                         disabled={addingRule}
                         value={rulePattern}
                         onChange={e => setRulePattern(e.target.value)}
-                        placeholder="Pattern (e.g. Figma, linear.app, Office-WiFi)"
+                        placeholder="For example Figma, linear.app or Office-WiFi"
                       />
 
                       <div className="routing-select-wrap">
@@ -1575,21 +1626,26 @@ export function SettingsModal({
                       </div>
 
                       <button type="submit" className="btn" disabled={!canAddRule}>
-                        <PlusIcon size={12} aria-hidden="true" /> {addingRule ? "Adding…" : "Add"}
+                        <PlusIcon size={12} aria-hidden="true" /> {addingRule ? "Saving…" : editingRule ? "Save" : "Add"}
                       </button>
+                      {editingRule && (
+                        <button type="button" className="btn" disabled={addingRule} onClick={() => { setEditingRule(null); setRulePattern(""); }}>
+                          Cancel
+                        </button>
+                      )}
                     </form>
                   </div>
                 </div>
               </>
             )}
 
-            {/* TAB 3: HOTKEYS & PASTE STACK (CD-01 – CD-05, CD-15) */}
+            {/* TAB 3: SHORTCUTS & PASTE QUEUE */}
             {tab === "hotkeys" && (
               <>
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Global Hotkey Presets (CD-02)</strong>
-                    <span className="ws-section-meta">Zero terminal / AltGr / Quit collisions</span>
+                    <strong>Shortcut sets</strong>
+                    <span className="ws-section-meta">These work in every app</span>
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 6 }}>
                     {(Object.keys(HOTKEY_PRESETS) as HotkeyPresetId[]).map(pid => {
@@ -1610,29 +1666,27 @@ export function SettingsModal({
                           onClick={() => void applyHotkeyPreset(pid)}
                         >
                           <strong style={{ fontSize: 12 }}>{p.name}</strong>
+                          <small style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
+                            {[p.copied_stack, p.quick_shelf, p.paste_next].filter(Boolean).map(binding => formatShortcut(binding, OS)).join(" · ")}
+                          </small>
                           <small style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>{p.subtitle}</small>
                         </button>
                       );
                     })}
                   </div>
-                  {hotkeyError && (
-                    <small role="alert" data-testid="hotkey-error" style={{ color: "var(--sig-rose)" }}>
-                      {hotkeyError}
-                    </small>
-                  )}
                 </div>
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Interactive Keycap Recorder</strong>
-                    <span className="ws-section-meta">Click a keycap and press a new chord (Esc cancels)</span>
+                    <strong>Your shortcuts</strong>
+                    <span className="ws-section-meta">Choose one, then press the new keys. Esc cancels, Backspace removes it.</span>
                   </div>
                   {(
                     [
-                      ["copied_stack", "Quick Copied Stack (Caret / Cursor Popover)", hotkeyPrefs.copied_stack || "Unbound"],
-                      ["quick_shelf", "Quick Shelf (Bottom Visual Overlay)", hotkeyPrefs.quick_shelf || "Unbound"],
-                      ["paste_next", "Paste Next (FIFO / LIFO Zero-Focus)", hotkeyPrefs.paste_next || "Unbound"],
-                      ["main_window", "Main Split Studio (Optional)", hotkeyPrefs.main_window || "Unbound"],
+                      ["copied_stack", "Recent clips (at the text cursor)", hotkeyPrefs.copied_stack],
+                      ["quick_shelf", "Quick Shelf (bottom of the screen)", hotkeyPrefs.quick_shelf],
+                      ["paste_next", "Paste the next queued clip", hotkeyPrefs.paste_next],
+                      ["main_window", "Open the main window", hotkeyPrefs.main_window],
                     ] as const
                   ).map(([field, label, val]) => {
                     const isRec = recordingField === field;
@@ -1641,33 +1695,56 @@ export function SettingsModal({
                         <span className="setting-label">
                           <span>{label}</span>
                         </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                         <button
                           type="button"
+                          aria-label={`${label}: ${isRec ? "press the new keys" : formatShortcut(val, OS) || "not set"}`}
                           className={`btn sm mono ${isRec ? "amb" : ""}`}
                           disabled={hotkeySaving}
-                          onClick={() => setRecordingField(isRec ? null : field)}
+                          onClick={() => {
+                            setHotkeyError("");
+                            setRecordingField(isRec ? null : field);
+                          }}
                         >
                           <KeyboardIcon size={12} />
-                          {isRec ? "Press chord…" : val}
+                          {isRec ? "Press the keys…" : formatShortcut(val, OS) || "Not set"}
                         </button>
+                        {val && (
+                          <button
+                            type="button"
+                            className="btn sm icon-only"
+                            title="Remove this shortcut"
+                            aria-label={`Remove the shortcut for ${label}`}
+                            disabled={hotkeySaving}
+                            onClick={() => bindShortcut(field, "")}
+                          >
+                            <CloseIcon size={11} />
+                          </button>
+                        )}
+                        </span>
                       </div>
                     );
                   })}
+                  {hotkeyError && (
+                    <small role="alert" data-testid="hotkey-error" style={{ color: "var(--sig-rose)" }}>
+                      {hotkeyError}
+                    </small>
+                  )}
                   {status.hotkey_registered === false && (
                     <small style={{ color: "var(--sig-rose)" }}>
-                      The active global hotkey couldn&apos;t be registered (another app may hold it). Choose another chord.
+                      This shortcut didn&apos;t register. Another app may be using it. Choose a different one.
                     </small>
                   )}
                 </div>
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Overlay &amp; Paste Stack Behavior (CD-03, CD-04, CD-15)</strong>
+                    <strong>Pasting from the quick windows</strong>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Bare digits 1–9 fast-paste in overlays</span>
-                      <small>Default OFF (uses {IS_MAC ? "⌘1–9" : "Ctrl+1–9"} so digits filter Search unconditionally).</small>
+                      <span>Paste with 1–9 alone</span>
+                      <small>When off, use {formatShortcut("CmdOrCtrl+1", OS)} to {formatShortcut("CmdOrCtrl+9", OS)}, and plain numbers go to the search box.</small>
                     </span>
                     <input
                       className="switch"
@@ -1686,10 +1763,10 @@ export function SettingsModal({
                   <label className="setting-row">
                     <span className="setting-label">
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        Auto-Pop Paste Stack on {IS_MAC ? "⌘V" : "Ctrl+V"}
+                        {formatShortcut("CmdOrCtrl+V", OS)} moves to the next queued clip
                         <span className="btn xs amb" style={{ height: 17, cursor: "default" }}>Experimental</span>
                       </span>
-                      <small>Strictly OFF by default. Includes atomic re-entrancy mutex, 30s idle auto-disarm, and automatic password-manager/Admin bypass.</small>
+                      <small>Each paste uses up one queued clip. It stops after 30 seconds without a paste, and never acts in password managers or apps run as administrator.</small>
                     </span>
                     <input
                       className="switch"
@@ -1707,13 +1784,13 @@ export function SettingsModal({
                   </label>
                   <div className="ws-settings-divider" />
                   <div className="ws-field-grid" style={{ fontSize: 12, color: "var(--ink-2)" }}>
-                    <div><span className="kbd">{IS_MAC ? "⌘K" : "Ctrl+K"}</span> Focus Search</div>
-                    <div><span className="kbd">{IS_MAC ? "⌘⇧S" : "Ctrl+Shift+S"}</span> Split &amp; Route to Team</div>
-                    <div><span className="kbd">{IS_MAC ? "⌘E / ⌘⇧E" : "Ctrl+E / Ctrl+Shift+E"}</span> Enqueue / Load Paste Stack</div>
-                    <div><span className="kbd">{IS_MAC ? "⌘S" : "Ctrl+S"}</span> Flip FIFO / LIFO in Stack</div>
-                    <div><span className="kbd">{IS_MAC ? "⌘`" : "Ctrl+`"}</span> Switch / Peek Space</div>
-                    <div><span className="kbd">{IS_MAC ? "⌘⇧I" : "Ctrl+Shift+I"}</span> Toggle Team Inbox</div>
-                    <div><span className="kbd">{privacyShortcutLabel(IS_MAC)}</span> Hide content across UniSync (main window)</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+K", OS)}</span> Search</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+S", OS)}</span> Send to a team</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+E", OS)} / {formatShortcut("CmdOrCtrl+Shift+E", OS)}</span> Add to the queue / queue the selection</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+S", OS)}</span> Reverse the queue order</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+`", OS)}</span> Switch space</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+I", OS)}</span> Open or close Team Inbox</div>
+                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+H", OS)}</span> Hide or show clip content</div>
                   </div>
                 </div>
               </>
@@ -1724,13 +1801,13 @@ export function SettingsModal({
               <>
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Clipboard Capture &amp; Sync</strong>
-                    <span className="kbd">{policyState.uses_shared ? "Shared Circle Rule" : "This Device"}</span>
+                    <strong>History and sync</strong>
+                    <span className="kbd">{policyState.uses_shared ? "Same rule on all devices" : "This device only"}</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Save clipboard history</span>
-                      <small>Automatically record items you copy on this device into SQLCipher vault.</small>
+                      <small>Save what you copy on this device. History is encrypted on disk.</small>
                     </span>
                     <input
                       className="switch"
@@ -1742,7 +1819,7 @@ export function SettingsModal({
                   </label>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Sync clipboard with Personal Circle</span>
+                      <span>Sync the clipboard with your devices</span>
                       <small>Share new copies and apply incoming clips across paired devices.</small>
                     </span>
                     <input
@@ -1755,11 +1832,11 @@ export function SettingsModal({
                   </label>
                   <div className="setting-row">
                     <span className="setting-label">
-                      <span>Manual clipboard capture</span>
+                      <span>Save the clipboard now</span>
                       <small>
                         {status.capture_now_available
-                          ? "Immediately capture the current OS clipboard item into vault & sync to Circle."
-                          : "Manual capture is unavailable on this platform session."}
+                          ? "Saves what is on the clipboard and syncs it to your devices."
+                          : "This isn't available in the current desktop session."}
                       </small>
                     </span>
                     <button
@@ -1770,13 +1847,13 @@ export function SettingsModal({
                         setCapturingNow(true);
                         await run(async () => {
                           const captured = await api.captureNow();
-                          notify(captured ? "Clipboard captured" : "No new clipboard item to capture");
+                          notify(captured ? "Clipboard saved" : "Nothing new to save");
                         });
                         setCapturingNow(false);
                       }}
                     >
                       <ClipboardIcon size={12} />
-                      {capturingNow ? "Capturing…" : "Capture Now"}
+                      {capturingNow ? "Saving…" : "Save now"}
                     </button>
                   </div>
 
@@ -1855,7 +1932,7 @@ export function SettingsModal({
                   )}
                   <div className="attachment-limit-form">
                     <button type="button" className="btn" disabled={!draftPolicy.policy || policySaving !== null} onClick={() => void saveClipboardPolicy(true)}>
-                      {policySaving === "circle" ? "Applying to Circle…" : "Apply to all paired devices"}
+                      {policySaving === "circle" ? "Applying…" : "Apply to all paired devices"}
                     </button>
                     {(policyError || draftPolicy.error) && <small role="alert" style={{ color: "var(--sig-rose)" }}>{policyError || draftPolicy.error}</small>}
                   </div>
@@ -1863,8 +1940,8 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Privacy &amp; Ignored Apps</strong>
-                    <span className="btn xs em" style={{ cursor: "default" }}><LockIcon size={11} /> Passwords Protected</span>
+                    <strong>Privacy and ignored apps</strong>
+                    <span className="btn xs em" style={{ cursor: "default" }}><LockIcon size={11} /> Password managers skipped</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label"><span>Notify when clips arrive</span></span>
@@ -1906,7 +1983,7 @@ export function SettingsModal({
                   <strong style={{ fontSize: 12 }}>Ignored apps ({status.excluded_apps.length})</strong>
                   {status.wayland_exclusion_limited && (
                     <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
-                      Wayland restricts foreground app inspection; exclusions may not match every compositor window.
+                      On Wayland, UniSync can&apos;t always tell which app you copied from, so some ignored apps may still be saved.
                     </small>
                   )}
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
@@ -1915,6 +1992,8 @@ export function SettingsModal({
                         key={app}
                         type="button"
                         className="btn xs"
+                        title={`Stop ignoring ${app}`}
+                        aria-label={`Stop ignoring ${app}`}
                         onClick={() => void run(() => api.setExcludedApps(status.excluded_apps.filter(a => a !== app)))}
                       >
                         {app} <CloseIcon size={10} />
@@ -1940,7 +2019,7 @@ export function SettingsModal({
               </>
             )}
 
-            {/* TAB 5: OTP, IMAP & REGEX */}
+            {/* TAB 5: VERIFICATION CODES */}
             {tab === "otp" && <OtpSettingsSection run={run} notify={notify} />}
 
             {/* TAB 6: DEVICES, DIRECT FILE TRANSFERS & RELAY */}
@@ -1948,7 +2027,7 @@ export function SettingsModal({
               <>
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Personal Circle Devices ({status.peers.length})</strong>
+                    <strong>Your devices ({status.peers.length})</strong>
                     <button
                       type="button"
                       className="btn xs pri"
@@ -1957,18 +2036,18 @@ export function SettingsModal({
                         onOpenPairDevice();
                       }}
                     >
-                      <PlusIcon size={11} /> Pair Device
+                      <PlusIcon size={11} /> Pair a device
                     </button>
                   </div>
                   <div className="dev-list" style={{ maxHeight: 185 }}>
                     {sortCirclePeers(status.peers).map(peer => {
                       const summary = peerPresenceSummary(peer);
                       const slot = getDeviceTintSlot(peer.device_id, undefined, peer.color_slot);
-                      const tint = getDeviceTint(slot);
+                      const tint = resolveDeviceTintColor(slot);
                       return (
                         <div className="dev-row" key={peer.device_id}>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                            <PlatformIcon platform={peer.platform} size={15} color={tint.dark} active={peer.connected || peer.is_self} />
+                            <PlatformIcon platform={peer.platform} size={15} color={tint} active={peer.connected || peer.is_self} />
                             <span className={`dot ${summary.online ? "" : "off"}`} />
                             <div style={{ minWidth: 0 }}>
                               <div style={{ fontSize: 12, fontWeight: 590 }} className="trunc">{peer.device_name}</div>
@@ -1976,12 +2055,13 @@ export function SettingsModal({
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                            {peer.is_self ? <span className="kbd">This PC</span> : <Transport peer={peer} showTier />}
+                            {peer.is_self ? <span className="kbd">{THIS_COMPUTER}</span> : <Transport peer={peer} showTier />}
                             {!peer.is_self && (
                               <button
                                 type="button"
                                 className="btn xs rose icon-only"
-                                title={`Revoke ${peer.device_name}`}
+                                title={`Remove ${peer.device_name}`}
+                                aria-label={`Remove ${peer.device_name}`}
                                 onClick={() => setRevokePeer(peer)}
                               >
                                 <TrashIcon size={11} />
@@ -2002,7 +2082,7 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Direct Any-Size File Transfers (QUIC BLAKE3)</strong>
+                    <strong>Send files to your devices</strong>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
                       <input
                         className="switch"
@@ -2011,7 +2091,7 @@ export function SettingsModal({
                         checked={status.auto_accept_files}
                         onChange={e => void run(() => api.setTransferPrefs(e.target.checked, status.download_dir))}
                       />
-                      <span>Quick Save</span>
+                      <span>Save incoming files without asking</span>
                     </label>
                   </div>
                   <div className="setting-row">
@@ -2035,6 +2115,7 @@ export function SettingsModal({
                           <button
                             key={peer.device_id}
                             type="button"
+                            aria-pressed={checked}
                             className={`btn xs ${checked ? "accent" : ""}`}
                             onClick={() => {
                               sendPeersManuallySelected.current = true;
@@ -2054,16 +2135,16 @@ export function SettingsModal({
                   )}
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <button type="button" className="btn sm" onClick={() => void handlePickTransferFiles(false)}>
-                      <UploadIcon size={12} /> Add Files…
+                      <UploadIcon size={12} /> Add files…
                     </button>
                     <button type="button" className="btn sm" onClick={() => void handlePickTransferFiles(true)}>
-                      <FolderIcon size={12} /> Add Folder…
+                      <FolderIcon size={12} /> Add folder…
                     </button>
                     <input
                       style={{ flex: 1, minWidth: 140 }}
                       value={sendNote}
                       onChange={e => setSendNote(e.target.value)}
-                      placeholder="Optional transfer note…"
+                      placeholder="Add a note (optional)"
                     />
                     <button
                       type="button"
@@ -2087,7 +2168,7 @@ export function SettingsModal({
                     <>
                       <div className="ws-settings-divider" />
                       <div className="ws-section-head">
-                        <strong style={{ fontSize: 12 }}>Active &amp; Recent ({transfers.length})</strong>
+                        <strong style={{ fontSize: 12 }}>Transfers ({transfers.length})</strong>
                         {finishedTransfers > 0 && (
                           <button type="button" className="btn xs" onClick={() => void run(() => api.clearFinishedTransfers())}>
                             Clear finished
@@ -2106,9 +2187,11 @@ export function SettingsModal({
                                   {t.peer_device_name} · {t.total_files} {t.total_files === 1 ? "file" : "files"} ({formatSize(t.total_bytes)})
                                 </div>
                                 <span className={`btn xs ${t.status === "completed" ? "em" : t.status === "failed" ? "rose" : "amb"}`} style={{ cursor: "default" }}>
-                                  {t.status}
+                                  {TRANSFER_LABELS[t.status] ?? t.status}
                                 </span>
                               </div>
+                              {t.note && <p style={{ margin: 0, fontSize: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{t.note}</p>}
+                              {t.error && <p style={{ margin: 0, fontSize: 12, color: "var(--sig-rose)" }} role="status">{describeError(t.error).message}</p>}
                               {(t.status === "transferring" || t.status === "completed") && (
                                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                                   <div className="prog-track" style={{ flex: 1 }}>
@@ -2148,7 +2231,7 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <ServerIcon size={14} />
-                      <strong>Custom Relay &amp; Diagnostics</strong>
+                      <strong>Relay and connection details</strong>
                     </div>
                   </div>
                   <form
@@ -2157,18 +2240,18 @@ export function SettingsModal({
                       e.preventDefault();
                       const clean = relay.trim();
                       if (clean && !/^https?:\/\//i.test(clean)) {
-                        notify("Enter an HTTP or HTTPS relay URL");
+                        notify("The relay address must start with https:// or http://");
                         return;
                       }
                       void run(
                         () => api.configureRelay(clean || null, relayToken.trim() || null, false),
-                        clean ? "Relay settings saved" : "Relay cleared",
+                        clean ? "Relay settings saved" : "Relay removed",
                       ).then(ok => { if (ok) setRelayToken(""); });
                     }}
                   >
                     <div className="ws-field-grid">
                       <label className="setting-label">
-                        <span>Relay URL</span>
+                        <span>Relay address</span>
                         <input value={relay} onChange={e => setRelay(e.target.value)} placeholder="https://relay.example.com" />
                       </label>
                       <label className="setting-label">
@@ -2182,28 +2265,28 @@ export function SettingsModal({
                       </label>
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                      <small style={{ color: "var(--ink-3)", fontSize: 12 }}>Personal Circle only · Never used for LAN Team Circles.</small>
+                      <small style={{ color: "var(--ink-3)", fontSize: 12 }}>Used for your own devices only, never for teams.</small>
                       <div style={{ display: "flex", gap: 5 }}>
                         {status.relay_token_configured && (
                           <button
                             type="button"
                             className="btn xs rose"
-                            onClick={() => void run(() => api.configureRelay(status.relay_url, null, true), "Relay token cleared")}
+                            onClick={() => void run(() => api.configureRelay(status.relay_url, null, true), "Relay token removed")}
                           >
-                            Clear Token
+                            Remove token
                           </button>
                         )}
-                        <button type="submit" className="btn sm">Save Relay</button>
+                        <button type="submit" className="btn sm">Save relay</button>
                       </div>
                     </div>
                   </form>
                   <div className="ws-settings-divider" />
                   <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", wordBreak: "break-all" }}>
-                    QUIC: {status.quic_addr} · Circle: {status.circle_id.slice(0, 12) || "—"} (epoch {status.circle_epoch})
+                    Address: {status.quic_addr} · Group: {status.circle_id.slice(0, 12) || "—"} (version {status.circle_epoch})
                   </div>
                   {status.iroh_node_id && (
-                    <button type="button" className="btn xs" style={{ alignSelf: "flex-start" }} onClick={() => copyValue(status.iroh_node_id!, notify, "Remote node ID copied")}>
-                      <CopyIcon size={11} /> Copy Remote Node ID
+                    <button type="button" className="btn xs" style={{ alignSelf: "flex-start" }} onClick={() => copyValue(status.iroh_node_id!, notify, "Remote ID copied")}>
+                      <CopyIcon size={11} /> Copy remote ID
                     </button>
                   )}
                   {remotePeers.map(peer => (
@@ -2222,7 +2305,7 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <TerminalIcon size={14} />
-                      <strong>Local Authenticated MCP Server (127.0.0.1)</strong>
+                      <strong>MCP server for AI tools</strong>
                     </div>
                     <span className={`btn xs ${status.mcp_running ? "em" : ""}`} style={{ cursor: "default" }}>
                       {status.mcp_running ? "Running" : "Stopped"}
@@ -2230,8 +2313,8 @@ export function SettingsModal({
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Enable local MCP server</span>
-                      <small>Exposes bearer-token authenticated clipboard tools for local coding agents.</small>
+                      <span>Run the MCP server</span>
+                      <small>Lets AI tools on this computer read and add clips. They need the token below.</small>
                     </span>
                     <input
                       className="switch"
@@ -2268,7 +2351,7 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <PlugIcon size={14} />
-                      <strong>External Script Plugins ({plugins.length})</strong>
+                      <strong>Plugins ({plugins.length})</strong>
                     </div>
                     <button
                       type="button"
@@ -2285,7 +2368,7 @@ export function SettingsModal({
                   </div>
                   {plugins.length === 0 ? (
                     <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
-                      Place plugin manifests in your UniSync plugins folder, then click Refresh to approve and run them from the Detail Stage.
+                      No plugins found. Add them to the UniSync plugins folder, then choose Refresh.
                     </small>
                   ) : (
                     plugins.map(p => (
@@ -2323,13 +2406,13 @@ export function SettingsModal({
               <>
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Software Updates (Sparkle / Ed25519 Signed)</strong>
+                    <strong>Software updates</strong>
                     <span className="kbd">v{status.app_version}</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Automatically check for updates</span>
-                      <small>Checks signed release feed in the background.</small>
+                      <small>Every update is checked for a valid signature before it installs.</small>
                     </span>
                     <input
                       className="switch"
@@ -2369,7 +2452,7 @@ export function SettingsModal({
                         <div className="prog-fill" style={{ width: `${dlPct}%` }} />
                       </div>
                       <small className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                        {updateProgress.stage} · {dlPct}% ({formatSize(updateProgress.downloaded_bytes)} / {formatSize(updateProgress.total_bytes)})
+                        {updateProgress.stage === "downloading" ? "Downloading" : updateProgress.stage === "verified" ? "Signature checked" : updateProgress.stage} · {dlPct}% ({formatSize(updateProgress.downloaded_bytes)} / {formatSize(updateProgress.total_bytes)})
                       </small>
                     </div>
                   )}
@@ -2377,17 +2460,17 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Encrypted Vault Backup</strong>
+                    <strong>Encrypted backup</strong>
                   </div>
                   <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
-                    Export or restore your SQLCipher clipboard history as a passphrase-encrypted <code className="mono">.unisync</code> archive.
+                    Save your history to a file locked with a passphrase, or add clips from one.
                   </small>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button type="button" className="btn sm" onClick={() => { setBackupMode("export"); setBackupPassphrase(""); }}>
-                      <DownloadIcon size={12} /> Export Encrypted Backup…
+                    <button type="button" className="btn sm" onClick={() => openBackupForm("export")}>
+                      <DownloadIcon size={12} /> Save a backup…
                     </button>
-                    <button type="button" className="btn sm" onClick={() => { setBackupMode("import"); setBackupPassphrase(""); }}>
-                      <UploadIcon size={12} /> Import Backup…
+                    <button type="button" className="btn sm" onClick={() => openBackupForm("import")}>
+                      <UploadIcon size={12} /> Import a backup…
                     </button>
                   </div>
                   {backupMode && (
@@ -2400,20 +2483,40 @@ export function SettingsModal({
                       }}
                     >
                       <strong style={{ fontSize: 12 }}>
-                        {backupMode === "export" ? "Choose encryption passphrase" : "Enter backup passphrase"}
+                        {backupMode === "export" ? "Choose a passphrase for this backup" : "Enter the backup's passphrase"}
                       </strong>
                       <input
                         type="password"
                         autoFocus
                         value={backupPassphrase}
                         onChange={e => setBackupPassphrase(e.target.value)}
-                        placeholder="Passphrase…"
+                        placeholder="Passphrase"
+                        aria-label="Backup passphrase"
+                        autoComplete={backupMode === "export" ? "new-password" : "off"}
                       />
-                      {strength && <small style={{ color: strength.color, fontSize: 12 }}>{strength.label}</small>}
+                      {backupMode === "export" && (
+                        <>
+                          {strength && <small style={{ color: strength.color, fontSize: 12 }}>{strength.label}</small>}
+                          <input
+                            type="password"
+                            value={backupRepeat}
+                            onChange={e => setBackupRepeat(e.target.value)}
+                            placeholder="Repeat passphrase"
+                            aria-label="Repeat backup passphrase"
+                            autoComplete="new-password"
+                          />
+                          {backupRepeat && backupRepeat !== backupPassphrase && (
+                            <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 12 }}>The two passphrases don&apos;t match.</small>
+                          )}
+                          <small style={{ color: "var(--ink-2)", fontSize: 12 }}>
+                            Keep it somewhere safe. We can&apos;t recover this passphrase, and the backup can&apos;t be opened without it.
+                          </small>
+                        </>
+                      )}
                       <div style={{ display: "flex", gap: 5, justifyContent: "flex-end" }}>
-                        <button type="button" className="btn xs" onClick={() => setBackupMode(null)}>Cancel</button>
-                        <button type="submit" className="btn xs pri" disabled={backupBusy || !backupPassphrase.trim()}>
-                          {backupMode === "export" ? "Save Archive…" : "Select Archive…"}
+                        <button type="button" className="btn xs" onClick={() => openBackupForm(null)}>Cancel</button>
+                        <button type="submit" className="btn xs pri" disabled={backupBusy || !backupReady}>
+                          {backupMode === "export" ? "Save backup…" : "Choose backup…"}
                         </button>
                       </div>
                     </form>
@@ -2425,9 +2528,9 @@ export function SettingsModal({
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <Brand size={20} />
                       <div>
-                        <strong style={{ fontSize: 12 }}>UniSync Aether v5.1</strong>
+                        <strong style={{ fontSize: 12 }}>UniSync</strong>
                         <div style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                          Open Source GPL-3.0 · Solar Icons (CC BY 4.0) · Zero-Cloud E2EE
+                          Open source (GPL-3.0) · Solar icons (CC BY 4.0)
                         </div>
                       </div>
                     </div>
@@ -2439,17 +2542,18 @@ export function SettingsModal({
           </div>
         </div>
       </div>
+    </div>
 
       {revokePeer && (
         <ConfirmModal
-          title={`Revoke ${revokePeer.device_name}?`}
-          description="This device will immediately lose access to future Personal Circle sync. You can pair it again later."
-          action="Revoke Device"
+          title={`Remove ${revokePeer.device_name}?`}
+          description="It stops getting new clips. Clips already on it stay there. You can pair it again later."
+          action="Remove device"
           cancel={() => setRevokePeer(null)}
           confirm={() => {
             const target = revokePeer;
             setRevokePeer(null);
-            void run(() => api.revokeDevice(target.device_id, "Removed through UniSync desktop"), "Device revoked").then(ok => {
+            void run(() => api.revokeDevice(target.device_id, "Removed through UniSync desktop"), "Device removed").then(ok => {
               if (ok) setRemoteControlsRefreshKey(k => k + 1);
             });
           }}
@@ -2459,19 +2563,22 @@ export function SettingsModal({
       {pendingImport && (
         <ConfirmModal
           title="Import encrypted backup?"
-          description="UniSync will decrypt and merge clips from this archive into your local vault."
-          action="Import Backup"
+          description="The clips in this backup are added to your history. Nothing already in your history is removed."
+          action="Import backup"
           cancel={() => setPendingImport(null)}
           confirm={() => {
             const req = pendingImport;
             setPendingImport(null);
             void run(async () => {
               const added = await api.importBackup(req.path, req.passphrase);
-              notify("Backup imported", `${added} clips restored`);
+              notify("Backup imported", `${added} ${added === 1 ? "clip" : "clips"} restored`);
+            }).then(ok => {
+              // Keep the passphrase to correct a typing mistake.
+              if (!ok) openBackupForm("import", req.passphrase);
             });
           }}
         />
       )}
-    </div>
+    </>
   );
 }

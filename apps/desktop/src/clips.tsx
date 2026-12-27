@@ -204,12 +204,12 @@ export function fileName(item: PasteItemDto) {
 
 export function presenceDetail(peer: PeerDto) {
   if (peer.is_self) return "This device";
-  const direct = "Direct " + (peer.direct_lookup_ready ? "ready" : "pending") +
-    (peer.direct_close_reason ? " · " + peer.direct_close_reason : "");
-  const iroh = "iroh " + (peer.iroh_lookup_ready ? "ready" : "pending") +
-    (peer.iroh_close_reason ? " · " + peer.iroh_close_reason : "");
-  const retry = peer.next_retry_ms ? " · retry " + new Date(peer.next_retry_ms).toLocaleTimeString() : "";
-  return direct + " · " + iroh + retry;
+  const direct = "Local network " + (peer.direct_lookup_ready ? "ready" : "not ready") +
+    (peer.direct_close_reason ? " (" + peer.direct_close_reason + ")" : "");
+  const remote = "internet " + (peer.iroh_lookup_ready ? "ready" : "not ready") +
+    (peer.iroh_close_reason ? " (" + peer.iroh_close_reason + ")" : "");
+  const retry = peer.next_retry_ms ? " · trying again at " + new Date(peer.next_retry_ms).toLocaleTimeString() : "";
+  return direct + " · " + remote + retry;
 }
 
 export function Transport({ peer, showTier = false }: { peer?: PeerDto; showTier?: boolean }) {
@@ -217,14 +217,14 @@ export function Transport({ peer, showTier = false }: { peer?: PeerDto; showTier
     return (
       <span className="btn xs em" style={{ cursor: "default" }} title="Nearby on this network">
         <span className="dot" aria-hidden="true" />
-        {showTier ? "Seen on LAN" : "Nearby"}
+        Nearby
       </span>
     );
   }
   const tier = peer?.transport_tier;
   if (showTier) {
-    const label = tier === "Lan" ? "Direct LAN" : tier === "MeshVpn" ? "Mesh VPN" :
-      tier === "P2pIroh" ? "P2P" : tier === "OfflineRelay" ? "Relay" : "Offline";
+    const label = tier === "Lan" ? "Your network" : tier === "MeshVpn" ? "VPN" :
+      tier === "P2pIroh" ? "Internet" : tier === "OfflineRelay" ? "Relay" : "Offline";
     return (
       <span className={`btn xs ${tier ? "em" : ""}`} style={{ cursor: "default" }}>
         <span className={`dot ${tier ? "" : "off"}`} aria-hidden="true" />
@@ -233,8 +233,8 @@ export function Transport({ peer, showTier = false }: { peer?: PeerDto; showTier
     );
   }
   const online = Boolean(peer?.connected);
-  const routeHint = tier === "Lan" ? "Connected on local network" : tier === "MeshVpn" ? "Connected over Mesh VPN" :
-    tier === "P2pIroh" ? "Connected directly via P2P" : tier === "OfflineRelay" ? "Connected via encrypted relay" : "Offline";
+  const routeHint = tier === "Lan" ? "Connected on local network" : tier === "MeshVpn" ? "Connected by VPN" :
+    tier === "P2pIroh" ? "Connected over the internet" : tier === "OfflineRelay" ? "Connected by encrypted relay" : "Offline";
   return (
     <span className={`btn xs ${online ? "em" : ""}`} style={{ cursor: "default" }} title={peer && !peer.is_self ? routeHint : undefined}>
       <span className={`dot ${online ? "" : "off"}`} aria-hidden="true" />

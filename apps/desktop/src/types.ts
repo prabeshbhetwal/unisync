@@ -840,5 +840,6 @@ export interface RevokeRemoteControlGrantDto {
 }
 
 export interface RemoteSettingsChangedEventDto {
+  controller_name?: string;
   change: string;
 }

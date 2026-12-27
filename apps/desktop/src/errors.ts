@@ -22,7 +22,7 @@ const KNOWN: readonly [RegExp, string][] = [
 
 export function describeError(error: unknown): ErrorDescription {
   const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "")).trim();
-  const text = raw.replace(/^(error:\s*)+/i, "");
+  const text = raw.replace(/^(error:\s*)+/i, "").replace(/\s*\((CD|PRO)-\d+[^)]*\)/g, "");
   const known = KNOWN.find(([pattern]) => pattern.test(text));
   return { message: known ? known[1] : text || "Something went wrong. Try again.", raw: raw || text };
 }

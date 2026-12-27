@@ -1184,7 +1184,7 @@ export const api = {
             has_active_otp: stats.otp,
             last_clip_ms: stats.lastMs,
             last_seen_ms: peer.last_seen_ms,
-            latency_ms: peer.latency_ms ?? (peer.transport_tier === "Lan" ? 1.2 : null),
+            latency_ms: peer.latency_ms ?? null,
             score,
           };
         });
