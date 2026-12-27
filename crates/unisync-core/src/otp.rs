@@ -410,7 +410,7 @@ pub fn clipboard_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<OtpI
     Some(found.otp_info)
 }
 
-fn has_explicit_code_context(text: &str, code: &str) -> bool {
+pub(crate) fn has_explicit_code_context(text: &str, code: &str) -> bool {
     let text = build_bounded_text(None, text);
     let expected = normalize_otp_code(code);
     !expected.is_empty()

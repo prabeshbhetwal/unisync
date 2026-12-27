@@ -405,16 +405,6 @@ pub(super) struct TextRoutingHints {
     pub(super) persisted_rules: Option<Vec<SpaceRoutingRule>>,
 }
 
-/// Computes `(weekday 0=Mon..=6=Sun, minute_of_day 0..1440)` in UTC from `unix_ms`.
-fn utc_weekday_and_minute(unix_ms: u64) -> (u8, u16) {
-    let secs = unix_ms / 1_000;
-    let days_since_epoch = secs / 86_400;
-    // 1970-01-01 was Thursday (3 in 0=Mon..=6=Sun)
-    let weekday = ((days_since_epoch + 3) % 7) as u8;
-    let minute_of_day = ((secs % 86_400) / 60) as u16;
-    (weekday, minute_of_day)
-}
-
 impl UniSyncEngine {
     /// Returns the current UniSync Spaces configuration, device roles, and auto-routing rules.
     pub fn get_spaces_state(&self) -> SpacesState {
@@ -595,6 +585,10 @@ impl UniSyncEngine {
         &self,
         rule: SpaceRoutingRule,
     ) -> Result<SpacesState, EngineError> {
+        use crate::spaces::SpaceRuleMatchKind;
+        if rule.enabled && matches!(rule.match_kind, SpaceRuleMatchKind::WifiSsid | SpaceRuleMatchKind::OsFocus) {
+            return Err(EngineError::State("this device cannot observe Wi-Fi or OS Focus changes for clipboard routing".into()));
+        }
         self.storage.upsert_space_routing_rule(&rule)?;
         let rules = self.storage.list_space_routing_rules()?;
         let next = {
@@ -632,23 +626,13 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetSpace {
             item_id,
             space_id,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
-        // Persist in `paste_items.space_id` AND merge into `replica_state` so peers receive `SetSpace`.
-        self.storage.set_item_space(item_id, space_id, false)?;
-        let _ = self.storage.apply_mutation_inner(&mutation, false, false)?;
-
-        // Clear any stale one-time bridge grant for this item since its native Space changed.
-        {
-            let mut grants = self
-                .spaces_runtime
-                .bridged_grants
-                .write()
-                .expect("bridge lock");
-            if grants.remove(&item_id).is_some() {
-                let _ = SpacesRuntime::persist_bridges(&self.storage, &grants);
-            }
+        if !self.storage.apply_mutation_inner(&mutation, false, false)? {
+            return Ok(false);
         }
+
+        self.remove_clipboard_bridge(item_id);
 
         let _ = self.events.send(EngineEvent::ItemMutated(mutation));
         self.replica_wake.notify_one();
@@ -829,13 +813,25 @@ impl UniSyncEngine {
 
     /// Returns an active, unexpired `BridgedItemEnvelope` for `item_id` if one exists.
     pub(super) fn active_bridge_grant(&self, item_id: Uuid, now_ms: u64) -> Option<BridgedItemEnvelope> {
-        self.spaces_runtime
+        let grant = self.spaces_runtime
             .bridged_grants
             .read()
             .expect("bridge lock")
             .get(&item_id)
             .filter(|g| g.expires_at_ms.is_none_or(|exp| exp > now_ms))
-            .cloned()
+            .cloned()?;
+        let visible = self.storage.is_clipboard_item_visible(item_id).ok()?;
+        let native = self.storage.outbound_space(item_id).ok()?;
+        (visible && native == Some(grant.source_space)).then_some(grant)
+    }
+
+    pub(super) fn remove_clipboard_bridge(&self, item_id: Uuid) {
+        let mut grants = self.spaces_runtime.bridged_grants.write().expect("bridge lock");
+        if grants.remove(&item_id).is_some() {
+            if let Err(error) = SpacesRuntime::persist_bridges(&self.storage, &grants) {
+                tracing::warn!(%error, "could not clear the saved clipboard bridge grant");
+            }
+        }
     }
 
     pub(super) fn replica_audience(
@@ -984,7 +980,18 @@ impl UniSyncEngine {
                 rec.otp_info.as_ref().and_then(|o| o.domain_hint.clone())
             }
         });
-        let (weekday, minute) = utc_weekday_and_minute(rec.created_hlc.physical_ms);
+        let rules = hints.persisted_rules.as_deref().unwrap_or(&st.routing_rules);
+        let local_time = if rules.iter().any(|rule| rule.enabled && rule.match_kind == crate::spaces::SpaceRuleMatchKind::Schedule) {
+            match self.storage.local_schedule_time(now_unix_ms()) {
+                Ok(time) => time,
+                Err(error) => {
+                    tracing::warn!(%error, "could not resolve local time for clipboard routing");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let fallback_space = match st.active_scope {
             SpaceScope::Work => SpaceId::Work,
             SpaceScope::Personal | SpaceScope::Both => SpaceId::Personal,
@@ -1006,17 +1013,11 @@ impl UniSyncEngine {
             active_domain,
             wifi_ssid: None,
             os_focus_mode: None,
-            local_weekday: Some(weekday),
-            local_minute_of_day: Some(minute),
+            local_weekday: local_time.map(|(weekday, _)| weekday),
+            local_minute_of_day: local_time.map(|(_, minute)| minute),
             fallback_space,
         };
-        resolve_capture_space(
-            &ctx,
-            hints
-                .persisted_rules
-                .as_deref()
-                .unwrap_or(&st.routing_rules),
-        )
+        resolve_capture_space(&ctx, rules)
     }
 
     fn collect_matching_bridged_records(
@@ -1429,16 +1430,10 @@ impl UniSyncEngine {
                     .and_then(|d| d.last_seen_ms.or(d.last_connected_ms))
                     .or_else(|| directory.get(&member.device_id).and_then(|e| e.last_seen_ms))
             };
-            let latency_ms = if is_self {
-                Some(0.0)
-            } else {
-                match tier {
-                    Some(TransportTier::Lan) => Some(1.2),
-                    Some(TransportTier::MeshVpn) => Some(8.5),
-                    Some(TransportTier::P2pIroh) => Some(28.0),
-                    _ => None,
-                }
-            };
+            let latency_ms = self.peer_links.read().await.get(&member.device_id)
+                .and_then(|link| link.quic.as_ref())
+                .filter(|conn| conn.close_reason().is_none())
+                .map(|conn| conn.rtt().as_secs_f64() * 1_000.0);
 
             let total_clips = stats.map_or(0, |s| s.total_clips);
             let clips_24h = stats.map_or(0, |s| s.clips_24h);

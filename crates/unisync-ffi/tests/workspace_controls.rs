@@ -217,13 +217,18 @@ async fn cleanup_uses_the_saved_live_policy_and_preserves_protected_items() {
     old.id = Uuid::new_v4();
     old.created_hlc.physical_ms = now_unix_ms() - 3 * 86_400_000;
     old.updated_hlc = old.created_hlc;
+    let mut owned = old.clone();
+    owned.id = Uuid::new_v4();
+    old.origin_device_id = unisync_protocol::DeviceId([21; 16]);
+    old.created_hlc.node_id = old.origin_device_id;
+    old.updated_hlc = old.created_hlc;
     let mut pinned = old.clone();
     pinned.id = Uuid::new_v4();
     pinned.is_pinned = true;
     let mut tagged = old.clone();
     tagged.id = Uuid::new_v4();
     tagged.tags = vec!["synthetic".into()];
-    for item in [&old, &pinned, &tagged] {
+    for item in [&old, &owned, &pinned, &tagged] {
         engine
             .storage()
             .insert_or_merge_paste(item, &[], false)
@@ -243,7 +248,7 @@ async fn cleanup_uses_the_saved_live_policy_and_preserves_protected_items() {
         .unwrap();
     assert!(result["wal_checkpointed"].is_boolean());
     assert!(engine.storage().get_item(old.id).unwrap().is_none());
-    for item in [&recent, &pinned, &tagged] {
+    for item in [&recent, &owned, &pinned, &tagged] {
         assert!(engine.storage().get_item(item.id).unwrap().is_some());
     }
     assert!(engine.blob_store().has_blob(&recent.content_hash));
