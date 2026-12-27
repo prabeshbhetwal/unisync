@@ -3075,26 +3075,20 @@ impl UniSyncEngine {
     }
 
     /// Dismisses a false-positive or unwanted OTP classification across the Circle via CRDT `DismissOtp`.
-    /// When `suppress_sender` is `true`, persists its sender/app into local `OtpConfig` suppressions.
+    /// When `suppress_sender` is `true`, suppresses the recorded sender locally.
     pub async fn dismiss_otp(
         self: &Arc<Self>,
         item_id: Uuid,
         suppress_sender: bool,
     ) -> Result<bool, EngineError> {
         if suppress_sender {
-            if let Some(existing) = self.storage.get_item(item_id)? {
+            if let Some(sender) = self.storage.get_item(item_id)?
+                .and_then(|existing| existing.otp_info)
+                .and_then(|otp| otp.sender_label.or(otp.service_name))
+            {
                 let mut cfg = self.otp_config();
-                if let Some(ref otp) = existing.otp_info {
-                    if let Some(ref sender) = otp.sender_label {
-                        cfg.add_suppressed_sender(sender);
-                    } else if let Some(ref svc) = otp.service_name {
-                        cfg.add_suppressed_sender(svc);
-                    }
-                }
-                if let Some(ref app_id) = existing.source_app_id {
-                    cfg.add_suppressed_app(app_id);
-                }
-                let _ = self.set_otp_config(cfg);
+                cfg.add_suppressed_sender(&sender);
+                self.set_otp_config(cfg)?;
             }
         }
         let mutation = PasteMutation::DismissOtp {
@@ -6306,12 +6300,35 @@ const OTP_CONFIG_FILENAME: &str = "otp_config.json";
 
 fn load_otp_config_file(data_dir: &Path) -> OtpConfig {
     let path = data_dir.join(OTP_CONFIG_FILENAME);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return OtpConfig::default();
-    };
-    serde_json::from_str::<OtpConfig>(&raw)
-        .map(OtpConfig::sanitized)
-        .unwrap_or_default()
+    let disabled = || OtpConfig { enabled: false, ..OtpConfig::default() };
+    match std::fs::read(&path) {
+        Ok(raw) => match serde_json::from_slice::<OtpConfig>(&raw) {
+            Ok(config) => config.sanitized(),
+            Err(_) => {
+                use std::io::Write;
+
+                let backup = path.with_extension("json.corrupt");
+                let result = tempfile::NamedTempFile::new_in(data_dir).and_then(|mut file| {
+                    file.write_all(&raw)?;
+                    file.as_file().sync_all()?;
+                    file.persist_noclobber(backup).map_err(|error| error.error)?;
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        warn!("could not back up invalid OTP settings");
+                    }
+                }
+                warn!("OTP detection is paused because the local settings file is invalid");
+                disabled()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => OtpConfig::default(),
+        Err(_) => {
+            warn!("OTP detection is paused because the local settings file could not be read");
+            disabled()
+        }
+    }
 }
 
 fn save_otp_config_file(data_dir: &Path, cfg: &OtpConfig) -> Result<(), EngineError> {
