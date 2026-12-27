@@ -3405,7 +3405,13 @@ async fn pro124_restarted_sender_announces_new_port_before_second_offer_without_
         [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(id)
             .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified && row.accepted_items == 2))
     }).await;
-    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 3);
+    let inbox = guest.engine.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(inbox.iter().find(|b| b.dispatch_id == first).unwrap().items.len(), 1);
+    let second = inbox.iter().find(|b| b.dispatch_id == id).unwrap();
+    assert_eq!(second.items.len(), 2);
+    let expected = host.engine.storage().get_team_dispatch(id).unwrap().unwrap().aggregate_blake3.unwrap();
+    assert!(second.items.iter().all(|item| item.blake3_receipt == Some(hex::encode(expected))));
     host.shutdown();
     guest.shutdown();
 }

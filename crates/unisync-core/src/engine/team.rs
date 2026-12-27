@@ -66,6 +66,13 @@ const TEAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const HOST_CHOOSES: TeamCircleId = TeamCircleId([0; 16]);
 const TEAM_NEARBY_APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 const TEAM_DISPATCH_CLOSED: u32 = 0x5444;
+const TEAM_DISPATCH_EXPIRED: u32 = 0x5445;
+
+enum InlineReply {
+    Received,
+    Expired,
+    Incompatible,
+}
 const TEAM_COMPLETE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 const TEAM_AUTO_ACCEPT_UNDER_10MB_BYTES: u64 = 10 * 1024 * 1024;
 const TEAM_ASSIGNMENT_SLOTS: [u8; 6] = [0, 1, 2, 4, 5, 6];
@@ -408,9 +415,7 @@ impl IncomingDispatchCollector {
     // Validate the entire accepted subset before installing any part of the
     // manifest. A retransmission may reuse completed blobs only for an exact replay.
     fn receive_inline(&mut self, payloads: Vec<TeamItemPayload>) -> bool {
-        if self.finalized || payloads.len() != self.accepted_indices.len()
-            || self.expires_at_ms.is_some_and(|deadline| deadline <= now_unix_ms())
-        {
+        if self.finalized || payloads.len() != self.accepted_indices.len() {
             return false;
         }
         let mut seen = HashSet::new();
@@ -4586,26 +4591,33 @@ impl UniSyncEngine {
             write_team_wire_message(&mut send, &inline_msg).await?;
             send.finish()
                 .map_err(|e| NetworkError::Quic(e.to_string()))?;
-            // Wait for the receiver to consume inline data before opening blob streams.
-            recv.read_to_end(64)
-                .await
-                .map_err(|e| match e {
-                    quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))
-                        if code == TEAM_DISPATCH_CLOSED.into() => NetworkError::TeamDispatchClosed,
-                    err => NetworkError::Quic(err.to_string()),
-                })?;
-            Ok::<(), NetworkError>(())
+            // A reset can indicate expiry in transit, independently of a
+            // manifest mismatch. Do not tell the sender to edit a valid item.
+            match recv.read_to_end(64).await {
+                Ok(_) => Ok(InlineReply::Received),
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
+                    if code == TEAM_DISPATCH_EXPIRED.into() => Ok(InlineReply::Expired),
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
+                    if code == TEAM_DISPATCH_CLOSED.into() => Ok(InlineReply::Incompatible),
+                Err(err) => Err(NetworkError::Quic(err.to_string())),
+            }
         })
         .await;
-        if matches!(inline_res, Ok(Err(NetworkError::TeamDispatchClosed))) {
-            self.fail_outgoing_dispatch(dispatch_id, "Team manifest changed. Review and send again.");
+        if matches!(inline_res, Ok(Ok(InlineReply::Expired))) {
+            let _ = self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Expired, None);
+            return;
+        }
+        if matches!(inline_res, Ok(Ok(InlineReply::Incompatible))) {
+            if self.dispatch_recipient_current(row) {
+                self.fail_outgoing_dispatch(dispatch_id, "Team manifest changed. Review and send again.");
+            }
             return;
         }
         if let Ok(Err(NetworkError::Protocol(err))) = &inline_res {
             self.fail_outgoing_dispatch(dispatch_id, &err.to_string());
             return;
         }
-        if !matches!(inline_res, Ok(Ok(()))) {
+        if !matches!(inline_res, Ok(Ok(InlineReply::Received))) {
             // A lost FIN can mean a committed text-only batch. Reconcile first
             // instead of blindly sending the payload again after redial.
             if live_conn.close_reason().is_some() {
@@ -5110,6 +5122,9 @@ impl UniSyncEngine {
             dispatch_id,
             reason: Some("cancelled by user".into()),
         };
+        if offer_removed.is_some() {
+            let _ = self.events.send(EngineEvent::TeamCirclesChanged);
+        }
         if let Some((peer_id, tid)) = peer_target {
             let _ = self
                 .send_team_message_to_peer(peer_id, tid, &cancel_msg)
@@ -7133,14 +7148,21 @@ impl UniSyncEngine {
                         let _ = send.reset(1u32.into());
                         return;
                     }
-                    if !col.receive_inline(payloads) {
-                        // An incompatible replay (including changed OCR metadata)
-                        // cannot become valid by redialling the same collector.
+                    let rejection = if col.expires_at_ms.is_some_and(|deadline| deadline <= now_unix_ms()) {
+                        Some((TeamDispatchStatus::Expired, None, TEAM_DISPATCH_EXPIRED))
+                    } else if !col.receive_inline(payloads) {
+                        Some((TeamDispatchStatus::Failed, Some("Team manifest changed"), TEAM_DISPATCH_CLOSED))
+                    } else {
+                        None
+                    };
+                    if let Some((status, reason, reset)) = rejection {
+                        // Leave the collector retryable on a storage fault.
+                        if self.transition_team_dispatch(dispatch_id, status, reason).is_err() {
+                            let _ = send.reset(1u32.into());
+                            return;
+                        }
                         collectors.remove(&dispatch_id);
-                        drop(collectors);
-                        let _ = self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Failed,
-                            Some("Team manifest changed"));
-                        let _ = send.reset(TEAM_DISPATCH_CLOSED.into());
+                        let _ = send.reset(reset.into());
                         return;
                     }
                     col.expected_blobs.len() == col.received_blobs.len()
@@ -7220,8 +7242,11 @@ impl UniSyncEngine {
                         return;
                     }
                 }
-                pending.remove(&dispatch_id);
+                let removed = pending.remove(&dispatch_id).is_some();
                 drop(pending);
+                if removed {
+                    let _ = self.events.send(EngineEvent::TeamCirclesChanged);
+                }
                 if let Some(st) = self
                     .team_runtime
                     .outgoing_dispatches
@@ -8756,6 +8781,7 @@ async fn exercise_late_team_decisions() {
         ("finite deletion", TeamDispatchStatus::Failed),
         ("finite focus", TeamDispatchStatus::Failed),
         ("finite expiry", TeamDispatchStatus::Expired),
+        ("finite in transit", TeamDispatchStatus::Expired),
         ("gone", TeamDispatchStatus::Declined),
         ("legacy", TeamDispatchStatus::Failed),
         ("receipt", TeamDispatchStatus::AcceptedVerified),
@@ -8784,6 +8810,10 @@ async fn exercise_late_team_decisions() {
             }
         }).await.unwrap();
         if label == "legacy" {
+            // Start with a displayed offer. A closure must trigger a new
+            // snapshot after removing it even if the link stays connected.
+            assert!(peer.list_pending_team_offers().iter().any(|o| o.dispatch_id == id));
+            let mut events = peer.subscribe();
             // Simulate a pending pre-upgrade offer. No consent or payload was sent.
             host.storage.with_conn(|db| {
                 db.execute("DELETE FROM team_dispatch_payloads WHERE dispatch_id=?1", [id.0.to_string()])?;
@@ -8798,6 +8828,9 @@ async fn exercise_late_team_decisions() {
                 while peer.storage.get_team_dispatch(id).unwrap().unwrap().status != TeamDispatchStatus::Cancelled {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
+            }).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !matches!(events.recv().await.unwrap(), EngineEvent::TeamCirclesChanged) {}
             }).await.unwrap();
             assert!(peer.list_pending_team_offers().is_empty());
             continue;
@@ -8829,7 +8862,7 @@ async fn exercise_late_team_decisions() {
                 }).unwrap();
                 TeamOfferAction::AcceptAll
             }
-            "finite focus" | "finite expiry" => {
+            "finite focus" | "finite expiry" | "finite in transit" => {
                 assert_eq!(host.storage.get_item_space(item.id).unwrap().unwrap().0, SpaceId::Personal);
                 // Occupy the only blocking worker before consent. On this
                 // single-thread runtime, observing the reservation means
@@ -8874,7 +8907,12 @@ async fn exercise_late_team_decisions() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }).await.unwrap();
-            if label == "finite expiry" {
+            if label == "finite in transit" {
+                // Advance the receiver clock for this collector only, after
+                // accepting and before the blocked sender can send inline.
+                let mut collectors = peer.team_runtime.incoming_collectors.lock().unwrap();
+                collectors.get_mut(&id).unwrap().expires_at_ms = Some(now_unix_ms() - 1);
+            } else if label == "finite expiry" {
                 // Advance just this dispatch past its deadline while the
                 // grant is queued. Do not wait for a periodic expiry sweep.
                 host.storage.with_conn(|db| {
@@ -9008,6 +9046,12 @@ async fn exercise_late_team_decisions() {
             // Disabling the lock keeps Work selected. Restore the fixture's
             // original capture destination for the next decision.
             host.set_active_space_scope(super::spaces::SpaceScope::Personal).unwrap();
+        } else if label == "finite in transit" {
+            for engine in [&host, &peer] {
+                let expired = engine.storage.get_team_dispatch(id).unwrap().unwrap();
+                assert_eq!(expired.status, TeamDispatchStatus::Expired);
+                assert!(expired.error_reason.is_none());
+            }
         } else if label == "finite expiry" {
             let expired = host.storage.get_team_dispatch(id).unwrap().unwrap();
             assert_eq!(expired.accepted_items, 0);
