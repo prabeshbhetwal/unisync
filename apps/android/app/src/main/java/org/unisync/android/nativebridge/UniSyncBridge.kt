@@ -159,10 +159,11 @@ object UniSyncBridge {
         "controls.run_gc",
         "controls.clear_finished_transfers",
         "controls.clear_unpinned_local",
-        "controls.set_policy"
+        "controls.set_policy",
+        "controls.reset_pairing_lockout"
     )
     private val MUTATING_REMOTE_OPS = setOf("remote.setGrant", "remote.revokeGrant", "remote.requestChange")
-    private val MUTATING_MAIL_OPS = setOf("mail.start", "mail.stop")
+    private val MUTATING_MAIL_OPS = setOf("mail.start", "mail.stop", "mail.resume")
     private val MUTATING_SHELF_OPS = setOf(
         "shelf.spaces.set",
         "shelf.clip.pin",
@@ -184,7 +185,8 @@ object UniSyncBridge {
         "stack.undo",
         "stack.redo",
         "stack.clear",
-        "stack.lock"
+        "stack.lock",
+        "stack.prune"
     )
     private val MUTATING_MISC_OPS = setOf("backup.restore", "workspace.sync", "workspace.linkPreviews")
 
@@ -371,7 +373,15 @@ object UniSyncBridge {
 
     fun start(dataDir: String, deviceName: String, port: Int = 14129): JSONObject {
         ensureLoaded()
-        runCatching { registerKeystoreVault(dataDir) }
+        val vault = runCatching { registerKeystoreVault(dataDir) }.getOrElse {
+            JSONObject().put("ok", false).put("error", it.message ?: "Keystore vault unavailable")
+        }
+        if (!vault.optBoolean("ok")) {
+            val reason = vault.optString("error")
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "Secure key storage is unavailable, so UniSync did not start. $reason")
+        }
         val cb = object : NativeCallback {
             override fun onRemotePasteReceived(itemJson: String) {
                 dispatchRemotePasteJson(itemJson)

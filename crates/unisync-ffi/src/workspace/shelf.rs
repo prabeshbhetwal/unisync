@@ -1376,45 +1376,29 @@ impl ShelfSearch<'_> {
         let members = self.engine.active_members();
         let mut names = HashMap::new();
         let mut counts: HashMap<DeviceId, usize> = HashMap::new();
-        let fast = self.local.is_none()
-            && self.kind == ShelfTypeFilter::All
-            && global.tag.is_none()
-            && global.smart_lens.is_none();
-        let mut needs_scan = !fast;
-        if fast {
-            if let Some(query) = global.query.as_deref() {
-                for hit in self
-                    .engine
-                    .search_device_hit_counts(query, None)
-                    .map_err(|e| e.to_string())?
-                {
-                    counts.insert(hit.device_id, hit.hit_count);
-                }
-            } else {
-                for row in self
-                    .engine
-                    .storage()
-                    .device_activity_summary(now_unix_ms(), global.space_id)
-                    .map_err(|e| e.to_string())?
-                {
-                    if row.total_clips > 0 {
-                        counts.insert(row.device_id, row.total_clips);
-                    }
-                }
+        // Indexed filters are counted by SQLite, so a page costs the same however long the
+        // history is. A record-by-record walk remains for local predicates, for lenses
+        // without an index and while a cross-Space grant changes what is counted.
+        let mut needs_scan = true;
+        if self.local.is_none() {
+            let mut stored = global.clone();
+            if self.spaces.enabled && self.spaces.work_safe {
+                stored.space_id = Some(SpaceId::Work);
             }
-            hits.total = counts.values().sum();
-            let actual = self.page(&global, None, true)?.total_count;
-            // Storage counts exclude live cross-Space grants. Only scan if the overlay alters the count.
-            if Some(hits.total) == actual {
-                global.pinned_only = true;
-                hits.pinned = self
-                    .page(&global, None, true)?
-                    .total_count
-                    .unwrap_or_default();
-            } else {
-                needs_scan = true;
-                counts.clear();
-                hits.total = 0;
+            if let Some(rows) = self
+                .engine
+                .storage()
+                .search_device_counts(&stored)
+                .map_err(|e| e.to_string())?
+            {
+                let total: usize = rows.iter().map(|row| row.1).sum();
+                // Storage counts exclude live cross-Space grants.
+                if Some(total) == self.page(&global, None, true)?.total_count {
+                    hits.total = total;
+                    hits.pinned = rows.iter().map(|row| row.2).sum();
+                    counts.extend(rows.into_iter().map(|row| (row.0, row.1)));
+                    needs_scan = false;
+                }
             }
         }
         if needs_scan {
@@ -1616,19 +1600,11 @@ fn format_color_mode(color: &ColorInfo, mode: &str) -> String {
 fn parse_hex_color_fallback(raw: &str) -> Option<ColorInfo> {
     let trimmed = raw.trim();
     let hex_digits = trimmed.strip_prefix('#')?;
+    // `get` rather than indexing: a non-ASCII clip can split a character.
+    let channel = |at: usize| u8::from_str_radix(hex_digits.get(at..at + 2)?, 16).ok();
     let (r, g, b, a) = match hex_digits.len() {
-        6 => (
-            u8::from_str_radix(&hex_digits[0..2], 16).ok()?,
-            u8::from_str_radix(&hex_digits[2..4], 16).ok()?,
-            u8::from_str_radix(&hex_digits[4..6], 16).ok()?,
-            255,
-        ),
-        8 => (
-            u8::from_str_radix(&hex_digits[0..2], 16).ok()?,
-            u8::from_str_radix(&hex_digits[2..4], 16).ok()?,
-            u8::from_str_radix(&hex_digits[4..6], 16).ok()?,
-            u8::from_str_radix(&hex_digits[6..8], 16).ok()?,
-        ),
+        6 => (channel(0)?, channel(2)?, channel(4)?, 255),
+        8 => (channel(0)?, channel(2)?, channel(4)?, channel(6)?),
         _ => return None,
     };
     Some(ColorInfo {
@@ -1755,8 +1731,9 @@ async fn handle_state(engine: Arc<UniSyncEngine>, _args: Value) -> Result<Value,
         let team_devices = if effective_space == SpaceScope::Personal {
             Vec::new()
         } else {
-            let circles = eng.list_team_circles().unwrap_or_default();
-            let bundles = eng.list_team_inbox(None).unwrap_or_default();
+            // A storage error must not read as "you have no teams".
+            let circles = eng.list_team_circles().map_err(|e| e.to_string())?;
+            let bundles = eng.list_team_inbox(None).map_err(|e| e.to_string())?;
             let dispatch_map = build_dispatch_sender_device_map(&eng, &circles, &bundles);
             build_team_devices(&eng, &circles, &bundles, &dispatch_map, &prefs)
         };
@@ -2220,6 +2197,15 @@ async fn handle_prefs_reset(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
     .map_err(|e| e.to_string())?
 }
 
+/// A batch that fails part way says so, instead of reading as "nothing happened".
+fn partial_batch_error(error: impl std::fmt::Display, done: usize, total: usize) -> String {
+    if done == 0 {
+        error.to_string()
+    } else {
+        format!("{done} of {total} clips were already done when this failed: {error}")
+    }
+}
+
 async fn handle_clip_pin(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, String> {
     let parsed: ClipPinArgs = parse_required_args(args)?;
 
@@ -2245,12 +2231,13 @@ async fn handle_clip_pin(engine: Arc<UniSyncEngine>, args: Value) -> Result<Valu
 
     let mut changed_count = 0usize;
     let mut updated_ids = Vec::new();
-    for id in targets {
-        require_visible(&engine, id)?;
+    let total = targets.len();
+    for (done, id) in targets.into_iter().enumerate() {
+        require_visible(&engine, id).map_err(|e| partial_batch_error(e, done, total))?;
         let changed = engine
             .set_pinned(id, target_pinned)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| partial_batch_error(e, done, total))?;
         if changed {
             changed_count += 1;
         }
@@ -2428,12 +2415,13 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 require_visible(&engine, id)?;
             }
             let mut deleted = Vec::new();
-            for &id in &targets {
-                require_visible(&engine, id)?;
+            for (done, &id) in targets.iter().enumerate() {
+                let partial = |e: String| partial_batch_error(e, done, targets.len());
+                require_visible(&engine, id).map_err(partial)?;
                 if engine
                     .delete_item(id, parsed.local_only)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| partial(e.to_string()))?
                 {
                     deleted.push(id.to_string());
                 }
@@ -2456,9 +2444,14 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 require_restorable(&engine, id)?;
             }
             let mut affected = 0usize;
-            for &id in &targets {
-                require_restorable(&engine, id)?;
-                if engine.restore_item(id).await.map_err(|e| e.to_string())? {
+            for (done, &id) in targets.iter().enumerate() {
+                let partial = |e: String| partial_batch_error(e, done, targets.len());
+                require_restorable(&engine, id).map_err(partial)?;
+                if engine
+                    .restore_item(id)
+                    .await
+                    .map_err(|e| partial(e.to_string()))?
+                {
                     affected += 1;
                 }
             }
@@ -2523,12 +2516,13 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 require_visible(&engine, id)?;
             }
             let mut confirmed = 0usize;
-            for &id in &targets {
-                require_visible(&engine, id)?;
+            for (done, &id) in targets.iter().enumerate() {
+                let partial = |e: String| partial_batch_error(e, done, targets.len());
+                require_visible(&engine, id).map_err(partial)?;
                 if engine
                     .sync_clip_to_peer(id, peer_id)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| partial(e.to_string()))?
                 {
                     confirmed += 1;
                 }
@@ -2615,12 +2609,13 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 require_movable(&engine, id)?;
             }
             let mut affected = 0usize;
-            for &id in &targets {
-                require_movable(&engine, id)?;
+            for (done, &id) in targets.iter().enumerate() {
+                let partial = |e: String| partial_batch_error(e, done, targets.len());
+                require_movable(&engine, id).map_err(partial)?;
                 if engine
                     .set_clip_space(id, target_space)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| partial(e.to_string()))?
                 {
                     affected += 1;
                 }

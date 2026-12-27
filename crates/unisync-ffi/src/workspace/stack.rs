@@ -1429,13 +1429,23 @@ async fn finish_copy(
         return Ok(json!({"valid": true}));
     }
     // The UI has confirmed a write. Never burn on prepare, preview or failure.
+    // The stack has already moved on, so a later problem is a warning: an error would make
+    // the caller retry and copy the next entry.
+    let mut warning = None;
     if let Some(otp) = plan.consume {
-        engine
-            .consume_otp(otp, engine.otp_config().burn_after_paste)
-            .await
-            .map_err(|_| "Copied, but could not mark the code as used.")?;
+        let burn = engine.otp_config().burn_after_paste;
+        if engine.consume_otp(otp, burn).await.is_err() {
+            warning = Some("Copied, but could not mark the code as used.");
+        }
     }
-    handle_state(engine, json!({})).await
+    let mut state = handle_state(engine, json!({})).await.unwrap_or_else(|_| {
+        warning.get_or_insert("Copied, but the stack could not be reloaded.");
+        json!({ "committed": true })
+    });
+    if let (Some(text), Some(object)) = (warning, state.as_object_mut()) {
+        object.insert("warning".into(), json!(text));
+    }
+    Ok(state)
 }
 
 async fn handle_paste_next(engine: Arc<UniSyncEngine>, args: Value) -> Result<Value, String> {

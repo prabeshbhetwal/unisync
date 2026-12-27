@@ -78,6 +78,7 @@ struct MobileRuntime {
     engine: Arc<UniSyncEngine>,
     callbacks: Arc<Mutex<EventCallbacks>>,
     callback_worker: CallbackWorker,
+    data_dir: PathBuf,
     ios_clipboard_imports: Option<PathBuf>,
     #[cfg(any(target_os = "android", test))]
     clipboard_imports: Option<PathBuf>,
@@ -148,6 +149,48 @@ fn secure_erase_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+fn same_secrets(a: &StoredSecrets, b: &StoredSecrets) -> bool {
+    a.ed25519_secret == b.ed25519_secret
+        && a.x25519_secret == b.x25519_secret
+        && a.db_master_key == b.db_master_key
+        && a.blob_master_key == b.blob_master_key
+}
+
+/// Erases a leftover identity file only when it holds exactly the identity already in the
+/// platform vault. A different or unreadable file is kept: it may be the only key to the data.
+fn erase_matching_legacy_file(legacy_path: &Path, stored: &StoredSecrets) {
+    match PlatformSecretVault::new(legacy_path).load_secrets() {
+        Ok(Some(legacy)) if same_secrets(&legacy, stored) => secure_erase_file(legacy_path),
+        _ => tracing::warn!("identity.vault does not match the platform vault; keeping both"),
+    }
+}
+
+/// True when the platform vault holds a different identity from `identity.vault` and only the
+/// file's identity opens this profile's database.
+fn legacy_file_owns_database(data_dir: &Path, vault: &dyn SecretVault) -> bool {
+    let legacy_path = data_dir.join("identity.vault");
+    let database = data_dir.join("unisync.db");
+    if !legacy_path.is_file() || !database.is_file() {
+        return false;
+    }
+    let Ok(Some(stored)) = vault.load_secrets() else {
+        return false;
+    };
+    let Ok(Some(legacy)) = PlatformSecretVault::new(&legacy_path).load_secrets() else {
+        return false;
+    };
+    !same_secrets(&legacy, &stored)
+        && unisync_core::Storage::open(&database, &stored.db_master_key).is_err()
+        && unisync_core::Storage::open(&database, &legacy.db_master_key).is_ok()
+}
+
+/// A mobile profile whose identity lives in the platform vault must not start without it:
+/// generating a replacement identity would leave the existing database unreadable.
+fn platform_vault_required(data_dir: &Path) -> bool {
+    data_dir.join("identity.vault.sealed").is_file()
+        || (data_dir.join("unisync.db").is_file() && !data_dir.join("identity.vault").is_file())
+}
+
 /// Performs a one-time, verified migration from a legacy plaintext `<data_dir>/identity.vault`
 /// into `vault`, scrubbing the legacy plaintext file only after `vault.load_secrets()` confirms
 /// persistence.
@@ -158,8 +201,8 @@ fn migrate_legacy_identity_vault(
     if !legacy_path.is_file() {
         return Ok(false);
     }
-    if vault.load_secrets()?.is_some() {
-        secure_erase_file(legacy_path);
+    if let Some(stored) = vault.load_secrets()? {
+        erase_matching_legacy_file(legacy_path, &stored);
         return Ok(false);
     }
     let legacy = PlatformSecretVault::new(legacy_path);
@@ -215,7 +258,7 @@ impl SecretVault for WrappedFileSecretVault {
         if self.sealed_path.is_file() {
             let secrets = self.read_sealed()?;
             if self.legacy_path.is_file() {
-                secure_erase_file(&self.legacy_path);
+                erase_matching_legacy_file(&self.legacy_path, &secrets);
             }
             return Ok(Some(secrets));
         }
@@ -419,6 +462,14 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "url_title": rec.url_title,
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
+        "source_app_id": rec.source_app_id,
+        "color_info": rec.color_info,
+        "space_id": engine.get_item_space_info(rec.id).ok().map(|i| i.space_id.as_str()),
+        "file_entries": blob_ref.map(|b| b.file_manifest.iter().map(|e| serde_json::json!({
+            "relative_path": e.relative_path,
+            "size_bytes": e.size_bytes,
+            "is_dir": e.is_dir,
+        })).collect::<Vec<_>>()).unwrap_or_default(),
         "image_width": blob_ref.and_then(|b| b.image_width),
         "image_height": blob_ref.and_then(|b| b.image_height),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
@@ -844,6 +895,19 @@ pub mod core_bridge {
         }
         let mut guard = lock_slot();
         if let Some(mr) = guard.as_ref() {
+            let requested = Path::new(&data_dir);
+            let same_profile = match (
+                std::fs::canonicalize(requested),
+                std::fs::canonicalize(&mr.data_dir),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => requested == mr.data_dir,
+            };
+            if !same_profile {
+                return err_str(
+                    "UniSync is already running with a different data directory. Stop it first.",
+                );
+            }
             let mut cbs = mr.callbacks.lock().unwrap_or_else(|e| e.into_inner());
             if on_remote_paste.is_some() {
                 cbs.on_remote_paste = on_remote_paste;
@@ -900,17 +964,31 @@ pub mod core_bridge {
             cfg.enable_iroh = false;
             cfg.url_previews_enabled = false;
         }
-        let registered_vault = REGISTERED_SECRET_VAULT
+        let mut registered_vault = REGISTERED_SECRET_VAULT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(ref vault) = registered_vault {
+        if registered_vault.is_none()
+            && matches!(platform, PlatformKind::Android | PlatformKind::Ios)
+            && platform_vault_required(&cfg.data_dir)
+        {
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            return err_str(
+                "Secure key storage is unavailable, so UniSync did not start. Unlock the device and try again.",
+            );
+        }
+        if let Some(vault) = registered_vault.clone() {
             if let Err(err) = migrate_legacy_identity_vault(&legacy_vault_path, vault.as_ref()) {
                 tracing::warn!("legacy identity.vault migration skipped/failed: {err}");
+            }
+            if legacy_file_owns_database(&cfg.data_dir, vault.as_ref()) {
+                tracing::warn!("using identity.vault: the platform vault holds another identity");
+                registered_vault = None;
             }
         }
         cfg.secret_vault = registered_vault;
 
+        let profile_dir = cfg.data_dir.clone();
         let engine = match rt.block_on(UniSyncEngine::start(cfg)) {
             Ok(e) => e,
             Err(e) => {
@@ -941,6 +1019,7 @@ pub mod core_bridge {
             engine,
             callbacks,
             callback_worker,
+            data_dir: profile_dir,
             ios_clipboard_imports,
             #[cfg(any(target_os = "android", test))]
             clipboard_imports,
@@ -1099,6 +1178,7 @@ pub mod core_bridge {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let custom_secrets = match custom_vault {
+                Some(vault) if legacy_file_owns_database(&shared, vault.as_ref()) => None,
                 Some(vault) => vault.load_secrets()?,
                 None => None,
             };
@@ -1524,6 +1604,7 @@ pub mod core_bridge {
                 Err(error) => return err_str(error.to_string()),
             };
             let origin = Some(rec.origin_device_id);
+            let (mut too_large, mut not_downloaded) = (false, false);
             for rep in &mut rec.representations {
                 if !matches!(
                     rep.rep_type,
@@ -1539,10 +1620,12 @@ pub mod core_bridge {
                     continue;
                 };
                 if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+                    too_large = true;
                     continue;
                 }
-                if let Ok(bytes) = engine.load_representation_bytes(id, rep, origin).await {
-                    rep.inline_data = Some(bytes);
+                match engine.load_representation_bytes(id, rep, origin).await {
+                    Ok(bytes) => rep.inline_data = Some(bytes),
+                    Err(_) => not_downloaded = true,
                 }
             }
             let inline = |kind| {
@@ -1557,7 +1640,13 @@ pub mod core_bridge {
             let html = inline(PasteType::Html).and_then(|bytes| std::str::from_utf8(bytes).ok());
             let rtf = inline(PasteType::Rtf).map(|bytes| B64.encode(bytes));
             if plain.is_none() && html.is_none() && rtf.is_none() {
-                return err_str("item has no text representation");
+                return err_str(if too_large {
+                    "This clip is too large to copy as text. Save it as a file instead."
+                } else if not_downloaded {
+                    "This clip could not be downloaded. Check the source device and try again."
+                } else {
+                    "item has no text representation"
+                });
             }
             ok_str(serde_json::json!({ "text": plain, "html": html, "rtf_b64": rtf }))
         })
@@ -2004,17 +2093,6 @@ pub mod core_bridge {
             Ok(resp) => resp,
             Err(e) => err_str(e),
         }
-    }
-
-    pub fn is_file_item(item_id: &str) -> bool {
-        with_engine(|engine| {
-            Uuid::parse_str(item_id)
-                .ok()
-                .and_then(|id| engine.storage().get_item(id).ok().flatten())
-                .map(|r| !r.is_deleted && r.primary_type == PasteType::File)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
     }
 
     // -------------------------------------------------------------------------
@@ -4450,6 +4528,7 @@ mod clipboard_tests {
             engine: ios.clone(),
             callbacks,
             callback_worker,
+            data_dir: ios_profile.clone(),
             ios_clipboard_imports: Some(imports.clone()),
             clipboard_imports: None,
         });
@@ -4652,6 +4731,7 @@ mod clipboard_tests {
             engine: engine.clone(),
             callbacks,
             callback_worker,
+            data_dir: dir.path().join("profile"),
             ios_clipboard_imports: None,
             clipboard_imports: Some(imports.clone()),
         });
@@ -4939,6 +5019,52 @@ mod clipboard_tests {
         raw[last] ^= 0xFF;
         std::fs::write(&sealed_path, &raw).unwrap();
         assert!(vault.load_secrets().is_err());
+    }
+
+    #[test]
+    fn a_different_identity_file_is_kept_and_used_when_it_owns_the_database() {
+        struct PlainCipher;
+        impl VaultCipher for PlainCipher {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(plaintext.to_vec())
+            }
+            fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(ciphertext.to_vec())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("identity.vault");
+        let vault = WrappedFileSecretVault::new(
+            dir.path().join("identity.vault.sealed"),
+            legacy_path.clone(),
+            Arc::new(PlainCipher),
+        );
+        // A stale identity is already in the platform vault.
+        let other = tempfile::tempdir().unwrap();
+        let stale = PlatformSecretVault::new(other.path().join("identity.vault"))
+            .load_or_create_identity()
+            .unwrap();
+        vault.save_secrets(stale.secrets()).unwrap();
+        assert!(!platform_vault_required(other.path()));
+
+        let current = PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+        drop(
+            unisync_core::Storage::open(dir.path().join("unisync.db"), current.db_master_key())
+                .unwrap(),
+        );
+
+        vault.load_secrets().unwrap();
+        migrate_legacy_identity_vault(&legacy_path, &vault).unwrap();
+        assert!(legacy_path.is_file(), "the only key to the database was erased");
+        assert!(legacy_file_owns_database(dir.path(), &vault));
+
+        // Without the file, an existing database needs the platform vault.
+        std::fs::remove_file(&legacy_path).unwrap();
+        std::fs::remove_file(dir.path().join("identity.vault.sealed")).unwrap();
+        assert!(platform_vault_required(dir.path()));
     }
 
     #[test]
