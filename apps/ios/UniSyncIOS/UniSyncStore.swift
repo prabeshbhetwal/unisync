@@ -165,6 +165,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             }
         }
     }
+    /// Counts changes made here, so a read that started before one cannot put the old settings back.
+    private var otpConfigChanges = 0
+    private var otpConfigSave: Task<Void, Never>?
     @Published private(set) var smartLensCounts: SmartLensCounts = .empty
     @Published private(set) var activeOtps: [PasteItem] = []
     @Published private var otpMaskOverrides: [UUID: Bool] = [:]
@@ -1209,6 +1212,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 let statusGen = self.statusGeneration
                 let readBackgroundState = self.enteredBackground || self.scheduledSyncRunning
                 let readHistory = self.appActive
+                let otpConfigChanges = self.otpConfigChanges
                 let seedingArrivals = self.seedBackgroundArrivals
                 let checkTeamOffers = seedingArrivals || readBackgroundState
                     || UserDefaults.standard.bool(forKey: BackgroundArrivals.enabledKey)
@@ -1267,7 +1271,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     if mapped != self.activeOtps { self.activeOtps = mapped }
                 }
 
-                if let raw = responses.5, let cfg: OtpConfig = try? Self.decode(raw), cfg != self.otpConfig {
+                if let raw = responses.5, otpConfigChanges == self.otpConfigChanges,
+                   let cfg: OtpConfig = try? Self.decode(raw), cfg != self.otpConfig {
                     self.otpConfig = cfg
                 }
 
@@ -1856,9 +1861,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func refreshOtpConfig() {
         guard nativeReady else { return }
+        let changes = otpConfigChanges
         Task { [weak self] in
             let response = await NativeCalls.run { UniSyncIOSBridge.shared.getOtpConfig() }
-            guard let self else { return }
+            guard let self, changes == self.otpConfigChanges else { return }
             if let cfg: OtpConfig = try? Self.decode(response) {
                 self.otpConfig = cfg
             }
@@ -1873,12 +1879,20 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
         otpConfig = updated
         guard nativeMode else { return }
-        Task { [weak self] in
+        otpConfigChanges += 1
+        let changes = otpConfigChanges
+        // Saves run in order, so the engine keeps the last choice.
+        let earlierSave = otpConfigSave
+        otpConfigSave = Task { [weak self] in
+            await earlierSave?.value
             let response = await NativeCalls.run { UniSyncIOSBridge.shared.setOtpConfig(updated) }
             guard let self else { return }
             do {
                 let saved: OtpConfig = try Self.decode(response)
-                self.otpConfig = saved
+                if changes == self.otpConfigChanges {
+                    self.otpConfigChanges += 1
+                    self.otpConfig = saved
+                }
                 await MailCodes.resume()
             } catch {
                 if self.otpConfig == updated { self.otpConfig = previous }
