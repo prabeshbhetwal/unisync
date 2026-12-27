@@ -12,8 +12,8 @@ android {
         applicationId = "org.unisync.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 25
-        versionName = "0.12.3"
+        versionCode = 26
+        versionName = "0.12.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

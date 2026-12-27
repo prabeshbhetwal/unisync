@@ -106,7 +106,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     func testCreatesTeamsWithEachDurationAndJoinPolicy() {
-        let app = launchApp()
+        let app = launchApp(skipAnimations: false)
         app.buttons["dock.shelf"].tap()
         let members = app.buttons["Teams & members"].firstMatch
         scrollToHittable(members, in: app)
@@ -137,7 +137,13 @@ final class ClipboardAndCircleTests: XCTestCase {
                     picker.tap()
                     let choice = app.buttons[option].firstMatch
                     XCTAssertTrue(choice.waitForExistence(timeout: 5))
-                    choice.tap()
+                    // SwiftUI menu buttons can expose a frame before XCTest exposes a hit point.
+                    XCTAssertTrue(app.frame.contains(choice.frame))
+                    choice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                    expectation(for: NSPredicate { _, _ in
+                        picker.value as? String == option || picker.label.contains(option)
+                    }, evaluatedWith: picker)
+                    waitForExpectations(timeout: 5)
                 }
             }
             let submit = app.buttons["teams.submitCreate"].firstMatch
