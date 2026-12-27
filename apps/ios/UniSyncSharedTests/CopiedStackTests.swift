@@ -540,9 +540,8 @@ final class CopiedStackTests: XCTestCase {
         let second = await copyNext()
         XCTAssertEqual(second?.state.count, 1)
         XCTAssertEqual(written.count, 2)
-        XCTAssertEqual(Set(written).count, 2, "The next copy must not repeat a clip.")
-        XCTAssertEqual(controller.state.items.map(\.normalizedClipId),
-                       clips.map { $0.id.lowercased() }.filter { !written.map { $0.lowercased() }.contains($0) })
+        XCTAssertEqual(written.map { $0.lowercased() }, clips.prefix(2).map { $0.id.lowercased() },
+                       "The copies must follow the stack in order, without repeating a clip.")
     }
 
     @MainActor

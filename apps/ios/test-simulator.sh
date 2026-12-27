@@ -168,7 +168,9 @@ PY
         peer_id=
         approved=0
         refused=
-        for ((attempt = 0; attempt < 1800; attempt++)); do
+        # Bound by the clock, so a slow machine fails clearly instead of using up the job.
+        deadline=$((SECONDS + 900))
+        while ((SECONDS < deadline)); do
             if peer_id=$("$cli" --data-dir "$data_dir" status 2>/dev/null | jq -er '.connected_peers[0].device_id'); then
                 "$cli" --data-dir "$data_dir" copy --file "$original"
                 break
@@ -318,6 +320,14 @@ cache="$container/Library/Caches/UniSync/clipboard-materialized"
 downloaded=$(find "$cache" -type f -name "$file_name" -print -quit)
 test -n "$downloaded"
 cmp "$original" "$downloaded"
+deadline=$((SECONDS + 900))
+while kill -0 "$sender_pid" 2>/dev/null; do
+    if ((SECONDS >= deadline)); then
+        printf 'The peer did not finish sending within 15 minutes.\n' >&2
+        exit 1
+    fi
+    sleep 1
+done
 wait "$sender_pid"
 sender_pid=
 printf 'The simulator downloaded the exact bytes of %s.\n' "$file_name"
