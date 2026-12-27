@@ -521,10 +521,15 @@ mod tests {
             run(&dst, root, "restore", &args, secret).unwrap()["imported"],
             1
         );
+        let restored = dst.storage().all_visible_items().unwrap().into_iter()
+            .find(|item| item.content_hash == record.content_hash)
+            .expect("restored file");
+        assert_ne!(restored.id, record.id);
         assert_eq!(
-            dst.storage().get_item_space(record.id).unwrap(),
+            dst.storage().get_item_space(restored.id).unwrap(),
             Some((SpaceId::Personal, false))
         );
+        assert_eq!(run(&dst, root, "restore", &args, secret).unwrap()["imported"], 0);
         assert!(dst.storage().get_item(local.id).unwrap().is_some());
         assert_eq!(
             dst.blob_store().get_bytes(&record.content_hash).unwrap(),
