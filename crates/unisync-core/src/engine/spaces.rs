@@ -967,12 +967,17 @@ impl UniSyncEngine {
                 rec.otp_info.as_ref().and_then(|o| o.domain_hint.clone())
             }
         });
-        let local_time = match self.storage.local_schedule_time(rec.created_hlc.physical_ms) {
-            Ok(time) => time,
-            Err(error) => {
-                tracing::warn!(%error, "could not resolve local time for clipboard routing");
-                None
+        let rules = hints.persisted_rules.as_deref().unwrap_or(&st.routing_rules);
+        let local_time = if rules.iter().any(|rule| rule.enabled && rule.match_kind == crate::spaces::SpaceRuleMatchKind::Schedule) {
+            match self.storage.local_schedule_time(now_unix_ms()) {
+                Ok(time) => time,
+                Err(error) => {
+                    tracing::warn!(%error, "could not resolve local time for clipboard routing");
+                    None
+                }
             }
+        } else {
+            None
         };
         let fallback_space = match st.active_scope {
             SpaceScope::Work => SpaceId::Work,
@@ -999,13 +1004,7 @@ impl UniSyncEngine {
             local_minute_of_day: local_time.map(|(_, minute)| minute),
             fallback_space,
         };
-        resolve_capture_space(
-            &ctx,
-            hints
-                .persisted_rules
-                .as_deref()
-                .unwrap_or(&st.routing_rules),
-        )
+        resolve_capture_space(&ctx, rules)
     }
 
     fn collect_matching_bridged_records(

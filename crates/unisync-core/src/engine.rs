@@ -3970,7 +3970,7 @@ impl UniSyncEngine {
     ) -> Result<WireMessage, String> {
         // A simultaneous dial can supersede the transport between looking it
         // up and reading the reply. Querying receiver state is idempotent.
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let request = WireMessage::FileTransferQuery { transfer_id, file_index };
             for attempt in 0..2 {
                 let link = self.transfer_link(peer).await?;
@@ -4661,7 +4661,7 @@ impl UniSyncEngine {
         offset: u64,
         size: u64,
     ) -> Result<(Vec<u8>, bool), EngineError> {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             let (mut send, mut recv) = self.open_bi_on_link(link).await?;
             send.set_priority(crate::transfer::STREAM_PRIORITY_BLOB);
             send.write_wire(&WireMessage::PullBlobRequest {
@@ -6244,7 +6244,7 @@ fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
                 !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
             }).unwrap_or((seg, ""));
             let name: String = stem.chars().map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }
+                if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }
             }).take(60).collect();
             let extension = if extension.is_empty() { String::new() } else { format!(".{extension}") };
             out.push(format!("{name}-{}{extension}", &hash[..16]));
@@ -6433,6 +6433,20 @@ mod transfer_recovery_tests {
     use tempfile::tempdir;
     use crate::transfer::stream_send_file;
     use unisync_protocol::TransferFileEntry;
+
+    #[test]
+    #[cfg(windows)]
+    fn clipboard_names_are_sanitized_only_when_materialized() {
+        let relative = "AUX/Report: final?.pdf";
+        assert!(unisync_protocol::validate_clipboard_relative_path(relative).is_ok());
+        let path = join_relative_path(Path::new("staging"), relative);
+        assert!(path.starts_with("staging"));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("pdf"));
+        assert!(path.components().all(|component| {
+            unisync_protocol::valid_windows_file_name(component.as_os_str().to_str().unwrap())
+        }));
+        assert_ne!(path.file_name(), Some(std::ffi::OsStr::new("Report: final?.pdf")));
+    }
 
     pub(super) fn config(root: &Path, name: &str) -> EngineConfig {
         let mut cfg =

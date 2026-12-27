@@ -787,6 +787,13 @@ impl Storage {
                 mutation_cbor BLOB NOT NULL,
                 PRIMARY KEY(item_id, field)
             );
+            CREATE TABLE IF NOT EXISTS replica_pending_senders (
+                item_id TEXT NOT NULL,
+                field INTEGER NOT NULL,
+                platform INTEGER NOT NULL,
+                PRIMARY KEY(item_id, field),
+                FOREIGN KEY (item_id, field) REFERENCES replica_pending(item_id, field) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS replica_live_offer (
                 peer_id TEXT NOT NULL,
                 item_id TEXT NOT NULL,
@@ -2165,7 +2172,7 @@ impl Storage {
                                AND is_deleted = 0 AND local_only_deleted = 0
                                AND space_id = ?6
                                AND updated_phys_ms >= ?3
-                               AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
+                               AND received_bridge = 0 AND origin_device_id = ?4
                                AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                                AND (?5 = 0 OR EXISTS (
                                    SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2228,7 +2235,7 @@ impl Storage {
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
                            AND updated_phys_ms >= ?3
-                           AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
+                           AND received_bridge = 0 AND origin_device_id = ?4
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND (?5 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -5382,7 +5389,7 @@ mod tests {
             .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1.base.id, retained.id);
-        assert!(storage.accept_replica(&stale, Some(origin)).unwrap().0.is_none());
+        assert!(matches!(storage.accept_replica(&stale, Some(origin)), Err(StorageError::ReplicaEvicted)));
         assert!(storage.get_item(expired.id).unwrap().is_none());
     }
 
@@ -5399,7 +5406,7 @@ mod tests {
         let other = DeviceId([3; 16]);
         let receiver = Storage::open_in_memory(&[7; 32]).unwrap();
         replication_circle(&receiver);
-        let latest = 9_000_000_000_000;
+        let latest = now_unix_ms() + 20_000;
         let records: Vec<_> = (0..503).map(|i| {
             let row = make_text_record(origin, &format!("record {i}"), latest, i);
             storage.insert_scoped_paste(&row, &[], true, SharingScope::Circle).unwrap();
@@ -5412,6 +5419,9 @@ mod tests {
         assert_eq!(receiver.get_sync_cursors().unwrap()[0].1, last.updated_hlc);
 
         let deleted = records[0].id;
+        let before_delete = storage.replica_for_delivery(circle, deleted).unwrap().unwrap();
+        let (_, digest) = receiver.accept_replica(&before_delete, None).unwrap();
+        storage.acknowledge_replica(peer, deleted, digest).unwrap();
         storage.apply_mutation(&PasteMutation::Delete {
             item_id: deleted,
             hlc: HlcTimestamp::new(latest, 503, origin),
@@ -5452,7 +5462,7 @@ mod tests {
                 )
                 .unwrap()
                 .len(),
-            503
+            502
         );
 
         // A previous ACK must never satisfy a new revision of the same item.
@@ -6279,6 +6289,50 @@ mod tests {
         let restored = storage.restored_clock(local).unwrap().tick();
         assert_eq!(restored.physical_ms, now + 20_000);
         assert_eq!(restored.logical, 10);
+    }
+
+    #[test]
+    fn replica_applies_queued_pin_from_an_eligible_legacy_peer() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        for (platform, pinned) in [(PlatformKind::Windows, true), (PlatformKind::Ios, false)] {
+            let base = make_text_record(origin, "synthetic clipboard sample", now, 0);
+            storage.apply_legacy_remote_mutation(&PasteMutation::SetPinned {
+                item_id: base.id, pinned: true, hlc: HlcTimestamp::new(now, 1, origin),
+            }, platform).unwrap();
+            let state = ReplicaState { scope: SharingScope::NonApple, base, mutations: vec![] };
+            assert_eq!(storage.accept_replica(&state, None).unwrap().0.unwrap().0.is_pinned, pinned);
+        }
+    }
+
+    #[test]
+    fn skipped_downloads_wait_for_policy_changes() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let item = make_file_record(origin, "sample.txt", b"sample", false, now_unix_ms(), 0, None);
+        storage.insert_or_merge_paste(&item, &[], false).unwrap();
+        storage.queue_clipboard_download(item.id).unwrap();
+        storage.defer_clipboard_download_for_policy(item.id).unwrap();
+        storage.wake_clipboard_downloads().unwrap();
+        assert!(storage.next_clipboard_download().unwrap().is_none());
+        storage.requeue_policy_clipboard_downloads().unwrap();
+        assert_eq!(storage.next_clipboard_download().unwrap(), Some((item.id, 0)));
+    }
+
+    #[test]
+    fn local_media_survives_ageing_and_a_lower_storage_budget() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let item = make_file_record(origin, "sample.txt", b"sample", false, 10, 0, None);
+        storage.insert_or_merge_paste(&item, &[], true).unwrap();
+        assert!(storage.run_gc_with_expirations(1_000, 50, 0, Some(origin)).unwrap().orphaned.is_empty());
+        assert!(storage.get_item(item.id).unwrap().is_some());
+        storage.set_media_capture_budget(6);
+        let next = make_file_record(origin, "next.txt", b"next", false, 1_100, 0, None);
+        assert!(storage.insert_or_merge_paste(&next, &[], true).is_err());
+        assert!(storage.get_item(item.id).unwrap().is_some());
     }
 
     #[test]

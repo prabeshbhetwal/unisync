@@ -53,6 +53,10 @@ mod compact_bytes {
                 Ok(bytes)
             }
 
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(bytes.to_vec())
+            }
+
             fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
                 // Backups from older builds stored one CBOR integer per byte.
                 let mut bytes = Vec::new();
@@ -166,6 +170,21 @@ pub fn import_encrypted_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_decoder_accepts_legacy_integer_arrays() {
+        #[derive(Serialize)]
+        struct LegacyBlob {
+            blake3: [u8; 32],
+            bytes: Vec<u8>,
+        }
+        let bytes = vec![16, 150, 255];
+        let legacy = LegacyBlob { blake3: *blake3::hash(&bytes).as_bytes(), bytes };
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&legacy, &mut encoded).unwrap();
+        let decoded: BackupBlob = ciborium::from_reader(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.bytes, legacy.bytes);
+    }
 
     #[test]
     fn encrypted_backup_roundtrip_and_wrong_passphrase() {

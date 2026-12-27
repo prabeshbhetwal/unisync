@@ -79,13 +79,17 @@ const MAILBOX_REUPLOAD_INTERVAL_MS: u64 = 12 * 60 * 60 * 1_000;
 
 pub(crate) type AcceptedReplica = (Option<(PasteRecord, bool)>, [u8; 32]);
 
-fn valid_mutation_size(mutation: &PasteMutation, encoded_size: usize) -> bool {
-    let limit = match mutation {
-        PasteMutation::EditText { .. } => 64 * 1024,
-        PasteMutation::SetTags { .. } | PasteMutation::SetOcrText { .. } => 16 * 1024,
-        _ => 4 * 1024,
+fn validate_mutation_size(mutation: &PasteMutation, encoded_size: usize) -> Result<(), StorageError> {
+    let (field, limit) = match mutation {
+        PasteMutation::EditText { .. } => ("clipboard text edit", 64 * 1024),
+        PasteMutation::SetTags { .. } => ("clipboard tags", 16 * 1024),
+        PasteMutation::SetOcrText { .. } => ("clipboard OCR text", 16 * 1024),
+        _ => ("clipboard mutation", 4 * 1024),
     };
-    encoded_size <= limit
+    if encoded_size > limit {
+        return Err(StorageError::Replication(format!("{field} exceeds the {limit}-byte sync limit")));
+    }
+    Ok(())
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, StorageError> {
@@ -414,11 +418,17 @@ pub(super) fn apply_pending(
 fn merge_pending_for_replica(tx: &Transaction<'_>, state: &mut ReplicaState) -> Result<bool, StorageError> {
     let id = state.base.id.to_string();
     let mut changed = false;
-    let mut query = tx.prepare("SELECT mutation_cbor FROM replica_pending WHERE item_id = ?1 ORDER BY field")?;
+    let mut query = tx.prepare(
+        "SELECT p.mutation_cbor, s.platform FROM replica_pending p LEFT JOIN replica_pending_senders s
+         ON s.item_id = p.item_id AND s.field = p.field WHERE p.item_id = ?1 ORDER BY p.field",
+    )?;
     let mut rows = query.query([&id])?;
     while let Some(row) = rows.next()? {
         let mutation: PasteMutation = decode(&row.get::<_, Vec<u8>>(0)?)?;
-        if mutation.hlc() >= state.base.created_hlc && !matches!(mutation, PasteMutation::SetSpace { .. }) {
+        let platform = row.get::<_, Option<u8>>(1)?.and_then(super::platform_from_u8);
+        let allowed = state.scope == SharingScope::Circle
+            || (state.scope == SharingScope::NonApple && platform.is_some_and(|platform| !platform.is_apple()));
+        if allowed && mutation.hlc() >= state.base.created_hlc && !matches!(mutation, PasteMutation::SetSpace { .. }) {
             changed |= merge_mutation(&mut state.mutations, &mutation)?;
         }
     }
@@ -598,11 +608,7 @@ impl Storage {
             return Ok(false);
         }
         let bytes = encode(mutation)?;
-        if !valid_mutation_size(mutation, bytes.len()) {
-            return Err(StorageError::Replication(
-                "clipboard mutation exceeds limit".into(),
-            ));
-        }
+        validate_mutation_size(mutation, bytes.len())?;
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let id = mutation.item_id();
@@ -713,6 +719,10 @@ impl Storage {
             "INSERT OR REPLACE INTO replica_pending (item_id, field, mutation_cbor) VALUES (?1, ?2, ?3)",
             params![id.to_string(), field(mutation), bytes],
         )?;
+        if let Some(platform) = legacy_peer_platform {
+            tx.execute("INSERT OR REPLACE INTO replica_pending_senders VALUES (?1, ?2, ?3)",
+                params![id.to_string(), field(mutation), super::platform_as_u8(platform)])?;
+        }
         let mut changed = false;
         if let Some(raw) = raw {
             let mut rec: PasteRecord = decode(&raw)?;
@@ -862,11 +872,7 @@ impl Storage {
             return Err(StorageError::Replication("invalid replica state".into()));
         }
         for mutation in &incoming.mutations {
-            if !valid_mutation_size(mutation, encode(mutation)?.len()) {
-                return Err(StorageError::Replication(
-                    "clipboard mutation exceeds limit".into(),
-                ));
-            }
+            validate_mutation_size(mutation, encode(mutation)?.len())?;
         }
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
