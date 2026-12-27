@@ -8651,12 +8651,12 @@ async fn exercise_shutdown_receipt(pause_decode: bool, recovery: bool) {
         // validated receipt was journaled and before the startup sweep.
         let verified_at = host.storage.with_conn(|db| {
             Ok(db.query_row("SELECT verified_at_ms FROM team_pending_receipts WHERE dispatch_id=?1",
-                [id.0.to_string()], |r| r.get::<_, u64>(0))?)
+                [id.0.to_string()], |r| r.get::<_, i64>(0))?)
         }).unwrap();
-        let deadline = verified_at + 1;
+        let deadline = u64::try_from(verified_at).unwrap() + 1;
         host.storage.with_conn(|db| {
             db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
-                rusqlite::params![id.0.to_string(), deadline])?;
+                rusqlite::params![id.0.to_string(), deadline as i64])?;
             Ok(())
         }).unwrap();
         timeout(Duration::from_secs(2), async {
