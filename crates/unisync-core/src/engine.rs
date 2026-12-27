@@ -6769,29 +6769,50 @@ fn prepare_clipboard_partial(
     root: &Path, name: &str, expected: u64, budget: u64, resumes: &AttachmentResumes,
 ) -> std::io::Result<Option<PathBuf>> {
     std::fs::create_dir_all(root)?;
+    let fits = reclaim_clipboard_partials(std::fs::read_dir(root)?, name, expected, budget, resumes)?;
+    Ok(fits.then(|| root.join(name)))
+}
+
+fn reclaim_clipboard_partials(
+    entries: impl IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
+    name: &str,
+    expected: u64,
+    budget: u64,
+    resumes: &AttachmentResumes,
+) -> std::io::Result<bool> {
     let mut other_parts = Vec::new();
     let mut other_bytes = resumes.iter()
         .filter(|(part, (lock, _))| part.as_str() != name && lock.strong_count() > 0)
         .map(|(_, (_, size))| *size)
         .fold(0u64, u64::saturating_add);
-    for entry in std::fs::read_dir(root)? {
+    for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_file() || entry.file_name() == name {
+        let file_name = entry.file_name();
+        if file_name == name {
             continue;
         }
-        let path = entry.path();
-        if entry.file_name().to_str().and_then(|part| resumes.get(part))
+        if file_name.to_str().and_then(|part| resumes.get(part))
             .is_some_and(|(lock, _)| lock.strong_count() > 0)
         {
             continue;
         }
+        let path = entry.path();
         let owned = path.extension().is_some_and(|ext| ext == "part")
             && path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-'))
                 .is_some_and(|(id, hash)| Uuid::parse_str(id).is_ok() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
         if !owned {
             continue;
         }
-        let metadata = entry.metadata()?;
+        // A finished download can rename its partial and release its reservation
+        // after read_dir has captured the entry.
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() {
+            continue;
+        }
         let modified = metadata.modified()?;
         if modified.elapsed().is_ok_and(|age| age >= std::time::Duration::from_secs(86_400)) {
             std::fs::remove_file(path)?;
@@ -6808,7 +6829,7 @@ fn prepare_clipboard_partial(
         std::fs::remove_file(path)?;
         other_bytes -= size;
     }
-    Ok((other_bytes.saturating_add(expected) <= budget).then(|| root.join(name)))
+    Ok(other_bytes.saturating_add(expected) <= budget)
 }
 
 fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
@@ -7159,6 +7180,41 @@ mod transfer_recovery_tests {
         assert!(prepare_clipboard_partial(dir.path(), &other, 4, 10, &resumes).unwrap().is_none());
         assert!(dir.path().join(&active).exists());
         assert!(prepare_clipboard_partial(dir.path(), &other, 2, 10, &resumes).unwrap().is_some());
+    }
+
+    #[test]
+    fn completed_partial_can_disappear_after_directory_listing() {
+        let dir = tempdir().unwrap();
+        let partials = dir.path().join("partials");
+        std::fs::create_dir(&partials).unwrap();
+        let bytes = b"first attachment";
+        let hash = blake3::hash(bytes);
+        let name = format!("{}-{}.part", Uuid::new_v4(), hash.to_hex());
+        let partial = partials.join(&name);
+        let dest = dir.path().join("first");
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let resumes = AttachmentResumes::from([(
+            name,
+            (Arc::downgrade(&lock), bytes.len() as u64),
+        )]);
+        let mut assembler = FileChunkAssembler::resume(
+            *hash.as_bytes(),
+            bytes.len() as u64,
+            dest.clone(),
+            partial.clone(),
+        ).unwrap();
+        assembler.push_chunk(0, bytes).unwrap();
+        let listed = std::fs::read_dir(&partials).unwrap().next().unwrap().unwrap();
+        assert_eq!(listed.path(), partial);
+
+        assembler.finalize_and_verify().unwrap();
+        drop(lock);
+        assert_eq!(
+            std::fs::symlink_metadata(&partial).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+        assert!(reclaim_clipboard_partials([Ok(listed)], "next.part", 8, 8, &resumes).unwrap());
+        assert_eq!(std::fs::read(dest).unwrap(), bytes);
     }
 
     #[test]
