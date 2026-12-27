@@ -151,6 +151,9 @@ pub(super) struct JoinApproval {
     decision: watch::Sender<Option<JoinDecision>>,
     /// Connections from the joining device that are currently waiting for the decision.
     waiting: Arc<AtomicUsize>,
+    /// Number of the joining device's newest connection. The device has left the earlier ones,
+    /// even if this device has not noticed yet, so they must not use up the approval.
+    newest: watch::Sender<u64>,
     /// The device was told to join again, so its absence does not end the question.
     join_again: Arc<AtomicBool>,
     used: Arc<AtomicBool>,
@@ -488,6 +491,7 @@ impl UniSyncEngine {
                         device: joining.device_id,
                         decision: watch::channel(None).0,
                         waiting: Arc::new(AtomicUsize::new(0)),
+                        newest: watch::channel(0).0,
                         join_again: Arc::new(AtomicBool::new(false)),
                         used: Arc::new(AtomicBool::new(false)),
                         created: Instant::now(),
@@ -512,8 +516,22 @@ impl UniSyncEngine {
             }
         }
         let _waiting = Waiting::new(join.waiting.clone());
+        let mut number = 0;
+        join.newest.send_modify(|newest| {
+            *newest += 1;
+            number = *newest;
+        });
+        let mut newest = join.newest.subscribe();
         let mut decision = join.decision.subscribe();
-        let answered = timeout(wait, decision.wait_for(Option::is_some)).await.is_ok();
+        let answered = tokio::select! {
+            biased;
+            () = async { let _ = newest.wait_for(|newest| *newest > number).await; } => {
+                return (JoinDecision::NotYet, join);
+            }
+            answered = async {
+                timeout(wait, decision.wait_for(Option::is_some)).await.is_ok()
+            } => answered,
+        };
         let answer = *join.decision.borrow();
         if !answered && answer.is_none() {
             join.join_again.store(true, Ordering::Release);
@@ -1856,21 +1874,24 @@ mod tests {
     }
 
     /// `host` shows a PIN, `old` proves it and is told to join again before anyone has answered.
-    async fn told_to_join_again(host: &Arc<UniSyncEngine>, old: &Arc<UniSyncEngine>) -> String {
+    /// Returns the PIN and the connection that `old` has left without `host` noticing.
+    async fn told_to_join_again(
+        host: &Arc<UniSyncEngine>,
+        old: &Arc<UniSyncEngine>,
+    ) -> (String, Box<dyn std::any::Any + Send>) {
         let offer = host.offer_pairing(PairingMode::Pin6, 60).unwrap();
         let pin = offer.pin6.unwrap();
         let session = pin_session(old, &pin);
         let route = PairCandidate::Direct(host.local_quic_addr());
         let consent = old.bind_consent(JoinConsent::default());
-        let _connection = old
+        let left = old
             .prove_pairing_secret(&session, &route, None, &consent)
             .await
             .unwrap();
         prompt(host).await;
-        for join in host.nearby_pairing.joins.lock().unwrap().values() {
-            join.join_again.store(true, Ordering::Release);
-        }
-        pin
+        let reason = connect_like_0_12(old, &session, &route).await.unwrap_err();
+        assert!(reason.contains("join again"), "{reason}");
+        (pin, Box::new(left))
     }
 
     /// `joiner` starts another session with `pin` and has not sent its proof yet.
@@ -1894,45 +1915,57 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn joining_again_ends_with_the_first_request() {
-        for ending in ["declined", "changed during pairing", "ran out"] {
-            let dirs = tempfile::tempdir().unwrap();
-            let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
-            let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
-            let other = start(&dirs.path().join("other"), "Other", PlatformKind::Linux).await;
-            let pin = told_to_join_again(&host, &old).await;
-            let question = host.nearby_pairing_prompt().unwrap().request_id;
-            let session = begin_joining(&host, &old, &pin);
+    async fn joining_again_ends_as_the_first_request(ending: &str) {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
+        let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
+        let other = start(&dirs.path().join("other"), "Other", PlatformKind::Linux).await;
+        let (pin, _left) = told_to_join_again(&host, &old).await;
+        let question = host.nearby_pairing_prompt().unwrap().request_id;
+        let session = begin_joining(&host, &old, &pin);
 
-            // The request ends after the new session has started and before it is proved.
-            host.respond_to_nearby_pairing(question, ending != "declined")
-                .unwrap();
-            timeout(Duration::from_secs(5), async {
-                while host.nearby_pairing_prompt().is_some() {
-                    sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
+        // The request ends after the new session has started and before it is proved.
+        host.respond_to_nearby_pairing(question, ending != "declined")
             .unwrap();
-            if ending == "changed during pairing" {
-                change_circle(&host, &other);
+        timeout(Duration::from_secs(5), async {
+            while host.nearby_pairing_prompt().is_some() {
+                sleep(Duration::from_millis(10)).await;
             }
-            if ending == "ran out" {
-                for join in host.nearby_pairing.joins.lock().unwrap().values_mut() {
-                    join.created = join.created.checked_sub(JOIN_AGAIN_WINDOW).unwrap();
-                }
-            }
-            let before = host.circle_snapshot();
-            let route = PairCandidate::Direct(host.local_quic_addr());
-            let reason = connect_like_0_12(&old, &session, &route).await.unwrap_err();
-            assert!(reason.contains(ending), "{reason}");
-            assert!(host.nearby_pairing_prompt().is_none(), "asked again: {ending}");
-            assert_eq!(host.circle_snapshot(), before);
-            for engine in [host, old, other] {
-                engine.shutdown();
+        })
+        .await
+        .unwrap();
+        if ending == "changed during pairing" {
+            change_circle(&host, &other);
+        }
+        if ending == "ran out" {
+            for join in host.nearby_pairing.joins.lock().unwrap().values_mut() {
+                join.created = join.created.checked_sub(JOIN_AGAIN_WINDOW).unwrap();
             }
         }
+        let before = host.circle_snapshot();
+        let route = PairCandidate::Direct(host.local_quic_addr());
+        let reason = connect_like_0_12(&old, &session, &route).await.unwrap_err();
+        assert!(reason.contains(ending), "{reason}");
+        assert!(host.nearby_pairing_prompt().is_none(), "asked again: {ending}");
+        assert_eq!(host.circle_snapshot(), before);
+        for engine in [host, old, other] {
+            engine.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn joining_again_does_not_reopen_a_declined_request() {
+        joining_again_ends_as_the_first_request("declined").await;
+    }
+
+    #[tokio::test]
+    async fn joining_again_does_not_reopen_a_request_for_another_circle() {
+        joining_again_ends_as_the_first_request("changed during pairing").await;
+    }
+
+    #[tokio::test]
+    async fn joining_again_does_not_reopen_a_request_that_ran_out() {
+        joining_again_ends_as_the_first_request("ran out").await;
     }
 
     #[tokio::test]
@@ -1940,7 +1973,7 @@ mod tests {
         let dirs = tempfile::tempdir().unwrap();
         let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
         let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
-        told_to_join_again(&host, &old).await;
+        let _left = told_to_join_again(&host, &old).await;
         let question = host.nearby_pairing_prompt().unwrap().request_id;
         let join = {
             let joins = host.nearby_pairing.joins.lock().unwrap();
@@ -1970,7 +2003,7 @@ mod tests {
         let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
         let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
         let other = start(&dirs.path().join("other"), "Other", PlatformKind::Linux).await;
-        let pin = told_to_join_again(&host, &old).await;
+        let (pin, _left) = told_to_join_again(&host, &old).await;
 
         // The request names another device than the one that opened the connection.
         let intent = pin_session(&other, &pin).lock().unwrap().intent().clone();
@@ -1993,7 +2026,7 @@ mod tests {
         let dirs = tempfile::tempdir().unwrap();
         let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
         let old = start(&dirs.path().join("old"), "Old", PlatformKind::Android).await;
-        told_to_join_again(&host, &old).await;
+        let _left = told_to_join_again(&host, &old).await;
         let question = host.nearby_pairing_prompt().unwrap().request_id;
         let shown = host.offer_pairing(PairingMode::Pin6, 60).unwrap();
         assert!(host.nearby_pairing.join_codes.lock().unwrap().is_empty());
@@ -2006,6 +2039,45 @@ mod tests {
         assert_eq!(Some(joined.snapshot().clone()), host.circle_snapshot());
         host.shutdown();
         old.shutdown();
+    }
+
+    #[tokio::test]
+    async fn finishing_an_earlier_request_keeps_a_newer_code_usable() {
+        let dirs = tempfile::tempdir().unwrap();
+        let host = start(&dirs.path().join("host"), "Host", PlatformKind::Windows).await;
+        let first = start(&dirs.path().join("first"), "First", PlatformKind::Android).await;
+        let second = start(&dirs.path().join("second"), "Second", PlatformKind::Linux).await;
+        let route = PairCandidate::Direct(host.local_quic_addr());
+        let show = || {
+            let offer = host.offer_pairing(PairingMode::Pin6, 60).unwrap();
+            offer.pin6.unwrap()
+        };
+        let approve = |question: NearbyPairingPrompt| {
+            host.respond_to_nearby_pairing(question.request_id, true)
+                .unwrap()
+        };
+
+        let session = pin_session(&first, &show());
+        let (joined, newer) = tokio::join!(connect_like_0_12(&first, &session, &route), async {
+            let question = prompt(&host).await;
+            let newer = show();
+            approve(question);
+            newer
+        });
+        joined.unwrap();
+        assert_eq!(host.active_members().len(), 2);
+
+        let session = pin_session(&second, &newer);
+        let (joined, ()) = tokio::join!(connect_like_0_12(&second, &session, &route), async {
+            approve(prompt(&host).await);
+        });
+        joined.expect("the newer code works at the first try");
+        assert_eq!(host.active_members().len(), 3);
+        // That code is used up now.
+        assert!(host.pending_pairing.lock().unwrap().is_none());
+        for engine in [host, first, second] {
+            engine.shutdown();
+        }
     }
 
     /// A service that has no protocol in common with UniSync.

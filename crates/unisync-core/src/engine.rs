@@ -353,6 +353,8 @@ struct PendingAcceptorSecret {
     mode: PairingMode,
     secret_bytes: Vec<u8>,
     expires_at_ms: u64,
+    /// Sessions started with this code. It is used up once one of them has joined.
+    sessions: Vec<[u8; 16]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1458,6 +1460,7 @@ impl UniSyncEngine {
                 mode,
                 secret_bytes,
                 expires_at_ms,
+                sessions: Vec::new(),
             });
             self.nearby_pairing.forget_join_codes();
         }
@@ -5365,6 +5368,15 @@ impl UniSyncEngine {
             debug!("pairing intent refused: {e}");
             public_pairing_reason(&e)
         })?;
+        if let Some(shown) = self
+            .pending_pairing
+            .lock()
+            .expect("pairing lock")
+            .as_mut()
+            .filter(|shown| shown.mode == mode && shown.secret_bytes == secret)
+        {
+            shown.sessions.push(intent.session_id);
+        }
         if ask_first {
             self.nearby_pairing
                 .remember_join_code(intent.session_id, mode, secret);
@@ -5439,7 +5451,14 @@ impl UniSyncEngine {
         match outcome {
             Ok((o, info)) => {
                 if o.newly_joined.is_some() {
-                    *self.pending_pairing.lock().expect("pairing lock") = None;
+                    // A code shown after this session started is for another device.
+                    let mut shown = self.pending_pairing.lock().expect("pairing lock");
+                    if shown
+                        .as_ref()
+                        .is_some_and(|shown| shown.sessions.contains(&session_id))
+                    {
+                        *shown = None;
+                    }
                 }
                 let _ = send
                     .write_wire(&WireMessage::Pairing(PairingMessage::Commit(o.commit)))
