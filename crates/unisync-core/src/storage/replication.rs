@@ -370,6 +370,12 @@ pub(super) fn scrub_tombstone(tx: &Transaction<'_>, record: &mut PasteRecord) ->
     }
     scrub(record);
     if let Some(mut state) = replica_state(tx, record.id)? {
+        let item = record.id.to_string();
+        let previous_digest: Vec<u8> = tx.query_row(
+            "SELECT digest FROM replica_state WHERE item_id = ?1",
+            [&item],
+            |row| row.get(0),
+        )?;
         if let Some(delete) = state.mutations.iter().find(|mutation| matches!(mutation, PasteMutation::Delete { .. })) {
             state.base.updated_hlc = state.base.updated_hlc.max(delete.hlc());
         }
@@ -377,6 +383,13 @@ pub(super) fn scrub_tombstone(tx: &Transaction<'_>, record: &mut PasteRecord) ->
         retain_tombstone_mutations(&mut state);
         scrub(&mut state.base);
         save_state(tx, &state)?;
+        // Scrubbing removes the payload from an existing deletion revision.
+        // Peers that already acknowledged the deletion need no further update.
+        tx.execute(
+            "UPDATE replica_ack SET digest = (SELECT digest FROM replica_state WHERE item_id = ?1)
+             WHERE item_id = ?1 AND digest = ?2",
+            params![item, previous_digest],
+        )?;
     }
     Ok(())
 }

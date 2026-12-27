@@ -239,6 +239,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     }
     let tombstone = capture(&sender, "offline delete".into(), &[]).await;
     public_ids.insert(tombstone);
+    sender.set_clip_space(tombstone, SpaceId::Personal).await.unwrap();
     sender.delete_item(tombstone, false).await.unwrap();
     let mut legacy = sender.storage.get_item(tombstone).unwrap().unwrap();
     legacy.id = Uuid::now_v7();
@@ -470,6 +471,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         || async { (pending(recipient, PlatformKind::Android) == 0).then_some(()) },
     )
     .await;
+    sender.storage.with_conn(|conn| {
+        conn.execute("UPDATE paste_items SET deleted_at_ms = 0 WHERE id = ?1", [tombstone.to_string()])?;
+        Ok(())
+    }).unwrap();
+    sender.storage.run_gc(now_unix_ms(), u64::MAX, u64::MAX).unwrap();
+    let scrubbed = sender.storage.replica_for_delivery(circle, tombstone).unwrap().unwrap();
+    assert!(scrubbed.base.representations.is_empty());
+    assert_eq!(pending(recipient, PlatformKind::Android), 0);
     assert_eq!(
         pending(apple_profile.device_id, PlatformKind::MacOs),
         public_ids.len()

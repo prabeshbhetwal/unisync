@@ -6426,10 +6426,17 @@ mod tests {
         let undone = ReplicaState { scope: SharingScope::Circle, base: base.clone(), mutations: vec![restore.clone()] };
         let receiver = Storage::open_in_memory(&[1; 32]).unwrap();
         let circle = replication_circle(&receiver);
-        receiver.accept_replica(&deleted, None).unwrap();
+        let (_, delete_digest) = receiver.accept_replica(&deleted, None).unwrap();
+        let peer = DeviceId([2; 16]);
+        receiver.acknowledge_replica(peer, base.id, delete_digest).unwrap();
         receiver.run_gc(now + UNDO_GRACE_MS + 5000, u64::MAX, u64::MAX).unwrap();
         assert!(receiver.get_item(base.id).unwrap().unwrap().representations.is_empty());
         let scrubbed = receiver.replica_for_delivery(circle, base.id).unwrap().unwrap();
+        let pending = |peer| receiver.pending_replicas(
+            circle, peer, PlatformKind::Android, &ReplicaAudience::all(), "", 8,
+        ).unwrap();
+        assert!(pending(peer).is_empty());
+        assert_eq!(pending(DeviceId([3; 16])).len(), 1);
 
         let restorer = Storage::open_in_memory(&[1; 32]).unwrap();
         let restorer_circle = replication_circle(&restorer);
