@@ -47,10 +47,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.SendStageManager
-import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.StagedSendResult
+import org.unisync.android.clipboard.offerToRecipients
+import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.state.PendingShare
+import org.unisync.android.ui.state.stageAttachments
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
@@ -110,22 +115,11 @@ internal class ShareSheetRepository(
         require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
         val item = batch.records.singleOrNull()?.item
         if (item?.isAttachment == true) {
-            // Capture may already have deleted the provider copy. Resolve both entry points
-            // from the scoped record, then keep transfer-owned copies until Rust finishes.
+            // Resolve the scoped record, then keep transfer-owned copies until Rust finishes.
             val files = ClipboardFiles.get(context, item)
-            val paired = checkNotNull(UniSyncBridge.getStatus()?.peers) { "Could not check paired devices" }
-            val stage = SendStageManager.stageUris(context, files.map { it.uri(context) })
-            if (stage.failedCount != 0 || stage.stagedPaths.isEmpty() || !UniSyncBridge.visibleInWorkspace(item.id)) {
-                SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
-                error("Could not prepare every attachment. Nothing was sent.")
+            return@withContext offerFiles(context, targets, note, { UniSyncBridge.visibleInWorkspace(item.id) }) {
+                SendStageManager.stageUris(context, files.map { it.uri(context) })
             }
-            val offers = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
-            SendStageManager.refreshTransfers(context)
-            check(offers.started > 0 || offers.unconfirmed > 0) { "Could not start the transfer" }
-            return@withContext buildList {
-                if (offers.started > 0) add("Started sending to ${offers.started} of ${targets.size} devices")
-                if (offers.unconfirmed > 0) add("Check recent transfers before retrying")
-            }.joinToString(". ")
         }
 
         // workspace.sync carries no note. Only a fresh capture can save an explicit local note.
@@ -150,6 +144,40 @@ internal class ShareSheetRepository(
         if (batch.itemIds.size > 1) {
             "Confirmed $sent of ${batch.itemIds.size * targets.size} clip deliveries"
         } else if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
+    }
+
+    /** Sends files another app shared straight to [targets], without adding them to UniSync. */
+    suspend fun sendCircle(
+        context: Context,
+        share: PendingShare,
+        targets: List<PeerInfo>,
+        note: String
+    ): String = withContext(Dispatchers.IO) {
+        require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
+        check(UniSyncForegroundService.awaitEngine()) { CaptureResult.UNAVAILABLE.message }
+        offerFiles(context, targets, note, { true }) { share.stageAttachments(context) }
+    }
+
+    private suspend fun offerFiles(
+        context: Context,
+        targets: List<PeerInfo>,
+        note: String,
+        stillAvailable: () -> Boolean,
+        stageFiles: () -> StagedSendResult
+    ): String {
+        val paired = checkNotNull(UniSyncBridge.getStatus()?.peers) { "Could not check paired devices" }
+        val stage = stageFiles()
+        if (stage.failedCount != 0 || stage.stagedPaths.isEmpty() || !stillAvailable()) {
+            SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
+            error("Could not prepare every attachment. Nothing was sent.")
+        }
+        val offers = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
+        SendStageManager.refreshTransfers(context)
+        check(offers.started > 0 || offers.unconfirmed > 0) { "Could not start the transfer" }
+        return buildList {
+            if (offers.started > 0) add("Started sending to ${offers.started} of ${targets.size} devices")
+            if (offers.unconfirmed > 0) add("Check recent transfers before retrying")
+        }.joinToString(". ")
     }
 
     suspend fun sendMultiTeam(
@@ -181,22 +209,27 @@ internal class ShareSheetRepository(
  * All three destinations are visible together on the first screen. The Clipboard
  * description, Circle note and Teams message are isolated drafts; switching destinations
  * never leaks one into another.
+ *
+ * Content from another app arrives as [pending] with no [batch]. Nothing is stored or sent until
+ * the user presses a button for one of the destinations.
  */
 @Composable
 internal fun ShareBottomSheet(
     title: String,
     preview: String,
-    batch: ShareBatch,
+    batch: ShareBatch?,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
     onDone: (String) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pending: PendingShare? = null
 ) {
-    val payloadKey = batch.records.map { it.item.id to it.ticket }
-    val state = remember(payloadKey) { ShareDraftState() }
+    // Saving a pending share turns it into a batch. It is still the same draft.
+    val payloadKey = if (pending != null) Unit else batch?.records?.map { it.item.id to it.ticket }
+    val state = remember(payloadKey) { ShareDraftState(pending?.caption.orEmpty()) }
     key(payloadKey) {
-        SharePayload(title, preview, batch, peers, repository, onDone, onDismiss, modifier, state)
+        SharePayload(title, preview, batch, pending, peers, repository, onDone, onDismiss, modifier, state)
     }
 }
 
@@ -205,7 +238,8 @@ internal fun ShareBottomSheet(
 private fun SharePayload(
     title: String,
     preview: String,
-    batch: ShareBatch,
+    batch: ShareBatch?,
+    pending: PendingShare?,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
     onDone: (String) -> Unit,
@@ -220,11 +254,16 @@ private fun SharePayload(
     val session = remember(repository, state) { TeamShareSession(scope, repository, state) { done(it) } }
     var existingDescription by remember { mutableStateOf<String?>(null) }
 
-    val item = batch.records.singleOrNull()?.item
+    val item = batch?.records?.singleOrNull()?.item
+    val editable = batch?.editable ?: true
     LaunchedEffect(item?.id) {
-        if (item != null && !batch.editable) {
+        if (item != null && !editable) {
             existingDescription = runCatching { repository.existingDescription(item.id) }.getOrNull()
         }
+    }
+
+    suspend fun saved(): ShareBatch = batch ?: checkNotNull(pending?.save?.invoke()) {
+        "Added to UniSync. Send verification codes one at a time from the app."
     }
 
     fun send(action: suspend () -> String) {
@@ -302,13 +341,15 @@ private fun SharePayload(
             when (state.destination) {
                 ShareDestination.CLIPBOARD -> ClipboardDestination(
                     state = state,
-                    editable = batch.editable,
+                    editable = editable || pending != null,
                     existingDescription = existingDescription,
                     busy = state.busy,
                     onSave = {
                         send {
                             val tags = state.tags()
-                            for ((clip, ticket) in batch.records) {
+                            val target = batch ?: pending?.save?.invoke() ?: return@send "Added to UniSync"
+                            if (!target.editable) return@send "Already in UniSync. Its description and tags are unchanged."
+                            for ((clip, ticket) in target.records) {
                                 checkNotNull(ticket)
                                 check(repository.setMetadata(clip.id, ticket, state.clipboardDescription)) {
                                     "Could not save the clipboard description"
@@ -324,19 +365,44 @@ private fun SharePayload(
                     state = state,
                     peers = peers.filterNot { it.isSelf },
                     busy = state.busy,
-                    attachment = item?.isAttachment == true,
-                    canSaveLocalNote = batch.editable,
+                    attachment = pending?.attachments?.isNotEmpty() ?: (item?.isAttachment == true),
+                    canSaveLocalNote = editable,
                     onSend = { targets ->
-                        send { repository.sendCircle(context, batch, targets, state.circleNote) }
+                        send {
+                            if (pending != null && pending.attachments.isNotEmpty()) {
+                                repository.sendCircle(context, pending, targets, state.circleNote)
+                            } else {
+                                repository.sendCircle(context, saved(), targets, state.circleNote)
+                            }
+                        }
                     }
                 )
 
-                ShareDestination.TEAMS -> TeamsDestination(
-                    state = state,
-                    itemIds = batch.itemIds,
-                    repository = repository,
-                    session = session
-                )
+                ShareDestination.TEAMS -> if (batch != null) {
+                    TeamsDestination(
+                        state = state,
+                        itemIds = batch.itemIds,
+                        repository = repository,
+                        session = session
+                    )
+                } else {
+                    // The team checks work on a stored clip, so storing it is the user's choice.
+                    Text(
+                        "This is added to UniSync before it is checked for your teams.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.text.secondary
+                    )
+                    Button(
+                        onClick = {
+                            state.beginSend()
+                            scope.launch {
+                                state.stop(runCatching { saved() }.exceptionOrNull()?.message)
+                            }
+                        },
+                        enabled = !state.busy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (state.busy) "Adding…" else "Add and choose teams") }
+                }
             }
         }
     }

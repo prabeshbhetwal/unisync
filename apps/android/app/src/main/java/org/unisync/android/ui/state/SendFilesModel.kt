@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.SendStageManager
+import org.unisync.android.clipboard.notEnoughSpace
 import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.nativebridge.UniSyncBridge
 
@@ -39,6 +40,7 @@ internal class SendFilesModel : ViewModel() {
     }
 
     private suspend fun offer(context: Context, uris: List<Uri>, targets: List<String>, note: String): SendFeedback {
+        notEnoughSpace(context, uris)?.let { return SendFeedback(false, it, null) }
         val stage = runCatching { SendStageManager.stageUris(context, uris) }.getOrNull()
         if (stage == null || stage.stagedPaths.isEmpty()) {
             return SendFeedback(false, "Couldn't read the selected files. Try picking them again.", null)

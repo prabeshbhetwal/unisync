@@ -258,11 +258,11 @@ internal object ShareSheetLogic {
  * Compose-observable share draft. Every destination keeps its own private text field;
  * switching [destination] never copies content between them.
  */
-internal class ShareDraftState {
+internal class ShareDraftState(caption: String = "") {
     var destination by mutableStateOf(ShareDestination.CLIPBOARD)
-    var clipboardDescription by mutableStateOf("")
-    var circleNote by mutableStateOf("")
-    var teamMessage by mutableStateOf("")
+    var clipboardDescription by mutableStateOf(caption)
+    var circleNote by mutableStateOf(caption)
+    var teamMessage by mutableStateOf(caption)
     var tagsText by mutableStateOf("")
     var circleDeviceIds by mutableStateOf(setOf<String>())
     var teamSelections by mutableStateOf(mapOf<String, TeamShareSelection>())
