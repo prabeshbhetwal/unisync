@@ -410,9 +410,11 @@ private fun DeviceRow(peer: PeerInfo, actions: ClipActions) {
                 Button(
                     onClick = {
                         confirmRevoke = false
-                        scope.launch(Dispatchers.IO) {
-                            val ok = runCatching { UniSyncBridge.revokeDevice(peer.deviceId).optBoolean("ok", true) }
-                                .getOrDefault(false)
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                runCatching { UniSyncBridge.revokeDevice(peer.deviceId).optBoolean("ok", false) }
+                                    .getOrDefault(false)
+                            }
                             if (ok) actions.confirmFeedback() else actions.rejectFeedback()
                             actions.message(if (ok) "$name revoked" else "Couldn't revoke $name")
                         }

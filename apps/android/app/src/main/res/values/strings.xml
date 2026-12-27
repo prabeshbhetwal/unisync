@@ -4,4 +4,12 @@
     <string name="shortcut_shelf">Quick Shelf</string>
     <string name="shortcut_inbox">Team Inbox</string>
     <string name="shortcut_stack">Copied Stack</string>
+    <string name="channel_team_offers_name">UniSync Team Offers</string>
+    <string name="channel_team_offers_desc">Incoming Team Inbox offers waiting for your decision</string>
+    <string name="notif_action_review_offer">Review in Inbox</string>
+    <string name="notif_recovery_title">UniSync background sync paused</string>
+    <string name="notif_recovery_body">Android paused background sync after restart. Tap to resume encrypted sync.</string>
+    <string name="settings_battery_title">Background battery</string>
+    <string name="settings_battery_unrestricted">Unrestricted</string>
+    <string name="settings_battery_optimized">Optimized</string>
 </resources>

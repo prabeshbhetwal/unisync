@@ -21,6 +21,56 @@ private const val NEARBY_WAITING = "teams.nearbyWaiting"
 
 internal const val HOST_CHOOSES_TEAM = "00000000000000000000000000000000"
 
+internal object TeamPolicyCatalog {
+    val durations: LinkedHashMap<String, String> = linkedMapOf(
+        "session" to "4 hours",
+        "today" to "12 hours",
+        "persistent" to "Until dissolved"
+    )
+    val joinPolicies: LinkedHashMap<String, String> = linkedMapOf(
+        "code_and_nearby" to "Code, QR or nearby approval",
+        "code_or_qr_only" to "Code or QR only",
+        "locked" to "Locked"
+    )
+    val deliveryRules: LinkedHashMap<String, String> = linkedMapOf(
+        "ask_every_time" to "Ask every time",
+        "auto_accept_under_10mb" to "Auto-accept up to 10 MB",
+        "auto_accept_all" to "Auto-accept all"
+    )
+
+    fun createTeamArgs(
+        name: String,
+        monogram: String,
+        ttl: String,
+        joinPolicy: String,
+        mesh: Boolean,
+        stealth: Boolean
+    ): JSONObject {
+        require(ttl in durations) { "Unsupported team duration: $ttl" }
+        require(joinPolicy in joinPolicies) { "Unsupported join policy: $joinPolicy" }
+        val cleanMonogram = monogram.filter { c -> c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' }.take(2).uppercase()
+        return JSONObject()
+            .put("name", name.trim())
+            .put("monogram", cleanMonogram)
+            .put("ttl", ttl)
+            .put("joinPolicy", joinPolicy)
+            .put("mesh", mesh)
+            .put("stealth", stealth && joinPolicy != "locked")
+    }
+
+    fun policyCommand(teamId: String, teamName: String, epoch: Long, currentPolicy: String, nextPolicy: String): TeamCommand? {
+        if (nextPolicy == currentPolicy || nextPolicy !in deliveryRules) return null
+        val automatic = nextPolicy != "ask_every_time"
+        return TeamCommand(
+            operation = "policy",
+            args = JSONObject().put("id", teamId).put("epoch", epoch).put("policy", nextPolicy),
+            success = "Inbox setting saved",
+            confirm = if (automatic) deliveryRules[nextPolicy] else null,
+            detail = "This setting applies to everyone in $teamName. Flagged sensitive items still require approval."
+        )
+    }
+}
+
 internal data class TeamCommand(
     val operation: String,
     val args: JSONObject,

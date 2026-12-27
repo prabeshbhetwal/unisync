@@ -5,7 +5,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import org.unisync.android.R
 import org.unisync.android.nativebridge.PasteItem
@@ -22,6 +24,27 @@ object OtpNotificationManager {
     const val OTP_CHANNEL_ID = "unisync_otp_codes"
     private const val OTP_NOTIFICATION_BASE_ID = 14500
     private const val EXTRA_MASKED = "org.unisync.android.extra.OTP_MASKED"
+    private const val MAX_ANNOUNCED_IDS = 512
+
+    private val announcedGuard = Any()
+    private val announcedOtpIds = LinkedHashSet<String>()
+
+    private fun recordAnnounced(itemId: String) {
+        synchronized(announcedGuard) {
+            announcedOtpIds.remove(itemId)
+            announcedOtpIds.add(itemId)
+            while (announcedOtpIds.size > MAX_ANNOUNCED_IDS) {
+                val oldest = announcedOtpIds.iterator().next()
+                announcedOtpIds.remove(oldest)
+            }
+        }
+    }
+
+    internal fun resetAnnouncedForTesting() {
+        synchronized(announcedGuard) {
+            announcedOtpIds.clear()
+        }
+    }
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -50,6 +73,60 @@ object OtpNotificationManager {
         val allowed = if (UniSyncPrefs.otpSyncEnabled(context)) {
             activeOtps().filter { it.canNotify() }.mapTo(mutableSetOf()) { it.id }
         } else emptySet()
+        cancelDisallowed(context, manager, posted, allowed)
+    }
+
+    /**
+     * Reconciles posted OTP alerts AND posts any active, visible remote OTP from [activeOtps]
+     * that was not yet announced (guaranteeing no incoming OTP is lost even if a heavy burst
+     * overflowed the remote-paste event buffer). Returns newly posted OTP items.
+     */
+    internal fun reconcileAndSyncIncoming(
+        context: Context,
+        activeOtps: () -> List<PasteItem> = UniSyncBridge::listActiveOtps,
+        localDeviceId: String? = UniSyncBridge.status.value?.deviceId,
+        isVisible: (String) -> Boolean = UniSyncBridge::visibleInWorkspace,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<PasteItem> {
+        val appContext = context.applicationContext
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return emptyList()
+        val posted = runCatching { manager.activeNotifications }.getOrNull()
+            ?.filter { it.notification.channelId == OTP_CHANNEL_ID }.orEmpty()
+
+        if (!UniSyncPrefs.otpSyncEnabled(appContext)) {
+            if (posted.isNotEmpty()) {
+                cancelDisallowed(appContext, manager, posted, emptySet())
+            }
+            return emptyList()
+        }
+
+        val current = runCatching { activeOtps() }.getOrDefault(emptyList())
+        val activeNotifiable = current.filter { it.canNotify(nowMs) }
+        if (posted.isNotEmpty()) {
+            val allowed = activeNotifiable.mapTo(mutableSetOf()) { it.id }
+            cancelDisallowed(appContext, manager, posted, allowed)
+        }
+
+        if (localDeviceId.isNullOrBlank()) return emptyList()
+        val newlyPosted = mutableListOf<PasteItem>()
+        for (item in activeNotifiable) {
+            if (item.originDeviceId == localDeviceId) continue
+            val alreadyAnnounced = synchronized(announcedGuard) { item.id in announcedOtpIds }
+            if (alreadyAnnounced) continue
+            if (!runCatching { isVisible(item.id) }.getOrDefault(false)) continue
+            if (postIncomingOtp(appContext, item, nowMs)) {
+                newlyPosted.add(item)
+            }
+        }
+        return newlyPosted
+    }
+
+    private fun cancelDisallowed(
+        context: Context,
+        manager: NotificationManager,
+        posted: List<StatusBarNotification>,
+        allowed: Set<String>
+    ) {
         val mask = UniSyncPrefs.otpMaskByDefault(context)
         for (alert in posted) {
             val extras = alert.notification.extras
@@ -102,8 +179,12 @@ object OtpNotificationManager {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        // Android ignores extras when identifying PendingIntents. The item URI keeps
+        // actions distinct even when two OTPs map to the same numeric notification ID.
+        val itemUri = Uri.Builder().scheme("unisync-otp").authority("item").appendPath(item.id).build()
         val copyIntent = Intent(appContext, OtpNotificationActionReceiver::class.java).apply {
             action = OtpNotificationActionReceiver.ACTION_COPY_OTP
+            data = itemUri
             putExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
             putExtra(OtpNotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
         }
@@ -116,6 +197,7 @@ object OtpNotificationManager {
 
         val burnIntent = Intent(appContext, OtpNotificationActionReceiver::class.java).apply {
             action = OtpNotificationActionReceiver.ACTION_BURN_OTP
+            data = itemUri
             putExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
             putExtra(OtpNotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
         }
@@ -145,14 +227,22 @@ object OtpNotificationManager {
             .build()
 
         runCatching {
-            appContext.getSystemService(NotificationManager::class.java)?.notify(notifId, notification)
+            appContext.getSystemService(NotificationManager::class.java)?.notify(item.id, notifId, notification)
         }
+        recordAnnounced(item.id)
         return true
     }
 
-    fun cancel(context: Context, notificationId: Int) {
+    fun cancel(context: Context, itemId: String, notificationId: Int) {
         runCatching {
-            context.getSystemService(NotificationManager::class.java)?.cancel(notificationId)
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            manager.cancel(itemId, notificationId)
+            // An action from a notification posted before an update can still arrive.
+            if (manager.activeNotifications.any {
+                    it.tag == null && it.id == notificationId &&
+                        it.notification.extras.getString(OtpNotificationActionReceiver.EXTRA_ITEM_ID) == itemId
+                }
+            ) manager.cancel(notificationId)
         }
     }
 }
