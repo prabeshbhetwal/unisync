@@ -4919,12 +4919,39 @@ async fn approve_plugin(
 async fn revoke_plugin(state: State<'_, Arc<AppState>>, plugin_id: String) -> Result<(), String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        st.plugin_host
-            .revoke(&plugin_id)
-            .map_err(|e| e.to_string())
+        st.plugin_host.revoke(&plugin_id).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+async fn build_plugin_input(
+    engine: &Arc<UniSyncEngine>,
+    mut record: PasteRecord,
+) -> Result<PluginInput, String> {
+    for representation in &mut record.representations {
+        if representation.blob_ref.is_none()
+            || !matches!(
+                representation.rep_type,
+                PasteType::Text
+                    | PasteType::Url
+                    | PasteType::Color
+                    | PasteType::Html
+                    | PasteType::Rtf
+            )
+        {
+            continue;
+        }
+        let bytes = engine
+            .load_representation_bytes(record.id, representation, Some(record.origin_device_id))
+            .await
+            .map_err(|_| "The full clipboard item is unavailable. Try again when it is online.")?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err("The clipboard item's text is damaged.".into());
+        }
+        representation.inline_data = Some(bytes);
+    }
+    Ok(PluginInput::from_record(&record))
 }
 
 #[tauri::command]
@@ -4934,13 +4961,10 @@ async fn run_plugin_on_item(
     item_id: String,
 ) -> Result<String, String> {
     let id = Uuid::parse_str(&item_id).map_err(|e| e.to_string())?;
-    let rec = state
-        .engine
-        .storage()
-        .get_item(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "item not found".to_string())?;
-    let input = PluginInput::from_record(&rec);
+    state.overlays.require_visible_content()?;
+    let rec =
+        load_paste_candidate(&state.engine, id)?.ok_or_else(|| "item not found".to_string())?;
+    let input = build_plugin_input(&state.engine, rec).await?;
     let action = state
         .plugin_host
         .run_plugin(&plugin_id, &input)
