@@ -1,0 +1,7 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "chrome", "vite/client"]
+  },
+  "include": ["*.pw.ts", "../../playwright.config.ts"]
+}

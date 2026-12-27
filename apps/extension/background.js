@@ -4,6 +4,8 @@ const hosts = ["org.unisync.host", "org.unisync.desktop"];
 const limit = 250;
 const PROBE_TTL_MS = 10_000;
 const OTP_CACHE_TTL_MS = 3_000;
+const BG_ALARM_NAME = "unisync-bg-sync";
+const BG_ALARM_PERIOD_MIN = 1;
 const DEFAULT_APPCAST_URL =
   "https://github.com/prabeshbhetwal/unisync/releases/latest/download/appcast.xml";
 const DEFAULT_OTP_SETTINGS = Object.freeze({
@@ -23,9 +25,18 @@ let activeHost;
 let lastProbeAt = 0;
 let queue = Promise.resolve();
 let vaultKeyPromise;
-let otpCache = { items: null, fetchedAt: 0, desktopActive: false };
+let otpCache = { items: null, fetchedAt: 0, desktopActive: false, generation: 0, fetchSeq: 0 };
+let otpCacheGeneration = 0;
+let otpFetchSeq = 0;
+const otpCacheInstanceId =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `sw-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+let otpSessionWriteQueue = Promise.resolve();
+let otpSessionPending = 0;
 let otpSettingsCache = null;
 let spaceSettingsCache = null;
+let maintenanceInFlight = null;
 
 function parseRelease(value) {
   const match = String(value).trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/i);
@@ -546,15 +557,43 @@ function rankOtpItems(items, hostname, now = Date.now()) {
   return scored.map((entry) => entry.item);
 }
 
-function invalidateOtpCache() {
-  otpCache = { items: null, fetchedAt: 0, desktopActive: Boolean(activeHost) };
-  try {
-    if (extension.storage?.session) {
-      void extension.storage.session.remove("unisync_active_otps_cache");
+function scheduleOtpSessionOp(op) {
+  if (!extension.storage?.session) return Promise.resolve();
+  const run = () => {
+    try {
+      return Promise.resolve(op());
+    } catch {
+      return Promise.resolve();
     }
-  } catch {
-    /* session storage optional */
-  }
+  };
+  const next = otpSessionPending === 0 ? run() : otpSessionWriteQueue.catch(() => {}).then(run);
+  otpSessionPending += 1;
+  const settled = next.catch(() => {}).finally(() => {
+    otpSessionPending -= 1;
+  });
+  otpSessionWriteQueue = settled;
+  return settled;
+}
+
+function invalidateOtpCache() {
+  otpCacheGeneration += 1;
+  const gen = otpCacheGeneration;
+  otpCache = {
+    items: null,
+    fetchedAt: 0,
+    desktopActive: Boolean(activeHost),
+    generation: gen,
+    fetchSeq: otpFetchSeq,
+  };
+  void scheduleOtpSessionOp(async () => {
+    const session = extension.storage.session;
+    try {
+      await session.remove("unisync_active_otps_cache");
+    } catch {
+      // Best effort only. Reads still check the generation if both writes fail.
+      await session.set({ unisync_active_otps_cache: null });
+    }
+  });
 }
 
 function native(host, message, timeoutMs = 900) {
@@ -623,27 +662,109 @@ async function saveCachedProbe(host) {
   }
 }
 
+async function clearCachedProbe() {
+  activeHost = undefined;
+  lastProbeAt = 0;
+  try {
+    if (extension.storage?.session) {
+      await extension.storage.session.remove("unisync_desktop_probe");
+    }
+  } catch {
+    /* session storage optional */
+  }
+}
+
+async function probeHosts(excludeSet = null) {
+  const candidates = excludeSet ? hosts.filter((h) => !excludeSet.has(h)) : hosts;
+  if (!candidates.length) return [];
+  const results = await Promise.all(
+    candidates.map(async (host) => ((await native(host, { op: "ping", type: "ping" }))?.ok ? host : null)),
+  );
+  return results.filter(Boolean);
+}
+
 async function probe(force = false) {
   if (!force) {
     const cached = await readCachedProbe();
     if (cached.fresh) return { ok: true, desktopActive: Boolean(cached.activeHost) };
   }
-  const results = await Promise.all(
-    hosts.map(async (host) => ((await native(host, { op: "ping", type: "ping" }))?.ok ? host : null)),
-  );
-  const found = results.find(Boolean) || undefined;
+  const healthy = await probeHosts();
+  const found = healthy[0] || undefined;
   await saveCachedProbe(found);
   return { ok: true, desktopActive: Boolean(found) };
 }
 
-async function resolveActiveHost(allowProbe = false) {
+async function resolveActiveHost(allowProbe = true, forceProbe = false) {
   const cached = await readCachedProbe();
   if (cached.activeHost) return cached.activeHost;
-  if (!cached.fresh && allowProbe) {
+  if ((forceProbe || !cached.fresh) && allowProbe) {
     await probe(true);
     return activeHost;
   }
   return undefined;
+}
+
+function isNativeReplyFailure(reply, message) {
+  if (reply?.ok !== true) return true;
+  // IPC can acknowledge the request even when the item was absent. "burned"
+  // echoes the requested flag, so it alone cannot confirm consumption.
+  const result = reply.data ?? reply;
+  if (message.op === "consume_otp") {
+    return result.consumed !== true || (message.burn && result.burned !== true);
+  }
+  if (message.op === "dismiss_otp") return result.dismissed !== true;
+  return false;
+}
+
+async function nativeWithFailover(message, timeoutMs = 1200, { forceProbe = false } = {}) {
+  const initialHost = await resolveActiveHost(true, forceProbe);
+  if (!initialHost) {
+    return { host: null, reply: null, desktopActive: false, attemptedHosts: [] };
+  }
+
+  const triedHosts = new Set([initialHost]);
+  const initialReply = await native(initialHost, message, timeoutMs);
+  if (!isNativeReplyFailure(initialReply, message)) {
+    return {
+      host: initialHost,
+      reply: initialReply,
+      desktopActive: true,
+      attemptedHosts: [initialHost],
+    };
+  }
+
+  // Primary host failed (null/timeout/disconnect, { ok: false }, or op-level non-execution).
+  // Exclude already-failed hosts when probing alternates so a primary host that still answers `ping`
+  // cannot be re-picked instead of trying the alternate healthy host.
+  let lastErrorReply = initialReply && typeof initialReply === "object" ? initialReply : null;
+  await clearCachedProbe();
+  const alternateHealthy = await probeHosts(triedHosts);
+
+  for (const altHost of alternateHealthy) {
+    triedHosts.add(altHost);
+    const altReply = await native(altHost, message, timeoutMs);
+    if (!isNativeReplyFailure(altReply, message)) {
+      await saveCachedProbe(altHost);
+      return {
+        host: altHost,
+        reply: altReply,
+        desktopActive: true,
+        attemptedHosts: Array.from(triedHosts),
+      };
+    }
+    if (altReply && typeof altReply === "object") {
+      lastErrorReply = altReply;
+    }
+  }
+
+  // Every reachable host failed this operation; clear cached probe so we never pin a failing host.
+  await clearCachedProbe();
+  return {
+    host: null,
+    reply: lastErrorReply,
+    desktopActive: false,
+    attemptedHosts: Array.from(triedHosts),
+  };
 }
 
 function openVaultDb() {
@@ -836,27 +957,63 @@ function extractSimpleOtpFallback(rawText, meta = {}, now = Date.now(), ttlSecs 
   if (!trimmed || trimmed.length > 2048) return null;
   let code = "";
   let confidence = 85;
-  if (/^(?:[A-Z]{1,2}-\d{6}|\d{6}|\d{3}[-\s]\d{3})$/.test(trimmed)) {
+  let explicitDomainHint;
+  // WebOTP format: "@domain.com #123456"
+  const webOtpMatch = /(?:^|\s)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)\s+#([A-Za-z0-9]{4,8})\b/i.exec(trimmed);
+  if (webOtpMatch) {
+    explicitDomainHint = webOtpMatch[1].toLowerCase().replace(/^www\./, "");
+    code = webOtpMatch[2];
+    confidence = 97;
+  } else if (/^(?:[A-Z]{1,2}-\d{6}|\d{6}|\d{3}[-\s]\d{3})$/.test(trimmed)) {
     code = trimmed;
     confidence = /^[A-Z]{1,2}-\d{6}$/.test(trimmed) ? 94 : 84;
   } else if (
-    /\b(?:otp|one[\s-]?time|verification[\s-]?code|security[\s-]?code|2fa|mfa|passcode|auth[\s-]?code|confirm[\s-]?code)\b/i.test(
+    /\b(?:otp|one[\s-]?time|verification[\s-]?code|security[\s-]?code|2fa|mfa|passcode|auth(?:entication)?[\s-]?code|confirm(?:ation)?[\s-]?code|login[\s-]?code|sign[\s-]?in[\s-]?code)\b/i.test(
       trimmed,
     )
   ) {
-    const m = /(?:^|[\s:(])([A-Z]{1,3}-\d{4,8}|\d{3}[-\s]\d{3}|\d{4,8})(?=$|[\s.,;!?)])/.exec(
-      trimmed,
-    );
-    if (m) {
-      code = m[1];
+    const codeRe =
+      /(^|[\s:(\["'#=+$€£¥])(?:([A-Z]{1,3}-\d{4,8})|(\d{3}[-\s]\d{3})|(\d{4,8}))(?=$|[\s.,;!?\])"'])/g;
+    let m;
+    while ((m = codeRe.exec(trimmed)) !== null) {
+      const lead = m[1] || "";
+      const candidate = (m[2] || m[3] || m[4] || "").trim();
+      const candidateStart = m.index + lead.length;
+      const prefixCtx = trimmed
+        .slice(Math.max(0, candidateStart - 32), candidateStart)
+        .toLowerCase();
+      if (
+        /[$€£¥+]\s*$/.test(prefixCtx) ||
+        /\b(?:order|invoice|receipt|account|acct|ref|reference|ticket|case|tracking|tel|phone|call)(?:\s+(?:no\.?|num(?:ber)?|id))?[\s:=#-]*$/i.test(
+          prefixCtx,
+        )
+      ) {
+        continue;
+      }
+      const suffixCtx = trimmed
+        .slice(candidateStart + candidate.length, candidateStart + candidate.length + 16)
+        .toLowerCase();
+      if (
+        /^\s*(?:minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|usd|eur|gbp|aud)\b/.test(
+          suffixCtx,
+        )
+      ) {
+        continue;
+      }
+      const norm = normalizeOtpCode(candidate);
+      if (norm.length < 4 || norm.length > 8 || /^(?:19|20)\d{2}$/.test(norm)) continue;
+      code = candidate;
       confidence = 90;
+      break;
     }
   }
   if (!code) return null;
   const normalizedCode = normalizeOtpCode(code);
   const combined = [meta.sender, meta.title, trimmed].filter(Boolean).join(" ");
   const domainMatch = /@([a-z0-9-]+(?:\.[a-z0-9-]+)+)/i.exec(combined);
-  const domainHint = domainMatch ? domainMatch[1].toLowerCase().replace(/^www\./, "") : undefined;
+  const domainHint =
+    explicitDomainHint ||
+    (domainMatch ? domainMatch[1].toLowerCase().replace(/^www\./, "") : undefined);
   const serviceName = meta.sender ? String(meta.sender).trim().slice(0, 48) : undefined;
   const ttl = Math.max(60, Math.min(3600, Number(ttlSecs) || 300));
   return {
@@ -873,105 +1030,149 @@ function extractSimpleOtpFallback(rawText, meta = {}, now = Date.now(), ttlSecs 
   };
 }
 
-async function readSessionOtpCache(now) {
-  if (otpCache.items && now - otpCache.fetchedAt < OTP_CACHE_TTL_MS) {
-    return otpCache;
+async function readSessionOtpCache(now, expectedGen) {
+  if (expectedGen !== otpCacheGeneration) return null;
+  if (otpCache.items !== null) {
+    return now - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
   }
+  const fetchSeq = otpFetchSeq;
+  if (!extension.storage?.session) return null;
   try {
-    if (extension.storage?.session) {
-      const { unisync_active_otps_cache: cached } =
-        await extension.storage.session.get("unisync_active_otps_cache");
-      if (cached && Array.isArray(cached.items) && now - cached.fetchedAt < OTP_CACHE_TTL_MS) {
-        otpCache = cached;
-        return otpCache;
-      }
+    while (otpSessionPending > 0) {
+      await otpSessionWriteQueue;
+      if (expectedGen !== otpCacheGeneration) return null;
+    }
+    const { unisync_active_otps_cache: cached } =
+      await extension.storage.session.get("unisync_active_otps_cache");
+    if (expectedGen !== otpCacheGeneration) return null;
+    const checkNow = Date.now();
+    if (otpCache.items !== null) {
+      return checkNow - otpCache.fetchedAt < OTP_CACHE_TTL_MS ? otpCache : null;
+    }
+    // A failed remove can leave an otherwise fresh entry behind, even across
+    // worker restarts. Only the worker that wrote it knows its generation.
+    if (
+      cached?.instanceId === otpCacheInstanceId &&
+      cached.generation === expectedGen &&
+      cached.fetchSeq === fetchSeq &&
+      fetchSeq === otpFetchSeq &&
+      Array.isArray(cached.items) &&
+      checkNow >= cached.fetchedAt &&
+      checkNow - cached.fetchedAt < OTP_CACHE_TTL_MS
+    ) {
+      otpCache = cached;
+      return otpCache;
     }
   } catch {
-    /* session storage optional */
+    /* Session storage is optional. Fall back to a live read. */
   }
   return null;
 }
 
-async function saveSessionOtpCache(items, desktopActive, fetchedAt) {
-  otpCache = { items, fetchedAt, desktopActive };
-  try {
-    if (extension.storage?.session) {
-      await extension.storage.session.set({
-        unisync_active_otps_cache: otpCache,
-      });
+async function saveSessionOtpCache(items, desktopActive, fetchedAt, generation, fetchSeq) {
+  if (generation !== otpCacheGeneration || fetchSeq < otpCache.fetchSeq) return;
+  const snapshot = { items, desktopActive, fetchedAt, generation, fetchSeq, instanceId: otpCacheInstanceId };
+  otpCache = snapshot;
+  await scheduleOtpSessionOp(() => {
+    if (otpCache === snapshot) {
+      return extension.storage.session.set({ unisync_active_otps_cache: snapshot });
     }
-  } catch {
-    /* session storage optional */
-  }
+  });
 }
 
 async function getActiveOtps(hostname = "", force = false) {
-  const now = Date.now();
+  const genBeforeSettings = otpCacheGeneration;
   const settings = await getOtpSettings();
 
-  if (!force) {
-    const cached = await readSessionOtpCache(now);
-    if (cached) {
-      const ranked = rankOtpItems(cached.items, hostname, now);
+  if (!force && genBeforeSettings === otpCacheGeneration) {
+    const now = Date.now();
+    const genBeforeSession = otpCacheGeneration;
+    const cached = await readSessionOtpCache(now, genBeforeSession);
+    if (cached && genBeforeSession === otpCacheGeneration) {
+      const rankNow = Date.now();
+      const ranked = rankOtpItems(otpCache.items, hostname, rankNow);
       return {
         ok: true,
         items: ranked,
         settings,
-        desktopActive: cached.desktopActive,
+        desktopActive: otpCache.desktopActive,
         cached: true,
       };
     }
   }
 
-  const host = await resolveActiveHost(force);
-  const desktopItems = [];
-  let desktopActive = Boolean(host);
-
-  if (host) {
-    const reply = await native(host, { op: "active_otps" }, 450);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const fetchNow = Date.now();
+    const genAtStart = otpCacheGeneration;
+    const fetchSeq = ++otpFetchSeq;
+    const { reply, desktopActive } = await nativeWithFailover({ op: "active_otps" }, 450);
+    const desktopItems = [];
     if (reply?.ok && Array.isArray(reply.data)) {
       for (const raw of reply.data) {
         const normalized = normalizeWireOtpItem(raw, true);
         if (normalized) desktopItems.push(normalized);
       }
-    } else if (reply === null) {
-      desktopActive = false;
     }
-  }
 
-  const localItems = [];
-  try {
-    const { items: stored } = await getItems();
-    for (const item of stored) {
-      if (item.removedUntil || item.otpDismissed || !item.otpInfo) continue;
-      const normalized = normalizeWireOtpItem(item, false);
-      if (normalized) localItems.push(normalized);
+    const localItems = [];
+    try {
+      const { items: stored } = await getItems();
+      for (const item of stored) {
+        if (item.removedUntil || item.otpDismissed || !item.otpInfo) continue;
+        const normalized = normalizeWireOtpItem(item, false);
+        if (normalized) localItems.push(normalized);
+      }
+    } catch {
+      /* vault unavailable; still return desktop OTPs */
     }
-  } catch {
-    /* vault unavailable; still return desktop OTPs */
+
+    // Reject/discard any fetch invalidated mid-flight by a burn/dismiss/capture/mutation and re-fetch fresh state.
+    if (genAtStart !== otpCacheGeneration) {
+      continue;
+    }
+
+    // Merge desktop + local OTPs, preferring desktop records when deduplicating by id or normalized_code
+    const merged = [];
+    const seenIds = new Set();
+    const seenCodes = new Set();
+    const filterNow = Date.now();
+    for (const item of [...desktopItems, ...localItems]) {
+      const exp = item.expires_at_ms ?? item.expiresAtMs;
+      if (typeof exp === "number" && exp > 0 && exp <= filterNow) continue;
+      const normCode = item.otp_info.normalized_code;
+      if (seenIds.has(item.id)) continue;
+      if (normCode && seenCodes.has(normCode)) continue;
+      seenIds.add(item.id);
+      if (normCode) seenCodes.add(normCode);
+      merged.push(item);
+    }
+
+    await saveSessionOtpCache(merged, desktopActive, fetchNow, genAtStart, fetchSeq);
+    // A mutation or newer fetch may have completed while session.set was pending.
+    if (genAtStart !== otpCacheGeneration) continue;
+    return {
+      ok: true,
+      items: rankOtpItems(otpCache.items, hostname, Date.now()),
+      settings,
+      desktopActive: otpCache.desktopActive,
+      cached: false,
+    };
   }
 
-  // Merge desktop + local OTPs, preferring desktop records when deduplicating by id or normalized_code
-  const merged = [];
-  const seenIds = new Set();
-  const seenCodes = new Set();
-  for (const item of [...desktopItems, ...localItems]) {
-    const exp = item.expires_at_ms ?? item.expiresAtMs;
-    if (typeof exp === "number" && exp > 0 && exp <= now) continue;
-    const normCode = item.otp_info.normalized_code;
-    if (seenIds.has(item.id)) continue;
-    if (normCode && seenCodes.has(normCode)) continue;
-    seenIds.add(item.id);
-    if (normCode) seenCodes.add(normCode);
-    merged.push(item);
+  if (otpCache.items !== null && otpCache.generation === otpCacheGeneration) {
+    return {
+      ok: true,
+      items: rankOtpItems(otpCache.items, hostname, Date.now()),
+      settings,
+      desktopActive: otpCache.desktopActive,
+      cached: true,
+    };
   }
-
-  await saveSessionOtpCache(merged, desktopActive, now);
   return {
     ok: true,
-    items: rankOtpItems(merged, hostname, now),
+    items: [],
     settings,
-    desktopActive,
+    desktopActive: Boolean(activeHost),
     cached: false,
   };
 }
@@ -985,6 +1186,7 @@ async function dispatchVault(msg) {
   );
   let changed = stored.length !== items.length;
   let createdId = null;
+  let handledLocal = false;
 
   switch (msg.type) {
     case "GET_STATE":
@@ -1062,6 +1264,7 @@ async function dispatchVault(msg) {
           };
         }
         changed = true;
+        handledLocal = true;
       }
       break;
     }
@@ -1073,6 +1276,7 @@ async function dispatchVault(msg) {
         delete nextItem.expiresAtMs;
         items[idx] = nextItem;
         changed = true;
+        handledLocal = true;
       }
       break;
     }
@@ -1101,6 +1305,7 @@ async function dispatchVault(msg) {
     items: normalizedKept,
     corrupted,
     createdId,
+    handledLocal,
     desktopActive: Boolean(cachedProbe.activeHost),
     version: extension.runtime.getManifest().version,
     lastUpdateCheck: extra.unisync_last_update_check || null,
@@ -1155,25 +1360,43 @@ async function dispatchAsync(msg) {
 
   if (action === "consume_otp" || action === "CONSUME_OTP") {
     const itemId = String(msg.item_id || msg.itemId || "").trim();
-    if (!itemId) return { ok: false, error: "missing item_id" };
+    if (!itemId) return { ok: false, consumed: false, burned: false, error: "missing item_id" };
     const settings = await getOtpSettings();
     const burn = typeof msg.burn === "boolean" ? msg.burn : Boolean(settings.burnAfterPaste);
+    const explicitDesktop = Boolean(msg.fromDesktop ?? msg.from_desktop);
     invalidateOtpCache();
 
-    let desktopReply = null;
-    const host = await resolveActiveHost(false);
-    if (host) {
-      desktopReply = await native(
-        host,
-        { op: "consume_otp", item_id: itemId, burn },
-        1200,
-      );
-    }
+    const { host, reply: desktopReply, attemptedHosts } = await nativeWithFailover(
+      { op: "consume_otp", item_id: itemId, burn },
+      1200,
+    );
+    // Invalidate again after the native call so any in-flight get_active_otps cannot re-cache the pre-burn OTP.
+    invalidateOtpCache();
     const localReply = await enqueueVault({
       type: "CONSUME_OTP_LOCAL",
       item_id: itemId,
       burn,
     }).catch(() => null);
+
+    const desktopSucceeded = Boolean(host);
+    const localHandled = Boolean(localReply?.handledLocal);
+    const desktopAttempted = attemptedHosts.length > 0;
+
+    if (explicitDesktop ? !desktopSucceeded : !desktopSucceeded && !localHandled) {
+      return {
+        ok: false,
+        consumed: false,
+        burned: false,
+        desktop: desktopReply,
+        items: localReply?.items,
+        error:
+          desktopReply?.error ||
+          (desktopAttempted
+            ? "Desktop native host failed to consume verification code."
+            : "Verification code could not be consumed (desktop unavailable and item not in local vault)."),
+      };
+    }
+
     return {
       ok: true,
       consumed: true,
@@ -1185,23 +1408,39 @@ async function dispatchAsync(msg) {
 
   if (action === "dismiss_otp" || action === "DISMISS_OTP") {
     const itemId = String(msg.item_id || msg.itemId || "").trim();
-    if (!itemId) return { ok: false, error: "missing item_id" };
+    if (!itemId) return { ok: false, dismissed: false, error: "missing item_id" };
     const suppressSender = Boolean(msg.suppress_sender ?? msg.suppressSender);
+    const explicitDesktop = Boolean(msg.fromDesktop ?? msg.from_desktop);
     invalidateOtpCache();
 
-    let desktopReply = null;
-    const host = await resolveActiveHost(false);
-    if (host) {
-      desktopReply = await native(
-        host,
-        { op: "dismiss_otp", item_id: itemId, suppress_sender: suppressSender },
-        1200,
-      );
-    }
+    const { host, reply: desktopReply, attemptedHosts } = await nativeWithFailover(
+      { op: "dismiss_otp", item_id: itemId, suppress_sender: suppressSender },
+      1200,
+    );
+    invalidateOtpCache();
     const localReply = await enqueueVault({
       type: "DISMISS_OTP_LOCAL",
       item_id: itemId,
     }).catch(() => null);
+
+    const desktopSucceeded = Boolean(host);
+    const localHandled = Boolean(localReply?.handledLocal);
+    const desktopAttempted = attemptedHosts.length > 0;
+
+    if (explicitDesktop ? !desktopSucceeded : !desktopSucceeded && !localHandled) {
+      return {
+        ok: false,
+        dismissed: false,
+        desktop: desktopReply,
+        items: localReply?.items,
+        error:
+          desktopReply?.error ||
+          (desktopAttempted
+            ? "Desktop native host failed to dismiss verification code."
+            : "Verification code could not be dismissed (desktop unavailable and item not in local vault)."),
+      };
+    }
+
     return {
       ok: true,
       dismissed: true,
@@ -1215,22 +1454,19 @@ async function dispatchAsync(msg) {
     if (!rawText.trim()) return { ok: false, error: "missing raw_text" };
     invalidateOtpCache();
 
-    const host = await resolveActiveHost(false);
-    if (host) {
-      const reply = await native(
-        host,
-        {
-          op: "capture_otp",
-          raw_text: rawText,
-          title: msg.title,
-          sender: msg.sender,
-          channel: msg.channel || "clipboard",
-        },
-        1500,
-      );
-      if (reply?.ok) {
-        return { ok: true, data: reply.data, desktopActive: true };
-      }
+    const { reply, desktopActive } = await nativeWithFailover(
+      {
+        op: "capture_otp",
+        raw_text: rawText,
+        title: msg.title,
+        sender: msg.sender,
+        channel: msg.channel || "clipboard",
+      },
+      1500,
+    );
+    invalidateOtpCache();
+    if (reply?.ok) {
+      return { ok: true, data: reply.data, desktopActive: true };
     }
 
     const settings = await getOtpSettings();
@@ -1240,7 +1476,7 @@ async function dispatchAsync(msg) {
       Date.now(),
       settings.defaultTtlSecs,
     );
-    if (!extracted) return { ok: true, data: null, desktopActive: Boolean(host) };
+    if (!extracted) return { ok: true, data: null, desktopActive };
     const saved = await enqueueVault({
       type: "SAVE_CLIP",
       item: {
@@ -1258,7 +1494,7 @@ async function dispatchAsync(msg) {
         otp_info: extracted.otpInfo,
         expires_at_ms: extracted.expiresAtMs,
       },
-      desktopActive: Boolean(host),
+      desktopActive,
     };
   }
 
@@ -1295,19 +1531,16 @@ async function dispatchAsync(msg) {
       tab_domain: msg.tab_domain ?? msg.tabDomain ?? detectedDomain,
       space: explicitSpace || configuredSpace || undefined,
     });
-    const host = await resolveActiveHost(Boolean(msg.force));
-    if (!host) {
-      return { ok: true, handled: false, desktopActive: false, payload };
-    }
-    const reply = await native(host, payload, 1800);
+    invalidateOtpCache();
+    const { reply, desktopActive } = await nativeWithFailover(payload, 1800);
+    invalidateOtpCache();
     if (reply?.ok) {
-      invalidateOtpCache();
       return { ok: true, handled: true, desktopActive: true, data: reply.data, payload };
     }
     return {
       ok: true,
       handled: false,
-      desktopActive: reply !== null,
+      desktopActive,
       error: reply?.error,
       payload,
     };
@@ -1321,11 +1554,7 @@ async function dispatchAsync(msg) {
       limit: msg.limit ?? 50,
       space: msg.space ?? "all",
     });
-    const host = await resolveActiveHost(Boolean(msg.force));
-    if (!host) {
-      return { ok: true, items: [], desktopActive: false, payload };
-    }
-    const reply = await native(host, payload, 1200);
+    const { reply, desktopActive } = await nativeWithFailover(payload, 1200);
     if (reply?.ok && Array.isArray(reply.data)) {
       const normalized = reply.data
         .map((entry) => normalizeWireClipItem(entry, true))
@@ -1335,18 +1564,12 @@ async function dispatchAsync(msg) {
     return {
       ok: true,
       items: [],
-      desktopActive: reply !== null,
+      desktopActive,
       payload,
     };
   }
 
   if (action === "CAPTURE_DESKTOP") {
-    const cached = await readCachedProbe();
-    let host = cached.activeHost;
-    if (!host) {
-      await probe(true);
-      host = activeHost;
-    }
     const [spaceSettings, detectedDomain] = await Promise.all([
       getSpaceSettings(),
       msg.tab_domain || msg.tabDomain ? Promise.resolve(undefined) : getActiveTabDomain(),
@@ -1365,33 +1588,112 @@ async function dispatchAsync(msg) {
         ? spaceSettings.defaultSpace
         : "";
     const resolvedSpace = explicitSpace || configuredSpace || undefined;
+    const nativeMsg =
+      typeof msg.text === "string" && msg.text.length > 0
+        ? buildNativeCopyPayload({
+            text: msg.text,
+            browser_profile_hint: hint,
+            tab_domain: dom,
+            space: resolvedSpace,
+          })
+        : {
+            op: "capture_now",
+            type: "capture_now",
+            ...(hint ? { browser_profile_hint: hint.slice(0, 128) } : {}),
+            ...(dom ? { tab_domain: dom } : {}),
+            ...(resolvedSpace ? { space: resolvedSpace } : {}),
+          };
 
-    if (host) {
-      const nativeMsg =
-        typeof msg.text === "string" && msg.text.length > 0
-          ? buildNativeCopyPayload({
-              text: msg.text,
-              browser_profile_hint: hint,
-              tab_domain: dom,
-              space: resolvedSpace,
-            })
-          : {
-              op: "capture_now",
-              type: "capture_now",
-              ...(hint ? { browser_profile_hint: hint.slice(0, 128) } : {}),
-              ...(dom ? { tab_domain: dom } : {}),
-              ...(resolvedSpace ? { space: resolvedSpace } : {}),
-            };
-      if ((await native(host, nativeMsg, 1800))?.ok) {
-        invalidateOtpCache();
-        return { ok: true, handled: true, desktopActive: true, payload: nativeMsg };
-      }
+    invalidateOtpCache();
+    const { reply, desktopActive } = await nativeWithFailover(nativeMsg, 1800, { forceProbe: true });
+    invalidateOtpCache();
+    if (reply?.ok) {
+      return { ok: true, handled: true, desktopActive: true, payload: nativeMsg };
     }
-    const fresh = await probe(true);
-    return { ok: true, handled: false, desktopActive: fresh.desktopActive };
+    return { ok: true, handled: false, desktopActive: Boolean(desktopActive) };
+  }
+  if (action === "BACKGROUND_SYNC") {
+    return runBackgroundMaintenance(Boolean(msg.force));
   }
   return null;
 }
+
+function readExistingAlarm(name) {
+  if (typeof extension.alarms?.get !== "function") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const maybePromise = extension.alarms.get(name, (alarm) => {
+        if (extension.runtime?.lastError) resolve(null);
+        else resolve(alarm || null);
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (alarm) => resolve(alarm || null),
+          () => resolve(null),
+        );
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function ensureBackgroundAlarm() {
+  try {
+    if (typeof extension.alarms?.create !== "function") return;
+    // Check for an existing alarm before creating so frequent SW wakes never reset the 1-min schedule.
+    const existing = await readExistingAlarm(BG_ALARM_NAME);
+    if (existing) return;
+    extension.alarms.create(BG_ALARM_NAME, {
+      periodInMinutes: BG_ALARM_PERIOD_MIN,
+    });
+  } catch {
+    /* alarms permission optional in older environments/tests */
+  }
+}
+
+async function runBackgroundMaintenance(force = false) {
+  if (maintenanceInFlight) return maintenanceInFlight;
+  maintenanceInFlight = (async () => {
+    let purged = false;
+    try {
+      await enqueueVault({ type: "PURGE_EXPIRED" });
+      purged = true;
+    } catch {
+      /* vault may be locked or unavailable during startup */
+    }
+    const probeRes = await probe(force);
+    const otpRes = await getActiveOtps("", Boolean(force || probeRes.desktopActive));
+    return {
+      ok: true,
+      purged,
+      desktopActive: Boolean(probeRes.desktopActive),
+      activeOtpCount: Array.isArray(otpRes?.items) ? otpRes.items.length : 0,
+      checkedAt: Date.now(),
+    };
+  })().finally(() => {
+    maintenanceInFlight = null;
+  });
+  return maintenanceInFlight;
+}
+
+extension.runtime?.onInstalled?.addListener(() => {
+  void ensureBackgroundAlarm();
+  void runBackgroundMaintenance(true).catch(() => {});
+});
+
+extension.runtime?.onStartup?.addListener(() => {
+  void ensureBackgroundAlarm();
+  void runBackgroundMaintenance(true).catch(() => {});
+});
+
+extension.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name === BG_ALARM_NAME) {
+    void runBackgroundMaintenance(false).catch(() => {});
+  }
+});
+
+void ensureBackgroundAlarm();
 
 extension.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
@@ -1429,6 +1731,7 @@ const ASYNC_ACTIONS = new Set([
   "SET_OTP_SETTINGS",
   "mute_otp_domain",
   "unmute_otp_domain",
+  "BACKGROUND_SYNC",
 ]);
 
 extension.runtime.onMessage.addListener((msg, sender, respond) => {
