@@ -8,9 +8,17 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      full:
+        description: Also run the full workspace clippy and tests, and the LAN pairing test, on Windows and macOS.
+        type: boolean
+        default: false
 
+# Pull requests supersede older runs of the same PR. Push and release runs get a
+# unique group, so a release that calls this workflow never cancels or waits on a
+# main-branch CI run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -182,7 +190,7 @@ jobs:
   rust-windows:
     name: Rust tests (Windows clipboard platform)
     needs: [changes, lint]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.code == 'true' && (inputs.full || needs.changes.outputs.windows == 'true')
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -192,14 +200,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master at pin time
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test unisync-platform-windows
         run: cargo test --locked -p unisync-platform-windows
+      - name: Full suite clippy (workspace, warnings are errors)
+        if: inputs.full
+        run: cargo clippy --locked --workspace --exclude unisync-desktop --all-targets -- -D warnings
+      - name: Full suite workspace tests
+        if: inputs.full
+        run: cargo test --locked --workspace --exclude unisync-desktop
+      - name: Full suite nearby pairing over LAN multicast (ignored by default)
+        if: inputs.full
+        run: cargo test --locked -p unisync-core --test e2e_personal_circle_lifecycle nearby_pairing_end_to_end_denial_and_approval_into_three_node_circle -- --ignored --exact
 
   rust-macos:
     name: Rust tests (macOS clipboard platform)
     needs: [changes, lint]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos == 'true'
+    if: needs.changes.outputs.code == 'true' && (inputs.full || needs.changes.outputs.macos == 'true')
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -209,9 +227,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master at pin time
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test unisync-platform-macos
         run: cargo test --locked -p unisync-platform-macos
+      - name: Full suite clippy (workspace, warnings are errors)
+        if: inputs.full
+        run: cargo clippy --locked --workspace --exclude unisync-desktop --all-targets -- -D warnings
+      - name: Full suite workspace tests
+        if: inputs.full
+        run: cargo test --locked --workspace --exclude unisync-desktop
 
   android-unit:
     name: Android unit tests
