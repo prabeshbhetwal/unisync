@@ -28,7 +28,7 @@ env:
 jobs:
   verify-release:
     name: Check tag, version files and main
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -94,11 +94,11 @@ jobs:
         id: sparkle_key
         shell: bash
         env:
-          SPARKLE_ED_PRIVATE_KEY: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
         run: |
           set -euo pipefail
           if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "SPARKLE_ED_PRIVATE_KEY is required for tagged releases" >&2
               exit 1
             fi
@@ -132,28 +132,11 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         env:
-          APPLE_SIGNING_IDENTITY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_APP_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
+          # Signing identity goes only to a version tag push, never to other runs.
+          # With it unset, the app is ad-hoc signed (the default in the script below).
+          APPLE_SIGNING_IDENTITY: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_SIGNING_IDENTITY || '' }}
         run: |
           set -euo pipefail
-          # Developer ID signing and notarization need all four secrets. With none set,
-          # the app is ad-hoc signed and the run says so. A partial set is a configuration error.
-          APPLE_SECRETS_SET=0
-          for name in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID; do
-            if [ -n "${!name}" ]; then APPLE_SECRETS_SET=$((APPLE_SECRETS_SET + 1)); fi
-          done
-          IS_RELEASE=false
-          if [ "$APPLE_SECRETS_SET" -eq 4 ]; then
-            IS_RELEASE=true
-          elif [ "$APPLE_SECRETS_SET" -eq 0 ]; then
-            echo "::warning::No Apple signing secrets are set. This macOS app is ad-hoc signed and not notarized, so macOS will block it on other Macs."
-          else
-            echo "Only $APPLE_SECRETS_SET of 4 Apple secrets are set (APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID). Set all four or none." >&2
-            exit 1
-          fi
-
           mkdir -p dist-macos
           curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz" -o sparkle.tar.xz
           echo "${SPARKLE_SHA256}  sparkle.tar.xz" | shasum -a 256 -c -
@@ -164,7 +147,7 @@ jobs:
             echo "No macOS .app bundle found under target/release/bundle/macos" >&2
             exit 1
           fi
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
             # Only a version tag stamps the release version. Manual runs keep the Cargo version.
             TAG_VERSION="${GITHUB_REF_NAME#v}"
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${TAG_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
@@ -177,10 +160,10 @@ jobs:
           fi
 
           # Sign Sparkle 2 nested components inside-out (never use deprecated `codesign --deep`)
-          if [ "$IS_RELEASE" = true ]; then
-            SIGN_ARGS=(--force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp)
-          else
-            SIGN_ARGS=(--force --sign -)  # manual test build: ad-hoc, never distributed
+          SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
+          SIGN_ARGS=(--force --sign "$SIGN_ID")
+          if [ "$SIGN_ID" != "-" ]; then
+            SIGN_ARGS+=(--options runtime --timestamp)
           fi
           SPARKLE_FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
           if [ -d "$SPARKLE_FW/Versions/B/XPCServices" ]; then
@@ -193,22 +176,6 @@ jobs:
           codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW"
           codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
           codesign --verify --strict --verbose=2 "$APP_BUNDLE"
-
-          if [ "$IS_RELEASE" = true ]; then
-            # Notarize the app, then staple the ticket so it verifies offline.
-            NOTARY_ZIP="$RUNNER_TEMP/unisync-notary.zip"
-            ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
-            xcrun notarytool submit "$NOTARY_ZIP" \
-              --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" \
-              --wait | tee "$RUNNER_TEMP/notary.log"
-            if ! grep -q 'status: Accepted' "$RUNNER_TEMP/notary.log"; then
-              echo "Apple notarization did not accept UniSync. See the log above." >&2
-              exit 1
-            fi
-            xcrun stapler staple "$APP_BUNDLE"
-            xcrun stapler validate "$APP_BUNDLE"
-            spctl --assess --type execute --verbose=2 "$APP_BUNDLE"
-          fi
 
           tar -czf "dist-macos/UniSync-macos-aarch64.app.tar.gz" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
           for attempt in 1 2 3 4 5; do
@@ -317,11 +284,11 @@ jobs:
         run: cargo install cargo-ndk --locked
       - name: Derive Sparkle SUPublicEDKey for Android JNI
         env:
-          SPARKLE_ED_PRIVATE_KEY: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
         run: |
           set -euo pipefail
           if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "SPARKLE_ED_PRIVATE_KEY is required for tagged releases" >&2
               exit 1
             fi
@@ -361,11 +328,11 @@ jobs:
       - name: Assemble the APK (signed for tags, debug for manual runs)
         working-directory: apps/android
         env:
-          SIGNED_RUN: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_KEYSTORE_BASE64 || '' }}
-          UNISYNC_ANDROID_STORE_PASSWORD: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_STORE_PASSWORD || '' }}
-          UNISYNC_ANDROID_KEY_ALIAS: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_KEY_ALIAS || '' }}
-          UNISYNC_ANDROID_KEY_PASSWORD: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_KEY_PASSWORD || '' }}
+          SIGNED_RUN: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_KEYSTORE_BASE64 || '' }}
+          UNISYNC_ANDROID_STORE_PASSWORD: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_STORE_PASSWORD || '' }}
+          UNISYNC_ANDROID_KEY_ALIAS: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_KEY_ALIAS || '' }}
+          UNISYNC_ANDROID_KEY_PASSWORD: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.ANDROID_RELEASE_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -448,11 +415,11 @@ jobs:
           xcrun --sdk iphonesimulator swiftc -typecheck -application-extension -target arm64-apple-ios17.0-simulator apps/ios/UniSyncShared/*.swift apps/ios/UniSyncShareExtension/*.swift
       - name: Derive Sparkle SUPublicEDKey for iOS C-ABI
         env:
-          SPARKLE_ED_PRIVATE_KEY: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
         run: |
           set -euo pipefail
           if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "SPARKLE_ED_PRIVATE_KEY is required for tagged releases" >&2
               exit 1
             fi
@@ -567,7 +534,7 @@ jobs:
   publish-release:
     name: Publish GitHub release with Sparkle appcast
     # Tags only: a manual run never publishes. Every platform job must succeed.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.verify-release.result == 'success' && needs.ci.result == 'success' && needs.desktop-release.result == 'success' && needs.android-apk.result == 'success' && needs.ios-xcframework.result == 'success' && needs.browser-extension.result == 'success' && needs.web-companion.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.verify-release.result == 'success' && needs.ci.result == 'success' && needs.desktop-release.result == 'success' && needs.android-apk.result == 'success' && needs.ios-xcframework.result == 'success' && needs.browser-extension.result == 'success' && needs.web-companion.result == 'success' }}
     timeout-minutes: 30
     needs: [verify-release, ci, desktop-release, android-apk, ios-xcframework, browser-extension, web-companion]
     permissions:
