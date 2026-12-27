@@ -76,6 +76,18 @@ class ShareCaptureModelTest {
     private val text = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "hello")
 
     @Test
+    fun theDraftAndItsResultOutliveTheScreen() {
+        open(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "hello"))
+        val draft = checkNotNull(model.draft)
+        draft.state.sendAfterReview = true
+        save()
+        assertTrue(checkNotNull(model.draft).state.sendAfterReview)
+        assertNull(model.finished.value)
+        draft.onDone("Sent to 1 team")
+        assertEquals("Sent to 1 team", model.finished.value)
+    }
+
+    @Test
     fun nothingIsStoredUntilTheUserChoosesADestination() {
         open(text)
         assertNotNull(model.outcome.value?.pending)

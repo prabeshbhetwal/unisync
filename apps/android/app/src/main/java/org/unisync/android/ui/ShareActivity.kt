@@ -24,7 +24,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +51,7 @@ import org.unisync.android.clipboard.sharePayload
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.screens.ShareBottomSheet
+import org.unisync.android.ui.screens.ShareDraft
 import org.unisync.android.ui.screens.ShareSheetRepository
 import org.unisync.android.ui.state.PendingShare
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -82,9 +82,14 @@ class ShareActivity : ComponentActivity() {
             UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
                 val outcome by model.outcome.collectAsState()
                 val status by UniSyncBridge.status.collectAsState()
-                val repository = remember { ShareSheetRepository() }
-
                 val saved by model.saved.collectAsState()
+                val finished by model.finished.collectAsState()
+
+                LaunchedEffect(finished) {
+                    val message = finished ?: return@LaunchedEffect
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+                    finish()
+                }
 
                 LaunchedEffect(outcome) {
                     if (outcome?.pending == null) return@LaunchedEffect
@@ -103,12 +108,10 @@ class ShareActivity : ComponentActivity() {
                             batch = saved,
                             pending = current.pending,
                             peers = status?.peers.orEmpty(),
-                            repository = repository,
-                            onDone = { message ->
-                                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
-                                finish()
-                            },
-                            onDismiss = { finish() }
+                            repository = model.repository,
+                            onDone = {},
+                            onDismiss = { finish() },
+                            retained = model.draft
                         )
                     }
                     else -> LaunchedEffect(current) {
@@ -166,6 +169,14 @@ internal class ShareCaptureModel(
 
     /** The stored clips, once the user has chosen to add them. */
     val saved = MutableStateFlow<ShareBatch?>(null)
+
+    /** What to tell the user once the share is done. */
+    val finished = MutableStateFlow<String?>(null)
+    val repository = ShareSheetRepository()
+
+    /** The choices and any send under way. They outlive a rotation, like the save they depend on. */
+    var draft: ShareDraft? = null
+        private set
     private var started = false
     private var saving: Deferred<ShareBatch?>? = null
 
@@ -190,6 +201,7 @@ internal class ShareCaptureModel(
             } else {
                 null
             }
+            if (pending != null) draft = ShareDraft(viewModelScope, repository, pending.caption) { finished.value = it }
             outcome.value = ShareCaptureOutcome(pending, title, preview, problem)
         }
     }

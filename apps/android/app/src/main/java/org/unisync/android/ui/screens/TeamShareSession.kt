@@ -7,6 +7,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** One share being written and sent. Its owner decides how long it lives: the sheet, or a ViewModel. */
+internal class ShareDraft(
+    val scope: CoroutineScope,
+    repository: ShareSheetRepository,
+    caption: String,
+    val onDone: (String) -> Unit
+) {
+    val state = ShareDraftState(caption)
+    val session = TeamShareSession(scope, repository, state, onDone)
+}
+
 /** Main-thread owner of one submission. Undo replaces the poller without extending its deadline. */
 internal class TeamShareSession(
     private val scope: CoroutineScope,

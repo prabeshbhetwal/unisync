@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -1409,12 +1410,17 @@ internal data class QuickShelfUiState(
     )
 }
 
+/** How long the engine keeps a removed clip whole. */
+private const val UNDO_GRACE_MS = 120_000L
+
 internal class QuickShelfController(
     private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport,
     private val clipboardWriter: (text: String, html: String?, sensitive: Boolean) -> Unit = { _, _, _ -> error("Clipboard unavailable") },
+    private val now: () -> Long = { SystemClock.elapsedRealtime() },
     private val onFeedback: (message: String, isError: Boolean) -> Unit = { _, _ -> }
 ) {
     private val _uiState = MutableStateFlow(QuickShelfUiState())
+    private val deletedAt = mutableMapOf<String, Long>()
     val uiState: StateFlow<QuickShelfUiState> = _uiState.asStateFlow()
 
     private var appliedInitialDefaultTab = false
@@ -1695,8 +1701,13 @@ internal class QuickShelfController(
         }
     }
 
+    /** The engine restores all of these or none, so leave out what it may have cleaned up already. */
+    private fun restorable(ids: List<String>): List<String> =
+        ids.filter { id -> deletedAt[id]?.let { now() - it < UNDO_GRACE_MS } ?: true }
+
     suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean): ShelfActionResponse? {
         if (itemIds.isEmpty()) return null
+        val requestedAt = now()
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
                 QuickShelfCodec.encodeActionArgs("delete", itemId = itemIds.first(), localOnly = localOnly)
@@ -1707,11 +1718,12 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
+                actionResp.itemIds.forEach { deletedAt[it] = requestedAt }
                 _uiState.update { current ->
                     current.copy(
                         selectedClipIds = current.selectedClipIds.filterNot { it in itemIds },
                         // One Undo covers everything on offer, so a second delete keeps the first restorable.
-                        lastDeletedClipIds = (current.lastDeletedClipIds + actionResp.itemIds).distinct()
+                        lastDeletedClipIds = restorable((current.lastDeletedClipIds + actionResp.itemIds).distinct())
                     )
                 }
                 onFeedback(
@@ -1729,8 +1741,13 @@ internal class QuickShelfController(
     }
 
     suspend fun restoreDeletedClips(): ShelfActionResponse? {
-        val ids = _uiState.value.lastDeletedClipIds
-        if (ids.isEmpty()) return null
+        if (_uiState.value.lastDeletedClipIds.isEmpty()) return null
+        val ids = restorable(_uiState.value.lastDeletedClipIds)
+        if (ids.isEmpty()) {
+            _uiState.update { it.copy(lastDeletedClipIds = emptyList()) }
+            onFeedback("It's too late to undo this", true)
+            return null
+        }
         val res = runSuspendCatching {
             val args = if (ids.size == 1) {
                 QuickShelfCodec.encodeActionArgs("restore", itemId = ids.first())

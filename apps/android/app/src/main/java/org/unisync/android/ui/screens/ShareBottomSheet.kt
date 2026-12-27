@@ -213,7 +213,8 @@ internal class ShareSheetRepository(
  * never leaks one into another.
  *
  * Content from another app arrives as [pending] with no [batch]. Nothing is stored or sent until
- * the user presses a button for one of the destinations.
+ * the user presses a button for one of the destinations. A [retained] draft keeps the choices and a
+ * send that is under way when the screen is recreated; it reports the result itself, not to [onDone].
  */
 @Composable
 internal fun ShareBottomSheet(
@@ -225,13 +226,16 @@ internal fun ShareBottomSheet(
     onDone: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    pending: PendingShare? = null
+    pending: PendingShare? = null,
+    retained: ShareDraft? = null
 ) {
     // Saving a pending share turns it into a batch. It is still the same draft.
     val payloadKey = if (pending != null) Unit else batch?.records?.map { it.item.id to it.ticket }
-    val state = remember(payloadKey) { ShareDraftState(pending?.caption.orEmpty()) }
     key(payloadKey) {
-        SharePayload(title, preview, batch, pending, peers, repository, onDone, onDismiss, modifier, state)
+        val scope = rememberCoroutineScope()
+        val done by rememberUpdatedState(onDone)
+        val own = remember(repository) { ShareDraft(scope, repository, pending?.caption.orEmpty()) { done(it) } }
+        SharePayload(title, preview, batch, pending, peers, repository, onDismiss, modifier, retained ?: own)
     }
 }
 
@@ -244,16 +248,14 @@ private fun SharePayload(
     pending: PendingShare?,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
-    onDone: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier,
-    state: ShareDraftState
+    draft: ShareDraft
 ) {
     val colors = LocalUniSyncColors.current
     val context = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope()
-    val done by rememberUpdatedState(onDone)
-    val session = remember(repository, state) { TeamShareSession(scope, repository, state) { done(it) } }
+    val state = draft.state
+    val session = draft.session
     var existingDescription by remember { mutableStateOf<String?>(null) }
 
     val item = batch?.records?.singleOrNull()?.item
@@ -271,11 +273,11 @@ private fun SharePayload(
     fun send(action: suspend () -> String) {
         if (state.busy) return
         state.beginSend()
-        scope.launch {
+        draft.scope.launch {
             try {
                 val message = action()
                 state.stop(null)
-                done(message)
+                draft.onDone(message)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -394,7 +396,7 @@ private fun SharePayload(
                     UnsavedTeamsDestination(state, repository) {
                         state.beginSend()
                         state.sendAfterReview = true
-                        scope.launch {
+                        draft.scope.launch {
                             val failure = runCatching { saved() }.exceptionOrNull()?.message
                             if (failure != null) state.sendAfterReview = false
                             state.stop(failure)
