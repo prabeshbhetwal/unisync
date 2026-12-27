@@ -2065,9 +2065,8 @@ public final class QuickShelfController: ObservableObject {
             hasLoadedOnce = true
             await runQuery(cursor: nil, append: false)
         } catch {
+            // Keep the last clips on screen. An empty shelf would say they are gone.
             guard stateGeneration == generation else { return }
-            clearResults()
-            recentlyDeletedClip = nil
             errorMessage = error.localizedDescription
         }
     }
@@ -2225,7 +2224,6 @@ public final class QuickShelfController: ObservableObject {
             reconcileSelection()
         } catch {
             guard generation == queryGeneration else { return }
-            if !append { clearResults() }
             errorMessage = error.localizedDescription
         }
     }
@@ -2277,6 +2275,10 @@ public final class QuickShelfController: ObservableObject {
         if workSafe == enabled {
             noticeMessage = enabled ? "Work Safe enabled" : "Work Safe off"
         }
+    }
+
+    public func setUnlockCheck(_ required: Bool) async {
+        await changeSpace(["require_biometric_personal_unlock": required])
     }
 
     public func setSpacesEnabled(_ enabled: Bool) async {

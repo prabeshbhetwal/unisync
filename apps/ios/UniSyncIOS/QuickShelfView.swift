@@ -13,6 +13,7 @@ struct QuickShelfView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controller: QuickShelfController
+    @State private var confirmingDelete = false
     @State private var detailItem: PasteItem?
     @State private var shareItem: PasteItem?
     @State private var showingPreferences = false
@@ -223,7 +224,7 @@ struct QuickShelfView: View {
 
                 Button {
                     let next = !controller.workSafe
-                    Task { await controller.setWorkSafe(next) }
+                    Task { await OwnerCheck.setWorkSafe(next, on: controller) }
                 } label: {
                     Label(
                         controller.workSafe ? "Unlock" : "Work Safe",
@@ -820,7 +821,7 @@ struct QuickShelfView: View {
             Label("Set as Default Tab", systemImage: "star")
         }
 
-        Menu("Hardware Tint") {
+        Menu("Colour") {
             ForEach(0..<8, id: \.self) { slot in
                 Button {
                     Task { await controller.setDeviceTint(deviceId: tab.deviceId, colorSlot: slot) }
@@ -834,7 +835,7 @@ struct QuickShelfView: View {
         }
 
         if controller.spacesEnabled && !tab.isTeam {
-            Menu("Device Space Role") {
+            Menu("Space for This Device") {
                 ForEach(ShelfDeviceSpaceRole.allCases) { role in
                     Button {
                         Task { await controller.setDeviceSpaceRole(deviceId: tab.deviceId, role: role) }
@@ -1073,13 +1074,21 @@ struct QuickShelfView: View {
                         }
 
                         Button(role: .destructive) {
-                            deleteClips(selectedIds)
+                            if selectedIds.count > 1 { confirmingDelete = true } else { deleteClips(selectedIds) }
                         } label: {
                             Label("Delete", systemImage: "trash")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                         }
                         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                        .confirmationDialog(
+                            "Delete \(selectedIds.count) clips?", isPresented: $confirmingDelete, titleVisibility: .visible
+                        ) {
+                            Button("Delete \(selectedIds.count) Clips", role: .destructive) { deleteClips(selectedIds) }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("You can undo a single delete, but not this one.")
+                        }
                     }
                 }
             }
@@ -2354,11 +2363,21 @@ private struct QuickShelfPreferencesSheet: View {
                             isOn: Binding(
                                 get: { controller.workSafe },
                                 set: { enabled in
-                                    Task { await controller.setWorkSafe(enabled) }
+                                    Task { await OwnerCheck.setWorkSafe(enabled, on: controller) }
                                 }
                             )
                         )
                         .tint(UniSyncTokens.color("signal.work", effectiveScheme))
+
+                        Toggle(
+                            "Ask for Face ID or Passcode to Unlock",
+                            isOn: Binding(
+                                get: { controller.spaces.requireBiometricPersonalUnlock },
+                                set: { required in Task { await controller.setUnlockCheck(required) } }
+                            )
+                        )
+                        .tint(appearance.accent.solid(for: effectiveScheme))
+                        .disabled(controller.workSafe)
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))

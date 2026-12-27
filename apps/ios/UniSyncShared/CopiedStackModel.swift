@@ -37,15 +37,15 @@ public enum CopiedStackMode: String, CaseIterable, Codable, Identifiable, Equata
 
     public var title: String {
         switch self {
-        case .fifo: "FIFO"
-        case .lifo: "LIFO"
+        case .fifo: "Oldest first"
+        case .lifo: "Newest first"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .fifo: "First in, first out"
-        case .lifo: "Last in, first out"
+        case .fifo: "Copies clips in the order you added them"
+        case .lifo: "Copies the last clip you added first"
         }
     }
 
@@ -1003,7 +1003,6 @@ public final class CopiedStackController: ObservableObject {
             return state
         } catch {
             guard current == generation else { return state }
-            state = .empty
             handleError(error)
             return state
         }
@@ -1188,7 +1187,7 @@ public final class CopiedStackController: ObservableObject {
             if entryID != nil {
                 self.notice = "Copied again"
             } else if response.wrapped {
-                self.notice = "Staged next clip · Looped back to start"
+                self.notice = "Copied the last clip · Starting again from the top"
             } else if response.autoDisarmed {
                 self.notice = "Staged final clip · Stack complete"
             } else {
