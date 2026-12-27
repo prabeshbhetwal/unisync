@@ -507,7 +507,11 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     detail?.let { shown ->
         val delivery = shown.delivery
         val item = shown.item
-        ModalBottomSheet(onDismissRequest = { detail = null }) {
+        ModalBottomSheet(
+            onDismissRequest = { detail = null },
+            containerColor = UniSyncTheme.colors.surface.base,
+            contentColor = UniSyncTheme.colors.text.primary
+        ) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(horizontal = UniSyncSpacing.screen).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

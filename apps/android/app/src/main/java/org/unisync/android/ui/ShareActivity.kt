@@ -132,7 +132,11 @@ class ShareActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ShareProgressSheet(onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = UniSyncTheme.colors.surface.base,
+        contentColor = UniSyncTheme.colors.text.primary
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

@@ -286,7 +286,12 @@ private fun SharePayload(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, modifier = modifier) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        modifier = modifier,
+        containerColor = colors.surface.base,
+        contentColor = colors.text.primary
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
