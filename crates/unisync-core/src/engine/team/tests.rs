@@ -185,7 +185,7 @@ async fn sensitive_clips_need_a_review_and_stay_out_of_the_offer() {
     until("the offer arrives", || !guest.list_pending_team_offers().is_empty()).await;
     let offer = guest.list_pending_team_offers().remove(0);
     assert!(offer.has_sensitive_items);
-    assert_eq!(offer.items[0].title_preview, "Sensitive text");
+    assert_eq!(offer.items[0].preview_text, "Sensitive text");
 
     guest.shutdown();
     host.shutdown();

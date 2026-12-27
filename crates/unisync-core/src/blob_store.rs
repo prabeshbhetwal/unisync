@@ -11,7 +11,6 @@ use unisync_protocol::{DEFAULT_LOCAL_REF_THRESHOLD_BYTES, FILE_CHUNK_SIZE};
 use zeroize::Zeroizing;
 
 mod chunked;
-pub(crate) use chunked::SealedWriter;
 
 pub(crate) const MAX_MEMORY_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VERIFIED_REFS: usize = 512;
