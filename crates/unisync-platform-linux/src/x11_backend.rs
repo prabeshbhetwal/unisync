@@ -1360,7 +1360,9 @@ fn read_selection_target_raw(
     let mut sleep_ms = 1u64;
     let mut checks = 0u32;
 
-    let notified_prop = loop {
+    // Only a matching SelectionNotify completes this request. On timeout the caller
+    // abandons this request window, so a late reply cannot become the next format.
+    let notified_prop = 'wait: loop {
         while let Some(ev) = conn
             .poll_for_event()
             .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 poll_for_event: {e}")))?
@@ -1370,18 +1372,11 @@ fn read_selection_target_raw(
                     if sn.property == NONE {
                         return Ok(None);
                     }
-                    break;
+                    if sn.property == atoms.sel_prop {
+                        break 'wait sn.property;
+                    }
                 }
             }
-        }
-        // Re-check if property was already set by SelectionNotify above
-        let check = conn
-            .get_property(false, req_win, atoms.sel_prop, AtomEnum::ANY, 0, 0)
-            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property check: {e}")))?
-            .reply()
-            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property reply: {e}")))?;
-        if check.type_ != NONE {
-            break atoms.sel_prop;
         }
         // Fast bail-out if selection owner changed or exited while waiting (prevents 1.5s stall)
         checks += 1;
@@ -1396,7 +1391,7 @@ fn read_selection_target_raw(
             }
         }
         if Instant::now() >= deadline {
-            return Ok(None);
+            return Err(LinuxPlatformError::ReadTimedOut);
         }
         std::thread::sleep(Duration::from_millis(sleep_ms));
         sleep_ms = (sleep_ms * 2).min(15);
@@ -1409,6 +1404,16 @@ fn read_selection_target_raw(
         .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_property reply: {e}")))?;
 
     if reply.type_ == NONE {
+        return Err(LinuxPlatformError::InvalidPayload(
+            "X11 selection reply contained no property".into(),
+        ));
+    }
+    if reply.bytes_after != 0 {
+        if target == atoms.targets {
+            return Err(LinuxPlatformError::InvalidPayload(
+                "X11 TARGETS exceeded the clipboard read limit".into(),
+            ));
+        }
         return Ok(None);
     }
 
@@ -1442,11 +1447,19 @@ fn read_selection_target_raw(
                 .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("incr get_property: {e}")))?
                 .reply()
                 .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("incr get_property reply: {e}")))?;
-            if chunk_reply.value.is_empty() {
+            if chunk_reply.type_ == NONE {
+                continue;
+            }
+            if chunk_reply.value.is_empty() && chunk_reply.bytes_after == 0 {
                 break;
             }
-            if accumulated.len().saturating_add(chunk_reply.value.len()) > MAX_READ_BYTES {
-                return Ok(None);
+            if chunk_reply.bytes_after != 0
+                || accumulated.len().saturating_add(chunk_reply.value.len()) > MAX_READ_BYTES
+            {
+                // An unfinished INCR transfer cannot share this property with another request.
+                return Err(LinuxPlatformError::InvalidPayload(
+                    "X11 INCR selection exceeded the clipboard read limit".into(),
+                ));
             }
             final_type = chunk_reply.type_;
             final_format = chunk_reply.format;
@@ -1454,7 +1467,7 @@ fn read_selection_target_raw(
             let _ = conn.flush();
         } else {
             if Instant::now() >= incr_deadline {
-                return Ok(None);
+                return Err(LinuxPlatformError::ReadTimedOut);
             }
             std::thread::sleep(Duration::from_millis(incr_sleep));
             incr_sleep = (incr_sleep * 2).min(15);
@@ -1625,33 +1638,42 @@ fn read_x11_snapshot_with_window(
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
     let (source_app_id, source_app_name) = read_owner_attribution(conn, atoms, owner_before);
 
-    // 1. Read TARGETS first (metadata only — pipeline all get_atom_name requests in 1 round-trip!)
+    // Get the advertised formats before asking the owner for any clipboard content.
+    let targets = read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?;
     let mut advertised: Vec<(String, Atom)> = Vec::new();
-    if let Some((_, format, raw_atoms)) =
-        read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?
-    {
-        if format == 32 {
-            let cookies: Vec<_> = raw_atoms
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter_map(|chunk| {
-                    let atom = u32::from_ne_bytes(*chunk);
-                    if atom == NONE {
-                        None
-                    } else {
-                        conn.get_atom_name(atom).ok().map(|cookie| (atom, cookie))
-                    }
-                })
-                .collect();
-            for (atom, cookie) in cookies {
-                if let Ok(reply) = cookie.reply() {
-                    let name = String::from_utf8_lossy(&reply.name).into_owned();
-                    if !name.is_empty() {
-                        advertised.push((name, atom));
-                    }
-                }
-            }
+    if let Some((target_type, format, raw_atoms)) = &targets {
+        if *target_type != u32::from(AtomEnum::ATOM) || *format != 32 || raw_atoms.len() % 4 != 0 {
+            return Err(LinuxPlatformError::InvalidPayload("invalid X11 TARGETS reply".into()));
+        }
+        let cookies: Result<Vec<_>, _> = raw_atoms
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_ne_bytes(*chunk))
+            .filter(|atom| *atom != NONE)
+            .map(|atom| conn.get_atom_name(atom).map(|cookie| (atom, cookie)))
+            .collect();
+        for (atom, cookie) in cookies.map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("X11 format lookup failed: {e}"))
+        })? {
+            let reply = cookie.reply().map_err(|e| {
+                LinuxPlatformError::BackendUnavailable(format!("X11 format lookup failed: {e}"))
+            })?;
+            advertised.push((String::from_utf8_lossy(&reply.name).into_owned(), atom));
+        }
+    } else {
+        // Some older selection owners explicitly refuse TARGETS. Probe the KDE privacy
+        // marker before falling back to a legacy text target.
+        let hint = conn
+            .intern_atom(true, b"x-kde-passwordManagerHint")
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("X11 privacy format: {e}")))?
+            .reply()
+            .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("X11 privacy format: {e}")))?
+            .atom;
+        if hint != NONE
+            && read_selection_target_raw(conn, atoms, req_win, owner_before, hint)?.is_some()
+        {
+            return Err(LinuxPlatformError::ProtectedSelection);
         }
     }
 
@@ -1672,11 +1694,12 @@ fn read_x11_snapshot_with_window(
         return Err(LinuxPlatformError::AttributionUnavailable);
     }
 
-    if matches!(
-        evaluate_capture_policy(&probe, policy),
-        CaptureDecision::Ignore { .. }
-    ) {
-        return Ok(None);
+    if let CaptureDecision::Ignore { reason } = evaluate_capture_policy(&probe, policy) {
+        return if reason == "self_origin_marker" {
+            Ok(None)
+        } else {
+            Err(LinuxPlatformError::ProtectedSelection)
+        };
     }
 
     // 2. Check File targets (`x-special/gnome-copied-files`, `text/uri-list`)
@@ -1796,7 +1819,7 @@ fn read_x11_snapshot_with_window(
     }
 
     // Fallback when a legacy X11 client does not advertise TARGETS at all: probe UTF8_STRING / STRING
-    if advertised.is_empty() && plain_text.is_none() && image.is_none() {
+    if targets.is_none() && plain_text.is_none() && image.is_none() {
         for fallback_name in ["UTF8_STRING", "STRING"] {
             if let Ok(atom_reply) = conn
                 .intern_atom(false, fallback_name.as_bytes())

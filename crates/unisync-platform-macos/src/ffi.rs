@@ -66,13 +66,16 @@ extern "C" {
         provide_fn: LazyFileProvideFn,
         free_path_fn: LazyFileFreePathFn,
         release_fn: LazyFileReleaseFn,
+        expected_change_count: i64,
     ) -> i64;
 
-    pub fn unisync_macos_pb_fulfill_lazy_token(
-        token: u64,
-        out_ptr: *mut *mut u8,
-        out_len: *mut usize,
-    ) -> i32;
+    pub fn unisync_macos_pb_write_file_urls(
+        origin_ptr: *const u8,
+        origin_len: usize,
+        urls_ptr: *const u8,
+        urls_len: usize,
+        expected_change_count: i64,
+    ) -> i64;
 
     pub fn unisync_macos_pb_backup() -> *mut c_void;
     pub fn unisync_macos_pb_restore(handle: *mut c_void);

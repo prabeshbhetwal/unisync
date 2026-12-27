@@ -222,14 +222,9 @@ pub fn decode_html_bytes(raw: &[u8]) -> Option<String> {
 
 /// Trims trailing NUL padding from RTF clipboard bytes.
 pub fn trim_rtf_nul_padding(mut raw: Vec<u8>) -> Option<Vec<u8>> {
-    if let Some(pos) = raw.iter().position(|&b| b == 0) {
-        raw.truncate(pos);
-    }
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
-    }
+    let end = raw.iter().rposition(|&byte| byte != 0)? + 1;
+    raw.truncate(end);
+    Some(raw)
 }
 
 /// Returns true when an HTML fragment is purely an `<img>` wrapper (e.g., Firefox/Chrome
@@ -326,7 +321,7 @@ fn parse_single_file_uri(line: &str) -> (bool, Option<PathBuf>) {
         return (false, None);
     }
     // Case-insensitive `file://` prefix check
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+    if !trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
         return (false, None);
     }
     let rest = &trimmed[7..];

@@ -191,6 +191,9 @@ impl LinuxRemoteRevisionGuard {
             if self.last_applied_remote_hlc.is_none_or(|prev| hlc > prev) {
                 self.last_applied_remote_hlc = Some(hlc);
             }
+        } else {
+            // Explicit app copies suppress echo and supersede remote writes already preparing.
+            self.local_generation = self.local_generation.wrapping_add(1);
         }
     }
 

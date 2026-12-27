@@ -11,6 +11,7 @@ use crate::PlatformError;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::c_void;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +26,10 @@ use unisync_core::{
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncEvents, ClipboardSyncSession};
 use unisync_protocol::{
-    validate_relative_path, DeviceId, FileEntry, HlcTimestamp, PasteRecord, PasteType, PlatformKind,
+    validate_relative_path, HlcTimestamp, PasteRecord, PasteType, PlatformKind,
 };
+#[cfg(test)]
+use unisync_protocol::DeviceId;
 use uuid::Uuid;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -44,7 +47,6 @@ fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const TORN_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
 const MAX_TORN_READ_RETRIES: usize = 3;
-const LAZY_FILE_PULL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default staging root for lazily pulled remote files: `~/Library/Caches/UniSync/staging`.
 pub fn default_staging_root() -> PathBuf {
@@ -409,19 +411,28 @@ fn write_image_if_unchanged(
 // -----------------------------------------------------------------------------
 
 struct LazyFileEntry {
-    engine: Weak<UniSyncEngine>,
-    runtime: tokio::runtime::Handle,
-    item_id: Uuid,
-    origin_device_id: DeviceId,
     root_name: String,
-    entries: Vec<FileEntry>,
-    staging_root: PathBuf,
-    in_flight: Mutex<()>,
-    staged_path: Mutex<Option<PathBuf>>,
-    passive_record: Option<PasteRecord>,
+    offer: Arc<LazyFileOffer>,
 }
 
-static NEXT_LAZY_TOKEN: AtomicU64 = AtomicU64::new(1);
+struct LazyFileOffer {
+    engine: std::sync::Weak<UniSyncEngine>,
+    runtime: tokio::runtime::Handle,
+    record: PasteRecord,
+    staging_root: PathBuf,
+    session: Option<Arc<ClipboardSyncSession>>,
+    change_count: std::sync::atomic::AtomicI64,
+    status: watch::Sender<LazyFileStatus>,
+}
+
+#[derive(Clone)]
+enum LazyFileStatus {
+    Pending,
+    Downloading,
+    Ready(Arc<Vec<PathBuf>>),
+    Failed(Arc<str>),
+}
+
 static LAZY_FILE_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<LazyFileEntry>>>> = OnceLock::new();
 
 fn lazy_registry() -> &'static Mutex<HashMap<u64, Arc<LazyFileEntry>>> {
@@ -443,14 +454,15 @@ pub fn register_lazy_remote_files(
     record: &PasteRecord,
     staging_root: PathBuf,
 ) -> Result<LazyFileRegistration, PlatformError> {
-    register_lazy_remote_files_inner(engine, record, staging_root, false)
+    register_lazy_remote_files_inner(engine, record, staging_root, None, None)
 }
 
 fn register_lazy_remote_files_inner(
     engine: &Arc<UniSyncEngine>,
     record: &PasteRecord,
     staging_root: PathBuf,
-    is_passive_remote: bool,
+    session: Option<Arc<ClipboardSyncSession>>,
+    expected_change_count: Option<i64>,
 ) -> Result<LazyFileRegistration, PlatformError> {
     record
         .validate_file_paths()
@@ -466,59 +478,43 @@ fn register_lazy_remote_files_inner(
             PlatformError::InvalidArgument("PasteRecord has no File BlobRef".into())
         })?;
 
-    let grouped_roots: Vec<(String, Vec<FileEntry>)> = if !blob_ref.file_manifest.is_empty() {
+    let roots: Vec<String> = if !blob_ref.file_manifest.is_empty() {
         group_manifest_by_top_level_roots(&blob_ref.file_manifest)
             .map_err(PlatformError::InvalidArgument)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
     } else {
         let name = blob_ref
             .file_name
             .clone()
             .unwrap_or_else(|| format!("unisync-{}.bin", record.id));
         validate_relative_path(&name).map_err(PlatformError::InvalidArgument)?;
-        vec![(
-            name.clone(),
-            vec![FileEntry {
-                relative_path: name,
-                size_bytes: blob_ref.total_size_bytes,
-                blake3: blob_ref.blob_hash,
-                is_dir: false,
-                unix_mode: None,
-            }],
-        )]
+        vec![name]
     };
-
-    if grouped_roots.is_empty() {
+    if roots.is_empty() {
         return Err(PlatformError::InvalidArgument(
             "File BlobRef contains no files or directories".into(),
         ));
     }
 
-    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-        PlatformError::Pasteboard(
-            "register_lazy_remote_files must be called inside a Tokio runtime".into(),
-        )
-    })?;
-
-    let mut tokens = Vec::with_capacity(grouped_roots.len());
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|_| PlatformError::Pasteboard("A Tokio runtime is required for file offers".into()))?;
+    let offer = Arc::new(LazyFileOffer {
+        engine: Arc::downgrade(engine),
+        runtime,
+        record: record.clone(),
+        staging_root,
+        session,
+        change_count: std::sync::atomic::AtomicI64::new(-1),
+        status: watch::channel(LazyFileStatus::Pending).0,
+    });
+    let mut tokens = Vec::with_capacity(roots.len());
     {
-        let mut reg = lock_unpoisoned(lazy_registry());
-        for (root_name, entries) in grouped_roots {
+        let mut registry = lock_unpoisoned(lazy_registry());
+        for root_name in roots {
             let token = NEXT_LAZY_TOKEN.fetch_add(1, Ordering::Relaxed);
-            reg.insert(
-                token,
-                Arc::new(LazyFileEntry {
-                    engine: Arc::downgrade(engine),
-                    runtime: handle.clone(),
-                    item_id: record.id,
-                    origin_device_id: record.origin_device_id,
-                    root_name,
-                    entries,
-                    staging_root: staging_root.clone(),
-                    in_flight: Mutex::new(()),
-                    staged_path: Mutex::new(None),
-                    passive_record: is_passive_remote.then(|| record.clone()),
-                }),
-            );
+            registry.insert(token, Arc::new(LazyFileEntry { root_name, offer: offer.clone() }));
             tokens.push(token);
         }
     }
@@ -533,9 +529,11 @@ fn register_lazy_remote_files_inner(
             lazy_file_provide_trampoline,
             lazy_file_free_path_trampoline,
             lazy_file_release_trampoline,
+            expected_change_count.unwrap_or(-1),
         )
     };
 
+    offer.change_count.store(change_count, Ordering::Release);
     if change_count < 0 {
         let mut reg = lock_unpoisoned(lazy_registry());
         for t in &tokens {
@@ -559,141 +557,121 @@ fn register_lazy_remote_files_inner(
 
 /// Directly triggers the Swift `NSPasteboardItemDataProvider` fulfillment callback for a
 /// registered lazy token and returns the resulting `file://` URL string.
-pub fn fulfill_lazy_file_token(token: u64) -> Result<String, PlatformError> {
-    let (status, buf) = ffi::call_swift_buf(|out_ptr, out_len| unsafe {
-        ffi::unisync_macos_pb_fulfill_lazy_token(token, out_ptr, out_len)
-    });
-    if status == 0 {
-        Ok(buf.to_string_lossy())
-    } else {
-        Err(PlatformError::Pasteboard(format!(
-            "lazy file fulfillment failed (status {status}): {}",
-            buf.to_string_lossy()
-        )))
+/// Fulfill a registered token from a test client without invoking Finder.
+pub async fn fulfill_lazy_file_token(token: u64) -> Result<String, PlatformError> {
+    let entry = lock_unpoisoned(lazy_registry())
+        .get(&token)
+        .cloned()
+        .ok_or_else(|| PlatformError::Pasteboard("Unknown lazy file token".into()))?;
+    let mut status = entry.offer.status.subscribe();
+    start_lazy_file_staging(&entry.offer, false);
+    let status = status
+        .wait_for(|status| matches!(status, LazyFileStatus::Ready(_) | LazyFileStatus::Failed(_)))
+        .await
+        .map_err(|_| PlatformError::Pasteboard("File offer ended".into()))?;
+    match &*status {
+        LazyFileStatus::Ready(paths) => {
+            let path = path_for_root(paths, &entry.root_name)
+                .ok_or_else(|| PlatformError::Pasteboard("Staged file root is missing".into()))?;
+            url::Url::from_file_path(path)
+                .map(|url| url.to_string())
+                .map_err(|_| PlatformError::Pasteboard("Invalid staged file URL".into()))
+        }
+        LazyFileStatus::Failed(error) => Err(PlatformError::Pasteboard(error.to_string())),
+        LazyFileStatus::Pending | LazyFileStatus::Downloading => unreachable!(),
     }
 }
 
-fn pull_and_stage_lazy_entry(entry: &LazyFileEntry) -> Result<PathBuf, PlatformError> {
-    // Serialize concurrent `.fileURL` queries for the same pasteboard promise so two apps
-    // requesting the item simultaneously never race or pull the same blobs twice.
-    let _in_flight = lock_unpoisoned(&entry.in_flight);
+fn path_for_root<'a>(paths: &'a [PathBuf], root: &str) -> Option<&'a Path> {
+    paths.iter().find(|path| path.file_name() == Some(std::ffi::OsStr::new(root))).map(PathBuf::as_path)
+}
 
-    if let Some(ref record) = entry.passive_record {
-        let engine = entry.engine.upgrade().ok_or_else(|| {
-            PlatformError::Pasteboard("UniSyncEngine has been shut down".into())
-        })?;
-        if !evaluate_engine_remote_policy(&engine, record).should_apply() {
-            return Err(PlatformError::Pasteboard(
-                "current macOS clipboard download policy forbids auto-pulling this file".into(),
-            ));
+fn start_lazy_file_staging(offer: &Arc<LazyFileOffer>, publish: bool) {
+    if !offer.status.send_if_modified(|status| {
+        if matches!(status, LazyFileStatus::Pending | LazyFileStatus::Failed(_)) {
+            *status = LazyFileStatus::Downloading;
+            true
+        } else {
+            false
         }
-    }
-    if let Some(existing) = lock_unpoisoned(&entry.staged_path).as_ref() {
-        if existing.exists() {
-            return Ok(existing.clone());
-        }
+    }) {
+        return;
     }
 
-    validate_relative_path(&entry.root_name).map_err(PlatformError::InvalidArgument)?;
-    for file in &entry.entries {
-        validate_relative_path(&file.relative_path).map_err(PlatformError::InvalidArgument)?;
-    }
-
-    let engine = entry.engine.upgrade().ok_or_else(|| {
-        PlatformError::Pasteboard("UniSyncEngine has been shut down".into())
-    })?;
-    let engine_for_note = engine.clone();
-
-    let item_id = entry.item_id;
-    let preferred_peer = Some(entry.origin_device_id);
-    let runtime = entry.runtime.clone();
-    let item_stage_dir = entry.staging_root.join(entry.item_id.to_string());
-    let root_path = item_stage_dir.join(&entry.root_name);
-    let entries = entry.entries.clone();
-
-    let stage_future = async move {
-        fs::create_dir_all(&item_stage_dir)?;
-        let mut staged_paths = Vec::with_capacity(entries.len());
-        let mut total_bytes = 0u64;
-
-        for fe in entries {
-            let dest = item_stage_dir.join(&fe.relative_path);
-            if fe.is_dir {
-                fs::create_dir_all(&dest)?;
-                staged_paths.push(dest);
-            } else {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
+    let runtime = offer.runtime.clone();
+    let offer = offer.clone();
+    runtime.spawn(async move {
+        let result = stage_lazy_file_offer(&offer).await;
+        match result {
+            Ok((engine, paths)) => {
+                let paths = Arc::new(paths);
+                offer.status.send_replace(LazyFileStatus::Ready(paths.clone()));
+                if publish {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if offer.session.as_ref().is_some_and(|session| !session.is_active())
+                            || (offer.session.is_some()
+                                && !evaluate_engine_remote_policy(&engine, &offer.record).should_apply())
+                        {
+                            return;
+                        }
+                        if publish_staged_file_urls(&offer, &paths) {
+                            engine.note_clipboard_materialized(&offer.record, false);
+                        }
+                    }).await;
                 }
-                engine
-                    .pull_remote_blob_to_path(
-                        item_id,
-                        fe.blake3,
-                        fe.size_bytes,
-                        preferred_peer,
-                        &dest,
-                    )
-                    .await?;
-                #[cfg(unix)]
-                if let Some(mode) = fe.unix_mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    let safe_mode = (mode & 0o777) | 0o600;
-                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode));
-                }
-                total_bytes = total_bytes.saturating_add(fe.size_bytes);
-                staged_paths.push(dest);
+            }
+            Err(error) => {
+                warn!(%error, "failed staging clipboard files");
+                offer.status.send_replace(LazyFileStatus::Failed(Arc::from(error.to_string())));
             }
         }
-        Ok::<(Vec<PathBuf>, u64), PlatformError>((staged_paths, total_bytes))
-    };
+    });
+}
 
-    // Safely bridge sync NSPasteboardItemDataProvider callback into Tokio with a bounded timeout
-    // so slow/unreachable peers never beachball Finder or the pasting application indefinitely.
-    let run_bounded = move || {
-        runtime.block_on(async move {
-            match tokio::time::timeout(LAZY_FILE_PULL_TIMEOUT, stage_future).await {
-                Ok(inner) => inner,
-                Err(_) => Err(PlatformError::Pasteboard(format!(
-                    "lazy remote file pull timed out after {}s",
-                    LAZY_FILE_PULL_TIMEOUT.as_secs()
-                ))),
-            }
-        })
-    };
-
-    let stage_res = if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(run_bounded)
-            .join()
-            .map_err(|_| PlatformError::Pasteboard("lazy blob pull thread panicked".into()))?
+async fn stage_lazy_file_offer(
+    offer: &LazyFileOffer,
+) -> Result<(Arc<UniSyncEngine>, Vec<PathBuf>), PlatformError> {
+    let engine = offer.engine.upgrade()
+        .ok_or_else(|| PlatformError::Pasteboard("UniSync has stopped".into()))?;
+    let paths = if let Some(session) = &offer.session {
+        if !evaluate_engine_remote_policy(&engine, &offer.record).should_apply() {
+            return Err(PlatformError::Pasteboard("Current policy disallows this file download".into()));
+        }
+        session.while_active(engine.stage_file_bundle(&offer.record, &offer.staging_root))
+            .await
+            .ok_or_else(|| PlatformError::Pasteboard("Clipboard sync was disabled".into()))??
     } else {
-        run_bounded()
+        engine.stage_file_bundle(&offer.record, &offer.staging_root).await?
     };
-
-    let (staged_paths, total_bytes) = match stage_res {
-        Ok(res) => res,
-        Err(err) => {
-            if root_path.is_dir() {
-                let _ = fs::remove_dir_all(&root_path);
-            } else if root_path.exists() {
-                let _ = fs::remove_file(&root_path);
-            }
-            return Err(err);
-        }
-    };
-
-    *lock_unpoisoned(&entry.staged_path) = Some(root_path.clone());
-    for p in &staged_paths {
-        engine_for_note.note_staged_remote_path(p);
+    if paths.is_empty() {
+        return Err(PlatformError::Pasteboard("File download produced no paths".into()));
     }
-    engine_for_note.note_staged_remote_path(&root_path);
-    info!(
-        item_id = %entry.item_id,
-        path = %root_path.display(),
-        entries = staged_paths.len(),
-        bytes = total_bytes,
-        "lazily pulled and staged verified remote file/folder root"
-    );
-    Ok(root_path)
+    Ok((engine, paths))
+}
+
+fn publish_staged_file_urls(offer: &LazyFileOffer, paths: &[PathBuf]) -> bool {
+    let expected = offer.change_count.load(Ordering::Acquire);
+    if expected < 0 {
+        return false;
+    }
+    let mut urls = Vec::new();
+    for path in paths {
+        let Ok(url) = url::Url::from_file_path(path) else {
+            return false;
+        };
+        urls.extend_from_slice(url.as_str().as_bytes());
+        urls.push(0);
+    }
+    let origin = offer.record.id.to_string();
+    unsafe {
+        ffi::unisync_macos_pb_write_file_urls(
+            origin.as_ptr(),
+            origin.len(),
+            urls.as_ptr(),
+            urls.len(),
+            expected,
+        ) >= 0
+    }
 }
 
 extern "C" fn lazy_file_provide_trampoline(
@@ -705,35 +683,29 @@ extern "C" fn lazy_file_provide_trampoline(
         if out_path_ptr.is_null() || out_path_len.is_null() {
             return -1;
         }
-        let entry = {
-            let reg = lock_unpoisoned(lazy_registry());
-            reg.get(&token).cloned()
-        };
-        let Some(entry) = entry else {
-            warn!(token, "lazy file token missing from registry");
+        let Some(entry) = lock_unpoisoned(lazy_registry()).get(&token).cloned() else {
             return -2;
         };
-
-        match pull_and_stage_lazy_entry(&entry) {
-            Ok(path) => {
-                let path_str = path.to_string_lossy().into_owned();
-                let mut boxed: Box<[u8]> = path_str.into_bytes().into_boxed_slice();
-                let len = boxed.len();
-                let ptr = boxed.as_mut_ptr();
-                std::mem::forget(boxed);
-                unsafe {
-                    *out_path_ptr = ptr;
-                    *out_path_len = len;
-                }
-                0
-            }
-            Err(err) => {
-                warn!(token, error = %err, "lazy remote file pull failed");
-                -3
-            }
+        let status = entry.offer.status.borrow().clone();
+        let LazyFileStatus::Ready(paths) = status else {
+            start_lazy_file_staging(&entry.offer, true);
+            return -3;
+        };
+        let Some(path) = path_for_root(&paths, &entry.root_name) else {
+            return -2;
+        };
+        let Some(path) = path.to_str() else {
+            return -2;
+        };
+        let boxed = path.as_bytes().to_vec().into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed).cast::<u8>();
+        unsafe {
+            *out_path_ptr = ptr;
+            *out_path_len = len;
         }
+        0
     });
-
     result.unwrap_or(-99)
 }
 
@@ -766,25 +738,13 @@ async fn extract_hydrated_text_parts(
     let mut html: Option<String> = None;
     let mut rtf: Option<Vec<u8>> = None;
 
-    for rep in &record.representations {
+    let hydrated =
+        unisync_desktop_clipboard::hydrate_clipboard_text(engine, record, plain_text_only).await?;
+    for rep in hydrated.representations {
         if plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf) {
             continue;
         }
-        if !matches!(
-            rep.rep_type,
-            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html | PasteType::Rtf
-        ) {
-            continue;
-        }
-        // Hydrate spilled (>64 KiB) representations from BlobStore / peer even when
-        // `inline_data` holds the 8 KiB preview.
-        let bytes = if rep.blob_ref.is_some() {
-            engine
-                .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
-                .await?
-        } else if let Some(inline) = &rep.inline_data {
-            inline.clone()
-        } else {
+        let Some(bytes) = rep.inline_data else {
             continue;
         };
 
@@ -806,7 +766,7 @@ async fn extract_hydrated_text_parts(
                 html = String::from_utf8(bytes).ok();
             }
             PasteType::Rtf if rtf.is_none() => {
-                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |index| index + 1);
                 if end > 0 {
                     rtf = Some(bytes[..end].to_vec());
                 }
@@ -2014,7 +1974,8 @@ async fn run_remote_paste_applier(
                         &prep_engine,
                         native_record,
                         prep_staging,
-                        true,
+                        Some(session.clone()),
+                        Some(current_cc),
                     )
                     .map(|reg| reg.change_count),
                     PreparedMacosRemoteWrite::Image { bytes, mime_type } => {

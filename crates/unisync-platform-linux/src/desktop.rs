@@ -350,6 +350,13 @@ pub fn set_autostart(enabled: bool, exec_path: &str) -> Result<PathBuf, LinuxPla
     .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
     let desktop_file = dir.join("unisync.desktop");
     if enabled {
+        let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+        let exec_path = match appimage.as_deref().filter(|path| path.is_absolute()) {
+            Some(path) => path.to_str().ok_or_else(|| {
+                LinuxPlatformError::ActionFailed("AppImage path is not valid UTF-8".into())
+            })?,
+            None => exec_path,
+        };
         let content = render_xdg_autostart_desktop_entry(exec_path)
             .map_err(|msg| LinuxPlatformError::ActionFailed(msg.into()))?;
         std::fs::create_dir_all(&dir)?;

@@ -31,6 +31,10 @@ pub use window::{
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
+mod secret_vault;
+#[cfg(target_os = "linux")]
+pub use secret_vault::{LinuxSecretProtection, LinuxSecretVault};
+#[cfg(target_os = "linux")]
 mod wayland_backend;
 #[cfg(target_os = "linux")]
 mod x11_backend;
@@ -51,6 +55,10 @@ pub enum LinuxPlatformError {
     AttributionUnavailable,
     #[error("The clipboard changed while reading. Try capturing again.")]
     TornRead,
+    #[error("The clipboard owner did not finish responding.")]
+    ReadTimedOut,
+    #[error("The clipboard selection is marked private.")]
+    ProtectedSelection,
     #[error("invalid clipboard payload: {0}")]
     InvalidPayload(String),
     #[error("{0}")]
@@ -58,6 +66,22 @@ pub enum LinuxPlatformError {
     #[cfg(target_os = "linux")]
     #[error("engine error: {0}")]
     Engine(#[from] unisync_core::EngineError),
+}
+
+#[cfg(target_os = "linux")]
+static WAYLAND_CAPTURE_UNKNOWN_SOURCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Permit capture without app attribution on Wayland when the user opts in.
+/// Clipboard privacy markers are still checked before any clipboard data is read.
+#[cfg(target_os = "linux")]
+pub fn set_wayland_capture_unknown_source(enabled: bool) {
+    WAYLAND_CAPTURE_UNKNOWN_SOURCE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_capture_unknown_source() -> bool {
+    WAYLAND_CAPTURE_UNKNOWN_SOURCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -169,27 +193,23 @@ mod platform {
     async fn probe_live_clipboard_fingerprint(
         privacy_policy: &Arc<RwLock<PrivacyPolicyConfig>>,
         session: Arc<ClipboardSyncSession>,
-    ) -> Option<[u8; 32]> {
+    ) -> Result<Option<[u8; 32]>, LinuxPlatformError> {
         let privacy_policy = privacy_policy.clone();
         tokio::task::spawn_blocking(move || {
             if !session.is_active() {
-                return None;
+                return Ok(None);
             }
             read_live_clipboard_fingerprint(&privacy_policy)
         })
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| LinuxPlatformError::ActionFailed("clipboard read task failed".into()))?
     }
 
     fn read_live_clipboard_fingerprint(
         privacy_policy: &RwLock<PrivacyPolicyConfig>,
-    ) -> Option<[u8; 32]> {
+    ) -> Result<Option<[u8; 32]>, LinuxPlatformError> {
         let policy = read_unpoisoned(privacy_policy).clone();
-        read_clipboard_snapshot(&policy)
-            .ok()
-            .flatten()
-            .and_then(|snap| snap.fingerprint())
+        Ok(read_clipboard_snapshot_for_capture(&policy)?.and_then(|snap| snap.fingerprint()))
     }
 
     /// Returns `true` when running on Wayland with per-app exclusions configured (where Wayland
@@ -280,6 +300,15 @@ mod platform {
     /// Reads a multi-format snapshot (Files, Images, HTML/RTF, UTF-8 Plain Text) from the Linux
     /// clipboard while respecting `policy` BEFORE reading payload bytes.
     pub fn read_clipboard_snapshot(
+        policy: &PrivacyPolicyConfig,
+    ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
+        match read_clipboard_snapshot_for_capture(policy) {
+            Err(LinuxPlatformError::ProtectedSelection) => Ok(None),
+            result => result,
+        }
+    }
+
+    fn read_clipboard_snapshot_for_capture(
         policy: &PrivacyPolicyConfig,
     ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
         match effective_clipboard_backend_live() {
@@ -445,15 +474,18 @@ mod platform {
                 }
             }
         }
+        if origin_tag == "unisync-otp" {
+            targets.push(("x-kde-passwordManagerHint".into(), b"secret".to_vec()));
+        }
         x11_backend::write_x11_targets(targets, origin_tag.as_bytes().to_vec())
     }
 
     fn write_wayland_prepared(prepared: &PreparedLinuxWrite) -> Result<(), LinuxPlatformError> {
         match prepared {
-            PreparedLinuxWrite::Files(paths) => {
-                let uri_list = format_uri_list(paths);
-                wayland_backend::write_wayland_mime("text/uri-list", uri_list.as_bytes())
-            }
+            PreparedLinuxWrite::Files(paths) => wayland_backend::write_wayland_formats(vec![
+                ("text/uri-list", format_uri_list(paths).into_bytes()),
+                ("x-special/gnome-copied-files", format_gnome_copied_files(paths).into_bytes()),
+            ]),
             PreparedLinuxWrite::Image(img) => {
                 // `wl-copy` only advertises one MIME type at a time; prefer PNG for non-PNG/JPEG
                 // sources (e.g. macOS TIFF / Windows BMP) so Wayland browsers & apps paste cleanly.
@@ -467,19 +499,18 @@ mod platform {
                 }
             }
             PreparedLinuxWrite::Text(txt) => {
-                // `wl-copy` only advertises one MIME type at a time: always prefer UTF-8 plain text
-                // when available so Wayland terminals, editors, and URL bars can paste cleanly!
+                let mut formats = Vec::new();
                 if let Some(plain) = &txt.plain {
-                    wayland_backend::write_wayland_mime("text/plain;charset=utf-8", plain.as_bytes())
-                } else if let Some(html) = &txt.html {
-                    wayland_backend::write_wayland_mime("text/html", html.as_bytes())
-                } else if let Some(rtf) = &txt.rtf {
-                    wayland_backend::write_wayland_mime("text/rtf", rtf)
-                } else {
-                    Err(LinuxPlatformError::InvalidPayload(
-                        "no text/html/rtf payload available".into(),
-                    ))
+                    formats.push(("text/plain;charset=utf-8", plain.as_bytes().to_vec()));
                 }
+                if let Some(html) = &txt.html {
+                    formats.push(("text/html", html.as_bytes().to_vec()));
+                }
+                if let Some(rtf) = &txt.rtf {
+                    formats.push(("text/rtf", rtf.clone()));
+                    formats.push(("application/rtf", rtf.clone()));
+                }
+                wayland_backend::write_wayland_formats(formats)
             }
         }
     }
@@ -703,28 +734,9 @@ mod platform {
                 && !(plain_text_only && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf))
         });
         let text_write = if needs_hydration {
-            let mut hydrated = record.clone();
-            for rep in &mut hydrated.representations {
-                if matches!(
-                    rep.rep_type,
-                    PasteType::Text
-                        | PasteType::Url
-                        | PasteType::Color
-                        | PasteType::Html
-                        | PasteType::Rtf
-                ) && rep.blob_ref.is_some()
-                {
-                    if plain_text_only
-                        && matches!(rep.rep_type, PasteType::Html | PasteType::Rtf)
-                    {
-                        continue;
-                    }
-                    let bytes = engine
-                        .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
-                        .await?;
-                    rep.inline_data = Some(bytes);
-                }
-            }
+            let hydrated =
+                unisync_desktop_clipboard::hydrate_clipboard_text(engine, record, plain_text_only)
+                    .await?;
             prepare_linux_text_write(&hydrated, plain_text_only)
                 .map_err(LinuxPlatformError::InvalidPayload)?
         } else {
@@ -743,7 +755,7 @@ mod platform {
             let session = session.clone();
             let res = tokio::task::spawn_blocking(move || {
                 if session.is_active() {
-                    read_clipboard_snapshot(&pol)
+                    read_clipboard_snapshot_for_capture(&pol)
                 } else {
                     Ok(None)
                 }
@@ -753,7 +765,9 @@ mod platform {
                 LinuxPlatformError::BackendUnavailable(format!("read task failed: {e}"))
             })?;
             match res {
-                Err(LinuxPlatformError::TornRead) if attempt < MAX_TORN_READ_RETRIES => {
+                Err(LinuxPlatformError::TornRead | LinuxPlatformError::ReadTimedOut)
+                    if attempt < MAX_TORN_READ_RETRIES =>
+                {
                     tokio::time::sleep(TORN_READ_RETRY_DELAY).await;
                 }
                 other => return other,
@@ -819,7 +833,7 @@ mod platform {
         let mut x11_watcher: Option<x11_backend::X11ChangeWatcher> = None;
         let mut wayland_watcher: Option<wayland_backend::WaylandChangeWatcher> = None;
         let mut wayland_watch_policy = WaylandWatchPolicy::new();
-        let mut baseline_needed = previous_session.is_none();
+        let mut baseline_needed = true;
         // Dispatch captured snapshots via a FIFO worker so slow network broadcasts to offline
         // circle peers (e.g. ~2s QUIC dial timeouts) never stall clipboard event monitoring.
         let (capture_tx, mut capture_rx) =
@@ -896,7 +910,7 @@ mod platform {
                 DisplayBackend::Wayland => {
                     x11_watcher = None;
                     let wayland_display = current_wayland_display_name();
-                    if is_wayland_exclusion_limited(&policy) {
+                    if is_wayland_exclusion_limited(&policy) && !super::wayland_capture_unknown_source() {
                         wayland_watcher = None;
                     } else if wayland_watcher.is_none()
                         && monitor_state.is_available()
@@ -975,8 +989,15 @@ mod platform {
                     None => (Ok(None), None),
                 },
                 Ok(None) => (Ok(None), None),
-                Err(LinuxPlatformError::AttributionUnavailable)
-                | Err(LinuxPlatformError::TornRead) => (Ok(None), None),
+                Err(LinuxPlatformError::ProtectedSelection | LinuxPlatformError::AttributionUnavailable) => {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    lock_unpoisoned(&revision_guard).note_ignored_local_change(now_ms);
+                    (Ok(None), None)
+                }
+                Err(LinuxPlatformError::TornRead) => (Ok(None), None),
                 Err(e) => {
                     let msg = e.to_string();
                     (Err(msg.clone()), Some(msg))
@@ -1167,7 +1188,7 @@ mod platform {
                             let prep_guard = revision_guard.clone();
                             let prep_hlc = record.updated_hlc;
                             let prep_task = tokio::spawn(async move {
-                                let Some(live_hash_before) = session
+                                let Some(Ok(live_hash_before)) = session
                                     .while_active(probe_live_clipboard_fingerprint(
                                         &prep_policy,
                                         session.clone(),
@@ -1214,8 +1235,11 @@ mod platform {
                                             if !session.is_active() {
                                                 return Ok(());
                                             }
-                                            let live_hash_commit =
-                                                read_live_clipboard_fingerprint(&commit_policy);
+                                            let Ok(live_hash_commit) =
+                                                read_live_clipboard_fingerprint(&commit_policy)
+                                            else {
+                                                return Ok(());
+                                            };
                                             session
                                                 .commit(|| {
                                                     if !evaluate_engine_remote_policy(

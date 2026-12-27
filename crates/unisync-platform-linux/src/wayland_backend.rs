@@ -464,7 +464,9 @@ impl Drop for WaylandChangeWatcher {
 pub fn read_wayland_snapshot(
     policy: &PrivacyPolicyConfig,
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
-    if !policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty() {
+    if (!policy.excluded_app_substrings.is_empty() || !policy.excluded_app_ids.is_empty())
+        && !crate::wayland_capture_unknown_source()
+    {
         return Err(LinuxPlatformError::AttributionUnavailable);
     }
 
@@ -478,11 +480,12 @@ pub fn read_wayland_snapshot(
         ..Default::default()
     };
 
-    if matches!(
-        evaluate_capture_policy(&probe, policy),
-        CaptureDecision::Ignore { .. }
-    ) {
-        return Ok(None);
+    if let CaptureDecision::Ignore { reason } = evaluate_capture_policy(&probe, policy) {
+        return if reason == "self_origin_marker" {
+            Ok(None)
+        } else {
+            Err(LinuxPlatformError::ProtectedSelection)
+        };
     }
 
     // 1. Check File MIME targets first
@@ -707,8 +710,23 @@ fn check_otp_provider(child: &mut Child, stderr: &UnixStream) -> Result<(), Linu
 
 impl OtpProvider {
     pub(super) fn start(code: &str) -> Result<Self, LinuxPlatformError> {
+        static SUPPORTS_SENSITIVE: OnceLock<bool> = OnceLock::new();
+        let supports_sensitive = SUPPORTS_SENSITIVE.get_or_init(|| {
+            let mut help = Command::new("wl-copy");
+            help.arg("--help");
+            run_wl_read_command(help, WL_SUBPROCESS_TIMEOUT)
+                .is_ok_and(|output| {
+                    [&output.stdout, &output.stderr].iter().any(|bytes| {
+                        bytes.windows(b"--sensitive".len()).any(|word| word == b"--sensitive")
+                    })
+                })
+        });
+        let mut copy = Command::new("wl-copy");
+        if *supports_sensitive {
+            copy.arg("--sensitive");
+        }
         Self::start_with(
-            Command::new("wl-copy"),
+            copy,
             Command::new("wl-paste"),
             code,
             WL_SUBPROCESS_TIMEOUT,
@@ -831,6 +849,29 @@ impl OtpProvider {
             LinuxPlatformError::BackendUnavailable("wl-copy owner thread failed".into())
         })?
     }
+}
+
+pub(super) fn write_wayland_formats(formats: Vec<(&str, Vec<u8>)>) -> Result<(), LinuxPlatformError> {
+    use wl_clipboard_rs::copy::{Error, MimeSource, MimeType, Options, Source};
+
+    if formats.is_empty() {
+        return Err(LinuxPlatformError::InvalidPayload("no writable clipboard formats".into()));
+    }
+    let mut sources: Vec<_> = formats
+        .into_iter()
+        .map(|(mime, bytes)| MimeSource {
+            mime_type: MimeType::Specific(mime.to_owned()),
+            source: Source::Bytes(bytes.into_boxed_slice()),
+        })
+        .collect();
+    sources.push(MimeSource {
+        mime_type: MimeType::Specific(unisync_core::ORIGIN_MARKER_MIME.to_owned()),
+        source: Source::Bytes(Box::from(&b"unisync"[..])),
+    });
+    Options::new().copy_multi(sources).map_err(|error| match error {
+        Error::MissingProtocol { .. } => LinuxPlatformError::CompositorUnsupported(error.to_string()),
+        _ => LinuxPlatformError::BackendUnavailable(error.to_string()),
+    })
 }
 
 // Linux ties the death signal to the spawning *thread*. Keep that thread

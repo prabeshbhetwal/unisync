@@ -5,7 +5,7 @@ use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
 use unisync_core::{EngineEvent, ReliableEngineEvent, ReliableEventStream, UniSyncEngine};
 
-use unisync_protocol::DEFAULT_MAX_INLINE_BYTES;
+use unisync_protocol::{PasteRecord, PasteType, DEFAULT_MAX_INLINE_BYTES};
 
 /// Keep the complete plain text when optional rich formats exceed the capture budget.
 pub fn fit_rich_text_to_capture_limit(
@@ -41,6 +41,47 @@ mod rich_text_tests {
         fit_rich_text_to_capture_limit(plain, &mut html, &mut rtf);
         assert!(html.is_none());
     }
+}
+
+/// Fetch complete text representations while allowing rich formats to be unavailable.
+pub async fn hydrate_clipboard_text(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    plain_text_only: bool,
+) -> Result<PasteRecord, unisync_core::EngineError> {
+    let mut hydrated = record.clone();
+    let mut rich_failure = None;
+    let mut has_text = false;
+    for rep in &mut hydrated.representations {
+        let rich = matches!(rep.rep_type, PasteType::Html | PasteType::Rtf);
+        if rich && plain_text_only {
+            continue;
+        }
+        if !rich && !matches!(rep.rep_type, PasteType::Text | PasteType::Url | PasteType::Color) {
+            continue;
+        }
+        if rep.blob_ref.is_some() {
+            match engine
+                .load_representation_bytes(record.id, rep, Some(record.origin_device_id))
+                .await
+            {
+                Ok(bytes) => rep.inline_data = Some(bytes),
+                Err(error) if rich => {
+                    rich_failure = Some(error);
+                    // A spilled rich-format preview is incomplete markup.
+                    rep.inline_data = None;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        has_text |= rep.inline_data.as_ref().is_some_and(|bytes| !bytes.is_empty());
+    }
+    if let Some(error) = rich_failure {
+        if !has_text {
+            return Err(error);
+        }
+    }
+    Ok(hydrated)
 }
 
 pub struct AutomaticClipboardSync {

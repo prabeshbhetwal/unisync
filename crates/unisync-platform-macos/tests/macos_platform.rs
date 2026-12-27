@@ -255,7 +255,7 @@ async fn lazy_remote_file_provider_pulls_and_stages_only_on_demand() {
     );
 
     // Trigger Swift NSPasteboardItemDataProvider -> Rust callback -> QUIC pull -> BLAKE3 verify -> staging!
-    let file_url = fulfill_lazy_file_token(reg.tokens[0])
+    let file_url = fulfill_lazy_file_token(reg.tokens[0]).await
         .expect("lazy NSPasteboardItemDataProvider fulfillment should succeed");
     assert!(
         file_url.starts_with("file://"),
@@ -499,8 +499,8 @@ async fn lazy_remote_folder_bundle_preserves_hierarchy_and_empty_dirs() {
 
     // Concurrent fulfillment on the folder token must serialize cleanly and return the folder URL
     let folder_token = reg.tokens[0];
-    let t1 = tokio::task::spawn_blocking(move || fulfill_lazy_file_token(folder_token));
-    let t2 = tokio::task::spawn_blocking(move || fulfill_lazy_file_token(folder_token));
+    let t1 = tokio::spawn(fulfill_lazy_file_token(folder_token));
+    let t2 = tokio::spawn(fulfill_lazy_file_token(folder_token));
     let url1 = t1.await.unwrap().expect("fulfill folder 1");
     let url2 = t2.await.unwrap().expect("fulfill folder 2");
     assert_eq!(url1, url2);
@@ -523,7 +523,7 @@ async fn lazy_remote_folder_bundle_preserves_hierarchy_and_empty_dirs() {
         b"deep-level content"
     );
 
-    let file_url = fulfill_lazy_file_token(reg.tokens[1]).expect("fulfill standalone file");
+    let file_url = fulfill_lazy_file_token(reg.tokens[1]).await.expect("fulfill standalone file");
     assert!(file_url.ends_with("/notes.md"));
 
     sender.shutdown();

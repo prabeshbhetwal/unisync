@@ -14,11 +14,15 @@ thiserror.workspace = true
 unisync-protocol.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ciborium.workspace = true
+secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
 unisync-core = { path = "../unisync-core" }
 unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 tokio.workspace = true
 tracing.workspace = true
+wl-clipboard-rs = "0.9.5"
 x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -222,14 +222,14 @@ impl WindowsRemoteRevisionState {
         &self,
         baseline_seq: u32,
         current_seq: u32,
-        last_self_write_seq: Option<u32>,
         has_pending_or_in_flight: bool,
         record_hlc: HlcTimestamp,
     ) -> Result<(), &'static str> {
         if has_pending_or_in_flight {
             return Err("local_clipboard_capture_in_flight");
         }
-        if current_seq != baseline_seq && last_self_write_seq != Some(current_seq) {
+        // An explicit copy from UniSync is also a newer clipboard revision.
+        if current_seq != baseline_seq {
             return Err("local_clipboard_sequence_changed_before_write");
         }
         if self.latest_local_hlc.is_some_and(|local| local > record_hlc) {
@@ -472,11 +472,11 @@ mod tests {
             .is_ok());
 
         assert!(rev
-            .can_commit_remote_paste(51, 52, None, false, remote_t3)
+            .can_commit_remote_paste(51, 52, false, remote_t3)
             .is_err());
 
         assert!(rev
-            .can_commit_remote_paste(51, 52, Some(52), false, remote_t3)
+            .can_commit_remote_paste(52, 52, false, remote_t3)
             .is_ok());
         rev.note_remote_applied(remote_t3);
 

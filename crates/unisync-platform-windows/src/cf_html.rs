@@ -5,8 +5,10 @@
 
 const MAX_CF_HTML_HEADER_SCAN_BYTES: usize = 8192;
 const MAX_CF_HTML_HEADER_LINES: usize = 64;
+const START_FRAGMENT: &str = "<!--StartFragment-->";
+const END_FRAGMENT: &str = "<!--EndFragment-->";
 
-/// Extracts the clean HTML fragment (or full HTML) from raw Windows `HTML Format` bytes.
+/// Extracts Windows clipboard HTML and preserves context such as table wrappers and styles.
 ///
 /// Tolerates Win32 `GlobalSize` trailing NUL or garbage padding past `EndHTML`/`EndFragment`,
 /// long `SourceURL:` headers (up to 8 KiB), case-insensitive header keys, negative/zero
@@ -58,6 +60,22 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
             if let Ok(frag) = std::str::from_utf8(&raw[s..e]) {
                 let cleaned = frag.trim_end_matches('\0');
                 if !cleaned.is_empty() {
+                    if let (Some(html_start), Some(html_end)) = (start_html, end_html) {
+                        if html_start <= s && e <= html_end && html_end <= raw.len() {
+                            if let (Ok(before), Ok(after)) = (
+                                std::str::from_utf8(&raw[html_start..s]),
+                                std::str::from_utf8(&raw[e..html_end]),
+                            ) {
+                                let before = strip_start_comment(before);
+                                let after = strip_end_comment(after).trim_end_matches('\0');
+                                if !trivial_context(before, after) {
+                                    return Some(format!(
+                                        "{before}{START_FRAGMENT}{cleaned}{END_FRAGMENT}{after}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     return Some(cleaned.to_string());
                 }
             }
@@ -105,32 +123,54 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
     }
 }
 
-/// Extracts inner `<body>` markup if `fragment` is already wrapped in a full `<html>...<body>...</body></html>`
-/// document (e.g. captured from macOS/Linux `text/html`), avoiding double-nested documents.
-fn normalize_fragment_for_cf_html(fragment: &str) -> &str {
-    let lower = fragment.to_ascii_lowercase();
-    if !lower.contains("<html") {
-        return fragment;
+fn strip_start_comment(before: &str) -> &str {
+    if let Some((prefix, tail)) = before.rsplit_once("<!--StartFragment") {
+        if tail.trim() == "-->" {
+            return prefix;
+        }
     }
-    if let Some(body_open) = lower.find("<body") {
-        if let Some(rel_end) = lower[body_open..].find('>') {
-            let content_start = body_open + rel_end + 1;
-            if let Some(body_close) = lower[content_start..].rfind("</body>") {
-                let inner = &fragment[content_start..content_start + body_close];
-                if !inner.is_empty() {
-                    return inner;
-                }
+    before
+}
+
+fn strip_end_comment(after: &str) -> &str {
+    if let Some(tail) = after.strip_prefix("<!--EndFragment") {
+        if let Some((space, suffix)) = tail.split_once("-->") {
+            if space.trim().is_empty() {
+                return suffix;
             }
         }
     }
-    fragment
+    after
+}
+
+fn trivial_context(before: &str, after: &str) -> bool {
+    (before.trim().is_empty() && after.trim().is_empty())
+        || (before.trim().eq_ignore_ascii_case("<html><body>")
+            && after.trim().eq_ignore_ascii_case("</body></html>"))
+}
+
+fn html_parts(html: &str) -> (&str, &str, &str) {
+    if let Some((before, rest)) = html.split_once(START_FRAGMENT) {
+        if let Some((inner, after)) = rest.split_once(END_FRAGMENT) {
+            return (before, inner, after);
+        }
+    }
+    // Keep an existing document's head and body attributes while selecting its body contents.
+    let lower = html.to_ascii_lowercase();
+    if let Some(body) = lower.find("<body") {
+        if let (Some(open), Some(close)) = (lower[body..].find('>'), lower.rfind("</body>")) {
+            let start = body + open + 1;
+            if start < close {
+                return (&html[..start], &html[start..close], &html[close..]);
+            }
+        }
+    }
+    ("<html><body>\r\n", html, "\r\n</body></html>")
 }
 
 /// Wraps an HTML fragment in a valid Windows `CF_HTML` (`Version:0.9`) payload with exact byte offsets.
 pub fn build_cf_html(fragment: &str) -> Vec<u8> {
-    let inner = normalize_fragment_for_cf_html(fragment);
-    let prefix = "<html><body>\r\n<!--StartFragment-->";
-    let suffix = "<!--EndFragment-->\r\n</body></html>";
+    let (before, inner, after) = html_parts(fragment);
 
     // Fixed-width 10-digit header template (total length = 105 bytes)
     let header_placeholder = format!(
@@ -138,18 +178,20 @@ pub fn build_cf_html(fragment: &str) -> Vec<u8> {
         0, 0, 0, 0
     );
     let start_html = header_placeholder.len();
-    let start_fragment = start_html + prefix.len();
+    let start_fragment = start_html + before.len() + START_FRAGMENT.len();
     let end_fragment = start_fragment + inner.len();
-    let end_html = end_fragment + suffix.len();
+    let end_html = end_fragment + END_FRAGMENT.len() + after.len();
 
     let header = format!(
         "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
     );
     let mut out = Vec::with_capacity(end_html + 1);
     out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(before.as_bytes());
+    out.extend_from_slice(START_FRAGMENT.as_bytes());
     out.extend_from_slice(inner.as_bytes());
-    out.extend_from_slice(suffix.as_bytes());
+    out.extend_from_slice(END_FRAGMENT.as_bytes());
+    out.extend_from_slice(after.as_bytes());
     out.push(0); // NUL terminator expected by legacy Win32 consumers
     out
 }
@@ -157,6 +199,19 @@ pub fn build_cf_html(fragment: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cf_html_preserves_table_context_and_selected_utf8_fragment() {
+        let html = concat!(
+            "<html><head><style>td{color:red}</style></head><body><table class=\"grid\"><tr>",
+            "<!--StartFragment--><td>日本語</td><!--EndFragment-->",
+            "</tr></table></body></html>"
+        );
+        let raw = build_cf_html(html);
+        let captured = parse_cf_html(&raw).expect("HTML with context");
+        assert_eq!(captured, html);
+        assert_eq!(build_cf_html(&captured), raw);
+    }
 
     #[test]
     fn cf_html_roundtrip_exact_offsets() {
@@ -221,6 +276,10 @@ mod tests {
         let cf = build_cf_html(full_doc);
         let text = std::str::from_utf8(&cf[..cf.len() - 1]).expect("utf8");
         assert_eq!(text.matches("<html").count(), 1);
-        assert_eq!(parse_cf_html(&cf).as_deref(), Some("<p>From macOS</p>"));
+        let restored = parse_cf_html(&cf).expect("HTML with original document context");
+        assert_eq!(
+            restored.replace(START_FRAGMENT, "").replace(END_FRAGMENT, ""),
+            full_doc
+        );
     }
 }
