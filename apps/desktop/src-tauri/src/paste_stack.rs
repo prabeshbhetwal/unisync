@@ -694,6 +694,23 @@ impl PasteStackState {
         .cloned()
     }
 
+    pub fn prune_expired(&mut self, now_ms: i64) -> bool {
+        let previous_len = self.entries.len();
+        self.entries.retain(|entry| {
+            if entry.is_expired_otp(now_ms) {
+                self.item_meta.remove(&entry.item_id);
+                false
+            } else {
+                true
+            }
+        });
+        let removed = self.entries.len() != previous_len;
+        if removed && self.entries.is_empty() {
+            self.disarm();
+        }
+        removed
+    }
+
     /// Commits exactly the entry that was pasted, even if a copy or mode change
     /// moved the head of this queue while the clipboard operation was in flight.
     pub fn finish_paste(
@@ -720,14 +737,7 @@ impl PasteStackState {
                     meta,
                     popped_at_ms: now_ms,
                 });
-                self.entries.retain(|entry| {
-                    if entry.is_expired_otp(now_ms) {
-                        self.item_meta.remove(&entry.item_id);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                self.prune_expired(now_ms);
                 if self.entries.is_empty() {
                     self.disarm();
                 } else {
@@ -1071,6 +1081,19 @@ mod tests {
             stack.undo_last_pop(140),
             UndoOutcome::Restored { .. }
         ));
+    }
+
+    #[test]
+    fn paste_next_disarms_after_pruning_an_expired_queue() {
+        let mut stack = PasteStackState::new();
+        stack.enqueue(otp_entry(1, "123456", 150), 100);
+        assert!(stack.is_armed());
+        assert!(stack.prune_expired(151));
+        assert!(stack.next_unexpired(151).is_none());
+        let state = stack.to_state_dto(151);
+        assert!(state.items.is_empty());
+        assert!(!state.armed);
+        assert!(!stack.prune_expired(152));
     }
 
     #[test]

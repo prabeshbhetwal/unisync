@@ -157,9 +157,14 @@ async fn paste_next_from(
     let (item_id, result_dto, is_otp, burn, fallback_codes) = {
         let paste_guard = state.paste_lock.lock().await;
         state.overlays.require_visible_content()?;
-        let next = state
-            .overlays
-            .with_paste_stack(|stack| stack.next_unexpired(now_unix_ms()));
+        let now = now_unix_ms();
+        let (next, pruned) = state.overlays.with_paste_stack(|stack| {
+            let pruned = stack.prune_expired(now).then(|| stack.to_state_dto(now));
+            (stack.next_unexpired(now), pruned)
+        });
+        if let Some(dto) = pruned {
+            notify_stack_changed(app, state, &dto);
+        }
         let Some(entry) = next else {
             return Ok(unchanged(PasteStackPasteOutcome::Empty, None));
         };
