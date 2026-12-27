@@ -1,8 +1,6 @@
 package org.unisync.android.clipboard
 
 import android.app.Notification
-import android.content.ContentProvider
-import android.content.ContentValues
 import android.content.Context
 import android.database.MatrixCursor
 import android.net.Uri
@@ -19,7 +17,6 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.shadows.ShadowContentResolver
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.service.TransferNotifications
 import java.io.File
@@ -42,25 +39,19 @@ class ReceivedFilesTest {
     )
 
     /** Stands in for the system's Downloads provider: files are reached by content URI only. */
-    private fun downloadsUri(file: File): Uri {
-        ShadowContentResolver.registerProviderInternal("downloads.test", DownloadsProvider())
-        return Uri.Builder().scheme("content").authority("downloads.test").appendPath(file.path).build()
-    }
-
-    private class DownloadsProvider : ContentProvider() {
+    private class DownloadsProvider : FixtureProvider() {
         private fun file(uri: Uri) = File(requireNotNull(uri.lastPathSegment))
-        override fun onCreate() = true
+        override fun getType(uri: Uri): String? = null
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
             ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.parseMode(mode))
         override fun query(
             uri: Uri, projection: Array<out String>?, selection: String?,
             selectionArgs: Array<out String>?, sortOrder: String?
         ) = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf(file(uri).name)) }
-        override fun getType(uri: Uri): String? = null
-        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
-        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
-        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
     }
+
+    private fun downloadsUri(file: File): Uri =
+        Uri.Builder().scheme("content").authority("fixtures").appendPath(file.path).build()
 
     private fun received(name: String, text: String) =
         receivedFilesDirectory(context).resolve(name).apply { parentFile?.mkdirs(); writeText(text) }
@@ -115,6 +106,7 @@ class ReceivedFilesTest {
 
     @Test
     fun aMovedFileIsReadThroughItsContentUriAndNotItsPath() = runBlocking {
+        registerProvider(context, DownloadsProvider())
         val published = received("published/plan.txt", "the plan")
         val uri = downloadsUri(published)
         val original = received("plan.txt", "the plan")
