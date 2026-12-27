@@ -622,13 +622,24 @@ impl Storage {
         .transpose()
     }
 
-    /// True when the item has ever been offered to other devices.
-    pub fn is_shared_item(&self, item_id: Uuid) -> Result<bool, StorageError> {
-        Ok(self.conn.lock().expect("db lock").query_row(
-            "SELECT EXISTS(SELECT 1 FROM replica_state WHERE item_id = ?1 AND scope > 0)",
-            [item_id.to_string()],
-            |row| row.get(0),
-        )?)
+    /// Saves a capture that stays on this device.
+    pub fn insert_private_paste(
+        &self,
+        record: &PasteRecord,
+    ) -> Result<super::InsertOutcome, StorageError> {
+        // A window of zero switches the one-time-code merge off, which could otherwise
+        // fold this save into an item that other devices can see.
+        self.insert_paste_inner(
+            record,
+            &[],
+            &Default::default(),
+            true,
+            SharingScope::Local,
+            &[],
+            None,
+            0,
+            None,
+        )
     }
 
     pub(crate) fn item_replication_scope(

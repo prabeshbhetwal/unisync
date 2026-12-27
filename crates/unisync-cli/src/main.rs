@@ -956,7 +956,13 @@ fn paste_text(data: &serde_json::Value) -> Result<&str, String> {
             "this item is not text; save it with `unisync pull {id} <path>`"
         ));
     }
-    if data.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
+    let partial = |format: &str| {
+        data.get("truncated_formats")
+            .and_then(|v| v.as_array())
+            .is_some_and(|formats| formats.iter().any(|v| v == format))
+    };
+    // The plain text is what gets printed; HTML only stands in when there is none.
+    if partial("text") || (text.is_none() && partial("html")) {
         return Err(format!(
             "the full text is not available here; save it with `unisync pull {id} <path>`"
         ));
@@ -2023,8 +2029,15 @@ mod tests {
         assert!(paste_text(&file).unwrap_err().contains("pull"));
         let image = serde_json::json!({ "id": "1", "type": "Image", "preview": "[Image]" });
         assert!(paste_text(&image).is_err());
-        let partial = serde_json::json!({ "type": "Text", "text": "start", "truncated": true });
+        let partial =
+            serde_json::json!({ "type": "Text", "text": "start", "truncated_formats": ["text"] });
         assert!(paste_text(&partial).is_err());
+        let markup = serde_json::json!({ "type": "Html", "html": "<p>", "truncated_formats": ["html"] });
+        assert!(paste_text(&markup).is_err());
+        let plain_complete = serde_json::json!({
+            "type": "Html", "text": "hello", "html": "<p>", "truncated_formats": ["html", "rtf"]
+        });
+        assert_eq!(paste_text(&plain_complete).unwrap(), "hello");
         let text = serde_json::json!({ "type": "Text", "text": "hello" });
         assert_eq!(paste_text(&text).unwrap(), "hello");
     }

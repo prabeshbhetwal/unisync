@@ -662,28 +662,6 @@ pub async fn add_clipboard_text(
     let rec = saved
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "clipboard item was suppressed by policy".to_string())?;
-    // A private save of a code that is already shared returns that item. Writing to it
-    // would reach other devices, so it is left as it is.
-    if !sync_to_circle
-        && (rec.origin_device_id != engine.device_id()
-            || engine
-                .storage()
-                .is_shared_item(rec.id)
-                .map_err(|e| e.to_string())?)
-    {
-        let acknowledged = engine
-            .clipboard_delivery_acks(rec.id)
-            .is_ok_and(|acks| !acks.is_empty());
-        return Ok(serde_json::json!({
-            "id": rec.id.to_string(),
-            "synced_to_circle": acknowledged,
-            "queued": false,
-            "size_bytes": size,
-            "already_shared": true,
-            "tags_applied": false,
-            "note": "This is already saved as a shared item. It was not changed.",
-        }));
-    }
     let tags_applied = tags.is_empty() || engine.set_tags(rec.id, tags).await.is_ok();
     let (synced, queued) = if sync_to_circle {
         delivery_state(engine, rec.id).await
@@ -1100,6 +1078,23 @@ async fn dispatch_ipc(
                         .ok()
                         .flatten()
                         .unwrap_or((SpaceId::Personal, false));
+                    // Formats of which only the start could be loaded.
+                    let partial: Vec<&str> = r
+                        .representations
+                        .iter()
+                        .filter(|rep| {
+                            rep.blob_ref.as_ref().is_some_and(|blob| {
+                                (rep.inline_data.as_ref().map_or(0, Vec::len) as u64)
+                                    < blob.total_size_bytes
+                            })
+                        })
+                        .filter_map(|rep| match rep.rep_type {
+                            PasteType::Text | PasteType::Url | PasteType::Color => Some("text"),
+                            PasteType::Html => Some("html"),
+                            PasteType::Rtf => Some("rtf"),
+                            _ => None,
+                        })
+                        .collect();
                     ok_json(serde_json::json!({
                         "id": r.id.to_string(),
                         "type": format!("{:?}", r.primary_type),
@@ -1111,14 +1106,8 @@ async fn dispatch_ipc(
                         "tags": r.tags,
                         "size_bytes": r.total_size_bytes,
                         "is_file": r.primary_type == PasteType::File,
-                        // Only the start of the text could be loaded.
-                        "truncated": r.representations.iter().any(|rep| {
-                            is_hydratable_text_rep(rep.rep_type)
-                                && rep.blob_ref.as_ref().is_some_and(|blob| {
-                                    (rep.inline_data.as_ref().map_or(0, Vec::len) as u64)
-                                        < blob.total_size_bytes
-                                })
-                        }),
+                        "truncated": !partial.is_empty(),
+                        "truncated_formats": partial,
                         "space": space.as_str(),
                         "is_bridged": is_bridged,
                     }))
@@ -2345,23 +2334,15 @@ mod tests {
             .await
             .unwrap()
             .expect("captured");
-        assert!(engine.storage().is_shared_item(shared.id).unwrap());
+        let before = engine.storage().get_item(shared.id).unwrap().unwrap();
 
         let saved = add_clipboard_text(&engine, "482910".into(), vec!["mine".into()], false)
             .await
             .unwrap();
-        assert_eq!(saved["id"], shared.id.to_string());
-        assert_eq!(saved["already_shared"], true);
-        assert_eq!(saved["tags_applied"], false);
-        let stored = engine.storage().get_item(shared.id).unwrap().unwrap();
-        assert!(stored.tags.is_empty(), "{:?}", stored.tags);
-
-        let private = add_clipboard_text(&engine, "a note".into(), vec!["mine".into()], false)
-            .await
-            .unwrap();
-        assert!(private.get("already_shared").is_none(), "{private}");
-        let id = Uuid::parse_str(private["id"].as_str().unwrap()).unwrap();
+        let id = Uuid::parse_str(saved["id"].as_str().unwrap()).unwrap();
+        assert_ne!(id, shared.id);
         assert_eq!(engine.storage().get_item(id).unwrap().unwrap().tags, ["mine"]);
+        assert_eq!(engine.storage().get_item(shared.id).unwrap().unwrap(), before);
         engine.shutdown();
     }
 

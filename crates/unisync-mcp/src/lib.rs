@@ -585,7 +585,7 @@ impl McpHandler {
 
         let saved = match self
             .storage()
-            .insert_scoped_paste(&rec, &[], true, unisync_protocol::SharingScope::Local)
+            .insert_private_paste(&rec)
             .map_err(|e| e.to_string())?
         {
             unisync_core::InsertOutcome::Inserted(saved)
@@ -593,19 +593,7 @@ impl McpHandler {
             _ => return Err("clipboard item was not saved".into()),
         };
 
-        let mut result = add_result(saved.id, size, false, false);
-        // A code that is already shared comes back as that item, unchanged by this save.
-        if saved.origin_device_id != device_id
-            || self
-                .storage()
-                .is_shared_item(saved.id)
-                .map_err(|e| e.to_string())?
-        {
-            result["already_shared"] = json!(true);
-            result["tags_applied"] = json!(false);
-            result["note"] = json!("This is already saved as a shared item.");
-        }
-        Ok(result)
+        Ok(add_result(saved.id, size, false, false))
     }
 
     /// One-time code detection with the profile's saved settings, as the engine applies it.
@@ -1536,6 +1524,24 @@ mod tests {
         let stored = handler.storage().get_item(id).unwrap().unwrap();
         assert!(stored.otp_info.is_some() && stored.expires_at_ms.is_some());
         assert!(handler.readable_item(id).is_err());
+
+        // A private save of a code that is already shared stays separate from it.
+        let mut shared = stored.clone();
+        shared.id = Uuid::now_v7();
+        if let Some(otp) = shared.otp_info.as_mut() {
+            otp.code = "731904".into();
+            otp.normalized_code = "731904".into();
+        }
+        handler
+            .storage()
+            .insert_scoped_paste(&shared, &[], true, unisync_protocol::SharingScope::Circle)
+            .unwrap();
+        let before = handler.storage().get_item(shared.id).unwrap().unwrap();
+        let own = handler
+            .tool_add_to_clipboard_local(&json!({ "text": "731904", "tags": ["mine"] }))
+            .unwrap();
+        assert_ne!(own["id"], shared.id.to_string());
+        assert_eq!(handler.storage().get_item(shared.id).unwrap().unwrap(), before);
 
         // Validation guards: empty text & excessive tags rejected
         assert!(handler
