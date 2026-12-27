@@ -23,6 +23,12 @@ fn replica_state_space(state: &ReplicaState) -> SpaceId {
         .unwrap_or(SpaceId::Personal)
 }
 
+fn legacy_base_only(state: &ReplicaState) -> bool {
+    state.mutations.iter().all(|mutation| {
+        matches!(mutation, PasteMutation::Restore { hlc, .. } if *hlc == state.base.updated_hlc)
+    })
+}
+
 /// Applies a single-item cross-Space bridge grant (`CD-19`) onto an outbound copy of
 /// `ReplicaState` so a `WorkOnly` / `PersonalOnly` peer accepts the item into `target_space`
 /// with the bridge's ephemeral auto-burn TTL without modifying the sender's local item.
@@ -129,15 +135,7 @@ impl UniSyncEngine {
             .as_ref()
             .map(|l| l.supports_spaces)
             .unwrap_or_else(|| self.last_known_spaces_support(&peer));
-        if state.base.is_deleted
-            || state
-                .base
-                .expires_at_ms
-                .is_some_and(|at| at <= now_unix_ms())
-            || state
-                .mutations
-                .iter()
-                .any(|m| matches!(m, PasteMutation::Delete { .. }))
+        if !self.storage.is_clipboard_item_visible(item)?
             || self
                 .prepare_replica(&mut state, &peer, supports_spaces)
                 .is_err()
@@ -171,7 +169,7 @@ impl UniSyncEngine {
                 };
                 if self.prepare_replica(&mut original, &peer, false).is_err()
                     || original.scope != SharingScope::Circle
-                    || !original.mutations.is_empty()
+                    || !legacy_base_only(&original)
                     || original.base.is_deleted
                     || original
                         .base
@@ -412,7 +410,7 @@ impl UniSyncEngine {
         if legacy {
             // Legacy peers may relay a PushPaste without an audience or a live ACK.
             // Do NOT clear `browser_relay_offer` here so Web Companion stays reachable.
-            if offer.state.scope == SharingScope::Circle && offer.state.mutations.is_empty() {
+            if offer.state.scope == SharingScope::Circle && legacy_base_only(&offer.state) {
                 let msg = WireMessage::PushPaste(offer.state.base);
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -608,8 +606,8 @@ impl UniSyncEngine {
         let scan_revision = self.storage.replica_scan_revision().ok();
         if after.is_empty() && scan_revision.is_some_and(|revision| {
             self.idle_replica_scans.lock().expect("clipboard replica scans").get(&peer_id)
-                .is_some_and(|(previous, checked)| revision == *previous
-                    && checked.elapsed() < std::time::Duration::from_secs(10))
+                .is_some_and(|scan| revision == scan.revision
+                    && scan.checked_at.elapsed() < std::time::Duration::from_secs(10))
         }) {
             return;
         }
@@ -625,8 +623,8 @@ impl UniSyncEngine {
                 if after.is_empty() {
                     if let Some(revision) = scan_revision {
                         let mut idle = self.idle_replica_scans.lock().expect("clipboard replica scans");
-                        idle.retain(|_, (_, checked)| checked.elapsed() < std::time::Duration::from_secs(10));
-                        idle.insert(peer_id, (revision, Instant::now()));
+                        idle.retain(|_, scan| scan.checked_at.elapsed() < std::time::Duration::from_secs(10));
+                        idle.insert(peer_id, super::IdleReplicaScan { revision, checked_at: Instant::now() });
                     }
                 }
                 after.clear();
@@ -1011,7 +1009,7 @@ impl UniSyncEngine {
                 if !same_relay_context() {
                     return;
                 }
-                let Ok(Some(state)) = self.storage.replica_for_delivery(circle, state.base.id)
+                let Ok(Some(state)) = self.storage.replica_for_recipient(circle, state.base.id, Some(peer.device_id))
                 else {
                     continue;
                 };

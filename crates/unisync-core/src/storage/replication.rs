@@ -594,6 +594,9 @@ impl Storage {
         legacy_remote: bool,
         legacy_peer_platform: Option<PlatformKind>,
     ) -> Result<bool, StorageError> {
+        if legacy_remote && matches!(mutation, PasteMutation::SetSpace { .. }) {
+            return Ok(false);
+        }
         let bytes = encode(mutation)?;
         if !valid_mutation_size(mutation, bytes.len()) {
             return Err(StorageError::Replication(
@@ -671,8 +674,13 @@ impl Storage {
             {
                 return Ok(false);
             }
+            let mut rec = materialize(&state);
+            if !rec.is_deleted && rec.is_pinned && state.base.expires_at_ms.is_some() {
+                state.base.expires_at_ms = None;
+                state.base.updated_hlc = state.base.updated_hlc.max(mutation.hlc());
+                rec.expires_at_ms = None;
+            }
             save_state(&tx, &state)?;
-            let rec = materialize(&state);
             if rec.is_deleted {
                 live::clear_live_offers(&tx, id)?;
             }
@@ -839,6 +847,7 @@ impl Storage {
         if incoming.scope == SharingScope::Local
             || bytes.len() > MAX_REPLICA_BYTES
             || encode(&incoming.base)?.len() > MAX_BASE_BYTES
+            || replica_revision(incoming).physical_ms > i64::MAX as u64
             || incoming.base.updated_hlc < incoming.base.created_hlc
             || incoming.mutations.len() > 9
             || incoming
@@ -877,15 +886,19 @@ impl Storage {
                 [&item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional()?;
             let revision = replica_revision(incoming);
+            let new_copy = incoming.mutations.iter().any(|mutation| {
+                matches!(mutation, PasteMutation::Restore { hlc, .. } if *hlc == incoming.base.updated_hlc)
+            });
             let newer = match last {
+                Some((physical, _, _, origin, _)) if origin.is_empty() => {
+                    new_copy && revision.physical_ms > physical as u64
+                }
                 Some((physical, logical, node, origin, created)) => {
                     incoming.base.origin_device_id.to_hex() == origin
                         && incoming.base.created_hlc == decode(&created)?
                         && (revision.physical_ms, revision.logical, revision.node_id.to_hex()) > (physical as u64, logical, node)
                 }
-                None => incoming.mutations.iter().any(|mutation| {
-                    matches!(mutation, PasteMutation::Restore { hlc, .. } if *hlc == incoming.base.updated_hlc)
-                }),
+                None => new_copy,
             };
             if !newer {
                 return Err(StorageError::ReplicaEvicted);
@@ -949,17 +962,16 @@ impl Storage {
             .unwrap_or(false);
         if changed {
             save_state(&tx, &state)?;
-            write_paste_row(&tx, &rec, &[])?;
-            if let Some(PasteMutation::SetSpace { space_id, .. }) = state
+            let space = match state
                 .mutations
                 .iter()
                 .find(|m| matches!(m, PasteMutation::SetSpace { .. }))
             {
-                tx.execute(
-                    "UPDATE paste_items SET space_id = ?1 WHERE id = ?2",
-                    params![space_id.as_u8() as i64, &item],
-                )?;
-            }
+                Some(PasteMutation::SetSpace { space_id, .. }) => Some((*space_id, bridged)),
+                _ if bridged => Some((SpaceId::Personal, true)),
+                _ => None,
+            };
+            super::write_paste_row_with_space(&tx, &rec, &[], space)?;
             if !rec.is_deleted
                 && !local_only_deleted
                 && matches!(rec.primary_type, PasteType::File | PasteType::Image)
@@ -1047,17 +1059,54 @@ impl Storage {
         Ok((conn.total_changes(), external))
     }
 
+    pub(crate) fn compact_acknowledged_tombstones(
+        &self, circle: CircleId, epoch: u64, peers: &[DeviceId],
+    ) -> Result<(), StorageError> {
+        let peer_ids = serde_json::to_string(&peers.iter().map(|id| id.to_hex()).collect::<Vec<_>>())
+            .map_err(|error| StorageError::Cbor(error.to_string()))?;
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM paste_items WHERE id IN (
+                 SELECT s.item_id FROM replica_state s JOIN paste_items p ON p.id = s.item_id
+                 WHERE s.circle_id = ?1 AND p.is_deleted = 1 AND p.content_hash = zeroblob(32)
+                   AND COALESCE(p.deleted_at_ms, p.updated_phys_ms) < ?4
+                   AND EXISTS (SELECT 1 FROM circle_state WHERE id = 1 AND circle_id = ?1 AND epoch = ?2)
+                   AND (s.scope = 0 OR NOT EXISTS (
+                       SELECT 1 FROM json_each(?3) peer WHERE NOT EXISTS (
+                           SELECT 1 FROM replica_ack a WHERE a.item_id = s.item_id AND a.peer_id = peer.value AND a.digest = s.digest
+                       )
+                   ))
+             )",
+            params![circle.to_hex(), epoch as i64, peer_ids,
+                super::now_unix_ms().saturating_sub(super::UNDO_GRACE_MS) as i64],
+        )?;
+        if removed > 0 {
+            prune_evicted_replicas(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn replica_for_delivery(
         &self,
         circle: CircleId,
         id: Uuid,
     ) -> Result<Option<ReplicaState>, StorageError> {
+        self.replica_for_recipient(circle, id, None)
+    }
+
+    pub(crate) fn replica_for_recipient(
+        &self, circle: CircleId, id: Uuid, peer: Option<DeviceId>,
+    ) -> Result<Option<ReplicaState>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let raw: Option<Vec<u8>> = conn.query_row(
             "SELECT s.state_cbor FROM replica_state s JOIN paste_items p ON p.id = s.item_id
              WHERE s.item_id = ?1 AND s.scope > 0 AND s.circle_id = ?2
-               AND p.local_only_deleted = 0",
-            params![id.to_string(), circle.to_hex()], |row| row.get(0),
+               AND p.local_only_deleted = 0
+               AND (?3 IS NULL OR p.is_deleted = 0 OR p.content_hash = zeroblob(32) OR p.origin_device_id = ?3
+                    OR EXISTS (SELECT 1 FROM replica_ack a WHERE a.item_id = s.item_id AND a.peer_id = ?3))",
+            params![id.to_string(), circle.to_hex(), peer.map(|id| id.to_hex())], |row| row.get(0),
         ).optional()?;
         raw.as_deref().map(decode).transpose()
     }

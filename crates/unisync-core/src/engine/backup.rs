@@ -6,6 +6,7 @@ use unisync_protocol::{
 };
 
 use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob};
+use crate::storage::BackupRestoreRow;
 
 use super::{now_unix_ms, EngineError, UniSyncEngine, SPILLED_MANIFEST_MIME};
 
@@ -148,13 +149,13 @@ impl UniSyncEngine {
             record.relay_seen = vec![self.device_id()];
             record.expires_at_ms = None;
             record.is_deleted = false;
-            records.push((
+            records.push(BackupRestoreRow {
                 source_id,
                 record,
                 space,
                 scope,
-                hashes.into_iter().map(|(hash, _)| hash).collect(),
-            ));
+                hashes: hashes.into_iter().map(|(hash, _)| hash).collect(),
+            });
         }
         for blob in &archive.blobs {
             self.blob_store.put_bytes(&blob.bytes)?;

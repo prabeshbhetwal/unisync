@@ -397,6 +397,11 @@ struct MaterializedClipboardRecord {
     materialized_at: Instant,
 }
 
+struct IdleReplicaScan {
+    revision: (u64, i64),
+    checked_at: Instant,
+}
+
 #[derive(Default)]
 struct MaterializedClipboardGuard {
     staging_roots: Vec<PathBuf>,
@@ -538,7 +543,7 @@ pub struct UniSyncEngine {
     peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
-    idle_replica_scans: Mutex<HashMap<DeviceId, ((u64, i64), Instant)>>,
+    idle_replica_scans: Mutex<HashMap<DeviceId, IdleReplicaScan>>,
     replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
     mailbox_wake: Arc<Notify>,
@@ -4717,6 +4722,11 @@ impl UniSyncEngine {
         let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(0); };
         let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes, Some(self.device_id()))?;
         self.notify_expired_items(&gc.expired);
+        if let Ok((circle, epoch)) = self.circle_id_and_epoch() {
+            let peers: Vec<_> = self.active_members().into_iter().map(|member| member.device_id)
+                .filter(|id| *id != self.device_id()).collect();
+            self.storage.compact_acknowledged_tombstones(circle, epoch, &peers)?;
+        }
         let mut candidates = gc.orphaned;
         candidates.extend(self.blob_store.stale_blob_candidates()?);
         let count = self.delete_unreferenced_blobs(candidates)?;

@@ -512,6 +512,14 @@ pub(crate) struct PasteSideIndex<'a> {
     pub stored_media_bytes: Option<u64>,
 }
 
+pub(crate) struct BackupRestoreRow {
+    pub source_id: Uuid,
+    pub record: PasteRecord,
+    pub space: SpaceId,
+    pub scope: SharingScope,
+    pub hashes: Vec<[u8; 32]>,
+}
+
 fn write_side_index(
     tx: &rusqlite::Transaction<'_>,
     item_id: Uuid,
@@ -915,6 +923,11 @@ impl Storage {
                          reason TEXT NOT NULL, retry_ms INTEGER NOT NULL,
                          PRIMARY KEY(peer_id, item_id)
                      );",
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO replica_eviction_revisions
+                     SELECT item_id, ?1, 0, '', '', X'' FROM replica_evictions",
+                    [now_unix_ms() as i64],
                 )?;
                 migrate_clipboard_expiry(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -2330,14 +2343,18 @@ impl Storage {
         // Persist the audience and initial revision in the same transaction.
         if is_local_capture {
             if record.primary_type.is_media_or_file() {
-                let bytes = extra.stored_media_bytes.unwrap_or_else(|| {
+                let bytes = extra.stored_media_bytes.unwrap_or({
                     if local_ref_paths.is_empty() { record.total_size_bytes } else { 0 }
                 });
                 self.ensure_media_capacity(&tx, record.origin_device_id, bytes)?;
             }
+            let mut base = record.clone();
+            if clear_clipboard_expiry(&base) {
+                base.expires_at_ms = None;
+            }
             replication::save_state(&tx, &ReplicaState {
                 scope,
-                base: record.clone(),
+                base,
                 // No sender may observe a Work capture as an unclassified Personal revision.
                 mutations: if target_space_i == SpaceId::Work.as_u8() as i64 {
                     vec![PasteMutation::SetSpace {
@@ -3926,12 +3943,12 @@ impl Storage {
 
     pub(crate) fn restore_backup_rows(
         &self,
-        records: &[(Uuid, PasteRecord, SpaceId, SharingScope, Vec<[u8; 32]>)],
+        records: &[BackupRestoreRow],
     ) -> Result<usize, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut restored = 0;
-        for (source, record, space, scope, hashes) in records {
+        for BackupRestoreRow { source_id: source, record, space, scope, hashes } in records {
             let scope_value = replication::scope_value(*scope);
             let already_present: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM paste_items p
@@ -4173,7 +4190,13 @@ pub(crate) fn write_paste_row_with_space(
     space_override: Option<(SpaceId, bool)>,
 ) -> Result<(), StorageError> {
     let adjusted;
-    let rec = if clear_clipboard_expiry(rec) {
+    let rec = if clear_clipboard_expiry(rec)
+        && !space_override.is_some_and(|(_, bridged)| bridged)
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1 AND received_bridge = 1)",
+            [rec.id.to_string()], |row| row.get::<_, bool>(0),
+        )?
+    {
         adjusted = PasteRecord { expires_at_ms: None, ..rec.clone() };
         &adjusted
     } else {
@@ -6222,6 +6245,40 @@ mod tests {
         let record = storage.accept_replica(&state, None).unwrap().0.unwrap().0;
         assert!(record.is_pinned);
         assert_eq!(record.id, id);
+    }
+
+    #[test]
+    fn older_delete_cannot_hide_a_more_recent_copy() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let mut base = make_text_record(origin, "synthetic clipboard sample", now, 0);
+        base.updated_hlc = HlcTimestamp::new(now + 3, 0, origin);
+        let state = ReplicaState { scope: SharingScope::Circle, mutations: vec![PasteMutation::Delete {
+            item_id: base.id, hlc: HlcTimestamp::new(now + 2, 0, origin),
+        }], base };
+        storage.accept_replica(&state, None).unwrap();
+        assert!(!storage.get_item(state.base.id).unwrap().unwrap().is_deleted);
+    }
+
+    #[test]
+    fn restoring_clock_ignores_future_replication_cursors() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let local = DeviceId([2; 16]);
+        let now = now_unix_ms();
+        let future = now + 86_400_000;
+        storage.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            update_cursor(&tx, origin, HlcTimestamp::new(future, 1, origin))?;
+            update_cursor(&tx, local, HlcTimestamp::new(now + 20_000, 9, local))?;
+            tx.commit()?;
+            Ok(())
+        }).unwrap();
+        let restored = storage.restored_clock(local).unwrap().tick();
+        assert_eq!(restored.physical_ms, now + 20_000);
+        assert_eq!(restored.logical, 10);
     }
 
     #[test]
