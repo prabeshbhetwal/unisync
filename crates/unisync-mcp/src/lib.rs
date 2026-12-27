@@ -1849,6 +1849,7 @@ mod tests {
         plain.tags = vec!["kept-tag".into()];
         let mut expired = test_record(device, "expired note");
         expired.expires_at_ms = Some(1);
+        expired.tags.clear();
         let mut retained = test_record(device, "retained tagged note");
         retained.expires_at_ms = Some(1);
         retained.tags = vec!["retained-tag".into()];
