@@ -179,7 +179,9 @@ async fn pair_personal(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
         .pair_with_pin(host.local_quic_addr(), &pin)
         .await
         .expect("pair personal engines");
-    eventually("personal engines connected", || async {
+    // A transport link can precede adoption of the paired user identity.
+    // Wait for the binding used by Team admission before creating a Team.
+    eventually("personal engines connected with a shared user identity", || async {
         host.connected_peers()
             .await
             .iter()
@@ -189,6 +191,7 @@ async fn pair_personal(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
                 .await
                 .iter()
                 .any(|(id, _)| *id == host.device_id())
+            && host.user_identity().user_id == joiner.user_identity().user_id
     })
     .await;
 }
@@ -1420,11 +1423,6 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
     // each person shares a single verified `UserId` across 2 devices!
     pair_personal(&carol1.engine, &carol2.engine).await;
     pair_personal(&dave1.engine, &dave2.engine).await;
-    eventually("Carol and Dave sync their personal UserIds across devices", || async {
-        carol1.engine.user_identity().user_id == carol2.engine.user_identity().user_id
-            && dave1.engine.user_identity().user_id == dave2.engine.user_identity().user_id
-    })
-    .await;
 
     let alice_uid = alice.engine.user_identity().user_id;
     let bob_uid = bob.engine.user_identity().user_id;
@@ -3092,6 +3090,15 @@ async fn confirm_team_reader(conn: &quinn::Connection, tid: TeamCircleId) {
 /// must reach the peer on a separate stream before the receiver drains any more blob data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn team_cancel_reaches_peer_during_a_backpressured_blob() {
+    exercise_backpressured_blob(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_leave_cancels_blob_on_superseded_connection() {
+    exercise_backpressured_blob(true).await;
+}
+
+async fn exercise_backpressured_blob(leave: bool) {
     let host_dir = tempdir().unwrap();
     let guest_dir = tempdir().unwrap();
     let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
@@ -3168,6 +3175,29 @@ async fn team_cancel_reaches_peer_during_a_backpressured_blob() {
         assert!(first.iter().all(|b| *b == 0x5a));
         let status = || host.engine.storage().get_team_dispatch(id).unwrap().unwrap().status;
         assert_eq!(status(), TeamDispatchStatus::Streaming);
+        if leave {
+            // Deliver a signed departure on a second connection while the original
+            // blob is blocked. Both connections must lose access to the transfer.
+            let hash = host.engine.storage().list_dispatch_items(id).unwrap()[0].blob_hash.unwrap();
+            let authorized = || host.engine.storage().authorize_team_blob_pull(
+                id, guest.engine.device_id(), &hash, now_unix_ms(),
+            ).unwrap();
+            assert!(authorized());
+            let keys = guest.user_keys();
+            commit_and_broadcast_governance(&guest, tid, &[&host], |mgr, identity| {
+                (mgr.leave_user(identity, &keys, now_unix_ms()).unwrap(), None)
+            }).await;
+            assert_eq!(status(), TeamDispatchStatus::Cancelled);
+            assert!(!authorized());
+            match blob.read_to_end(SIZE).await {
+                Ok(rest) => assert!(rest.len() + n < SIZE, "blob completed after departure"),
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(
+                    quinn::ConnectionError::ApplicationClosed(close),
+                ))) => assert_eq!(close.error_code.into_inner(), u64::from(QUIC_ERR_UNTRUSTED_TEAM_PEER)),
+                Err(e) => panic!("unexpected blob error after departure: {e}"),
+            }
+            return;
+        }
         timeout(Duration::from_secs(5), async {
             tokio::join!(async { host.engine.cancel_team_dispatch(id).await.unwrap() }, async {
                 let (mut ack, mut cancel) = conn.accept_bi().await.unwrap();
@@ -3245,6 +3275,341 @@ fn update_node_dispatch_status_raw(node: &LiveNode, dispatch_id: DispatchId, sta
         )
         .expect("update team_dispatches.status");
     assert_eq!(changed, 1);
+}
+
+async fn offer_for_consent_deadline(host: &LiveNode, guest: &LiveNode, tid: TeamCircleId, text: &str) -> DispatchId {
+    let item = host.engine.capture_manual_text(text.into(), None, None, &probe())
+        .await.unwrap().unwrap();
+    let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 4 * 60 * 60,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: guest.engine.user_identity().user_id,
+            recipient_device_ids: vec![guest.engine.device_id()],
+            item_ids: vec![item.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("both peers await consent", || async {
+        host.engine.storage().get_team_dispatch(id).unwrap().is_some_and(|row| {
+            row.status == TeamDispatchStatus::AwaitingConsent
+                && row.expires_at_ms == Some(row.created_at_ms + 4 * 60 * 60 * 1_000)
+        }) && guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == id)
+    }).await;
+    id
+}
+
+async fn join_consent_team(host: &LiveNode, guest: &LiveNode) -> TeamCircleId {
+    let team = host.engine.create_team_circle(CreateTeamCircleParams {
+        ttl_mode: TeamTtlMode::Persistent,
+        ..Default::default()
+    }).unwrap();
+    guest.engine.join_team_circle_room_code(
+        team.team_circle_id, host.engine.local_quic_addr(), &team.room_code.unwrap(),
+    ).await.unwrap();
+    team.team_circle_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exercises the former ten-minute cutoff in real time"]
+async fn pro124_four_hour_offer_accepts_after_ten_minutes() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let id = offer_for_consent_deadline(&host, &guest, tid, "valid late acceptance").await;
+    // The old sender timed out ten minutes after the offer ACK. Wait from
+    // observed ACK, then verify both ends and the original delivery receipt.
+    let after_cutoff = tokio::time::Instant::now() + Duration::from_secs(605);
+    tokio::time::sleep_until(after_cutoff).await;
+    let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+    assert_eq!(row.status, TeamDispatchStatus::AwaitingConsent);
+    assert!(row.expires_at_ms.unwrap() > now_unix_ms());
+    guest.engine.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("late selection verified on both peers", || async {
+        [&host, &guest].iter().all(|node| {
+            node.engine.storage().get_team_dispatch(id).unwrap().is_some_and(|row| {
+                row.status == TeamDispatchStatus::AcceptedVerified && row.aggregate_blake3.is_some()
+            })
+        })
+    }).await;
+    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    host.shutdown();
+    guest.shutdown();
+}
+
+// The receiver stays running without user interaction. This covers the core
+// route change, not the OS keeping a background app or its UDP socket alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_restarted_sender_announces_new_port_before_second_offer_without_mdns() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Android).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let first = offer_for_consent_deadline(&host, &guest, tid, "first delivery").await;
+    guest.engine.respond_team_offer(first, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("first delivery verified before sender restart", || async {
+        host.engine.storage().get_team_dispatch(first).unwrap().unwrap().status
+            == TeamDispatchStatus::AcceptedVerified
+    }).await;
+    let sender = host.engine.device_id();
+    let old_addr = host.engine.local_quic_addr();
+    let guest_addr = guest.engine.local_quic_addr();
+    let (config, vault) = (host.config.clone(), host.vault.clone());
+    assert!(!config.enable_mdns && !guest.config.enable_mdns);
+    host.shutdown();
+    drop(host);
+    let _old_socket = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(socket) = std::net::UdpSocket::bind(old_addr) {
+                break socket;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("previous sender port drained");
+    let host = restart_live_node(config, vault, SocketAddr::new(old_addr.ip(), 0)).await;
+    assert_eq!(host.engine.device_id(), sender);
+    assert_ne!(host.engine.local_quic_addr().port(), old_addr.port());
+    // No outbound work yet. A live route here requires a new Team hello.
+    eventually("sender dials the unchanged receiver from the new port", || async {
+        host.engine.list_dispatch_teams().await.unwrap().iter()
+            .flat_map(|team| &team.members).flat_map(|member| &member.devices)
+            .any(|d| d.device_id == guest.engine.device_id() && d.online)
+    }).await;
+    assert_eq!(guest.engine.local_quic_addr(), guest_addr);
+    let mut ids = Vec::new();
+    for text in ["second offer alpha", "second offer beta"] {
+        ids.push(host.engine.capture_manual_text(text.into(), None, None, &probe()).await.unwrap().unwrap().id);
+    }
+    let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 14_400,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: guest.engine.user_identity().user_id,
+            recipient_device_ids: vec![guest.engine.device_id()],
+            item_ids: ids,
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("two-item offer reaches the unchanged guest", || async {
+        guest.engine.list_pending_team_offers().iter().any(|o| o.dispatch_id == id && o.items.len() == 2)
+    }).await;
+    guest.engine.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("both peers verify the second offer", || async {
+        [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(id)
+            .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified && row.accepted_items == 2))
+    }).await;
+    let inbox = guest.engine.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(inbox.iter().find(|b| b.dispatch_id == first).unwrap().items.len(), 1);
+    let second = inbox.iter().find(|b| b.dispatch_id == id).unwrap();
+    assert_eq!(second.items.len(), 2);
+    let expected = host.engine.storage().get_team_dispatch(id).unwrap().unwrap().aggregate_blake3.unwrap();
+    assert!(second.items.iter().all(|item| item.blake3_receipt == Some(hex::encode(expected))));
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_queued_offer_reaches_restarted_receiver_on_a_fresh_port_without_mdns() {
+    exercise_fresh_port(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_restarted_receiver_retries_fresh_port_when_sender_returns_later() {
+    exercise_fresh_port(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_successive_port_changes_reuse_only_the_authenticated_team_route() {
+    exercise_fresh_port(true, true).await;
+}
+
+async fn exercise_fresh_port(sender_returns_later: bool, change_sender_port: bool) {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Android).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let old_addr = guest.engine.local_quic_addr();
+    let user = guest.engine.user_identity().user_id;
+    let device = guest.engine.device_id();
+    let (cfg, vault) = (guest.config.clone(), guest.vault.clone());
+    assert!(!cfg.enable_mdns && !host.config.enable_mdns);
+    guest.shutdown();
+    drop(guest);
+    // Keep the old endpoint occupied so the receiver must use a fresh port.
+    let _old_socket = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(socket) = std::net::UdpSocket::bind(old_addr) {
+                break socket;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("old receiver socket drained");
+    let clip = host.engine.capture_manual_text("queued while offline".into(), None, None, &probe())
+        .await.unwrap().unwrap();
+    let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 14_400,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: user,
+            recipient_device_ids: vec![device],
+            item_ids: vec![clip.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("queued with old port unreachable", || async {
+        host.engine.storage().get_team_dispatch(id).unwrap().unwrap().status == TeamDispatchStatus::QueuedOffline
+    }).await;
+    let fresh = SocketAddr::new(old_addr.ip(), 0);
+    let (host, guest) = if sender_returns_later {
+        let sender_addr = host.engine.local_quic_addr();
+        let (sender_cfg, sender_vault) = (host.config.clone(), host.vault.clone());
+        host.shutdown();
+        drop(host);
+        let offline = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(socket) = tokio::net::UdpSocket::bind(sender_addr).await {
+                    break socket;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("old sender socket drained");
+        let guest = restart_live_node(cfg, vault, fresh).await;
+        // Drop the entire first connection attempt. Wait for a second QUIC
+        // connection ID instead of guessing when the first dial timed out.
+        timeout(Duration::from_secs(20), async {
+            let mut first = None;
+            let mut datagram = [0u8; 2048];
+            loop {
+                let (n, from) = offline.recv_from(&mut datagram).await.unwrap();
+                if from.port() != guest.engine.local_quic_addr().port() || n < 6
+                    || datagram[0] & 0xc0 != 0xc0
+                {
+                    continue;
+                }
+                // RFC 9000 long header, version, destination ID length and ID.
+                let len = datagram[5] as usize;
+                if len == 0 || n < 6 + len {
+                    continue;
+                }
+                let id = &datagram[6..6 + len];
+                if first.get_or_insert_with(|| id.to_vec()).as_slice() != id {
+                    break;
+                }
+            }
+        }).await.expect("receiver tried again after the first dial failed");
+        drop(offline);
+        (restart_live_node(sender_cfg, sender_vault, sender_addr).await, guest)
+    } else {
+        (host, restart_live_node(cfg, vault, fresh).await)
+    };
+    assert_eq!(guest.engine.device_id(), device);
+    assert_ne!(guest.engine.local_quic_addr().port(), old_addr.port());
+    eventually("restarted receiver reconnects without an outbound dispatch", || async {
+        guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == id)
+    }).await;
+    guest.engine.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("queued offer is verified on both peers", || async {
+        [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(id)
+            .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified))
+    }).await;
+    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    if sender_returns_later {
+        // Drop the in-memory routes. In the two-port case both signed
+        // admission endpoints stay occupied and cannot establish a link.
+        let sender_addr = host.engine.local_quic_addr();
+        let (sender_cfg, sender_vault) = (host.config.clone(), host.vault.clone());
+        host.shutdown();
+        drop(host);
+        let _previous_sender = if change_sender_port {
+            Some(timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(socket) = std::net::UdpSocket::bind(sender_addr) {
+                        break socket;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("previous sender socket drained"))
+        } else {
+            None
+        };
+        let target = if change_sender_port { SocketAddr::new(sender_addr.ip(), 0) } else { sender_addr };
+        let host = restart_live_node(sender_cfg, sender_vault, target).await;
+        assert_eq!(host.engine.local_quic_addr().port() != sender_addr.port(), change_sender_port);
+        let next = host.engine.capture_manual_text("after a second boot".into(), None, None, &probe())
+            .await.unwrap().unwrap();
+        let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: 14_400,
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: user,
+                recipient_device_ids: vec![device],
+                item_ids: vec![next.id],
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        }).await.unwrap();
+        let second = batch.device_receipts[0].dispatch_id;
+        eventually("delivery reaches the new receiver port after the sender restarts", || async {
+            guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == second)
+        }).await;
+        if let Err(err) = guest.engine.respond_team_offer(second, TeamOfferAction::AcceptAll, None, false).await {
+            let row = host.engine.storage().get_team_dispatch(second).unwrap().unwrap();
+            panic!("second offer acceptance failed: {err}; sender status {:?}, reason {:?}", row.status, row.error_reason);
+        }
+        eventually("second delivery verified by both peers", || async {
+            [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(second)
+                .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified))
+        }).await;
+        assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 2);
+        host.shutdown();
+    } else {
+        host.shutdown();
+    }
+    guest.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_stale_accept_closes_after_sender_expiry_or_offline_cancellation() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let expired = offer_for_consent_deadline(&host, &guest, tid, "expired offer").await;
+    let deadline = host.engine.storage().get_team_dispatch(expired).unwrap().unwrap().expires_at_ms.unwrap();
+    // Advance only the sender's actual storage sweep. The receiver still
+    // shows a pending offer and must reconcile the stale action over QUIC.
+    host.engine.storage().purge_expired_team_data(deadline + 1).unwrap();
+    assert_eq!(host.engine.storage().get_team_dispatch(expired).unwrap().unwrap().status, TeamDispatchStatus::Expired);
+    assert!(guest.engine.respond_team_offer(expired, TeamOfferAction::AcceptAll, None, false).await.is_err());
+    assert_eq!(guest.engine.storage().get_team_dispatch(expired).unwrap().unwrap().status, TeamDispatchStatus::Cancelled);
+
+    let cancelled = offer_for_consent_deadline(&host, &guest, tid, "cancelled offer").await;
+    let (cfg, vault, addr) = (guest.config.clone(), guest.vault.clone(), guest.engine.local_quic_addr());
+    guest.shutdown();
+    drop(guest);
+    host.engine.cancel_team_dispatch(cancelled).await.unwrap();
+    let guest = restart_live_node(cfg, vault, addr).await;
+    assert!(guest.engine.list_pending_team_offers().iter().any(|offer| offer.dispatch_id == cancelled));
+    assert!(guest.engine.respond_team_offer(cancelled, TeamOfferAction::AcceptAll, None, false).await.is_err());
+    for node in [&host, &guest] {
+        assert_eq!(node.engine.storage().get_team_dispatch(cancelled).unwrap().unwrap().status, TeamDispatchStatus::Cancelled);
+    }
+    assert!(guest.engine.list_pending_team_offers().is_empty());
+    assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
+    host.shutdown();
+    guest.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3333,16 +3698,20 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
     })
     .await;
 
-    // Bring Guest online on a fresh ephemeral port, deliver Host's EXACT TeamDispatchOffer,
-    // wait for Guest to persist `AwaitingConsent` + items to SQLite, drop without reading ACK
-    // (simulating lost ACK), and IMMEDIATELY stop Guest (wiping in-memory pending_incoming_offers!).
+    // Isolate the lost ACK. A fresh-port receiver announces itself to the
+    // real sender, which can otherwise retry and receive a second ACK in
+    // parallel with the raw stream. Only the independent QUIC sender runs
+    // until we have verified both durable states and the rehydrated prompt.
+    let wire_offer = build_offer_wire_from_host_db(&host, did);
+    let host_addr = host.engine.local_quic_addr();
+    let (host_cfg, host_vault) = (host.config.clone(), host.vault.clone());
+    host.shutdown();
     let guest_mid = restart_live_node(
         guest_cfg.clone(),
         guest_vault.clone(),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
     )
     .await;
-    let wire_offer = build_offer_wire_from_host_db(&host, did);
     send_raw_team_offer_over_quic(&host, &guest_mid, tid, &wire_offer, false).await;
 
     assert_eq!(
@@ -3380,7 +3749,8 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
         TeamDispatchStatus::QueuedOffline
     );
 
-    // Restart Guest on `guest_addr` so Host's automatic retry dials Guest on a NEW QUIC link!
+    drop(host);
+    // Restore the receiver on its original endpoint before enabling retries.
     let guest_restarted =
         restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
 
@@ -3390,6 +3760,7 @@ async fn pro124_team_dispatch_survives_receiver_restart_lost_ack_and_new_quic_li
     assert_eq!(hydrated[0].dispatch_id, did);
     assert_eq!(hydrated[0].items.len(), 2);
 
+    let host = restart_live_node(host_cfg, host_vault, host_addr).await;
     // Wait for Host's retry loop to resend `TeamDispatchOffer` on the NEW QUIC link.
     // Guest MUST re-ACK cleanly (NEVER reply `TeamDispatchCancel`!), moving Host to `AwaitingConsent`.
     eventually("host retries offer on new QUIC link and receives re-ACK (not Cancel)", || async {
@@ -3757,6 +4128,12 @@ async fn pro124_auto_accept_lost_ack_idempotency_and_sender_restart_offering_rec
     ));
 
     // ── Part 2: PRO-124 Item 5 — Sender-side restart recovery of `'offering'` dispatches ──
+    // Part 1 impersonated the sender on multiple throwaway UDP ports. Start
+    // this phase with a real receiver whose route cache contains no test
+    // transports. Keep it running throughout the actual sender restart.
+    guest.shutdown();
+    drop(guest);
+    let guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
     guest
         .engine
         .set_team_auto_accept_policy(tid, TeamAutoAcceptPolicy::AskEveryTime)
@@ -4082,6 +4459,429 @@ async fn pro124_offline_subset_survives_both_restarts_and_future_sender_trust() 
         matches!(send_raw_team_offer_over_quic(&host, &guest, tid, &wire, true).await,
         Some(TeamWireMessage::TeamDispatchCancel { dispatch_id, .. }) if dispatch_id == id)
     );
+    host.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_sender_restart_resumes_streaming_subset() {
+    exercise_streaming_restart(RestartCase::BeforeInline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_sender_restart_recovers_lost_verified_receipt() {
+    exercise_streaming_restart(RestartCase::LostReceipt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_late_completion_precedes_a_legacy_offer_ack() {
+    exercise_streaming_restart(RestartCase::DelayedReceipt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_legacy_reply_before_completion_keeps_receipt_eligible() {
+    exercise_streaming_restart(RestartCase::LegacyAckFirst).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_no_expiry_reconciles_receiver_cancellation_while_sender_offline() {
+    exercise_streaming_restart(RestartCase::CancelledOffline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_receiver_restart_after_inline_ack_replays_blob_manifest() {
+    exercise_streaming_restart(RestartCase::AfterInline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_incompatible_inline_replay_gets_a_terminal_reset() {
+    exercise_streaming_restart(RestartCase::EditedMetadata).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartCase {
+    BeforeInline,
+    LostReceipt,
+    DelayedReceipt,
+    LegacyAckFirst,
+    CancelledOffline,
+    AfterInline,
+    EditedMetadata,
+}
+
+// Split the connection at the inline batch. Both engines write their own
+// ledgers, but the test controls exactly which frames cross the crash boundary.
+async fn exercise_streaming_restart(case: RestartCase) {
+    use unisync_protocol::TeamConsentDecision;
+    let file = matches!(case, RestartCase::AfterInline | RestartCase::EditedMetadata);
+    let lose_receipt = matches!(case, RestartCase::LostReceipt | RestartCase::DelayedReceipt | RestartCase::LegacyAckFirst);
+
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Ios).await;
+    let host_addr = host.engine.local_quic_addr();
+    let guest_addr = guest.engine.local_quic_addr();
+    let circle = host
+        .engine
+        .create_team_circle(CreateTeamCircleParams {
+            name: "Stream recovery".into(),
+            ttl_mode: TeamTtlMode::Persistent,
+            join_policy: TeamJoinPolicy::CodeAndNearby,
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = circle.team_circle_id;
+    guest
+        .engine
+        .join_team_circle_room_code(tid, host_addr, &circle.room_code.unwrap())
+        .await
+        .unwrap();
+    let mut item_ids = Vec::new();
+    for text in ["keep private", "send only this one"] {
+        if file && !item_ids.is_empty() {
+            let path = host_dir.path().join("resume.bin");
+            std::fs::write(&path, vec![0x43; 128 * 1024]).unwrap();
+            item_ids.push(host.engine.stage_team_file(path).await.unwrap().unwrap().id);
+            break;
+        }
+        item_ids.push(
+            host.engine
+                .capture_manual_text(text.into(), None, None, &probe())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+        );
+    }
+    let batch = host
+        .engine
+        .dispatch_team_batch(TeamDispatchPlan {
+            team_circle_id: tid,
+            ttl_secs: if case == RestartCase::CancelledOffline { 0 } else { 600 },
+            routes: vec![TeamDispatchRoute {
+                recipient_user_id: guest.engine.user_identity().user_id,
+                recipient_device_ids: vec![guest.engine.device_id()],
+                item_ids: item_ids.clone(),
+                note: None,
+                overridden_secret_item_ids: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("sender received offer ACK", || async {
+        host.engine
+            .storage()
+            .get_team_dispatch(id)
+            .unwrap()
+            .unwrap()
+            .status
+            == TeamDispatchStatus::AwaitingConsent
+    })
+    .await;
+    let offer = build_offer_wire_from_host_db(&host, id);
+    let items = host.engine.storage().list_dispatch_items(id).unwrap();
+    let selected = items[1].team_item_id;
+    let response = TeamWireMessage::TeamDispatchResponse {
+        dispatch_id: id,
+        decision: TeamConsentDecision::AcceptSubset {
+            accepted_indices: vec![1],
+        },
+        resume_offsets: Vec::new(),
+    };
+
+    guest.shutdown();
+    let inline = timeout(Duration::from_secs(10), async {
+        let (_transport, conn) = connect_team_wire_peer(&guest, &host, tid).await;
+        confirm_team_reader(&conn, tid).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut send, &response).await.unwrap();
+        send.finish().unwrap();
+        assert!(recv.read_to_end(64).await.unwrap().is_empty());
+        let (mut ack, mut incoming) = conn.accept_bi().await.unwrap();
+        let inline = read_team_wire_message(&mut incoming)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&inline, TeamWireMessage::TeamDispatchInlineBatch { dispatch_id, payloads }
+            if *dispatch_id == id && payloads.len() == 1 && payloads[0].team_item_id == selected)
+        );
+        ack.finish().unwrap();
+        let _ = ack.stopped().await;
+        assert_eq!(
+            host.engine
+                .storage()
+                .get_team_dispatch(id)
+                .unwrap()
+                .unwrap()
+                .status,
+            TeamDispatchStatus::Streaming
+        );
+        if lose_receipt {
+            // Simulate clearing both the selected and the excluded source
+            // after the receiver consumed this payload but before restart.
+            for &item in &item_ids {
+                assert!(host.engine.delete_item(item, true).await.unwrap());
+            }
+        }
+        host.shutdown();
+        inline
+    })
+    .await
+    .expect("intercept inline frame while the sender is streaming");
+
+    let guest_cfg = guest.config.clone();
+    let guest_vault = guest.vault.clone();
+    drop(guest);
+    let guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
+    let before_restart = timeout(Duration::from_secs(12), async {
+        let (_transport, conn) = connect_team_wire_peer(&host, &guest, tid).await;
+        confirm_team_reader(&conn, tid).await;
+        // This copy arrives before the collector exists. It must not receive FIN.
+        let (mut premature, mut rejected) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut premature, &inline).await.unwrap();
+        premature.finish().unwrap();
+        assert!(matches!(rejected.read_to_end(64).await,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))));
+        // Commit exactly the same manual subset, including trust for FUTURE offers.
+        let (accepted, ()) = tokio::join!(
+            guest.engine.respond_team_offer(id, TeamOfferAction::AcceptSubset, Some(vec![selected]), true),
+            async {
+                let (mut ack, mut recv) = conn.accept_bi().await.unwrap();
+                assert_eq!(read_team_wire_message(&mut recv).await.unwrap().as_ref(), Some(&response));
+                ack.finish().unwrap();
+            }
+        );
+        accepted.unwrap();
+        if !lose_receipt && !file {
+            return None;
+        }
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut send, &inline).await.unwrap();
+        send.finish().unwrap();
+        assert!(recv.read_to_end(64).await.unwrap().is_empty());
+        if file {
+            // The inline manifest was consumed, but no blob crossed this link.
+            if case == RestartCase::EditedMetadata {
+                let mut changed = inline.clone();
+                if let TeamWireMessage::TeamDispatchInlineBatch { payloads, .. } = &mut changed {
+                    payloads[0].ocr_text = Some("new OCR result".into());
+                }
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                write_team_wire_message(&mut send, &changed).await.unwrap();
+                send.finish().unwrap();
+                assert!(matches!(recv.read_to_end(64).await,
+                    Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
+                    if code.into_inner() == 0x5444));
+            }
+            return None;
+        }
+        let (mut ack, mut incoming) = conn.accept_bi().await.unwrap();
+        let receipt = read_team_wire_message(&mut incoming).await.unwrap().unwrap();
+        assert!(matches!(&receipt, TeamWireMessage::TeamDispatchCompleteAck {
+            dispatch_id, verified_items, ok: true, ..
+        } if *dispatch_id == id && verified_items == &vec![(1, items[1].content_hash)]));
+        // Even transport FIN is insufficient evidence of a sender-side commit.
+        ack.finish().unwrap();
+        let committed = guest.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+        assert_eq!(committed.status, TeamDispatchStatus::AcceptedVerified);
+
+        let mut changed = offer.clone();
+        if let TeamWireMessage::TeamDispatchOffer { items, .. } = &mut changed {
+            items[0].content_hash[0] ^= 1; // Even an excluded item is immutable.
+        }
+        let widened = TeamWireMessage::TeamDispatchResponse {
+            dispatch_id: id,
+            decision: TeamConsentDecision::AcceptAll,
+            resume_offsets: Vec::new(),
+        };
+        for (manifest, selection) in [(&changed, &response), (&offer, &widened), (&offer, &response)] {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_team_wire_message(&mut send, manifest).await.unwrap();
+            write_team_wire_message(&mut send, selection).await.unwrap();
+            send.finish().unwrap();
+            let reply = read_team_wire_message(&mut recv).await.unwrap().unwrap();
+            if manifest == &offer && selection == &response {
+                assert_eq!(reply, receipt);
+            } else {
+                assert!(matches!(reply, TeamWireMessage::TeamDispatchCancel { dispatch_id, .. } if dispatch_id == id));
+            }
+        }
+        Some(committed)
+    }).await.expect("control receipt delivery on the authenticated receiver link");
+    assert!(guest.engine.list_pending_team_offers().is_empty());
+    if case == RestartCase::CancelledOffline {
+        // The sender persisted a grant, but the receiver never got the
+        // payload. Its cancellation cannot reach the stopped sender.
+        let granted = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+        assert_eq!(granted.status, TeamDispatchStatus::Streaming);
+        assert_eq!(granted.accepted_items, 1);
+        assert!(granted.expires_at_ms.is_none());
+        guest.engine.cancel_team_dispatch(id).await.unwrap();
+        assert_eq!(guest.engine.storage().get_team_dispatch(id).unwrap().unwrap().status,
+                   TeamDispatchStatus::Cancelled);
+        let (cfg, vault) = (host.config.clone(), host.vault.clone());
+        drop(host);
+        let host = restart_live_node(cfg, vault, host_addr).await;
+        eventually("sender honours the durable cancellation on recovery", || async {
+            let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+            assert_ne!(row.status, TeamDispatchStatus::Failed);
+            row.status == TeamDispatchStatus::Cancelled
+        }).await;
+        assert!(host.engine.storage().list_all_queued_offline_dispatches(now_unix_ms())
+            .unwrap().iter().all(|row| row.dispatch_id != id));
+        assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
+        assert!(guest.engine.list_pending_team_offers().is_empty());
+        host.shutdown();
+        guest.shutdown();
+        return;
+    }
+    if case == RestartCase::EditedMetadata {
+        assert_eq!(guest.engine.storage().get_team_dispatch(id).unwrap().unwrap().status, TeamDispatchStatus::Failed);
+        assert!(guest.engine.list_team_inbox(Some(tid)).unwrap().is_empty());
+        guest.shutdown();
+        return;
+    }
+    guest.shutdown();
+    let host_cfg = host.config.clone();
+    let host_vault = host.vault.clone();
+    if matches!(case, RestartCase::DelayedReceipt | RestartCase::LegacyAckFirst) {
+        // Keep the real receiver offline. Reproduce both possible orderings
+        // between a legacy reply and a completion on a different stream.
+        drop(host);
+        let host = restart_live_node(host_cfg, host_vault, host_addr).await;
+        timeout(Duration::from_secs(20), async {
+            let (_transport, conn) = connect_team_wire_peer(&guest, &host, tid).await;
+            confirm_team_reader(&conn, tid).await;
+            let (mut reply, mut incoming) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_team_wire_message(&mut incoming).await.unwrap().as_ref(), Some(&offer));
+            assert_eq!(read_team_wire_message(&mut incoming).await.unwrap().as_ref(), Some(&response));
+            let aggregate = before_restart.as_ref().unwrap().aggregate_blake3.unwrap();
+            let legacy_reply = TeamWireMessage::TeamDispatchOfferAck {
+                dispatch_id: id, received_at_ms: now_unix_ms(),
+            };
+            if case == RestartCase::LegacyAckFirst {
+                write_team_wire_message(&mut reply, &legacy_reply).await.unwrap();
+                reply.finish().unwrap();
+                eventually("sender processed the legacy ACK without resending", || async {
+                    let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+                    assert_ne!(row.status, TeamDispatchStatus::Failed);
+                    row.status == TeamDispatchStatus::QueuedOffline
+                        && row.error_reason.as_deref() == Some("Awaiting delivery confirmation")
+                }).await;
+                // Cooldown belongs to the durable queue, independent of
+                // active transfers. A late receipt must bypass it below.
+                let now = host.engine.storage().get_team_dispatch(id).unwrap().unwrap().updated_at_ms;
+                let due = |time| host.engine.storage().list_all_queued_offline_dispatches(time)
+                    .unwrap().iter().any(|row| row.dispatch_id == id);
+                assert!(!due(now));
+                assert!(due(now + 30_000));
+            }
+            let (mut send, mut fin) = conn.open_bi().await.unwrap();
+            write_team_wire_message(&mut send, &TeamWireMessage::TeamDispatchCompleteAck {
+                dispatch_id: id,
+                verified_items: vec![(1, items[1].content_hash)],
+                aggregate_blake3: aggregate,
+                ok: true,
+                error: None,
+            }).await.unwrap();
+            send.finish().unwrap();
+            assert!(fin.read_to_end(64).await.unwrap().is_empty());
+            if case == RestartCase::DelayedReceipt {
+                write_team_wire_message(&mut reply, &legacy_reply).await.unwrap();
+                reply.finish().unwrap();
+            }
+            eventually("completion wins over legacy offer ACK", || async {
+                let row = host.engine.storage().get_team_dispatch(id).unwrap().unwrap();
+                assert_ne!(row.status, TeamDispatchStatus::Failed);
+                row.status == TeamDispatchStatus::AcceptedVerified
+                    && row.aggregate_blake3 == Some(aggregate)
+                    && row.accepted_items == 1
+            }).await;
+            assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 1);
+        }).await.expect("mixed-version receipt reconciliation");
+        host.shutdown();
+        return;
+    }
+    drop(guest);
+    assert_eq!(
+        host.engine
+            .storage()
+            .get_team_dispatch(id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TeamDispatchStatus::Streaming
+    );
+    let mut guest = restart_live_node(guest_cfg.clone(), guest_vault.clone(), guest_addr).await;
+    if file {
+        // The restored consent has no live manifest yet. A resumed sender
+        // must observe a reset and re-offer before it can send this blob.
+        let (_transport, conn) = connect_team_wire_peer(&host, &guest, tid).await;
+        confirm_team_reader(&conn, tid).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_team_wire_message(&mut send, &TeamWireMessage::TeamDispatchStreamOpen {
+            dispatch_id: id, item_index: 1, file_index: 0, start_offset: 0,
+            blob_hash: items[1].blob_hash.unwrap(), expected_remaining_bytes: 128 * 1024,
+        }).await.unwrap();
+        send.finish().unwrap();
+        assert!(matches!(timeout(Duration::from_secs(5), recv.read_to_end(64)).await.unwrap(),
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))));
+        conn.close(0u32.into(), b"reconnect real sender");
+        // Make the original address discoverable after the temporary wire peer.
+        guest.shutdown();
+        drop(guest);
+        drop(conn);
+        drop(_transport);
+        guest = restart_live_node(guest_cfg, guest_vault, guest_addr).await;
+    }
+    drop(host);
+    let host = restart_live_node(host_cfg, host_vault, host_addr).await;
+    eventually("sender recovers the original verified subset", || async {
+        host.engine
+            .list_recent_team_receipts(Some(tid))
+            .iter()
+            .flat_map(|b| &b.device_receipts)
+            .any(|r| {
+                r.dispatch_id == id
+                    && r.status == TeamDispatchStatus::AcceptedVerified
+                    && r.accepted_item_count == 1
+                    && r.blake3_receipt.is_some()
+            })
+    })
+    .await;
+    let delivered = guest
+        .engine
+        .storage()
+        .get_team_dispatch(id)
+        .unwrap()
+        .unwrap();
+    if let Some(original) = before_restart {
+        assert_eq!(original, delivered, "receipt replay must be read-only");
+    }
+    assert_eq!(
+        host.engine
+            .storage()
+            .get_team_dispatch(id)
+            .unwrap()
+            .unwrap()
+            .aggregate_blake3,
+        delivered.aggregate_blake3
+    );
+    let ledger = host.engine.storage().list_dispatch_items(id).unwrap();
+    assert_eq!(
+        host.engine.storage().get_team_dispatch(id).unwrap().unwrap().transferred_bytes,
+        items[1].total_size_bytes,
+    );
+    assert_eq!(ledger[0].decision, TeamDispatchItemDecision::Skipped);
+    assert_eq!(ledger[1].verified_blake3, Some(items[1].content_hash));
+    assert!(guest.engine.list_pending_team_offers().is_empty());
+    let inbox = guest.engine.list_team_inbox(Some(tid)).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].items.len(), 1);
+    assert_eq!(inbox[0].items[0].row.team_item_id, selected);
     host.shutdown();
     guest.shutdown();
 }

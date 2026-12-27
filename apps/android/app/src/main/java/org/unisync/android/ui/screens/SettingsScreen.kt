@@ -37,6 +37,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,18 +47,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
+import org.unisync.android.service.BatteryOptimizationHelper
 import org.unisync.android.ui.components.AccentPicker
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
@@ -130,6 +136,14 @@ fun SettingsScreen(
     var editingDeviceName by remember { mutableStateOf(false) }
     var deviceNameDraft by remember(prefs.deviceName) { mutableStateOf(prefs.deviceName) }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+    var batteryCheckTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        batteryCheckTick++
+    }
+    val batteryUnrestricted = remember(batteryCheckTick, context) {
+        BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+    }
+    val isSamsungDevice = remember { BatteryOptimizationHelper.isSamsungDevice() }
 
     fun launchVerifiedApkInstaller(apkFile: File): Boolean {
         if (!apkFile.isFile) {
@@ -408,12 +422,41 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Capture", "Background", "Keyboard", "Quick Settings", "Shizuku", "Foreground")) item {
+        if (searchMatches("Capture", "Background", "Keyboard", "Quick Settings", "Shizuku", "Foreground", "Battery", "Doze", "Unrestricted", "Optimized")) item {
             SettingsGroup("Capture & background", UniSyncIcons.Capture) {
                 SettingRow(
                     "Capture methods",
                     subtitle = "Foreground Sync Service, Quick Settings Tile, UniSync Clipboard Keyboard and optional Shizuku capture",
                     onClick = onCaptureSettings
+                )
+                SettingsDivider()
+                SettingRow(
+                    title = stringResource(R.string.settings_battery_title),
+                    subtitle = when {
+                        batteryUnrestricted ->
+                            "Unrestricted · Android allows background network access during Doze."
+                        isSamsungDevice ->
+                            "Optimized · For fewer delays, set App battery usage to Unrestricted and add UniSync to Never auto sleeping apps."
+                        else ->
+                            "Optimized · Android Doze may delay incoming clips, file transfers, and Team offers while the screen is off."
+                    },
+                    onClick = {
+                        if (!BatteryOptimizationHelper.launchExemptionFlow(context)) {
+                            actions.rejectFeedback()
+                            actions.message("Open Android Settings → Apps → UniSync → Battery and choose Unrestricted.")
+                        }
+                    },
+                    trailing = {
+                        UniSyncPill(
+                            text = stringResource(
+                                if (batteryUnrestricted) R.string.settings_battery_unrestricted
+                                else R.string.settings_battery_optimized
+                            ),
+                            style = if (batteryUnrestricted) PillStyle.SUCCESS else PillStyle.WARNING,
+                            icon = UniSyncIcons.Battery,
+                            uppercase = false
+                        )
+                    }
                 )
             }
         }

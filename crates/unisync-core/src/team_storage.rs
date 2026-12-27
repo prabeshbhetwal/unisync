@@ -2,7 +2,7 @@
 //! and the strictly quarantined Team Inbox (`CD-13`, `CD-14`, `swarm-03` Part 4).
 //!
 //! Security invariants:
-//! - All 8 Team tables are structurally disjoint from Personal `circle_state`, `paste_items`,
+//! - The Team tables are structurally disjoint from Personal `circle_state`, `paste_items`,
 //!   and `paste_fts`.
 //! - Incoming Team items NEVER touch `paste_items` or `paste_fts` until the user explicitly calls
 //!   [`Storage::promote_team_inbox_item_to_personal`], which is idempotent via `promoted_paste_id`.
@@ -61,6 +61,15 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_team_circles_status_exp
             ON team_circles (status, expires_at_ms);
 
+        -- Commit verified removals before replacing the materialized roster.
+        -- A failed write cannot make startup trust the preceding roster.
+        CREATE TABLE IF NOT EXISTS team_pending_removals (
+            team_circle_id TEXT PRIMARY KEY REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            snapshot_cbor BLOB,
+            wipe_status TEXT,
+            CHECK ((snapshot_cbor IS NULL) != (wipe_status IS NULL))
+        );
+
         -- 3. Materialized User -> Devices Index (fast roster rendering & blinded ptag resolution)
         CREATE TABLE IF NOT EXISTS team_member_devices (
             team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
@@ -74,6 +83,7 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             ed25519_pub BLOB NOT NULL,
             auto_accept_sender INTEGER NOT NULL DEFAULT 0,
             last_seen_ms INTEGER,
+            last_team_endpoint TEXT,
             PRIMARY KEY (team_circle_id, device_id)
         );
 
@@ -115,7 +125,8 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             expires_at_ms INTEGER,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
-            last_attempt_ms INTEGER NOT NULL DEFAULT 0
+            last_attempt_ms INTEGER NOT NULL DEFAULT 0,
+            probe_after_ms INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_team_dispatches_batch
@@ -167,6 +178,44 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
                 REFERENCES team_dispatch_items(dispatch_id, item_index) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS team_dispatch_payloads (
+            dispatch_id TEXT NOT NULL,
+            item_index INTEGER NOT NULL,
+            digest BLOB NOT NULL CHECK(length(digest) = 32),
+            PRIMARY KEY (dispatch_id, item_index),
+            FOREIGN KEY (dispatch_id, item_index)
+                REFERENCES team_dispatch_items(dispatch_id, item_index) ON DELETE CASCADE
+        );
+
+        -- The sender can fail after a receiver has already acknowledged
+        -- consent. Keep the closing message until the peer confirms it.
+        CREATE TABLE IF NOT EXISTS team_early_cancellations (
+            team_circle_id TEXT NOT NULL REFERENCES team_circles(team_circle_id) ON DELETE CASCADE,
+            sender_device_id TEXT NOT NULL,
+            dispatch_id TEXT NOT NULL,
+            PRIMARY KEY (team_circle_id, sender_device_id, dispatch_id)
+        );
+
+        -- A validated receipt is enough to commit delivery without asking
+        -- an older peer to implement the new recovery exchange.
+        CREATE TABLE IF NOT EXISTS team_pending_receipts (
+            dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            aggregate_blake3 BLOB NOT NULL CHECK(length(aggregate_blake3) = 32),
+            verified_at_ms INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS team_dispatch_closures (
+            dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
+            attempted_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TRIGGER IF NOT EXISTS queue_team_dispatch_closure
+        AFTER UPDATE OF status ON team_dispatches
+        WHEN NEW.direction='outgoing' AND NEW.status='failed'
+             AND OLD.status IN ('offering','queued_offline','awaiting_consent','streaming')
+        BEGIN
+            INSERT OR IGNORE INTO team_dispatch_closures(dispatch_id) VALUES (NEW.dispatch_id);
+        END;
+
         CREATE INDEX IF NOT EXISTS idx_team_dispatch_blob_grant
             ON team_dispatch_items (dispatch_id, blob_hash)
             WHERE blob_hash IS NOT NULL;
@@ -208,19 +257,30 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
         "#,
     )?;
 
-    // Idempotent migration for pre-existing databases lacking `team_dispatches.last_attempt_ms`.
-    let has_last_attempt: bool = {
-        let mut stmt = conn.prepare("PRAGMA table_info(team_dispatches)")?;
-        let cols: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<_, _>>()?;
-        cols.iter().any(|c| c == "last_attempt_ms")
-    };
-    if !has_last_attempt {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_member_devices') WHERE name='last_team_endpoint')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE team_member_devices ADD COLUMN last_team_endpoint TEXT", [])?;
+    }
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_pending_receipts') WHERE name='verified_at_ms')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE team_pending_receipts ADD COLUMN verified_at_ms INTEGER", [])?;
+    }
+    // Both scheduling fields can be absent on an existing database.
+    let cols = conn.prepare("PRAGMA table_info(team_dispatches)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "last_attempt_ms") {
         conn.execute(
             "ALTER TABLE team_dispatches ADD COLUMN last_attempt_ms INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    if !cols.iter().any(|c| c == "probe_after_ms") {
+        conn.execute("ALTER TABLE team_dispatches ADD COLUMN probe_after_ms INTEGER", [])?;
     }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_team_dispatches_retry_order
@@ -263,6 +323,11 @@ pub enum TeamCircleStatus {
     Revoked,
     Left,
     Dissolved,
+}
+
+pub(crate) enum PendingTeamRemoval {
+    Replace(Box<TeamCircleSnapshot>),
+    Wipe(TeamCircleStatus),
 }
 
 impl TeamCircleStatus {
@@ -333,9 +398,18 @@ pub enum TeamDispatchDirection {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TeamStreamGrant {
+    Granted,
+    Inactive,
+    Expired,
+    PayloadChanged,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PeerConsentOutcome {
     Recorded,
     Duplicate,
+    Closed,
     Rejected,
 }
 
@@ -886,6 +960,57 @@ impl Storage {
 
     // ── 2. Team Circles & Materialized Member Devices ──────────────────────────────────────────
 
+    /// A separate SQLCipher transaction survives a failed roster save or wipe.
+    /// A self-removal only needs the terminal status, never another copy of the key.
+    pub(crate) fn stage_team_removal(
+        &self,
+        snapshot: &TeamCircleSnapshot,
+        wipe: Option<TeamCircleStatus>,
+    ) -> Result<(), StorageError> {
+        let mut bytes = Vec::new();
+        if wipe.is_none() {
+            ciborium::into_writer(snapshot, &mut bytes)
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+        }
+        self.with_conn(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO team_pending_removals(team_circle_id,snapshot_cbor,wipe_status)
+                 VALUES (?1,?2,?3)",
+                params![snapshot.latest_epoch.body.team_circle_id.to_hex(),
+                        wipe.is_none().then_some(bytes), wipe.map(TeamCircleStatus::as_str)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_team_removals(
+        &self,
+    ) -> Result<Vec<(TeamCircleId, PendingTeamRemoval)>, StorageError> {
+        self.with_conn(|db| {
+            let mut stmt = db.prepare(
+                "SELECT team_circle_id,snapshot_cbor,wipe_status FROM team_pending_removals",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next()? {
+                let tid = parse_team_id(&row.get::<_, String>(0)?)?;
+                let change = if let Some(status) = row.get::<_, Option<String>>(2)? {
+                    PendingTeamRemoval::Wipe(TeamCircleStatus::from_db_str(&status)?)
+                } else {
+                    let bytes: Vec<u8> = row.get(1)?;
+                    let snapshot: TeamCircleSnapshot = ciborium::from_reader(bytes.as_slice())
+                        .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                    if snapshot.latest_epoch.body.team_circle_id != tid {
+                        return Err(StorageError::Corrupt("Mismatched Team removal".into()));
+                    }
+                    PendingTeamRemoval::Replace(Box::new(snapshot))
+                };
+                pending.push((tid, change));
+            }
+            Ok(pending)
+        })
+    }
+
     /// Atomically persists a verified `TeamCircleSnapshot` and materializes its active
     /// `User -> Devices` roster into `team_member_devices`, preserving per-sender `auto_accept_sender`
     /// toggles and `last_seen_ms` timestamps across epoch updates.
@@ -994,9 +1119,11 @@ impl Storage {
             // Preserve existing per-sender auto_accept_sender & per-device last_seen_ms
             let mut prev_user_auto: HashMap<String, bool> = HashMap::new();
             let mut prev_device_seen: HashMap<String, Option<i64>> = HashMap::new();
+            let mut routes = HashMap::new();
             {
                 let mut stmt = tx.prepare(
-                    "SELECT user_id, device_id, auto_accept_sender != 0, last_seen_ms
+                    "SELECT user_id, device_id, auto_accept_sender != 0, last_seen_ms,
+                            ed25519_pub, last_team_endpoint
                      FROM team_member_devices WHERE team_circle_id = ?1",
                 )?;
                 let rows = stmt.query_map(params![&tid_hex], |r| {
@@ -1005,10 +1132,19 @@ impl Storage {
                         r.get::<_, String>(1)?,
                         r.get::<_, bool>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?;
                 for row in rows {
-                    let (uid, did, auto_acc, seen) = row?;
+                    let (uid, did, auto_acc, seen, key, endpoint) = row?;
+                    // Never transfer a prior address across a new admission,
+                    // device key change, user reassignment or roster removal.
+                    if !install {
+                        if let Some(endpoint) = endpoint {
+                            routes.insert((uid.clone(), did.clone(), key), endpoint);
+                        }
+                    }
                     if auto_acc {
                         prev_user_auto.insert(uid, true);
                     }
@@ -1025,8 +1161,9 @@ impl Storage {
                 let mut stmt = tx.prepare(
                     "INSERT INTO team_member_devices (
                         team_circle_id, user_id, user_display_name, avatar_seed, user_role,
-                        device_id, device_name, platform, ed25519_pub, auto_accept_sender, last_seen_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        device_id, device_name, platform, ed25519_pub, auto_accept_sender, last_seen_ms,
+                        last_team_endpoint
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
                 for user in &body.users {
                     let uid_hex = user.profile.user_id.to_hex();
@@ -1046,11 +1183,29 @@ impl Storage {
                             dev.profile.ed25519_pub.as_slice(),
                             auto_acc as i64,
                             last_seen,
+                            routes.get(&(uid_hex.clone(), did_hex.clone(), dev.profile.ed25519_pub.to_vec())),
                         ])?;
                     }
                 }
             }
 
+            // Replacing the roster and invalidating capabilities are one commit.
+            // This covers signed departures and a competing admission chain, too.
+            tx.execute(
+                "UPDATE team_dispatches AS d
+                 SET status='cancelled', error_reason='device_revoked', updated_at_ms=?2
+                 WHERE d.team_circle_id=?1
+                   AND d.status IN ('queued_offline','offering','awaiting_consent','streaming')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM team_member_devices m WHERE m.team_circle_id=d.team_circle_id
+                         AND m.device_id=CASE d.direction WHEN 'outgoing' THEN d.recipient_device_id
+                                              ELSE d.sender_device_id END
+                         AND m.user_id=CASE d.direction WHEN 'outgoing' THEN d.recipient_user_id
+                                            ELSE d.sender_user_id END
+                   )",
+                params![&tid_hex, updated_at_ms as i64],
+            )?;
+            tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [&tid_hex])?;
             tx.commit()?;
             Ok(())
         })
@@ -1166,6 +1321,37 @@ impl Storage {
         })
     }
 
+    // Only an authenticated Team hello may populate this hint. Keeping it
+    // on the member row makes revocation and circle cleanup remove it too.
+    pub(crate) fn save_team_endpoint(
+        &self, tid: TeamCircleId, peer: DeviceId, key: &[u8; 32], addr: std::net::SocketAddr,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute(
+                "UPDATE team_member_devices SET last_team_endpoint=?4
+                 WHERE team_circle_id=?1 AND device_id=?2 AND ed25519_pub=?3
+                   AND last_team_endpoint IS NOT ?4",
+                params![tid.to_hex(), peer.to_hex(), key.as_slice(), addr.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn team_endpoint(
+        &self, tid: TeamCircleId, peer: DeviceId, key: &[u8; 32],
+    ) -> Result<Option<std::net::SocketAddr>, StorageError> {
+        self.with_conn(|db| {
+            let addr: Option<String> = db.query_row(
+                "SELECT last_team_endpoint FROM team_member_devices
+                 WHERE team_circle_id=?1 AND device_id=?2 AND ed25519_pub=?3
+                   AND last_team_endpoint IS NOT NULL",
+                params![tid.to_hex(), peer.to_hex(), key.as_slice()],
+                |r| r.get(0),
+            ).optional()?;
+            Ok(addr.and_then(|value| value.parse().ok()))
+        })
+    }
+
     pub fn list_team_member_devices(
         &self,
         team_circle_id: TeamCircleId,
@@ -1267,6 +1453,8 @@ impl Storage {
                  WHERE team_circle_id = ?1 AND promoted_paste_id IS NULL",
                 params![&tid_hex],
             )?;
+            tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [&tid_hex])?;
+            tx.execute("DELETE FROM team_early_cancellations WHERE team_circle_id=?1", [&tid_hex])?;
             tx.commit()?;
             Ok(true)
         })
@@ -1435,6 +1623,19 @@ impl Storage {
         items: &[TeamDispatchItemRow],
         review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
     ) -> Result<(), StorageError> {
+        self.insert_bound_dispatch(dispatch, items, review, &[])
+    }
+
+    pub(crate) fn insert_bound_dispatch(
+        &self,
+        dispatch: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+        bindings: &[[u8; 32]],
+    ) -> Result<(), StorageError> {
+        if !bindings.is_empty() && bindings.len() != items.len() {
+            return Err(StorageError::Corrupt("Incomplete Team payload binding".into()));
+        }
         if items.is_empty() {
             return Err(StorageError::Corrupt(
                 "team dispatch requires at least one item".into(),
@@ -1444,6 +1645,12 @@ impl Storage {
             let tx = conn.transaction()?;
             Self::insert_team_dispatch_in(&tx, dispatch)?;
             Self::insert_dispatch_manifest_in(&tx, items, review)?;
+            for (item, digest) in items.iter().zip(bindings) {
+                tx.execute(
+                    "INSERT INTO team_dispatch_payloads(dispatch_id,item_index,digest) VALUES (?1,?2,?3)",
+                    params![dispatch.dispatch_id.0.to_string(), item.item_index, digest.as_slice()],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -1568,6 +1775,19 @@ impl Storage {
             if changed == 1 {
                 return Ok(PeerConsentOutcome::Recorded);
             }
+            // A matching recipient can stop its outbox on a terminal result.
+            // Conflicting decisions and transient DB errors must never imply success.
+            let closed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_dispatches
+                 WHERE dispatch_id=?1 AND team_circle_id=?2 AND recipient_device_id=?3
+                   AND direction='outgoing' AND (status IN ('cancelled','expired','failed')
+                     OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?4)))",
+                params![id.0.to_string(), team.to_hex(), peer.to_hex(), now as i64],
+                |r| r.get(0),
+            )?;
+            if closed {
+                return Ok(PeerConsentOutcome::Closed);
+            }
             // Only an identical, already durable decision can safely receive
             // a duplicate FIN. A wrong peer, conflict or stale row must not
             // cause the receiver to clear its pending response.
@@ -1590,32 +1810,224 @@ impl Storage {
         })
     }
 
-    /// A crash after acknowledging a response can leave no live consent waiter.
-    /// Only restart may put these rows back on the existing fair retry queue.
-    pub(crate) fn recover_team_consents(&self) -> Result<(), StorageError> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE team_dispatches SET status='queued_offline'
-                 WHERE direction='outgoing' AND status='awaiting_consent'
-                   AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
-                [],
+    /// Never manufacture a binding from current history for an earlier offer.
+    /// Keep acknowledged decisions for decline or saved receipt reconciliation.
+    pub(crate) fn retire_unbound_team_offers(&self, sender: DeviceId, now: u64) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute(
+                "UPDATE team_dispatches AS d SET status='failed', updated_at_ms=?2,
+                     error_reason='Offer predates this upgrade. Review and send again.'
+                 WHERE d.direction='outgoing' AND d.sender_device_id=?1
+                   AND d.status IN ('offering','queued_offline','awaiting_consent')
+                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?2)
+                   AND NOT EXISTS (SELECT 1 FROM team_dispatch_consents c WHERE c.dispatch_id=d.dispatch_id)
+                   AND NOT EXISTS (SELECT 1 FROM team_dispatch_payloads p WHERE p.dispatch_id=d.dispatch_id)",
+                params![sender.to_hex(), now as i64],
             )?;
             Ok(())
         })
     }
 
-    pub(crate) fn pending_team_responses(&self, now: u64) -> Result<Vec<DispatchId>, StorageError> {
+    pub(crate) fn remember_early_team_cancel(
+        &self, team: TeamCircleId, sender: DeviceId, id: DispatchId,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO team_early_cancellations(team_circle_id,sender_device_id,dispatch_id)
+                 VALUES (?1,?2,?3)",
+                params![team.to_hex(), sender.to_hex(), id.0.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn team_offer_already_cancelled(
+        &self, team: TeamCircleId, sender: DeviceId, id: DispatchId,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_early_cancellations
+                 WHERE team_circle_id=?1 AND sender_device_id=?2 AND dispatch_id=?3)",
+                params![team.to_hex(), sender.to_hex(), id.0.to_string()], |r| r.get(0),
+            )?)
+        })
+    }
+
+    // Only pre-deadline evidence can enter this journal. Its presence
+    // permits local accounting after expiry, never a new grant or transfer.
+    pub(crate) fn remember_team_receipt(
+        &self, id: DispatchId, aggregate: &[u8; 32], verified_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.execute(
+                "INSERT INTO team_pending_receipts(dispatch_id,aggregate_blake3,verified_at_ms)
+                 SELECT dispatch_id,?2,?3 FROM team_dispatches WHERE dispatch_id=?1
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)
+                   AND direction='outgoing' AND accepted_items > 0
+                   AND status IN ('streaming','queued_offline','awaiting_consent')
+                 ON CONFLICT(dispatch_id) DO UPDATE SET aggregate_blake3=excluded.aggregate_blake3
+                 WHERE team_pending_receipts.aggregate_blake3=excluded.aggregate_blake3",
+                params![id.0.to_string(), aggregate.as_slice(), verified_at_ms as i64],
+            )? == 1)
+        })
+    }
+
+    pub(crate) fn pending_team_receipt(
+        &self, id: DispatchId,
+    ) -> Result<Option<[u8; 32]>, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT aggregate_blake3 FROM team_pending_receipts WHERE dispatch_id=?1",
+                [id.0.to_string()], |r| r.get(0),
+            ).optional()?)
+        })
+    }
+
+    pub(crate) fn pending_team_closures(
+        &self, target: Option<(DeviceId, TeamCircleId)>, now: u64,
+    ) -> Result<Vec<(DispatchId, DeviceId)>, StorageError> {
+        self.with_conn(|db| {
+            let mut stmt = db.prepare(
+                "SELECT d.dispatch_id,d.recipient_device_id FROM team_dispatch_closures c
+                 JOIN team_dispatches d USING(dispatch_id)
+                 JOIN team_member_devices m ON m.team_circle_id=d.team_circle_id
+                    AND m.device_id=d.recipient_device_id AND m.user_id=d.recipient_user_id
+                 WHERE d.status='failed' AND d.direction='outgoing'
+                    AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?1)
+                    AND (?2 IS NULL OR (d.recipient_device_id=?2 AND d.team_circle_id=?3))
+                 ORDER BY ROW_NUMBER() OVER (PARTITION BY d.recipient_device_id ORDER BY c.attempted_ms,d.dispatch_id),
+                    c.attempted_ms,d.dispatch_id LIMIT 64",
+            )?;
+            let mut rows = stmt.query(params![now as i64, target.map(|t| t.0.to_hex()), target.map(|t| t.1.to_hex())])?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id = parse_uuid(&row.get::<_, String>(0)?, "dispatch_id")?;
+                result.push((DispatchId(id), parse_device_id(&row.get::<_, String>(1)?)?));
+            }
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn record_team_closure_attempt(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.execute(
+                "UPDATE team_dispatch_closures SET attempted_ms=?2 WHERE dispatch_id=?1",
+                params![id.0.to_string(), now as i64],
+            )? == 1)
+        })
+    }
+
+    pub(crate) fn confirm_team_closure(&self, id: DispatchId) -> Result<(), StorageError> {
+        self.with_conn(|db| {
+            db.execute("DELETE FROM team_dispatch_closures WHERE dispatch_id=?1", [id.0.to_string()])?;
+            Ok(())
+        })
+    }
+
+    /// A crash after acknowledging a response can leave no live consent waiter.
+    /// Interrupted streams also need to reconcile with the receiver before resending.
+    pub(crate) fn recover_team_consents(
+        &self,
+        sender: DeviceId,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE team_dispatches SET status='queued_offline'
+                 WHERE direction='outgoing' AND sender_device_id=?1
+                   AND status IN ('awaiting_consent','streaming')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2
+                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
+                   AND dispatch_id IN (SELECT dispatch_id FROM team_dispatch_consents)",
+                params![sender.to_hex(), now as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The caller holds the ownership lock until commit. Never tear down
+    /// another worker's active stream or wait for a restart after a write fault.
+    pub(crate) fn recover_idle_team_consents(
+        &self, sender: DeviceId, now: u64, active: &std::collections::HashSet<DispatchId>,
+    ) -> Result<(), StorageError> {
+        let owners = serde_json::to_string(&active.iter().map(|id| id.0).collect::<Vec<_>>())
+            .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|db| {
+            db.execute(
+                "UPDATE team_dispatches SET status='queued_offline' WHERE dispatch_id IN (
+                    SELECT d.dispatch_id FROM team_dispatches d
+                    JOIN team_dispatch_consents c USING(dispatch_id)
+                    WHERE d.direction='outgoing' AND d.sender_device_id=?1
+                      AND d.status IN ('awaiting_consent','streaming')
+                      AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?2
+                           OR d.dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
+                      AND d.dispatch_id NOT IN (SELECT value FROM json_each(?3))
+                    ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64
+                 )",
+                params![sender.to_hex(), now as i64, owners],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// An older peer's generic reply provides neither a receipt nor new consent.
+    /// Pace probes on the dispatch itself so dormant deliveries need no RAM.
+    pub(crate) fn defer_team_confirmation(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.execute(
+                "UPDATE team_dispatches SET status='queued_offline', updated_at_ms=?2,
+                        error_reason='Awaiting delivery confirmation', probe_after_ms=?2+30000
+                 WHERE dispatch_id=?1 AND direction='outgoing' AND accepted_items>0
+                   AND status IN ('queued_offline','offering')",
+                params![id.0.to_string(), now as i64],
+            )? == 1)
+        })
+    }
+
+    /// A lost FIN or completion ACK is ambiguous. Only the streaming owner can
+    /// requeue it, preserving the exact grants and never reviving a terminal row.
+    pub(crate) fn retry_team_stream(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE team_dispatches SET status='queued_offline', updated_at_ms=?2
+                 WHERE dispatch_id=?1 AND direction='outgoing' AND status='streaming'
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                   AND EXISTS (SELECT 1 FROM team_dispatch_consents WHERE dispatch_id=?1)",
+                params![id.0.to_string(), now as i64],
+            )? == 1)
+        })
+    }
+
+    pub(crate) fn pending_team_responses(&self, now: u64) -> Result<Vec<(DispatchId, DeviceId)>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT d.dispatch_id FROM team_dispatch_consents c
+                "SELECT d.dispatch_id, d.sender_device_id FROM team_dispatch_consents c
                  JOIN team_dispatches d ON d.dispatch_id=c.dispatch_id
                  WHERE c.delivered=0 AND d.direction='incoming'
                    AND d.status IN ('streaming','declined')
-                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)",
+                   AND (d.expires_at_ms IS NULL OR d.expires_at_ms > ?1)
+                 ORDER BY ROW_NUMBER() OVER (PARTITION BY d.sender_device_id
+                           ORDER BY d.last_attempt_ms, d.created_at_ms, d.dispatch_id),
+                          d.last_attempt_ms, d.created_at_ms, d.dispatch_id LIMIT 64",
             )?;
-            let rows = stmt.query_map([now as i64], |r| r.get::<_, String>(0))?;
-            rows.map(|s| Ok(DispatchId(parse_uuid(&s?, "dispatch_id")?)))
-                .collect()
+            let rows = stmt.query_map([now as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.map(|r| {
+                let (id, peer) = r?;
+                Ok((DispatchId(parse_uuid(&id, "dispatch_id")?), parse_device_id(&peer)?))
+            }).collect()
+        })
+    }
+
+    pub(crate) fn team_response_confirmed(&self, id: DispatchId) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_dispatches d
+                 JOIN team_dispatch_consents c USING(dispatch_id)
+                 WHERE d.dispatch_id=?1 AND d.direction='incoming' AND
+                    (d.status='accepted_verified' OR
+                     (c.delivered=1 AND d.status IN ('streaming', 'declined'))))",
+                [id.0.to_string()], |r| r.get(0),
+            )?)
         })
     }
 
@@ -1673,6 +2085,7 @@ impl Storage {
                      END
                  WHERE dispatch_id = ?1
                    AND status IN ('offering', 'queued_offline', 'awaiting_consent', 'streaming')
+                   AND (?2 != 'expired' OR dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts))
                    AND (?2 NOT IN ('queued_offline', 'awaiting_consent')
                         OR status IN ('offering', 'queued_offline'))",
                 params![
@@ -1733,9 +2146,10 @@ impl Storage {
                 let mut stmt = tx.prepare(
                     "UPDATE team_dispatches
                      SET last_attempt_ms = ?2
-                     WHERE dispatch_id = ?1
-                       AND direction = 'outgoing'
-                       AND status IN ('queued_offline', 'offering')",
+                     WHERE dispatch_id = ?1 AND (
+                         (direction = 'outgoing' AND status IN ('queued_offline', 'offering'))
+                         OR (direction = 'incoming' AND status IN ('streaming', 'declined'))
+                     )",
                 )?;
                 for id in dispatch_ids {
                     let changed = stmt.execute(params![id.0.to_string(), next_ts])?;
@@ -1747,6 +2161,107 @@ impl Storage {
             }
             tx.commit()?;
             Ok(total)
+        })
+    }
+
+    /// Decide from the durable manifest even if the source is gone.
+    pub(crate) fn decline_outgoing_dispatch(
+        &self, id: DispatchId, reason: Option<&str>, now: u64,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            let tx = db.transaction()?;
+            let key = id.0.to_string();
+            if tx.execute(
+                "UPDATE team_dispatches SET status='declined', error_reason=?2, updated_at_ms=?3
+                 WHERE dispatch_id=?1 AND direction='outgoing'
+                   AND status IN ('offering','queued_offline','awaiting_consent')
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+                params![key, reason, now as i64],
+            )? != 1 {
+                return Ok(false);
+            }
+            tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [key])?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn has_team_payload_bindings(&self, id: DispatchId) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_dispatch_payloads WHERE dispatch_id=?1)",
+                [id.0.to_string()], |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// Grant precisely the payloads about to go on the wire. Roll back all
+    /// capabilities if a status write fails or a reviewed payload changed.
+    pub(crate) fn begin_team_stream(
+        &self,
+        id: DispatchId,
+        selected: &[(u32, Uuid)],
+        work_safe: bool,
+        mut bind: impl FnMut(u32, Uuid, &PasteRecord) -> Option<[u8; 32]>,
+    ) -> Result<TeamStreamGrant, StorageError> {
+        self.with_conn(|db| {
+            let tx = db.transaction()?;
+            let key = id.0.to_string();
+            let deadline: Option<Option<i64>> = tx.query_row(
+                "SELECT expires_at_ms FROM team_dispatches WHERE dispatch_id=?1
+                   AND direction='outgoing' AND status='awaiting_consent'
+                   AND NOT EXISTS (SELECT 1 FROM team_pending_receipts WHERE dispatch_id=?1)",
+                [&key], |row| row.get(0),
+            ).optional()?;
+            let Some(deadline) = deadline else { return Ok(TeamStreamGrant::Inactive) };
+            let now = crate::clock::now_unix_ms() as i64;
+            if deadline.is_some_and(|limit| limit <= now) {
+                return Ok(TeamStreamGrant::Expired);
+            }
+            if tx.execute(
+                "UPDATE team_dispatches SET status='streaming', accepted_items=?2, transferred_bytes=0,
+                        updated_at_ms=?3, error_reason=NULL, probe_after_ms=NULL
+                 WHERE dispatch_id=?1 AND status='awaiting_consent'",
+                params![key, selected.len() as i64, now],
+            )? != 1 {
+                return Ok(TeamStreamGrant::Inactive);
+            }
+            tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [&key])?;
+            for &(index, team_item_id) in selected {
+                // Revalidate visibility and the reviewed Space in the same
+                // transaction as the capability grant. The callback hashes
+                // exactly the sanitized payload that will be transmitted.
+                let bytes: Option<Vec<u8>> = tx.query_row(
+                    "SELECT p.record_cbor FROM team_dispatch_items i
+                     JOIN paste_items p ON p.id=i.source_paste_id
+                     LEFT JOIN team_dispatch_spaces s USING(dispatch_id,item_index)
+                     WHERE i.dispatch_id=?1 AND i.item_index=?2 AND i.team_item_id=?3
+                       AND p.is_deleted=0 AND p.local_only_deleted=0
+                       AND (p.expires_at_ms IS NULL OR p.expires_at_ms>?4)
+                       AND (s.source_space IS NULL OR s.source_space=p.space_id)
+                       AND (?5=0 OR (p.space_id=?6 AND (s.target_space IS NULL OR s.target_space=?6)))",
+                    params![key, index, team_item_id.to_string(), now, work_safe, SpaceId::Work.as_u8()],
+                    |r| r.get(0),
+                ).optional()?;
+                let Some(bytes) = bytes else { return Ok(TeamStreamGrant::PayloadChanged) };
+                let Ok(record) = ciborium::from_reader(bytes.as_slice()) else { return Ok(TeamStreamGrant::PayloadChanged) };
+                let Some(digest) = bind(index, team_item_id, &record) else { return Ok(TeamStreamGrant::PayloadChanged) };
+                if tx.execute(
+                    "UPDATE team_dispatch_items SET decision='accepted'
+                     WHERE dispatch_id=?1 AND item_index=?2 AND EXISTS (
+                         SELECT 1 FROM team_dispatch_payloads
+                         WHERE dispatch_id=?1 AND item_index=?2 AND digest=?3
+                     )",
+                    params![key, index, digest.as_slice()],
+                )? != 1 {
+                    return Ok(TeamStreamGrant::PayloadChanged);
+                }
+            }
+            if deadline.is_some_and(|limit| limit <= crate::clock::now_unix_ms() as i64) {
+                return Ok(TeamStreamGrant::Expired);
+            }
+            tx.commit()?;
+            Ok(TeamStreamGrant::Granted)
         })
     }
 
@@ -1792,7 +2307,13 @@ impl Storage {
                      aggregate_blake3 = ?4,
                      error_reason = NULL,
                      updated_at_ms = ?5
-                 WHERE dispatch_id = ?1 AND status = 'streaming'",
+                 WHERE dispatch_id = ?1 AND (
+                    status = 'streaming' OR (
+                        direction='outgoing' AND status IN ('queued_offline','awaiting_consent')
+                        AND EXISTS (SELECT 1 FROM team_pending_receipts
+                                    WHERE dispatch_id=?1 AND aggregate_blake3=?4)
+                    )
+                 )",
                 params![
                     dispatch_id.0.to_string(),
                     verified_items.len() as i64,
@@ -1827,6 +2348,7 @@ impl Storage {
                     return Err(StorageError::Corrupt("Invalid Team item receipt".into()));
                 }
             }
+            tx.execute("DELETE FROM team_pending_receipts WHERE dispatch_id=?1", [dispatch_id.0.to_string()])?;
             if let Some((team_name, items)) = inbox {
                 for item in items {
                     Self::insert_team_inbox_item_in(&tx, item, team_name)?;
@@ -1842,6 +2364,15 @@ impl Storage {
         recipient_device_id: DeviceId,
         now_ms: u64,
     ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.queued_dispatches_for_team(recipient_device_id, None, now_ms)
+    }
+
+    pub(crate) fn queued_dispatches_for_team(
+        &self,
+        recipient_device_id: DeviceId,
+        team: Option<TeamCircleId>,
+        now_ms: u64,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT dispatch_id, batch_id, team_circle_id, direction,
@@ -1853,11 +2384,14 @@ impl Storage {
                  WHERE direction = 'outgoing'
                    AND status IN ('queued_offline', 'offering')
                    AND recipient_device_id = ?1
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC",
+                   AND (?3 IS NULL OR team_circle_id = ?3)
+                   AND (dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts)
+                        OR ((expires_at_ms IS NULL OR expires_at_ms > ?2)
+                            AND (probe_after_ms IS NULL OR probe_after_ms <= ?2 OR updated_at_ms > ?2)))
+                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC LIMIT CASE WHEN ?3 IS NULL THEN -1 ELSE 64 END",
             )?;
             let rows = stmt.query_map(
-                params![recipient_device_id.to_hex(), now_ms as i64],
+                params![recipient_device_id.to_hex(), now_ms as i64, team.map(|tid| tid.to_hex())],
                 row_to_team_dispatch,
             )?;
             let mut out = Vec::new();
@@ -1882,8 +2416,12 @@ impl Storage {
                  FROM team_dispatches
                  WHERE direction = 'outgoing'
                    AND status IN ('queued_offline', 'offering')
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
-                 ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
+                   AND (dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts)
+                        OR ((expires_at_ms IS NULL OR expires_at_ms > ?1)
+                            AND (probe_after_ms IS NULL OR probe_after_ms <= ?1 OR updated_at_ms > ?1)))
+                 ORDER BY ROW_NUMBER() OVER (PARTITION BY recipient_device_id
+                              ORDER BY last_attempt_ms, created_at_ms, dispatch_id),
+                          last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
                  LIMIT 64",
             )?;
             let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
@@ -1931,6 +2469,7 @@ impl Storage {
         })
     }
 
+    /// Includes local-only receipt recovery after the dispatch deadline.
     /// Lists all unexpired outgoing dispatches in pre-streaming states (`offering`,
     /// `queued_offline`, `awaiting_consent`) for sender-side restart recovery.
     pub fn list_recoverable_outgoing_dispatches(
@@ -1947,7 +2486,8 @@ impl Storage {
                  FROM team_dispatches
                  WHERE direction = 'outgoing'
                    AND status IN ('offering', 'queued_offline', 'awaiting_consent')
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1
+                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
                  ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC",
             )?;
             let rows = stmt.query_map(params![now_ms as i64], row_to_team_dispatch)?;
@@ -2533,6 +3073,14 @@ impl Storage {
     /// Sweeps expired Team Circles, expired in-flight dispatches, and expired unpromoted Team Inbox
     /// items (preserving anything already promoted to Personal `paste_items`).
     pub fn purge_expired_team_data(&self, now_ms: u64) -> Result<TeamPurgeSummary, StorageError> {
+        self.purge_team_data_preserving_receipts(now_ms, &[])
+    }
+
+    pub(crate) fn purge_team_data_preserving_receipts(
+        &self, now_ms: u64, buffered: &[Uuid],
+    ) -> Result<TeamPurgeSummary, StorageError> {
+        let protected = serde_json::to_string(buffered)
+            .map_err(|err| StorageError::Corrupt(err.to_string()))?;
         let now = now_ms as i64;
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
@@ -2548,6 +3096,8 @@ impl Storage {
             };
             let expired_circles = expired_circle_ids.len();
             for tid in &expired_circle_ids {
+                tx.execute("DELETE FROM team_pending_removals WHERE team_circle_id=?1", [tid])?;
+                tx.execute("DELETE FROM team_early_cancellations WHERE team_circle_id=?1", [tid])?;
                 tx.execute("DELETE FROM kv_config WHERE key='team/last_join' AND value LIKE ?1",
                     [format!("%:{tid}")])?;
                 tx.execute(
@@ -2568,12 +3118,14 @@ impl Storage {
                  SET status = 'expired', updated_at_ms = ?1
                  WHERE status IN ('queued_offline', 'offering', 'awaiting_consent', 'streaming')
                    AND (
-                       (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1)
+                       (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
+                        AND dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts)
+                        AND dispatch_id NOT IN (SELECT value FROM json_each(?2)))
                        OR team_circle_id IN (
                            SELECT team_circle_id FROM team_circles WHERE status != 'active'
                        )
                    )",
-                params![now],
+                params![now, protected],
             )?;
 
             // 3. Purge expired unpromoted Team Inbox items (and items from expired ephemeral/today circles)
@@ -2719,6 +3271,31 @@ mod tests {
             team_secret_epoch_key: [0xAB; 32],
             key_epoch_hash: epoch_hash,
         }
+    }
+
+    #[test]
+    fn authenticated_team_route_is_scoped_to_the_same_membership() {
+        let storage = Storage::open_in_memory(&[0x5A; 32]).unwrap();
+        let tid = TeamCircleId([1; 16]);
+        let other = TeamCircleId([2; 16]);
+        let peer = DeviceId([3; 16]);
+        let key = [0x11; 32];
+        let endpoint = "127.0.0.1:14159".parse().unwrap();
+        let snapshot = |id| make_test_snapshot(
+            id, UserId([1; 16]), DeviceId([2; 16]), UserId([3; 16]), peer, None,
+        );
+        for id in [tid, other] {
+            storage.save_team_circle_snapshot(&snapshot(id), TeamRole::Host).unwrap();
+        }
+        storage.save_team_endpoint(tid, peer, &key, endpoint).unwrap();
+        storage.save_team_circle_snapshot(&snapshot(tid), TeamRole::Host).unwrap();
+        assert_eq!(storage.team_endpoint(tid, peer, &key).unwrap(), Some(endpoint));
+        assert_eq!(storage.team_endpoint(other, peer, &key).unwrap(), None);
+        assert_eq!(storage.team_endpoint(tid, peer, &[0x22; 32]).unwrap(), None);
+        storage.wipe_team_circle_credentials(tid, TeamCircleStatus::Revoked, 2_000).unwrap();
+        storage.save_team_endpoint(tid, peer, &key, endpoint).unwrap();
+        storage.install_team_snapshot(&snapshot(tid), TeamRole::Host, None).unwrap();
+        assert_eq!(storage.team_endpoint(tid, peer, &key).unwrap(), None);
     }
 
     #[test]
@@ -3022,6 +3599,7 @@ mod tests {
             .unwrap();
 
         let mut ordered_ids = Vec::with_capacity(70);
+        let mut replies = Vec::with_capacity(70);
         for i in 0u64..70 {
             let did = DispatchId(Uuid::now_v7());
             ordered_ids.push(did);
@@ -3053,6 +3631,46 @@ mod tests {
                 })
                 .unwrap();
         }
+
+        // Exercise the independent response queue, including declined offers.
+        for (idx, &outgoing) in ordered_ids.iter().enumerate() {
+            let mut row = storage.get_team_dispatch(outgoing).unwrap().unwrap();
+            row.direction = TeamDispatchDirection::Incoming;
+            row.status = TeamDispatchStatus::AwaitingConsent;
+            row.dispatch_id = DispatchId(Uuid::now_v7());
+            std::mem::swap(&mut row.sender_device_id, &mut row.recipient_device_id);
+            std::mem::swap(&mut row.sender_user_id, &mut row.recipient_user_id);
+            storage.insert_team_dispatch(&row).unwrap();
+            let decision = if idx % 2 == 0 {
+                TeamConsentDecision::AcceptAll
+            } else {
+                TeamConsentDecision::Declined { reason: None }
+            };
+            assert!(storage.decide_team_offer(row.dispatch_id, &decision, false, 4_000).unwrap());
+            replies.push((row.dispatch_id, peer_dev));
+        }
+        assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
+        assert_eq!(storage.mark_team_dispatches_attempted(&replies[..16].iter().map(|r| r.0).collect::<Vec<_>>(), 5_000).unwrap(), 16);
+        replies.rotate_left(16);
+        assert_eq!(storage.pending_team_responses(5_000).unwrap(), &replies[..64]);
+
+        // The same device has a newer offer in another Team. Reconnect must
+        // apply the Team predicate before selecting the 64 earliest rows.
+        let other = TeamCircleId([0x22; 16]);
+        storage.save_team_circle_snapshot(
+            &make_test_snapshot(other, host_user, host_dev, peer_user, peer_dev, None),
+            TeamRole::Host,
+        ).unwrap();
+        let mut other_row = storage.get_team_dispatch(ordered_ids[69]).unwrap().unwrap();
+        other_row.dispatch_id = DispatchId(Uuid::now_v7());
+        other_row.team_circle_id = other;
+        other_row.created_at_ms += 1;
+        storage.insert_team_dispatch(&other_row).unwrap();
+        let window = storage.queued_dispatches_for_team(peer_dev, Some(other), 5_000).unwrap();
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].dispatch_id, other_row.dispatch_id);
+        storage.update_team_dispatch_status(other_row.dispatch_id,
+            TeamDispatchStatus::Cancelled, None, 5_000).unwrap();
 
         // Cycle 1: first 64 oldest offers are selected.
         let cycle1 = storage.list_all_queued_offline_dispatches(5_000).unwrap();
@@ -3258,15 +3876,17 @@ mod tests {
         );
         assert_eq!(
             storage.pending_team_responses(3_001).unwrap(),
-            vec![inc_did]
+            vec![(inc_did, peer_dev)]
         );
         assert!(storage
             .list_pending_incoming_dispatches(3_001)
             .unwrap()
             .is_empty());
         assert!(storage.pending_team_responses(50_000).unwrap().is_empty());
+        assert!(!storage.team_response_confirmed(inc_did).unwrap());
         storage.mark_team_response_delivered(inc_did).unwrap();
         assert!(storage.pending_team_responses(3_001).unwrap().is_empty());
+        assert!(storage.team_response_confirmed(inc_did).unwrap());
 
         let out_did = DispatchId(Uuid::now_v7());
         let mut out_row = inc_row.clone();
@@ -3311,7 +3931,7 @@ mod tests {
             record(peer_dev, &TeamConsentDecision::AcceptAll),
             PeerConsentOutcome::Rejected
         );
-        storage.recover_team_consents().unwrap();
+        storage.recover_team_consents(host_dev, 3_003).unwrap();
         assert_eq!(
             storage.team_consent(out_did).unwrap(),
             Some((choice, false))
@@ -3320,6 +3940,10 @@ mod tests {
             storage.list_all_queued_offline_dispatches(3_004).unwrap()[0].dispatch_id,
             out_did
         );
+        storage.update_team_dispatch_status(out_did, TeamDispatchStatus::Cancelled, None, 3_005).unwrap();
+        let saved = storage.team_consent(out_did).unwrap().unwrap().0;
+        assert_eq!(record(peer_dev, &saved), PeerConsentOutcome::Closed);
+        assert_eq!(record(host_dev, &saved), PeerConsentOutcome::Rejected);
     }
 
     #[test]

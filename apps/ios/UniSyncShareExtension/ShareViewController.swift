@@ -404,8 +404,8 @@ final class ShareExtensionModel: ObservableObject {
             guard let ownerLock = try? await DataDirOwnerLock.acquireForShareExtension(in: profileDir) else {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return ShareOutcomeKind.queued(
-                    title: "Sent to UniSync",
-                    detail: "UniSync is already open. Your shared item has been handed off to sync."
+                    title: "Saved for UniSync",
+                    detail: "Open UniSync if this item is still waiting to sync."
                 )
             }
 

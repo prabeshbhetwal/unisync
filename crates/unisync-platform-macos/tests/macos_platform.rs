@@ -849,6 +849,19 @@ async fn ephemeral_otp_pasteboard_write_sets_transient_markers_and_clears_only_w
     let cleared = read_pasteboard_snapshot().expect("read after matching clear");
     assert_eq!(cleared.plain_text, None);
 
+    use unisync_platform_macos::{clear_otp_item_if_matches, write_otp_item_to_pasteboard};
+    write_otp_item_to_pasteboard(1, "482910").unwrap();
+    write_otp_item_to_pasteboard(2, "482910").unwrap();
+    assert!(!clear_otp_item_if_matches(1, "482910").unwrap());
+    assert!(clear_otp_item_if_matches(2, "482910").unwrap());
+    write_otp_to_pasteboard("482910").unwrap();
+    let html = "<strong>482910</strong>";
+    write_text_with_origin("replacement", Some("482910"), Some(html), None).unwrap();
+    assert!(!clear_pasteboard_if_matches("482910").unwrap());
+    let replacement = read_pasteboard_snapshot().unwrap();
+    assert_eq!(replacement.plain_text.as_deref(), Some("482910"));
+    assert_eq!(replacement.html.as_deref(), Some(html));
+
     // Null pointer guard on floating panel helper.
     let err = unsafe { configure_non_activating_floating_panel(std::ptr::null_mut()) };
     assert!(matches!(err, Err(PlatformError::InvalidArgument(_))));

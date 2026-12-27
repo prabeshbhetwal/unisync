@@ -308,7 +308,7 @@ async fn heavy_background_load_zero_halt_urgent_arrivals_and_blake3_integrity() 
     let u_xdone_c = Arc::clone(&urgent_transfer_completed_ids);
     let u_clip_c = Arc::clone(&urgent_live_clip_ids);
     let urgent_drain = tokio::spawn(async move {
-        while let Some(ev) = hub_urgent_rx.recv().await {
+        while let Ok(ev) = hub_urgent_rx.recv().await {
             match ev {
                 EngineEvent::OtpReceived { record, .. } => {
                     u_otp_c.lock().unwrap().insert(record.id);
@@ -1103,7 +1103,7 @@ async fn regression_concurrent_blob_pulls_and_heavy_transfers_never_starve_contr
     let received_otps = Arc::new(Mutex::new(HashMap::<Uuid, Instant>::new()));
     let recv_otps_c = Arc::clone(&received_otps);
     let otp_drain = tokio::spawn(async move {
-        while let Some(ev) = urgent_rx.recv().await {
+        while let Ok(ev) = urgent_rx.recv().await {
             if let EngineEvent::OtpReceived { record, .. } = ev {
                 recv_otps_c
                     .lock()
@@ -1358,7 +1358,19 @@ async fn regression_team_offline_queue_auto_flushes_without_mdns_and_cancel_abor
     // Shut down `teammate` so `host` cannot deliver immediately
     teammate.shutdown();
     drop(teammate);
-    sleep(Duration::from_millis(120)).await;
+    // Wait for QUIC draining. Otherwise startup can silently fall back
+    // to a different random port that the offline sender cannot discover.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            match std::net::UdpSocket::bind(mate_addr) {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => panic!("cannot rebind Team loopback socket: {err}"),
+            }
+        }
+    }).await.expect("shut down Team endpoint released the loopback port");
 
     let batch = host
         .dispatch_team_batch(TeamDispatchPlan {
@@ -1417,7 +1429,7 @@ async fn regression_team_offline_queue_auto_flushes_without_mdns_and_cancel_abor
             loop {
                 tokio::select! {
                     ev = mate_urgent.recv() => {
-                        if let Some(EngineEvent::TeamOfferArrived(offer)) = ev {
+                        if let Ok(EngineEvent::TeamOfferArrived(offer)) = ev {
                             if offer.dispatch_id == dispatch_id {
                                 break;
                             }
@@ -1701,6 +1713,9 @@ async fn regression_reliable_event_stream_never_drops_or_duplicates_urgent_event
                     _ => {}
                 }
             }
+            Ok(ReliableEngineEvent::UrgentLagged { skipped }) => {
+                panic!("unexpected urgent gap of {skipped} events");
+            }
             Ok(ReliableEngineEvent::NonUrgentLagged { skipped }) => {
                 assert!(skipped > 0);
                 saw_lagged = true;
@@ -1728,6 +1743,134 @@ async fn regression_reliable_event_stream_never_drops_or_duplicates_urgent_event
         "queued urgent events must be prioritized ahead of NonUrgentLagged"
     );
 
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+/// A real burst of urgent records, not snapshot invalidations. Stall both cursors
+/// across three times the 32-record hot cache and drain an independent live cursor
+/// as an oracle. OTP and clipboard events for the same ID are distinct arrivals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_urgent_and_reliable_cursors_replay_live_arrivals_once_in_order() {
+    let rx_dir = tempdir().unwrap();
+    let tx_dir = tempdir().unwrap();
+    let receiver = UniSyncEngine::start(test_config(
+        rx_dir.path(),
+        "ReplayRx",
+        PlatformKind::Windows,
+    ))
+    .await
+    .unwrap();
+    let sender = UniSyncEngine::start(test_config(tx_dir.path(), "ReplayTx", PlatformKind::MacOs))
+        .await
+        .unwrap();
+    pair_and_connect(&receiver, &sender).await;
+
+    let mut live = receiver.subscribe_urgent();
+    let mut urgent = receiver.subscribe_urgent();
+    let mut reliable = receiver.subscribe_reliable();
+    let mut expected = Vec::new();
+    let otp = sender
+        .capture_otp(OtpCaptureInput {
+            raw_text: "Your ReplayApp verification code is 619482".into(),
+            title: None,
+            sender: Some("ReplayApp".into()),
+            app_id: None,
+            app_name: Some("Messages".into()),
+            channel: OtpChannel::Sms,
+            received_at_ms: now_unix_ms(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    for index in 0..96 {
+        let clip = sender
+            .capture_local_text(
+                format!("ordered live arrival {index}"),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = live.recv().await.expect("live cursor");
+                let matched =
+                    matches!(&event, EngineEvent::RemotePasteReceived(r) if r.id == clip.id);
+                expected.push(event);
+                if matched {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("live arrival");
+    }
+    assert!(expected
+        .iter()
+        .any(|ev| matches!(ev, EngineEvent::OtpReceived { record, .. } if record.id == otp.id)));
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|ev| matches!(ev, EngineEvent::RemotePasteReceived(r) if r.id != otp.id))
+            .count(),
+        96
+    );
+
+    timeout(Duration::from_secs(10), async {
+        for reference in expected {
+            let raw = urgent.recv().await.expect("urgent replay gap");
+            let Some(ReliableEngineEvent::Event(merged)) = reliable.recv().await else {
+                panic!("reliable replay gap");
+            };
+            for event in [raw, *merged] {
+                match (&reference, event) {
+                    (
+                        EngineEvent::RemotePasteReceived(want),
+                        EngineEvent::RemotePasteReceived(got),
+                    ) => {
+                        assert_eq!(*want, got);
+                    }
+                    (
+                        EngineEvent::OtpReceived {
+                            record,
+                            origin_device_name,
+                        },
+                        EngineEvent::OtpReceived {
+                            record: got,
+                            origin_device_name: name,
+                        },
+                    ) => {
+                        assert_eq!(*record, got);
+                        assert_eq!(*origin_device_name, name);
+                    }
+                    (want, got) => {
+                        assert_eq!(std::mem::discriminant(want), std::mem::discriminant(&got))
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("both paused cursors drain");
+    while let Ok(event) = urgent.try_recv() {
+        assert!(!matches!(
+            event,
+            EngineEvent::RemotePasteReceived(_) | EngineEvent::OtpReceived { .. }
+        ));
+    }
+    while let Ok(item) = reliable.try_recv() {
+        let ReliableEngineEvent::Event(event) = item else {
+            panic!("unexpected gap")
+        };
+        assert!(!matches!(
+            *event,
+            EngineEvent::RemotePasteReceived(_) | EngineEvent::OtpReceived { .. }
+        ));
+    }
     sender.shutdown();
     receiver.shutdown();
 }
