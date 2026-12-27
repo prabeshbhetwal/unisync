@@ -588,12 +588,13 @@ fn forward_events(
                     }
                     _ => CallbackDispatch::Changed(IOS_EVENT_CHANGED),
                 },
-                ReliableEngineEvent::NonUrgentLagged { .. } => {
+                ReliableEngineEvent::UrgentLagged { .. }
+                | ReliableEngineEvent::NonUrgentLagged { .. } => {
                     CallbackDispatch::Changed(IOS_EVENT_CHANGED)
                 }
             };
-            // Yield while the foreign callback thread catches up. The engine's reliable lane
-            // retains arrivals during backpressure, and a lagged change event requests a refresh.
+            // Yield while the foreign callback thread catches up. A lag notification requests a
+            // refresh without treating clipboard history as a fresh arrival.
             if cb_tx.send(dispatch).await.is_err() {
                 break;
             }
@@ -4213,6 +4214,9 @@ mod clipboard_tests {
                             if let EngineEvent::RemotePasteReceived(record) = *event {
                                 expected.push(record.id);
                             }
+                        }
+                        ReliableEngineEvent::UrgentLagged { skipped } => {
+                            panic!("lost {skipped} urgent events under callback backpressure");
                         }
                         ReliableEngineEvent::NonUrgentLagged { .. } => {}
                     }

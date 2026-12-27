@@ -384,6 +384,14 @@ impl SpacesRuntime {
     }
 }
 
+#[derive(Default)]
+pub(super) struct TextRoutingHints {
+    pub(super) space: Option<SpaceId>,
+    pub(super) browser_profile: Option<String>,
+    pub(super) tab_domain: Option<String>,
+    pub(super) persisted_rules: Option<Vec<SpaceRoutingRule>>,
+}
+
 /// Computes `(weekday 0=Mon..=6=Sun, minute_of_day 0..1440)` in UTC from `unix_ms`.
 fn utc_weekday_and_minute(unix_ms: u64) -> (u8, u16) {
     let secs = unix_ms / 1_000;
@@ -916,13 +924,36 @@ impl UniSyncEngine {
 
     /// Resolves which Space a freshly captured local clipboard item belongs to (`CD-17` 4-tier ladder).
     pub(super) fn resolve_space_for_capture(&self, rec: &PasteRecord) -> SpaceRoutingDecision {
+        self.resolve_space_with_hints(rec, TextRoutingHints::default())
+    }
+
+    pub(super) fn resolve_space_with_hints(
+        &self,
+        rec: &PasteRecord,
+        hints: TextRoutingHints,
+    ) -> SpaceRoutingDecision {
+        let clean = |value: Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let browser_profile = clean(hints.browser_profile);
+        let tab_domain = clean(hints.tab_domain);
         let st = self.spaces_runtime.state.read().expect("spaces lock");
         let local_role = st
             .device_roles
             .get(&self.device_id().to_hex())
             .copied()
             .unwrap_or(DeviceSpaceRole::Dual);
-        if !st.enabled && local_role == DeviceSpaceRole::Dual {
+        // Explicit browser and Space hints also work before Spaces is enabled.
+        if !st.enabled
+            && local_role == DeviceSpaceRole::Dual
+            && hints.space.is_none()
+            && browser_profile.is_none()
+            && tab_domain.is_none()
+        {
             return SpaceRoutingDecision {
                 space: SpaceId::Personal,
                 tier: crate::spaces::RoutingTier::Fallback,
@@ -931,18 +962,22 @@ impl UniSyncEngine {
             };
         }
 
-        let active_domain = if rec.primary_type == PasteType::Url {
-            rec.plain_text_preview()
-        } else {
-            rec.otp_info.as_ref().and_then(|o| o.domain_hint.clone())
-        };
+        let active_domain = tab_domain.or_else(|| {
+            if !st.auto_detect_app_space {
+                None
+            } else if rec.primary_type == PasteType::Url {
+                rec.plain_text_preview()
+            } else {
+                rec.otp_info.as_ref().and_then(|o| o.domain_hint.clone())
+            }
+        });
         let (weekday, minute) = utc_weekday_and_minute(rec.created_hlc.physical_ms);
         let fallback_space = match st.active_scope {
             SpaceScope::Work => SpaceId::Work,
             SpaceScope::Personal | SpaceScope::Both => SpaceId::Personal,
         };
         let ctx = CaptureContext {
-            focus_lock: st.work_safe.then_some(SpaceId::Work),
+            focus_lock: st.work_safe.then_some(SpaceId::Work).or(hints.space),
             device_role: local_role.to_protocol_role(),
             source_app_id: if st.auto_detect_app_space {
                 rec.source_app_id.clone()
@@ -954,19 +989,21 @@ impl UniSyncEngine {
             } else {
                 None
             },
-            browser_profile: None,
-            active_domain: if st.auto_detect_app_space {
-                active_domain
-            } else {
-                None
-            },
+            browser_profile,
+            active_domain,
             wifi_ssid: None,
             os_focus_mode: None,
             local_weekday: Some(weekday),
             local_minute_of_day: Some(minute),
             fallback_space,
         };
-        resolve_capture_space(&ctx, &st.routing_rules)
+        resolve_capture_space(
+            &ctx,
+            hints
+                .persisted_rules
+                .as_deref()
+                .unwrap_or(&st.routing_rules),
+        )
     }
 
     fn collect_matching_bridged_records(
