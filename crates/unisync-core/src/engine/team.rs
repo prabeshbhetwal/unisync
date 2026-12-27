@@ -1793,8 +1793,18 @@ impl UniSyncEngine {
 
     pub(super) fn purge_expired_team_state(&self) {
         let now = now_unix_ms();
-        let Ok(summary) = self.storage.purge_expired_team_data(now) else {
-            return;
+        // Use the same lock order as staging. A receipt that has already
+        // passed validation must survive a temporary journal failure. Only
+        // dispatch TTL is deferred, never circle expiry or revocation.
+        let summary = {
+            let entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+            let protected: Vec<_> = entries.iter()
+                .filter_map(|(id, slot)| slot.digest.map(|_| id.0))
+                .collect();
+            let Ok(summary) = self.storage.purge_team_data_preserving_receipts(now, &protected) else {
+                return;
+            };
+            summary
         };
         if summary.expired_dispatches > 0 {
             self.prune_finished_outgoing();
@@ -5021,9 +5031,17 @@ impl UniSyncEngine {
         status: TeamDispatchStatus,
         reason: Option<&str>,
     ) -> Result<bool, EngineError> {
-        let changed = self.storage.update_team_dispatch_status(
-            dispatch_id, status, reason, now_unix_ms(),
-        )?;
+        let changed = {
+            // Serialize the on-demand deadline check with receipt admission,
+            // just as in the periodic sweep. Cancellation still wins.
+            let entries = (status == TeamDispatchStatus::Expired).then(|| {
+                self.team_runtime.unstaged_receipts.lock().expect("receipt queue")
+            });
+            if entries.as_ref().and_then(|q| q.get(&dispatch_id)).is_some_and(|slot| slot.digest.is_some()) {
+                return Ok(false);
+            }
+            self.storage.update_team_dispatch_status(dispatch_id, status, reason, now_unix_ms())?
+        };
         if changed {
             self.refresh_team_receipt(dispatch_id);
         }
@@ -6350,13 +6368,17 @@ impl UniSyncEngine {
             return;
         }
         self.retry_pending_team_governance();
-        // A cancelled, expired or revoked dispatch will never be retried.
-        // Reclaim its slot without holding the queue across database calls.
+        // An expired dispatch cannot be selected for network retries. Retry
+        // its local journal independently so it can complete with both peers
+        // offline. A closed row rejects the insert and releases its slot.
         let waiting: Vec<_> = self.team_runtime.unstaged_receipts.lock().expect("receipt queue")
             .keys().copied().collect();
         for id in waiting {
-            if self.outgoing_finished(id) {
-                self.team_runtime.unstaged_receipts.lock().expect("receipt queue").remove(&id);
+            let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
+            if let Some((digest, at)) = entries.get(&id).and_then(|slot| slot.digest) {
+                if self.storage.remember_team_receipt(id, &digest, at).is_ok() {
+                    entries.remove(&id);
+                }
             }
         }
         self.flush_team_closures(None);
@@ -8634,6 +8656,26 @@ async fn exercise_shutdown_receipt(pause_decode: bool, recovery: bool) {
             }
         }).await.unwrap();
         let digest = host.unstaged_receipt(id).unwrap();
+        assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
+        // The first insert failed. Move expiry between validation and the
+        // retry, then exercise both paths while writes still fail.
+        let (_, verified_at) = host.team_runtime.unstaged_receipts.lock().unwrap()[&id].digest.unwrap();
+        let deadline = verified_at + 1;
+        host.storage.with_conn(|db| {
+            db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                rusqlite::params![id.0.to_string(), deadline as i64])?;
+            Ok(())
+        }).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while now_unix_ms() <= deadline {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        host.purge_expired_team_state();
+        assert!(!host.dispatch_recipient_current(&host.storage.get_team_dispatch(id).unwrap().unwrap()));
+        host.flush_all_queued_team_dispatches().await;
+        assert!(!host.outgoing_finished(id));
+        assert_eq!(host.unstaged_receipt(id), Some(digest));
         assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
         host.storage.with_conn(|db| {
             db.execute_batch("DROP TRIGGER fail_staging")?;

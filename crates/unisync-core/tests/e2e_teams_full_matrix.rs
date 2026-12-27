@@ -3341,6 +3341,75 @@ async fn pro124_four_hour_offer_accepts_after_ten_minutes() {
     guest.shutdown();
 }
 
+// The receiver stays running without user interaction. This covers the core
+// route change, not the OS keeping a background app or its UDP socket alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pro124_restarted_sender_announces_new_port_before_second_offer_without_mdns() {
+    let host_dir = tempdir().unwrap();
+    let guest_dir = tempdir().unwrap();
+    let host = LiveNode::start(host_dir.path(), "Sender", PlatformKind::MacOs).await;
+    let guest = LiveNode::start(guest_dir.path(), "Receiver", PlatformKind::Android).await;
+    let tid = join_consent_team(&host, &guest).await;
+    let first = offer_for_consent_deadline(&host, &guest, tid, "first delivery").await;
+    guest.engine.respond_team_offer(first, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("first delivery verified before sender restart", || async {
+        host.engine.storage().get_team_dispatch(first).unwrap().unwrap().status
+            == TeamDispatchStatus::AcceptedVerified
+    }).await;
+    let sender = host.engine.device_id();
+    let old_addr = host.engine.local_quic_addr();
+    let guest_addr = guest.engine.local_quic_addr();
+    let (config, vault) = (host.config.clone(), host.vault.clone());
+    assert!(!config.enable_mdns && !guest.config.enable_mdns);
+    host.shutdown();
+    drop(host);
+    let _old_socket = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(socket) = std::net::UdpSocket::bind(old_addr) {
+                break socket;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("previous sender port drained");
+    let host = restart_live_node(config, vault, SocketAddr::new(old_addr.ip(), 0)).await;
+    assert_eq!(host.engine.device_id(), sender);
+    assert_ne!(host.engine.local_quic_addr().port(), old_addr.port());
+    // No outbound work yet. A live route here requires a new Team hello.
+    eventually("sender dials the unchanged receiver from the new port", || async {
+        host.engine.list_dispatch_teams().await.unwrap().iter()
+            .flat_map(|team| &team.members).flat_map(|member| &member.devices)
+            .any(|d| d.device_id == guest.engine.device_id() && d.online)
+    }).await;
+    assert_eq!(guest.engine.local_quic_addr(), guest_addr);
+    let mut ids = Vec::new();
+    for text in ["second offer alpha", "second offer beta"] {
+        ids.push(host.engine.capture_manual_text(text.into(), None, None, &probe()).await.unwrap().unwrap().id);
+    }
+    let batch = host.engine.dispatch_team_batch(TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 14_400,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: guest.engine.user_identity().user_id,
+            recipient_device_ids: vec![guest.engine.device_id()],
+            item_ids: ids,
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    }).await.unwrap();
+    let id = batch.device_receipts[0].dispatch_id;
+    eventually("two-item offer reaches the unchanged guest", || async {
+        guest.engine.list_pending_team_offers().iter().any(|o| o.dispatch_id == id && o.items.len() == 2)
+    }).await;
+    guest.engine.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    eventually("both peers verify the second offer", || async {
+        [&host, &guest].iter().all(|node| node.engine.storage().get_team_dispatch(id)
+            .unwrap().is_some_and(|row| row.status == TeamDispatchStatus::AcceptedVerified && row.accepted_items == 2))
+    }).await;
+    assert_eq!(guest.engine.list_team_inbox(Some(tid)).unwrap().len(), 3);
+    host.shutdown();
+    guest.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pro124_queued_offer_reaches_restarted_receiver_on_a_fresh_port_without_mdns() {
     exercise_fresh_port(false).await;

@@ -3021,6 +3021,14 @@ impl Storage {
     /// Sweeps expired Team Circles, expired in-flight dispatches, and expired unpromoted Team Inbox
     /// items (preserving anything already promoted to Personal `paste_items`).
     pub fn purge_expired_team_data(&self, now_ms: u64) -> Result<TeamPurgeSummary, StorageError> {
+        self.purge_team_data_preserving_receipts(now_ms, &[])
+    }
+
+    pub(crate) fn purge_team_data_preserving_receipts(
+        &self, now_ms: u64, buffered: &[Uuid],
+    ) -> Result<TeamPurgeSummary, StorageError> {
+        let protected = serde_json::to_string(buffered)
+            .map_err(|err| StorageError::Corrupt(err.to_string()))?;
         let now = now_ms as i64;
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
@@ -3059,12 +3067,13 @@ impl Storage {
                  WHERE status IN ('queued_offline', 'offering', 'awaiting_consent', 'streaming')
                    AND (
                        (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
-                        AND dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts))
+                        AND dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts)
+                        AND dispatch_id NOT IN (SELECT value FROM json_each(?2)))
                        OR team_circle_id IN (
                            SELECT team_circle_id FROM team_circles WHERE status != 'active'
                        )
                    )",
-                params![now],
+                params![now, protected],
             )?;
 
             // 3. Purge expired unpromoted Team Inbox items (and items from expired ephemeral/today circles)
