@@ -87,7 +87,7 @@ fn validate_mutation_size(mutation: &PasteMutation, encoded_size: usize) -> Resu
         _ => ("clipboard mutation", 4 * 1024),
     };
     if encoded_size > limit {
-        return Err(StorageError::Replication(format!("{field} exceeds the {limit}-byte sync limit")));
+        return Err(StorageError::MutationTooLarge { field, limit });
     }
     Ok(())
 }

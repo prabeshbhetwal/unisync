@@ -7131,6 +7131,23 @@ async fn expiring_an_otp_badge_keeps_the_copied_note() {
 
 #[cfg(test)]
 #[tokio::test]
+async fn a_backup_waits_for_a_running_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "Backup"))
+        .await
+        .unwrap();
+    let cleaning = engine.blob_lifecycle.write().await;
+    let worker = engine.clone();
+    let backup = tokio::task::spawn_blocking(move || worker.export_backup("synthetic passphrase"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!backup.is_finished(), "the backup waits for the clean-up");
+    drop(cleaning);
+    assert!(!backup.await.unwrap().unwrap().is_empty());
+    engine.shutdown();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn clear_unpinned_history_keeps_passive_otps_and_removes_badged_clips() {
     let dir = tempfile::tempdir().unwrap();
     let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "Clear codes"))

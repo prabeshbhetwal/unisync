@@ -726,7 +726,11 @@ impl UniSyncEngine {
                 return Ok(Some(WireMessage::ReplicaAck { item_id: id, digest }));
             }
             Err(StorageError::ReplicaEvicted) => return decline(ReplicaDeclineReason::Evicted),
-            Err(StorageError::Replication(_) | StorageError::UnsafePath(_)) => {
+            Err(
+                StorageError::Replication(_)
+                | StorageError::MutationTooLarge { .. }
+                | StorageError::UnsafePath(_),
+            ) => {
                 return decline(ReplicaDeclineReason::Invalid);
             }
             Err(error) => return Err(error),

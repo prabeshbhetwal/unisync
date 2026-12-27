@@ -353,7 +353,7 @@ impl UniSyncEngine {
 
     /// Keeps the Personal clean-up from removing a file that no clip refers to
     /// yet. A clean-up that is already running is given time to end.
-    pub(super) fn keep_personal_files(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, EngineError> {
+    pub(in crate::engine) fn keep_personal_files(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, EngineError> {
         for _ in 0..200 {
             if let Ok(guard) = self.blob_lifecycle.try_read() {
                 return Ok(guard);

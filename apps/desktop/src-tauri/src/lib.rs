@@ -5325,9 +5325,7 @@ async fn apply_plugin_text_replacement(
     match engine.edit_text(id, text.clone(), html.clone()).await {
         Ok(true) => Ok("Plugin updated clipboard item".into()),
         Ok(false) => Err("The plugin did not change the clipboard item.".into()),
-        Err(unisync_core::EngineError::Storage(unisync_core::StorageError::Replication(reason)))
-            if reason == "clipboard mutation exceeds limit" =>
-        {
+        Err(unisync_core::EngineError::Storage(unisync_core::StorageError::MutationTooLarge { .. })) => {
             let probe = ClipboardProbe {
                 source_app_name: Some(format!("Plugin: {plugin_id}")),
                 ..Default::default()

@@ -111,9 +111,7 @@ impl UniSyncEngine {
         passphrase: &str,
         limit: u64,
     ) -> Result<BackupOutcome<Vec<u8>>, EngineError> {
-        let _guard = self.blob_lifecycle.try_read().map_err(|_| {
-            EngineError::State("clipboard cleanup is running; retry the backup".into())
-        })?;
+        let _guard = self.keep_personal_files()?;
         let mut items = Vec::new();
         let mut routes = BTreeMap::new();
         let mut payloads: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
@@ -225,9 +223,7 @@ impl UniSyncEngine {
         sealed: &[u8],
         passphrase: &str,
     ) -> Result<BackupOutcome<usize>, EngineError> {
-        let _guard = self.blob_lifecycle.try_read().map_err(|_| {
-            EngineError::State("clipboard cleanup is running; retry the restore".into())
-        })?;
+        let _guard = self.keep_personal_files()?;
         let archive = import_encrypted_backup(sealed, passphrase)?;
         let legacy = archive.schema_version == 1;
         let payloads: HashMap<_, _> = archive
