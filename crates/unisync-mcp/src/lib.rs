@@ -1804,10 +1804,13 @@ mod tests {
                 .unwrap();
         };
 
-        let plain = test_record(device, "ordinary note");
+        let mut plain = test_record(device, "ordinary note");
+        plain.tags = vec!["kept-tag".into()];
         let mut expired = test_record(device, "expired note");
         expired.expires_at_ms = Some(1);
-        let removed = test_record(device, "removed note");
+        expired.tags = vec!["expired-tag".into()];
+        let mut removed = test_record(device, "removed note");
+        removed.tags = vec!["removed-tag".into()];
         for rec in [&plain, &expired, &removed] {
             store(rec);
         }
@@ -1837,6 +1840,10 @@ mod tests {
             assert!(!found.contains(secret), "{secret} leaked");
         }
         assert_eq!(handler.tool_clipboard_stats().unwrap()["total_items"], 1);
+        assert_eq!(
+            handler.tool_list_tags().unwrap()["tags"],
+            json!({ "kept-tag": 1 })
+        );
 
         // The fixtures live in the Personal Space, which Work-Safe hides.
         engine.set_spaces_enabled(true).unwrap();

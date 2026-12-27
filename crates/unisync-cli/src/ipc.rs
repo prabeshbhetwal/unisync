@@ -2254,6 +2254,53 @@ mod tests {
     use unisync_protocol::PlatformKind;
 
     #[tokio::test]
+    async fn pulling_a_stored_blob_without_force_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            EngineConfig::default_for(dir.path().into(), "Pull".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.expect("ipc");
+        let text = "large clip ".repeat(20_000);
+        let item = engine
+            .capture_local_text(text.clone(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+
+        let out = tempfile::tempdir().unwrap();
+        let existing = out.path().join("existing.txt");
+        std::fs::write(&existing, "mine").unwrap();
+        let pull = |out_path: PathBuf| IpcRequest::PullBlob {
+            item_id: item.id.to_string(),
+            out_path,
+            force: false,
+        };
+        for response in [
+            transact(dir.path(), pull(existing.clone())).await.unwrap(),
+            transact_without_overwrite(dir.path(), pull(existing.clone()))
+                .await
+                .unwrap(),
+        ] {
+            assert!(!response.ok, "{response:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "mine");
+
+        let fresh = out.path().join("fresh.txt");
+        let saved = transact_without_overwrite(dir.path(), pull(fresh.clone()))
+            .await
+            .unwrap();
+        assert!(saved.ok, "{saved:?}");
+        assert_eq!(saved.data["saved_to"].as_str(), fresh.to_str());
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), text);
+        // Only the two files remain: the temporary folder is gone.
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn desktop_owner_serves_cli_commands_and_enforces_ipc_hardening() {
         let dir = std::env::temp_dir().join(format!(
             "unisync-owner-ipc-{}-{}",

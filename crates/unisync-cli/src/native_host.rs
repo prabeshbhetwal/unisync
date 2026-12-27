@@ -831,4 +831,53 @@ mod tests {
         let huge = ok_envelope(None, json!("y".repeat(2 * MAX_NATIVE_MESSAGE_BYTES)));
         assert_eq!(fit_native_reply(huge)["ok"], false);
     }
+
+    #[tokio::test]
+    async fn the_host_keeps_answering_after_an_oversized_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "OversizedHost".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.unwrap();
+        // 200 previews of 8 KiB are well past the 1 MiB reply limit.
+        for n in 0..200 {
+            engine
+                .capture_local_text(
+                    format!("{n} {}", "words ".repeat(1500)),
+                    None,
+                    None,
+                    &unisync_core::ClipboardProbe::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let (mut client_write, mut host_read) = tokio::io::duplex(65536);
+        let (mut host_write, mut client_read) = tokio::io::duplex(65536);
+        let data_dir = dir.path().to_path_buf();
+        let host = tokio::spawn(async move {
+            serve_native_host_io(&mut host_read, &mut host_write, &data_dir).await
+        });
+        write_native_message(&mut client_write, &json!({ "id": "big", "op": "list", "limit": 500 }))
+            .await
+            .unwrap();
+        let listed = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["truncated"], true);
+        write_native_message(&mut client_write, &json!({ "id": "next", "op": "ping" }))
+            .await
+            .unwrap();
+        let pong = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(pong["id"], "next");
+        assert_eq!(pong["ok"], true);
+        drop(client_write);
+        host.await.unwrap().unwrap();
+        engine.shutdown();
+    }
 }
