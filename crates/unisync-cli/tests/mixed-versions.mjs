@@ -54,7 +54,15 @@ async function exercise(hostIndex) {
     }
     const offer = await peers[hostIndex]("pair", "show-pin");
     const port = offer.quic_addr.split(":").at(-1);
-    await peers[1 - hostIndex]("pair", "pin", "127.0.0.1:" + port, offer.pin6);
+    const joining = peers[1 - hostIndex]("pair", "pin", "127.0.0.1:" + port, offer.pin6);
+    // The current version asks before a device joins. The previous one has no such command.
+    if (hostIndex === 1) {
+      let request;
+      await Promise.race([joining, eventually("pairing request", async () =>
+        (request = (await peers[hostIndex]("pair", "request")).request))]);
+      await peers[hostIndex]("pair", "approve", request.request_id);
+    }
+    await joining;
     for (const peer of peers) {
       await eventually("authenticated presence", async () =>
         (await peer("status")).connected_peers.length === 1);

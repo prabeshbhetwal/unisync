@@ -519,14 +519,10 @@ impl McpHandler {
         }
         let (primary_type, is_code_snippet, code_language, color_info) =
             unisync_core::classify_text(&text);
-        let otp = if primary_type == PasteType::Text && !is_code_snippet {
+        let otp_info = if primary_type == PasteType::Text && !is_code_snippet {
             self.detect_code(&text)
         } else {
             None
-        };
-        let (otp_info, expires_at_ms) = match otp {
-            Some(found) => (Some(found.otp_info), Some(found.expires_at_ms)),
-            None => (None, None),
         };
         let bytes = text.into_bytes();
         let size = bytes.len() as u64;
@@ -578,7 +574,7 @@ impl McpHandler {
             ocr_text: None,
             url_title: None,
             total_size_bytes: size,
-            expires_at_ms,
+            expires_at_ms: None,
             relay_seen: vec![device_id],
             otp_info,
         };
@@ -597,7 +593,7 @@ impl McpHandler {
     }
 
     /// One-time code detection with the profile's saved settings, as the engine applies it.
-    fn detect_code(&self, text: &str) -> Option<unisync_core::ExtractedOtp> {
+    fn detect_code(&self, text: &str) -> Option<unisync_protocol::OtpInfo> {
         let config = match &self.backend {
             McpBackend::Standalone(s) => s.data_dir.as_deref(),
             McpBackend::Embedded { .. } => None,
@@ -617,9 +613,7 @@ impl McpHandler {
             channel: unisync_protocol::OtpChannel::Clipboard,
             received_at_ms: unisync_core::now_unix_ms(),
         };
-        unisync_core::extract_otp(&input, &config).filter(|found| {
-            found.otp_info.confidence >= 80 || unisync_core::is_clean_single_token_otp(text)
-        })
+        unisync_core::clipboard_otp(&input, &config)
     }
 }
 
@@ -1522,7 +1516,8 @@ mod tests {
             .unwrap();
         let id = Uuid::parse_str(code["id"].as_str().unwrap()).unwrap();
         let stored = handler.storage().get_item(id).unwrap().unwrap();
-        assert!(stored.otp_info.is_some() && stored.expires_at_ms.is_some());
+        let badge = stored.otp_info.as_ref().unwrap().badge_expires_at_ms;
+        assert!(badge.is_some() && stored.expires_at_ms.is_none());
         assert!(handler.readable_item(id).is_err());
 
         // A private save of a code that is already shared stays separate from it.

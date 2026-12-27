@@ -22,13 +22,14 @@ pub enum ProtocolError {
     InvalidMessage(String),
 }
 
-/// Zero-knowledge encrypted envelope uploaded to an optional Tier 4 offline mailbox relay.
-/// The relay server sees ONLY `circle_routing_tag`, `sender_hint`, `envelope_id`, `ttl_secs`,
-/// and opaque `ciphertext` — never clipboard text, filenames, or device names.
+/// Encrypted envelope uploaded to an optional Tier 4 offline mailbox relay.
+/// The relay sees every field here (routing tag, epoch number, creation time, lifetime) and the
+/// size of `ciphertext` — never clipboard text, filenames, or device names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayEnvelope {
     pub envelope_id: Uuid,
-    /// `BLAKE3("unisync-relay-tag" || circle_id || epoch)` — lets relay route without knowing `circle_id`.
+    /// `BLAKE3("unisync-relay-tag" || circle_id || epoch)` — lets the relay route without being
+    /// told `circle_id`. It is not keyed: whoever knows the circle ID and epoch can compute it.
     pub circle_routing_tag: [u8; 32],
     pub epoch: u64,
     pub nonce: [u8; 24],

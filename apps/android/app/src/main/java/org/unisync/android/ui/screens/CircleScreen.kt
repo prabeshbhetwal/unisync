@@ -84,14 +84,18 @@ fun CircleScreen(
     var showScanner by rememberSaveable { mutableStateOf(false) }
     val shownNearby = remember { mutableSetOf<String>() }
     val nearby = status?.nearby.orEmpty()
+    // The link is a secret, so it stays out of saved instance state.
+    var scanned by remember { mutableStateOf<Pair<String, JoinReview>?>(null) }
 
-    if (showScanner) {
-        QrScannerScreen(
-            onScanned = { scannedUri ->
-                showScanner = false
+    scanned?.let { (uri, review) ->
+        JoinConfirmationDialog(
+            review = review,
+            onCancel = { scanned = null },
+            onJoin = {
+                scanned = null
                 scope.launch {
                     val res = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.pairWithQr(scannedUri) }.getOrNull()
+                        runCatching { UniSyncBridge.joinWithQr(uri, review.leavesCircle, review.circle) }.getOrNull()
                     }
                     if (res?.optBoolean("ok", false) == true) {
                         actions.confirmFeedback()
@@ -103,6 +107,23 @@ fun CircleScreen(
                                 ?: "Couldn't pair with that QR code."
                         )
                     }
+                }
+            }
+        )
+    }
+
+    if (showScanner) {
+        QrScannerScreen(
+            onScanned = { scannedUri ->
+                showScanner = false
+                scope.launch {
+                    reviewJoin(link = scannedUri).fold(
+                        onSuccess = { scanned = scannedUri to it },
+                        onFailure = {
+                            actions.rejectFeedback()
+                            actions.message(it.message ?: "Couldn't read that QR code.")
+                        }
+                    )
                 }
             },
             onDismiss = { showScanner = false },
@@ -199,6 +220,7 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
     val c = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
     var cancelling by remember(prompt.requestId) { mutableStateOf(false) }
+    var approving by remember(prompt.requestId) { mutableStateOf(false) }
 
     UniSyncCard(
         modifier = Modifier.fillMaxWidth(),
@@ -222,7 +244,8 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
                     color = c.text.primary
                 )
                 Text(
-                    "${platformLabel(prompt.platform)} · Confirm both devices show the same code",
+                    "${platformLabel(prompt.platform)} · " +
+                        if (prompt.approved) "Now approve on the other device" else "Check that both devices show the same code",
                     style = MaterialTheme.typography.bodySmall,
                     color = c.text.secondary
                 )
@@ -244,6 +267,31 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
             )
         }
         Spacer(Modifier.size(8.dp))
+        if (!prompt.approved) {
+            Button(
+                enabled = !approving && !cancelling,
+                shape = CircleShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                onClick = {
+                    approving = true
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve = true) }.getOrNull()
+                        }
+                        if (res?.optBoolean("ok") != true) {
+                            approving = false
+                            actions.rejectFeedback()
+                            actions.message("Pairing request expired")
+                        }
+                    }
+                }
+            ) {
+                Text("The codes match")
+            }
+            Spacer(Modifier.size(8.dp))
+        }
         OutlinedButton(
             enabled = !cancelling,
             shape = CircleShape,

@@ -27,7 +27,12 @@ use zeroize::Zeroizing;
 
 /// ALPN for unpaired devices performing RFC 9382 SPAKE2 pairing over encrypted QUIC.
 pub const UNISYNC_PAIR_ALPN: &[u8] = b"/unisync/pair/1";
-pub(crate) const NEARBY_PAIR_ALPN: &[u8] = b"/unisync/pair/nearby/1";
+/// Nearby pairing in which both devices approve after comparing a committed code.
+pub(crate) const NEARBY_PAIR_ALPN: &[u8] = b"/unisync/pair/nearby/2";
+/// Nearby pairing up to v0.12, still answered so the other device can be told to update.
+pub(crate) const NEARBY_PAIR_V1_ALPN: &[u8] = b"/unisync/pair/nearby/1";
+/// Frame limit while the other device has not been authenticated or approved.
+pub(crate) const MAX_UNPAIRED_FRAME_SIZE: usize = 64 * 1024;
 
 /// QUIC application error code sent when a non-Personal peer attempts `/unisync/sync/1`.
 pub const QUIC_ERR_UNTRUSTED_PERSONAL_PEER: u32 = 4001;
@@ -604,7 +609,7 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
 
 impl QuicTransport {
     /// Binds a QUIC server+client endpoint using the device's Ed25519 identity cert.
-    /// Accepts Personal ALPNs (`/unisync/sync/1`, `/unisync/pair/1`, `/unisync/pair/nearby/1`)
+    /// Accepts Personal ALPNs (`/unisync/sync/1`, `/unisync/pair/1`, `/unisync/pair/nearby/2`)
     /// and isolated Team ALPNs (`/unisync/team/1`, `/unisync/team/join/1`, `/unisync/team/nearby/1`).
     pub fn bind(
         bind_addr: SocketAddr,
@@ -650,6 +655,7 @@ impl QuicTransport {
             UNISYNC_ALPN.to_vec(),
             UNISYNC_PAIR_ALPN.to_vec(),
             NEARBY_PAIR_ALPN.to_vec(),
+            NEARBY_PAIR_V1_ALPN.to_vec(),
             TEAM_DISPATCH_ALPN.to_vec(),
             TEAM_JOIN_ALPN.to_vec(),
             TEAM_NEARBY_JOIN_ALPN.to_vec(),
@@ -731,7 +737,15 @@ impl QuicTransport {
         &self,
         addr: SocketAddr,
     ) -> Result<quinn::Connection, NetworkError> {
-        let cfg = self.build_client_config(vec![NEARBY_PAIR_ALPN.to_vec()], true, None)?;
+        self.connect_with_alpn(addr, NEARBY_PAIR_ALPN).await
+    }
+
+    pub(crate) async fn connect_with_alpn(
+        &self,
+        addr: SocketAddr,
+        alpn: &[u8],
+    ) -> Result<quinn::Connection, NetworkError> {
+        let cfg = self.build_client_config(vec![alpn.to_vec()], true, None)?;
         self.endpoint
             .connect_with(cfg, addr, "unisync.local")
             .map_err(|e| NetworkError::Quic(e.to_string()))?
@@ -845,7 +859,7 @@ impl QuicTransport {
                 peer_ed25519,
                 peer_id,
             }),
-            Some(NEARBY_PAIR_ALPN) => Ok(IncomingConnection::PersonalNearbyPair {
+            Some(NEARBY_PAIR_ALPN | NEARBY_PAIR_V1_ALPN) => Ok(IncomingConnection::PersonalNearbyPair {
                 conn,
                 peer_ed25519,
                 peer_id,
@@ -1043,6 +1057,20 @@ pub async fn write_wire_message(
 
 /// Reads a single length-prefixed CBOR `WireMessage` from a QUIC `RecvStream`.
 pub async fn read_wire_message(recv: &mut RecvStream) -> Result<Option<WireMessage>, NetworkError> {
+    read_wire_message_within(recv, MAX_FRAME_SIZE).await
+}
+
+/// Whether a dial failed because the other device does not speak the requested protocol version
+/// (TLS alert 120, `no_application_protocol`).
+pub(crate) fn is_unsupported_protocol(error: &NetworkError) -> bool {
+    matches!(error, NetworkError::Quic(reason) if reason.contains("error 120"))
+}
+
+/// [`read_wire_message`] with a lower limit, for peers that are not trusted yet.
+pub(crate) async fn read_wire_message_within(
+    recv: &mut RecvStream,
+    max: usize,
+) -> Result<Option<WireMessage>, NetworkError> {
     let mut len_buf = [0u8; 4];
     match recv.read_exact(&mut len_buf).await {
         Ok(()) => {}
@@ -1050,11 +1078,11 @@ pub async fn read_wire_message(recv: &mut RecvStream) -> Result<Option<WireMessa
         Err(e) => return Err(NetworkError::Quic(e.to_string())),
     }
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_SIZE {
+    if len > max {
         return Err(NetworkError::Protocol(
             unisync_protocol::ProtocolError::FrameTooLarge {
                 size: len,
-                max: MAX_FRAME_SIZE,
+                max,
             },
         ));
     }

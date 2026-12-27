@@ -1,6 +1,6 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -136,7 +136,7 @@ pub fn verify_ed25519(
     let vk = VerifyingKey::from_bytes(public_key)
         .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
     let sig = Signature::from_slice(signature).map_err(|_| CryptoError::InvalidSignature)?;
-    vk.verify(message, &sig)
+    vk.verify_strict(message, &sig)
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
@@ -358,7 +358,12 @@ impl PlatformSecretVault {
 
 impl SecretVault for PlatformSecretVault {
     fn load_secrets(&self) -> Result<Option<StoredSecrets>, CryptoError> {
-        if !self.path.exists() {
+        // Only a vault that is certainly absent may be replaced by a new identity.
+        if !self
+            .path
+            .try_exists()
+            .map_err(|e| CryptoError::Vault(e.to_string()))?
+        {
             return Ok(None);
         }
         let raw = std::fs::read(&self.path).map_err(|e| CryptoError::Vault(e.to_string()))?;

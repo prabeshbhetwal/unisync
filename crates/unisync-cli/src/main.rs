@@ -377,20 +377,37 @@ enum UpdateCmd {
 
 #[derive(Subcommand)]
 enum PairCmd {
-    /// Display a 6-digit SPAKE2 PIN to let a new device join this circle
+    /// Display a 6-digit PIN for a new device; let it in with `pair approve`
     ShowPin {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
-    /// Display a `unisync://pair/v1/...` QR pairing URI
+    /// Display a `unisync://pair/v1/...` QR pairing URI; let the device in with `pair approve`
     ShowQr {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
     /// Join an existing circle using `host:port` OR an `iroh` NodeId and a 6-digit SPAKE2 PIN
-    Pin { addr: String, pin: String },
+    Pin {
+        addr: String,
+        pin: String,
+        /// Leave the current circle even though it has other devices
+        #[arg(long)]
+        replace_circle: bool,
+    },
     /// Join an existing circle using a `unisync://pair/v1/...` QR URI
-    Qr { uri: String },
+    Qr {
+        uri: String,
+        /// Leave the current circle even though it has other devices
+        #[arg(long)]
+        replace_circle: bool,
+    },
+    /// Show the device waiting to join this circle, if any
+    Request,
+    /// Let the waiting device join (take the request ID from `pair request`)
+    Approve { request_id: uuid::Uuid },
+    /// Turn the waiting device away
+    Deny { request_id: uuid::Uuid },
     /// Revoke a device from the circle and rotate the circle secret key
     Revoke {
         device_id: String,
@@ -808,8 +825,31 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         Commands::Pair { action } => match action {
             PairCmd::ShowPin { ttl } => IpcRequest::PairShowPin { ttl },
             PairCmd::ShowQr { ttl } => IpcRequest::PairShowQr { ttl },
-            PairCmd::Pin { addr, pin } => IpcRequest::PairWithPin { addr, pin },
-            PairCmd::Qr { uri } => IpcRequest::PairWithQr { uri },
+            PairCmd::Pin {
+                addr,
+                pin,
+                replace_circle,
+            } => IpcRequest::PairWithPin {
+                addr,
+                pin,
+                replace_circle,
+            },
+            PairCmd::Qr {
+                uri,
+                replace_circle,
+            } => IpcRequest::PairWithQr {
+                uri,
+                replace_circle,
+            },
+            PairCmd::Request => IpcRequest::PairRequest,
+            PairCmd::Approve { request_id } => IpcRequest::PairRespond {
+                request_id,
+                approve: true,
+            },
+            PairCmd::Deny { request_id } => IpcRequest::PairRespond {
+                request_id,
+                approve: false,
+            },
             PairCmd::Revoke {
                 device_id,
                 reason,

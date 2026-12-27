@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use unisync_core::{
     classify_smart_lens, detect_entities, now_unix_ms,
-    ClipboardProbe, EngineEvent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
+    ClipboardProbe, EngineEvent, JoinConsent, OtpCaptureInput, OtpConfig, ReliableEngineEvent,
     ReliableEventStream, ShelfSearchFilter, TeamCircleRecord, TeamInboxItemRow, TransferStatus,
     UniSyncEngine,
 };
@@ -174,9 +174,20 @@ pub enum IpcRequest {
     PairWithPin {
         addr: String,
         pin: String,
+        /// Agreement to leave a Circle that has other devices.
+        #[serde(default)]
+        replace_circle: bool,
     },
     PairWithQr {
         uri: String,
+        #[serde(default)]
+        replace_circle: bool,
+    },
+    /// The device waiting to be approved or declined, if any.
+    PairRequest,
+    PairRespond {
+        request_id: Uuid,
+        approve: bool,
     },
     Revoke {
         device_id: String,
@@ -1324,7 +1335,7 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::PairShowPin { ttl } => {
-            match engine.start_pairing_acceptor(PairingMode::Pin6, ttl) {
+            match engine.offer_pairing(PairingMode::Pin6, ttl) {
                 Ok(o) => ok_json(serde_json::json!({
                     "pin6": o.pin6,
                     "expires_at_ms": o.expires_at_ms,
@@ -1336,7 +1347,7 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::PairShowQr { ttl } => {
-            match engine.start_pairing_acceptor(PairingMode::QrSecret, ttl) {
+            match engine.offer_pairing(PairingMode::QrSecret, ttl) {
                 Ok(o) => ok_json(serde_json::json!({
                     "qr_uri": o.qr_uri,
                     "expires_at_ms": o.expires_at_ms,
@@ -1345,13 +1356,26 @@ async fn dispatch_ipc(
                 Err(e) => err_resp(e.to_string()),
             }
         }
-        IpcRequest::PairWithPin { addr, pin } => {
-            let res = if let Ok(sock) = addr.parse::<SocketAddr>() {
-                engine.pair_with_pin(sock, &pin).await
-            } else {
-                engine.pair_with_iroh_pin(&addr, &pin).await
+        IpcRequest::PairRequest => ok_json(serde_json::json!({
+            "request": engine.nearby_pairing_prompt(),
+        })),
+        IpcRequest::PairRespond {
+            request_id,
+            approve,
+        } => match engine.respond_to_nearby_pairing(request_id, approve) {
+            Ok(()) => ok_json(serde_json::json!({ "approved": approve })),
+            Err(e) => err_resp(e.to_string()),
+        },
+        IpcRequest::PairWithPin {
+            addr,
+            pin,
+            replace_circle,
+        } => {
+            let consent = JoinConsent {
+                replace_circle,
+                circle: None,
             };
-            match res {
+            match engine.join_with_pin(&addr, &pin, None, consent).await {
                 Ok(peer) => ok_json(serde_json::json!({
                     "paired_with": peer.device_name,
                     "peer_device_id": peer.device_id.to_hex(),
@@ -1360,7 +1384,19 @@ async fn dispatch_ipc(
                 Err(e) => err_resp(e.to_string()),
             }
         }
-        IpcRequest::PairWithQr { uri } => match engine.pair_with_qr_uri(&uri).await {
+        IpcRequest::PairWithQr {
+            uri,
+            replace_circle,
+        } => match engine
+            .join_with_qr_uri(
+                &uri,
+                JoinConsent {
+                    replace_circle,
+                    circle: None,
+                },
+            )
+            .await
+        {
             Ok(peer) => ok_json(serde_json::json!({
                 "paired_with": peer.device_name,
                 "peer_device_id": peer.device_id.to_hex(),

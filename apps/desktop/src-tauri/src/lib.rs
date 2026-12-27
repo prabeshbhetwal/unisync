@@ -4339,7 +4339,7 @@ fn start_pairing_acceptor(
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, ttl_secs)
+        .offer_pairing(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -4380,6 +4380,8 @@ async fn pair_with_pin(
     state: State<'_, Arc<AppState>>,
     addr: String,
     pin: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4395,20 +4397,51 @@ async fn pair_with_pin(
         .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
-        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .join_with_pin(
+            trimmed,
+            pin.trim(),
+            fallback_iroh.as_deref(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
 #[tauri::command]
-async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Result<String, String> {
+async fn pair_with_qr_uri(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
+) -> Result<String, String> {
     let peer = state
         .engine
-        .pair_with_qr_uri(&uri)
+        .join_with_qr_uri(
+            uri.trim(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
+}
+
+/// What joining would do, for the confirmation shown before it. `uri` is absent for a PIN.
+#[tauri::command]
+fn pairing_join_details(
+    state: State<'_, Arc<AppState>>,
+    uri: Option<String>,
+) -> Result<unisync_core::PairingJoinDetails, String> {
+    state
+        .engine
+        .pairing_join_details(uri.as_deref().map(str::trim))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -6250,6 +6283,12 @@ async fn configure_relay(
     let clean_url = url
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
+    if let Some(reason) = clean_url.as_deref().and_then(unisync_core::insecure_relay_reason) {
+        // An address saved before this rule keeps working until it is changed.
+        if read_unpoisoned(&state.prefs).relay_url != clean_url {
+            return Err(reason.into());
+        }
+    }
     let clean_url_for_prefs = clean_url.clone();
     let effective_token = state
         .inner()
@@ -7795,6 +7834,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
+            pairing_join_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,

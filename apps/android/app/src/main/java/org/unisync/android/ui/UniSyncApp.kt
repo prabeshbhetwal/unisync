@@ -504,6 +504,8 @@ private fun MainScaffold(
                     runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve) }.getOrNull()
                 }
                 if (result?.optBoolean("ok") == true) {
+                    // The dialog stays until the other device answers, so it can still be cancelled.
+                    if (approve) responding = false
                     if (approve) actions.confirmFeedback() else actions.rejectFeedback()
                 } else {
                     responding = false
@@ -527,9 +529,15 @@ private fun MainScaffold(
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Share your clipboard history with ${prompt.deviceName}?") },
-            text = { Text("${prompt.platform} · Only pair a device you own. Check both screens for code ${prompt.code}.") },
+            text = {
+                Text("${prompt.platform} · Only pair a device you own. " + when {
+                    prompt.approved -> "You approved. Now confirm on ${prompt.deviceName}."
+                    prompt.code.isBlank() -> "It used your PIN or QR code and wants to join."
+                    else -> "Check both screens for code ${prompt.code}."
+                })
+            },
             confirmButton = {
-                TextButton(enabled = !responding, onClick = { respond(true) }) {
+                TextButton(enabled = !responding && !prompt.approved, onClick = { respond(true) }) {
                     Text("Sync my own devices", color = c.accent.fg)
                 }
                 TextButton(enabled = !responding, onClick = { respond(false, useTeams = true) }) {

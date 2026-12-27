@@ -397,6 +397,19 @@ pub fn extract_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<Extrac
     })
 }
 
+/// The one-time code in copied text. A copied number can be ordinary clipboard data, and a copied
+/// note may contain a real code, so the text is kept and only the code badge expires.
+pub fn clipboard_otp(input: &OtpCaptureInput, config: &OtpConfig) -> Option<OtpInfo> {
+    let mut found = extract_otp(input, config)?;
+    let confident = found.otp_info.confidence >= 85
+        && has_explicit_code_context(&input.raw_text, &found.code);
+    if !confident && !is_clean_single_token_otp(&input.raw_text) {
+        return None;
+    }
+    found.otp_info.badge_expires_at_ms = Some(found.expires_at_ms);
+    Some(found.otp_info)
+}
+
 pub(crate) fn has_explicit_code_context(text: &str, code: &str) -> bool {
     let text = build_bounded_text(None, text);
     let expected = normalize_otp_code(code);
