@@ -128,7 +128,7 @@ pub(super) fn show_message(message: &str) {
             .buttons(gtk::ButtonsType::Close)
             .modal(true)
             .build();
-        dialog.run();
+        gtk::glib::MainContext::default().block_on(dialog.run_future());
         dialog.close();
     } else {
         eprintln!("{message}");
