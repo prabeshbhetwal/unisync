@@ -668,6 +668,18 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertTrue(SharedOtpQueue.drainAll(overrideRoot: queueRoot, now: Date()).isEmpty)
     }
 
+    func testQueuedOtpSurvivesUntilEngineAcknowledgesIt() throws {
+        let root = tempRoot.appending(path: "PendingCodes", directoryHint: .isDirectory)
+        let request = try SharedOtpQueue.enqueue(
+            OtpCaptureInput(rawText: "Verification code: 112233", channel: .shortcut), overrideRoot: root
+        )
+
+        XCTAssertEqual(SharedOtpQueue.drainAll(overrideRoot: root, removing: false).map(\.id), [request.id])
+        XCTAssertEqual(SharedOtpQueue.drainAll(overrideRoot: root, removing: false).map(\.id), [request.id])
+        try SharedOtpQueue.acknowledge(request.id, overrideRoot: root)
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: root), 0)
+    }
+
     func testAckedPeerIDsDecodingPresentAndAbsentBackwardsCompatibility() throws {
         let idWithAcks = UUID()
         let jsonWithAcks = """
