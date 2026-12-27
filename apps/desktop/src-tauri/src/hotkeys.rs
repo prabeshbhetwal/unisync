@@ -4,7 +4,7 @@
 //! Actions supported:
 //! - [`HotkeyAction::CopiedStack`] — Cursor/caret-anchored Quick Copied Stack (`Alt+Shift+V`)
 //! - [`HotkeyAction::QuickShelf`] — Bottom-docked visual Quick Shelf
-//!   (`Command+Shift+V` macOS · `Ctrl+Shift+V` Windows · `Super+Shift+V` Linux)
+//!   (`Command+Shift+V` macOS · `Alt+Shift+S` Windows · `Super+Shift+V` Linux)
 //! - [`HotkeyAction::PasteNext`] — Zero-focus sequential FIFO/LIFO Paste Next
 //!   (`Control+Shift+V` macOS · `Ctrl+Alt+Shift+V` Windows/Linux)
 //! - [`HotkeyAction::MainWindow`] — Optional Main Split Studio shortcut (`None` by default)
@@ -154,7 +154,7 @@ impl HotkeyPrefs {
     /// Returns the canonical `CD-01`–`CD-05` standard defaults for `platform`:
     /// - macOS: `Alt+Shift+V` (Stack), `Command+Shift+V` (Shelf), `Control+Shift+V` (Paste Next)
     /// - Linux: `Alt+Shift+V` (Stack), `Super+Shift+V` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
-    /// - Windows: `Alt+Shift+V` (Stack), `Ctrl+Shift+V` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
+    /// - Windows: `Alt+Shift+V` (Stack), `Alt+Shift+S` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
     pub fn default_for_platform(platform: TargetPlatform) -> Self {
         Self::for_preset(HotkeyPresetId::Standard, platform)
     }
@@ -171,7 +171,7 @@ impl HotkeyPrefs {
                 match platform {
                     TargetPlatform::MacOs => "Command+Shift+V",
                     TargetPlatform::Linux => "Super+Shift+V",
-                    TargetPlatform::Windows => "Ctrl+Shift+V",
+                    TargetPlatform::Windows => "Alt+Shift+S",
                 },
             ),
             HotkeyPresetId::PlainTextPurist => ("Alt+Shift+V", "Alt+Shift+S"),
@@ -469,6 +469,17 @@ pub fn validate_single_hotkey(
             "Shortcut '{}' is reserved by the OS to close windows and cannot be bound",
             raw.trim()
         ));
+    }
+    let editing_key = matches!(chord.key.as_str(), "A" | "C" | "S" | "V" | "X" | "Y" | "Z");
+    let primary_only = (chord.ctrl ^ chord.super_key) && !chord.shift && !chord.alt;
+    let shift_typing = chord.shift
+        && !chord.ctrl
+        && !chord.alt
+        && !chord.super_key
+        && chord.key.len() == 1
+        && chord.key.as_bytes()[0].is_ascii_alphanumeric();
+    if editing_key && primary_only || shift_typing {
+        return Err("Choose a shortcut that does not replace normal typing or editing.".into());
     }
     Ok(chord)
 }
@@ -873,6 +884,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editing_and_typing_chords_cannot_be_global_shortcuts() {
+        for chord in ["Ctrl+V", "Ctrl+C", "Shift+A", "Shift+7"] {
+            assert!(validate_single_hotkey(chord, TargetPlatform::Windows).is_err());
+        }
+        assert!(validate_single_hotkey("Cmd+V", TargetPlatform::MacOs).is_err());
+        assert!(validate_single_hotkey("Ctrl+Shift+V", TargetPlatform::Windows).is_ok());
+        assert!(validate_single_hotkey("Alt+Shift+S", TargetPlatform::Windows).is_ok());
+    }
+
+    #[test]
     fn platform_defaults_match_cd01_cd05_and_frontend_api() {
         let linux = HotkeyPrefs::default_for_platform(TargetPlatform::Linux);
         assert_eq!(linux.preset, HotkeyPresetId::Standard);
@@ -893,7 +914,7 @@ mod tests {
 
         let win = HotkeyPrefs::default_for_platform(TargetPlatform::Windows);
         assert_eq!(win.copied_stack, "Alt+Shift+V");
-        assert_eq!(win.quick_shelf, "Ctrl+Shift+V");
+        assert_eq!(win.quick_shelf, "Alt+Shift+S");
         assert_eq!(win.paste_next, "Ctrl+Alt+Shift+V");
         assert_eq!(win.main_window, None);
         assert!(validate_hotkey_prefs_for_platform(&win, TargetPlatform::Windows).is_ok());
@@ -981,7 +1002,7 @@ mod tests {
 
         // Exact and alias/order-permuted duplicate detection
         let mut dup = HotkeyPrefs::default_for_platform(TargetPlatform::Windows);
-        dup.copied_stack = "Shift+Ctrl+v".to_string(); // same as default quick_shelf Ctrl+Shift+V
+        dup.copied_stack = "Shift+Alt+s".to_string(); // same as the default Quick Shelf shortcut
         let err = validate_hotkey_prefs_for_platform(&dup, TargetPlatform::Windows)
             .expect_err("duplicate shortcut must fail");
         assert!(err.contains("Duplicate"));
