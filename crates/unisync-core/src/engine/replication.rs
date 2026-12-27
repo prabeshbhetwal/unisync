@@ -29,6 +29,19 @@ fn legacy_base_only(state: &ReplicaState) -> bool {
     })
 }
 
+fn project_legacy_replica(state: &mut ReplicaState) {
+    if let Some(otp) = state.base.otp_info.as_mut() {
+        // Old receivers re-encode the revision for their ACK. Omitting fields
+        // they cannot decode keeps that ACK's digest stable.
+        otp.badge_expires_at_ms = None;
+    }
+    if state.base.is_deleted && state.base.representations.is_empty()
+        && state.base.content_hash == [0; 32]
+    {
+        state.base.updated_hlc = state.base.created_hlc;
+    }
+}
+
 /// Applies a single-item cross-Space bridge grant (`CD-19`) onto an outbound copy of
 /// `ReplicaState` so a `WorkOnly` / `PersonalOnly` peer accepts the item into `target_space`
 /// with the bridge's ephemeral auto-burn TTL without modifying the sender's local item.
@@ -204,15 +217,12 @@ impl UniSyncEngine {
         supports_spaces: bool,
     ) -> Result<Option<SpaceId>, ()> {
         let id = state.base.id;
-        if state.base.is_deleted && state.base.representations.is_empty()
-            && state.base.content_hash == [0; 32]
-            && !self.revision_capable_peers.lock().expect("revision peers lock").contains(&peer.device_id)
-        {
-            state.base.updated_hlc = state.base.created_hlc;
-        }
         let (allowed, grant) = self.can_replicate_item_to_peer(id, peer, supports_spaces);
         if !allowed || !state.scope.allows(peer.platform) {
             return Err(());
+        }
+        if !self.revision_capable_peers.lock().expect("revision peers lock").contains(&peer.device_id) {
+            project_legacy_replica(state);
         }
         if !supports_spaces {
             if replica_state_space(state) != SpaceId::Personal {
@@ -1172,6 +1182,44 @@ mod offline_test;
 mod tests {
     use super::*;
     use crate::crypto::seal_relay_envelope;
+
+    #[tokio::test]
+    async fn replica_omits_badge_deadline_until_peer_supports_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = super::super::transfer_recovery_tests::config(dir.path(), "badge-projection");
+        let engine = UniSyncEngine::start(config).await.unwrap();
+        let peer = DeviceIdentity::generate();
+        let profile = DeviceProfile {
+            device_id: peer.device_id(),
+            app_version: "0.12.3".into(),
+            platform: PlatformKind::Windows,
+            ed25519_pub: peer.ed25519_public_bytes(),
+            x25519_pub: peer.x25519_public_bytes(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
+            ..engine.local_profile()
+        };
+        engine.circle.write().unwrap().as_mut().unwrap()
+            .add_member(&engine.identity, profile.clone()).unwrap();
+        let record = engine.capture_local_text(
+            "Your verification code is 482910.".into(), None, None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        let expiry = record.otp_info.as_ref().unwrap().badge_expires_at_ms.unwrap();
+        let circle = engine.circle_id_and_epoch().unwrap().0;
+        let state = engine.storage.replica_for_delivery(circle, record.id).unwrap().unwrap();
+
+        let mut legacy = state.clone();
+        engine.prepare_replica(&mut legacy, &profile, false).unwrap();
+        assert_eq!(legacy.base.otp_info.as_ref().unwrap().badge_expires_at_ms, None);
+        assert_eq!(legacy.base.plain_text_preview(), state.base.plain_text_preview());
+        assert_eq!(legacy.base.expires_at_ms, state.base.expires_at_ms);
+        assert_ne!(replica_state_digest(&legacy), replica_state_digest(&state));
+
+        engine.revision_capable_peers.lock().unwrap().insert(profile.device_id);
+        let mut current = state;
+        engine.prepare_replica(&mut current, &profile, true).unwrap();
+        assert_eq!(current.base.otp_info.unwrap().badge_expires_at_ms, Some(expiry));
+        engine.shutdown();
+    }
 
     #[test]
     fn replication_mailbox_is_directional_and_private_to_recipient() {

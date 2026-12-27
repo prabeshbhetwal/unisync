@@ -7153,6 +7153,7 @@ version = "0.12.4"
 dependencies = [
  "base64 0.22.1",
  "directories",
+ "gtk",
  "image",
  "rustix",
  "serde",
@@ -7160,6 +7161,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tauri-plugin-fs",
  "tauri-plugin-global-shortcut",
  "tempfile",
  "tokio",
@@ -7176,6 +7178,7 @@ dependencies = [
  "unisync-protocol",
  "uuid",
  "windows",
+ "x11rb",
  "zeroize",
 ]
 

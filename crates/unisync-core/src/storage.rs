@@ -2797,8 +2797,9 @@ impl Storage {
     }
 
     /// Per-device `(device, matching items, matching pinned items)` for `filter`, counted by
-    /// SQLite without loading any record. `None` when the filter includes a Smart Lens that
-    /// can only be evaluated record by record. Limit, offset and ordering are ignored.
+    /// SQLite without loading any record. Lenses such as Notes use the stored classification.
+    /// Returns `None` for lenses that still require record filtering. Limit, offset and
+    /// ordering are ignored.
     pub fn search_device_counts(
         &self,
         filter: &ShelfSearchFilter,
@@ -7131,6 +7132,7 @@ mod tests {
             .unwrap();
 
         let fresh_a = make_text_record(dev_a, "fresh personal note alpha", now - 5_000, 3);
+        assert_eq!(crate::smart::classify_smart_lens(&fresh_a), SmartLens::Notes);
         storage
             .insert_paste_in_space(&fresh_a, SpaceId::Personal, false, &[], true)
             .unwrap();
@@ -7229,19 +7231,19 @@ mod tests {
             pinned_only: true,
             ..Default::default()
         };
-        for filter in [ShelfSearchFilter::default(), pinned_only] {
+        let notes = ShelfSearchFilter {
+            smart_lens: Some(SmartLens::Notes),
+            ..Default::default()
+        };
+        for filter in [ShelfSearchFilter::default(), pinned_only, notes] {
             let listed = storage.search_items_page(&filter, None, true).unwrap();
             let counted = storage.search_device_counts(&filter).unwrap().unwrap();
+            assert!(listed.total_count.is_some_and(|total| total > 0));
             assert_eq!(
                 Some(counted.iter().map(|row| row.1).sum::<usize>()),
                 listed.total_count
             );
         }
-        let notes = ShelfSearchFilter {
-            smart_lens: Some(SmartLens::Notes),
-            ..Default::default()
-        };
-        assert!(storage.search_device_counts(&notes).unwrap().is_none());
 
         // 4. Zero-CBOR search_device_hit_counts
         let hits = storage

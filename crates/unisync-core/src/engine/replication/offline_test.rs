@@ -1,5 +1,5 @@
 use super::*;
-use crate::relay_client::MailboxEntry;
+use crate::relay_client::{MailboxEntry, RelayError};
 use std::collections::HashSet;
 use std::future::Future;
 use std::process::{Child, Command, Stdio};
@@ -55,7 +55,8 @@ async fn eventually<T, F: Future<Output = Option<T>>>(
             if let Some(result) = attempt().await {
                 return result;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The test reader shares the relay's loopback quota with the device workers.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
     .await
@@ -112,11 +113,17 @@ async fn capture(engine: &Arc<UniSyncEngine>, text: String, formats: &[&str]) ->
 async fn read_mailbox(client: &RelayClient, tag: &str) -> Vec<MailboxEntry> {
     let mut entries = Vec::new();
     let mut after = 0;
+    let mut rate_limit_retries = 0;
     loop {
-        let page = client
-            .poll_mailbox(tag, after)
-            .await
-            .expect("companion relay must implement ordered mailbox pagination");
+        let page = match client.poll_mailbox(tag, after).await {
+            Ok(page) => page,
+            Err(RelayError::Status(429)) if rate_limit_retries < 12 => {
+                rate_limit_retries += 1;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            Err(error) => panic!("companion relay must implement ordered mailbox pagination: {error:?}"),
+        };
         let Some(last) = page.last() else {
             return entries;
         };

@@ -11,9 +11,11 @@
 //! 4. `shelf-popover` — EPHEMERAL popover (`index.html?window=shelf-popover`) for `+N` device
 //!    overflow and `<= 420×340px` Quick Look, with a `15s` auto-GC task after hide (`0 MB idle`)
 
+#[cfg(test)]
+use crate::paste_stack::PasteStackPopResultDto;
 use crate::paste_stack::{
     now_unix_ms, paste_entry_from_record, PasteStackEntry, PasteStackItemMeta, PasteStackMode,
-    PasteStackPopResultDto, PasteStackState, PasteStackStateDto,
+    PasteStackState, PasteStackStateDto,
 };
 use crate::positioning::{
     compute_ambient_hud_placement, compute_peek_placement, compute_shelf_placement,
@@ -262,10 +264,11 @@ pub struct StagedDragResult {
 /// Input descriptor for staging an item into `<data_dir>/staging/drag-<batch>/` (`CD-15`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DragStageItem {
-    /// Hardlink (or copy across filesystems) an existing local file on disk.
+    /// Copy an existing local file into the drag batch.
     ExistingFile {
         source_path: PathBuf,
         display_name: Option<String>,
+        received: bool,
     },
     /// Write raw binary bytes (e.g., cached image or hydrated representation) into a temp file.
     Bytes { filename: String, bytes: Vec<u8> },
@@ -311,7 +314,11 @@ pub struct OverlayRuntimeState {
     content_hidden: Arc<AtomicBool>,
     active_mode: Mutex<OverlayMode>,
     last_stack_placement: Mutex<Option<StackPlacement>>,
+    summon_anchor: Mutex<Option<(AnchorRect, Option<WorkAreaRect>)>>,
+    ambient_hud_gc_pending: AtomicBool,
+    ambient_hud_page_loaded: AtomicBool,
     last_target: Mutex<TargetAppContext>,
+    paste_target: Mutex<Option<crate::paste_target::PasteTarget>>,
     current_theme: Mutex<Option<WindowTheme>>,
     ambient_hud_gc_gen: Arc<AtomicU64>,
     shelf_popover_gc_gen: Arc<AtomicU64>,
@@ -330,7 +337,11 @@ impl OverlayRuntimeState {
             content_hidden: Arc::new(AtomicBool::new(false)),
             active_mode: Mutex::new(OverlayMode::Stack),
             last_stack_placement: Mutex::new(None),
+            summon_anchor: Mutex::new(None),
+            ambient_hud_gc_pending: AtomicBool::new(false),
+            ambient_hud_page_loaded: AtomicBool::new(false),
             last_target: Mutex::new(TargetAppContext::default()),
+            paste_target: Mutex::new(None),
             current_theme: Mutex::new(None),
             ambient_hud_gc_gen: Arc::new(AtomicU64::new(0)),
             shelf_popover_gc_gen: Arc::new(AtomicU64::new(0)),
@@ -355,6 +366,10 @@ impl OverlayRuntimeState {
 
     pub fn active_mode(&self) -> OverlayMode {
         *lock_unpoisoned(&self.active_mode)
+    }
+
+    pub(crate) fn paste_target(&self) -> Option<crate::paste_target::PasteTarget> {
+        *lock_unpoisoned(&self.paste_target)
     }
 
     pub fn last_target(&self) -> TargetAppContext {
@@ -402,7 +417,7 @@ mod windows_bridge {
     use unisync_platform_windows::{
         configure_instant_overlay_window, disable_dwm_transitions_and_round,
         get_caret_or_cursor_rect, get_foreground_app_info, make_hwnd_non_activating,
-        restore_foreground_hwnd, simulate_paste_ctrl_v, CaretAnchorSource,
+        CaretAnchorSource,
     };
 
     pub fn configure_quick_overlay(win: &WebviewWindow) {
@@ -466,20 +481,6 @@ mod windows_bridge {
             override_work_area: None,
         }
     }
-
-    pub fn restore_and_paste(target: &TargetAppContext) -> Result<(), String> {
-        if target.is_elevated {
-            return Err(
-                "Copied to clipboard — press Ctrl+V (target window runs as Administrator)".into(),
-            );
-        }
-        if target.win_hwnd != 0 {
-            let _ = restore_foreground_hwnd(target.win_hwnd, Duration::from_millis(250));
-        } else {
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        simulate_paste_ctrl_v().map_err(|e| e.to_string())
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -487,8 +488,7 @@ mod linux_bridge {
     use super::*;
     use unisync_platform_linux::{
         configure_x11_overlay_window, detect_overlay_capabilities, get_linux_cursor_anchor,
-        get_x11_active_window, restore_x11_active_window, simulate_paste_ctrl_v, DisplayBackend,
-        LinuxOverlayAnchorStrategy,
+        get_x11_active_window, DisplayBackend, LinuxOverlayAnchorStrategy,
     };
 
     #[allow(dead_code)]
@@ -511,7 +511,12 @@ mod linux_bridge {
 
     pub fn capture_summon_context() -> CapturedPlatformSummon {
         let cursor = get_linux_cursor_anchor();
-        let can_auto_paste = cursor.capabilities.auto_paste.can_auto_paste;
+        let can_auto_paste = match cursor.capabilities.display_backend {
+            DisplayBackend::X11 => {
+                cursor.active_window.is_some() && crate::paste_target::x11_paste_available()
+            }
+            DisplayBackend::Wayland => cursor.capabilities.auto_paste.can_auto_paste,
+        };
         let target = cursor.active_window.as_ref().map(|win| TargetAppContext {
             app_name: Some(win.app_name.clone()),
             app_id: win.wm_class.clone().or_else(|| win.wm_instance.clone()),
@@ -551,23 +556,6 @@ mod linux_bridge {
             override_work_area: None,
         }
     }
-
-    pub fn restore_and_paste(target: &TargetAppContext) -> Result<(), String> {
-        let caps = detect_overlay_capabilities();
-        if !caps.auto_paste.can_auto_paste {
-            return Err(caps
-                .auto_paste
-                .reason
-                .unwrap_or_else(|| "Copied to clipboard — press Ctrl+V".into()));
-        }
-        if let Some(xid) = target.linux_x11_window_id {
-            let _ = restore_x11_active_window(xid);
-            std::thread::sleep(Duration::from_millis(50));
-        } else {
-            std::thread::sleep(Duration::from_millis(70));
-        }
-        simulate_paste_ctrl_v().map_err(|e| e.to_string())
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -576,8 +564,8 @@ mod macos_bridge {
     use unisync_platform_macos::{
         configure_key_only_panel, configure_passive_hud_panel, deactivate_and_restore_previous_app,
         dismiss_panel, get_caret_or_cursor_rect, get_frontmost_app_info, is_accessibility_trusted,
-        remember_frontmost_app, simulate_paste_cmd_v, summon_key_only_panel,
-        summon_passive_hud_panel, visible_frame_for_logical_point, CaretRectSource,
+        remember_frontmost_app, summon_key_only_panel, summon_passive_hud_panel,
+        visible_frame_for_logical_point, CaretRectSource,
     };
 
     pub fn configure_key_panel(win: &WebviewWindow) {
@@ -699,18 +687,6 @@ mod macos_bridge {
             override_work_area,
         }
     }
-
-    pub fn restore_and_paste() -> Result<(), String> {
-        if !is_accessibility_trusted(true) {
-            return Err(
-                "Accessibility permission is required for macOS auto-paste. Grant access to UniSync in System Settings → Privacy & Security → Accessibility."
-                    .to_string(),
-            );
-        }
-        let _ = deactivate_and_restore_previous_app();
-        std::thread::sleep(Duration::from_millis(60));
-        simulate_paste_cmd_v().map_err(|e| e.to_string())
-    }
 }
 
 fn native_coord_space() -> CoordSpace {
@@ -795,6 +771,7 @@ fn apply_native_window_bounds(
     let h = height.max(1);
     match space {
         CoordSpace::PhysicalPx => {
+            let _ = win.set_position(PhysicalPosition::new(x, y));
             let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
             let _ = win.set_position(PhysicalPosition::new(x, y));
         }
@@ -836,33 +813,6 @@ fn capture_platform_summon(app: &AppHandle) -> CapturedPlatformSummon {
             override_work_area: None,
         }
     }
-}
-
-/// Restores focus to the last captured external target window and injects a platform paste chord.
-pub async fn restore_target_and_paste(runtime: &OverlayRuntimeState) -> Result<(), String> {
-    let target = runtime.last_target();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        {
-            windows_bridge::restore_and_paste(&target)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            linux_bridge::restore_and_paste(&target)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = target;
-            macos_bridge::restore_and_paste()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-        {
-            let _ = target;
-            Err("Automatic paste is unavailable on this platform.".into())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 /// Explicitly applies X11 EWMH utility/topmost/skip-taskbar hints to a known X11 window ID on Linux.
@@ -1111,10 +1061,15 @@ pub fn open_quick_overlay(
         payload.privacy_veil = Some(true);
         return Ok(payload);
     }
+    let initial_target = crate::paste_target::capture_external();
     let summon = capture_platform_summon(app);
-    if let Some(captured_target) = summon.target {
-        runtime.set_last_target(captured_target);
-    }
+    let paste_target =
+        initial_target.filter(|target| crate::paste_target::capture_external() == Some(*target));
+    *lock_unpoisoned(&runtime.paste_target) = paste_target;
+    *lock_unpoisoned(&runtime.summon_anchor) = Some((summon.anchor, summon.override_work_area));
+    let mut captured_target = summon.target.unwrap_or_default();
+    captured_target.can_auto_paste &= paste_target.is_some();
+    runtime.set_last_target(captured_target);
     let target = runtime.last_target();
 
     if payload.target_app_name.is_none() {
@@ -1177,7 +1132,7 @@ pub fn switch_quick_overlay_mode(
     }
     let partial = partial.unwrap_or_default();
     let target = runtime.last_target();
-    let summon = capture_platform_summon(app);
+    let anchor = *lock_unpoisoned(&runtime.summon_anchor);
 
     let mut payload = OverlayOpenPayload {
         mode,
@@ -1198,13 +1153,9 @@ pub fn switch_quick_overlay_mode(
         None => build_quick_overlay_window(app, runtime)?,
     };
 
-    if let Some(peek_side) = position_quick_overlay(
-        &win,
-        runtime,
-        mode,
-        summon.anchor,
-        summon.override_work_area,
-    ) {
+    if let Some(peek_side) = anchor.and_then(|(anchor, override_work_area)| {
+        position_quick_overlay(&win, runtime, mode, anchor, override_work_area)
+    }) {
         if payload.peek_side.is_none() {
             payload.peek_side = Some(peek_side);
         }
@@ -1212,10 +1163,8 @@ pub fn switch_quick_overlay_mode(
 
     *lock_unpoisoned(&runtime.active_mode) = mode;
 
-    let event = payload.clone();
-    present_overlay(app, runtime, win, move |app| {
-        let _ = app.emit(EVENT_OVERLAY_OPEN, event);
-    })?;
+    let _ = app.emit_to(QUICK_OVERLAY_LABEL, EVENT_OVERLAY_OPEN, &payload);
+    present_overlay(app, runtime, win, |_| {})?;
     Ok(payload)
 }
 
@@ -1276,7 +1225,9 @@ pub fn resize_quick_overlay_stack(
 
 /// Hides the pre-warmed `quick-overlay` window without destroying its warm WebView cache.
 pub fn hide_quick_overlay(app: &AppHandle, runtime: &OverlayRuntimeState) {
-    let _ = runtime;
+    *lock_unpoisoned(&runtime.paste_target) = None;
+    *lock_unpoisoned(&runtime.summon_anchor) = None;
+    runtime.set_last_target(TargetAppContext::default());
     if let Some(win) = app.get_webview_window(QUICK_OVERLAY_LABEL) {
         #[cfg(target_os = "macos")]
         macos_bridge::dismiss(&win);
@@ -1353,6 +1304,9 @@ fn build_ambient_hud_window(
     runtime: &OverlayRuntimeState,
     logical_height: f64,
 ) -> Result<WebviewWindow, String> {
+    runtime
+        .ambient_hud_page_loaded
+        .store(false, Ordering::Release);
     let win = WebviewWindowBuilder::new(
         app,
         AMBIENT_HUD_LABEL,
@@ -1372,6 +1326,17 @@ fn build_ambient_hud_window(
     .focused(false)
     .visible(false)
     .initialization_script(transparent_window_init_script(AMBIENT_HUD_LABEL))
+    .on_page_load(|window, load| {
+        if load.event() == tauri::webview::PageLoadEvent::Finished {
+            if let Some(state) = window.app_handle().try_state::<Arc<crate::AppState>>() {
+                state
+                    .overlays
+                    .ambient_hud_page_loaded
+                    .store(true, Ordering::Release);
+                state.request_ambient_hud_sync();
+            }
+        }
+    })
     .build()
     .map_err(|e| format!("failed creating {AMBIENT_HUD_LABEL} window: {e}"))?;
 
@@ -1410,6 +1375,9 @@ pub fn show_ambient_hud(
         hide_ambient_hud(app, runtime);
         return Ok(());
     }
+    runtime
+        .ambient_hud_gc_pending
+        .store(false, Ordering::Release);
     cancel_auto_gc_generation(&runtime.ambient_hud_gc_gen);
     let logical_h = state.estimated_logical_height();
 
@@ -1417,6 +1385,9 @@ pub fn show_ambient_hud(
         Some(existing) => existing,
         None => build_ambient_hud_window(app, runtime, logical_h)?,
     };
+    if !runtime.ambient_hud_page_loaded.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     let _ = win.set_theme(runtime.current_theme());
     position_ambient_hud(&win, logical_h);
@@ -1428,7 +1399,9 @@ pub fn show_ambient_hud(
 
     let event = state.clone();
     present_overlay(app, runtime, win, move |app| {
-        let _ = app.emit(EVENT_AMBIENT_HUD, event);
+        if let Some(hud) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+            dispatch_window_event(&hud, EVENT_AMBIENT_HUD, &event);
+        }
     })
 }
 
@@ -1447,8 +1420,8 @@ pub fn update_ambient_hud(
     if state.has_visible_content() {
         show_ambient_hud(app, runtime, state)
     } else {
-        if app.get_webview_window(AMBIENT_HUD_LABEL).is_some() {
-            let _ = app.emit(EVENT_AMBIENT_HUD, state);
+        if let Some(hud) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+            dispatch_window_event(&hud, EVENT_AMBIENT_HUD, state);
         }
         hide_ambient_hud(app, runtime);
         Ok(())
@@ -1459,6 +1432,9 @@ pub fn update_ambient_hud(
 /// destroyed if it remains hidden/idle for 60 seconds (`CD-12`).
 pub fn hide_ambient_hud(app: &AppHandle, runtime: &OverlayRuntimeState) {
     if let Some(win) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+        if runtime.ambient_hud_gc_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         macos_bridge::dismiss(&win);
         #[cfg(not(target_os = "macos"))]
@@ -1664,7 +1640,7 @@ fn create_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Stages one or more items (files via zero-copy hardlink with copy fallback, or text/images as
+/// Stages one or more items (files copied, or text/images as
 /// materialized files) into `<data_dir>/staging/drag-<batch>/` with a `15m` expiry (`CD-15`).
 pub fn stage_items_for_drag(
     data_dir: &Path,
@@ -1679,8 +1655,12 @@ pub fn stage_items_for_drag(
     }
 
     let staging_root = data_dir.join("staging");
-    let batch_dir = staging_root.join(format!("{DRAG_STAGING_BATCH_PREFIX}{}", Uuid::now_v7()));
-    create_private_dir(&batch_dir)?;
+    create_private_dir(&staging_root)?;
+    let batch = tempfile::Builder::new()
+        .prefix(DRAG_STAGING_BATCH_PREFIX)
+        .tempdir_in(staging_root)
+        .map_err(|err| format!("Could not create the drag staging folder: {err}"))?;
+    let batch_dir = batch.path();
 
     let mut staged_paths = Vec::with_capacity(items.len());
     let mut used_names = HashSet::with_capacity(items.len());
@@ -1691,6 +1671,7 @@ pub fn stage_items_for_drag(
             DragStageItem::ExistingFile {
                 source_path,
                 display_name,
+                received,
             } => {
                 if !source_path.is_file() {
                     return Err(format!(
@@ -1706,14 +1687,11 @@ pub fn stage_items_for_drag(
                 let safe = sanitize_staged_filename(raw_name, &fallback_stem);
                 let unique = allocate_unique_name(&safe, &mut used_names);
                 let dest = batch_dir.join(unique);
-                if fs::hard_link(source_path, &dest).is_err() {
-                    fs::copy(source_path, &dest).map_err(|e| {
-                        format!(
-                            "failed staging file '{}' to '{}': {e}",
-                            source_path.display(),
-                            dest.display()
-                        )
-                    })?;
+                fs::copy(source_path, &dest)
+                    .map_err(|err| format!("Could not copy the file for dragging: {err}"))?;
+                if *received {
+                    super::file_actions::mark_received(&dest)
+                        .map_err(|err| format!("Could not mark the received file: {err}"))?;
                 }
                 staged_paths.push(dest.to_string_lossy().to_string());
             }
@@ -1736,6 +1714,7 @@ pub fn stage_items_for_drag(
         }
     }
 
+    let _ = batch.keep();
     Ok(StagedDragResult {
         staged_paths,
         expires_at_ms,
@@ -1905,7 +1884,30 @@ where
 
 /// Emits `"unisync://paste-stack-changed"` with the latest frontend-exact [`PasteStackStateDto`].
 pub fn emit_paste_stack_changed(app: &AppHandle, state_dto: &PasteStackStateDto) {
-    let _ = app.emit(EVENT_PASTE_STACK_CHANGED, state_dto);
+    for label in [MAIN_WINDOW_LABEL, QUICK_OVERLAY_LABEL, AMBIENT_HUD_LABEL] {
+        if let Some(window) = app.get_webview_window(label) {
+            if label == MAIN_WINDOW_LABEL || window.is_visible().unwrap_or(false) {
+                dispatch_window_event(&window, EVENT_PASTE_STACK_CHANGED, state_dto);
+            }
+        }
+    }
+}
+
+/// Deliver through the window's existing DOM listener. Tauri's app event API delivers targeted
+/// events to listeners registered with `EventTarget::Any` in other webviews too.
+fn dispatch_window_event(window: &WebviewWindow, event: &str, payload: &impl Serialize) {
+    let Ok(event) = serde_json::to_string(event) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_string(payload) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let _ = window.eval(format!(
+        "window.dispatchEvent(new CustomEvent({event}, {{ detail: JSON.parse({payload}) }}));"
+    ));
 }
 
 /// Enqueues a [`PasteRecord`] into `runtime`'s Paste Stack and returns the updated [`PasteStackStateDto`].
@@ -1947,6 +1949,7 @@ where
     })
 }
 
+#[cfg(test)]
 /// Pops the next valid item from `runtime`'s Paste Stack and returns `(popped_item_id, result_dto)`.
 pub fn pop_next_from_paste_stack(
     runtime: &OverlayRuntimeState,
@@ -2061,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_items_for_drag_writes_hardlinks_sanitizes_and_prunes_by_ttl() {
+    fn stage_items_for_drag_copies_sanitizes_and_prunes_by_ttl() {
         let dir = TempDir::new().expect("tempdir");
         let src_file = dir.path().join("source-report.pdf");
         fs::write(&src_file, b"%PDF-1.7 test").expect("write source file");
@@ -2078,6 +2081,7 @@ mod tests {
                 DragStageItem::ExistingFile {
                     source_path: src_file.clone(),
                     display_name: Some("../evil/report.pdf".into()),
+                    received: false,
                 },
                 DragStageItem::Text {
                     filename: "report.pdf".into(), // intentional collision with first item!
@@ -2107,6 +2111,8 @@ mod tests {
             fs::read(&staged.staged_paths[0]).expect("read pdf"),
             b"%PDF-1.7 test"
         );
+        fs::write(&staged.staged_paths[0], b"local drag edit").expect("edit exported file");
+        assert_eq!(fs::read(&src_file).expect("read original"), b"%PDF-1.7 test");
         assert_eq!(
             fs::read_to_string(&staged.staged_paths[1]).expect("read txt"),
             "hello drag"

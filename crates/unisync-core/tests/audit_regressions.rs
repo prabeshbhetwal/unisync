@@ -13,7 +13,7 @@ use unisync_core::{
     EngineEvent, PrivacyPolicyConfig, SearchFilter, SecretVault, StoredSecrets, TransferStatus,
     UniSyncEngine, SPILLED_MANIFEST_MIME,
 };
-use unisync_protocol::{PairingMode, PlatformKind};
+use unisync_protocol::{OtpChannel, OtpInfo, PairingMode, PlatformKind};
 
 fn test_config(dir: &Path, name: &str, platform: PlatformKind) -> EngineConfig {
     let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), platform);
@@ -479,6 +479,20 @@ async fn backup_reports_missing_attachments_and_restores_available_legacy_clips(
     legacy.schema_version = 1;
     legacy.routes.clear();
     legacy.blobs.clear();
+    let original_badge_deadline = unisync_core::now_unix_ms() + 300_000;
+    let legacy_text = legacy.items.iter_mut().find(|record| record.id == text.id).unwrap();
+    legacy_text.expires_at_ms = Some(original_badge_deadline);
+    legacy_text.otp_info = Some(OtpInfo {
+        code: "482910".into(),
+        normalized_code: "482910".into(),
+        service_name: None,
+        domain_hint: None,
+        channel: OtpChannel::Sms,
+        sender_label: None,
+        confidence: 95,
+        consumed_at_ms: None,
+        badge_expires_at_ms: None,
+    });
     let sealed = export_encrypted_backup(&legacy, pass).unwrap();
 
     let limited_dir = tempdir().unwrap();
@@ -499,6 +513,9 @@ async fn backup_reports_missing_attachments_and_restores_available_legacy_clips(
     assert_eq!(restored.value, 1);
     assert_eq!(restored.skipped[0].item_id, file.id);
     assert_eq!(restored.skipped[0].file_name.as_deref(), Some("sample.bin"));
+    let restored_text = dst.search(&SearchFilter::default()).unwrap().pop().unwrap();
+    assert_eq!(restored_text.expires_at_ms, None);
+    assert_eq!(restored_text.otp_info.unwrap().badge_expires_at_ms, Some(original_badge_deadline));
     assert_eq!(dst.import_backup_with_report(&sealed, pass).unwrap().value, 0);
     assert_eq!(src.import_backup_with_report(&sealed, pass).unwrap().value, 0);
 
