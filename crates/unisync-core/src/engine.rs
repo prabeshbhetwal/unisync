@@ -55,7 +55,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::{broadcast, oneshot, Notify, RwLock as AsyncRwLock};
@@ -515,6 +515,8 @@ type LinkGeneration = (bool, usize);
 const LOCAL_DEVICE_NAME_KEY: &str = "local_device_name";
 const LAST_CONFIG_DEVICE_NAME_KEY: &str = "last_config_device_name";
 
+type AttachmentResumes = HashMap<String, (Weak<tokio::sync::Mutex<()>>, u64)>;
+
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
     boot_id: Uuid,
@@ -525,7 +527,7 @@ pub struct UniSyncEngine {
     storage: Arc<Storage>,
     blob_store: BlobStore,
     blob_lifecycle: tokio::sync::RwLock<()>,
-    attachment_resume: Arc<tokio::sync::Mutex<()>>,
+    attachment_resumes: Arc<Mutex<AttachmentResumes>>,
     circle: Arc<RwLock<Option<CircleManager>>>,
     team_circles: Arc<RwLock<crate::team_circle::TeamCircleRegistry>>,
     team_runtime: Arc<team::TeamRuntime>,
@@ -763,7 +765,7 @@ impl UniSyncEngine {
             storage,
             blob_store,
             blob_lifecycle: Default::default(),
-            attachment_resume: Default::default(),
+            attachment_resumes: Default::default(),
             circle: circle_slot,
             team_circles,
             team_runtime,
@@ -3567,18 +3569,31 @@ impl UniSyncEngine {
             }
         }
 
-        let resume_guard = Arc::new(self.attachment_resume.clone().lock_owned().await);
+        let name = format!("{item_id}-{}.part", hex::encode(blob_hash));
+        let lock = {
+            let mut resumes = self.attachment_resumes.lock().expect("attachment resumes lock");
+            resumes.retain(|_, (lock, _)| lock.strong_count() > 0);
+            if let Some(lock) = resumes.get(&name).and_then(|(lock, _)| lock.upgrade()) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                resumes.insert(name.clone(), (Arc::downgrade(&lock), expected_size));
+                lock
+            }
+        };
+        let resume_guard = Arc::new(lock.lock_owned().await);
         let (partials, budget) = {
             let config = self.config.read().expect("cfg lock");
             (config.data_dir.join("clipboard-partials"), config.max_storage_bytes)
         };
         let partial = if expected_size <= budget {
-            let name = format!("{item_id}-{}.part", hex::encode(blob_hash));
             let held = Arc::clone(&resume_guard);
-            Some(tokio::task::spawn_blocking(move || {
+            let resumes = Arc::clone(&self.attachment_resumes);
+            tokio::task::spawn_blocking(move || {
                 let _held = held;
-                prepare_clipboard_partial(&partials, &name, expected_size, budget)
-            }).await.map_err(|error| EngineError::State(error.to_string()))??)
+                let resumes = resumes.lock().expect("attachment resumes lock");
+                prepare_clipboard_partial(&partials, &name, expected_size, budget, &resumes)
+            }).await.map_err(|error| EngineError::State(error.to_string()))??
         } else {
             None
         };
@@ -4730,13 +4745,13 @@ impl UniSyncEngine {
         let mut candidates = gc.orphaned;
         candidates.extend(self.blob_store.stale_blob_candidates()?);
         let count = self.delete_unreferenced_blobs(candidates)?;
-        if let Ok(_guard) = self.attachment_resume.try_lock() {
+        if let Ok(resumes) = self.attachment_resumes.try_lock() {
             let (dir, limit) = {
                 let config = self.config.read().expect("cfg lock");
                 (config.data_dir.join("clipboard-partials"), config.max_storage_bytes)
             };
             if dir.exists() {
-                prepare_clipboard_partial(&dir, "", 0, limit)?;
+                prepare_clipboard_partial(&dir, "", 0, limit, &resumes)?;
             }
         }
         self.clean_clipboard_cache()?;
@@ -6198,16 +6213,26 @@ fn utf8_prefix_bytes(s: &str, max_bytes: usize) -> Vec<u8> {
     s.as_bytes()[..end].to_vec()
 }
 
-fn prepare_clipboard_partial(root: &Path, name: &str, expected: u64, budget: u64) -> std::io::Result<PathBuf> {
+fn prepare_clipboard_partial(
+    root: &Path, name: &str, expected: u64, budget: u64, resumes: &AttachmentResumes,
+) -> std::io::Result<Option<PathBuf>> {
     std::fs::create_dir_all(root)?;
     let mut other_parts = Vec::new();
-    let mut other_bytes = 0u64;
+    let mut other_bytes = resumes.iter()
+        .filter(|(part, (lock, _))| part.as_str() != name && lock.strong_count() > 0)
+        .map(|(_, (_, size))| *size)
+        .fold(0u64, u64::saturating_add);
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() || entry.file_name() == name {
             continue;
         }
         let path = entry.path();
+        if entry.file_name().to_str().and_then(|part| resumes.get(part))
+            .is_some_and(|(lock, _)| lock.strong_count() > 0)
+        {
+            continue;
+        }
         let owned = path.extension().is_some_and(|ext| ext == "part")
             && path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-'))
                 .is_some_and(|(id, hash)| Uuid::parse_str(id).is_ok() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -6231,7 +6256,7 @@ fn prepare_clipboard_partial(root: &Path, name: &str, expected: u64, budget: u64
         std::fs::remove_file(path)?;
         other_bytes -= size;
     }
-    Ok(root.join(name))
+    Ok((other_bytes.saturating_add(expected) <= budget).then(|| root.join(name)))
 }
 
 fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
@@ -6433,6 +6458,19 @@ mod transfer_recovery_tests {
     use tempfile::tempdir;
     use crate::transfer::stream_send_file;
     use unisync_protocol::TransferFileEntry;
+
+    #[test]
+    fn active_partial_is_reserved_while_another_attachment_prepares() {
+        let dir = tempdir().unwrap();
+        let active = format!("{}-{}.part", Uuid::new_v4(), "a".repeat(64));
+        let other = format!("{}-{}.part", Uuid::new_v4(), "b".repeat(64));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let resumes = AttachmentResumes::from([(active.clone(), (Arc::downgrade(&lock), 8))]);
+        std::fs::write(dir.path().join(&active), [1, 2]).unwrap();
+        assert!(prepare_clipboard_partial(dir.path(), &other, 4, 10, &resumes).unwrap().is_none());
+        assert!(dir.path().join(&active).exists());
+        assert!(prepare_clipboard_partial(dir.path(), &other, 2, 10, &resumes).unwrap().is_some());
+    }
 
     #[test]
     #[cfg(windows)]
