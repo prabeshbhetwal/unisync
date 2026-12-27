@@ -1,39 +1,78 @@
-//! User-approved pairing over a direct LAN-only, mutually authenticated QUIC connection.
+//! Pairing approval. Nearby pairing runs over a direct LAN-only, mutually authenticated QUIC
+//! connection and needs both people to approve after comparing a code. Joining with a PIN or QR
+//! code uses the same prompt on the device that shows the code.
 
 use super::{
     enumerate_ranked_endpoints, now_unix_ms, CircleManager, DeviceId, DeviceProfile, EngineError,
     EngineEvent, KeyStatus, PeerSendStream, QuicTransport, TransportTier, UniSyncEngine,
     WireMessage,
 };
-use crate::network::read_wire_message;
+use crate::network::{
+    is_unsupported_protocol, read_wire_message_within, MAX_UNPAIRED_FRAME_SIZE,
+    NEARBY_PAIR_V1_ALPN,
+};
+use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
-use unisync_protocol::{NearbyPairingDevice, NearbyPairingMessage};
+use unisync_protocol::{
+    is_valid_wire_device_name, NearbyPairingChallenge, NearbyPairingDevice, NearbyPairingHello,
+    NearbyPairingMessage, PairingMode, PlatformKind, MAX_FRAME_SIZE,
+};
 use uuid::Uuid;
 
-const APPROVAL_WINDOW: Duration = Duration::from_secs(60);
+pub(super) const APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const LAN_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const LAN_DIAL_STAGGER: Duration = Duration::from_millis(150);
 const PEER_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PEER_MAX_ATTEMPTS_PER_WINDOW: u32 = 3;
 const PEER_COOLDOWN_DURATION: Duration = Duration::from_secs(30);
+/// Several devices can share one address, so an address gets more room than a device.
+const ADDRESS_MAX_ATTEMPTS_PER_WINDOW: u32 = 6;
 const MAX_TRACKED_RATE_PEERS: usize = 128;
+/// A joining device reconnects between routes. Once it stays away this long, stop asking.
+const JOINER_ABSENT_TIMEOUT: Duration = Duration::from_secs(12);
+const JOIN_DECISION_RETENTION: Duration = Duration::from_secs(600);
+/// Pairing connections being served at once, in total and from one address or iroh node.
+const MAX_PAIRING_CONNECTIONS: usize = 32;
+const MAX_PAIRING_CONNECTIONS_PER_SOURCE: usize = 4;
+const UPDATE_THIS_DEVICE: &str =
+    "Update UniSync on this device to pair with nearby devices, or pair with a PIN or QR code.";
+const UPDATE_OTHER_DEVICE: &str =
+    "Update UniSync on the other device to pair with it nearby, or pair with a PIN or QR code.";
 
+/// How the device in a pairing prompt reached this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairingRoute {
+    Nearby,
+    Pin,
+    Qr,
+}
+
+/// A pairing decision this device's user has to make. Nothing is shared or joined before it.
 #[derive(Clone, Debug, Serialize)]
 pub struct NearbyPairingPrompt {
     pub request_id: Uuid,
     pub device_name: String,
     pub platform: String,
+    /// Six digits to compare on both screens. Empty for a PIN or QR code, which already
+    /// authenticates both devices.
     pub verification_code: String,
     pub expires_at_ms: u64,
+    /// True when the other device asked to pair with this one.
     pub incoming: bool,
+    pub route: PairingRoute,
+    /// This device's user approved, and the other device has not answered yet.
+    pub approved: bool,
 }
 
 struct PendingPrompt {
@@ -47,26 +86,127 @@ struct PeerRateLimit {
     blocked_until: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RateKey {
+    Device(DeviceId),
+    Address(IpAddr),
+}
+
+/// Outcome of asking this device's user about a device that proved the PIN or QR secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JoinDecision {
+    Approved,
+    Denied,
+    Expired,
+    Busy,
+}
+
+struct JoinApproval {
+    decision: watch::Sender<Option<JoinDecision>>,
+    /// Connections from the joining device that are currently waiting for the decision.
+    waiting: Arc<AtomicUsize>,
+    created: Instant,
+}
+
+struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PairingSource {
+    Address(IpAddr),
+    #[cfg_attr(not(feature = "iroh-transport"), allow(dead_code))]
+    Node([u8; 32]),
+}
+
+impl PairingSource {
+    pub(super) fn address(ip: IpAddr) -> Self {
+        Self::Address(source_network(ip))
+    }
+}
+
+/// One served pairing connection, released on drop.
+pub(super) struct PairingSlot {
+    slots: Arc<Mutex<HashMap<PairingSource, usize>>>,
+    source: PairingSource,
+}
+
+impl Drop for PairingSlot {
+    fn drop(&mut self) {
+        let mut slots = self.slots.lock().expect("pairing slots");
+        if let Some(count) = slots.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                slots.remove(&self.source);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct NearbyPairing {
     // Only one pairing request at a time, including between simultaneous initiators.
     gate: tokio::sync::Mutex<()>,
     prompt: Mutex<Option<PendingPrompt>>,
-    rate_limits: Mutex<HashMap<DeviceId, PeerRateLimit>>,
+    rate_limits: Mutex<HashMap<RateKey, PeerRateLimit>>,
+    joins: Mutex<HashMap<[u8; 16], JoinApproval>>,
+    slots: Arc<Mutex<HashMap<PairingSource, usize>>>,
 }
 
 impl NearbyPairing {
-    fn check_and_record_attempt(&self, peer_id: DeviceId) -> Result<(), EngineError> {
+    /// Reserves room to serve one pairing connection, or `None` when too many are open.
+    pub(super) fn admit(&self, source: PairingSource) -> Option<PairingSlot> {
+        let mut slots = self.slots.lock().expect("pairing slots");
+        let from_source = slots.get(&source).copied().unwrap_or(0);
+        if slots.values().sum::<usize>() >= MAX_PAIRING_CONNECTIONS
+            || from_source >= MAX_PAIRING_CONNECTIONS_PER_SOURCE
+        {
+            return None;
+        }
+        slots.insert(source, from_source + 1);
+        Some(PairingSlot {
+            slots: self.slots.clone(),
+            source,
+        })
+    }
+
+    fn check_and_record_attempt(&self, peer_id: RateKey) -> Result<(), EngineError> {
         let now = Instant::now();
         let mut limits = self.rate_limits.lock().expect("nearby rate limit");
         limits.retain(|_, entry| {
             entry.blocked_until.is_some_and(|until| until > now)
                 || now.saturating_duration_since(entry.window_start) < PEER_RATE_WINDOW
         });
+        let max_attempts = match peer_id {
+            RateKey::Device(_) => PEER_MAX_ATTEMPTS_PER_WINDOW,
+            RateKey::Address(_) => ADDRESS_MAX_ATTEMPTS_PER_WINDOW,
+        };
+        // Device identities are free to create, so forget the oldest rather than refuse a new one.
         if !limits.contains_key(&peer_id) && limits.len() >= MAX_TRACKED_RATE_PEERS {
-            return Err(pairing_error(
-                "Too many nearby pairing requests; please wait a moment and try again",
-            ));
+            let oldest = limits
+                .iter()
+                .filter(|(key, _)| matches!(key, RateKey::Device(_)))
+                .min_by_key(|(_, entry)| entry.window_start)
+                .map(|(key, _)| *key);
+            match oldest {
+                Some(oldest) => limits.remove(&oldest),
+                None => {
+                    return Err(pairing_error(
+                        "Too many nearby pairing requests; please wait a moment and try again",
+                    ))
+                }
+            };
         }
         let entry = limits.entry(peer_id).or_insert(PeerRateLimit {
             window_start: now,
@@ -84,7 +224,7 @@ impl NearbyPairing {
             entry.blocked_until = None;
         }
         entry.attempts += 1;
-        if entry.attempts > PEER_MAX_ATTEMPTS_PER_WINDOW {
+        if entry.attempts > max_attempts {
             entry.blocked_until = Some(now + PEER_COOLDOWN_DURATION);
             return Err(pairing_error(
                 "Too many pairing requests from this device; please wait before retrying",
@@ -93,7 +233,7 @@ impl NearbyPairing {
         Ok(())
     }
 
-    fn clear_rate_limit(&self, peer_id: DeviceId) {
+    fn clear_rate_limit(&self, peer_id: RateKey) {
         self.rate_limits
             .lock()
             .expect("nearby rate limit")
@@ -131,14 +271,116 @@ impl UniSyncEngine {
         approve: bool,
     ) -> Result<(), EngineError> {
         let mut state = self.nearby_pairing.prompt.lock().expect("pairing prompt");
-        let sender = state
+        let prompt = state
             .as_mut()
             .filter(|prompt| prompt.details.request_id == request_id)
-            .and_then(|prompt| prompt.response.take())
             .ok_or_else(|| pairing_error("This pairing request is no longer pending"))?;
+        let sender = prompt
+            .response
+            .take()
+            .ok_or_else(|| pairing_error("This pairing request is no longer pending"))?;
+        prompt.details.approved = approve;
         sender
             .send(approve)
-            .map_err(|_| pairing_error("This pairing request has expired"))
+            .map_err(|_| pairing_error("This pairing request has expired"))?;
+        drop(state);
+        let _ = self.events.send(EngineEvent::NearbyPairingChanged);
+        Ok(())
+    }
+
+    /// Asks this device's user whether the device that proved the code may join. Every
+    /// connection carrying the same session shares one question and one answer.
+    pub(super) async fn approve_join(
+        self: &Arc<Self>,
+        session_id: [u8; 16],
+        mode: PairingMode,
+        joining: &DeviceProfile,
+    ) -> JoinDecision {
+        let (mut decision, _waiting) = {
+            let mut joins = self.nearby_pairing.joins.lock().expect("join approvals");
+            joins.retain(|_, join| join.created.elapsed() < JOIN_DECISION_RETENTION);
+            let (receiver, waiting) = match joins.get(&session_id) {
+                Some(join) => (join.decision.subscribe(), join.waiting.clone()),
+                None => {
+                    let (sender, receiver) = watch::channel(None);
+                    let waiting = Arc::new(AtomicUsize::new(0));
+                    joins.insert(
+                        session_id,
+                        JoinApproval {
+                            decision: sender.clone(),
+                            waiting: waiting.clone(),
+                            created: Instant::now(),
+                        },
+                    );
+                    let engine = self.clone();
+                    let device = (joining.device_name.clone(), joining.platform);
+                    let present = waiting.clone();
+                    tokio::spawn(async move {
+                        let answer = engine.ask_about_join(mode, device, present).await;
+                        sender.send_replace(Some(answer));
+                    });
+                    (receiver, waiting)
+                }
+            };
+            (receiver, Waiting::new(waiting))
+        };
+        let wait = APPROVAL_WINDOW + Duration::from_secs(5);
+        let answer = match timeout(wait, decision.wait_for(Option::is_some)).await {
+            Ok(Ok(answer)) => *answer,
+            _ => None,
+        };
+        answer.unwrap_or(JoinDecision::Expired)
+    }
+
+    async fn ask_about_join(
+        self: Arc<Self>,
+        mode: PairingMode,
+        (device_name, platform): (String, PlatformKind),
+        waiting: Arc<AtomicUsize>,
+    ) -> JoinDecision {
+        let Ok(_gate) = self.nearby_pairing.gate.try_lock() else {
+            return JoinDecision::Busy;
+        };
+        if !is_valid_wire_device_name(&device_name) {
+            return JoinDecision::Denied;
+        }
+        let (response, mut answer) = oneshot::channel();
+        let _prompt = self.show_pairing_prompt(
+            NearbyPairingPrompt {
+                request_id: Uuid::new_v4(),
+                device_name,
+                platform: platform.display_name().to_string(),
+                verification_code: String::new(),
+                expires_at_ms: now_unix_ms() + APPROVAL_WINDOW.as_millis() as u64,
+                incoming: true,
+                route: match mode {
+                    PairingMode::Pin6 => PairingRoute::Pin,
+                    PairingMode::QrSecret => PairingRoute::Qr,
+                },
+                approved: false,
+            },
+            response,
+        );
+        let expires = Instant::now() + APPROVAL_WINDOW;
+        let mut last_seen = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                answer = &mut answer => return match answer {
+                    Ok(true) => JoinDecision::Approved,
+                    Ok(false) => JoinDecision::Denied,
+                    Err(_) => JoinDecision::Expired,
+                },
+                _ = tick.tick() => {
+                    if waiting.load(Ordering::Acquire) > 0 {
+                        last_seen = Instant::now();
+                    }
+                    if Instant::now() >= expires || last_seen.elapsed() >= JOINER_ABSENT_TIMEOUT {
+                        return JoinDecision::Expired;
+                    }
+                }
+            }
+        }
     }
 
     /// Request approval on a currently discovered device. The selected advertisement is a hint;
@@ -168,20 +410,37 @@ impl UniSyncEngine {
         let (addr, conn) = self.dial_nearby(&discovered).await?;
         let (mut send, mut recv) = open_stream(&conn).await?;
         let local = self.nearby_pairing_device()?;
-        write(&mut send, NearbyPairingMessage::Request(local.clone())).await?;
-        let NearbyPairingMessage::Waiting(remote) = read(&mut recv, EXCHANGE_TIMEOUT).await? else {
+        let mut nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut nonce);
+        write(
+            &mut send,
+            NearbyPairingMessage::Hello(NearbyPairingHello {
+                device_name: local.profile.device_name.clone(),
+                platform: local.profile.platform,
+                has_other_members: local.has_other_members,
+                commitment: nonce_commitment(self.device_id(), &nonce),
+            }),
+        )
+        .await?;
+        let NearbyPairingMessage::Challenge(challenge) = read(&mut recv, EXCHANGE_TIMEOUT).await?
+        else {
             return Err(pairing_error(
                 "The device did not accept the pairing request",
             ));
         };
-        verify_device(&conn, &remote, Some(peer_id))?;
-        let requester_owns_circle = circle_owner(&local, &remote)?;
-        let _prompt = self.show_pairing_prompt(&conn, &remote, None)?;
-        let NearbyPairingMessage::Approved = read(&mut recv, APPROVAL_WINDOW).await? else {
+        if QuicTransport::peer_identity_from_connection(&conn).map(|(_, id)| id) != Some(peer_id) {
             return Err(pairing_error(
-                "The device did not approve the pairing request",
+                "The pairing request does not match the authenticated device",
             ));
-        };
+        }
+        write(&mut send, NearbyPairingMessage::Reveal(nonce)).await?;
+        let code =
+            verification_code(&conn, self.device_id(), peer_id, &nonce, &challenge.nonce)?;
+        let intro = (challenge.device_name, challenge.platform);
+        let remote = self
+            .confirm_on_both_devices(&conn, &mut send, &mut recv, &local, intro, code, false)
+            .await?;
+        let requester_owns_circle = circle_owner(&local, &remote)?;
 
         let profile = remote.profile.clone();
         if requester_owns_circle {
@@ -194,6 +453,69 @@ impl UniSyncEngine {
         Ok(profile)
     }
 
+    /// Shows the code, then waits until this device's user has approved and the other device has
+    /// sent its own approval. Neither circle can change before both have happened.
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_on_both_devices(
+        &self,
+        conn: &quinn::Connection,
+        send: &mut PeerSendStream,
+        recv: &mut quinn::RecvStream,
+        local: &NearbyPairingDevice,
+        (device_name, platform): (String, PlatformKind),
+        verification_code: String,
+        incoming: bool,
+    ) -> Result<NearbyPairingDevice, EngineError> {
+        if !is_valid_wire_device_name(&device_name) {
+            return Err(pairing_error("The other device sent an invalid name"));
+        }
+        let (response, answer) = oneshot::channel();
+        let _prompt = self.show_pairing_prompt(
+            NearbyPairingPrompt {
+                request_id: Uuid::new_v4(),
+                device_name: device_name.clone(),
+                platform: platform.display_name().to_string(),
+                verification_code,
+                expires_at_ms: now_unix_ms() + APPROVAL_WINDOW.as_millis() as u64,
+                incoming,
+                route: PairingRoute::Nearby,
+                approved: false,
+            },
+            response,
+        );
+        let theirs = read(recv, APPROVAL_WINDOW + EXCHANGE_TIMEOUT);
+        let expiry = sleep(APPROVAL_WINDOW);
+        tokio::pin!(answer, theirs, expiry);
+        let mut approved = false;
+        let mut remote = None;
+        while !approved || remote.is_none() {
+            tokio::select! {
+                biased;
+                message = &mut theirs, if remote.is_none() => match message? {
+                    NearbyPairingMessage::Confirmed(device) => remote = Some(device),
+                    _ => return Err(pairing_error("The device did not approve the pairing request")),
+                },
+                answer = &mut answer, if !approved => {
+                    if !answer.map_err(|_| pairing_error("Pairing request was cancelled"))? {
+                        return Err(pairing_error("Pairing request was denied"));
+                    }
+                    write(send, NearbyPairingMessage::Confirmed(local.clone())).await?;
+                    approved = true;
+                }
+                _ = conn.closed() => return Err(pairing_error("The other device cancelled or disconnected")),
+                _ = &mut expiry => return Err(pairing_error("Pairing request expired")),
+            }
+        }
+        let remote = remote.expect("loop ends once the other device confirmed");
+        verify_device(conn, &remote, None)?;
+        if remote.profile.device_name != device_name || remote.profile.platform != platform {
+            return Err(pairing_error(
+                "The other device changed its name during pairing. Try again.",
+            ));
+        }
+        Ok(remote)
+    }
+
     pub(super) async fn serve_nearby_pairing(self: &Arc<Self>, conn: quinn::Connection) {
         if !on_lan(
             conn.remote_address().ip(),
@@ -203,12 +525,30 @@ impl UniSyncEngine {
             tracing::debug!(remote = %conn.remote_address(), local = ?conn.local_ip(), "Rejected nearby pairing from outside the LAN");
             return;
         }
+        let Some(_slot) = self
+            .nearby_pairing
+            .admit(PairingSource::address(conn.remote_address().ip()))
+        else {
+            return;
+        };
         let Ok(Ok((send, mut recv))) = timeout(EXCHANGE_TIMEOUT, conn.accept_bi()).await else {
             return;
         };
         let mut send = PeerSendStream::Quic(send);
-        if let Err(error) = self.answer_nearby(&conn, &mut send, &mut recv).await {
-            let _ = write(&mut send, NearbyPairingMessage::Rejected(error.to_string())).await;
+        let outcome = if QuicTransport::negotiated_alpn(&conn).as_deref()
+            == Some(NEARBY_PAIR_V1_ALPN)
+        {
+            Err(pairing_error(UPDATE_THIS_DEVICE))
+        } else {
+            self.answer_nearby(&conn, &mut send, &mut recv).await
+        };
+        if let Err(error) = outcome {
+            tracing::debug!(%error, "Nearby pairing did not complete");
+            let reason = match error {
+                EngineError::State(reason) => reason,
+                _ => "The other device could not complete pairing".to_string(),
+            };
+            let _ = write(&mut send, NearbyPairingMessage::Rejected(reason)).await;
             super::finish_and_drain(&mut send, Duration::from_secs(1)).await;
         }
     }
@@ -219,34 +559,51 @@ impl UniSyncEngine {
         send: &mut PeerSendStream,
         recv: &mut quinn::RecvStream,
     ) -> Result<(), EngineError> {
-        let NearbyPairingMessage::Request(remote) = read(recv, EXCHANGE_TIMEOUT).await? else {
+        let NearbyPairingMessage::Hello(hello) = read(recv, EXCHANGE_TIMEOUT).await? else {
             return Err(pairing_error("Invalid pairing request"));
         };
-        verify_device(conn, &remote, None)?;
-        self.nearby_pairing
-            .check_and_record_attempt(remote.profile.device_id)?;
+        let Some((_, peer_id)) = QuicTransport::peer_identity_from_connection(conn) else {
+            return Err(pairing_error("Invalid pairing request"));
+        };
+        let device_key = RateKey::Device(peer_id);
+        let address_key = RateKey::Address(source_network(conn.remote_address().ip()));
+        self.nearby_pairing.check_and_record_attempt(address_key)?;
+        self.nearby_pairing.check_and_record_attempt(device_key)?;
         let _gate =
             self.nearby_pairing.gate.try_lock().map_err(|_| {
                 pairing_error("The other device is already handling a pairing request")
             })?;
         let local = self.nearby_pairing_device()?;
-        let requester_owns_circle = circle_owner(&remote, &local)?;
-        write(send, NearbyPairingMessage::Waiting(local.clone())).await?;
-        let (approve, answer) = oneshot::channel();
-        let prompt = self.show_pairing_prompt(conn, &remote, Some(approve))?;
-        let approved = tokio::select! {
-            answer = timeout(APPROVAL_WINDOW, answer) =>
-                answer.map_err(|_| pairing_error("Pairing request expired"))?
-                    .map_err(|_| pairing_error("Pairing request was cancelled"))?,
-            _ = conn.closed() => return Err(pairing_error("The requesting device disconnected")),
-        };
-        drop(prompt);
-        if !approved {
-            return Err(pairing_error("Pairing request was denied"));
+        if hello.has_other_members && local.has_other_members {
+            return Err(both_have_circles());
         }
-        self.nearby_pairing
-            .clear_rate_limit(remote.profile.device_id);
-        write(send, NearbyPairingMessage::Approved).await?;
+        // The requester is bound to its nonce before it learns ours, so neither side, nor
+        // anything between them, can choose the resulting code.
+        let mut nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut nonce);
+        write(
+            send,
+            NearbyPairingMessage::Challenge(NearbyPairingChallenge {
+                device_name: local.profile.device_name.clone(),
+                platform: local.profile.platform,
+                nonce,
+            }),
+        )
+        .await?;
+        let NearbyPairingMessage::Reveal(their_nonce) = read(recv, EXCHANGE_TIMEOUT).await? else {
+            return Err(pairing_error("Invalid pairing request"));
+        };
+        if nonce_commitment(peer_id, &their_nonce) != hello.commitment {
+            return Err(pairing_error("Could not verify the pairing connection"));
+        }
+        let code = verification_code(conn, peer_id, self.device_id(), &their_nonce, &nonce)?;
+        let intro = (hello.device_name, hello.platform);
+        let remote = self
+            .confirm_on_both_devices(conn, send, recv, &local, intro, code, true)
+            .await?;
+        self.nearby_pairing.clear_rate_limit(device_key);
+        self.nearby_pairing.clear_rate_limit(address_key);
+        let requester_owns_circle = circle_owner(&remote, &local)?;
         // The connecting source port is not necessarily the trusted service's advertised port.
         // Let the initiator establish live sync; normal discovery can also resolve the peer.
         if requester_owns_circle {
@@ -285,22 +642,29 @@ impl UniSyncEngine {
                         if QuicTransport::peer_identity_from_connection(&conn)
                             .is_some_and(|(_, id)| id == expected)
                         {
-                            return Some((address, conn));
+                            return Ok((address, conn));
                         }
                         conn.close(1u32.into(), b"nearby pairing identity mismatch");
                     }
                     Ok(Err(error)) => {
-                        tracing::debug!(%address, %error, "Nearby pairing dial failed")
+                        tracing::debug!(%address, %error, "Nearby pairing dial failed");
+                        return Err(is_unsupported_protocol(&error));
                     }
                     Err(_) => tracing::debug!(%address, "Nearby pairing dial timed out"),
                 }
-                None
+                Err(false)
             });
         }
+        let mut outdated = false;
         while let Some(attempt) = attempts.join_next().await {
-            if let Ok(Some(connection)) = attempt {
-                return Ok(connection);
+            match attempt {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(unsupported)) => outdated |= unsupported,
+                Err(_) => {}
             }
+        }
+        if outdated {
+            return Err(pairing_error(UPDATE_OTHER_DEVICE));
         }
         self.verify_discovered_peer(expected);
         Err(pairing_error(
@@ -323,25 +687,15 @@ impl UniSyncEngine {
 
     fn show_pairing_prompt(
         &self,
-        conn: &quinn::Connection,
-        remote: &NearbyPairingDevice,
-        response: Option<oneshot::Sender<bool>>,
-    ) -> Result<VisiblePrompt<'_>, EngineError> {
-        let mut bytes = [0u8; 4];
-        conn.export_keying_material(&mut bytes, b"unisync-nearby-pairing-verification-v1", b"")
-            .map_err(|_| pairing_error("Could not verify the pairing connection"))?;
-        let details = NearbyPairingPrompt {
-            request_id: Uuid::new_v4(),
-            device_name: remote.profile.device_name.clone(),
-            platform: remote.profile.platform.display_name().to_string(),
-            verification_code: format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000),
-            expires_at_ms: now_unix_ms() + APPROVAL_WINDOW.as_millis() as u64,
-            incoming: response.is_some(),
-        };
-        *self.nearby_pairing.prompt.lock().expect("pairing prompt") =
-            Some(PendingPrompt { details, response });
+        details: NearbyPairingPrompt,
+        response: oneshot::Sender<bool>,
+    ) -> VisiblePrompt<'_> {
+        *self.nearby_pairing.prompt.lock().expect("pairing prompt") = Some(PendingPrompt {
+            details,
+            response: Some(response),
+        });
         let _ = self.events.send(EngineEvent::NearbyPairingChanged);
-        Ok(VisiblePrompt(self))
+        VisiblePrompt(self)
     }
 
     async fn send_nearby_circle(
@@ -425,7 +779,9 @@ impl UniSyncEngine {
         remote: &NearbyPairingDevice,
         address: Option<SocketAddr>,
     ) -> Result<(), EngineError> {
-        let NearbyPairingMessage::Circle(snapshot) = read(recv, EXCHANGE_TIMEOUT).await? else {
+        let NearbyPairingMessage::Circle(snapshot) =
+            read_within(recv, EXCHANGE_TIMEOUT, MAX_FRAME_SIZE).await?
+        else {
             return Err(pairing_error(
                 "The other device did not provide its Device Circle",
             ));
@@ -506,8 +862,16 @@ async fn read(
     recv: &mut quinn::RecvStream,
     wait: Duration,
 ) -> Result<NearbyPairingMessage, EngineError> {
+    read_within(recv, wait, MAX_UNPAIRED_FRAME_SIZE).await
+}
+
+async fn read_within(
+    recv: &mut quinn::RecvStream,
+    wait: Duration,
+    max_frame: usize,
+) -> Result<NearbyPairingMessage, EngineError> {
     let Some(WireMessage::NearbyPairing(message)) =
-        timeout(wait, read_wire_message(recv))
+        timeout(wait, read_wire_message_within(recv, max_frame))
             .await
             .map_err(|_| pairing_error("Pairing request timed out"))??
     else {
@@ -516,13 +880,60 @@ async fn read(
         ));
     };
     match *message {
-        NearbyPairingMessage::Rejected(reason) => Err(pairing_error(reason)),
+        NearbyPairingMessage::Rejected(reason) => {
+            Err(pairing_error(super::readable_peer_reason(&reason)))
+        }
         message => Ok(message),
     }
 }
 
 fn pairing_error(message: impl Into<String>) -> EngineError {
     EngineError::State(message.into())
+}
+
+fn both_have_circles() -> EngineError {
+    pairing_error("Both devices already belong to different shared Device Circles")
+}
+
+fn nonce_commitment(requester: DeviceId, nonce: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"unisync-nearby-pairing-commitment-v2");
+    hash.update(requester.0);
+    hash.update(nonce);
+    hash.finalize().into()
+}
+
+/// Six digits bound to this TLS connection, both device identities and both nonces.
+fn verification_code(
+    conn: &quinn::Connection,
+    requester: DeviceId,
+    approver: DeviceId,
+    requester_nonce: &[u8; 32],
+    approver_nonce: &[u8; 32],
+) -> Result<String, EngineError> {
+    let mut exported = [0u8; 32];
+    conn.export_keying_material(&mut exported, b"unisync-nearby-pairing-verification-v2", b"")
+        .map_err(|_| pairing_error("Could not verify the pairing connection"))?;
+    let mut hash = Sha256::new();
+    hash.update(b"unisync-nearby-pairing-code-v2");
+    hash.update(exported);
+    hash.update(requester.0);
+    hash.update(approver.0);
+    hash.update(requester_nonce);
+    hash.update(approver_nonce);
+    let digest = hash.finalize();
+    let value = u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"));
+    Ok(format!("{:06}", value % 1_000_000))
+}
+
+/// One home or office usually holds a whole IPv6 /64, so count it as one source.
+fn source_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) if !v6.is_loopback() => {
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u128::from(u64::MAX))))
+        }
+        other => other,
+    }
 }
 
 fn verify_device(
@@ -565,9 +976,7 @@ fn circle_owner(
         return Err(pairing_error("These devices already share a Device Circle"));
     }
     if requester.has_other_members && approver.has_other_members {
-        return Err(pairing_error(
-            "Both devices already belong to different shared Device Circles",
-        ));
+        return Err(both_have_circles());
     }
     Ok(requester.has_other_members)
 }
@@ -669,6 +1078,7 @@ mod tests {
         .unwrap()
     }
 
+    /// Approves on the requesting device, then answers on the receiving one.
     async fn decide(
         source: &Arc<UniSyncEngine>,
         target: &Arc<UniSyncEngine>,
@@ -684,6 +1094,11 @@ mod tests {
             assert!(target
                 .respond_to_nearby_pairing(Uuid::new_v4(), true)
                 .is_err());
+            assert!(!outgoing.approved && !incoming.approved);
+            source
+                .respond_to_nearby_pairing(outgoing.request_id, true)
+                .unwrap();
+            assert!(source.nearby_pairing_prompt().is_none_or(|p| p.approved));
             tokio::time::sleep(decision_delay).await;
             target
                 .respond_to_nearby_pairing(incoming.request_id, approve)
@@ -945,14 +1360,14 @@ mod tests {
         // 1. Per-peer rate limit allows 3 attempts per 60s window and blocks the 4th.
         let spammer = DeviceId::from_ed25519_pub(&[0x99u8; 32]);
         for _ in 0..PEER_MAX_ATTEMPTS_PER_WINDOW {
-            host.nearby_pairing.check_and_record_attempt(spammer).unwrap();
+            host.nearby_pairing.check_and_record_attempt(RateKey::Device(spammer)).unwrap();
         }
         assert!(
-            host.nearby_pairing.check_and_record_attempt(spammer).is_err(),
+            host.nearby_pairing.check_and_record_attempt(RateKey::Device(spammer)).is_err(),
             "4th rapid attempt from same peer must hit cooldown"
         );
-        host.nearby_pairing.clear_rate_limit(spammer);
-        host.nearby_pairing.check_and_record_attempt(spammer).unwrap();
+        host.nearby_pairing.clear_rate_limit(RateKey::Device(spammer));
+        host.nearby_pairing.check_and_record_attempt(RateKey::Device(spammer)).unwrap();
 
         // 2. If host already admitted guest (e.g. response lost before guest saved snapshot)
         //    and guest is NOT currently online, retrying nearby pairing re-delivers the circle
@@ -981,5 +1396,148 @@ mod tests {
 
         guest.shutdown();
         host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn nearby_pairing_needs_approval_on_the_requesting_device_too() {
+        let dirs = tempfile::tempdir().unwrap();
+        let source = start(&dirs.path().join("a"), "Laptop", PlatformKind::Windows).await;
+        let target = start(&dirs.path().join("b"), "Phone", PlatformKind::Android).await;
+        let before = (source.circle_snapshot(), target.circle_snapshot());
+
+        // The other device approves at once. Without an answer here, nothing may change.
+        observe(&source, &target);
+        let request = {
+            let source = source.clone();
+            let id = target.device_id();
+            tokio::spawn(async move { source.request_nearby_pairing(id).await })
+        };
+        let (outgoing, incoming) = tokio::join!(prompt(&source), prompt(&target));
+        assert_eq!(outgoing.device_name, "Phone");
+        assert_eq!(incoming.device_name, "Laptop");
+        target
+            .respond_to_nearby_pairing(incoming.request_id, true)
+            .unwrap();
+        sleep(Duration::from_millis(600)).await;
+        assert!(!request.is_finished());
+        assert_eq!((source.circle_snapshot(), target.circle_snapshot()), before);
+
+        // Declining on the requesting device ends it on both.
+        source
+            .respond_to_nearby_pairing(outgoing.request_id, false)
+            .unwrap();
+        assert!(request.await.unwrap().is_err());
+        timeout(Duration::from_secs(5), async {
+            while target.nearby_pairing_prompt().is_some() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((source.circle_snapshot(), target.circle_snapshot()), before);
+        source.shutdown();
+        target.shutdown();
+    }
+
+    #[tokio::test]
+    async fn nearby_request_is_refused_unless_the_nonce_matches_its_commitment() {
+        let dirs = tempfile::tempdir().unwrap();
+        let source = start(&dirs.path().join("a"), "Laptop", PlatformKind::Windows).await;
+        let target = start(&dirs.path().join("b"), "Phone", PlatformKind::Android).await;
+        let conn = source
+            .quic
+            .connect_for_nearby_pairing(target.local_quic_addr())
+            .await
+            .unwrap();
+        let (mut send, mut recv) = open_stream(&conn).await.unwrap();
+        write(
+            &mut send,
+            NearbyPairingMessage::Hello(NearbyPairingHello {
+                device_name: "Laptop".into(),
+                platform: PlatformKind::Windows,
+                has_other_members: false,
+                commitment: nonce_commitment(source.device_id(), &[1; 32]),
+            }),
+        )
+        .await
+        .unwrap();
+        // The reply names the device but carries no keys, addresses or Circle ID.
+        let NearbyPairingMessage::Challenge(challenge) =
+            read(&mut recv, EXCHANGE_TIMEOUT).await.unwrap()
+        else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(challenge.device_name, "Phone");
+        write(&mut send, NearbyPairingMessage::Reveal([2; 32]))
+            .await
+            .unwrap();
+        assert!(read(&mut recv, EXCHANGE_TIMEOUT).await.is_err());
+        assert!(target.nearby_pairing_prompt().is_none());
+        source.shutdown();
+        target.shutdown();
+    }
+
+    #[tokio::test]
+    async fn older_nearby_requests_are_told_to_update() {
+        let dirs = tempfile::tempdir().unwrap();
+        let old = start(&dirs.path().join("a"), "Old", PlatformKind::Windows).await;
+        let new = start(&dirs.path().join("b"), "New", PlatformKind::Android).await;
+        let conn = old
+            .quic
+            .connect_with_alpn(new.local_quic_addr(), NEARBY_PAIR_V1_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = open_stream(&conn).await.unwrap();
+        let request = NearbyPairingMessage::Request(old.nearby_pairing_device().unwrap());
+        write(&mut send, request).await.unwrap();
+        let error = read(&mut recv, EXCHANGE_TIMEOUT).await.unwrap_err();
+        assert!(error.to_string().contains("Update UniSync"), "{error}");
+        assert!(new.nearby_pairing_prompt().is_none());
+
+        // The reverse case: the other device does not offer this version at all.
+        let error = old
+            .quic
+            .connect_with_alpn(new.local_quic_addr(), b"/unisync/pair/nearby/99")
+            .await
+            .unwrap_err();
+        assert!(is_unsupported_protocol(&error), "{error}");
+        old.shutdown();
+        new.shutdown();
+    }
+
+    #[test]
+    fn pairing_connections_are_limited_in_total_and_per_source() {
+        let pairing = NearbyPairing::default();
+        let v6 = |tail| PairingSource::address(format!("2001:db8:1:2::{tail}").parse().unwrap());
+        let mut held: Vec<_> = (1..=MAX_PAIRING_CONNECTIONS_PER_SOURCE)
+            .map(|tail| pairing.admit(v6(tail)).unwrap())
+            .collect();
+        assert!(pairing.admit(v6(99)).is_none(), "one /64 is one source");
+        for host in 0.. {
+            let source = PairingSource::address(IpAddr::from([10, 0, 0, host]));
+            match pairing.admit(source) {
+                Some(slot) => held.push(slot),
+                None => break,
+            }
+        }
+        assert_eq!(held.len(), MAX_PAIRING_CONNECTIONS);
+        held.clear();
+        assert!(pairing.admit(v6(1)).is_some());
+    }
+
+    #[test]
+    fn many_device_identities_do_not_block_a_new_nearby_device() {
+        let pairing = NearbyPairing::default();
+        for n in 0..=MAX_TRACKED_RATE_PEERS as u8 {
+            let device = DeviceId::from_ed25519_pub(&[n; 32]);
+            pairing
+                .check_and_record_attempt(RateKey::Device(device))
+                .unwrap();
+        }
+        let address = RateKey::Address("192.168.1.9".parse().unwrap());
+        for _ in 0..ADDRESS_MAX_ATTEMPTS_PER_WINDOW {
+            pairing.check_and_record_attempt(address).unwrap();
+        }
+        assert!(pairing.check_and_record_attempt(address).is_err());
     }
 }

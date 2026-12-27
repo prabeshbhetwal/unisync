@@ -4333,7 +4333,7 @@ fn start_pairing_acceptor(
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, ttl_secs)
+        .offer_pairing(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -4374,6 +4374,7 @@ async fn pair_with_pin(
     state: State<'_, Arc<AppState>>,
     addr: String,
     pin: String,
+    replace_circle: Option<bool>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4389,20 +4390,41 @@ async fn pair_with_pin(
         .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
-        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .join_with_pin(
+            trimmed,
+            pin.trim(),
+            fallback_iroh.as_deref(),
+            replace_circle.unwrap_or_default(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
 #[tauri::command]
-async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Result<String, String> {
+async fn pair_with_qr_uri(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+    replace_circle: Option<bool>,
+) -> Result<String, String> {
     let peer = state
         .engine
-        .pair_with_qr_uri(&uri)
+        .join_with_qr_uri(uri.trim(), replace_circle.unwrap_or_default())
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
+}
+
+/// Names the device in a pairing link, for the confirmation shown before joining.
+#[tauri::command]
+fn pairing_link_details(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+) -> Result<unisync_core::PairingLinkDetails, String> {
+    state
+        .engine
+        .pairing_link_details(uri.trim())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -7789,6 +7811,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
+            pairing_link_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,

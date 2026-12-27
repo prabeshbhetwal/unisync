@@ -17,8 +17,8 @@ pub(crate) use recovery::checked_destination;
 use crate::clock::now_unix_ms;
 use crate::storage::{transfers::TransferJournal, StorageError};
 #[cfg(feature = "iroh-transport")]
-use crate::iroh_transport::{read_iroh_message, write_iroh_message};
-use crate::network::{read_wire_message, write_wire_message, NetworkError};
+use crate::iroh_transport::{read_iroh_message_within, write_iroh_message};
+use crate::network::{read_wire_message_within, write_wire_message, NetworkError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -188,12 +188,31 @@ impl PeerRecvStream {
         .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
     }
 
+    /// Reads a frame without the idle limit, for a reply that waits on a person. The caller
+    /// sets its own deadline.
+    pub(crate) async fn read_reply(&mut self) -> Result<Option<WireMessage>, NetworkError> {
+        let max = unisync_protocol::MAX_FRAME_SIZE;
+        match self {
+            Self::Quic(r) => read_wire_message_within(r, max).await,
+            #[cfg(feature = "iroh-transport")]
+            Self::Iroh(r) => read_iroh_message_within(r, max).await,
+        }
+    }
+
     pub async fn read_wire(&mut self) -> Result<Option<WireMessage>, NetworkError> {
+        self.read_wire_within(unisync_protocol::MAX_FRAME_SIZE).await
+    }
+
+    /// [`Self::read_wire`] with a lower frame limit, for peers that are not trusted yet.
+    pub(crate) async fn read_wire_within(
+        &mut self,
+        max: usize,
+    ) -> Result<Option<WireMessage>, NetworkError> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             match self {
-                Self::Quic(r) => read_wire_message(r).await,
+                Self::Quic(r) => read_wire_message_within(r, max).await,
                 #[cfg(feature = "iroh-transport")]
-                Self::Iroh(r) => read_iroh_message(r).await,
+                Self::Iroh(r) => read_iroh_message_within(r, max).await,
             }
         })
         .await

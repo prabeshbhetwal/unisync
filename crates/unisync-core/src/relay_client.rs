@@ -11,6 +11,7 @@ use crate::crypto::{
 };
 use serde::Deserialize;
 use std::fmt;
+use std::net::IpAddr;
 use thiserror::Error;
 use unisync_protocol::{CircleId, RelayEnvelope, WireMessage};
 
@@ -26,12 +27,48 @@ pub enum RelayError {
     Status(u16),
     #[error("relay URL not configured")]
     NotConfigured,
+    #[error("this relay address sends its token unencrypted over the internet; use an https:// address")]
+    InsecureUrl,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct MailboxEntry {
     pub sequence: u64,
     pub envelope: RelayEnvelope,
+}
+
+/// Plain HTTP is accepted only for this computer, a private network or a VPN address, where no
+/// public network carries the token.
+fn is_acceptable_relay_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        // Requests to it fail with their own error.
+        return true;
+    };
+    if url.scheme() != "http" {
+        return true;
+    }
+    let host = url.host_str().unwrap_or_default();
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                let [a, b, ..] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (a == 100 && (64..128).contains(&b))
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        },
+        Err(_) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            !host.contains('.')
+                || [".localhost", ".local", ".lan", ".home.arpa", ".internal", ".ts.net"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -67,6 +104,14 @@ impl RelayClient {
         }
     }
 
+    fn check_url(&self) -> Result<(), RelayError> {
+        if is_acceptable_relay_url(&self.base_url) {
+            Ok(())
+        } else {
+            Err(RelayError::InsecureUrl)
+        }
+    }
+
     /// Encrypts `msg` into a zero-knowledge `RelayEnvelope` and POSTs it to `/v1/envelopes`.
     pub async fn upload_message(
         &self,
@@ -90,6 +135,7 @@ impl RelayClient {
 
     pub(crate) async fn upload_envelope(&self, envelope: &RelayEnvelope) -> Result<(), RelayError> {
         let url = format!("{}/v1/envelopes", self.base_url);
+        self.check_url()?;
         let mut req = self.http.post(&url).json(envelope);
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
@@ -115,6 +161,7 @@ impl RelayClient {
             "{}/v1/mailboxes/{tag}?after_seq={after_seq}&limit=8",
             self.base_url
         );
+        self.check_url()?;
         let mut req = self.http.get(url);
         if let Some(token) = &self.bearer_token {
             req = req.bearer_auth(token);
@@ -163,6 +210,7 @@ impl RelayClient {
             "{}/v1/envelopes/{tag_hex}?since_ms={since_ms}",
             self.base_url
         );
+        self.check_url()?;
         let mut req = self.http.get(&url);
         if let Some(tok) = &self.bearer_token {
             req = req.bearer_auth(tok);
@@ -187,5 +235,37 @@ impl RelayClient {
             }
         }
         Ok(decoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_is_limited_to_private_addresses() {
+        for url in [
+            "https://relay.example.com",
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "http://192.168.1.20:8787",
+            "http://100.101.102.103:8787",
+            "http://[fd7a:115c:a1e0::1]:8787",
+            "http://nas:8787",
+            "http://nas.local:8787",
+            "http://nas.tail1234.ts.net:8787",
+        ] {
+            assert!(is_acceptable_relay_url(url), "{url}");
+        }
+        for url in [
+            "http://relay.example.com",
+            "http://203.0.113.5:8787",
+            "http://100.128.0.1:8787",
+            "http://[2001:db8::1]:8787",
+            "HTTP://relay.example.com",
+        ] {
+            assert!(!is_acceptable_relay_url(url), "{url}");
+        }
     }
 }

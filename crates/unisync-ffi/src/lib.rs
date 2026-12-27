@@ -1727,7 +1727,7 @@ pub mod core_bridge {
         } else {
             (PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS)
         };
-        match engine.start_pairing_acceptor(mode, ttl) {
+        match engine.offer_pairing(mode, ttl) {
             Ok(o) => {
                 let profile = engine.local_profile();
                 let listen_addr = profile
@@ -1773,7 +1773,7 @@ pub mod core_bridge {
         let Some(address) = address else {
             return err_str("No pairing address is available. Check your network connection.");
         };
-        match engine.start_pairing_acceptor(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS) {
+        match engine.offer_pairing(PairingMode::Pin6, DEFAULT_PIN_PAIRING_TTL_SECS) {
             Ok(offer) => ok_str(serde_json::json!({
                 "pin": offer.pin6,
                 "address": address,
@@ -1784,13 +1784,20 @@ pub mod core_bridge {
     }
 
     pub fn pair_with_pin_auto(target: String, pin: String) -> String {
+        join_with_pin(target, pin, false)
+    }
+
+    /// `replace_circle` is the user's agreement to leave a Circle that has other devices.
+    pub fn join_with_pin(target: String, pin: String, replace_circle: bool) -> String {
         let target = target.trim();
         if target.is_empty() || pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return err_str("Enter the invitation address and six-digit PIN.");
         }
         let target = target.to_owned();
         match on_runtime(move |engine| async move {
-            engine.pair_with_pin_auto(&target, &pin, None).await
+            engine
+                .join_with_pin(&target, &pin, None, replace_circle)
+                .await
         }) {
             Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
@@ -1849,8 +1856,24 @@ pub mod core_bridge {
         }
     }
 
+    /// Names the device in a pairing link and says whether joining leaves the current Circle.
+    pub fn pairing_link_details(uri: String) -> String {
+        match with_engine(|engine| engine.pairing_link_details(uri.trim())) {
+            Ok(Ok(details)) => ok_str(details),
+            Ok(Err(error)) => err_str(error.to_string()),
+            Err(error) => err_str(error),
+        }
+    }
+
     pub fn pair_with_qr(uri: String) -> String {
-        match on_runtime(move |eng| async move { eng.pair_with_qr_uri(&uri).await }) {
+        join_with_qr(uri, false)
+    }
+
+    /// `replace_circle` is the user's agreement to leave a Circle that has other devices.
+    pub fn join_with_qr(uri: String, replace_circle: bool) -> String {
+        match on_runtime(move |eng| async move {
+            eng.join_with_qr_uri(uri.trim(), replace_circle).await
+        }) {
             Ok(Ok(peer)) => ok_str(serde_json::json!({
                 "peer_name": peer.device_name,
                 "peer_id": peer.device_id.to_hex(),
@@ -2788,6 +2811,53 @@ pub unsafe extern "C" fn unisync_ffi_pair_with_qr(uri: *const c_char) -> *mut c_
     }))
 }
 
+/// Describes a pairing link before joining: `device_name` (null if it cannot be shown),
+/// `expired`, `leaves_circle` and `other_circle_members`. Contacts no device.
+///
+/// # Safety
+/// `uri` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_pairing_link_details(uri: *const c_char) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(uri, "uri") {
+        Ok(u) => core_bridge::pairing_link_details(u),
+        Err(e) => err_str(e),
+    }))
+}
+
+/// Joins with an address/NodeId and PIN. `replace_circle` must be the user's own decision to
+/// leave a Circle that has other devices; without it such a join fails.
+///
+/// # Safety
+/// `address` and `pin` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_join_with_pin(
+    address: *const c_char,
+    pin: *const c_char,
+    replace_circle: bool,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| {
+        match (required_c_str(address, "address"), required_c_str(pin, "pin")) {
+            (Ok(address), Ok(pin)) => core_bridge::join_with_pin(address, pin, replace_circle),
+            (Err(e), _) | (_, Err(e)) => err_str(e),
+        }
+    }))
+}
+
+/// Joins with a `unisync://pair/v1/...` link. See [`unisync_ffi_join_with_pin`].
+///
+/// # Safety
+/// `uri` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn unisync_ffi_join_with_qr(
+    uri: *const c_char,
+    replace_circle: bool,
+) -> *mut c_char {
+    into_c_string(ffi_guard(|| match required_c_str(uri, "uri") {
+        Ok(u) => core_bridge::join_with_qr(u, replace_circle),
+        Err(e) => err_str(e),
+    }))
+}
+
 /// Initiates a nearby LAN pairing request with `device_id`.
 ///
 /// # Safety
@@ -2802,7 +2872,7 @@ pub unsafe extern "C" fn unisync_ffi_request_nearby_pairing(
     }))
 }
 
-/// Approves or declines a pending nearby pairing prompt.
+/// Approves or declines the pending pairing prompt, on either device and for every pairing route.
 ///
 /// # Safety
 /// `request_id` must be a valid NUL-terminated UTF-8 UUID string.
@@ -3745,6 +3815,49 @@ mod android_jni {
         let resp = ffi_guard(|| {
             let u = get_str(&mut env, uri);
             core_bridge::pair_with_qr(u)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativePairingLinkDetails(
+        mut env: JNIEnv,
+        _class: JClass,
+        uri: JString,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let u = get_str(&mut env, uri);
+            core_bridge::pairing_link_details(u)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeJoinWithPin(
+        mut env: JNIEnv,
+        _class: JClass,
+        target: JString,
+        pin: JString,
+        replace_circle: jboolean,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let t = get_str(&mut env, target);
+            let p = get_str(&mut env, pin);
+            core_bridge::join_with_pin(t, p, replace_circle != 0)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeJoinWithQr(
+        mut env: JNIEnv,
+        _class: JClass,
+        uri: JString,
+        replace_circle: jboolean,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let u = get_str(&mut env, uri);
+            core_bridge::join_with_qr(u, replace_circle != 0)
         });
         ret_str(&mut env, resp)
     }
