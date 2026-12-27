@@ -240,3 +240,30 @@ test("the automatic queue switch is off with a reason, and other shortcut change
   await api.setHotkeyPrefs({ main_window: "Alt+U", experimental_auto_pop: true } as HotkeyPrefsDto);
   expect(calls.find(c => c.command === "set_hotkey_prefs")!.args.prefs).toEqual({ main_window: "Alt+U", experimental_auto_pop: false });
 });
+
+test("saving copies from unknown apps is offered only where Wayland hides the app", async () => {
+  const label = "Save copies when the app is unknown";
+  const show = (extra: Record<string, unknown>) => mount({
+    initialTab: "clipboard",
+    status: { platform: "linux", peers: [], excluded_apps: ["1Password"], circle_id: "", ...extra } as unknown as SettingsModalProps["status"],
+  });
+  const toggle = () => [...document.querySelectorAll("label")].find(l => l.textContent?.includes(label))?.querySelector<HTMLInputElement>('input[role="switch"]');
+
+  // Windows, macOS and X11 report the setting but are never limited.
+  await show({ wayland_exclusion_limited: false, wayland_capture_unknown_source: false });
+  expect(document.body.textContent).toContain("Ignored apps (1)");
+  expect(toggle()).toBeUndefined();
+  // An older program has no such setting.
+  await show({ wayland_exclusion_limited: true });
+  expect(toggle()).toBeUndefined();
+
+  await show({ wayland_exclusion_limited: true, wayland_capture_unknown_source: false });
+  expect(toggle()!.checked).toBe(false);
+  expect(document.body.textContent).toContain("nothing you copy on this computer is saved");
+  await act(async () => toggle()!.click());
+  expect(calls.find(c => c.command === "set_wayland_capture_unknown_source")?.args).toEqual({ enabled: true });
+
+  await show({ wayland_exclusion_limited: true, wayland_capture_unknown_source: true });
+  expect(toggle()!.checked).toBe(true);
+  expect(document.body.textContent).toContain("Copies from these apps are saved too.");
+});

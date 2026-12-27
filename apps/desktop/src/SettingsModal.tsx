@@ -1971,8 +1971,26 @@ export function SettingsModal({
                   <strong style={{ fontSize: 12 }}>Ignored apps ({status.excluded_apps.length})</strong>
                   {status.wayland_exclusion_limited && (
                     <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
-                      On Wayland, UniSync can&apos;t always tell which app you copied from, so some ignored apps may still be saved.
+                      Wayland doesn&apos;t say which app you copied from, so UniSync can&apos;t apply this list.{" "}
+                      {status.wayland_capture_unknown_source
+                        ? "Copies from these apps are saved too."
+                        : "While any app is on it, nothing you copy on this computer is saved."}
                     </small>
+                  )}
+                  {status.wayland_exclusion_limited && status.wayland_capture_unknown_source !== undefined && (
+                    <label className="setting-row">
+                      <span className="setting-label">
+                        <span>Save copies when the app is unknown</span>
+                        <small>Ignored apps can&apos;t be left out while this is on. Copies that an app marks as private are still skipped.</small>
+                      </span>
+                      <input
+                        className="switch"
+                        type="checkbox"
+                        role="switch"
+                        checked={status.wayland_capture_unknown_source}
+                        onChange={e => void run(() => api.setWaylandCaptureUnknownSource(e.target.checked))}
+                      />
+                    </label>
                   )}
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                     {status.excluded_apps.map(app => (

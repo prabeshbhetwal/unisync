@@ -798,7 +798,10 @@ export interface StatusDto extends Appearance {
   relay_url: string | null;
   relay_token_configured?: boolean;
   hotkey_registered?: boolean;
+  /** True only on Linux with Wayland, and only while at least one app is ignored. */
   wayland_exclusion_limited?: boolean;
+  /** Saves copies whose app Wayland does not name. Missing when the program has no such setting. */
+  wayland_capture_unknown_source?: boolean;
   excluded_apps: string[];
   all_tags: string[];
   peers: PeerDto[];

@@ -1042,6 +1042,9 @@ export const api = {
   setRetentionPolicy: (mediaTtlDays: number, maxStorageMb: number) =>
     invoke<void>("set_retention_policy", { mediaTtlDays, maxStorageMb }),
 
+  setWaylandCaptureUnknownSource: (enabled: boolean) =>
+    invoke<void>("set_wayland_capture_unknown_source", { enabled }),
+
   setExcludedApps: (apps: string[]) =>
     invoke<void>("set_excluded_apps", { apps }),
 
