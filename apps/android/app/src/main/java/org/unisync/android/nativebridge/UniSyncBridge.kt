@@ -51,6 +51,16 @@ data class PasteItem(
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
     val isOtp: Boolean get() = otpInfo != null
+
+    /** When the code stops being offered. Only a received code is also deleted then. */
+    val codeExpiresAtMs: Long? get() = expiresAtMs ?: otpInfo?.badgeExpiresAtMs
+
+    fun codeExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        codeExpiresAtMs?.let { it <= nowMs } == true
+
+    /** Burning deletes a received code. Text the user copied is kept, so it can't be burned. */
+    val codeCanBeBurned: Boolean get() = isOtp && expiresAtMs != null
+
     fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
         expiresAtMs != null && expiresAtMs <= nowMs
 }
@@ -378,15 +388,9 @@ object UniSyncBridge {
 
     fun start(dataDir: String, deviceName: String, port: Int = 14129): JSONObject {
         ensureLoaded()
-        val vault = runCatching { registerKeystoreVault(dataDir) }.getOrElse {
-            JSONObject().put("ok", false).put("error", it.message ?: "Keystore vault unavailable")
-        }
-        if (!vault.optBoolean("ok")) {
-            val reason = vault.optString("error")
-            return JSONObject()
-                .put("ok", false)
-                .put("error", "Secure key storage is unavailable, so UniSync did not start. $reason")
-        }
+        val vault = runCatching { registerKeystoreVault(dataDir) }
+            .getOrElse { JSONObject().put("error", it.message ?: "Keystore vault unavailable") }
+        secureStorageFailure(vault)?.let { return it }
         val cb = object : NativeCallback {
             override fun onRemotePasteReceived(itemJson: String) {
                 dispatchRemotePasteJson(itemJson)
@@ -403,6 +407,14 @@ object UniSyncBridge {
         }
         return result
     }
+
+    /** Without the Keystore the engine would keep its identity key unencrypted, so don't start it. */
+    internal fun secureStorageFailure(registration: JSONObject): JSONObject? =
+        if (registration.optBoolean("ok")) null
+        else JSONObject()
+            .put("ok", false)
+            .put("error", registration.optString("error", "Keystore vault unavailable"))
+            .put("user_message", "Secure storage isn't available on this phone")
 
     fun stop() {
         synchronized(statusRefreshLock) {

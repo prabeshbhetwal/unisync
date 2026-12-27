@@ -37,7 +37,9 @@ internal data class CapturePayload(
     val timestamp: Long = 0,
     val sensitive: Boolean = false,
     val fromShare: Boolean = false,
-    val contentHash: String = ""
+    val contentHash: String = "",
+    /** Text that came with [attachments]. */
+    val caption: String = ""
 )
 
 internal enum class CaptureResult(val message: String) {
@@ -47,6 +49,7 @@ internal enum class CaptureResult(val message: String) {
     SKIPPED("UniSync copies and clips marked sensitive are skipped"),
     PAUSED("Automatic clipboard capture paused"),
     UNREADABLE("Couldn't read the attachment. Share the original through Share → UniSync."),
+    NO_SPACE("Not enough space on this phone to add this"),
     UNAVAILABLE("UniSync is unavailable. Open the app and try again."),
     FAILED("Couldn't add this clip to UniSync")
 }
@@ -194,7 +197,8 @@ internal fun capturePayload(
         text = finalText,
         advertisedTypes = types.distinct(),
         timestamp = timestamp,
-        contentHash = computePayloadHash(attachments, finalText)
+        contentHash = computePayloadHash(attachments, finalText),
+        caption = if (attachments.isEmpty()) "" else texts.firstOrNull { it.text.isNotBlank() }?.text.orEmpty().trim()
     )
 }
 
@@ -280,6 +284,8 @@ internal object ClipboardCapture {
         return runCatching {
             val manager = clipboardManager(context)
             val description = manager.primaryClipDescription ?: return null to CaptureResult.EMPTY
+            // A skipped password still counts as this phone's newest copy.
+            if (description.extras?.getBoolean(OWN_CLIP_EXTRA) != true) LastLocalCopy.note(description.timestamp)
             if (description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
             if (alreadyCapturedByTimestamp(context, description.timestamp)) {
                 return null to CaptureResult.ALREADY_CAPTURED
@@ -386,6 +392,7 @@ internal object ClipboardCapture {
         canCapture: () -> Boolean,
         onImageHash: (String) -> Unit
     ): CaptureOutcome {
+        if (notEnoughSpace(context, payload.attachments) != null) return CaptureOutcome(CaptureResult.NO_SPACE)
         // The engine keeps files above its cache threshold as local references. Stage them in filesDir.
         val root = File(context.filesDir, "clipboard-imports").apply { mkdirs() }
         val stage = Files.createTempDirectory(root.toPath(), "capture-").toFile()

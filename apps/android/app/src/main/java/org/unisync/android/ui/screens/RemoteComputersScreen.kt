@@ -32,14 +32,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.theme.UniSyncTheme
 
@@ -226,6 +227,7 @@ private fun RemoteComputerDetail(
 
         Text(
             snap?.hostName?.ifBlank { null } ?: host.hostName.ifBlank { "Computer" },
+            Modifier.asHeading(),
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
             color = c.text.primary
@@ -240,67 +242,39 @@ private fun RemoteComputerDetail(
             }
         }
 
-        SettingsGroup("Remote controls", UniSyncIcons.Settings) {
+        // Without an answer from the computer nothing is known, so no switches are shown.
+        if (snap != null) SettingsGroup("Remote controls", UniSyncIcons.Settings) {
             // Startup — editable only with the `startup` scope.
-            val startup = snap?.startupEnabled
-            SettingRow(
+            RemoteSwitchRow(
                 title = "Launch at startup",
-                subtitle = when {
-                    snap == null -> "Unavailable"
-                    !snap.grantedScopes.contains(RemoteScope.STARTUP) -> "Not granted by this computer"
-                    startup == null -> "Unavailable"
-                    else -> null
-                },
-                trailing = {
-                    UniSyncSwitch(
-                        checked = startup == true,
-                        enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.STARTUP) && startup != null && !busy,
-                        onCheckedChange = { value ->
-                            request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_startup", value))
-                        }
-                    )
+                granted = RemoteScope.STARTUP in snap.grantedScopes,
+                value = snap.startupEnabled,
+                enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.STARTUP) && !busy,
+                onCheckedChange = { value ->
+                    request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_startup", value))
                 }
             )
             SettingsDivider()
             // Work Safe — editable only with the `work_safe` scope.
-            val workSafe = snap?.workSafe
-            SettingRow(
+            RemoteSwitchRow(
                 title = "Work Safe",
-                subtitle = when {
-                    snap == null -> "Unavailable"
-                    !snap.grantedScopes.contains(RemoteScope.WORK_SAFE) -> "Not granted by this computer"
-                    workSafe == null -> "Unavailable"
-                    else -> if (workSafe) "Personal clips stay off this computer" else "All spaces sync"
-                },
-                trailing = {
-                    UniSyncSwitch(
-                        checked = workSafe == true,
-                        enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.WORK_SAFE) && workSafe != null && !busy,
-                        onCheckedChange = { value ->
-                            request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_work_safe", value))
-                        }
-                    )
+                granted = RemoteScope.WORK_SAFE in snap.grantedScopes,
+                value = snap.workSafe,
+                detail = if (snap.workSafe == true) "Personal clips stay off this computer" else "All spaces sync",
+                enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.WORK_SAFE) && !busy,
+                onCheckedChange = { value ->
+                    request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_work_safe", value))
                 }
             )
             SettingsDivider()
             // Automatic clipboard sync — editable only with the `sync_policy` scope.
-            val autoSync = snap?.autoSync
-            SettingRow(
+            RemoteSwitchRow(
                 title = "Automatic clipboard sync",
-                subtitle = when {
-                    snap == null -> "Unavailable"
-                    !snap.grantedScopes.contains(RemoteScope.SYNC_POLICY) -> "Not granted by this computer"
-                    autoSync == null -> "Unavailable"
-                    else -> null
-                },
-                trailing = {
-                    UniSyncSwitch(
-                        checked = autoSync == true,
-                        enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.SYNC_POLICY) && autoSync != null && !busy,
-                        onCheckedChange = { value ->
-                            request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_auto_sync", value))
-                        }
-                    )
+                granted = RemoteScope.SYNC_POLICY in snap.grantedScopes,
+                value = snap.autoSync,
+                enabled = RemoteComputersLogic.canEdit(snap, RemoteScope.SYNC_POLICY) && !busy,
+                onCheckedChange = { value ->
+                    request(RemoteComputersLogic.buildBooleanChange(host.deviceId, "set_auto_sync", value))
                 }
             )
         }
@@ -374,6 +348,23 @@ private fun RemoteComputerDetail(
                 )
             }
         }
+    }
+}
+
+/** A computer's setting. A switch is only shown for a value the computer has reported. */
+@Composable
+private fun RemoteSwitchRow(
+    title: String,
+    granted: Boolean,
+    value: Boolean?,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    detail: String? = null
+) {
+    if (value == null || !granted) {
+        SettingRow(title = title, subtitle = if (granted) "Unavailable" else "Not granted by this computer")
+    } else {
+        SwitchRow(title = title, checked = value, onCheckedChange = onCheckedChange, subtitle = detail, enabled = enabled)
     }
 }
 

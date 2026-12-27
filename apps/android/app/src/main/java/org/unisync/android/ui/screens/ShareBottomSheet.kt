@@ -1,15 +1,12 @@
 package org.unisync.android.ui.screens
 
 import android.content.Context
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -18,7 +15,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -37,7 +33,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,17 +42,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.SendStageManager
-import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.StagedSendResult
+import org.unisync.android.clipboard.offerToRecipients
+import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.announced
+import org.unisync.android.ui.components.asHeading
+import org.unisync.android.ui.state.PendingShare
+import org.unisync.android.ui.state.stage
+import org.unisync.android.ui.state.storedForCircle
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
-import org.unisync.android.ui.components.UniSyncIcons
-import org.unisync.android.ui.components.PillStyle
-import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.theme.LocalUniSyncColors
 
 private val DefaultShareTransport = WorkspaceTransport { operation, args ->
@@ -77,6 +77,13 @@ internal class ShareSheetRepository(
         val clips = loadSharedItems(itemIds)
         val screen = dispatch.screenItems(itemIds, DispatchTargetSpace.WORK)
         return ShareSheetLogic.review(itemIds, clips, screen, dispatch.listTeams())
+    }
+
+    /** Who a share can go to, before there is a stored clip to review. */
+    suspend fun rosters(): ShareRosters {
+        val selfUserId = dispatch.loadClips(limit = 1).localUserId
+        check(selfUserId.isNotBlank()) { "Could not verify your team identity." }
+        return ShareRosters(dispatch.listTeams(), selfUserId)
     }
 
     /** Loads the shared items (review versions + local user id for self-exclusion). */
@@ -107,25 +114,14 @@ internal class ShareSheetRepository(
         targets: List<PeerInfo>,
         note: String
     ): String = withContext(Dispatchers.IO) {
-        require(ShareSheetLogic.messageFits(note)) { "Note exceeds 4096 UTF-8 bytes" }
+        require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
         val item = batch.records.singleOrNull()?.item
         if (item?.isAttachment == true) {
-            // Capture may already have deleted the provider copy. Resolve both entry points
-            // from the scoped record, then keep transfer-owned copies until Rust finishes.
+            // Resolve the scoped record, then keep transfer-owned copies until Rust finishes.
             val files = ClipboardFiles.get(context, item)
-            val paired = checkNotNull(UniSyncBridge.getStatus()?.peers) { "Could not check paired devices" }
-            val stage = SendStageManager.stageUris(context, files.map { it.uri(context) })
-            if (stage.failedCount != 0 || stage.stagedPaths.isEmpty() || !UniSyncBridge.visibleInWorkspace(item.id)) {
-                SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
-                error("Could not prepare every attachment. Nothing was sent.")
+            return@withContext offerFiles(context, targets, note, { UniSyncBridge.visibleInWorkspace(item.id) }) {
+                SendStageManager.stageUris(context, files.map { it.uri(context) })
             }
-            val offers = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
-            SendStageManager.refreshTransfers(context)
-            check(offers.started > 0 || offers.unconfirmed > 0) { "Could not start the transfer" }
-            return@withContext buildList {
-                if (offers.started > 0) add("Started sending to ${offers.started} of ${targets.size} devices")
-                if (offers.unconfirmed > 0) add("Check recent transfers before retrying")
-            }.joinToString(". ")
         }
 
         // workspace.sync carries no note. Only a fresh capture can save an explicit local note.
@@ -150,6 +146,40 @@ internal class ShareSheetRepository(
         if (batch.itemIds.size > 1) {
             "Confirmed $sent of ${batch.itemIds.size * targets.size} clip deliveries"
         } else if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
+    }
+
+    /** Sends what another app shared straight to [targets], without adding it to UniSync. */
+    suspend fun sendCircle(
+        context: Context,
+        share: PendingShare,
+        targets: List<PeerInfo>,
+        note: String
+    ): String = withContext(Dispatchers.IO) {
+        require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
+        check(UniSyncForegroundService.awaitEngine()) { CaptureResult.UNAVAILABLE.message }
+        offerFiles(context, targets, note, { true }) { share.stage(context) }
+    }
+
+    private suspend fun offerFiles(
+        context: Context,
+        targets: List<PeerInfo>,
+        note: String,
+        stillAvailable: () -> Boolean,
+        stageFiles: () -> StagedSendResult
+    ): String {
+        val paired = checkNotNull(UniSyncBridge.getStatus()?.peers) { "Could not check paired devices" }
+        val stage = stageFiles()
+        if (stage.failedCount != 0 || stage.stagedPaths.isEmpty() || !stillAvailable()) {
+            SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
+            error("Could not prepare every attachment. Nothing was sent.")
+        }
+        val offers = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
+        SendStageManager.refreshTransfers(context)
+        check(offers.started > 0 || offers.unconfirmed > 0) { "Could not start the transfer" }
+        return buildList {
+            if (offers.started > 0) add("Started sending to ${offers.started} of ${targets.size} devices")
+            if (offers.unconfirmed > 0) add("Check recent transfers before retrying")
+        }.joinToString(". ")
     }
 
     suspend fun sendMultiTeam(
@@ -181,22 +211,31 @@ internal class ShareSheetRepository(
  * All three destinations are visible together on the first screen. The Clipboard
  * description, Circle note and Teams message are isolated drafts; switching destinations
  * never leaks one into another.
+ *
+ * Content from another app arrives as [pending] with no [batch]. Nothing is stored or sent until
+ * the user presses a button for one of the destinations. A [retained] draft keeps the choices and a
+ * send that is under way when the screen is recreated; it reports the result itself, not to [onDone].
  */
 @Composable
 internal fun ShareBottomSheet(
     title: String,
     preview: String,
-    batch: ShareBatch,
+    batch: ShareBatch?,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
     onDone: (String) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pending: PendingShare? = null,
+    retained: ShareDraft? = null
 ) {
-    val payloadKey = batch.records.map { it.item.id to it.ticket }
-    val state = remember(payloadKey) { ShareDraftState() }
+    // Saving a pending share turns it into a batch. It is still the same draft.
+    val payloadKey = if (pending != null) Unit else batch?.records?.map { it.item.id to it.ticket }
     key(payloadKey) {
-        SharePayload(title, preview, batch, peers, repository, onDone, onDismiss, modifier, state)
+        val scope = rememberCoroutineScope()
+        val done by rememberUpdatedState(onDone)
+        val own = remember(repository) { ShareDraft(scope, repository, pending?.caption.orEmpty()) { done(it) } }
+        SharePayload(title, preview, batch, pending, peers, repository, onDismiss, modifier, retained ?: own)
     }
 }
 
@@ -205,36 +244,40 @@ internal fun ShareBottomSheet(
 private fun SharePayload(
     title: String,
     preview: String,
-    batch: ShareBatch,
+    batch: ShareBatch?,
+    pending: PendingShare?,
     peers: List<PeerInfo>,
     repository: ShareSheetRepository,
-    onDone: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier,
-    state: ShareDraftState
+    draft: ShareDraft
 ) {
     val colors = LocalUniSyncColors.current
     val context = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope()
-    val done by rememberUpdatedState(onDone)
-    val session = remember(repository, state) { TeamShareSession(scope, repository, state) { done(it) } }
+    val state = draft.state
+    val session = draft.session
     var existingDescription by remember { mutableStateOf<String?>(null) }
 
-    val item = batch.records.singleOrNull()?.item
+    val item = batch?.records?.singleOrNull()?.item
+    val editable = batch?.editable ?: true
     LaunchedEffect(item?.id) {
-        if (item != null && !batch.editable) {
+        if (item != null && !editable) {
             existingDescription = runCatching { repository.existingDescription(item.id) }.getOrNull()
         }
+    }
+
+    suspend fun saved(): ShareBatch = batch ?: checkNotNull(pending?.save?.invoke()) {
+        "Added to UniSync. Send verification codes one at a time from the app."
     }
 
     fun send(action: suspend () -> String) {
         if (state.busy) return
         state.beginSend()
-        scope.launch {
+        draft.scope.launch {
             try {
                 val message = action()
                 state.stop(null)
-                done(message)
+                draft.onDone(message)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -252,7 +295,7 @@ private fun SharePayload(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Share", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("Share", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
 
             UniSyncCard(containerColor = colors.surface.recess, borderColor = colors.border.subtle) {
                 Text(
@@ -294,21 +337,23 @@ private fun SharePayload(
             }
 
             state.error?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.status.danger.fg)
+                Text(it, Modifier.announced(), style = MaterialTheme.typography.bodySmall, color = colors.status.danger.fg)
             } ?: state.notice?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
+                Text(it, Modifier.announced(), style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
             }
 
             when (state.destination) {
                 ShareDestination.CLIPBOARD -> ClipboardDestination(
                     state = state,
-                    editable = batch.editable,
+                    editable = editable || pending != null,
                     existingDescription = existingDescription,
                     busy = state.busy,
                     onSave = {
                         send {
                             val tags = state.tags()
-                            for ((clip, ticket) in batch.records) {
+                            val target = batch ?: pending?.save?.invoke() ?: return@send "Added to UniSync"
+                            if (!target.editable) return@send "Already in UniSync. Its description and tags are unchanged."
+                            for ((clip, ticket) in target.records) {
                                 checkNotNull(ticket)
                                 check(repository.setMetadata(clip.id, ticket, state.clipboardDescription)) {
                                     "Could not save the clipboard description"
@@ -324,19 +369,40 @@ private fun SharePayload(
                     state = state,
                     peers = peers.filterNot { it.isSelf },
                     busy = state.busy,
-                    attachment = item?.isAttachment == true,
-                    canSaveLocalNote = batch.editable,
+                    attachment = pending?.attachments?.isNotEmpty() ?: (item?.isAttachment == true),
+                    canSaveLocalNote = editable,
+                    unsavedText = batch == null && pending?.attachments?.isEmpty() == true,
                     onSend = { targets ->
-                        send { repository.sendCircle(context, batch, targets, state.circleNote) }
+                        send {
+                            if (pending != null && (pending.attachments.isNotEmpty() ||
+                                    batch == null && !pending.storedForCircle(targets, peers))
+                            ) {
+                                repository.sendCircle(context, pending, targets, state.circleNote)
+                            } else {
+                                repository.sendCircle(context, saved(), targets, state.circleNote)
+                            }
+                        }
                     }
                 )
 
-                ShareDestination.TEAMS -> TeamsDestination(
-                    state = state,
-                    itemIds = batch.itemIds,
-                    repository = repository,
-                    session = session
-                )
+                ShareDestination.TEAMS -> if (batch != null) {
+                    TeamsDestination(
+                        state = state,
+                        itemIds = batch.itemIds,
+                        repository = repository,
+                        session = session
+                    )
+                } else {
+                    UnsavedTeamsDestination(state, repository) {
+                        state.beginSend()
+                        state.sendAfterReview = true
+                        draft.scope.launch {
+                            val failure = runCatching { saved() }.exceptionOrNull()?.message
+                            if (failure != null) state.sendAfterReview = false
+                            state.stop(failure)
+                        }
+                    }
+                }
             }
         }
     }
@@ -396,9 +462,13 @@ private fun CircleDestination(
     busy: Boolean,
     attachment: Boolean,
     canSaveLocalNote: Boolean,
+    unsavedText: Boolean,
     onSend: (List<PeerInfo>) -> Unit
 ) {
     val colors = LocalUniSyncColors.current
+    val selectedPeers = peers.filter { it.deviceId in state.circleDeviceIds }
+    val textFile = unsavedText && selectedPeers.size < peers.size
+    val transfer = attachment || textFile
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (peers.isEmpty()) {
             Text(
@@ -407,63 +477,44 @@ private fun CircleDestination(
                 color = colors.text.secondary
             )
         } else {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !busy) { state.selectAllCircleDevices(peers.map { it.deviceId }) }
-                    .padding(vertical = 4.dp)
-            ) {
-                Text(
-                    "Select All",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.circleDeviceIds.containsAll(peers.map { it.deviceId })) {
-                    Icon(UniSyncIcons.Check, contentDescription = null, tint = colors.accent.fg)
-                }
-            }
+            ShareCheckRow(
+                label = "Select All",
+                checked = state.circleDeviceIds.containsAll(peers.map { it.deviceId }),
+                enabled = !busy,
+                onToggle = { state.selectAllCircleDevices(peers.map { it.deviceId }) },
+                emphasised = true
+            )
             peers.forEach { peer ->
-                val selected = peer.deviceId in state.circleDeviceIds
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !busy) { state.toggleCircleDevice(peer.deviceId) }
-                        .padding(vertical = 4.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(peer.deviceName, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            if (peer.connected) "Online" else "Offline",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (peer.connected) colors.status.success.fg else colors.text.secondary
-                        )
-                    }
-                    if (selected) {
-                        Icon(UniSyncIcons.Check, contentDescription = null, tint = colors.accent.fg)
-                    }
-                }
+                ShareCheckRow(
+                    label = peer.deviceName,
+                    checked = peer.deviceId in state.circleDeviceIds,
+                    enabled = !busy,
+                    onToggle = { state.toggleCircleDevice(peer.deviceId) },
+                    detail = if (peer.connected) "Online" else "Offline",
+                    detailColor = if (peer.connected) colors.status.success.fg else colors.text.secondary
+                )
             }
         }
-        if (attachment || canSaveLocalNote) {
+        if (transfer || canSaveLocalNote) {
             ShareTextField(
                 text = state.circleNote,
                 onChange = { state.circleNote = it },
-                label = if (attachment) "Transfer note (optional)" else "Local description (optional)",
+                label = if (transfer) "Transfer note (optional)" else "Local description (optional)",
                 enabled = !busy
             )
         }
-        if (!attachment) {
+        if (!attachment && peers.isNotEmpty()) {
             Text(
-                if (canSaveLocalNote) "A description is saved on this phone only. Devices receive just the clip."
-                else "Devices receive the clip without a note.",
+                when {
+                    textFile -> "Sent as a text file, only to the devices you choose. Choose all of them to sync it as a clip instead."
+                    unsavedText -> "This saves the text to UniSync, which syncs it with all your devices. A description is saved on this phone only."
+                    canSaveLocalNote -> "A description is saved on this phone only. Devices receive just the clip."
+                    else -> "Devices receive the clip without a note."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.text.secondary
             )
         }
-        val selectedPeers = peers.filter { it.deviceId in state.circleDeviceIds }
         Button(
             onClick = { onSend(selectedPeers) },
             enabled = !busy && selectedPeers.isNotEmpty() && ShareSheetLogic.messageFits(state.circleNote),
@@ -494,7 +545,10 @@ private fun ShareTextField(text: String, onChange: (String) -> Unit, label: Stri
         minLines = 2,
         enabled = enabled,
         isError = bytes > ShareSheetLogic.MAX_MESSAGE_BYTES,
-        supportingText = { Text("$bytes / ${ShareSheetLogic.MAX_MESSAGE_BYTES} UTF-8 bytes") },
+        // Counted in bytes, so say how close it is instead of a character count.
+        supportingText = if (bytes * 10 < ShareSheetLogic.MAX_MESSAGE_BYTES * 9) null else {
+            { Text(if (bytes > ShareSheetLogic.MAX_MESSAGE_BYTES) "Too long. Shorten it to send." else "Almost at the limit") }
+        },
         modifier = Modifier.fillMaxWidth()
     )
 }
@@ -527,7 +581,7 @@ private fun TeamsDestination(
     }
     if (ready == null || !ready.reviewVersions.keys.containsAll(itemIds)) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
-        Text("Checking recipients and running 6-Layer Shield…")
+        Text("Checking recipients and looking for private details…", Modifier.announced())
         return
     }
     val busy = state.busy
@@ -538,6 +592,15 @@ private fun TeamsDestination(
         mutableStateOf<Map<String, TeamShareSelection>?>(null)
     }
     val acknowledged = approvedTargets == state.teamSelections
+    LaunchedEffect(ready) {
+        if (!state.sendAfterReview) return@LaunchedEffect
+        state.sendAfterReview = false
+        if (ready.warnings.isEmpty() && ready.validTargets(state.teamSelections) && recipientCount > 0) {
+            session.send(itemIds, ready, null)
+        } else {
+            state.notice = "UniSync found something to review. It was not sent. Check the details, then press Send."
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (state.pendingUndoId != null) {
@@ -550,7 +613,7 @@ private fun TeamsDestination(
                         else -> "Sending to $recipientCount recipients…"
                     },
                     style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).announced()
                 )
                 if (!state.undoClosed) {
                     TextButton(enabled = !state.undoing, onClick = session::undo) { Text("Undo") }
@@ -563,6 +626,7 @@ private fun TeamsDestination(
             val name = rosters.firstOrNull { it.id == result.teamId }?.name ?: result.teamId ?: "Unknown team"
             Text(
                 listOfNotNull(name, result.status, result.error).joinToString(" · "),
+                Modifier.announced(),
                 color = if (result.submitted) colors.status.success.fg else colors.status.danger.fg
             )
         }
@@ -582,7 +646,7 @@ private fun TeamsDestination(
                     selfUserId = selfUserId,
                     selection = state.teamSelections[roster.id] ?: TeamShareSelection(),
                     expanded = roster.id in state.expandedTeamIds,
-                    enabled = !busy && TeamDispatchLogic.nonSelfMembers(roster, selfUserId).isNotEmpty(),
+                    enabled = !busy && ShareSheetLogic.receivers(roster, selfUserId).isNotEmpty(),
                     onToggleExpanded = { state.toggleTeamExpanded(roster.id) },
                     onToggleWholeTeam = { state.toggleWholeTeam(roster.id) },
                     onToggleMember = { userId -> state.toggleTeamMember(roster.id, userId) }
@@ -626,7 +690,7 @@ private fun TeamsDestination(
         }
 
         if (ready.warnings.isNotEmpty()) {
-            Text("6-Layer Shield review", style = MaterialTheme.typography.titleSmall)
+            Text("Safety check", style = MaterialTheme.typography.titleSmall)
             ready.warnings.forEach { Text(it, color = colors.status.warning.fg) }
             FilterChip(
                 selected = acknowledged,
@@ -656,85 +720,6 @@ private fun TeamsDestination(
                         else -> "Send to $recipientCount recipients"
                     }
                 )
-            }
-        }
-    }
-}
-
-/** One team row with its inline expandable member list directly beneath — no nested card. */
-@Composable
-private fun TeamShareRow(
-    roster: TeamRoster,
-    selfUserId: String?,
-    selection: TeamShareSelection,
-    expanded: Boolean,
-    enabled: Boolean,
-    onToggleExpanded: () -> Unit,
-    onToggleWholeTeam: () -> Unit,
-    onToggleMember: (String) -> Unit
-) {
-    val colors = LocalUniSyncColors.current
-    val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = enabled, onClick = onToggleExpanded)
-                .padding(vertical = 6.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(roster.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(
-                    when {
-                        selection.allMembers -> "Whole team"
-                        selection.userIds.isNotEmpty() -> "${selection.userIds.size} selected"
-                        else -> "${members.size} members"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (selection.isEmpty) colors.text.secondary else colors.accent.fg
-                )
-            }
-            UniSyncPill(
-                text = if (selection.allMembers) "Team" else "All",
-                style = if (selection.allMembers) PillStyle.ACCENT else PillStyle.NEUTRAL,
-                modifier = Modifier.clickable(enabled = enabled, onClick = onToggleWholeTeam)
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Icon(
-                imageVector = UniSyncIcons.Expand,
-                contentDescription = if (expanded) "Collapse" else "Expand",
-                tint = colors.text.secondary,
-                modifier = Modifier.rotate(if (expanded) 180f else 0f)
-            )
-        }
-        if (expanded) {
-            members.forEach { member ->
-                val selected = selection.allMembers || member.id in selection.userIds
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = enabled) { onToggleMember(member.id) }
-                        .padding(start = 12.dp, top = 3.dp, bottom = 3.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(member.name, style = MaterialTheme.typography.bodyMedium)
-                        val online = member.devices.count { it.online }
-                        Text(
-                            "$online of ${member.devices.size} devices online",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.text.secondary
-                        )
-                    }
-                    if (selected) {
-                        Icon(
-                            UniSyncIcons.Check,
-                            contentDescription = null,
-                            tint = if (selection.allMembers) colors.text.secondary else colors.accent.fg
-                        )
-                    }
-                }
             }
         }
     }

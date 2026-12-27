@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
         } else {
             savedInstanceState.getString(UniSyncForegroundService.EXTRA_OPEN_TAB)
         }
-        startProfile()
+        startProfile(justSetUp = false)
 
         clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
 
@@ -71,7 +71,7 @@ class MainActivity : ComponentActivity() {
                         onReady = {
                             showMigration = false
                             prefs.updateOnboardingDone(true)
-                            startProfile()
+                            startProfile(justSetUp = true)
                         },
                         onBack = { showMigration = false }
                     )
@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity() {
                     onEnsureProfile = {
                         if (!profileReady) {
                             migration.startFresh(this)
-                            startProfile()
+                            startProfile(justSetUp = true)
                         }
                     },
                     onOpenMigration = if (!profileReady) ({ showMigration = true }) else null
@@ -123,9 +123,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startProfile() {
-        profileReady = UniSyncForegroundService.profileDirectory(this).isDirectory
-        if (profileReady) UniSyncForegroundService.start(this)
+    private fun startProfile(justSetUp: Boolean) {
+        profileReady = UniSyncForegroundService.hasProfile(this)
+        // Opening or rotating the app must not undo Stop.
+        if (profileReady) {
+            if (justSetUp) UniSyncForegroundService.start(this) else UniSyncForegroundService.resumeIfAllowed(this)
+        }
         captureWhileFocused()
         reportClipboardFocus()
     }

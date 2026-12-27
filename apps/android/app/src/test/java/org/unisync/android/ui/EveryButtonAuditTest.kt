@@ -313,6 +313,7 @@ class EveryButtonAuditTest {
         )
 
         // Launcher shortcuts
+        assertEquals(RequestedTabRoute(AppTab.CIRCLE, openScanner = true), resolveRequestedTab("scan"))
         assertEquals(RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.SHELF), resolveRequestedTab("shelf"))
         assertEquals(RequestedTabRoute(AppTab.CLIPBOARD, workspacePage = WorkspacePage.STACK), resolveRequestedTab("stack"))
 
@@ -547,6 +548,8 @@ class EveryButtonAuditTest {
 
     @Test
     fun pendingDeletesWindowAndClipPromotionMaintainCanonicalFeedOrder() {
+        val engineDelete = PendingDeletes.engineDelete
+        PendingDeletes.engineDelete = { _, _ -> true }
         try {
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = true)
             assertTrue(ITEM_TEXT_ID in PendingDeletes.pending.value)
@@ -558,8 +561,16 @@ class EveryButtonAuditTest {
             assertEquals(2, PendingDeletes.pending.value.size)
             PendingDeletes.undoAll()
             assertTrue(PendingDeletes.pending.value.isEmpty())
+
+            // A removal the engine refuses must not leave the clip hidden.
+            PendingDeletes.engineDelete = { _, _ -> false }
+            PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = false)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (PendingDeletes.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue(PendingDeletes.pending.value.isEmpty())
         } finally {
             PendingDeletes.undoAll()
+            PendingDeletes.engineDelete = engineDelete
         }
 
         val pinned = samplePasteItem(id = "p1", previewText = "Pinned", updatedMs = 1_000L, isPinned = true)

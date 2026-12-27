@@ -2,7 +2,7 @@ package org.unisync.android.service
 
 import android.app.AlarmManager
 import android.app.ForegroundServiceStartNotAllowedException
-import android.app.KeyguardManager
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -52,12 +52,15 @@ import org.json.JSONObject
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.clipboard.IncomingClipNotification
 import org.unisync.android.clipboard.IncomingPasteQueue
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.applyIncomingClipboard
 import org.unisync.android.clipboard.canAutoCaptureInService
 import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.clipboard.isPhoneLocked
 import org.unisync.android.clipboard.receivedFilesDirectory
+import org.unisync.android.clipboard.settleIncomingInBackground
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -68,6 +71,7 @@ import org.unisync.android.shizuku.ShizukuStatus
 import org.unisync.android.shizuku.cleanBridgeCache
 import org.unisync.android.shizuku.shizukuSupported
 import org.unisync.android.ui.MainActivity
+import org.unisync.android.ui.state.applySavedRelay
 import org.unisync.android.ui.state.buildE2eeChip
 import org.unisync.android.ui.state.isUniSyncKeyboardDefault
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -126,7 +130,7 @@ class UniSyncForegroundService : Service() {
             active.refresh(requestPermission)
         } else {
             shizuku = ShizukuCapture(applicationContext, scope, mutableShizukuStatus, engineReady = {
-                !destroyed.get() && !stoppedByUser.get() && engineState.value == EngineState.READY
+                !destroyed.get() && !isStoppedByUser(this) && engineState.value == EngineState.READY
             }).also { it.start(requestPermission) }
         }
     }
@@ -162,9 +166,10 @@ class UniSyncForegroundService : Service() {
                 posted.lastOrNull()?.otpInfo?.normalizedCode
             }
         }
+        // Android lets a background app write the clipboard; only reading needs focus.
         if (!autoCopyCode.isNullOrBlank() &&
             UniSyncPrefs.otpAutoCopyIncoming(this) &&
-            canInspectClipboard()
+            !isPhoneLocked(this)
         ) {
             withContext(Dispatchers.Main.immediate) {
                 runCatching {
@@ -175,7 +180,7 @@ class UniSyncForegroundService : Service() {
     }
 
     private fun canObserveCopies(): Boolean =
-        !destroyed.get() && !stoppedByUser.get() && canAutoCaptureInService(this)
+        !destroyed.get() && !isStoppedByUser(this) && canAutoCaptureInService(this)
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         emptyClipboardRetry?.cancel()
@@ -193,6 +198,8 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    private val networkChanges = NetworkChanges()
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             refreshWifiState()
@@ -203,11 +210,15 @@ class UniSyncForegroundService : Service() {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             isOnWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
             updateMulticastLock()
+            val transports = TRANSPORTS.filter { networkCapabilities.hasTransport(it) }.toSet()
+            val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!networkChanges.matters(network, transports, validated)) return
             powerLocks?.pulseSyncBurst(scope)
             scheduleConnectivityRefresh()
         }
 
         override fun onLost(network: Network) {
+            networkChanges.lost(network)
             refreshWifiState()
             scheduleConnectivityRefresh()
         }
@@ -240,6 +251,8 @@ class UniSyncForegroundService : Service() {
                     shizuku?.refresh()
                     refreshWifiState()
                     updateMulticastLock()
+                    // A clip that arrived while the phone was locked can be written now.
+                    clipboardAccessChanged()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
@@ -259,7 +272,7 @@ class UniSyncForegroundService : Service() {
         if (!promoted) {
             synchronized(UniSyncForegroundService) {
                 clearPendingStart()
-                if (!stoppedByUser.get()) mutableEngineState.value = EngineState.FAILED
+                if (!isStoppedByUser(this)) mutableEngineState.value = EngineState.FAILED
                 stopSelf()
             }
             return
@@ -347,7 +360,7 @@ class UniSyncForegroundService : Service() {
                     }
                     if (!otpCode.isNullOrBlank() &&
                         UniSyncPrefs.otpAutoCopyIncoming(this@UniSyncForegroundService) &&
-                        canInspectClipboard()
+                        !isPhoneLocked(this@UniSyncForegroundService)
                     ) {
                         runCatching {
                             this@UniSyncForegroundService.writeTextClip("UniSync Code", otpCode, sensitive = true)
@@ -374,6 +387,7 @@ class UniSyncForegroundService : Service() {
             }.collectLatest { (pending, access) ->
                 if (pending == null) return@collectLatest
                 var hydratedItem = pending.item
+                var textComplete = true
                 incomingPasteQueue.processPending(
                     entry = pending,
                     currentAccessVersion = access,
@@ -388,6 +402,8 @@ class UniSyncForegroundService : Service() {
                                 val previewBytes = pending.item.previewText.encodeToByteArray().size.toLong()
                                 if (pending.item.totalSizeBytes > previewBytes) {
                                     val full = runCatching { UniSyncBridge.itemText(pending.item.id) }.getOrNull()
+                                    // Never paste only the start of a long clip; keep it queued instead.
+                                    textComplete = full != null
                                     if (full != null) {
                                         hydratedItem = pending.item.copy(
                                             previewText = full.text ?: pending.item.previewText,
@@ -399,9 +415,17 @@ class UniSyncForegroundService : Service() {
                             allowed
                         }
                     },
-                    canInspectClipboard = ::canInspectClipboard,
+                    canInspectClipboard = {
+                        textComplete && UniSyncPrefs.pasteIncomingClips(this@UniSyncForegroundService) &&
+                            canInspectClipboard()
+                    },
+                    applyWithoutReading = { entry ->
+                        textComplete && settleIncomingInBackground(entry, hydratedItem, mainHasClipboardFocus.get())
+                    },
                     apply = { _, revision, allowEmpty ->
                         runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty) }
+                            .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this@UniSyncForegroundService, hydratedItem) }
+                            .getOrThrow()
                     }
                 )
             }
@@ -482,38 +506,14 @@ class UniSyncForegroundService : Service() {
                         powerLocks?.pulseSyncBurst(scope)
                     }
                     if (incomingOffers.isEmpty() || mainHasClipboardFocus.get()) {
-                        notifications.cancel(TRANSFER_NOTIFICATION_ID)
+                        notifications.cancel(TransferNotifications.OFFER_ID)
                     } else {
-                        val first = incomingOffers.first()
-                        val title = if (incomingOffers.size == 1) {
-                            "Incoming file from ${first.peerDeviceName}"
-                        } else {
-                            "${incomingOffers.size} incoming file transfers"
-                        }
-                        val body = if (incomingOffers.size == 1) {
-                            "${first.totalFiles} file(s) waiting for your approval"
-                        } else {
-                            "Open UniSync Transfers tab to accept or decline"
-                        }
-                        val openSend = PendingIntent.getActivity(
-                            this@UniSyncForegroundService,
-                            TRANSFER_NOTIFICATION_ID,
-                            Intent(this@UniSyncForegroundService, MainActivity::class.java).apply {
-                                putExtra(EXTRA_OPEN_TAB, TAB_SEND)
-                                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                            },
-                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                        )
-                        val notification = NotificationCompat.Builder(this@UniSyncForegroundService, TRANSFERS_CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_stat_unisync)
-                            .setContentTitle(title)
-                            .setContentText(body)
-                            .setContentIntent(openSend)
-                            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                            .setAutoCancel(true)
-                            .build()
-                        runCatching { notifications.notify(TRANSFER_NOTIFICATION_ID, notification) }
+                        val notification = TransferNotifications.offer(this@UniSyncForegroundService, incomingOffers)
+                        runCatching { notifications.notify(TransferNotifications.OFFER_ID, notification) }
                     }
+                    TransferNotifications.updateProgress(this@UniSyncForegroundService, transfers)
+                    // Copying a large file must not hold up the lock and offer updates above.
+                    scope.launch { TransferNotifications.settleEnded(applicationContext, transfers) }
                 }
         }
 
@@ -558,13 +558,14 @@ class UniSyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            setStoppedByUser(this, true)
             markStopped()
             cancelTaskRemovedRecovery(applicationContext)
             stopSelf(startId)
             return START_NOT_STICKY
         }
         if (!promoted) return START_NOT_STICKY
-        val attempt = acceptStart(engineReady)
+        val attempt = acceptStart(this, engineReady)
         if (attempt == null) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -584,6 +585,7 @@ class UniSyncForegroundService : Service() {
                             val res = UniSyncBridge.start(dataDir.absolutePath, deviceName)
                             val ok = res.optBoolean("ok")
                             if (!ok) {
+                                startError = res.optString("user_message").takeIf { it.isNotBlank() }
                                 Log.e(
                                     LOG_TAG,
                                     "UniSyncBridge.start failed: ${res.optString("error", res.toString())}"
@@ -636,16 +638,7 @@ class UniSyncForegroundService : Service() {
             runCatching { UniSyncBridge.setDeviceName(savedDeviceName) }
         }
 
-        val savedRelayUrl = UniSyncPrefs.relayUrl(this)
-        if (savedRelayUrl.isNotBlank()) {
-            val token = UniSyncPrefs.relayToken(this)
-            val ok = runCatching {
-                UniSyncBridge.configureRelay(savedRelayUrl, token).optBoolean("ok", false)
-            }.getOrDefault(false)
-            UniSyncPrefs.setRelayActive(this, ok)
-        } else {
-            UniSyncPrefs.setRelayActive(this, false)
-        }
+        applySavedRelay(this)
 
         val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
         val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath
@@ -657,7 +650,7 @@ class UniSyncForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        if (stoppedByUser.get() || destroyed.get() || !hasProfile(this)) return
+        if (isStoppedByUser(this) || destroyed.get() || !hasProfile(this)) return
         // Keep START_STICKY service running AND schedule a bounded AlarmManager safety net
         // in case an aggressive OEM ROM tears down the process after swiping from Recents.
         scheduleTaskRemovedRecovery(applicationContext)
@@ -687,6 +680,7 @@ class UniSyncForegroundService : Service() {
         scope.cancel()
         OtpNotificationManager.reconcile(this) { emptyList() }
         TeamOfferNotificationManager.cancel(this)
+        IncomingClipNotification.cancel(this)
         markDestroyed()
         powerLocks?.releaseAll()
         powerLocks = null
@@ -694,7 +688,7 @@ class UniSyncForegroundService : Service() {
         if (engineJob != null) nativeCleanupScope.launch { runCatching { UniSyncBridge.stop() } }
         getSystemService(NotificationManager::class.java)?.apply {
             cancel(PAIRING_NOTIFICATION_ID)
-            cancel(TRANSFER_NOTIFICATION_ID)
+            cancel(TransferNotifications.OFFER_ID)
         }
         super.onDestroy()
     }
@@ -772,7 +766,7 @@ class UniSyncForegroundService : Service() {
     }
 
     private fun canInspectClipboard(): Boolean =
-        !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
+        !isPhoneLocked(this) &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mainHasClipboardFocus.get() || isUniSyncKeyboardDefault(this))
 
     private fun foregroundServiceType(): Int = when {
@@ -842,6 +836,8 @@ class UniSyncForegroundService : Service() {
     private fun formatNotificationText(status: EngineStatus?, relayActive: Boolean, state: EngineState): String {
         if (state == EngineState.STARTING) return "Starting encrypted sync…"
         if (state == EngineState.FAILED) return "Encrypted sync couldn't start"
+        val online = status?.peers.orEmpty().count { !it.isSelf && it.connected }
+        if (online > 0) return "Connected to $online ${if (online == 1) "device" else "devices"} · encrypted"
         val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
         return when (chip.label) {
             "Local only" -> "Local only · pair a device in Circle to sync"
@@ -882,12 +878,18 @@ class UniSyncForegroundService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPi)
-            .addAction(0, "Capture", capturePi)
+            .addAction(0, "Sync clipboard", capturePi)
             .addAction(0, "Stop", stopPi)
             .build()
     }
 
     companion object {
+        private val TRANSPORTS = intArrayOf(
+            NetworkCapabilities.TRANSPORT_WIFI,
+            NetworkCapabilities.TRANSPORT_CELLULAR,
+            NetworkCapabilities.TRANSPORT_ETHERNET,
+            NetworkCapabilities.TRANSPORT_VPN
+        )
         const val ACTION_STOP = "org.unisync.android.action.STOP_SERVICE"
         const val EXTRA_OPEN_TAB = "org.unisync.android.extra.OPEN_TAB"
         const val TAB_SEND = "send"
@@ -935,7 +937,6 @@ class UniSyncForegroundService : Service() {
         private val clipboardAccessVersion = MutableStateFlow(0L)
         private val mainHasClipboardFocus = AtomicBoolean(false)
         private val mainForeground = MutableStateFlow(false)
-        private val stoppedByUser = AtomicBoolean(false)
 
         @Volatile
         internal var connectivityRefreshHookForTesting: (() -> Unit)? = null
@@ -948,7 +949,17 @@ class UniSyncForegroundService : Service() {
         internal val observingClipboard: Boolean
             get() = clipboardObservers > 0 && mutableEngineState.value != EngineState.FAILED
 
-        internal fun isStoppedByUser(): Boolean = stoppedByUser.get()
+        /** Stored, so a phone restart, a rotation or a new code can't undo the user's Stop. */
+        internal fun isStoppedByUser(context: Context): Boolean =
+            UniSyncPrefs.getBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, false)
+
+        private fun setStoppedByUser(context: Context, stopped: Boolean) =
+            UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, stopped)
+
+        /** Why the engine couldn't start, when it can be said in plain words. */
+        @Volatile
+        internal var startError: String? = null
+            private set
 
         internal fun reportMainClipboardFocus(hasFocus: Boolean) {
             if (!mainHasClipboardFocus.compareAndSet(!hasFocus, hasFocus)) return
@@ -970,7 +981,6 @@ class UniSyncForegroundService : Service() {
         private const val NOTIFICATION_ID = 14129
         private const val PAIRING_CHANNEL_ID = "unisync_pairing_requests"
         private const val PAIRING_NOTIFICATION_ID = 14130
-        private const val TRANSFER_NOTIFICATION_ID = 14131
         private const val CAPTURE_ACTION_REQUEST_CODE = 14132
         private const val STOP_ACTION_REQUEST_CODE = 14133
         internal const val RECOVERY_CHANNEL_ID = "unisync_sync_recovery"
@@ -980,7 +990,9 @@ class UniSyncForegroundService : Service() {
 
         fun profileDirectory(context: Context): File = context.filesDir.resolve("unisync-data")
 
-        fun hasProfile(context: Context): Boolean = profileDirectory(context).isDirectory
+        /** True once this phone is set up. A first-run restore makes the folder before it has succeeded. */
+        fun hasProfile(context: Context): Boolean =
+            profileDirectory(context).isDirectory && !UniSyncPrefs.setupUnfinished(context)
 
         // A queued Android intent is not proof the service has begun startup.
         // Suppress duplicate requests briefly, then allow retry even if Android
@@ -995,9 +1007,10 @@ class UniSyncForegroundService : Service() {
         }
 
         @Synchronized
-        private fun acceptStart(engineReady: Boolean): Long? {
+        private fun acceptStart(context: Context, engineReady: Boolean): Long? {
             clearPendingStart()
-            if (stoppedByUser.get()) return null
+            if (isStoppedByUser(context)) return null
+            startError = null
             mutableEngineState.value = if (engineReady) EngineState.READY else EngineState.STARTING
             return stopGeneration
         }
@@ -1013,7 +1026,6 @@ class UniSyncForegroundService : Service() {
         @Synchronized
         private fun markStopped() {
             stopGeneration++
-            stoppedByUser.set(true)
             clearPendingStart()
             mutableEngineState.value = EngineState.STOPPED
         }
@@ -1021,7 +1033,7 @@ class UniSyncForegroundService : Service() {
         @Synchronized
         internal fun resetLifecycleForTesting() {
             markStopped()
-            stoppedByUser.set(false)
+            startError = null
             mainHasClipboardFocus.set(false)
             mainForeground.value = false
             connectivityRefreshHookForTesting = null
@@ -1032,7 +1044,7 @@ class UniSyncForegroundService : Service() {
 
         @Synchronized
         fun start(context: Context): Boolean {
-            stoppedByUser.set(false)
+            setStoppedByUser(context, false)
             return requestStart(context, postRecoveryOnBlock = false)
         }
 
@@ -1042,7 +1054,7 @@ class UniSyncForegroundService : Service() {
          */
         @Synchronized
         internal fun startFromBootOrUpdate(context: Context): Boolean {
-            stoppedByUser.set(false)
+            if (isStoppedByUser(context)) return false
             return requestStart(context, postRecoveryOnBlock = true)
         }
 
@@ -1052,21 +1064,22 @@ class UniSyncForegroundService : Service() {
          */
         @Synchronized
         internal fun restartFromBackgroundRecovery(context: Context): Boolean {
-            if (stoppedByUser.get() || !hasProfile(context)) return false
+            if (isStoppedByUser(context) || !hasProfile(context)) return false
             if (engineState.value == EngineState.STARTING || engineState.value == EngineState.READY) return true
             return requestStart(context, postRecoveryOnBlock = true)
         }
 
         // Resume a lost service only while the activity is visible. Honour notification Stop.
         @Synchronized
-        internal fun resumeIfAllowed(context: Context): Boolean =
-            !stoppedByUser.get() && requestStart(context, postRecoveryOnBlock = false)
+        internal fun resumeIfAllowed(context: Context, postRecoveryOnBlock: Boolean = false): Boolean =
+            !isStoppedByUser(context) && requestStart(context, postRecoveryOnBlock)
 
         internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
             if (explicit) start(context) else resumeIfAllowed(context)
 
         @Synchronized
         internal fun stop(context: Context) {
+            setStoppedByUser(context, true)
             markStopped()
             cancelTaskRemovedRecovery(context)
             cancelRecoveryNotification(context)
@@ -1091,7 +1104,7 @@ class UniSyncForegroundService : Service() {
             context: Context,
             delayMs: Long = TASK_REMOVED_RECOVERY_DELAY_MS
         ): Boolean {
-            if (stoppedByUser.get() || !hasProfile(context)) return false
+            if (isStoppedByUser(context) || !hasProfile(context)) return false
             val alarmManager = context.applicationContext.getSystemService(AlarmManager::class.java) ?: return false
             val pi = taskRemovedRecoveryPendingIntent(context, create = true) ?: return false
             val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(500L)

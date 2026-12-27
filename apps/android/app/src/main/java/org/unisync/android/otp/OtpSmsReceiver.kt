@@ -45,9 +45,9 @@ class OtpSmsReceiver : BroadcastReceiver() {
             )
         }
         val requests = assembleMultipartSmsRequests(parts)
-        for (req in requests) {
-            OtpCaptureCoordinator.submit(appContext, req)
-        }
+        // Hold the broadcast so Android doesn't end the process before the code is read.
+        val pending = goAsync()
+        OtpCaptureCoordinator.submitFromBroadcast(appContext, requests) { pending?.finish() }
     }
 
     companion object {

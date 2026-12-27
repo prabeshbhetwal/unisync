@@ -29,8 +29,20 @@ internal fun quickTileCaptureIntent(context: Context): Intent =
  */
 class UniSyncQuickTileService : TileService() {
 
+    override fun onTileAdded() {
+        super.onTileAdded()
+        UniSyncPrefs.setTileAdded(this, true)
+    }
+
+    override fun onTileRemoved() {
+        super.onTileRemoved()
+        UniSyncPrefs.setTileAdded(this, false)
+    }
+
     override fun onStartListening() {
         super.onStartListening()
+        // Android only calls this for a tile that is in Quick Settings.
+        UniSyncPrefs.setTileAdded(this, true)
         refreshTileState()
     }
 
@@ -40,7 +52,7 @@ class UniSyncQuickTileService : TileService() {
         val engineState = UniSyncForegroundService.engineState.value
         val active = hasProfile && engineState == UniSyncForegroundService.EngineState.READY
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "Sync Clipboard"
+        tile.label = "Sync clipboard"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
                 !hasProfile -> "Set up UniSync"

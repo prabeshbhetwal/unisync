@@ -12,7 +12,7 @@ import android.content.Intent
 class ServiceRestartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_RESTART_SERVICE) return
-        if (UniSyncForegroundService.isStoppedByUser()) return
+        if (UniSyncForegroundService.isStoppedByUser(context)) return
         if (!UniSyncForegroundService.hasProfile(context)) return
         UniSyncForegroundService.restartFromBackgroundRecovery(context)
     }

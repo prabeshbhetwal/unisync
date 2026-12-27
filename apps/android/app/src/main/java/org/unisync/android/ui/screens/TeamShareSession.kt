@@ -7,6 +7,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** One share being written and sent. Its owner decides how long it lives: the sheet, or a ViewModel. */
+internal class ShareDraft(
+    val scope: CoroutineScope,
+    repository: ShareSheetRepository,
+    caption: String,
+    val onDone: (String) -> Unit
+) {
+    val state = ShareDraftState(caption)
+    val session = TeamShareSession(scope, repository, state, onDone)
+}
+
 /** Main-thread owner of one submission. Undo replaces the poller without extending its deadline. */
 internal class TeamShareSession(
     private val scope: CoroutineScope,
@@ -25,18 +36,19 @@ internal class TeamShareSession(
             return
         }
         if (review.warnings.isNotEmpty() && approvedTargets != selections) {
-            state.error = "Review Shield warnings for these recipients before sending."
+            state.error = "Review the privacy warnings for these recipients before sending."
             return
         }
         if (!review.validTargets(selections) || !review.reviewVersions.keys.containsAll(itemIds)) {
             state.error = "Review the clips and recipients again."
             return
         }
+        val targets = ShareSheetLogic.explicitTargets(selections, review.rosters, review.selfUserId)
         state.beginSend()
         pollJob = scope.launch {
             try {
                 val submission = repository.sendMultiTeam(
-                    selections, itemIds, review.reviewVersions, state.teamMessage,
+                    targets, itemIds, review.reviewVersions, state.teamMessage,
                     state.undoDelaySecs, review.overrideIds
                 )
                 deadline = pollDeadline(SystemClock.elapsedRealtime(), state.undoDelaySecs)

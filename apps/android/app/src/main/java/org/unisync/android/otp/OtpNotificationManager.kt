@@ -152,7 +152,7 @@ object OtpNotificationManager {
         if (!item.canNotify(nowMs) || !UniSyncPrefs.otpSyncEnabled(appContext)) return false
         ensureChannel(appContext)
 
-        val remainingMs = item.expiresAtMs?.let { it - nowMs } ?: 300_000L
+        val remainingMs = item.codeExpiresAtMs?.let { it - nowMs } ?: 300_000L
         val notifId = notificationIdFor(item.id)
         val masked = UniSyncPrefs.otpMaskByDefault(appContext)
         val displayCode = if (masked) {
@@ -219,11 +219,17 @@ object OtpNotificationManager {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(appContext, OTP_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_unisync)
+                    .setContentTitle("Verification code received")
+                    .build()
+            )
             .setAutoCancel(true)
             .setTimeoutAfter(remainingMs)
             .setContentIntent(openPi)
-            .addAction(0, "Copy Code", copyPi)
-            .addAction(0, "Burn", burnPi)
+            .addAction(unlockedAction("Copy Code", copyPi))
+            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Burn", burnPi)) }
             .build()
 
         runCatching {
@@ -232,6 +238,10 @@ object OtpNotificationManager {
         recordAnnounced(item.id)
         return true
     }
+
+    /** From Android 12 the phone must be unlocked before the action runs. */
+    private fun unlockedAction(title: String, intent: PendingIntent) =
+        NotificationCompat.Action.Builder(0, title, intent).setAuthenticationRequired(true).build()
 
     fun cancel(context: Context, itemId: String, notificationId: Int) {
         runCatching {

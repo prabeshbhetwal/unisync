@@ -2,9 +2,9 @@ package org.unisync.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
@@ -67,6 +68,7 @@ internal fun QuickShelfSheet(
         ) {
             Text(
                 "Quick Shelf",
+                Modifier.asHeading(),
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary
             )
@@ -78,7 +80,7 @@ internal fun QuickShelfSheet(
                 ) {
                     items(previews, key = { it.id }) { item ->
                         UniSyncCard(
-                            modifier = Modifier.width(180.dp).height(72.dp),
+                            modifier = Modifier.width(180.dp).heightIn(min = 72.dp),
                             contentPadding = PaddingValues(10.dp),
                             onClick = {
                                 actions.copy(item)

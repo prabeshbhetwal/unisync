@@ -576,6 +576,22 @@ class CopiedStackTest {
     }
 
     @Test
+    fun aCopyConfirmedWithoutTheNewQueueIsNotReportedAsFailed() = runBlocking {
+        val clip = syntheticClip("clip-1", "Synthetic first")
+        val backend = FakeStackBackendTransport(listOf(clip))
+        val sink = FakeClipboardSink()
+        val controller = CopiedStackController(backend, sink, FakeHistorySource(emptyList()))
+        controller.initialize(listOf(clip.id))
+        backend.ackReply = JSONObject().put("committed", true).put("warning", "Copied, but the queue wasn't saved")
+        controller.pasteNext()
+        assertEquals(1, sink.staged.size)
+        assertEquals(0, sink.rejectCount)
+        assertEquals("Copied, but the queue wasn't saved", sink.messages.last())
+        assertEquals(StackOps.STATE, backend.calls.last().first)
+        assertEquals(0, controller.uiState.value.session.count)
+    }
+
+    @Test
     fun invalidationDuringPasteStillValidatesAndAcknowledgesExactlyOnce() = runBlocking {
         val clip = syntheticClip("clip-1", "Synthetic first")
         val backend = FakeStackBackendTransport(listOf(clip))
@@ -726,6 +742,19 @@ class CopiedStackTest {
     }
 
     @Test
+    fun pickerFilterFindsClipsOlderThanTheFirstPage() = runBlocking {
+        val history = List(200) { syntheticClip("clip-$it", "Clip $it") }
+        val controller = CopiedStackController(
+            FakeStackBackendTransport(clips = history), FakeClipboardSink(), FakeHistorySource(history)
+        )
+        controller.initialize()
+        controller.openPicker()
+        assertEquals(120, controller.historyClips.value.size)
+        controller.updatePickerFilter(ClipFilter.MEDIA)
+        assertEquals(200, controller.historyClips.value.size)
+    }
+
+    @Test
     fun pickerAndQueueTitlesOmitMaskedAndExpiredCodes() {
         val value = "123456"
         assertEquals("Verification code ••••••", stackOtpTitle(value, masked = true, expired = false))
@@ -851,6 +880,7 @@ class CopiedStackTest {
 
         val calls = mutableListOf<Pair<String, JSONObject>>()
         var nextError: Throwable? = null
+        var ackReply: JSONObject? = null
         var onStateCall: (suspend () -> Unit)? = null
         var onReply: (suspend (String) -> Unit)? = null
 
@@ -893,7 +923,7 @@ class CopiedStackTest {
                     check(args.getString("ticket") == "test")
                     checkNotNull(commit).invoke()
                     commit = null
-                    JSONObject().put("state", stateJson())
+                    ackReply ?: JSONObject().put("state", stateJson())
                 }
                 StackOps.PEEK -> handlePeek()
                 StackOps.JOIN -> handleJoin(args)

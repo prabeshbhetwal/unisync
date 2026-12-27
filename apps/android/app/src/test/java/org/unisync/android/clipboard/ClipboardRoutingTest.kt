@@ -2,11 +2,8 @@ package org.unisync.android.clipboard
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ContentProvider
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ProviderInfo
 import android.content.res.AssetFileDescriptor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -35,7 +32,6 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
-import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.PasteItem
@@ -143,7 +139,7 @@ class ClipboardRoutingTest {
     @Test
     fun disablingAutoSyncWhileReadingTheImageDiscardsTheStageAndLeavesTheRevisionAvailable() = runBlocking {
         val file = File(context.cacheDir, "photo").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
-        registerProvider(object : FixtureProvider() {
+        registerProvider(context, object : FixtureProvider() {
             override fun getType(uri: Uri) = "image/jpeg"
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
                 UniSyncPrefs.setAutomaticClipboardSync(context!!, false)
@@ -174,7 +170,7 @@ class ClipboardRoutingTest {
         val bytes = byteArrayOf(-1, -40, -1, -32).copyOf(457 * 1024)
         val source = File(context.cacheDir, "vendor-image").apply { writeBytes(bytes) }
         val seen = mutableListOf<String>()
-        registerProvider(object : FixtureProvider() {
+        registerProvider(context, object : FixtureProvider() {
             override fun getType(uri: Uri) = "application/vnd.fixture.gallery"
             override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("image/jpeg")
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
@@ -212,7 +208,7 @@ class ClipboardRoutingTest {
         }.sharePayload()
         val jpeg = File(context.cacheDir, "converted.jpg").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
         var requested: String? = null
-        registerProvider(object : FixtureProvider() {
+        registerProvider(context, object : FixtureProvider() {
             override fun getType(uri: Uri) = "image/heic"
             override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("image/jpeg")
             override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor {
@@ -239,7 +235,7 @@ class ClipboardRoutingTest {
     fun wildcardImageShareUsesImageStreamAndDoesNotRetryDeniedGrants() {
         val file = File(context.cacheDir, "typed-file").apply { writeBytes(byteArrayOf(-1, -40, -1, -32)) }
         val seen = mutableListOf<String>()
-        registerProvider(object : FixtureProvider() {
+        registerProvider(context, object : FixtureProvider() {
             override fun getType(uri: Uri) = "application/vnd.fixture.gallery"
             override fun getStreamTypes(uri: Uri, mimeTypeFilter: String) = arrayOf("text/plain", "image/jpeg")
             override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor {
@@ -294,7 +290,7 @@ class ClipboardRoutingTest {
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
                 ParcelFileDescriptor.open(inputs[uri.lastPathSegment!!.toInt()], ParcelFileDescriptor.MODE_READ_ONLY)
         }
-        registerProvider(provider)
+        registerProvider(context, provider)
         val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
         val attachments = inputs.indices.map { index ->
             ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/$index"), emptyList(), stage)
@@ -325,7 +321,7 @@ class ClipboardRoutingTest {
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
                 ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
         }
-        registerProvider(provider)
+        registerProvider(context, provider)
         val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
         val imported = ClipboardCapture.stageAttachment(context, Uri.parse("content://fixtures/animation"), emptyList(), stage)
         assertEquals("image/gif", imported.mimeType)
@@ -367,7 +363,7 @@ class ClipboardRoutingTest {
                 return AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, file.length())
             }
         }
-        registerProvider(provider)
+        registerProvider(context, provider)
         shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("pdf", "application/pdf")
         val stage = context.cacheDir.resolve("synthetic-stage").apply { mkdirs() }
         val virtualUri = Uri.parse("content://fixtures/virtual")
@@ -576,27 +572,6 @@ class ClipboardRoutingTest {
         val uri = FileProvider.getUriForFile(context, fileProviderAuthority(context), target)
         assertTrue(context.saveAttachment(file.path, uri))
         assertArrayEquals(bytes, target.readBytes())
-    }
-
-    private fun registerProvider(provider: ContentProvider) {
-        provider.attachInfo(context, ProviderInfo().apply {
-            authority = "fixtures"
-            packageName = context.packageName
-            applicationInfo = context.applicationInfo
-            exported = true
-        })
-        ShadowContentResolver.registerProviderInternal("fixtures", provider)
-    }
-
-    private abstract class FixtureProvider : ContentProvider() {
-        override fun onCreate() = true
-        override fun query(
-            uri: Uri, projection: Array<out String>?, selection: String?,
-            selectionArgs: Array<out String>?, sortOrder: String?
-        ): MatrixCursor? = null
-        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
-        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
-        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
     }
 
     private fun item(type: String, preview: String) = PasteItem(

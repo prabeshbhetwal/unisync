@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
@@ -137,7 +138,12 @@ internal fun WorkspaceDetail(page: WorkspacePage, initialIds: List<String>, acti
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = back) { Icon(UniSyncIcons.ArrowBack, "Back") }
-            Text(page.title, style = MaterialTheme.typography.titleLarge, color = UniSyncTheme.colors.text.primary)
+            Text(
+                page.title,
+                Modifier.asHeading(),
+                style = MaterialTheme.typography.titleLarge,
+                color = UniSyncTheme.colors.text.primary
+            )
         }
         val content = Modifier.fillMaxWidth().weight(1f)
         when (page) {

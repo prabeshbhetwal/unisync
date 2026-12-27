@@ -46,6 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,6 +59,7 @@ import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.NearbyPairingPrompt
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.TransportBadge
 import org.unisync.android.ui.components.UniSyncCard
@@ -77,15 +81,39 @@ fun CircleScreen(
     actions: ClipActions,
     active: Boolean,
     modifier: Modifier = Modifier,
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    openScanner: Boolean = false,
+    onScannerOpened: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var requesting by remember { mutableStateOf(false) }
+    var pairingFromQr by remember { mutableStateOf(false) }
+    val join = remember { JoinCircleDraft() }
     var showScanner by rememberSaveable { mutableStateOf(false) }
+    // Coming back to this tab must not start the camera.
+    LaunchedEffect(active) { if (!active) showScanner = false }
+    LaunchedEffect(openScanner, active) {
+        if (openScanner && active) {
+            showScanner = true
+            onScannerOpened()
+        }
+    }
     val shownNearby = remember { mutableSetOf<String>() }
     val nearby = status?.nearby.orEmpty()
     // The link is a secret, so it stays out of saved instance state.
     var scanned by remember { mutableStateOf<Pair<String, JoinReview>?>(null) }
+
+    fun reviewScan(uri: String) {
+        scope.launch {
+            reviewJoin(link = uri).fold(
+                onSuccess = { scanned = uri to it },
+                onFailure = {
+                    actions.rejectFeedback()
+                    actions.message(it.message ?: "Couldn't read that QR code.")
+                }
+            )
+        }
+    }
 
     scanned?.let { (uri, review) ->
         JoinConfirmationDialog(
@@ -93,19 +121,23 @@ fun CircleScreen(
             onCancel = { scanned = null },
             onJoin = {
                 scanned = null
+                pairingFromQr = true
                 scope.launch {
                     val res = withContext(Dispatchers.IO) {
                         runCatching { UniSyncBridge.joinWithQr(uri, review.leavesCircle, review.circle) }.getOrNull()
                     }
+                    pairingFromQr = false
                     if (res?.optBoolean("ok", false) == true) {
                         actions.confirmFeedback()
-                        actions.message("Joined your Circle")
+                        val name = res.optJSONObject("data")?.optString("peer_name").orEmpty()
+                        actions.message(if (name.isBlank()) "Joined your Circle" else "Paired with $name")
                     } else {
                         actions.rejectFeedback()
                         actions.message(
                             res?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
                                 ?: "Couldn't pair with that QR code."
                         )
+                        if (circleChanged(res)) reviewScan(uri)
                     }
                 }
             }
@@ -116,15 +148,7 @@ fun CircleScreen(
         QrScannerScreen(
             onScanned = { scannedUri ->
                 showScanner = false
-                scope.launch {
-                    reviewJoin(link = scannedUri).fold(
-                        onSuccess = { scanned = scannedUri to it },
-                        onFailure = {
-                            actions.rejectFeedback()
-                            actions.message(it.message ?: "Couldn't read that QR code.")
-                        }
-                    )
-                }
+                reviewScan(scannedUri)
             },
             onDismiss = { showScanner = false },
             modifier = modifier
@@ -145,11 +169,25 @@ fun CircleScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
+        if (pairingFromQr) {
+            item(key = "pairing-from-qr") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text("Approve this phone on the other device…", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
         item(key = "nearby-heading") {
-            Text("Nearby on this network", style = MaterialTheme.typography.titleMedium)
+            Text("Nearby on this network", Modifier.asHeading(), style = MaterialTheme.typography.titleMedium)
         }
         if (nearby.isEmpty()) {
-            item {
+            item(key = "nearby-empty") {
                 Text(
                     "No nearby devices found yet.",
                     color = UniSyncTheme.colors.text.secondary,
@@ -208,10 +246,12 @@ fun CircleScreen(
                 OutgoingNearbyPairingCard(prompt = prompt, actions = actions)
             }
         }
-        item { CircleHeaderCard() }
-        item { DevicesSection(status, actions) }
+        item(key = "circle-header") { CircleHeaderCard() }
+        item(key = "devices") { DevicesSection(status, actions) }
         item(key = "add-device") { AddDeviceCard(status, actions, active = active) }
-        item { JoinCircleCard(actions = actions, onOpenScanner = { showScanner = true }) }
+        item(key = "join-circle") {
+            JoinCircleCard(actions = actions, draft = join, onOpenScanner = { showScanner = true })
+        }
     }
 }
 
@@ -301,11 +341,16 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
             onClick = {
                 cancelling = true
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve = false) }
-                    }
+                    }.getOrNull()
                     cancelling = false
-                    actions.message("Pairing request cancelled")
+                    if (result?.optBoolean("ok") == true) {
+                        actions.message("Pairing request cancelled")
+                    } else {
+                        actions.rejectFeedback()
+                        actions.message("Couldn't cancel. Decline it on ${prompt.deviceName}.")
+                    }
                 }
             }
         ) {

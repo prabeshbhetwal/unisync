@@ -1,10 +1,7 @@
 package org.unisync.android.ui.screens
 
 import android.Manifest
-import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -66,10 +63,12 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.GlyphCircle
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.components.rememberPermissionRequest
 import org.unisync.android.ui.state.UniSyncHaptics
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -88,25 +87,12 @@ fun QrScannerScreen(
     modifier: Modifier = Modifier
 ) {
     val c = UniSyncTheme.colors
-    val context = LocalContext.current
     val view = LocalView.current
-
-    var granted by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
-    var deniedOnce by remember { mutableStateOf(false) }
-
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        granted = ok
-        if (!ok) deniedOnce = true
-    }
+    val camera = rememberPermissionRequest(Manifest.permission.CAMERA)
 
     BackHandler(onBack = onDismiss)
 
-    if (!granted) {
+    if (!camera.granted) {
         Surface(
             modifier = modifier.fillMaxSize(),
             color = c.surface.canvas,
@@ -127,7 +113,7 @@ fun QrScannerScreen(
                         onClick = onDismiss,
                         tint = c.text.primary
                     )
-                    Text("Scan QR code", style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+                    Text("Scan QR code", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, color = c.text.primary)
                 }
 
                 UniSyncCard(modifier = Modifier.fillMaxWidth()) {
@@ -144,7 +130,7 @@ fun QrScannerScreen(
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            if (deniedOnce) {
+                            if (camera.denied) {
                                 "Camera permission was denied. You can enable it in Android Settings or paste the pairing link manually in Join a Circle."
                             } else {
                                 "UniSync uses the camera only while scanning a pairing QR code on your other device. Frames stay on this phone and are never stored."
@@ -155,7 +141,7 @@ fun QrScannerScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Button(
-                            onClick = { launcher.launch(Manifest.permission.CAMERA) },
+                            onClick = camera.request,
                             shape = CircleShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = c.accent.solid,
@@ -165,7 +151,13 @@ fun QrScannerScreen(
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                         ) {
-                            Text(if (deniedOnce) "Try camera access again" else "Allow camera")
+                            Text(
+                                when {
+                                    camera.blocked -> "Open Settings"
+                                    camera.denied -> "Try camera access again"
+                                    else -> "Allow camera"
+                                }
+                            )
                         }
                         OutlinedButton(
                             onClick = onDismiss,

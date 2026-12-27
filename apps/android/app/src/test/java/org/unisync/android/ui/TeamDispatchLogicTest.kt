@@ -18,6 +18,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.unisync.android.ui.screens.EARLIER_SEND_UNKNOWN
+import org.unisync.android.ui.screens.SEND_POSSIBLY_FOUND
+import org.unisync.android.ui.screens.SEND_UNCONFIRMED
 import org.unisync.android.ui.screens.ClipAvailability
 import org.unisync.android.ui.screens.ClipOcrStatus
 import org.unisync.android.ui.screens.DispatchHistoryDirection
@@ -417,7 +420,8 @@ class TeamDispatchLogicTest {
         // Second tap confirms override and forces TTL to 900s (never Persistent 0!).
         assertTrue(controller.tapShieldOverride(clipSecretId))
         assertEquals(setOf(clipSecretId), controller.state.overriddenClipIds)
-        assertEquals(900L, controller.state.ttlSecs)
+        assertEquals(DispatchTtlPreset.PERSISTENT.secs, controller.state.ttlSecs)
+        assertEquals(900L, controller.state.validateTeamSend().effectiveTtlSecs)
 
         // Switching to STRICT clears overrides and blocks send.
         controller.setShieldPolicy(DispatchShieldPolicy.STRICT)
@@ -926,6 +930,51 @@ class TeamDispatchLogicTest {
         assertEquals(dispatchMayaId, retried.getOrThrow().retriedFromDispatchId)
         assertEquals(batchIdRetry, retried.getOrThrow().batch.batchId)
         assertEquals(DispatchSection.RECEIPTS, controller.state.section)
+    }
+
+    @Test
+    fun aSendWhoseAnswerWasLostIsNeverSentTwice() = runBlocking {
+        for (receiptsFail in listOf(false, true)) {
+            var submissions = 0
+            var receiptsDown = false
+            val controller = TeamDispatchController(TeamDispatchRepository(WorkspaceTransport { op, _ ->
+                when (op) {
+                    "teams.list" -> syntheticTeamsJson()
+                    "dispatch.clips" -> JSONObject()
+                        .put("local_user_id", selfUserId)
+                        .put("local_device_id", selfDeviceId)
+                        .put("clips", JSONArray().put(clipJson(clipCleanId)))
+                    "dispatch.screen" -> syntheticScreenJson(includeSecret = false)
+                    "dispatch.receipts" -> {
+                        check(!receiptsDown) { "Vault is busy" }
+                        JSONObject().put("batches", JSONArray().apply {
+                            if (submissions > 0) {
+                                put(syntheticBatchReceiptJson().put("created_at_ms", System.currentTimeMillis()))
+                            }
+                        })
+                    }
+                    "dispatch.send" -> {
+                        submissions++
+                        receiptsDown = receiptsFail
+                        error("The answer was lost")
+                    }
+                    else -> JSONObject().put("dispatches", JSONArray())
+                }
+            }))
+            controller.loadInitial(listOf(clipCleanId))
+            val first = controller.submitTeamSend()
+            assertTrue(first.isFailure)
+            if (!receiptsFail) assertEquals(SEND_POSSIBLY_FOUND, controller.state.dispatchError)
+            if (receiptsFail) {
+                assertEquals(SEND_UNCONFIRMED, controller.state.dispatchError)
+                assertEquals(EARLIER_SEND_UNKNOWN, controller.submitTeamSend().exceptionOrNull()?.message)
+                receiptsDown = false
+                assertEquals(SEND_POSSIBLY_FOUND, controller.submitTeamSend().exceptionOrNull()?.message)
+            }
+            assertEquals(1, submissions)
+            assertEquals(DispatchSection.RECEIPTS, controller.state.section)
+            assertEquals(batchId1, controller.state.focusedBatchId)
+        }
     }
 
     @Test

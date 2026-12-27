@@ -40,7 +40,11 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,6 +79,7 @@ import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.parseColorClip
+import org.unisync.android.ui.state.raiseDownloadLimitLabel
 import org.unisync.android.ui.state.rememberFullImageBitmap
 import org.unisync.android.ui.state.summarizeJsonLocally
 import org.unisync.android.ui.state.textStats
@@ -168,7 +173,8 @@ private fun DetailBody(
     draft: String,
     onDraftChange: (String) -> Unit,
     onViewImage: (() -> Unit) -> Unit,
-    onCopyValue: (String) -> Unit
+    onCopyValue: (String) -> Unit,
+    maskCodes: Boolean
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -341,7 +347,7 @@ private fun DetailBody(
 
         ClipKind.OTP -> {
             val otp = item.otpInfo
-            var revealed by remember(item.id) { mutableStateOf(true) }
+            var revealed by remember(item.id, maskCodes) { mutableStateOf(!maskCodes) }
             if (otp != null) {
                 Row(
                     modifier = Modifier
@@ -369,7 +375,7 @@ private fun DetailBody(
                         otp.serviceName,
                         otp.channel.displayLabel,
                         otp.senderLabel,
-                        "Expires in ${formatOtpCountdown(item.expiresAtMs)}"
+                        "Expires in ${formatOtpCountdown(item.codeExpiresAtMs)}"
                     ).joinToString(" · "),
                     style = UniSyncCaption,
                     color = c.text.secondary
@@ -425,7 +431,7 @@ fun ClipDetailSheet(
     onSave: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
-    onSaveEdit: (String) -> Unit,
+    onSaveEdit: suspend (String) -> Boolean,
     onUpdateTags: (List<String>) -> Unit,
     onViewImage: (() -> Unit) -> Unit,
     attachmentRequest: AttachmentRequest?,
@@ -434,6 +440,8 @@ fun ClipDetailSheet(
     onActivateEntity: (DetectedEntity) -> Unit = {},
     onBurnOtp: (() -> Unit)? = null,
     onDismissOtp: (() -> Unit)? = null,
+    onMuteOtpSender: (() -> Unit)? = null,
+    maskCodes: Boolean = false,
     receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
     onOpenReceipts: (() -> Unit)? = null,
     onCopyCleanUrl: (() -> Unit)? = null,
@@ -444,32 +452,52 @@ fun ClipDetailSheet(
     val kind = item.kind()
     val editable = kind == ClipKind.TEXT || kind == ClipKind.CODE || kind == ClipKind.RICH || kind == ClipKind.URL
     val supportsPlainCopy = !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
-    var editing by remember(item.id, item.updatedMs) { mutableStateOf(false) }
+    val edit = viewModel<ClipEditDraft>()
+    val editing = editable && edit.isEditing(item.id)
     val needsFullText = remember(item.id, item.updatedMs) {
         !item.isAttachment && item.totalSizeBytes > item.previewText.encodeToByteArray().size
     }
-    var fullTextReady by remember(item.id, item.updatedMs) { mutableStateOf(!needsFullText) }
-    var fullText by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
-    var draft by remember(item.id, item.updatedMs) { mutableStateOf(item.displayText()) }
+    // Keyed on the clip only, so a pin or tag from another device doesn't close an edit.
+    var fullTextReady by remember(item.id) { mutableStateOf(!needsFullText) }
+    var fullTextFailed by remember(item.id) { mutableStateOf(false) }
+    var fullTextRetry by remember(item.id) { mutableIntStateOf(0) }
+    var fullText by remember(item.id) { mutableStateOf(item.displayText()) }
+    // The clip version [fullText] was read from. Saving waits until a newer one has been compared.
+    var fullTextMs by remember(item.id) { mutableStateOf<Long?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
 
-    LaunchedEffect(item.id, item.updatedMs) {
-        if (needsFullText) {
+    LaunchedEffect(item.id, item.updatedMs, fullTextRetry) {
+        fullTextFailed = false
+        if (!needsFullText) {
+            fullText = item.displayText()
+            fullTextReady = true
+            fullTextMs = item.updatedMs
+        } else {
             val hydrated = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.itemText(item.id)?.text }.getOrNull()
             }
             if (!hydrated.isNullOrEmpty()) {
                 fullText = hydrated
-                draft = hydrated
                 fullTextReady = true
+                fullTextMs = item.updatedMs
+            } else {
+                fullTextReady = false
+                fullTextFailed = true
             }
         }
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            // A save under way still needs the draft in case it fails.
+            if (!edit.saving) edit.stop()
+            onDismiss()
+        },
         sheetState = sheetState,
+        properties = ModalBottomSheetProperties(
+            securePolicy = if (item.isOtp) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+        ),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = c.surface.base,
         contentColor = c.text.primary,
@@ -488,7 +516,7 @@ fun ClipDetailSheet(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(kindIcon(kind), null, tint = kindTint(kind), modifier = Modifier.size(24.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(kind.label, style = MaterialTheme.typography.titleMedium, color = c.text.primary)
+                    Text(kind.label, Modifier.asHeading(), style = MaterialTheme.typography.titleMedium, color = c.text.primary)
                     Text(
                         text = listOfNotNull(
                             item.sourceAppName,
@@ -513,11 +541,25 @@ fun ClipDetailSheet(
                 resolvedText = fullText,
                 kind = kind,
                 editing = editing,
-                draft = draft,
-                onDraftChange = { draft = it },
+                draft = edit.text,
+                onDraftChange = { if (!edit.saving) edit.text = it },
                 onViewImage = onViewImage,
-                onCopyValue = onCopyValue
+                onCopyValue = onCopyValue,
+                maskCodes = maskCodes
             )
+
+            if (fullTextFailed) {
+                TextButton(
+                    onClick = { fullTextRetry++ },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) { Text("Couldn't load the full text · Retry") }
+            }
+            if (editing && fullTextReady && edit.conflictsWith(fullText)) {
+                ClipEditConflict(
+                    onKeepMine = { edit.keepMine(fullText) },
+                    onUseTheirs = { edit.start(item.id, fullText) }
+                )
+            }
 
             if (!editing) {
                 org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
@@ -540,11 +582,9 @@ fun ClipDetailSheet(
             if (editing) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = {
-                            onSaveEdit(draft)
-                            editing = false
-                        },
-                        enabled = draft.isNotBlank() && draft != fullText,
+                        onClick = { edit.save(onSaveEdit) },
+                        enabled = !edit.saving && fullTextMs == item.updatedMs && !edit.conflictsWith(fullText) &&
+                            edit.text.isNotBlank() && edit.text != fullText,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
@@ -553,12 +593,10 @@ fun ClipDetailSheet(
                             containerColor = c.accent.solid,
                             contentColor = c.accent.onSolid
                         )
-                    ) { Text("Save changes") }
+                    ) { Text(if (edit.saving) "Saving…" else "Save changes") }
                     OutlinedButton(
-                        onClick = {
-                            editing = false
-                            draft = fullText
-                        },
+                        onClick = edit::stop,
+                        enabled = !edit.saving,
                         modifier = Modifier.heightIn(min = 48.dp),
                         shape = CircleShape
                     ) { Text("Cancel") }
@@ -641,7 +679,7 @@ fun ClipDetailSheet(
                         }
                     } else if (editable) {
                         OutlinedButton(
-                            onClick = { editing = true },
+                            onClick = { edit.start(item.id, fullText) },
                             enabled = fullTextReady,
                             modifier = Modifier
                                 .weight(1f)
@@ -688,13 +726,13 @@ fun ClipDetailSheet(
                                 enabled = attachmentRequest == null,
                                 onClick = onRaiseDownloadLimit,
                                 modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Raise limit") }
+                            ) { Text(raiseDownloadLimitLabel(item.totalSizeBytes)) }
                         }
                     }
                 }
-                if (item.isOtp && onBurnOtp != null && onDismissOtp != null) {
+                if (item.isOtp && onDismissOtp != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
+                        if (onBurnOtp != null) OutlinedButton(
                             onClick = onBurnOtp,
                             modifier = Modifier
                                 .weight(1f)
@@ -712,8 +750,14 @@ fun ClipDetailSheet(
                                 .heightIn(min = 48.dp),
                             shape = CircleShape
                         ) {
-                            Text("Not an OTP", color = c.text.secondary)
+                            Text("Dismiss", color = c.text.secondary)
                         }
+                    }
+                    if (onMuteOtpSender != null) {
+                        TextButton(
+                            onClick = onMuteOtpSender,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) { Text("Mute this sender", color = c.text.secondary) }
                     }
                 }
                 TextButton(

@@ -68,6 +68,7 @@ import org.unisync.android.ui.components.AccentPicker
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
@@ -75,8 +76,13 @@ import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.UpdateDownload
+import androidx.compose.runtime.DisposableEffect
+import org.unisync.android.ui.state.clearRelay
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.openUrl
+import org.unisync.android.ui.state.sameRelayServer
+import org.unisync.android.ui.state.saveRelay
 import org.unisync.android.ui.theme.EdgeTimelineSide
 import org.unisync.android.ui.theme.ThemeMode
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -130,7 +136,7 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableLongStateOf(0L) }
     val updateInfo = initialUpdate
     var checkingUpdate by remember { mutableStateOf(false) }
-    var installingUpdate by remember { mutableStateOf(false) }
+    val installingUpdate = UpdateDownload.running
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingInstallVersion by rememberSaveable { mutableStateOf<String?>(null) }
     var editingDeviceName by remember { mutableStateOf(false) }
@@ -210,6 +216,22 @@ fun SettingsScreen(
             pendingInstallApkPath = null
             pendingInstallVersion = null
         }
+    }
+
+    DisposableEffect(Unit) {
+        UpdateDownload.settingsVisible = true
+        onDispose { UpdateDownload.settingsVisible = false }
+    }
+    LaunchedEffect(UpdateDownload.ready) {
+        val ready = UpdateDownload.ready ?: return@LaunchedEffect
+        UpdateDownload.ready = null
+        installVerifiedApkOrRequestPermission(ready.apk, ready.version)
+    }
+    LaunchedEffect(UpdateDownload.error) {
+        val error = UpdateDownload.error ?: return@LaunchedEffect
+        UpdateDownload.error = null
+        actions.rejectFeedback()
+        actions.message(error)
     }
 
     LaunchedEffect(Unit) {
@@ -378,24 +400,44 @@ fun SettingsScreen(
                     }
                 )
                 SettingRow(
+                    title = "Put new copies on this phone's clipboard",
+                    subtitle = when {
+                        !prefs.automaticClipboardSync -> "Paused while Automatic clipboard sync is off on this device."
+                        prefs.pasteIncomingClips -> "Text copied on your other devices is ready to paste here, even when UniSync isn't on screen. It replaces what is on this phone's clipboard, including something you just copied here."
+                        else -> "New text is announced quietly, with a Copy button."
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = prefs.pasteIncomingClips,
+                            enabled = prefs.automaticClipboardSync,
+                            role = Role.Switch,
+                            onValueChange = prefs::updatePasteIncomingClips
+                        ),
+                    trailing = {
+                        UniSyncSwitch(
+                            checked = prefs.pasteIncomingClips,
+                            onCheckedChange = null,
+                            enabled = prefs.automaticClipboardSync
+                        )
+                    }
+                )
+                SwitchRow(
                     title = "Capture clipboard when UniSync opens",
                     subtitle = if (prefs.automaticClipboardSync) {
                         "Reads your clipboard when UniSync opens or is in focus."
                     } else {
                         "Paused while Automatic clipboard sync is off on this device."
                     },
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = prefs.autoCaptureOnOpen,
-                            onCheckedChange = prefs::updateAutoCaptureOnOpen,
-                            enabled = prefs.automaticClipboardSync
-                        )
-                    }
+                    checked = prefs.autoCaptureOnOpen,
+                    onCheckedChange = prefs::updateAutoCaptureOnOpen,
+                    enabled = prefs.automaticClipboardSync
                 )
-                SettingRow(
+                SwitchRow(
                     title = "Local-only deletes",
                     subtitle = "Removing a clip here won't remove it from your other devices.",
-                    trailing = { UniSyncSwitch(prefs.localOnlyDeletes, prefs::updateLocalOnlyDeletes) }
+                    checked = prefs.localOnlyDeletes,
+                    onCheckedChange = prefs::updateLocalOnlyDeletes
                 )
                 SettingsDivider()
                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -483,26 +525,26 @@ fun SettingsScreen(
                 SettingRow("Spaces", subtitle = "Personal, Work, Work Safe and routing rules",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
                 SettingsDivider()
-                SettingRow(
+                SwitchRow(
                     title = "Arrival banners",
                     subtitle = "Show a banner in UniSync when another device sends a clip.",
-                    trailing = { UniSyncSwitch(prefs.remoteArrivals, prefs::updateRemoteArrivals) }
+                    checked = prefs.remoteArrivals,
+                    onCheckedChange = prefs::updateRemoteArrivals
                 )
-                SettingRow(
+                SwitchRow(
                     title = "Fetch link titles",
                     subtitle = "Visit eligible public URLs when you copy them. The site sees your network address and the title can sync with the clip.",
-                    trailing = {
-                        UniSyncSwitch(prefs.linkPreviews, { enabled ->
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
-                                    }
+                    checked = prefs.linkPreviews,
+                    onCheckedChange = { enabled ->
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    UniSyncBridge.workspace("workspace.linkPreviews", org.json.JSONObject().put("enabled", enabled))
                                 }
-                                if (result.isSuccess) prefs.updateLinkPreviews(enabled)
-                                else actions.message("Couldn’t change link previews")
                             }
-                        })
+                            if (result.isSuccess) prefs.updateLinkPreviews(enabled)
+                            else actions.message("Couldn’t change link previews")
+                        }
                     }
                 )
                 SettingsDivider()
@@ -605,31 +647,7 @@ fun SettingsScreen(
                                     ) {
                                         installVerifiedApkOrRequestPermission(File(cachedPath), info.latestVersion)
                                     } else {
-                                        installingUpdate = true
-                                        scope.launch(Dispatchers.IO) {
-                                            val updateDir = File(context.cacheDir, "updates").apply { mkdirs() }
-                                            val res = runCatching {
-                                                UniSyncBridge.downloadVerifiedUpdate(updateDir.absolutePath)
-                                            }.getOrNull()
-                                            withContext(Dispatchers.Main) {
-                                                installingUpdate = false
-                                                if (res?.optBoolean("ok", false) == true) {
-                                                    val apkPath = UniSyncBridge.parseVerifiedUpdatePath(res)
-                                                    if (!apkPath.isNullOrBlank()) {
-                                                        installVerifiedApkOrRequestPermission(File(apkPath), info.latestVersion)
-                                                    } else {
-                                                        actions.rejectFeedback()
-                                                        actions.message("Couldn't locate verified update package. Please try again.")
-                                                    }
-                                                } else {
-                                                    actions.rejectFeedback()
-                                                    actions.message(
-                                                        res?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
-                                                            ?: "Update verification failed"
-                                                    )
-                                                }
-                                            }
-                                        }
+                                        UpdateDownload.start(context, info.latestVersion)
                                     }
                                 },
                                 enabled = !installingUpdate,
@@ -671,7 +689,7 @@ fun SettingsScreen(
             SettingsGroup("Advanced", UniSyncIcons.Settings) {
                 SettingRow(
                     title = "Custom Relay Server",
-                    subtitle = if (prefs.relayActive) "Connected to your self-hosted relay." else "Optional self-hosted relay for offline syncing.",
+                    subtitle = if (prefs.relayActive) "Your self-hosted relay is set up." else "Optional self-hosted relay for offline syncing.",
                     onClick = { advancedExpanded = !advancedExpanded },
                     trailing = {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -704,12 +722,16 @@ fun SettingsScreen(
                             colors = uniSyncFieldColors(),
                             modifier = Modifier.fillMaxWidth()
                         )
+                        val reusesToken = prefs.hasRelayToken && sameRelayServer(prefs.relayUrl, relayUrlDraft)
                         OutlinedTextField(
                             value = relayToken,
                             onValueChange = { relayToken = it },
                             label = { Text("Access token (optional)") },
-                            placeholder = if (prefs.hasRelayToken) {
+                            placeholder = if (reusesToken) {
                                 { Text("Token saved") }
+                            } else null,
+                            supportingText = if (prefs.hasRelayToken && !reusesToken && relayUrlDraft.isNotBlank()) {
+                                { Text("This is a different server. Enter its token if it needs one.") }
                             } else null,
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
@@ -724,34 +746,12 @@ fun SettingsScreen(
                                     val enteredToken = relayToken.trim()
                                     scope.launch {
                                         val saved = withContext(Dispatchers.IO) {
-                                            if (trimmedUrl.isEmpty()) {
-                                                prefs.updateRelayUrl("")
-                                                prefs.updateRelayToken("")
-                                                val ok = runCatching {
-                                                    UniSyncBridge.configureRelay("", "").optBoolean("ok", true)
-                                                }.getOrDefault(false)
-                                                prefs.updateRelayActive(false)
-                                                ok to "Relay disabled"
-                                            } else {
-                                                val effectiveToken = if (enteredToken.isNotEmpty()) {
-                                                    if (!prefs.updateRelayToken(enteredToken)) {
-                                                        return@withContext false to "Couldn't save relay token securely"
-                                                    }
-                                                    enteredToken
-                                                } else {
-                                                    prefs.readRelayToken()
-                                                }
-                                                prefs.updateRelayUrl(trimmedUrl)
-                                                val ok = runCatching {
-                                                    UniSyncBridge.configureRelay(trimmedUrl, effectiveToken).optBoolean("ok", true)
-                                                }.getOrDefault(false)
-                                                prefs.updateRelayActive(ok)
-                                                ok to if (ok) "Relay saved" else "Couldn't apply relay"
-                                            }
+                                            if (trimmedUrl.isEmpty()) clearRelay(prefs)
+                                            else saveRelay(prefs, trimmedUrl, enteredToken)
                                         }
                                         relayToken = ""
-                                        if (saved.first) actions.confirmFeedback() else actions.rejectFeedback()
-                                        actions.message(saved.second)
+                                        if (saved.ok) actions.confirmFeedback() else actions.rejectFeedback()
+                                        actions.message(saved.message)
                                     }
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
@@ -763,13 +763,9 @@ fun SettingsScreen(
                                         relayUrlDraft = ""
                                         relayToken = ""
                                         scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                prefs.updateRelayUrl("")
-                                                prefs.updateRelayToken("")
-                                                prefs.updateRelayActive(false)
-                                                runCatching { UniSyncBridge.configureRelay("", "") }
-                                            }
-                                            actions.message("Relay cleared")
+                                            val cleared = withContext(Dispatchers.IO) { clearRelay(prefs) }
+                                            if (!cleared.ok) actions.rejectFeedback()
+                                            actions.message(cleared.message)
                                         }
                                     },
                                     modifier = Modifier.heightIn(min = 48.dp)

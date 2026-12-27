@@ -64,6 +64,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.QrCodeCard
 import org.unisync.android.ui.components.SectionLabel
@@ -440,7 +441,7 @@ private fun TeamCreation(enabled: Boolean, submit: (TeamCommand) -> Unit) {
     UniSyncCard(Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val tooLong = name.trim().encodeToByteArray().size > 64
-            Text("Create a team", style = MaterialTheme.typography.titleLarge)
+            Text("Create a team", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), enabled, singleLine = true,
                 label = { Text("Team name") }, isError = tooLong)
             if (tooLong) Text("Use up to 64 bytes for the name.", color = MaterialTheme.colorScheme.error)
@@ -506,7 +507,7 @@ private fun TeamJoinForm(
     }.toMap()
     UniSyncCard(Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Use an invite", style = MaterialTheme.typography.titleLarge)
+            Text("Use an invite", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge)
             TeamNote("You’ll share your name ($profile) and device with the team. Use invites only from hosts you trust.")
             val isLink = credential.trim().startsWith("unisync://team/v1/")
             val selectedRoom = if (roomId.isEmpty()) rooms.singleOrNull() else rooms.find { it.teamKey == roomId }

@@ -58,7 +58,7 @@ internal data class TeamShareReview(
     fun validTargets(selections: Map<String, TeamShareSelection>): Boolean =
         selections.filterValues { !it.isEmpty }.all { (teamId, selection) ->
             val roster = rosters.firstOrNull { it.id == teamId }
-            val allowed = TeamDispatchLogic.nonSelfMembers(roster, selfUserId).map { it.id }
+            val allowed = ShareSheetLogic.receivers(roster, selfUserId).map { it.id }
             allowed.isNotEmpty() && allowed.containsAll(selection.userIds)
         }
 }
@@ -90,7 +90,7 @@ internal object ShareSheetLogic {
             val version = clip.reviewVersion
             check(version != null && version.matches(Regex("[0-9a-fA-F]{64}"))) { "Missing clip review version." }
             versions[id] = version
-            val verdict = checkNotNull(screen.verdicts[id]) { "Shield review incomplete." }
+            val verdict = checkNotNull(screen.verdicts[id]) { "The safety check is not finished." }
             check(screen.pendingOcrCount == 0 && clip.ocrStatus != ClipOcrStatus.PENDING && !verdict.pendingOcrAdvisory) {
                 "OCR is still scanning. Review again after scanning finishes."
             }
@@ -101,9 +101,9 @@ internal object ShareSheetLogic {
                 warnings += "Layer ${finding.layer} · ${finding.label} — ${finding.reason}"
             }
             if (verdict.excludedByDefault) {
-                check(verdict.isOverridable) { "Shield blocked this clip. It cannot be shared." }
+                check(verdict.isOverridable) { "This clip looks private and can't be shared." }
                 overrides += id
-                warnings += "Overriding Shield limits availability to 15 minutes."
+                warnings += "Sharing it anyway limits availability to 15 minutes."
             }
         }
         return TeamShareReview(rosters, clips.localUserId, versions, warnings.toList(), overrides)
@@ -119,25 +119,29 @@ internal object ShareSheetLogic {
         return TeamShareSelection(allMembers = false, userIds = next)
     }
 
+    /** Who a share to [roster] can reach: everyone but the user, if they have a device in the team. */
+    fun receivers(roster: TeamRoster?, selfUserId: String?): List<TeamRosterMember> =
+        TeamDispatchLogic.nonSelfMembers(roster, selfUserId).filter { it.devices.isNotEmpty() }
+
+    /**
+     * Names every recipient in [rosters], the list on screen, so someone who joins a team after the
+     * user pressed Send is not included.
+     */
+    fun explicitTargets(
+        selections: Map<String, TeamShareSelection>,
+        rosters: List<TeamRoster>,
+        selfUserId: String?
+    ): Map<String, TeamShareSelection> = selections.mapValues { (teamId, selection) ->
+        val ids = receivers(rosters.firstOrNull { it.id == teamId }, selfUserId).map { it.id }.toSet()
+        TeamShareSelection(userIds = if (selection.allMembers) ids else selection.userIds intersect ids)
+    }
+
     /** Live recipient count: distinct recipient users across every targeted team. */
     fun recipientCount(
         selections: Map<String, TeamShareSelection>,
         rosters: List<TeamRoster>,
         selfUserId: String?
-    ): Int {
-        val recipients = mutableSetOf<String>()
-        for ((teamId, selection) in selections) {
-            if (selection.isEmpty) continue
-            val roster = rosters.firstOrNull { it.id == teamId } ?: continue
-            val members = TeamDispatchLogic.nonSelfMembers(roster, selfUserId)
-            if (selection.allMembers) {
-                recipients += members.map { it.id }
-            } else {
-                recipients += selection.userIds.filter { uid -> members.any { it.id == uid } }
-            }
-        }
-        return recipients.size
-    }
+    ): Int = explicitTargets(selections, rosters, selfUserId).values.flatMap { it.userIds }.toSet().size
 
     /** Validation per the wire contract: 1–32 targets, each with members or explicit all_members. */
     fun validateTargets(selections: Map<String, TeamShareSelection>): String? {
@@ -179,7 +183,7 @@ internal object ShareSheetLogic {
         undoDelaySecs: Int,
         overrideIds: Set<String> = emptySet()
     ): JSONObject {
-        require(messageFits(teamMessage)) { "Message exceeds $MAX_MESSAGE_BYTES UTF-8 bytes" }
+        require(messageFits(teamMessage)) { "This message is too long" }
         require(itemIds.isNotEmpty() && itemIds.size <= 256 && reviewVersions.keys.containsAll(itemIds)) {
             "Review every clip before sending."
         }
@@ -204,7 +208,7 @@ internal object ShareSheetLogic {
 
     /** Builds `share.setMetadata` args; blank descriptions clear via explicit null. */
     fun buildSetMetadataRequest(itemId: String, ticket: String, description: String): JSONObject {
-        require(messageFits(description)) { "Description exceeds $MAX_MESSAGE_BYTES UTF-8 bytes" }
+        require(messageFits(description)) { "This description is too long" }
         return JSONObject()
             .put("item_id", itemId)
             .put("ticket", ticket)
@@ -258,11 +262,11 @@ internal object ShareSheetLogic {
  * Compose-observable share draft. Every destination keeps its own private text field;
  * switching [destination] never copies content between them.
  */
-internal class ShareDraftState {
+internal class ShareDraftState(caption: String = "") {
     var destination by mutableStateOf(ShareDestination.CLIPBOARD)
-    var clipboardDescription by mutableStateOf("")
-    var circleNote by mutableStateOf("")
-    var teamMessage by mutableStateOf("")
+    var clipboardDescription by mutableStateOf(caption)
+    var circleNote by mutableStateOf(caption)
+    var teamMessage by mutableStateOf(caption)
     var tagsText by mutableStateOf("")
     var circleDeviceIds by mutableStateOf(setOf<String>())
     var teamSelections by mutableStateOf(mapOf<String, TeamShareSelection>())
@@ -270,6 +274,9 @@ internal class ShareDraftState {
     var undoDelaySecs by mutableIntStateOf(10)
 
     var busy by mutableStateOf(false)
+
+    /** Set when Send was pressed before the content was saved: the saved copy is checked, then sent. */
+    var sendAfterReview by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var notice by mutableStateOf<String?>(null)
     var pendingUndoId by mutableStateOf<String?>(null)

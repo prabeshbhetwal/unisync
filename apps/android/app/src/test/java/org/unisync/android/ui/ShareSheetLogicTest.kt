@@ -556,6 +556,63 @@ class ShareSheetLogicTest {
     }
 
     @Test
+    fun `a whole team send names only the members shown when Send was pressed`() = runBlocking {
+        val shown = mapOf(teamAId to TeamShareSelection(allMembers = true))
+        val grown = rosters.map { if (it.id == teamAId) it.copy(members = it.members + member(priyaUserId, "Priya")) else it }
+        val sent = mutableListOf<JSONObject>()
+        val repository = ShareSheetRepository(WorkspaceTransport { _, args ->
+            sent += args.getJSONArray("team_targets").getJSONObject(0)
+            JSONObject().put("state", "complete").put("results", JSONArray()
+                .put(JSONObject().put("team_id", teamAId).put("submitted", true)))
+        })
+        fun review(members: List<TeamRoster>) =
+            TeamShareReview(members, selfUserId, mapOf("clip" to "a".repeat(64)), emptyList(), emptySet())
+        suspend fun send(selections: Map<String, TeamShareSelection>, members: List<TeamRoster>) = coroutineScope {
+            val draft = ShareDraftState().apply { teamSelections = selections }
+            TeamShareSession(this, repository, draft) {}.send(listOf("clip"), review(members), null)
+        }
+
+        // Pressed with two recipients on screen; a third joined before the saved clip was checked.
+        send(ShareSheetLogic.explicitTargets(shown, rosters, selfUserId), grown)
+        send(shown, rosters)
+        assertEquals(2, sent.size)
+        sent.forEach { target ->
+            assertFalse(target.has("all_members"))
+            assertEquals(JSONArray(listOf(arjunUserId, mayaUserId).sorted()).toString(),
+                target.getJSONArray("recipient_user_ids").toString())
+        }
+    }
+
+    @Test
+    fun `whole team leaves out members without a device`() {
+        val team = TeamRoster(teamAId, "Design Lab",
+            listOf(member(selfUserId, "Me"), member(mayaUserId, "Maya"), member(arjunUserId, "Arjun", devices = 0)))
+        val shown = mapOf(teamAId to TeamShareSelection(allMembers = true))
+        assertEquals(1, ShareSheetLogic.recipientCount(shown, listOf(team), selfUserId))
+        assertEquals(setOf(mayaUserId),
+            ShareSheetLogic.explicitTargets(shown, listOf(team), selfUserId).getValue(teamAId).userIds)
+        val picked = mapOf(teamAId to TeamShareSelection(userIds = setOf(mayaUserId, arjunUserId)))
+        assertEquals(1, ShareSheetLogic.recipientCount(picked, listOf(team), selfUserId))
+        assertFalse(reviewOf(team).validTargets(picked))
+        assertTrue(reviewOf(team).validTargets(shown))
+    }
+
+    @Test
+    fun `a team where nobody has a device can't be sent to`() {
+        val team = TeamRoster(teamAId, "Design Lab", listOf(member(selfUserId, "Me"), member(mayaUserId, "Maya", devices = 0)))
+        for (selection in listOf(TeamShareSelection(allMembers = true), TeamShareSelection(userIds = setOf(mayaUserId)))) {
+            val selections = mapOf(teamAId to selection)
+            assertTrue(ShareSheetLogic.receivers(team, selfUserId).isEmpty())
+            assertEquals(0, ShareSheetLogic.recipientCount(selections, listOf(team), selfUserId))
+            assertTrue(ShareSheetLogic.explicitTargets(selections, listOf(team), selfUserId).getValue(teamAId).isEmpty)
+            assertFalse(reviewOf(team).validTargets(selections))
+        }
+    }
+
+    private fun reviewOf(team: TeamRoster) =
+        TeamShareReview(listOf(team), selfUserId, mapOf("clip" to "a".repeat(64)), emptyList(), emptySet())
+
+    @Test
     fun `unavailable identity and self-only teams have no recipients`() {
         val selected = mapOf(teamAId to TeamShareSelection(allMembers = true))
         assertEquals(0, ShareSheetLogic.recipientCount(selected, rosters, null))

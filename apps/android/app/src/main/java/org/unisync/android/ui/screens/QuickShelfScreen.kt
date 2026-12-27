@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -77,6 +79,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,9 +87,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -121,13 +127,14 @@ import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
-import org.unisync.android.ui.components.UniSyncSwitch
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.parseClipTags
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
@@ -139,6 +146,8 @@ import org.unisync.android.ui.state.computeDeliveryReceiptState
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.hasTrackingParams
 import org.unisync.android.ui.state.kind
+import org.unisync.android.ui.state.muteOtpSender
+import org.unisync.android.ui.state.otpSender
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.summarizeJsonLocally
@@ -1401,12 +1410,17 @@ internal data class QuickShelfUiState(
     )
 }
 
+/** How long the engine keeps a removed clip whole. */
+private const val UNDO_GRACE_MS = 120_000L
+
 internal class QuickShelfController(
     private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport,
     private val clipboardWriter: (text: String, html: String?, sensitive: Boolean) -> Unit = { _, _, _ -> error("Clipboard unavailable") },
+    private val now: () -> Long = { SystemClock.elapsedRealtime() },
     private val onFeedback: (message: String, isError: Boolean) -> Unit = { _, _ -> }
 ) {
     private val _uiState = MutableStateFlow(QuickShelfUiState())
+    private val deletedAt = mutableMapOf<String, Long>()
     val uiState: StateFlow<QuickShelfUiState> = _uiState.asStateFlow()
 
     private var appliedInitialDefaultTab = false
@@ -1660,7 +1674,7 @@ internal class QuickShelfController(
                 onFeedback("Couldn't write to clipboard", true)
                 return null
             }
-            if (burnOtp && clip.isOtp) {
+            if (burnOtp && clip.pasteItem.codeCanBeBurned) {
                 val consumed = this.burnOtp(clip.id)
                 return copyResp.copy(burned = consumed?.ok == true && consumed.affectedCount > 0)
             }
@@ -1687,8 +1701,13 @@ internal class QuickShelfController(
         }
     }
 
+    /** The engine restores all of these or none, so leave out what it may have cleaned up already. */
+    private fun restorable(ids: List<String>): List<String> =
+        ids.filter { id -> deletedAt[id]?.let { now() - it < UNDO_GRACE_MS } ?: true }
+
     suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean): ShelfActionResponse? {
         if (itemIds.isEmpty()) return null
+        val requestedAt = now()
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
                 QuickShelfCodec.encodeActionArgs("delete", itemId = itemIds.first(), localOnly = localOnly)
@@ -1699,10 +1718,12 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
+                actionResp.itemIds.forEach { deletedAt[it] = requestedAt }
                 _uiState.update { current ->
                     current.copy(
                         selectedClipIds = current.selectedClipIds.filterNot { it in itemIds },
-                        lastDeletedClipIds = actionResp.itemIds
+                        // One Undo covers everything on offer, so a second delete keeps the first restorable.
+                        lastDeletedClipIds = restorable((current.lastDeletedClipIds + actionResp.itemIds).distinct())
                     )
                 }
                 onFeedback(
@@ -1720,8 +1741,13 @@ internal class QuickShelfController(
     }
 
     suspend fun restoreDeletedClips(): ShelfActionResponse? {
-        val ids = _uiState.value.lastDeletedClipIds
-        if (ids.isEmpty()) return null
+        if (_uiState.value.lastDeletedClipIds.isEmpty()) return null
+        val ids = restorable(_uiState.value.lastDeletedClipIds)
+        if (ids.isEmpty()) {
+            _uiState.update { it.copy(lastDeletedClipIds = emptyList()) }
+            onFeedback("It's too late to undo this", true)
+            return null
+        }
         val res = runSuspendCatching {
             val args = if (ids.size == 1) {
                 QuickShelfCodec.encodeActionArgs("restore", itemId = ids.first())
@@ -1878,7 +1904,7 @@ internal class QuickShelfController(
         )
     }
 
-    suspend fun dismissOtp(itemId: String, suppressSender: Boolean = true): ShelfActionResponse? {
+    suspend fun dismissOtp(itemId: String, suppressSender: Boolean = false): ShelfActionResponse? {
         val res = runSuspendCatching {
             QuickShelfCodec.parseActionResponse(
                 transport.request(
@@ -1889,7 +1915,7 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                onFeedback(if (suppressSender) "Dismissed · sender muted" else "Marked as not an OTP", false)
+                onFeedback(if (suppressSender) "Dismissed · sender muted" else "Code dismissed", false)
                 refresh(includeState = true)
                 actionResp
             },
@@ -2060,7 +2086,7 @@ internal class QuickShelfController(
         val willBeWorkSafe = workSafe ?: currentSpaces.workSafe
         val willBeEnabled = enabled ?: currentSpaces.enabled
         if (willBeEnabled && willBeWorkSafe && activeScope != null && activeScope != ShelfSpaceScope.WORK) {
-            onFeedback("Work Safe is ON · Unlock to view Personal Space", true)
+            onFeedback("Work Safe is on. Turn it off to view Personal Space.", true)
             return null
         }
         if (changingSpace) return null
@@ -2097,7 +2123,7 @@ internal class QuickShelfController(
         val spaces = _uiState.value.spaces
         if (!spaces.enabled) return null
         if (spaces.workSafe) {
-            onFeedback("Work Safe is ON · Personal Space locked", true)
+            onFeedback("Work Safe is on. Personal clips are hidden.", true)
             return null
         }
         val order = listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH)
@@ -2365,7 +2391,7 @@ internal fun QuickShelfContent(
         if (mode == ShelfCopyMode.DEFAULT && clip.pasteItem.isAttachment) {
             if (ui.spaces.enabled && ui.spaces.workSafe && clip.spaceId != ShelfSpaceId.WORK) {
                 actions.rejectFeedback()
-                actions.message("Work Safe is ON · Personal Space locked")
+                actions.message("Work Safe is on. Personal clips are hidden.")
                 return
             }
             actions.copy(clip.pasteItem)
@@ -2413,7 +2439,8 @@ internal fun QuickShelfContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                UniSyncSearchField(
+                // Search and filters only work on your own clips, so a team tab doesn't offer them.
+                if (ui.isTeamView) Spacer(Modifier.weight(1f)) else UniSyncSearchField(
                     value = ui.query,
                     onValueChange = { controller.updateQueryDraft(it) },
                     placeholder = ui.activeDeviceTab?.let { "Search ${it.effectiveLabel}…" }
@@ -2462,16 +2489,26 @@ internal fun QuickShelfContent(
             Spacer(Modifier.height(6.dp))
 
             // 4. Content Type Filters + Pinned Only Toggle + Spaces Quick Chip
-            ShelfFilterStrip(
+            if (!ui.isTeamView) ShelfFilterStrip(
                 selectedType = ui.typeFilter,
                 pinnedOnly = ui.pinnedOnly,
-                showPinnedToggle = !ui.isTeamView && ui.activeTab != TAB_PINNED,
+                showPinnedToggle = ui.activeTab != TAB_PINNED,
                 spacesEnabled = ui.spaces.enabled,
                 workSafe = ui.spaces.workSafe,
                 onSelectType = { filter -> scope.launch { controller.setTypeFilter(filter) } },
                 onTogglePinnedOnly = { scope.launch { controller.togglePinnedOnly() } },
                 onOpenSpaces = { showSpacesSheet = true }
             )
+
+            // Undo stays above the list so it is in sight wherever the list is scrolled.
+            if (ui.lastDeletedClipIds.isNotEmpty()) {
+                Box(Modifier.padding(horizontal = UniSyncSpacing.screen, vertical = 4.dp)) {
+                    UndoDeleteBanner(
+                        count = ui.lastDeletedClipIds.size,
+                        onUndo = { scope.launch { controller.restoreDeletedClips() } }
+                    )
+                }
+            }
 
             // 5. Main Scrollable Feed / States
             when {
@@ -2510,15 +2547,6 @@ internal fun QuickShelfContent(
                             }
                         }
 
-                        // Undo banner after deleting clips
-                        if (ui.lastDeletedClipIds.isNotEmpty()) {
-                            item(key = "shelf-undo-banner") {
-                                UndoDeleteBanner(
-                                    count = ui.lastDeletedClipIds.size,
-                                    onUndo = { scope.launch { controller.restoreDeletedClips() } }
-                                )
-                            }
-                        }
 
                         // Multi-select batch actions bar
                         val selectedClips = visibleClips.filter { it.id in ui.selectedClipIds }
@@ -2552,7 +2580,7 @@ internal fun QuickShelfContent(
                         }
 
                         // Live search hit counts + cross-device escape chip
-                        if (ui.query.isNotBlank() && ui.queryResult != null) {
+                        if (ui.query.isNotBlank() && ui.queryResult != null && !ui.isTeamView) {
                             item(key = "shelf-hit-summary") {
                                 SearchHitSummaryBar(
                                     ui = ui,
@@ -2585,7 +2613,17 @@ internal fun QuickShelfContent(
                             }
                         } else {
                             val clips = visibleClips
-                            if (clips.isEmpty()) {
+                            if (clips.isEmpty() && (ui.queryResult == null || ui.errorMessage != null)) {
+                                // Not loaded yet, or the load failed (the banner above says so and offers Retry).
+                                if (ui.errorMessage == null) item(key = "shelf-loading") {
+                                    Text(
+                                        "Loading clips…",
+                                        Modifier.fillMaxWidth().padding(20.dp).announced(),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = c.text.secondary
+                                    )
+                                }
+                            } else if (clips.isEmpty()) {
                                 item(key = "shelf-empty-personal") {
                                     if (ui.isPersonalDeviceTab && ui.query.isNotBlank() && ui.remoteHitTotal > 0) {
                                         CrossDeviceEscapeRailCard(
@@ -2633,15 +2671,17 @@ internal fun QuickShelfContent(
                                         c.isDark
                                     )
 
+                                    // The swipe state keeps its first callback, so read the clip as it is now.
+                                    val latest by rememberUpdatedState(clip)
                                     val dismissState = rememberSwipeToDismissBoxState(
                                         confirmValueChange = { value ->
                                             when (value) {
                                                 SwipeToDismissBoxValue.StartToEnd -> {
-                                                    scope.launch { controller.togglePinClip(clip) }
+                                                    scope.launch { controller.togglePinClip(latest) }
                                                     false
                                                 }
                                                 SwipeToDismissBoxValue.EndToStart -> {
-                                                    requestDeleteClip(clip)
+                                                    requestDeleteClip(latest)
                                                     false
                                                 }
                                                 SwipeToDismissBoxValue.Settled -> false
@@ -2730,7 +2770,7 @@ internal fun QuickShelfContent(
                                                     },
                                                     onBurnOtp = { scope.launch { controller.burnOtp(clip.id) } },
                                                     onDismissOtp = {
-                                                        scope.launch { controller.dismissOtp(clip.id, suppressSender = true) }
+                                                        scope.launch { controller.dismissOtp(clip.id) }
                                                     },
                                                     onOpenDetail = { detailClipId = clip.id },
                                                     receiptState = receiptState,
@@ -2832,7 +2872,7 @@ internal fun QuickShelfContent(
                 detailClipId = null
                 requestDeleteClip(detailClip)
             },
-            onSaveEdit = { newText -> scope.launch { controller.editClipText(detailClip.id, newText) } },
+            onSaveEdit = { newText -> controller.editClipText(detailClip.id, newText) != null },
             onUpdateTags = { actions.updateTags(item, it) },
             onViewImage = { show -> actions.whenVisible(item, show) },
             attachmentRequest = actions.attachmentRequest(item),
@@ -2845,7 +2885,7 @@ internal fun QuickShelfContent(
             },
             onCopyValue = { actions.copyValue(it, sourceItem = item) },
             onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
-            onBurnOtp = if (item.isOtp) {
+            onBurnOtp = if (item.codeCanBeBurned) {
                 {
                     detailClipId = null
                     scope.launch { controller.burnOtp(detailClip.id) }
@@ -2856,11 +2896,20 @@ internal fun QuickShelfContent(
             onDismissOtp = if (item.isOtp) {
                 {
                     detailClipId = null
-                    scope.launch { controller.dismissOtp(detailClip.id, suppressSender = true) }
+                    scope.launch { controller.dismissOtp(detailClip.id) }
                 }
             } else {
                 null
             },
+            onMuteOtpSender = if (item.otpSender != null) {
+                {
+                    detailClipId = null
+                    actions.muteOtpSender(item)
+                }
+            } else {
+                null
+            },
+            maskCodes = otpConfig.maskByDefault,
             receiptState = detailReceiptState,
             onOpenReceipts = {
                 detailClipId = null
@@ -3175,7 +3224,10 @@ internal fun QuickShelfContent(
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Remove pinned clip?") },
-            text = { Text("This clip will be removed from Quick Shelf. You can restore it right away from the Undo banner.") },
+            text = {
+                val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
+                Text("It will disappear from $where. You can restore it right away with Undo.")
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -3236,9 +3288,9 @@ private fun SpacesScopeBanner(
                 }
                 TextButton(
                     onClick = { onToggleWorkSafe(false) },
-                    modifier = Modifier.heightIn(min = 40.dp)
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text("Unlock", color = c.e2ee.attention.fg)
+                    Text("Show personal clips", color = c.e2ee.attention.fg)
                 }
             }
         }
@@ -3258,11 +3310,11 @@ private fun SpacesScopeBanner(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 38.dp)
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
                         .background(if (selected) c.accent.subtle else c.surface.overlay)
                         .border(1.dp, if (selected) c.accent.border else c.border.subtle, CircleShape)
-                        .clickable(role = Role.RadioButton) { onSelectScope(scopeOption) }
+                        .selectable(selected = selected, role = Role.RadioButton) { onSelectScope(scopeOption) }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
@@ -4192,7 +4244,7 @@ private fun EmptyShelfCard(
                             containerColor = c.accent.solid,
                             contentColor = c.accent.onSolid
                         )
-                    ) { Text("Capture now") }
+                    ) { Text("Sync clipboard") }
                 }
             }
         }
@@ -4336,6 +4388,11 @@ private fun TabPreferencesSheet(
                                     ) {
                                         Text(
                                             text = if (dev.isSelf && dev.localAlias == null) "This device" else dev.effectiveLabel,
+                                            // TalkBack says the new place after a move.
+                                            modifier = Modifier.semantics {
+                                                stateDescription = "Position ${idx + 1} of ${configurable.size}"
+                                                liveRegion = LiveRegionMode.Polite
+                                            },
                                             style = MaterialTheme.typography.labelLarge,
                                             color = if (dev.isHidden) c.text.tertiary else c.text.primary,
                                             maxLines = 1,
@@ -4362,16 +4419,18 @@ private fun TabPreferencesSheet(
                                 UniSyncIconButton(
                                     icon = Icons.Rounded.KeyboardArrowUp,
                                     contentDescription = "Move ${dev.effectiveLabel} up",
-                                    onClick = { if (idx > 0) onMoveTab(dev.deviceId, -1) },
+                                    onClick = { onMoveTab(dev.deviceId, -1) },
                                     tint = if (idx > 0) c.text.secondary else c.text.disabled,
-                                    iconSize = 20.dp
+                                    iconSize = 20.dp,
+                                    enabled = idx > 0
                                 )
                                 UniSyncIconButton(
                                     icon = Icons.Rounded.KeyboardArrowDown,
                                     contentDescription = "Move ${dev.effectiveLabel} down",
-                                    onClick = { if (idx < configurable.lastIndex) onMoveTab(dev.deviceId, 1) },
+                                    onClick = { onMoveTab(dev.deviceId, 1) },
                                     tint = if (idx < configurable.lastIndex) c.text.secondary else c.text.disabled,
-                                    iconSize = 20.dp
+                                    iconSize = 20.dp,
+                                    enabled = idx < configurable.lastIndex
                                 )
                             }
 
@@ -4927,38 +4986,26 @@ private fun SpacesConfigSheet(
             }
 
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
-                SettingRow(
+                SwitchRow(
                     title = "Enable Spaces",
                     subtitle = "Scope device tabs and clips to Work, Personal, or Both.",
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = spaces.enabled,
-                            onCheckedChange = { onSetSpaces(it, null, null, null, null, null) }
-                        )
-                    }
+                    checked = spaces.enabled,
+                    onCheckedChange = { onSetSpaces(it, null, null, null, null, null) }
                 )
                 if (spaces.enabled) {
                     SettingsDivider()
-                    SettingRow(
+                    SwitchRow(
                         title = "Work Safe Lock",
                         subtitle = "Strictly hides Personal clips and personal-only devices.",
-                        trailing = {
-                            UniSyncSwitch(
-                                checked = spaces.workSafe,
-                                onCheckedChange = { onSetSpaces(null, it, null, null, null, null) }
-                            )
-                        }
+                        checked = spaces.workSafe,
+                        onCheckedChange = { onSetSpaces(null, it, null, null, null, null) }
                     )
                     SettingsDivider()
-                    SettingRow(
+                    SwitchRow(
                         title = "Auto-detect app space",
                         subtitle = "Route newly captured clips using app space rules.",
-                        trailing = {
-                            UniSyncSwitch(
-                                checked = spaces.autoDetectAppSpace,
-                                onCheckedChange = { onSetSpaces(null, null, null, it, null, null) }
-                            )
-                        }
+                        checked = spaces.autoDetectAppSpace,
+                        onCheckedChange = { onSetSpaces(null, null, null, it, null, null) }
                     )
                 }
             }
@@ -5142,7 +5189,7 @@ private fun ClipQuickActionsSheet(
             }
 
             if (onlinePeers.isNotEmpty()) {
-                SectionLabel("Beam to device")
+                SectionLabel("Send to device")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)

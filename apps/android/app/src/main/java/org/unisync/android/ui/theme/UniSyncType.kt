@@ -24,6 +24,9 @@ val UniSyncMicro = TextStyle(
     letterSpacing = 0.04.em
 )
 
+/** `micro` at a readable size, for section, device and connection status names. */
+val UniSyncMicroName = UniSyncMicro.copy(fontSize = 12.sp, lineHeight = 16.sp)
+
 /** `caption` — timestamps, source app, metadata. */
 val UniSyncCaption = TextStyle(
     fontSize = 11.sp,

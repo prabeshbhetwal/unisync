@@ -45,11 +45,14 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +75,8 @@ import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
+import org.unisync.android.ui.components.asHeading
+import org.unisync.android.ui.screens.NearbyPairingDialog
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
@@ -155,7 +160,8 @@ internal fun dockTabFor(tab: AppTab, filter: ClipFilter): DockTab? = when (tab) 
 internal data class RequestedTabRoute(
     val tab: AppTab,
     val workspacePage: WorkspacePage? = null,
-    val openCodes: Boolean = false
+    val openCodes: Boolean = false,
+    val openScanner: Boolean = false
 )
 
 internal fun resolveRequestedTab(requestedTab: String?): RequestedTabRoute? = when (requestedTab) {
@@ -168,6 +174,7 @@ internal fun resolveRequestedTab(requestedTab: String?): RequestedTabRoute? = wh
     UniSyncForegroundService.TAB_SEND -> RequestedTabRoute(AppTab.SEND)
     UniSyncForegroundService.TAB_CIRCLE -> RequestedTabRoute(AppTab.CIRCLE)
     UniSyncForegroundService.TAB_CODES -> RequestedTabRoute(AppTab.CLIPBOARD, openCodes = true)
+    "scan" -> RequestedTabRoute(AppTab.CIRCLE, openScanner = true)
     else -> null
 }
 
@@ -184,6 +191,7 @@ fun UniSyncApp(
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
         var openCodesRequested by remember { mutableStateOf(false) }
+        var scannerRequested by remember { mutableStateOf(false) }
         var workspaceRequest by rememberSaveable { mutableStateOf<WorkspacePage?>(null) }
         var deepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
         var contentHidden by rememberSaveable { mutableStateOf(false) }
@@ -193,6 +201,7 @@ fun UniSyncApp(
             tabOrdinal = route.tab.ordinal
             workspaceRequest = route.workspacePage
             if (route.openCodes) openCodesRequested = true
+            scannerRequested = route.openScanner
             deepLinkNonce++
             onConsumeRequestedTab()
         }
@@ -214,6 +223,7 @@ fun UniSyncApp(
                 onPairDevice = {
                     onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
+                    scannerRequested = true
                     prefs.updateOnboardingDone(true)
                 },
                 onOpenMigration = onOpenMigration
@@ -234,7 +244,9 @@ fun UniSyncApp(
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
                 openCodesRequested = openCodesRequested,
-                onConsumeOpenCodes = { openCodesRequested = false }
+                onConsumeOpenCodes = { openCodesRequested = false },
+                scannerRequested = scannerRequested,
+                onConsumeScanner = { scannerRequested = false }
             )
         }
     }
@@ -251,7 +263,9 @@ private fun MainScaffold(
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
-    onConsumeOpenCodes: () -> Unit = {}
+    onConsumeOpenCodes: () -> Unit = {},
+    scannerRequested: Boolean = false,
+    onConsumeScanner: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -322,7 +336,7 @@ private fun MainScaffold(
     }
 
     fun chooseDestination(file: LocalAttachment) {
-        toSave = file.file.path
+        toSave = file.source
         try {
             savePicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -522,42 +536,22 @@ private fun MainScaffold(
                 }
             }
         }
-        AlertDialog(
-            onDismissRequest = { if (!responding) respond(false) },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            title = { Text("Share your clipboard history with ${prompt.deviceName}?") },
-            text = {
-                Text("${prompt.platform} · Only pair a device you own. " + when {
-                    prompt.approved -> "You approved. Now confirm on ${prompt.deviceName}."
-                    prompt.code.isBlank() -> "It used your PIN or QR code and wants to join."
-                    else -> "Check both screens for code ${prompt.code}."
-                })
-            },
-            confirmButton = {
-                TextButton(enabled = !responding && !prompt.approved, onClick = { respond(true) }) {
-                    Text("Sync my own devices", color = c.accent.fg)
-                }
-                TextButton(enabled = !responding, onClick = { respond(false, useTeams = true) }) {
-                    Text("Use Teams instead", color = c.accent.fg)
-                }
-            },
-            dismissButton = {
-                TextButton(enabled = !responding, onClick = { respond(false) }) {
-                    Text("Deny", color = c.status.danger.fg)
-                }
-            }
+        NearbyPairingDialog(
+            prompt = prompt,
+            enabled = !responding,
+            onPair = { respond(true) },
+            onDecline = { respond(false) },
+            onUseTeams = { respond(false, useTeams = true) }
         )
     }
 
     val releasePrefs = remember(context) { UniSyncPrefs.prefs(context) }
     var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
+
     var dismissedVersion by remember {
         mutableStateOf(releasePrefs.getString("dismissedUpdateVersion", null))
     }
-    var lastCheck by remember { mutableLongStateOf(0L) }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (UniSyncForegroundService.resumeIfAllowed(context)) {
             scope.launch(Dispatchers.IO) {
@@ -566,24 +560,28 @@ private fun MainScaffold(
                 }
             }
         }
+        // Kept in preferences so rotation or relaunch doesn't check again on the same day.
         val now = System.currentTimeMillis()
-        if (now - lastCheck >= 86_400_000L) {
-            lastCheck = now
+        if (now - releasePrefs.getLong("lastUpdateCheckMs", 0L) !in 0 until 86_400_000L) {
+            releasePrefs.edit().putLong("lastUpdateCheckMs", now).apply()
             scope.launch {
                 val info = withContext(Dispatchers.IO) { UniSyncBridge.checkForUpdates().getOrNull() }
                 if (info != null) updateInfo = info
+                // Look again next time if the check failed or there is an update still to offer.
+                if (info == null || info.updateAvailable) releasePrefs.edit().remove("lastUpdateCheckMs").apply()
             }
         }
     }
 
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     val peerId = selectedPeerId?.takeIf { id -> status?.peers?.any { it.deviceId == id } == true }
-    val history = remember(query, filter, peerId, summary.space, status?.deviceId) {
+    val tabStates = rememberSaveableStateHolder()
+    val history = remember(filter, peerId, summary.space, status?.deviceId) {
         ClipboardHistory(query, filter, peerId)
     }
-    LaunchedEffect(history, stateVersion) {
+    LaunchedEffect(history, query, stateVersion) {
         if (query.isNotBlank()) delay(120)
-        history.load()
+        history.search(query)
     }
     LaunchedEffect(stateVersion) {
         val loadedOtpConfig = withContext(Dispatchers.IO) {
@@ -595,14 +593,20 @@ private fun MainScaffold(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Runs only while the app is on screen.
     // Gentle periodic presence refresh via shared debounced UniSyncBridge status flow.
     LaunchedEffect(Unit) {
-        UniSyncBridge.refreshStatus(force = true)
-        while (true) {
-            delay(5_000)
-            UniSyncBridge.refreshStatus(force = true)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                UniSyncBridge.refreshStatus(force = true)
+                delay(5_000)
+            }
         }
     }
+
+    LaunchedEffect(actions) { PendingDeletes.failures.collect { actions.message(it) } }
 
     // Remote arrival Snackbars (DESIGN.md §8.6): coalesce rapid bursts and offer one-tap Copy.
     LaunchedEffect(prefs.remoteArrivals, summary.space) {
@@ -628,7 +632,8 @@ private fun MainScaffold(
                 } else {
                     "↓ ${snapshot.size} items from $device"
                 }
-                snackbar.currentSnackbarData?.dismiss()
+                // An Undo offer stays until it times out; the arrival is shown after it.
+                snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel != "Undo" }?.dismiss()
                 val res = snackbar.showSnackbar(
                     message = message,
                     actionLabel = "Copy",
@@ -754,6 +759,8 @@ private fun MainScaffold(
                     hideContent = hideContent,
                     onCaptureNow = actions::captureNow
                 )
+                // Capture has its own Start and Stop control.
+                if (tab != AppTab.CAPTURE) SyncOffBar { actions.message("Couldn't start background sync") }
                 updateInfo?.takeIf {
                     tab != AppTab.SETTINGS && it.shouldPrompt(dismissedVersion)
                 }?.let { info ->
@@ -818,7 +825,8 @@ private fun MainScaffold(
             ) {
                 val workspace = page
                 if (workspace != null) {
-                    WorkspaceDetail(workspace, listOfNotNull(sourceId), actions) {
+                    // Several selected clips arrive as one comma-separated value.
+                    WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions) {
                         page = null
                         sourceId = null
                     }
@@ -828,7 +836,8 @@ private fun MainScaffold(
                     modifier = Modifier.fillMaxSize(),
                     label = "tab"
                 ) { current ->
-                    when (current) {
+                    // Drafts, choices and searches in a tab come back when the tab does.
+                    tabStates.SaveableStateProvider(current) { when (current) {
                         AppTab.CLIPBOARD -> ClipboardScreen(
                             items = visibleItems,
                             status = status,
@@ -841,7 +850,7 @@ private fun MainScaffold(
                             loading = history.loading,
                             loadFailed = history.failed,
                             hasMore = history.hasMore,
-                            onLoadMore = { scope.launch { history.load(append = history.hasMore) } },
+                            onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
                             pendingRemovalCount = pending.size,
                             pendingSecondsLeft = secondsLeft,
                             nowMs = nowMs,
@@ -854,6 +863,7 @@ private fun MainScaffold(
                             listState = clipboardListState,
                             dropState = dropState,
                             onDrop = ::onDropTarget,
+                            onPairDevice = { onTabChange(AppTab.CIRCLE) },
                             edgeTimelineSide = prefs.edgeTimelineSide
                         )
                         AppTab.SEND -> SendFilesScreen(
@@ -866,6 +876,8 @@ private fun MainScaffold(
                             status = status,
                             actions = actions,
                             active = tab == AppTab.CIRCLE,
+                            openScanner = scannerRequested,
+                            onScannerOpened = onConsumeScanner,
                             listState = circleListState
                         )
                         AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { page = it }
@@ -890,7 +902,7 @@ private fun MainScaffold(
                             onUpdateChecked = { updateInfo = it },
                             listState = settingsListState
                         )
-                    }
+                    } }
                 }
             }
 
@@ -961,7 +973,7 @@ private fun UniSyncTopBar(
                 "UniSync",
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).asHeading(),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -974,7 +986,7 @@ private fun UniSyncTopBar(
             )
             UniSyncIconButton(
                 icon = UniSyncIcons.Capture,
-                contentDescription = "Capture now",
+                contentDescription = "Sync clipboard",
                 onClick = onCaptureNow,
                 tint = c.accent.fg
             )

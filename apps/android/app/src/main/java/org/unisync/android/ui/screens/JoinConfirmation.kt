@@ -58,6 +58,13 @@ internal data class JoinReview(
     }
 }
 
+/**
+ * The Circle changed after the user agreed, so they need to see the new details.
+ * shortcut: matched by text, until the engine returns a code for this error.
+ */
+internal fun circleChanged(response: JSONObject?): Boolean =
+    response?.optString("error").orEmpty().startsWith("Your Circle changed.")
+
 internal suspend fun reviewJoin(link: String? = null, address: String? = null): Result<JoinReview> =
     withContext(Dispatchers.IO) {
         runCatching { JoinReview.from(UniSyncBridge.pairingJoinDetails(link.orEmpty()), address) }

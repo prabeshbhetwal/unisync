@@ -75,6 +75,9 @@ fun defaultDeviceName(
     return "$prettyManufacturer $cleanModel"
 }
 
+/** A relay address and the token that belongs to it. */
+class SavedRelay(val url: String, val token: String)
+
 /**
  * Plain `SharedPreferences("UniSyncPrefs")` access. Safe to call from non-Compose code
  * (e.g. [org.unisync.android.ime.UniSyncImeService] and [org.unisync.android.service.UniSyncForegroundService]).
@@ -87,7 +90,10 @@ object UniSyncPrefs {
     const val KEY_ACCENT = "accent"
     const val KEY_ONBOARDING_DONE = "onboardingDone"
     const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
+    private const val KEY_SETUP_UNFINISHED = "setupUnfinished"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
+    const val KEY_PASTE_INCOMING_CLIPS = "pasteIncomingClips"
+    const val KEY_STOPPED_BY_USER = "stoppedByUser"
     const val KEY_REMOTE_ARRIVALS = "remoteArrivalBanners"
     const val KEY_LINK_PREVIEWS = "linkTitlePreviews"
     const val KEY_SHIZUKU_CAPTURE = "shizukuCapture"
@@ -138,8 +144,24 @@ object UniSyncPrefs {
         edit.apply()
     }
 
+    /**
+     * True while a first-run restore has made the profile folder but has not succeeded. Phones set up
+     * before this was recorded have a folder and no entry, so they count as finished.
+     */
+    fun setupUnfinished(context: Context): Boolean = prefs(context).getBoolean(KEY_SETUP_UNFINISHED, false)
+
+    fun setSetupUnfinished(context: Context, unfinished: Boolean) {
+        prefs(context).edit().apply {
+            if (unfinished) putBoolean(KEY_SETUP_UNFINISHED, true) else remove(KEY_SETUP_UNFINISHED)
+        }.commit()
+    }
+
     fun automaticClipboardSync(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, true)
+
+    /** Whether a new copy from another device replaces this phone's clipboard. */
+    fun pasteIncomingClips(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PASTE_INCOMING_CLIPS, true)
 
     fun shizukuCapture(context: Context): Boolean =
         getBoolean(context, KEY_SHIZUKU_CAPTURE, false)
@@ -158,8 +180,11 @@ object UniSyncPrefs {
     fun relayUrl(context: Context): String =
         prefs(context).getString(KEY_RELAY_URL, "").orEmpty().trim()
 
-    fun setRelayUrl(context: Context, url: String) {
-        prefs(context).edit().putString(KEY_RELAY_URL, url.trim()).apply()
+    fun tileAdded(context: Context): Boolean = prefs(context).getBoolean(KEY_TILE_REQUESTED, false)
+
+    /** Set by the tile service, which is told when the tile is added or removed. */
+    fun setTileAdded(context: Context, added: Boolean) {
+        prefs(context).edit().putBoolean(KEY_TILE_REQUESTED, added).apply()
     }
 
     fun relayActive(context: Context): Boolean =
@@ -169,25 +194,29 @@ object UniSyncPrefs {
         prefs(context).edit().putBoolean(KEY_RELAY_ACTIVE, active).apply()
     }
 
-    /** Encrypts and persists the relay access token via [AndroidKeystoreVault]. Never stores plaintext. */
-    fun setRelayToken(context: Context, token: String): Boolean {
-        val trimmed = token.trim()
-        if (trimmed.isEmpty()) {
-            prefs(context).edit().remove(KEY_RELAY_TOKEN_ENC).apply()
-            return true
+    /**
+     * Saves the relay address and its access token in one write, so neither is ever stored with the
+     * other's old value. A null [token] keeps the saved one. The token is encrypted via
+     * [AndroidKeystoreVault] and never stored as plain text.
+     */
+    fun setRelay(context: Context, url: String, token: String?): Boolean = runCatching {
+        val edit = prefs(context).edit().putString(KEY_RELAY_URL, url.trim())
+        val trimmed = token?.trim()
+        if (trimmed != null) {
+            if (trimmed.isEmpty()) edit.remove(KEY_RELAY_TOKEN_ENC)
+            else edit.putString(KEY_RELAY_TOKEN_ENC, AndroidKeystoreVault.encryptString(trimmed))
         }
-        return runCatching {
-            val encrypted = AndroidKeystoreVault.encryptString(trimmed)
-            prefs(context).edit().putString(KEY_RELAY_TOKEN_ENC, encrypted).apply()
-            true
-        }.getOrDefault(false)
-    }
+        edit.commit()
+    }.getOrDefault(false)
 
-    /** Decrypts the stored relay access token via [AndroidKeystoreVault], or returns empty string. */
-    fun relayToken(context: Context): String {
-        val encoded = prefs(context).getString(KEY_RELAY_TOKEN_ENC, null) ?: return ""
-        if (encoded.isBlank()) return ""
-        return runCatching { AndroidKeystoreVault.decryptString(encoded) }.getOrDefault("")
+    /** The saved relay address with the token entered for it, read together. The token is empty when unreadable. */
+    fun relay(context: Context): SavedRelay {
+        val saved = prefs(context).all
+        val encoded = (saved[KEY_RELAY_TOKEN_ENC] as? String).orEmpty()
+        return SavedRelay(
+            url = (saved[KEY_RELAY_URL] as? String).orEmpty().trim(),
+            token = if (encoded.isBlank()) "" else runCatching { AndroidKeystoreVault.decryptString(encoded) }.getOrDefault("")
+        )
     }
 
     fun hasRelayToken(context: Context): Boolean =
@@ -332,6 +361,8 @@ class UniSyncPrefsState(private val appContext: Context) {
         private set
     var automaticClipboardSync by mutableStateOf(UniSyncPrefs.automaticClipboardSync(appContext))
         private set
+    var pasteIncomingClips by mutableStateOf(UniSyncPrefs.pasteIncomingClips(appContext))
+        private set
     var shizukuCapture by mutableStateOf(UniSyncPrefs.shizukuCapture(appContext))
         private set
     var autoCaptureOnOpen by mutableStateOf(UniSyncPrefs.autoCaptureOnOpen(appContext))
@@ -389,6 +420,11 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.setAutomaticClipboardSync(appContext, value)
     }
 
+    fun updatePasteIncomingClips(value: Boolean) {
+        pasteIncomingClips = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_PASTE_INCOMING_CLIPS, value)
+    }
+
     fun updateShizukuCapture(value: Boolean) {
         shizukuCapture = value
         UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_SHIZUKU_CAPTURE, value)
@@ -404,9 +440,11 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, value)
     }
 
-    fun updateRelayUrl(value: String) {
-        relayUrl = value
-        UniSyncPrefs.setRelayUrl(appContext, value)
+    fun updateRelay(url: String, token: String?): Boolean {
+        val ok = UniSyncPrefs.setRelay(appContext, url, token)
+        relayUrl = UniSyncPrefs.relayUrl(appContext)
+        hasRelayToken = UniSyncPrefs.hasRelayToken(appContext)
+        return ok
     }
 
     fun updateRelayActive(active: Boolean) {
@@ -414,13 +452,7 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.setRelayActive(appContext, relayActive)
     }
 
-    fun updateRelayToken(token: String): Boolean {
-        val ok = UniSyncPrefs.setRelayToken(appContext, token)
-        hasRelayToken = UniSyncPrefs.hasRelayToken(appContext)
-        return ok
-    }
-
-    fun readRelayToken(): String = UniSyncPrefs.relayToken(appContext)
+    internal fun readRelay(): SavedRelay = UniSyncPrefs.relay(appContext)
 
     fun updateAutoAcceptTransfers(enabled: Boolean) {
         autoAcceptTransfers = enabled

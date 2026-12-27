@@ -616,6 +616,10 @@ fun summarizeJsonLocally(raw: String): JsonSummary? {
 
 private const val BYTES_PER_MIB = 1_048_576L
 
+/** Says that the button changes the rule for every clip on this phone, not just this one. */
+fun raiseDownloadLimitLabel(itemSizeBytes: Long): String =
+    "Always download files up to ${(nextDownloadLimitBytes(itemSizeBytes) / BYTES_PER_MIB).coerceAtLeast(1L)} MB"
+
 /** Picks the next clean auto-sync size limit tier (in bytes) above [itemSizeBytes]. */
 fun nextDownloadLimitBytes(itemSizeBytes: Long): Long {
     val tiersMiB = longArrayOf(25L, 50L, 100L, 250L, 500L)
