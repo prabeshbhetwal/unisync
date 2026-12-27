@@ -662,6 +662,28 @@ pub async fn add_clipboard_text(
     let rec = saved
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "clipboard item was suppressed by policy".to_string())?;
+    // A private save of a code that is already shared returns that item. Writing to it
+    // would reach other devices, so it is left as it is.
+    if !sync_to_circle
+        && (rec.origin_device_id != engine.device_id()
+            || engine
+                .storage()
+                .is_shared_item(rec.id)
+                .map_err(|e| e.to_string())?)
+    {
+        let acknowledged = engine
+            .clipboard_delivery_acks(rec.id)
+            .is_ok_and(|acks| !acks.is_empty());
+        return Ok(serde_json::json!({
+            "id": rec.id.to_string(),
+            "synced_to_circle": acknowledged,
+            "queued": false,
+            "size_bytes": size,
+            "already_shared": true,
+            "tags_applied": false,
+            "note": "This is already saved as a shared item. It was not changed.",
+        }));
+    }
     let tags_applied = tags.is_empty() || engine.set_tags(rec.id, tags).await.is_ok();
     let (synced, queued) = if sync_to_circle {
         delivery_state(engine, rec.id).await
@@ -839,8 +861,17 @@ pub async fn transact_without_overwrite(
     };
     let real = std::mem::replace(destination, staged.path().to_path_buf());
     let from = staged.path().to_string_lossy().into_owned();
-    let mut response = transact(data_dir, request).await?;
+    let mut response = transact(data_dir, request.clone()).await?;
     if response.ok {
+        // A folder item only ever adds a new subfolder, so it can be pulled again to the real
+        // path. The first copy is still there, so this needs no source device and the owner
+        // records paths that stay valid.
+        if response.data.get("paths").is_some() {
+            if let IpcRequest::PullBlob { out_path, .. } = &mut request {
+                *out_path = real;
+                return transact(data_dir, request).await;
+            }
+        }
         if let Err(e) = staged.publish() {
             return Ok(refused(e));
         }
@@ -2296,6 +2327,88 @@ mod tests {
         assert_eq!(saved.data["saved_to"].as_str(), fresh.to_str());
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), text);
         // Only the two files remain: the temporary folder is gone.
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_private_save_of_a_shared_code_leaves_the_shared_item_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            EngineConfig::default_for(dir.path().into(), "Code".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let shared = engine
+            .capture_local_text("482910".into(), None, None, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+        assert!(engine.storage().is_shared_item(shared.id).unwrap());
+
+        let saved = add_clipboard_text(&engine, "482910".into(), vec!["mine".into()], false)
+            .await
+            .unwrap();
+        assert_eq!(saved["id"], shared.id.to_string());
+        assert_eq!(saved["already_shared"], true);
+        assert_eq!(saved["tags_applied"], false);
+        let stored = engine.storage().get_item(shared.id).unwrap().unwrap();
+        assert!(stored.tags.is_empty(), "{:?}", stored.tags);
+
+        let private = add_clipboard_text(&engine, "a note".into(), vec!["mine".into()], false)
+            .await
+            .unwrap();
+        assert!(private.get("already_shared").is_none(), "{private}");
+        let id = Uuid::parse_str(private["id"].as_str().unwrap()).unwrap();
+        assert_eq!(engine.storage().get_item(id).unwrap().unwrap().tags, ["mine"]);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_pulled_folder_can_be_pulled_again_after_the_source_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg =
+            EngineConfig::default_for(dir.path().into(), "Folder".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        // Files are referenced where they are, not copied into the blob store.
+        cfg.local_ref_threshold_bytes = 32;
+        let engine = UniSyncEngine::start(cfg).await.expect("engine");
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.expect("ipc");
+        let source = tempfile::tempdir().unwrap();
+        let album = source.path().join("album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.txt"), "first file ".repeat(20)).unwrap();
+        std::fs::write(album.join("b.txt"), "second file ".repeat(20)).unwrap();
+        let item = engine
+            .capture_local_files(vec![album], &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .expect("captured");
+
+        let out = tempfile::tempdir().unwrap();
+        let pull = |name: &str| IpcRequest::PullBlob {
+            item_id: item.id.to_string(),
+            out_path: out.path().join(name),
+            force: false,
+        };
+        let first = transact_without_overwrite(dir.path(), pull("first"))
+            .await
+            .unwrap();
+        assert!(first.ok, "{first:?}");
+        drop(source);
+        let second = transact_without_overwrite(dir.path(), pull("second"))
+            .await
+            .unwrap();
+        assert!(second.ok, "{second:?}");
+        let folder = PathBuf::from(second.data["paths"][0].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("b.txt")).unwrap(),
+            "second file ".repeat(20)
+        );
+        // No temporary folder is left behind.
         assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
         engine.shutdown();
     }

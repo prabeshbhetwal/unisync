@@ -622,6 +622,15 @@ impl Storage {
         .transpose()
     }
 
+    /// True when the item has ever been offered to other devices.
+    pub fn is_shared_item(&self, item_id: Uuid) -> Result<bool, StorageError> {
+        Ok(self.conn.lock().expect("db lock").query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_state WHERE item_id = ?1 AND scope > 0)",
+            [item_id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn item_replication_scope(
         &self,
         item_id: Uuid,

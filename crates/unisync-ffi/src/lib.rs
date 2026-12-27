@@ -282,6 +282,11 @@ impl SecretVault for WrappedFileSecretVault {
                 self.save_secrets(&secrets)?;
                 // Confirm the hardware-sealed file decrypts cleanly before erasing legacy plaintext.
                 let verified = self.read_sealed()?;
+                if !same_secrets(&verified, &secrets) {
+                    return Err(CryptoError::Vault(
+                        "the sealed identity differs from identity.vault; both are kept".into(),
+                    ));
+                }
                 secure_erase_file(&self.legacy_path);
                 return Ok(Some(verified));
             }
@@ -5125,6 +5130,39 @@ mod clipboard_tests {
         assert!(select_identity(dir.path(), &vault).is_err());
         assert!(!dir.path().join("identity.vault.sealed").is_file());
         assert!(platform_vault_required(dir.path()));
+    }
+
+    #[test]
+    fn a_sealed_copy_with_other_keys_keeps_the_legacy_identity_file() {
+        /// Returns a different identity from the one it was asked to seal.
+        struct WrongCipher(Vec<u8>);
+        impl VaultCipher for WrongCipher {
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(plaintext.to_vec())
+            }
+            fn unprotect(&self, _: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Ok(self.0.clone())
+            }
+        }
+        let other = tempfile::tempdir().unwrap();
+        let wrong = PlatformSecretVault::new(other.path().join("identity.vault"))
+            .load_or_create_identity()
+            .unwrap();
+        let mut encoded = Vec::new();
+        ciborium::into_writer(wrong.secrets(), &mut encoded).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("identity.vault");
+        PlatformSecretVault::new(&legacy_path)
+            .load_or_create_identity()
+            .unwrap();
+        let vault = WrappedFileSecretVault::new(
+            dir.path().join("identity.vault.sealed"),
+            legacy_path.clone(),
+            Arc::new(WrongCipher(encoded)),
+        );
+        assert!(vault.load_secrets().is_err());
+        assert!(legacy_path.is_file());
     }
 
     #[test]

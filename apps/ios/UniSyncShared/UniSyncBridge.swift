@@ -191,12 +191,30 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         vaultLock.lock()
         defer { vaultLock.unlock() }
         guard let reason = vaultFailure else { return nil }
-        let reply: [String: Any] = [
-            "ok": false,
-            "error": "Secure key storage is unavailable, so UniSync did not start. Unlock the device and try again. \(reason)",
-        ]
+        return Self.failureReply(
+            "Secure key storage is unavailable, so UniSync did not start. Unlock the device and try again. \(reason)"
+        )
+    }
+
+    private static func failureReply(_ message: String) -> String {
+        let reply: [String: Any] = ["ok": false, "error": message]
         let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
-        return String(data: data, encoding: .utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// An existing history whose only key is in a Keychain this build has no entitlement for,
+    /// or cannot see. Nothing is erased and no new key is made.
+    private func savedKeyIsOutOfReach(dataDir: String) -> Bool {
+        let directory = URL(fileURLWithPath: dataDir, isDirectory: true)
+        let files = FileManager.default
+        guard files.fileExists(atPath: directory.appendingPathComponent("unisync.db").path),
+              !files.fileExists(atPath: directory.appendingPathComponent("identity.vault").path)
+        else { return false }
+        do {
+            return try sharedKeychainVaultInstance.load() == nil
+        } catch {
+            return (error as? SharedKeychainError) == .unexpectedStatus(errSecMissingEntitlement)
+        }
     }
 
     private func take(_ call: @autoclosure () -> UnsafeMutablePointer<CChar>?) -> String {
@@ -253,6 +271,11 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func start(dataDir: String, deviceName: String, lowMemory: Bool = false) -> String {
         #if UNISYNC_FFI_LINKED
         if let failure = vaultFailureReply { return failure }
+        if savedKeyIsOutOfReach(dataDir: dataDir) {
+            return Self.failureReply(
+                "This build of UniSync cannot read the saved key for this clipboard history, so it did not start. Nothing was changed. Install a build signed with the same Keychain access."
+            )
+        }
         let response = dataDir.withCString { dir in
             deviceName.withCString {
                 takeRaw(c_start_with_options(dir, $0, 0, receiveNativeEvent, lowMemory))

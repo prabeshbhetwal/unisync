@@ -593,7 +593,19 @@ impl McpHandler {
             _ => return Err("clipboard item was not saved".into()),
         };
 
-        Ok(add_result(saved.id, size, false, false))
+        let mut result = add_result(saved.id, size, false, false);
+        // A code that is already shared comes back as that item, unchanged by this save.
+        if saved.origin_device_id != device_id
+            || self
+                .storage()
+                .is_shared_item(saved.id)
+                .map_err(|e| e.to_string())?
+        {
+            result["already_shared"] = json!(true);
+            result["tags_applied"] = json!(false);
+            result["note"] = json!("This is already saved as a shared item.");
+        }
+        Ok(result)
     }
 
     /// One-time code detection with the profile's saved settings, as the engine applies it.
