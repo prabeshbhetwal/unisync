@@ -12,6 +12,7 @@ struct PasteDetailSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var item: PasteItem
     @State private var tag = ""
+    @State private var confirmingDiscard = false
     @State private var operation: DetailAction?
     @State private var errorText: String?
     @State private var fullText: String?
@@ -41,8 +42,9 @@ struct PasteDetailSheet: View {
         let originalText = fullText ?? liveItem.text
         let textChanged = editing && item.text != originalText
         let tagsChanged = item.tags != liveItem.tags
-        return textChanged || tagsChanged
+        return textChanged || tagsChanged || !typedTag.isEmpty
     }
+    private var typedTag: String { tag.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeError: String? { errorText ?? store.itemErrors[item.id] }
 
     var body: some View {
@@ -400,16 +402,23 @@ struct PasteDetailSheet: View {
             }
             .toolbar {
                 if hasUnsavedChanges || !store.nativeMode {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") {
+                        if hasUnsavedChanges { confirmingDiscard = true } else { dismiss() }
+                    } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(hasUnsavedChanges || !store.nativeMode ? "Save" : "Done") {
                         if hasUnsavedChanges || !store.nativeMode {
+                            addTypedTag()
                             store.update(item, originalText: fullText ?? liveItem.text)
                         }
                         dismiss()
                     }
                 }
+            }
+            .confirmationDialog("Discard changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
             }
             .onAppear {
                 store.refreshDeliveryStatus(for: item.id)
@@ -429,6 +438,13 @@ struct PasteDetailSheet: View {
                 if let original { ImageDetailView(image: original) }
             }
         }
+        .interactiveDismissDisabled(hasUnsavedChanges)
+    }
+
+    private func addTypedTag() {
+        let clean = typedTag
+        if !clean.isEmpty && !item.tags.contains(clean) { item.tags.append(clean) }
+        tag = ""
     }
 
     private var availabilityLabel: String {
@@ -575,11 +591,7 @@ struct PasteDetailSheet: View {
             }
             HStack {
                 TextField("Add tag", text: $tag)
-                Button("Add") {
-                    let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty && !item.tags.contains(clean) { item.tags.append(clean) }
-                    tag = ""
-                }
+                Button("Add") { addTypedTag() }
                 .frame(minWidth: 44, minHeight: 44)
             }
         }

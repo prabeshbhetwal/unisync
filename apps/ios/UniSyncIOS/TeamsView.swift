@@ -155,8 +155,14 @@ struct TeamsView: View {
         .onChange(of: ready) { _, active in
             if !active {
                 revision += 1
-                clearPrivateContent()
+                // The list and the invite hide themselves while the app is inactive. What was typed
+                // stays, so a code can be fetched from another app.
+                confirmation = nil
+                snapshot = nil
             }
+        }
+        .onChange(of: captured) { _, captured in
+            if captured { clearPrivateContent() }
         }
         .onChange(of: phase) { _, phase in
             if phase == .background { cancelCamera() }

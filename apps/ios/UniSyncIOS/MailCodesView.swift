@@ -263,7 +263,7 @@ struct MailCodesView: View {
         let active: Bool
         let workSafe: Bool
     }
-    private var canLoad: Bool { active && store.nativeReady && scenePhase == .active }
+    private var canLoad: Bool { active && store.nativeReady && scenePhase != .background }
     private var workSafe: Bool { store.workspaceSummary?.work_safe == true }
     private var pause: String? {
         workSafe ? "Paused while Work Safe is active." : status?.state.pause
@@ -272,6 +272,8 @@ struct MailCodesView: View {
     private enum Action { case load, test, save, forget }
     private enum Field: Hashable { case host, username, password, mailbox, port }
     @State private var form = MailForm()
+    /// The person changed the form, so reloading the saved account must not replace it.
+    @State private var formEdited = false
     @State private var password = ""
     @State private var status: MailStatus?
     @State private var pending: Action?
@@ -364,6 +366,7 @@ struct MailCodesView: View {
         .scrollContentBackground(.hidden)
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .scrollDismissesKeyboard(.interactively)
+        .redacted(reason: scenePhase == .active ? [] : .privacy)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -371,7 +374,7 @@ struct MailCodesView: View {
             }
         }
         .task(id: Access(active: canLoad, workSafe: workSafe)) {
-            reset()
+            if workSafe { reset() } else { stop() }
             if canLoad { perform(.load) }
         }
         .onChange(of: active && scenePhase != .background) { _, visible in
@@ -474,24 +477,32 @@ struct MailCodesView: View {
     private func editable<Value>(_ binding: Binding<Value>) -> Binding<Value> {
         Binding(get: { binding.wrappedValue }, set: { value in
             binding.wrappedValue = value
+            formEdited = true
             notice = nil
             issue = nil
         })
     }
 
-    private func reset() {
+    /// Ends the running check and forgets the password. The rest of the form stays, because getting
+    /// an app password usually means leaving UniSync.
+    private func stop() {
         generation &+= 1
         // Explicit removal must finish even if the view closes.
         if pending != .forget { actionTask?.cancel() }
         actionTask = nil
         pending = nil
         password = ""
-        form = MailForm()
         status = nil
         editing = nil
         issue = nil
         notice = nil
         confirmForget = false
+    }
+
+    private func reset() {
+        stop()
+        form = MailForm()
+        formEdited = false
     }
 
     private func perform(_ action: Action) {
@@ -530,7 +541,10 @@ struct MailCodesView: View {
             status = next
             if action != .test || next.state.pause != nil {
                 password = ""
-                form = next.saved ?? MailForm()
+                if action != .load || !formEdited {
+                    form = next.saved ?? MailForm()
+                    formEdited = false
+                }
             }
             if next.state.pause == nil || action == .forget { notice = message }
         } catch {
@@ -545,7 +559,6 @@ struct MailCodesView: View {
             status = latest
             if latest == nil || latest?.state.pause != nil {
                 password = ""
-                form = MailForm()
             }
             issue = (error as? MailProblem)?.explanation ?? "Can’t reach the sync engine. Open UniSync and try again."
         }
