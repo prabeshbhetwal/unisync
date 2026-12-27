@@ -1095,6 +1095,15 @@ pub async fn write_team_wire_message(
 pub async fn read_team_wire_message(
     recv: &mut RecvStream,
 ) -> Result<Option<TeamWireMessage>, NetworkError> {
+    read_team_frame_with(recv, |payload| Ok(decode_team_payload(payload)?)).await
+}
+
+/// Keep synchronous work that must be ordered with decoding on the same
+/// worker. No callback or lock is held while waiting for network bytes.
+pub(crate) async fn read_team_frame_with<T: Send + 'static>(
+    recv: &mut RecvStream,
+    decode: impl FnOnce(&[u8]) -> Result<T, NetworkError> + Send + 'static,
+) -> Result<Option<T>, NetworkError> {
     let mut len_buf = [0u8; 4];
     match recv.read_exact(&mut len_buf).await {
         Ok(()) => {}
@@ -1115,11 +1124,11 @@ pub async fn read_team_wire_message(
         .await
         .map_err(|e| NetworkError::Quic(e.to_string()))?;
     let decoded = if payload.len() >= CBOR_BLOCKING_OFFLOAD_BYTES {
-        tokio::task::spawn_blocking(move || decode_team_payload(&payload))
+        tokio::task::spawn_blocking(move || decode(&payload))
             .await
             .map_err(|e| NetworkError::Quic(format!("team wire decode worker failed: {e}")))??
     } else {
-        decode_team_payload(&payload)?
+        decode(&payload)?
     };
     Ok(Some(decoded))
 }

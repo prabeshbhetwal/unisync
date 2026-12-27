@@ -31,7 +31,7 @@ use crate::team_shield::{
 use crate::team_storage::{
     PeerConsentOutcome, PendingTeamRemoval, StoredUserIdentity, TeamCircleStatus, TeamDispatchBatchRow, TeamDispatchDirection,
     TeamDispatchItemDecision, TeamDispatchItemRow, TeamDispatchRow, TeamDispatchStatus,
-    TeamInboxItemRow,
+    TeamInboxItemRow, TeamStreamGrant,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -510,12 +510,33 @@ const TEAM_RECEIPTS_PER_PEER: usize = TEAM_RECEIPT_CAPACITY / 4;
 struct ReceiptSlot {
     peer: DeviceId,
     digest: Option<[u8; 32]>,
-    retry_after: Option<Instant>,
 }
 type ReceiptQueue = Mutex<HashMap<DispatchId, ReceiptSlot>>;
 
+// Only active work needs a reservation. After a timeout, a late ACK is
+// still validated against the durable selection and payload hashes.
+struct ReceiptAttempt<'a>(&'a ReceiptQueue, DispatchId);
+
+impl Drop for ReceiptAttempt<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.0.lock().expect("receipt queue");
+        if entries.get(&self.1).is_some_and(|slot| slot.digest.is_none()) {
+            entries.remove(&self.1);
+        }
+    }
+}
+
+#[cfg(test)]
+struct ReceiptPause {
+    decoded: oneshot::Sender<[u8; 32]>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 pub(super) struct TeamRuntime {
     unstaged_receipts: ReceiptQueue,
+    receipt_handlers: RwLock<()>,
+    #[cfg(test)]
+    receipt_pause: Mutex<Option<ReceiptPause>>,
     user_keys: RwLock<UserIdentityKeys>,
     user_profile: RwLock<TeamUserProfile>,
     user_updated_at_ms: RwLock<u64>,
@@ -804,6 +825,9 @@ impl TeamRuntime {
             join_rate_limiter: Mutex::new(TeamJoinRateLimiter::new()),
             pending_nearby_joins: Mutex::new(HashMap::new()),
             unstaged_receipts: Mutex::new(HashMap::new()),
+            receipt_handlers: RwLock::new(()),
+            #[cfg(test)]
+            receipt_pause: Mutex::new(None),
             team_links: AsyncRwLock::new(HashMap::new()),
             team_dials: Mutex::new(HashMap::new()),
             retrying: Mutex::new(HashMap::new()),
@@ -1735,6 +1759,9 @@ impl UniSyncEngine {
     // Serialize with staging and keep unsuccessful writes for a later
     // shutdown call if local storage is still unavailable.
     pub(super) fn flush_team_receipts_on_shutdown(&self) {
+        // A handler that has decoded a completion must finish validation and
+        // its first journal attempt before the last flush. No async waits.
+        let _drained = self.team_runtime.receipt_handlers.write().expect("receipt handlers");
         let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
         entries.retain(|&id, slot| {
             let Some(digest) = &slot.digest else { return false };
@@ -3570,7 +3597,10 @@ impl UniSyncEngine {
         }
         let mut inflight_guard = InflightGuard(&self.team_runtime, dispatch_id, true);
 
-        self.try_outgoing_team_dispatch(dispatch_id, claim).await;
+        {
+            let _attempt = ReceiptAttempt(&self.team_runtime.unstaged_receipts, dispatch_id);
+            self.try_outgoing_team_dispatch(dispatch_id, claim).await;
+        }
 
         let finished = self.outgoing_finished(dispatch_id);
         let resume_pending = {
@@ -3868,6 +3898,10 @@ impl UniSyncEngine {
                     ok: true,
                     error: None,
                 }) if id == dispatch_id => {
+                    let _handler = self.team_runtime.receipt_handlers.read().expect("receipt handlers");
+                    if self.connectivity.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
                     if !matches_saved_receipt(
                         &row,
                         &items,
@@ -3941,14 +3975,9 @@ impl UniSyncEngine {
                     // Keep the original grants eligible for a validated ACK.
                     // Only an explicit matching recovery decision above may
                     // authorize a retransmission. Pace further probes.
-                    if let Some(slot) = self.team_runtime.unstaged_receipts.lock()
-                        .expect("receipt queue").get_mut(&id)
-                    {
-                        slot.retry_after = Some(Instant::now() + Duration::from_secs(30));
+                    if matches!(self.storage.defer_team_confirmation(id, now_unix_ms()), Ok(true)) {
+                        self.refresh_team_receipt(id);
                     }
-                    let _ = self.transition_team_dispatch(
-                        id, TeamDispatchStatus::QueuedOffline, Some("Awaiting delivery confirmation"),
-                    );
                     return;
                 }
                 Ok(_) => {
@@ -4332,6 +4361,7 @@ impl UniSyncEngine {
             }
         }
         let _inflight = InflightGuard(&self.team_runtime, dispatch_id);
+        let _attempt = ReceiptAttempt(&self.team_runtime.unstaged_receipts, dispatch_id);
 
         let Ok(Some(row)) = self.load_team_dispatch(dispatch_id) else {
             return;
@@ -4502,7 +4532,7 @@ impl UniSyncEngine {
             let mut payloads = Vec::with_capacity(selected.len());
             let mut jobs = Vec::new();
             let granted = storage.begin_team_stream(
-                dispatch_id, &selected, now_unix_ms(), policy.work_safe,
+                dispatch_id, &selected, policy.work_safe,
                 |index, team_item_id, record| {
                     let payload = build_sanitized_team_payload(index, team_item_id, record);
                     let digest = team_payload_digest(&payload).ok()?;
@@ -4524,8 +4554,16 @@ impl UniSyncEngine {
             return;
         }
         match granted {
-            Ok(true) => self.refresh_team_receipt(dispatch_id),
-            Ok(false) => {
+            Ok(TeamStreamGrant::Granted) => self.refresh_team_receipt(dispatch_id),
+            Ok(TeamStreamGrant::Inactive) => return,
+            Ok(TeamStreamGrant::Expired) => {
+                let _ = self.transition_team_dispatch(dispatch_id, TeamDispatchStatus::Expired, None);
+                return;
+            }
+            Ok(TeamStreamGrant::PayloadChanged) => {
+                if !self.dispatch_recipient_current(row) {
+                    return;
+                }
                 let reason = match self.storage.has_team_payload_bindings(dispatch_id) {
                     Ok(false) => "Offer predates this upgrade. Review and send again.",
                     Ok(true) => "Team payload changed. Review and send again.",
@@ -4729,23 +4767,22 @@ impl UniSyncEngine {
         }
     }
 
-    // A slot belongs to the dispatch, not to an individual stream attempt.
-    // A timeout is ambiguous and a delayed ACK can still need its slot.
+    // The attempt guard releases unused reservations. A verified digest
+    // awaiting a successful journal write keeps its slot across retries.
     fn reserve_team_receipt(&self, id: DispatchId, peer: DeviceId) -> bool {
         let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
         if !matches!(self.storage.pending_team_receipt(id), Ok(None)) {
             return false;
         }
         if let Some(slot) = entries.get(&id) {
-            return slot.peer == peer && slot.digest.is_none()
-                && slot.retry_after.is_none_or(|deadline| deadline <= Instant::now());
+            return slot.peer == peer && slot.digest.is_none();
         }
         if entries.len() >= TEAM_RECEIPT_CAPACITY
             || entries.values().filter(|slot| slot.peer == peer).count() >= TEAM_RECEIPTS_PER_PEER
         {
             return false;
         }
-        entries.insert(id, ReceiptSlot { peer, digest: None, retry_after: None });
+        entries.insert(id, ReceiptSlot { peer, digest: None });
         true
     }
 
@@ -4804,15 +4841,20 @@ impl UniSyncEngine {
 
     fn stage_verified_digest(&self, id: DispatchId, peer: DeviceId, digest: [u8; 32]) -> Result<bool, EngineError> {
         let mut entries = self.team_runtime.unstaged_receipts.lock().expect("receipt queue");
-        let result = self.storage.remember_team_receipt(id, &digest);
+        let mut result = self.storage.remember_team_receipt(id, &digest);
+        // A delayed ACK may arrive after the attempt released its slot.
+        // Give it one immediate retry if there is no active reservation.
+        if result.is_err() && !entries.contains_key(&id) {
+            result = self.storage.remember_team_receipt(id, &digest);
+        }
         if result.is_ok() {
             entries.remove(&id);
         } else if let Some(slot) = entries.get_mut(&id) {
             slot.digest = Some(digest);
-        } else if entries.len() < TEAM_RECEIPT_CAPACITY
-            && entries.values().filter(|slot| slot.peer == peer).count() < TEAM_RECEIPTS_PER_PEER
-        {
-            entries.insert(id, ReceiptSlot { peer, digest: Some(digest), retry_after: None });
+        } else if entries.len() < TEAM_RECEIPT_CAPACITY + TEAM_RECEIPTS_PER_PEER {
+            // Keep bounded headroom for late completions even if all
+            // ordinary reservations are in use. Never evict a live grant.
+            entries.insert(id, ReceiptSlot { peer, digest: Some(digest) });
         }
         Ok(result?)
     }
@@ -6564,9 +6606,36 @@ impl UniSyncEngine {
         control_permit: tokio::sync::OwnedSemaphorePermit,
         blob_slots: Arc<tokio::sync::Semaphore>,
     ) {
-        let Ok(Ok(Some(msg))) =
-            timeout(Duration::from_secs(20), read_team_wire_message(&mut recv)).await
-        else {
+        let engine = self.clone();
+        let read = crate::network::read_team_frame_with(&mut recv, move |payload| {
+            // Shutdown drains the synchronous decode/stage section. Never hold
+            // this guard across a network read or an async task boundary.
+            let _handler = engine.team_runtime.receipt_handlers.read().expect("receipt handlers");
+            if engine.connectivity.stopped.load(Ordering::Acquire) {
+                return Err(NetworkError::Quic("Team engine stopped".into()));
+            }
+            let msg = decode_team_payload(payload)?;
+            if let TeamWireMessage::TeamDispatchCompleteAck {
+                dispatch_id, verified_items, aggregate_blake3, ok: true, error,
+            } = &msg {
+                #[cfg(test)]
+                if let Some(pause) = engine.team_runtime.receipt_pause.lock().unwrap().take() {
+                    let _ = pause.decoded.send(*aggregate_blake3);
+                    pause.resume.recv_timeout(Duration::from_secs(15)).unwrap();
+                }
+                if error.is_some() || !matches!(
+                    engine.stage_outgoing_receipt(
+                        *dispatch_id, team_circle_id, from_peer, verified_items, aggregate_blake3,
+                    ),
+                    Ok(true)
+                ) {
+                    return Err(NetworkError::Quic("Team receipt was not journaled".into()));
+                }
+            }
+            Ok(msg)
+        });
+        let Ok(Ok(Some(msg))) = timeout(Duration::from_secs(20), read).await else {
+            let _ = send.reset(1u32.into());
             return;
         };
         if let TeamWireMessage::TeamDispatchStreamOpen {
@@ -7073,15 +7142,7 @@ impl UniSyncEngine {
                 ok,
                 error,
             } => {
-                if ok && (error.is_some() || !matches!(
-                    self.stage_outgoing_receipt(
-                        dispatch_id, team_circle_id, from_peer, &verified_items, &aggregate_blake3,
-                    ),
-                    Ok(true)
-                )) {
-                    let _ = send.reset(1u32.into());
-                    return;
-                }
+                // Successful acknowledgements have already been journaled.
                 let tx = {
                     let mut out = self
                         .team_runtime
@@ -8462,8 +8523,15 @@ async fn blocked_peer_leaves_capacity_and_unlimited_consent_resumes_without_a_wa
         }
     }).await.unwrap();
     assert!(!host.team_runtime.outgoing_dispatches.lock().unwrap().contains_key(&id));
-    // An unresponsive peer holds its share of ambiguous transfers across
-    // retries. The healthy peer still needs a slot to complete its real offer.
+    // Ambiguous replies and stream timeouts release their reservations
+    // before another attempt to the same peer needs to start.
+    for _ in 0..TEAM_RECEIPTS_PER_PEER {
+        let old = DispatchId::new();
+        let _attempt = ReceiptAttempt(&host.team_runtime.unstaged_receipts, old);
+        assert!(host.reserve_team_receipt(old, healthy.device_id()));
+    }
+    assert!(host.team_runtime.unstaged_receipts.lock().unwrap().is_empty());
+    // Active transfers to a stalled peer stay capped independently.
     for _ in 0..TEAM_RECEIPTS_PER_PEER {
         assert!(host.reserve_team_receipt(DispatchId::new(), stalled.device_id()));
     }
@@ -8483,6 +8551,16 @@ async fn blocked_peer_leaves_capacity_and_unlimited_consent_resumes_without_a_wa
 
 #[tokio::test]
 async fn shutdown_journals_a_verified_receipt_before_the_retry_sweep() {
+    exercise_shutdown_receipt(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn shutdown_drains_an_already_decoded_completion_before_flushing() {
+    exercise_shutdown_receipt(true).await;
+}
+
+#[cfg(test)]
+async fn exercise_shutdown_receipt(pause_decode: bool) {
     let dir = tempfile::tempdir().unwrap();
     let [host, peer, other] = revocation_fixture(&dir).await;
     let team = host.create_team_circle(CreateTeamCircleParams {
@@ -8510,27 +8588,58 @@ async fn shutdown_journals_a_verified_receipt_before_the_retry_sweep() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
-    host.storage.with_conn(|db| {
-        db.execute_batch("CREATE TEMP TRIGGER fail_staging BEFORE INSERT ON team_pending_receipts
-            BEGIN SELECT RAISE(ABORT, 'staging unavailable'); END")?;
-        Ok(())
-    }).unwrap();
-    peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
-    timeout(Duration::from_secs(10), async {
-        while host.unstaged_receipt(id).is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }).await.unwrap();
-    let digest = host.unstaged_receipt(id).unwrap();
+    let digest = if pause_decode {
+        host.storage.with_conn(|db| {
+            db.execute_batch("CREATE TEMP TABLE attempts (n INTEGER);
+                INSERT INTO attempts VALUES(0);
+                CREATE TEMP TRIGGER first_write BEFORE INSERT ON team_pending_receipts
+                BEGIN
+                    UPDATE attempts SET n=n+1;
+                    SELECT RAISE(FAIL, 'first staging fault') WHERE (SELECT n FROM attempts)=1;
+                END")?;
+            Ok(())
+        }).unwrap();
+        let (decoded, seen) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *host.team_runtime.receipt_pause.lock().unwrap() = Some(ReceiptPause { decoded, resume });
+        peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+        let digest = timeout(Duration::from_secs(10), seen).await.unwrap().unwrap();
+        assert!(host.team_runtime.receipt_handlers.try_write().is_err());
+        let mut stopping = host.shutdown_tx.subscribe();
+        let closing = host.clone();
+        let done = tokio::task::spawn_blocking(move || closing.shutdown());
+        timeout(Duration::from_secs(10), stopping.recv()).await.unwrap().unwrap();
+        assert!(!done.is_finished());
+        release.send(()).unwrap();
+        done.await.unwrap();
+        assert_eq!(host.storage.with_conn(|db| {
+            Ok(db.query_row("SELECT n FROM attempts", [], |r| r.get::<_, i64>(0))?)
+        }).unwrap(), 2);
+        digest
+    } else {
+        host.storage.with_conn(|db| {
+            db.execute_batch("CREATE TEMP TRIGGER fail_staging BEFORE INSERT ON team_pending_receipts
+                BEGIN SELECT RAISE(ABORT, 'staging unavailable'); END")?;
+            Ok(())
+        }).unwrap();
+        peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            while host.unstaged_receipt(id).is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let digest = host.unstaged_receipt(id).unwrap();
+        assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
+        host.storage.with_conn(|db| {
+            db.execute_batch("DROP TRIGGER fail_staging")?;
+            Ok(())
+        }).unwrap();
+        // No yield or retry sweep between recovery of the disk and shutdown.
+        host.shutdown();
+        digest
+    };
     peer.shutdown();
     other.shutdown();
-    assert!(host.storage.pending_team_receipt(id).unwrap().is_none());
-    host.storage.with_conn(|db| {
-        db.execute_batch("DROP TRIGGER fail_staging")?;
-        Ok(())
-    }).unwrap();
-    // No yield or retry sweep between recovery of the disk and shutdown.
-    host.shutdown();
     assert_eq!(host.storage.pending_team_receipt(id).unwrap(), Some(digest));
     let mut cfg = host.config.read().unwrap().clone();
     cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
@@ -8575,6 +8684,7 @@ async fn exercise_late_team_decisions() {
         ("finite edit", TeamDispatchStatus::Failed),
         ("finite deletion", TeamDispatchStatus::Failed),
         ("finite focus", TeamDispatchStatus::Failed),
+        ("finite expiry", TeamDispatchStatus::Expired),
         ("gone", TeamDispatchStatus::Declined),
         ("legacy", TeamDispatchStatus::Failed),
         ("receipt", TeamDispatchStatus::AcceptedVerified),
@@ -8648,7 +8758,7 @@ async fn exercise_late_team_decisions() {
                 }).unwrap();
                 TeamOfferAction::AcceptAll
             }
-            "finite focus" => {
+            "finite focus" | "finite expiry" => {
                 assert_eq!(host.storage.get_item_space(item.id).unwrap().unwrap().0, SpaceId::Personal);
                 // Occupy the only blocking worker before consent. On this
                 // single-thread runtime, observing the reservation means
@@ -8693,7 +8803,17 @@ async fn exercise_late_team_decisions() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }).await.unwrap();
-            host.set_work_safe(true).unwrap();
+            if label == "finite expiry" {
+                // Advance just this dispatch past its deadline while the
+                // grant is queued. Do not wait for a periodic expiry sweep.
+                host.storage.with_conn(|db| {
+                    db.execute("UPDATE team_dispatches SET expires_at_ms=?2 WHERE dispatch_id=?1",
+                        rusqlite::params![id.0.to_string(), now_unix_ms() as i64 - 1])?;
+                    Ok(())
+                }).unwrap();
+            } else {
+                host.set_work_safe(true).unwrap();
+            }
             release.send(()).unwrap();
         }
         if label == "edited" {
@@ -8741,7 +8861,7 @@ async fn exercise_late_team_decisions() {
                 queue.get_mut(&id).unwrap().digest = None;
                 while queue.len() < TEAM_RECEIPT_CAPACITY {
                     let peer = DeviceId([(queue.len() / TEAM_RECEIPTS_PER_PEER) as u8; 16]);
-                    queue.insert(DispatchId::new(), ReceiptSlot { peer, digest: None, retry_after: None });
+                    queue.insert(DispatchId::new(), ReceiptSlot { peer, digest: None });
                 }
             }
             assert!(!host.reserve_team_receipt(DispatchId::new(), peer.device_id()));
@@ -8814,6 +8934,10 @@ async fn exercise_late_team_decisions() {
         }).await.unwrap_or_else(|_| panic!("{label}: {:?}", status()));
         if label == "finite focus" {
             host.set_work_safe(false).unwrap();
+        } else if label == "finite expiry" {
+            let expired = host.storage.get_team_dispatch(id).unwrap().unwrap();
+            assert_eq!(expired.accepted_items, 0);
+            assert!(!expired.error_reason.as_deref().unwrap_or_default().contains("payload changed"));
         }
         assert_eq!(peer.list_team_inbox(Some(tid)).unwrap().len(), if label == "receipt" { 2 } else { 1 });
     }

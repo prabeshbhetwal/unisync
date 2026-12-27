@@ -4674,6 +4674,13 @@ async fn exercise_streaming_restart(case: RestartCase) {
                     row.status == TeamDispatchStatus::QueuedOffline
                         && row.error_reason.as_deref() == Some("Awaiting delivery confirmation")
                 }).await;
+                // Cooldown belongs to the durable queue, independent of
+                // active transfers. A late receipt must bypass it below.
+                let now = host.engine.storage().get_team_dispatch(id).unwrap().unwrap().updated_at_ms;
+                let due = |time| host.engine.storage().list_all_queued_offline_dispatches(time)
+                    .unwrap().iter().any(|row| row.dispatch_id == id);
+                assert!(!due(now));
+                assert!(due(now + 30_000));
             }
             let (mut send, mut fin) = conn.open_bi().await.unwrap();
             write_team_wire_message(&mut send, &TeamWireMessage::TeamDispatchCompleteAck {

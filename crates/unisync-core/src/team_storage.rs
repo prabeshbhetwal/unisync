@@ -124,7 +124,8 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             expires_at_ms INTEGER,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
-            last_attempt_ms INTEGER NOT NULL DEFAULT 0
+            last_attempt_ms INTEGER NOT NULL DEFAULT 0,
+            probe_after_ms INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_team_dispatches_batch
@@ -254,19 +255,18 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
         "#,
     )?;
 
-    // Idempotent migration for pre-existing databases lacking `team_dispatches.last_attempt_ms`.
-    let has_last_attempt: bool = {
-        let mut stmt = conn.prepare("PRAGMA table_info(team_dispatches)")?;
-        let cols: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<_, _>>()?;
-        cols.iter().any(|c| c == "last_attempt_ms")
-    };
-    if !has_last_attempt {
+    // Both scheduling fields can be absent on an existing database.
+    let cols = conn.prepare("PRAGMA table_info(team_dispatches)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "last_attempt_ms") {
         conn.execute(
             "ALTER TABLE team_dispatches ADD COLUMN last_attempt_ms INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    if !cols.iter().any(|c| c == "probe_after_ms") {
+        conn.execute("ALTER TABLE team_dispatches ADD COLUMN probe_after_ms INTEGER", [])?;
     }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_team_dispatches_retry_order
@@ -381,6 +381,14 @@ pub struct TeamMemberDeviceRow {
 pub enum TeamDispatchDirection {
     Outgoing,
     Incoming,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TeamStreamGrant {
+    Granted,
+    Inactive,
+    Expired,
+    PayloadChanged,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1898,6 +1906,20 @@ impl Storage {
         })
     }
 
+    /// An older peer's generic reply provides neither a receipt nor new consent.
+    /// Pace probes on the dispatch itself so dormant deliveries need no RAM.
+    pub(crate) fn defer_team_confirmation(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
+        self.with_conn(|db| {
+            Ok(db.execute(
+                "UPDATE team_dispatches SET status='queued_offline', updated_at_ms=?2,
+                        error_reason='Awaiting delivery confirmation', probe_after_ms=?2+30000
+                 WHERE dispatch_id=?1 AND direction='outgoing' AND accepted_items>0
+                   AND status IN ('queued_offline','offering')",
+                params![id.0.to_string(), now as i64],
+            )? == 1)
+        })
+    }
+
     /// A lost FIN or completion ACK is ambiguous. Only the streaming owner can
     /// requeue it, preserving the exact grants and never reviving a terminal row.
     pub(crate) fn retry_team_stream(&self, id: DispatchId, now: u64) -> Result<bool, StorageError> {
@@ -2114,23 +2136,30 @@ impl Storage {
         &self,
         id: DispatchId,
         selected: &[(u32, Uuid)],
-        now: u64,
         work_safe: bool,
         mut bind: impl FnMut(u32, Uuid, &PasteRecord) -> Option<[u8; 32]>,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<TeamStreamGrant, StorageError> {
         self.with_conn(|db| {
             let tx = db.transaction()?;
             let key = id.0.to_string();
+            let deadline: Option<Option<i64>> = tx.query_row(
+                "SELECT expires_at_ms FROM team_dispatches WHERE dispatch_id=?1
+                   AND direction='outgoing' AND status='awaiting_consent'
+                   AND NOT EXISTS (SELECT 1 FROM team_pending_receipts WHERE dispatch_id=?1)",
+                [&key], |row| row.get(0),
+            ).optional()?;
+            let Some(deadline) = deadline else { return Ok(TeamStreamGrant::Inactive) };
+            let now = crate::clock::now_unix_ms() as i64;
+            if deadline.is_some_and(|limit| limit <= now) {
+                return Ok(TeamStreamGrant::Expired);
+            }
             if tx.execute(
-                "UPDATE team_dispatches
-                 SET status='streaming', accepted_items=?2, transferred_bytes=0,
-                     updated_at_ms=?3, error_reason=NULL
-                 WHERE dispatch_id=?1 AND direction='outgoing' AND status='awaiting_consent'
-                   AND NOT EXISTS (SELECT 1 FROM team_pending_receipts WHERE dispatch_id=?1)
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
-                params![key, selected.len() as i64, now as i64],
+                "UPDATE team_dispatches SET status='streaming', accepted_items=?2, transferred_bytes=0,
+                        updated_at_ms=?3, error_reason=NULL, probe_after_ms=NULL
+                 WHERE dispatch_id=?1 AND status='awaiting_consent'",
+                params![key, selected.len() as i64, now],
             )? != 1 {
-                return Ok(false);
+                return Ok(TeamStreamGrant::Inactive);
             }
             tx.execute("UPDATE team_dispatch_items SET decision='skipped' WHERE dispatch_id=?1", [&key])?;
             for &(index, team_item_id) in selected {
@@ -2146,12 +2175,12 @@ impl Storage {
                        AND (p.expires_at_ms IS NULL OR p.expires_at_ms>?4)
                        AND (s.source_space IS NULL OR s.source_space=p.space_id)
                        AND (?5=0 OR (p.space_id=?6 AND (s.target_space IS NULL OR s.target_space=?6)))",
-                    params![key, index, team_item_id.to_string(), now as i64, work_safe, SpaceId::Work.as_u8()],
+                    params![key, index, team_item_id.to_string(), now, work_safe, SpaceId::Work.as_u8()],
                     |r| r.get(0),
                 ).optional()?;
-                let Some(bytes) = bytes else { return Ok(false) };
-                let Ok(record) = ciborium::from_reader(bytes.as_slice()) else { return Ok(false) };
-                let Some(digest) = bind(index, team_item_id, &record) else { return Ok(false) };
+                let Some(bytes) = bytes else { return Ok(TeamStreamGrant::PayloadChanged) };
+                let Ok(record) = ciborium::from_reader(bytes.as_slice()) else { return Ok(TeamStreamGrant::PayloadChanged) };
+                let Some(digest) = bind(index, team_item_id, &record) else { return Ok(TeamStreamGrant::PayloadChanged) };
                 if tx.execute(
                     "UPDATE team_dispatch_items SET decision='accepted'
                      WHERE dispatch_id=?1 AND item_index=?2 AND EXISTS (
@@ -2160,11 +2189,14 @@ impl Storage {
                      )",
                     params![key, index, digest.as_slice()],
                 )? != 1 {
-                    return Ok(false);
+                    return Ok(TeamStreamGrant::PayloadChanged);
                 }
             }
+            if deadline.is_some_and(|limit| limit <= crate::clock::now_unix_ms() as i64) {
+                return Ok(TeamStreamGrant::Expired);
+            }
             tx.commit()?;
-            Ok(true)
+            Ok(TeamStreamGrant::Granted)
         })
     }
 
@@ -2282,6 +2314,8 @@ impl Storage {
                    AND status IN ('queued_offline', 'offering')
                    AND recipient_device_id = ?1
                    AND (?3 IS NULL OR team_circle_id = ?3)
+                   AND (probe_after_ms IS NULL OR probe_after_ms <= ?2 OR updated_at_ms > ?2
+                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
                  ORDER BY last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC LIMIT CASE WHEN ?3 IS NULL THEN -1 ELSE 64 END",
             )?;
@@ -2312,6 +2346,8 @@ impl Storage {
                  WHERE direction = 'outgoing'
                    AND status IN ('queued_offline', 'offering')
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                   AND (probe_after_ms IS NULL OR probe_after_ms <= ?1 OR updated_at_ms > ?1
+                        OR dispatch_id IN (SELECT dispatch_id FROM team_pending_receipts))
                  ORDER BY ROW_NUMBER() OVER (PARTITION BY recipient_device_id
                               ORDER BY last_attempt_ms, created_at_ms, dispatch_id),
                           last_attempt_ms ASC, created_at_ms ASC, dispatch_id ASC
