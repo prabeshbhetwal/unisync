@@ -470,6 +470,17 @@ pub fn validate_single_hotkey(
             raw.trim()
         ));
     }
+    let editing_key = matches!(chord.key.as_str(), "A" | "C" | "S" | "V" | "X" | "Y" | "Z");
+    let primary_only = (chord.ctrl ^ chord.super_key) && !chord.shift && !chord.alt;
+    let shift_typing = chord.shift
+        && !chord.ctrl
+        && !chord.alt
+        && !chord.super_key
+        && chord.key.len() == 1
+        && chord.key.as_bytes()[0].is_ascii_alphanumeric();
+    if editing_key && primary_only || shift_typing {
+        return Err("Choose a shortcut that does not replace normal typing or editing.".into());
+    }
     Ok(chord)
 }
 
@@ -732,7 +743,24 @@ where
     F: Fn(&AppHandle, HotkeyAction) + Send + Sync + 'static,
 {
     mark_main_thread();
-    register_hotkey_prefs_inner(app, prefs, None, true, callback)
+    let platform = TargetPlatform::current();
+    let mut seen = std::collections::HashSet::new();
+    let mut rejected = Vec::new();
+    let mut prepared = Vec::new();
+    for (action, raw) in prefs.bindings() {
+        match validate_single_hotkey(raw, platform).and_then(|chord| {
+            if !seen.insert(chord.clone()) {
+                return Err(format!("Duplicate shortcut '{raw}'."));
+            }
+            Shortcut::from_str(&chord.to_tauri_shortcut_str()).map_err(|err| err.to_string())
+        }) {
+            Ok(shortcut) => prepared.push((action, raw.to_string(), shortcut)),
+            Err(error) => rejected.push((action, error)),
+        }
+    }
+    let mut report = register_prepared_on_main_thread(app, prepared, None, callback)?;
+    report.failed.extend(rejected);
+    Ok(report)
 }
 
 /// Validates and registers all active shortcuts in `prefs` with `tauri-plugin-global-shortcut`,
@@ -873,6 +901,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editing_and_typing_chords_cannot_be_global_shortcuts() {
+        for chord in ["Ctrl+V", "Ctrl+C", "Shift+A", "Shift+7"] {
+            assert!(validate_single_hotkey(chord, TargetPlatform::Windows).is_err());
+        }
+        assert!(validate_single_hotkey("Cmd+V", TargetPlatform::MacOs).is_err());
+        assert!(validate_single_hotkey("Ctrl+Shift+V", TargetPlatform::Windows).is_ok());
+        assert!(validate_single_hotkey("Alt+Shift+S", TargetPlatform::Windows).is_ok());
+    }
+
+    #[test]
     fn platform_defaults_match_cd01_cd05_and_frontend_api() {
         let linux = HotkeyPrefs::default_for_platform(TargetPlatform::Linux);
         assert_eq!(linux.preset, HotkeyPresetId::Standard);
@@ -979,9 +1017,9 @@ mod tests {
         assert!(validate_single_hotkey("Ctrl+Shift", TargetPlatform::Windows).is_err());
         assert!(validate_single_hotkey("Ctrl+V+Shift", TargetPlatform::Windows).is_err());
 
-        // Exact and alias/order-permuted duplicate detection
+        // Reordered spelling of the current Windows Quick Shelf default.
         let mut dup = HotkeyPrefs::default_for_platform(TargetPlatform::Windows);
-        dup.copied_stack = "Shift+Ctrl+v".to_string(); // same as default quick_shelf Ctrl+Shift+V
+        dup.copied_stack = "Shift+Ctrl+v".into();
         let err = validate_hotkey_prefs_for_platform(&dup, TargetPlatform::Windows)
             .expect_err("duplicate shortcut must fail");
         assert!(err.contains("Duplicate"));
@@ -1340,7 +1378,7 @@ mod tests {
         // Any customized preset binding MUST NOT match canonical Standard.
         let mut custom_shelf =
             HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::Windows);
-        custom_shelf.quick_shelf = "Ctrl+Shift+K".into();
+        custom_shelf.quick_shelf = "Alt+Shift+S".into();
         assert!(!matches_canonical_preset_bindings(
             &custom_shelf,
             HotkeyPresetId::Standard,
