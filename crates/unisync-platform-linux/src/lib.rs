@@ -481,7 +481,7 @@ mod platform {
             }
         }
         if origin_tag == "unisync-otp" {
-            targets.push(("x-kde-passwordManagerHint".into(), b"secret".to_vec()));
+            targets.push((x11_backend::PASSWORD_HINT_TARGET.into(), b"secret".to_vec()));
         }
         x11_backend::write_x11_targets(targets, origin_tag.as_bytes().to_vec())
     }
@@ -849,6 +849,7 @@ mod platform {
         automatic_sync: Arc<AutomaticClipboardSync>,
         mut previous_session: Option<Arc<ClipboardSyncSession>>,
         mut shutdown_rx: watch::Receiver<bool>,
+        mut initial_baseline: Option<watch::Sender<bool>>,
     ) {
         let mut monitor_state = LinuxMonitorState::new();
         let mut x11_watcher: Option<x11_backend::X11ChangeWatcher> = None;
@@ -1106,6 +1107,9 @@ mod platform {
                 }
             };
 
+            if let Some(initial_baseline) = initial_baseline.take_if(|_| !baseline_needed) {
+                initial_baseline.send_replace(true);
+            }
             let sleep_for = if (x11_watcher.is_some() || wayland_watcher.is_some())
                 && monitor_state.is_available()
             {
@@ -1366,6 +1370,7 @@ mod platform {
         privacy_policy: Arc<RwLock<PrivacyPolicyConfig>>,
         revision_guard: Arc<Mutex<LinuxRemoteRevisionGuard>>,
         shutdown_tx: watch::Sender<bool>,
+        initial_baseline: watch::Receiver<bool>,
         _monitor_task: JoinHandle<()>,
         _applier_task: JoinHandle<()>,
     }
@@ -1401,6 +1406,7 @@ mod platform {
             let revision_guard = Arc::new(Mutex::new(initial_guard));
             let automatic_sync = Arc::new(AutomaticClipboardSync::new(engine.clone(), enabled));
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (baseline_tx, initial_baseline) = watch::channel(false);
             let monitor_task = tokio::spawn(run_monitor_loop(
                 engine.clone(),
                 privacy_policy.clone(),
@@ -1408,6 +1414,7 @@ mod platform {
                 automatic_sync.clone(),
                 automatic_sync.session(),
                 shutdown_rx.clone(),
+                Some(baseline_tx),
             ));
             let applier_task = tokio::spawn(run_remote_paste_applier(
                 engine.clone(),
@@ -1425,6 +1432,7 @@ mod platform {
                 privacy_policy,
                 revision_guard,
                 shutdown_tx,
+                initial_baseline,
                 _monitor_task: monitor_task,
                 _applier_task: applier_task,
             })
@@ -1435,6 +1443,13 @@ mod platform {
                 let mut guard = lock_unpoisoned(&self.revision_guard);
                 seed_latest_local_hlc(&self.engine, &mut guard);
             });
+        }
+
+        /// Waits for the capture monitor's first baseline. Returns false if the monitor stops.
+        pub async fn wait_for_initial_baseline(&self) -> bool {
+            let mut baseline = self.initial_baseline.clone();
+            let result = baseline.wait_for(|ready| *ready).await;
+            result.is_ok()
         }
 
         /// Updates the monitor's live privacy policy (pause/resume & ignored apps).
@@ -1505,7 +1520,7 @@ mod platform {
         let initial_session = automatic_sync.session();
         tokio::spawn(async move {
             let _keep_tx = _tx;
-            run_monitor_loop(engine, policy, guard, automatic_sync, initial_session, rx).await;
+            run_monitor_loop(engine, policy, guard, automatic_sync, initial_session, rx, None).await;
         })
     }
 

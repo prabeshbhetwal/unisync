@@ -55,6 +55,7 @@ const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const TARGET_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 const OWNER_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const INCR_STALE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const PASSWORD_HINT_TARGET: &str = "x-kde-passwordManagerHint";
 
 #[derive(Clone, Copy)]
 struct X11Atoms {
@@ -87,7 +88,7 @@ impl X11Atoms {
             multiple: intern("MULTIPLE")?,
             incr: intern("INCR")?,
             atom_pair: intern("ATOM_PAIR")?,
-            password_hint: intern("x-kde-passwordManagerHint")?,
+            password_hint: intern(PASSWORD_HINT_TARGET)?,
             ts_prop: intern("_UNISYNC_TS_PROP")?,
             origin_marker: intern(ORIGIN_MARKER_MIME)?,
             net_wm_pid: intern("_NET_WM_PID")?,
@@ -852,7 +853,7 @@ fn intern_write_targets(
     let names = [
         "UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT",
         "text/html", "text/rtf", "application/rtf", "text/uri-list",
-        "x-special/gnome-copied-files",
+        "x-special/gnome-copied-files", PASSWORD_HINT_TARGET,
         LinuxImageFormat::Png.mime_type(),
         LinuxImageFormat::Jpeg.mime_type(),
         LinuxImageFormat::Bmp.mime_type(),
@@ -1709,8 +1710,6 @@ fn read_x11_snapshot_with_window(
 ) -> Result<Option<LinuxClipboardSnapshot>, LinuxPlatformError> {
     let (source_app_id, source_app_name) = read_owner_attribution(conn, atoms, owner_before);
 
-    let timestamp = read_selection_timestamp(conn, atoms, req_win, owner_before)?;
-
     // Get the advertised formats before asking the owner for any clipboard content.
     let targets = read_selection_target_raw(conn, atoms, req_win, owner_before, atoms.targets)?;
     let mut advertised: Vec<(String, Atom)> = Vec::new();
@@ -1768,6 +1767,13 @@ fn read_x11_snapshot_with_window(
             Err(LinuxPlatformError::ProtectedSelection)
         };
     }
+
+    // Some X11 owners return clipboard data for an unrecognized target.
+    let timestamp = if advertised.iter().any(|(_, atom)| *atom == atoms.timestamp) {
+        read_selection_timestamp(conn, atoms, req_win, owner_before)?
+    } else {
+        None
+    };
 
     // 2. Check File targets (`x-special/gnome-copied-files`, `text/uri-list`)
     let mut has_file_uri = false;
