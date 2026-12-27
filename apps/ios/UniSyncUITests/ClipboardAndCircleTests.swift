@@ -475,6 +475,11 @@ final class ClipboardAndCircleTests: XCTestCase {
         for _ in 0..<2 where !submit.isHittable { app.swipeUp() }
         XCTAssertTrue(submit.isEnabled)
         submit.tap()
+        // Joining starts only after the confirmation names the device and the change.
+        let confirm = app.buttons["pairing.confirm"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 30))
         let failure = app.alerts.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Pairing failed:")).firstMatch
         XCTAssertFalse(failure.exists)
 

@@ -42,7 +42,7 @@ struct CirclePairingView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Pair") { store.requestNearbyPairing(peer) }
+                            Button("Pair") { store.requestPairing(peer) }
                                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                                 .accessibilityLabel("Pair with \(peer.device_name)")
                                 .disabled(!store.nativeReady || store.requestingPairing || store.nearbyPairing != nil)
@@ -181,6 +181,7 @@ private struct JoinCircleView: View {
     @State private var pin = ""
     @State private var address = ""
     @State private var showingScanner = false
+    @State private var scanned: String?
     @State private var cameraDenied = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -232,7 +233,7 @@ private struct JoinCircleView: View {
                         .focused($field, equals: .link)
                     Button("Join with Link") {
                         field = nil
-                        store.pairWithQr(trimmedLink)
+                        store.requestPairing(link: trimmedLink)
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                     .disabled(trimmedLink.isEmpty || store.joiningPairing)
@@ -254,7 +255,7 @@ private struct JoinCircleView: View {
                         .accessibilityIdentifier("circle.joinAddress")
                     Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
                         field = nil
-                        store.joinPairing(pin: pin, address: trimmedAddress)
+                        store.requestPairing(pin: pin, address: trimmedAddress)
                     }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                     .disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
@@ -269,10 +270,15 @@ private struct JoinCircleView: View {
         .disabled(!store.nativeReady)
         .navigationTitle("Join a Circle")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showingScanner) {
-            QRScannerSheetView { scanned in
+        // The confirmation is presented after the scanner has gone, so the two sheets never overlap.
+        .sheet(isPresented: $showingScanner, onDismiss: {
+            guard let payload = scanned else { return }
+            scanned = nil
+            store.requestPairing(link: payload)
+        }) {
+            QRScannerSheetView { payload in
+                scanned = payload
                 showingScanner = false
-                handleScannedPayload(scanned)
             }
             .presentationDragIndicator(.visible)
         }
@@ -298,16 +304,6 @@ private struct JoinCircleView: View {
         }
     }
 
-    private func handleScannedPayload(_ payload: String) {
-        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = URL(string: trimmed), url.scheme?.lowercased() == "unisync" {
-            store.handleIncomingURL(url)
-        } else {
-            link = trimmed
-            useLink = true
-            store.pairWithQr(trimmed)
-        }
-    }
 }
 
 private struct PairingOfferView: View {
@@ -420,6 +416,10 @@ private struct PairingOfferView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+        // An invitation opened meanwhile needs an answer, and this sheet would cover it.
+        .onChange(of: store.pairingRequest?.id) { _, request in
+            if request != nil { dismiss() }
         }
         .onAppear {
             startingPeers = Set(store.circle.peers.map(\.id))
@@ -536,7 +536,7 @@ private struct PairingOfferView: View {
         store.writeLocalText(
             text,
             expirationDate: offer.expiresAt,
-            toastMessage: field == "pin" ? "PIN copied" : "Address copied"
+            toastMessage: field == "pin" ? "PIN copied" : field == "qr" ? "Pairing link copied" : "Address copied"
         )
         copied = field
     }

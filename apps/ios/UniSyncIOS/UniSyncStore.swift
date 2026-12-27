@@ -78,6 +78,9 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     @Published private(set) var requestingPairing = false
     @Published private(set) var offeringPairing = false
     @Published private(set) var joiningPairing = false
+    /// An invitation waiting for the person to confirm it. Nothing is sent to the inviting device before that.
+    @Published private(set) var pairingRequest: PairingRequest?
+    @Published private(set) var pairingRequestError: String?
     @Published private(set) var pairingSession: PairingSession?
     @Published private(set) var capturing = false {
         didSet { updateCircleSyncingFlag() }
@@ -192,6 +195,7 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
     private var automaticPasteGeneration = 0
     private var lastAutoAppliedRemote: (id: UUID, updatedAt: Date)?
     private var pairingExpiration: Task<Void, Never>?
+    private var pairingRequestTask: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
     private var appActive = false
     private var enteredBackground = false
@@ -637,27 +641,11 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "unisync" else { return }
-        showCircle = true
-        let raw = url.absoluteString
-        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           components.host?.lowercased() == "pair",
-           components.path == "/v1/pin",
-           let addr = components.queryItems?.first(where: { $0.name == "addr" })?.value,
-           let pin = components.queryItems?.first(where: { $0.name == "pin" })?.value {
-            Task { [weak self] in
-                guard let self else { return }
-                await self.awaitEngineReadyIfStarting()
-                self.joinPairing(pin: pin, address: addr)
-            }
+        guard url.host?.lowercased() == "pair" else {
+            showCircle = true
             return
         }
-        if raw.hasPrefix("unisync://pair/v1/") {
-            Task { [weak self] in
-                guard let self else { return }
-                await self.awaitEngineReadyIfStarting()
-                self.pairWithQr(raw)
-            }
-        }
+        requestPairing(link: url.absoluteString)
     }
 
     private func updateCircleSyncingFlag() {
@@ -1989,11 +1977,111 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
 
     // MARK: - Pairing
 
-    func requestNearbyPairing(_ peer: NativeNearbyDevice) {
+    /// Shows who is asking and what joining would change. Every way into pairing starts here.
+    func requestPairing(link: String) {
+        guard let invitation = PairingInvitation(link: link) else {
+            message = "This pairing link can't be read. Ask for a new link or QR code."
+            return
+        }
+        requestPairing(invitation)
+    }
+
+    func requestPairing(pin: String, address: String) {
+        guard let invitation = PairingInvitation(pin: pin, address: address) else {
+            message = "Enter the invitation address and six-digit PIN."
+            return
+        }
+        requestPairing(invitation)
+    }
+
+    func requestPairing(_ peer: NativeNearbyDevice) {
+        requestPairing(PairingInvitation(
+            route: .nearby(deviceID: peer.id), name: peer.device_name, deviceID: peer.id
+        ))
+    }
+
+    private func requestPairing(_ invitation: PairingInvitation) {
+        guard !joiningPairing, !requestingPairing else {
+            message = "Another device is being paired. Try again when it finishes."
+            return
+        }
+        pairingRequestTask?.cancel()
+        pairingRequestTask = Task { [weak self] in
+            await self?.awaitEngineReadyIfStarting()
+            guard let self, !Task.isCancelled else { return }
+            guard self.nativeReady else {
+                self.message = "UniSync is still starting. Open the invitation again in a moment."
+                return
+            }
+            do {
+                // The confirmation names the current Circle, so read it now instead of trusting the last poll.
+                let circle = try await Self.currentCircle()
+                guard !Task.isCancelled else { return }
+                self.pairingRequestError = nil
+                self.pairingRequest = PairingRequest(invitation: invitation, circle: circle)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.message = "Couldn't check your current Circle, so nothing was joined: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private nonisolated static func currentCircle() async throws -> PairingCircle {
+        try await Task.detached(priority: .userInitiated) {
+            let status: NativeStatus = try decode(UniSyncIOSBridge.shared.status())
+            return PairingCircle(id: status.circle_id, members: status.peers.filter { !$0.is_self }.map {
+                .init(id: $0.device_id, name: PairingInvitation.displayName($0.device_name) ?? "Unnamed device")
+            })
+        }.value
+    }
+
+    /// Joins only the request the person is looking at, and only while the Circle it describes is still current.
+    func confirmPairing(_ request: PairingRequest) {
+        guard pairingRequest?.id == request.id, appActive, nativeReady, !joiningPairing, !requestingPairing else { return }
+        pairingRequestError = nil
+        joiningPairing = true
+        Task { [weak self] in
+            do {
+                let circle = try await Self.currentCircle()
+                guard let self else { return }
+                guard self.pairingRequest?.id == request.id, self.appActive, self.nativeReady else {
+                    self.joiningPairing = false
+                    return
+                }
+                if let updated = request.updated(for: circle) {
+                    self.joiningPairing = false
+                    self.pairingRequest = updated
+                    return
+                }
+                switch request.invitation.route {
+                case .link(let uri):
+                    self.join(request) { UniSyncIOSBridge.shared.pairWithQr(uri) }
+                case .pin(let pin, let address):
+                    self.join(request) { UniSyncIOSBridge.shared.joinPin(address: address, pin: pin) }
+                case .nearby(let deviceID):
+                    self.joiningPairing = false
+                    self.pairingRequest = nil
+                    self.requestNearbyPairing(deviceID)
+                }
+            } catch {
+                self?.joiningPairing = false
+                self?.pairingRequestError = "Couldn't check your current Circle: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func dismissPairingRequest() {
+        guard !joiningPairing else { return }
+        pairingRequestTask?.cancel()
+        pairingRequest = nil
+        pairingRequestError = nil
+    }
+
+    private func requestNearbyPairing(_ deviceID: String) {
         guard nativeReady, !requestingPairing else { return }
         requestingPairing = true
         Task { [weak self] in
-            let response = await Task.detached { UniSyncIOSBridge.shared.requestNearbyPairing(peer.id) }.value
+            let response = await Task.detached { UniSyncIOSBridge.shared.requestNearbyPairing(deviceID) }.value
             guard let self else { return }
             self.requestingPairing = false
             do {
@@ -2249,35 +2337,23 @@ struct InterruptedTransferRecord: Identifiable, Equatable, Sendable {
         pairingSession = nil
     }
 
-    func joinPairing(pin: String, address: String) {
-        let target = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard pin.utf8.count == 6, pin.utf8.allSatisfy({ (48...57).contains($0) }), !target.isEmpty else {
-            message = "Enter the invitation address and six-digit PIN."
-            return
-        }
-        join { UniSyncIOSBridge.shared.joinPin(address: target, pin: pin) }
-    }
-
-    func pairWithQr(_ uri: String) {
-        guard nativeReady else { message = "Pairing requires the native engine."; return }
-        guard uri.hasPrefix("unisync://pair/v1/") else { message = "Enter a valid UniSync pairing link."; return }
-        join { UniSyncIOSBridge.shared.pairWithQr(uri) }
-    }
-
-    private func join(_ connect: @escaping @Sendable () -> String) {
-        guard appActive, nativeReady, !joiningPairing else { return }
+    /// Call only from `confirmPairing`, which owns `joiningPairing` and has checked the Circle.
+    private func join(_ request: PairingRequest, _ connect: @escaping @Sendable () -> String) {
         cancelPairing()
-        joiningPairing = true
         Task { [weak self] in
             let response = await Task.detached(operation: connect).value
             guard let self else { return }
             self.joiningPairing = false
             do {
                 let result: NativePair = try Self.decode(response)
+                if self.pairingRequest?.id == request.id { self.pairingRequest = nil }
                 self.hapticSuccessCount += 1
                 self.showToast("Paired with \(result.peer_name)", symbol: "checkmark.shield.fill", kind: .success)
                 self.refresh()
-            } catch { self.message = "Pairing failed: \(error.localizedDescription)" }
+            } catch {
+                self.hapticWarningCount += 1
+                self.pairingRequestError = "Pairing failed: \(error.localizedDescription)"
+            }
         }
     }
 

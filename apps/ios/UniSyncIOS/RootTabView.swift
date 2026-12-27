@@ -35,7 +35,7 @@ struct RootTabView: View {
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
-        let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true
+        let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true && store.pairingRequest == nil
             && store.message == nil && alertMessage == nil
 
         ZStack {
@@ -86,6 +86,7 @@ struct RootTabView: View {
             }
             .tint(appearance.accent.fg(for: effectiveScheme))
             .modifier(pairingAlert(inPanel: true))
+            .modifier(pairingConfirmation(inPanel: true))
             .alert("UniSync", isPresented: Binding(
                 get: { store.message != nil && incomingPairing == nil },
                 set: { if !$0 { store.message = nil } }
@@ -228,6 +229,7 @@ struct RootTabView: View {
             Text(alertMessage ?? "")
         }
         .modifier(pairingAlert(inPanel: false))
+        .modifier(pairingConfirmation(inPanel: false))
         .sensoryFeedback(.success, trigger: store.hapticSuccessCount)
         .sensoryFeedback(.selection, trigger: store.hapticSelectionCount)
         .sensoryFeedback(.warning, trigger: store.hapticWarningCount)
@@ -246,6 +248,12 @@ struct RootTabView: View {
                                 symbol: "person.3", kind: .info, duration: .seconds(7))
             }
         }
+    }
+
+    private func pairingConfirmation(inPanel: Bool) -> PairingConfirmation {
+        let ownsRequest = inPanel == (navigation.panel != nil)
+        return PairingConfirmation(
+            request: ownsRequest && onboardingComplete && upgradeGuide == nil ? store.pairingRequest : nil)
     }
 
     #if DEBUG && targetEnvironment(simulator)
