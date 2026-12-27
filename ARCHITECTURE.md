@@ -16,7 +16,7 @@ UniSync is an open-source, end-to-end encrypted, universal clipboard, ephemeral 
    - **Tier 1 — LAN P2P:** mDNS/DNS-SD (`_unisync._tcp.local.`, IPv4 + IPv6) + direct QUIC (TLS 1.3 mTLS) + multi-homed cross-subnet relay hop (`relay_seen` loop guard).
    - **Tier 2 — Mesh VPN NICs:** First-class detection and priority ranking for **Tailscale (`100.64.0.0/10`)**, **WireGuard**, and **ZeroTier** interfaces directly behind physical LAN NICs.
    - **Tier 3 — Built-in $0 Internet P2P:** **`iroh 1.6` (QUIC hole-punching + free public relay fallback)** — zero accounts, zero servers to host, seamless cellular ↔ home/office sync whenever peers are online.
-   - **Tier 4 — Optional User-Self-Hosted Zero-Knowledge Offline Relay:** Users who want async delivery while a device is asleep/closed (or via `apps/web`) can point UniSync at their own free Cloudflare Worker (SQLite-backed Durable Objects) or Docker/Rust relay (`crates/unisync-relay`). The relay sees only opaque XChaCha20-Poly1305 ciphertext envelopes with per-tag monotonic sequences and short TTLs.
+   - **Tier 4 — Optional User-Self-Hosted Zero-Knowledge Offline Relay:** Users who want async delivery while a device is asleep/closed (or via `apps/web`) can point UniSync at their own free Cloudflare Worker (SQLite-backed Durable Objects) or Docker/Rust relay (`crates/unisync-relay`). The relay stores only opaque XChaCha20-Poly1305 ciphertext envelopes. It also sees routing tags, per-tag sequence numbers, sizes and TTLs (see the Security Model section).
 4. **Signed Device Circle (Pair Once, Sync With All):** Pairing a new device via **RFC 9382 SPAKE2** (6-digit PIN or QR code, with handshake-encrypted identity exchange) or **Nearby LAN approval** introduces it to the user's cryptographically signed **Device Circle** (with instant per-device revocation + epoch key rotation).
 5. **True Cross-Device State Convergence:** UniSync uses a **durable SQLite task queue** and **Hybrid Logical Clock (HLC) + CRDT tombstones** so deletes (with 60s undo), pins, tags, OCR text, edits, and ephemeral OTP consume/dismiss states converge cleanly across every device (with a user toggle for local-only deletes).
 6. **Tiny Native Footprint:** One shared Rust core (`unisync-core`) compiled natively for every OS, paired with thin native OS clipboard hooks, Tauri 2 desktop UI, and a panic-safe hand-written `crates/unisync-ffi` JNI (Android) & C-ABI (iOS) bridge.
@@ -39,7 +39,7 @@ unisync/
 │   ├── unisync-presence/              # Peer presence assembly & single-owner data_dir lock (`instance.lock`)
 │   ├── unisync-desktop-clipboard/     # Shared desktop clipboard coordination & policy logic
 │   ├── unisync-platform-macos/        # Swift bridge (NSPasteboard, lazy provider, CGEvent, Keychain, Vision OCR)
-│   ├── unisync-platform-windows/      # Native Win32 (WM_CLIPBOARDUPDATE, delayed CF_HDROP, SendInput, DPAPI, WinRT OCR)
+│   ├── unisync-platform-windows/      # Native Win32 (WM_CLIPBOARDUPDATE, delayed CF_HDROP, SendInput, WinRT OCR)
 │   ├── unisync-platform-linux/        # X11 + Wayland (`wl-clipboard`) clipboard, XDG actions/autostart, Tesseract OCR
 │   ├── unisync-ffi/                   # Panic-safe Android JNI (`jni 0.21`) & iOS C-ABI (`include/unisync_ffi.h`) bridge
 │   ├── unisync-cli/                   # Standalone native CLI + `unisync daemon` over bearer-authenticated loopback IPC
@@ -52,7 +52,7 @@ unisync/
 │   ├── ios/                           # SwiftUI iOS app + `UniSyncShareExtension` linking `UniSyncFFI.xcframework`
 │   ├── extension/                     # Chrome / Chromium / Firefox MV3 extension with Native Messaging arbitration
 │   └── web/                           # Zero-backend Web Companion syncing encrypted envelopes over Tier 4 relay
-└── .github/workflows/release.yml      # Automated multi-OS lint, test, signing & Sparkle GitHub Releases CI
+└── .github/workflows/                 # ci.yml: pull request and main CI · release.yml: tag-only signed releases
 ```
 
 ---
@@ -154,3 +154,34 @@ While retaining 100% lossless multi-representation clipboard fidelity (`PasteTyp
   - Rust HTTP server (Docker non-root container + pre-body auth, per-IP rate limiting, concurrency/memory caps, per-tag monotonic sequences, optional `ALLOWED_ORIGINS` CORS) and $0 Cloudflare Worker (SQLite-backed `MailboxDurableObject`, bounded streaming body cutoff, paginated `startAfter` reads, read-only GET zero-write guard, optional `ALLOWED_ORIGINS` CORS).
 - **Browser Extension (`apps/extension`):**
   - MV3 Chromium/Firefox extension with encrypted IndexedDB vault, Sparkle Appcast update checks, and Native Messaging arbitration yielding capture to UniSync Desktop when active.
+
+## Security Model: What Is and Is Not Protected
+
+This section states what the design protects and where it does not. Anything
+listed under "Not protected" is a limit to plan around, not a bug to hide.
+
+### Protected
+
+- **Clip and file content in transit.** Every LAN, mesh, `iroh` and relay path carries content encrypted end-to-end. Direct QUIC connections use TLS 1.3 mutual authentication between Circle devices. Relay envelopes are encrypted with XChaCha20-Poly1305 before upload (see §3.4).
+- **Content on the relay.** The relay stores opaque ciphertext. It cannot read clip content, file names, device names or source apps.
+- **Local history at rest.** History lives in a SQLCipher 4 database. The key is held by the platform vault: DPAPI on Windows, the Keychain on macOS. Headless and mobile shells use `0600` vault files until a native store is used (see §3.1).
+- **Local control API.** The CLI daemon's IPC and the MCP HTTP transport accept loopback connections only. MCP also checks `Host` and `Origin` and requires a 256-bit Bearer token stored with `0600` permissions.
+- **Revocation.** Revoking a device rotates the Circle epoch key for future traffic and drops that device's connections (see §3.3).
+
+### Not protected, or protected only if you configure it
+
+- **The relay is open unless a token is set.** The Rust relay (`--token`, or `UNISYNC_RELAY_TOKEN`) and the Cloudflare Worker (`RELAY_TOKEN`) accept mailbox requests from anyone who can reach them when no token is configured. The Worker's `/healthz` and `/health` probes are always open. Set the token before the relay is reachable from the internet. Treat an unauthenticated relay as a public storage service that can be abused.
+- **Relay metadata is visible even with a token.** The relay operator, and for the Worker the Cloudflare account holder, can see routing tags, envelope sizes, per-tag sequence numbers, timing and time-to-live. Tags are blind to the Circle members, but activity patterns are not hidden.
+- **Delivery is not guaranteed by the relay.** An operator can drop, delay or refuse envelopes.
+- **Transport fallbacks reveal network metadata.** Tier 3 `iroh` can use public relay servers for NAT traversal. Those servers see IP addresses and connection timing, not content.
+- **The Rust relay does not terminate TLS.** It serves plain HTTP. Put it behind a TLS-terminating reverse proxy. The Cloudflare Worker is served over HTTPS by Cloudflare.
+- **A device that is unlocked or compromised exposes its history.** Anyone with the unlocked account, or with the vault key on a headless machine, can read local history. Headless `0600` vault files are protected only by the operating system account.
+- **Trusted peers see what they receive.** A Circle member that receives a clip can keep a copy. Revocation protects future traffic, not data that a revoked device already holds.
+- **No third-party audit is referenced in this repository.** Do not rely on this document as evidence of an independent review.
+
+### Operator checklist
+
+1. Set a relay token (`--token` or `UNISYNC_RELAY_TOKEN` for Rust; `RELAY_TOKEN` for the Worker) and give the same value to each client.
+2. Put the Rust relay behind HTTPS.
+3. Restrict `ALLOWED_ORIGINS` to the origins that host your Web Companion.
+4. Keep the relay's data directory and Cloudflare account access limited to the people who run the relay.

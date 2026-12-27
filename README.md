@@ -48,6 +48,18 @@ Desktop integrations that run external programs, host a local MCP server, regist
 - Under **Text + attachments**, use **Set a custom limit** to change the combined size in MB. Switch it off for unlimited automatic downloads by size. Choose **Apply to all paired devices** to share the rule across your Circle. Older versions can show unlimited as a very large numeric limit.
 - The download limit applies after an item reaches the receiving device. If a photo is missing from both histories, try sharing it directly from Gallery. Larger files still appear in history. Use **Download** or **Keep offline** to fetch the file from a reachable paired device that has it.
 
+## Prerequisites
+
+Versions below are the ones CI uses. Newer stable releases are normally fine.
+
+- **Rust:** toolchain `1.100.1` (`rustup toolchain install 1.100.1`). Use Cargo with `--locked` so the committed `Cargo.lock` is used.
+- **Bun:** `1.3.10`, for the desktop app, the Web Companion and the relay Worker tests.
+- **Linux desktop build:** `sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev`. Runtime helpers: `tesseract-ocr` (Extract Text), `xdg-utils` (Open and Show in Folder), `wl-clipboard` and `xclip` for clipboard access, and `xdotool` (X11) or `wtype` (Wayland) for auto-paste.
+- **Android:** OpenJDK 17, Android SDK 35, NDK `27.3.13750724`, and `cargo-ndk`.
+- **iOS:** Xcode with the iOS 17 SDK. See [apps/ios/README.md](apps/ios/README.md).
+
+Contributor commands for building and testing are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Quick Start
 
 ### 1. Desktop App (macOS, Windows, Linux — Tauri 2 + React 19)
@@ -58,7 +70,7 @@ bun run build
 cd ../..
 cargo run -p unisync-desktop
 ```
-- Global show/hide hotkey: `Ctrl+Shift+V` (Windows/Linux) / `Cmd+Shift+V` (macOS, customizable in Settings).
+- Quick Shelf show/hide hotkey: `Cmd+Shift+V` (macOS), `Ctrl+Shift+V` (Windows), `Super+Shift+V` (Linux). Change it in Settings.
 - Runs as a centered **Standard App Window** with close-to-tray background sync, built-in **Send Files** tab for unlimited-size transfers, and **Sparkle** self-update checking in Settings & Tray menu.
 - On Linux, X11 captures and pastes clipboard data directly. Wayland uses `wl-clipboard` (with automatic XWayland fallback on compositors without data-control support). Install `tesseract-ocr` for Extract Text and `xdg-utils` for Open and Show in Folder. Auto-paste uses `xdotool` on X11 or `wtype` on supported Wayland compositors.
 
@@ -76,7 +88,7 @@ cargo run -p unisync-cli -- pair qr "unisync://pair/v1/..."
 cargo run -p unisync-cli -- pair pin <host:port-or-iroh-node-id> <6-DIGIT-PIN>
 
 # Send any-size file or folder directly to a connected Circle device
-cargo run -p unisync-cli -- send "PraBookPro" ./4k-video.mkv --note "Raw export"
+cargo run -p unisync-cli -- send "my-laptop" ./4k-video.mkv --note "Raw export"
 cargo run -p unisync-cli -- transfers
 
 # Ephemeral OTP commands & browser Native Messaging host
@@ -117,8 +129,17 @@ cargo run -p unisync-relay -- --bind 0.0.0.0:8787 --token "your-secret-token" --
 docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 
 # Or deploy the $0 Cloudflare Worker from crates/unisync-relay/cloudflare/
-# (set `wrangler secret put RELAY_TOKEN` and optional `ALLOWED_ORIGINS` var for browser clients)
+# Required: `wrangler secret put RELAY_TOKEN`. Optional: an `ALLOWED_ORIGINS` var for browser clients.
 ```
+
+**Set a relay token before exposing a relay.** The token is a shared secret that clients must send as a Bearer token. Without it, the relay accepts requests from anyone who can reach it:
+
+- The Rust relay accepts mailbox requests when `--token` (or `UNISYNC_RELAY_TOKEN`) is not set. An empty token is rejected at startup.
+- The Cloudflare Worker accepts mailbox requests when `RELAY_TOKEN` is not set. Setting the secret is required, not optional.
+
+An open relay still cannot read clip content, because clips are encrypted before they are sent. Anyone who can reach it can still use the mailbox API, which costs you storage and bandwidth. The `/healthz` and `/health` probes are unauthenticated by design, and they do not report mailbox counts or sequences.
+
+Even with a token, the relay operator can see routing tags, envelope sizes, sequence numbers and timing. It cannot see clip content, file names, device names or source apps. See [ARCHITECTURE.md](ARCHITECTURE.md#security-model-what-is-and-is-not-protected).
 
 ### 6. External Script Plugins & Browser Extension
 - **Plugins:** See [plugins/json-pretty](plugins/json-pretty/manifest.json) and `crates/unisync-plugins` (folder-matched IDs, BLAKE3 directory tree-digest approval gate, symlink/shell blocking, sanitized environment, bounded streaming output, and 30 s process-tree kill).
@@ -135,7 +156,7 @@ docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 | `crates/unisync-core` | E2EE sync engine, RFC 9382 SPAKE2, Signed Circle, SQLCipher, BlobStore, mDNS, QUIC mTLS, `iroh 1.6` |
 | `crates/unisync-presence` | Shared peer-presence snapshot assembly & single-owner `data_dir` file lock |
 | `crates/unisync-desktop-clipboard` | Shared desktop clipboard capture/apply coordination logic |
-| `crates/unisync-platform-windows` | Event-driven Win32 clipboard listener, delayed `CF_HDROP`, `SendInput`, DPAPI, WinRT OCR |
+| `crates/unisync-platform-windows` | Event-driven Win32 clipboard listener, delayed `CF_HDROP`, `SendInput`, WinRT OCR |
 | `crates/unisync-platform-macos` | Swift 6 bridge (`NSPasteboard`, lazy `NSPasteboardItemDataProvider`, Apple Vision OCR, Keychain) |
 | `crates/unisync-platform-linux` | Typed clipboard capture and paste for X11 and Wayland (`wl-clipboard`), XDG file actions and autostart, Tesseract OCR |
 | `crates/unisync-ffi` | Hand-written panic-safe Android JNI (`jni 0.21`) & iOS C-ABI (`include/unisync_ffi.h`) engine bridge |
@@ -149,12 +170,18 @@ docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 | `apps/ios` | SwiftUI iOS app + `UniSyncShareExtension` App Group extension linking `UniSyncFFI.xcframework` |
 | `apps/extension` | Chrome / Chromium / Firefox MV3 clipboard extension with Native Messaging arbitration |
 | `apps/web` | Zero-backend browser Web Companion syncing encrypted clips via Tier 4 offline relay |
-| `.github/workflows/release.yml` | $0 multi-OS GitHub Actions lint, test, signing & Sparkle Appcast release pipeline |
+| `design/` | Design tokens (`design/tokens.json`), icon manifest and design concept files |
+| `assets/` | Brand marks (`assets/icon.svg`, `assets/icon-tray.svg`) |
+| `.github/workflows/ci.yml` | Pull request and `main` checks, reused by the release workflow |
+| `.github/workflows/release.yml` | Tag-only multi-OS build, signing, notarization and Sparkle appcast release pipeline |
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Complete system design, security & protocol specification, and architecture reference.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Build and test commands, branch and pull request workflow, and how to report security issues.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Complete system design, [security model](ARCHITECTURE.md#security-model-what-is-and-is-not-protected), protocol specification, and architecture reference.
 - [DESIGN.md](DESIGN.md) — Cross-platform visual design language and token specification (`design/tokens.json`).
+- [NOTICE](NOTICE) — Third-party components and their licences.
+- [apps/UPGRADE_GUIDE.md](apps/UPGRADE_GUIDE.md) — Per-feature upgrade tips for the apps, each tagged with the release that changed it.
 - [apps/android/MIGRATION.md](apps/android/MIGRATION.md) — Encrypted profile migration guide from legacy debug-signed Android builds.
 - [apps/ios/README.md](apps/ios/README.md) — iOS Xcode build, App Group Share Extension, and Simulator QA guide.
 - [LICENSE](LICENSE) — GNU General Public License v3.0 or later.
