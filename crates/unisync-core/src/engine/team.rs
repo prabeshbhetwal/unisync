@@ -539,6 +539,12 @@ struct ReceiptPause {
     resume: std::sync::mpsc::Receiver<()>,
 }
 
+#[cfg(test)]
+struct DispatchPublicationPause {
+    persisted: oneshot::Sender<DispatchId>,
+    resume: oneshot::Receiver<()>,
+}
+
 pub(super) struct TeamRuntime {
     unstaged_receipts: ReceiptQueue,
     receipt_handlers: RwLock<()>,
@@ -546,6 +552,8 @@ pub(super) struct TeamRuntime {
     receipt_pause: Mutex<Option<ReceiptPause>>,
     #[cfg(test)]
     lose_expiry_reset: AtomicBool,
+    #[cfg(test)]
+    dispatch_publication_pause: Mutex<Option<DispatchPublicationPause>>,
     user_keys: RwLock<UserIdentityKeys>,
     user_profile: RwLock<TeamUserProfile>,
     user_updated_at_ms: RwLock<u64>,
@@ -839,6 +847,8 @@ impl TeamRuntime {
             receipt_pause: Mutex::new(None),
             #[cfg(test)]
             lose_expiry_reset: AtomicBool::new(false),
+            #[cfg(test)]
+            dispatch_publication_pause: Mutex::new(None),
             team_links: AsyncRwLock::new(HashMap::new()),
             team_dials: Mutex::new(HashMap::new()),
             retrying: Mutex::new(HashMap::new()),
@@ -3384,24 +3394,16 @@ impl UniSyncEngine {
                     &bindings,
                 )?;
 
-                self.team_runtime
-                    .outgoing_dispatches
-                    .lock()
-                    .expect("outgoing dispatches lock")
-                    .insert(
-                        dispatch_id,
-                        OutgoingDispatchState {
-                            batch_id,
-                            team_circle_id: plan.team_circle_id,
-                            recipient_device_id,
-                            consent_tx: None,
-                            pending_decision: None,
-                            complete_tx: None,
-                            cancel_flag: Arc::new(AtomicBool::new(false)),
-                            cancel_notify: Arc::new(Notify::new()),
-                        },
-                    );
+                #[cfg(test)]
+                {
+                    let pause = self.team_runtime.dispatch_publication_pause.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause.persisted.send(dispatch_id).unwrap();
+                        pause.resume.await.unwrap();
+                    }
+                }
 
+                // The queue worker owns the live channels once this row is visible.
                 device_receipts.push(device_receipt(&dispatch_row, dev_entry.profile.platform));
                 dispatch_jobs.push((dispatch_id, recipient_device_id));
             }
@@ -3413,22 +3415,26 @@ impl UniSyncEngine {
             ));
         }
 
-        let batch_receipt = TeamDispatchBatchReceipt {
-            batch_id,
-            team_circle_id: plan.team_circle_id,
-            team_circle_name: mgr.policy().name.clone(),
-            created_at_ms: now,
-            ttl_secs: plan.ttl_secs,
-            device_receipts,
+        let batch_receipt = {
+            let mut receipts = self.team_runtime.batch_receipts.lock().expect("batch receipts lock");
+            // A queue worker may have updated a row before this batch was published.
+            for receipt in &mut device_receipts {
+                if let Ok(Some(row)) = self.storage.get_team_dispatch(receipt.dispatch_id) {
+                    *receipt = device_receipt(&row, receipt.recipient_platform);
+                }
+            }
+            let batch_receipt = TeamDispatchBatchReceipt {
+                batch_id,
+                team_circle_id: plan.team_circle_id,
+                team_circle_name: mgr.policy().name.clone(),
+                created_at_ms: now,
+                ttl_secs: plan.ttl_secs,
+                device_receipts,
+            };
+            receipts.insert(batch_id, batch_receipt.clone());
+            let _ = self.events.send(EngineEvent::TeamReceiptUpdated(batch_receipt.clone()));
+            batch_receipt
         };
-        self.team_runtime
-            .batch_receipts
-            .lock()
-            .expect("batch receipts lock")
-            .insert(batch_id, batch_receipt.clone());
-        let _ = self
-            .events
-            .send(EngineEvent::TeamReceiptUpdated(batch_receipt.clone()));
 
         for (dispatch_id, peer) in dispatch_jobs {
             self.schedule_team_retry(dispatch_id, TeamRetryKind::Offer, peer);
@@ -8579,6 +8585,62 @@ async fn opposite_dials_keep_the_same_team_connection_and_bound_retries() {
 }
 
 #[tokio::test]
+async fn queued_offer_preserves_consent_while_batch_is_being_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let [host, peer, guest] = revocation_fixture(&dir).await;
+    let team = host.create_team_circle(CreateTeamCircleParams::default()).unwrap();
+    let tid = team.team_circle_id;
+    peer.join_team_circle_room_code(tid, host.local_quic_addr(), &team.room_code.unwrap())
+        .await.unwrap();
+    let item = host.capture_manual_text("queued consent".into(), None, None,
+        &ClipboardProbe::default()).await.unwrap().unwrap();
+    let plan = TeamDispatchPlan {
+        team_circle_id: tid,
+        ttl_secs: 14_400,
+        routes: vec![TeamDispatchRoute {
+            recipient_user_id: peer.user_identity().user_id,
+            recipient_device_ids: vec![peer.device_id()],
+            item_ids: vec![item.id],
+            note: None,
+            overridden_secret_item_ids: vec![],
+        }],
+    };
+    let (persisted, row) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    *host.team_runtime.dispatch_publication_pause.lock().unwrap() =
+        Some(DispatchPublicationPause { persisted, resume: paused });
+    let sender = host.clone();
+    let submitting = tokio::spawn(async move { sender.dispatch_team_batch(plan).await });
+    let id = timeout(Duration::from_secs(10), row).await.unwrap().unwrap();
+    host.flush_queued_team_dispatches_for(peer.device_id(), tid).await;
+    timeout(Duration::from_secs(10), async {
+        while host.storage.get_team_dispatch(id).unwrap().unwrap().status
+            != TeamDispatchStatus::AwaitingConsent
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("queue worker delivered the offer before the batch was published");
+    resume.send(()).unwrap();
+    let batch = submitting.await.unwrap().unwrap();
+    assert_eq!(batch.device_receipts[0].dispatch_id, id);
+    assert!(host.team_runtime.outgoing_dispatches.lock().unwrap()[&id]
+        .consent_tx.as_ref().is_some_and(|tx| !tx.is_closed()));
+    assert_eq!(batch.device_receipts[0].status, TeamDispatchStatus::AwaitingConsent);
+    peer.respond_team_offer(id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while host.storage.get_team_dispatch(id).unwrap().unwrap().status
+            != TeamDispatchStatus::AcceptedVerified
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("sender verified the accepted offer");
+    assert_eq!(peer.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    host.shutdown();
+    peer.shutdown();
+    guest.shutdown();
+}
+
+#[tokio::test]
 async fn blocked_peer_leaves_capacity_and_unlimited_consent_resumes_without_a_waiter() {
     let dir = tempfile::tempdir().unwrap();
     let [host, healthy, stalled] = revocation_fixture(&dir).await;
@@ -9196,12 +9258,12 @@ async fn signed_departure_cancels_live_work_when_snapshot_save_fails() {
         }],
     }).await.unwrap();
     let id = batch.device_receipts[0].dispatch_id;
-    let cancelled = host.team_runtime.outgoing_dispatches.lock().unwrap()[&id].cancel_flag.clone();
     timeout(Duration::from_secs(6), async {
         while peer.list_pending_team_offers().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
+    let cancelled = host.team_runtime.outgoing_dispatches.lock().unwrap()[&id].cancel_flag.clone();
     // Pause manual acceptance exactly between the transaction and collector
     // installation. The outbox must keep the decision pending in this window.
     assert!(peer.storage.decide_team_offer(id, &TeamConsentDecision::AcceptAll, false, now_unix_ms()).unwrap());
