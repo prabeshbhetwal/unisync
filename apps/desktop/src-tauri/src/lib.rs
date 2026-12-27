@@ -1711,7 +1711,7 @@ pub(crate) fn build_ambient_hud_state_for_engine(
     hud_dismissed_otp_ids: &Mutex<HashSet<Uuid>>,
 ) -> overlay_windows::AmbientHudStateDto {
     let otp_cfg = engine.otp_config();
-    let active_otps: Vec<serde_json::Value> =
+    let mut active_otps: Vec<serde_json::Value> =
         collect_visible_active_otps(engine, Some(hud_dismissed_otp_ids))
             .iter()
             .filter_map(|rec| {
@@ -1719,14 +1719,19 @@ pub(crate) fn build_ambient_hud_state_for_engine(
                 serde_json::to_value(record_to_dto_for_engine(engine, rec, space_info)).ok()
             })
             .collect();
-    let paste_stack = overlays.paste_stack_state_dto();
-    let pending_team_offers: Vec<serde_json::Value> = engine
+    let mut paste_stack = overlays.paste_stack_state_dto();
+    let mut pending_team_offers: Vec<serde_json::Value> = engine
         .list_pending_team_offers()
         .into_iter()
         .map(v5_commands::team::team_arrival_offer_to_dto)
         .filter_map(|dto| serde_json::to_value(dto).ok())
         .collect();
     let privacy_veil = overlays.content_hidden();
+    if privacy_veil {
+        active_otps.clear();
+        pending_team_offers.clear();
+        paste_stack = paste_stack::PasteStackState::new().to_state_dto(paste_stack::now_unix_ms());
+    }
     let work_safe = engine.get_spaces_state().work_safe;
     let mask_otp_by_default = otp_cfg.mask_by_default;
 
@@ -4261,12 +4266,19 @@ async fn copy_image_bytes(
 #[tauri::command]
 async fn paste_sequential(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     item_ids: Vec<String>,
     plain_text_only: bool,
 ) -> Result<(), String> {
-    v5_commands::stack::paste_sequential_via_stack(&app, state.inner(), item_ids, plain_text_only)
-        .await
+    v5_commands::stack::paste_sequential_via_stack(
+        &app,
+        state.inner(),
+        item_ids,
+        plain_text_only,
+        window.label(),
+    )
+    .await
 }
 
 fn remember_local_selection(state: &AppState, path: &Path) {
@@ -4666,13 +4678,13 @@ async fn revoke_device(
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
-async fn list_transfers(state: State<'_, Arc<AppState>>) -> Vec<FileTransferDto> {
-    state
+async fn list_transfers(state: State<'_, Arc<AppState>>) -> Result<Vec<FileTransferDto>, String> {
+    Ok(state
         .engine
         .list_transfers()
         .iter()
         .map(FileTransferDto::from)
-        .collect()
+        .collect())
 }
 
 #[derive(Serialize)]

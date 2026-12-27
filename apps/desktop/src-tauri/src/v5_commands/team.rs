@@ -409,14 +409,14 @@ pub struct TeamActivity {
 }
 
 #[tauri::command]
-pub async fn team_activity(state: State<'_, Arc<AppState>>) -> TeamActivity {
+pub async fn team_activity(state: State<'_, Arc<AppState>>) -> Result<TeamActivity, String> {
     let (requests, waiting): (Vec<_>, Vec<_>) = state.engine.pending_team_nearby_joins()
         .into_iter().partition(|r| r.incoming);
-    TeamActivity {
+    Ok(TeamActivity {
         requests: requests.into_iter().map(nearby_join_prompt_to_dto).collect(),
         waiting: waiting.into_iter().map(nearby_join_prompt_to_dto).collect(),
         offers: state.engine.list_pending_team_offers().into_iter().map(team_arrival_offer_to_dto).collect(),
-    }
+    })
 }
 
 #[tauri::command]

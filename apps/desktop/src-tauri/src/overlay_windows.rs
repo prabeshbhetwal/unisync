@@ -2041,7 +2041,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_items_for_drag_writes_hardlinks_sanitizes_and_prunes_by_ttl() {
+    fn stage_items_for_drag_copies_sanitizes_and_prunes_by_ttl() {
         let dir = TempDir::new().expect("tempdir");
         let src_file = dir.path().join("source-report.pdf");
         fs::write(&src_file, b"%PDF-1.7 test").expect("write source file");
@@ -2088,6 +2088,8 @@ mod tests {
             fs::read(&staged.staged_paths[0]).expect("read pdf"),
             b"%PDF-1.7 test"
         );
+        fs::write(&staged.staged_paths[0], b"local drag edit").expect("edit exported file");
+        assert_eq!(fs::read(&src_file).expect("read original"), b"%PDF-1.7 test");
         assert_eq!(
             fs::read_to_string(&staged.staged_paths[1]).expect("read txt"),
             "hello drag"

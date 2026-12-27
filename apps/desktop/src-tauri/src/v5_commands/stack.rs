@@ -375,6 +375,7 @@ pub async fn paste_sequential_via_stack(
     state: &Arc<AppState>,
     item_ids: Vec<String>,
     plain_text_only: bool,
+    source: &str,
 ) -> Result<(), String> {
     state.overlays.require_visible_content()?;
     let mut records = Vec::with_capacity(item_ids.len());
@@ -395,7 +396,14 @@ pub async fn paste_sequential_via_stack(
     )?;
     notify_stack_changed(app, state, &loaded_dto);
 
-    // Pop and paste the first item immediately; subsequent items are user-paced via Paste Next (`CD-07`).
-    let _ = paste_stack_next_inner(app, state, plain_text_only).await?;
-    Ok(())
+    // Attempt the first paste immediately. Paste Next handles the remaining entries.
+    let first = paste_next_from(app, state, plain_text_only, Some(source)).await?;
+    if matches!(
+        first.outcome,
+        PasteStackPasteOutcome::CopiedOnly | PasteStackPasteOutcome::Missing
+    ) {
+        Err(first.message.unwrap_or_else(|| "The first item could not be pasted.".into()))
+    } else {
+        Ok(())
+    }
 }
