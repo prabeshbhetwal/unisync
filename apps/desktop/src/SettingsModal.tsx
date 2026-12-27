@@ -1168,13 +1168,15 @@ export function SettingsModal({
     const restoreFocus = field?.form?.contains(document.activeElement);
     setAddingRule(true);
     try {
+      // The rule may have been switched on or off since Edit was pressed.
+      const saved = spacesState.routing_rules.find(rule => rule.rule_id === editingRule?.rule_id) ?? editingRule;
       const rule: SpaceRoutingRuleDto = {
-        rule_id: editingRule?.rule_id ?? `rule-${Date.now().toString(36)}`,
+        rule_id: saved?.rule_id ?? `rule-${Date.now().toString(36)}`,
         match_kind: ruleKind,
         pattern: rulePattern.trim(),
         target_space: ruleTarget,
-        priority: editingRule?.priority ?? spacesState.routing_rules.length * 10 + 10,
-        enabled: editingRule?.enabled ?? true,
+        priority: saved?.priority ?? spacesState.routing_rules.length * 10 + 10,
+        enabled: saved?.enabled ?? true,
       };
       const next = await api.upsertSpaceRoutingRule(rule);
       onSpacesStateChange(next);

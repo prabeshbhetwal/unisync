@@ -221,6 +221,18 @@ test("editing a routing rule keeps its identity, order and on/off state", async 
   expect(calls.find(c => c.command === "upsert_space_routing_rule")!.args.rule).toEqual({ ...RULE, pattern: "github.com" });
 });
 
+test("saving an edited rule keeps it off when it was switched off meanwhile", async () => {
+  const on = { ...RULE, enabled: true };
+  const spaces = (rule: SpaceRoutingRuleDto) => ({ enabled: true, device_roles: {}, routing_rules: [rule] }) as unknown as SettingsModalProps["spacesState"];
+  answers.upsert_space_routing_rule = spaces(RULE);
+  await mount({ initialTab: "spaces", spacesState: spaces(on) });
+  await click("Edit the rule for linear.app");
+  await mount({ initialTab: "spaces", spacesState: spaces(RULE) });
+  await type("Routing match pattern", "github.com");
+  await click("Save");
+  expect(calls.find(c => c.command === "upsert_space_routing_rule")!.args.rule).toEqual({ ...RULE, pattern: "github.com" });
+});
+
 test("Settings text has no ticket codes or code names", async () => {
   for (const tab of ["general", "spaces", "hotkeys", "clipboard", "transfers", "developer", "updates"] as const) {
     await mount({ initialTab: tab });

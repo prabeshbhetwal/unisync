@@ -1,3 +1,4 @@
+import { DISMISS_UNDO_MS } from "../src/team-inbox";
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
@@ -319,7 +320,7 @@ test("an incoming share names what is offered and stays accepted when the list c
 });
 
 test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {
-  const inboxItem = { team_item_id: "item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
+  const inboxItem = { team_item_id: "private-item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
   const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [inboxItem] } as TeamInboxBundleDto;
   const refresh = mock(async () => {}), history = mock();
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="work" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={mock()} />);
@@ -330,13 +331,23 @@ test("Team Inbox hides private previews until reveal and dispatches copy, save a
   await click("Copy");
   expect(calls).toContainEqual({ command: "copy_value", args: { value: "private text", promoteItemId: null } });
   await click("Save to My Clips");
-  expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "item", targetSpace: "work" } });
+  expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "private-item", targetSpace: "work" } });
+  let finish = () => {};
+  const realTimeout = window.setTimeout;
+  window.setTimeout = ((run: () => void, delay?: number) => {
+    if (delay !== DISMISS_UNDO_MS) return realTimeout.call(window, run, delay);
+    finish = run;
+    return -1;
+  }) as typeof window.setTimeout;
   await click("Dismiss");
+  window.setTimeout = realTimeout;
   expect(document.body.textContent).not.toContain("private text");
   expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
-  // Leaving the inbox finishes the dismissal.
+  // The dismissal still finishes when the person has left the inbox by then.
   await act(async () => root.render(null));
-  expect(calls).toContainEqual({ command: "dismiss_team_inbox_item", args: { teamItemId: "item" } });
+  expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
+  await act(async () => finish());
+  expect(calls).toContainEqual({ command: "dismiss_team_inbox_item", args: { teamItemId: "private-item" } });
   expect(refresh).toHaveBeenCalledTimes(2); expect(history).toHaveBeenCalledTimes(1);
 });
 
@@ -345,10 +356,14 @@ const teamBundle = (...items: object[]) => ({ dispatch_id: "dispatch", team_circ
 
 test("dismissing a Team Inbox item can be undone and is then never sent", async () => {
   const notify = mock((_title: string, _detail?: string, _options?: { onAction?: () => void }) => {});
-  await mount(<TeamInbox bundles={[teamBundle(teamItem)]} spacesEnabled={false} defaultPromoteSpace="personal" onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify} />);
+  const inbox = () => <TeamInbox bundles={[teamBundle(teamItem)]} spacesEnabled={false} defaultPromoteSpace="personal" onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify} />;
+  await mount(inbox());
   await click("Dismiss");
   expect(document.body.textContent).not.toContain("Lunch at one");
+  // The notice outlives the inbox, so Undo has to work after changing tabs too.
+  await act(async () => root.render(null));
   await act(async () => notify.mock.calls[0][2]!.onAction!());
+  await act(async () => root.render(inbox()));
   expect(document.body.textContent).toContain("Lunch at one");
   await act(async () => root.render(null));
   expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);

@@ -890,3 +890,18 @@ test("startup notices wait until hidden content is shown", async () => {
   await mount(<App />);
   expect(calls).not.toContain("take_startup_notices");
 });
+
+test("Retry on an out-of-date list also asks for the counts again", async () => {
+  rejected = { history_summary: "busy" };
+  try {
+    await mount(<App />);
+    await act(async () => { await Bun.sleep(250); });
+    expect(document.body.textContent).toContain("This list may be out of date");
+    rejected = {};
+    await clickButton("Retry");
+    await act(async () => { await Bun.sleep(300); });
+    expect(document.body.textContent).not.toContain("This list may be out of date");
+  } finally {
+    rejected = {};
+  }
+});

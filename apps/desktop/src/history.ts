@@ -1205,7 +1205,7 @@ export function useHistory({
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [enabled, version]);
+  }, [enabled, version, retryNonce]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);

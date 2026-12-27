@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import type { TeamInboxBundleDto, TeamInboxItemDto } from "./types";
 
 /** Longest text the team summary carries. Anything longer arrives cut short. */
@@ -35,59 +35,56 @@ export function teamExpiryLabel(expiresAtMs: number | null | undefined, now = Da
 /** Outlasts the message that carries Undo, so Undo always still works while it shows. */
 export const DISMISS_UNDO_MS = 7_000;
 
-/**
- * Hides a dismissed item at once and dismisses it for good a few seconds later,
- * or straight away when the view closes. Undo puts it back.
- */
+// Kept outside the inbox, because the Undo notice stays on screen when the person opens another tab.
+const pendingDismissals = new Map<string, number>();
+let hiddenItems: ReadonlySet<string> = new Set();
+const hiddenListeners = new Set<() => void>();
+
+function setItemHidden(id: string, hide: boolean) {
+  if (hiddenItems.has(id) === hide) return;
+  const next = new Set(hiddenItems);
+  if (hide) next.add(id);
+  else next.delete(id);
+  hiddenItems = next;
+  for (const listener of hiddenListeners) listener();
+}
+
+function subscribeHidden(listener: () => void) {
+  hiddenListeners.add(listener);
+  return () => { hiddenListeners.delete(listener); };
+}
+
+/** Hides an item at once and dismisses it for good only after the time for Undo has passed. */
 export function useUndoableDismiss(
   dismiss: (id: string) => Promise<void>,
   onSettled: (error: unknown | null) => void,
 ) {
-  const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set());
-  const timers = useRef(new Map<string, number>());
+  const hidden = useSyncExternalStore(subscribeHidden, () => hiddenItems);
   const latest = useRef({ dismiss, onSettled });
   latest.current = { dismiss, onSettled };
 
-  const show = useCallback((id: string) => {
-    setHidden(current => {
-      if (!current.has(id)) return current;
-      const next = new Set(current);
-      next.delete(id);
-      return next;
-    });
+  const start = useCallback((id: string) => {
+    if (pendingDismissals.has(id)) return;
+    setItemHidden(id, true);
+    pendingDismissals.set(id, window.setTimeout(() => {
+      pendingDismissals.delete(id);
+      void latest.current.dismiss(id).then(
+        () => latest.current.onSettled(null),
+        error => {
+          setItemHidden(id, false);
+          latest.current.onSettled(error);
+        },
+      );
+    }, DISMISS_UNDO_MS));
   }, []);
 
-  const commit = useCallback((id: string) => {
-    if (!timers.current.delete(id)) return;
-    void latest.current.dismiss(id).then(
-      () => latest.current.onSettled(null),
-      error => {
-        show(id);
-        latest.current.onSettled(error);
-      },
-    );
-  }, [show]);
-
-  useEffect(() => () => {
-    for (const [id, timer] of [...timers.current]) {
-      window.clearTimeout(timer);
-      commit(id);
-    }
-  }, [commit]);
-
-  const start = useCallback((id: string) => {
-    if (timers.current.has(id)) return;
-    setHidden(current => new Set(current).add(id));
-    timers.current.set(id, window.setTimeout(() => commit(id), DISMISS_UNDO_MS));
-  }, [commit]);
-
   const undo = useCallback((id: string) => {
-    const timer = timers.current.get(id);
+    const timer = pendingDismissals.get(id);
     if (timer === undefined) return;
     window.clearTimeout(timer);
-    timers.current.delete(id);
-    show(id);
-  }, [show]);
+    pendingDismissals.delete(id);
+    setItemHidden(id, false);
+  }, []);
 
   return { hidden, start, undo };
 }
