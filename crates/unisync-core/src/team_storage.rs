@@ -220,7 +220,14 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
             attempted_ms INTEGER NOT NULL DEFAULT 0
         );
-        -- Recreated because earlier releases did not queue cancellations.
+        -- Earlier releases did not queue cancellations. Queue the ones they
+        -- left behind, once, and replace their trigger.
+        INSERT OR IGNORE INTO team_dispatch_closures(dispatch_id)
+        SELECT dispatch_id FROM team_dispatches
+        WHERE direction='outgoing' AND status='cancelled' AND NOT EXISTS (
+            SELECT 1 FROM sqlite_master
+            WHERE type='trigger' AND name='queue_team_dispatch_closure' AND sql LIKE '%cancelled%'
+        );
         DROP TRIGGER IF EXISTS queue_team_dispatch_closure;
         CREATE TRIGGER queue_team_dispatch_closure
         AFTER UPDATE OF status ON team_dispatches
@@ -4213,9 +4220,12 @@ mod tests {
                 [id, status],
             ).unwrap();
         }
-        init_team_schema(&conn).unwrap();
-        init_team_schema(&conn).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        init_team_schema(&conn).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM team_dispatch_closures WHERE dispatch_id='old'"), 1);
+        // Once the recipient knows, a restart does not bring it back.
+        conn.execute("DELETE FROM team_dispatch_closures", []).unwrap();
+        init_team_schema(&conn).unwrap();
         assert_eq!(count("SELECT COUNT(*) FROM team_dispatches"), 3);
         assert_eq!(count("SELECT COUNT(*) FROM team_farewells"), 0);
         conn.execute("UPDATE team_dispatches SET status='cancelled' WHERE dispatch_id='open'", []).unwrap();
