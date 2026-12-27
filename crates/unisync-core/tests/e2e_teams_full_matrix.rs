@@ -27,7 +27,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
@@ -82,6 +82,9 @@ struct LiveNode {
     engine: Arc<UniSyncEngine>,
     vault: SharedMemoryVault,
     config: EngineConfig,
+    /// Sends signed changes from outside the engine. Peers remember every address a device
+    /// was seen at and try each one when they reconnect, so all changes share this one.
+    governance: OnceLock<QuicTransport>,
 }
 
 impl LiveNode {
@@ -100,6 +103,7 @@ impl LiveNode {
             engine,
             vault,
             config,
+            governance: OnceLock::new(),
         }
     }
 
@@ -205,13 +209,15 @@ async fn send_team_governance_over_quic(
     key_grant: Option<&TeamKeyGrant>,
     recipients: &[&LiveNode],
 ) {
-    let transport = QuicTransport::bind_with_teams(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        sender.identity(),
-        Arc::new(RwLock::new(None)),
-        sender.engine.team_circles_registry(),
-    )
-    .expect("bind team governance sender transport");
+    let transport = sender.governance.get_or_init(|| {
+        QuicTransport::bind_with_teams(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            sender.identity(),
+            Arc::new(RwLock::new(None)),
+            sender.engine.team_circles_registry(),
+        )
+        .expect("bind team governance sender transport")
+    });
 
     let (hello_epoch, hello_hash) = {
         let reg = sender.engine.team_circles_registry();
@@ -2991,6 +2997,7 @@ async fn restart_live_node(
         engine,
         vault,
         config: cfg,
+        governance: OnceLock::new(),
     }
 }
 
