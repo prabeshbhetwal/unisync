@@ -25,6 +25,8 @@ pub enum StorageError {
     ReplicaEvicted,
     #[error("replication rejected: {0}")]
     Replication(String),
+    #[error("{field} exceeds the {limit}-byte sync limit")]
+    MutationTooLarge { field: &'static str, limit: usize },
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("CBOR serialization error: {0}")]
