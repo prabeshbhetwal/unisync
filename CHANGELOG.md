@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-27
+
+### Fixed
+- Recover Team sharing decisions and retry pending responses when paired devices reconnect, even after a sender restarts on a new port.
+- Keep active transfers running when a connection is redialed and apply updated Team membership before retrying.
+- Improve relay restart recovery and check Work Space routing before publishing a clip.
+- Older Team offers that still need to send their contents may ask you to review the offer again after updating.
+- Keep cleared verification codes out of the browser extension after it restarts and retry a second desktop connection when the preferred one is unavailable.
+- Make Web Companion receives more reliable during uploads and keep the inactivity lock in effect when a delayed relay response arrives.
+- Preserve mobile clipboard updates when incoming items arrive faster than the app can process them.
+- On Android, receive Team offers while UniSync runs in the background and open them directly from the notification. Keep verification-code alerts separate when they show the same digits.
+- On iOS, reconnect and refresh Team Inbox when you reopen UniSync. Receive arrival notifications when iOS grants background execution.
+- On desktop, recover incoming verification codes and Team offers after a backlog. Keep Clipboard and Paste Stack actions in order when you use them quickly.
+- Restore the desktop verification-code banner layout. Dismiss one code without hiding the others, and validate custom rules before saving.
+
 ## [0.12.1] - 2026-12-21
 
 ### Added

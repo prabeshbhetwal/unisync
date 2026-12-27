@@ -3171,15 +3171,17 @@ mod tests {
             .pair_with_pin(receiver.local_quic_addr(), &offer.pin6.unwrap())
             .await
             .unwrap();
+        // The transport connects before the paired Team identity is synchronized.
         tokio::time::timeout(Duration::from_secs(10), async {
             while receiver.connected_peers().await.is_empty()
                 || sender.connected_peers().await.is_empty()
+                || receiver.user_identity().user_id != sender.user_identity().user_id
             {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
-        .expect("peers connected");
+        .expect("peers connected with a shared Team identity");
 
         // Pair Team Circle with manual consent so TeamOfferArrived fires
         let team = receiver
