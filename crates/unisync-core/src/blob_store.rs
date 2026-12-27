@@ -190,7 +190,12 @@ impl BlobStore {
         let hash = *blake3::hash(plaintext).as_bytes();
         let path = self.blob_path(&hash);
         let chunked = plaintext.len() as u64 > self.ref_threshold.min(DEFAULT_LOCAL_REF_THRESHOLD_BYTES);
-        if path.exists() && (!chunked || chunked::Reader::open(&path)?.is_some()) {
+        let existing_valid = if chunked {
+            chunked::Reader::open(&path).is_ok_and(|reader| reader.is_some())
+        } else {
+            self.get_bytes_bounded(&hash, plaintext.len() as u64).is_ok()
+        };
+        if existing_valid {
             return Ok(hash);
         }
         if let Some(parent) = path.parent() {
@@ -225,7 +230,7 @@ impl BlobStore {
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             // Content-addressed: if a concurrent writer just committed the same BLAKE3 file, succeed.
-            if path.exists() {
+            if self.get_bytes_bounded(&hash, plaintext.len() as u64).is_ok() {
                 return Ok(hash);
             }
             return Err(BlobError::Io(e));
@@ -299,6 +304,36 @@ impl BlobStore {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn stale_blob_candidates(&self) -> Result<Vec<[u8; 32]>, BlobError> {
+        let mut hashes = Vec::new();
+        for shard in fs::read_dir(&self.root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() || !entry.metadata()?.modified()?.elapsed()
+                    .is_ok_and(|age| age >= Duration::from_secs(3600))
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else { continue };
+                let mut hash = [0; 32];
+                if hex::decode_to_slice(stem, &mut hash).is_err() {
+                    continue;
+                }
+                if path == self.blob_path(&hash) {
+                    hashes.push(hash);
+                } else if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| uuid::Uuid::parse_str(ext).is_ok()) {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        Ok(hashes)
     }
 
     /// Computes streaming BLAKE3 digest and byte size of a local file without loading it all into RAM.
@@ -563,6 +598,7 @@ pub struct FileChunkAssembler {
     tmp_path: PathBuf,
     dest_path: PathBuf,
     file: Option<File>,
+    resumable: bool,
 }
 
 impl FileChunkAssembler {
@@ -592,7 +628,35 @@ impl FileChunkAssembler {
             tmp_path,
             dest_path: dest,
             file: Some(file),
+            resumable: false,
         })
+    }
+
+    pub(crate) fn resume(
+        expected_hash: [u8; 32], expected_size: u64, dest_path: PathBuf, tmp_path: PathBuf,
+    ) -> Result<Self, BlobError> {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        if file.metadata()?.len() > expected_size {
+            file.set_len(0)?;
+        }
+        let mut hasher = blake3::Hasher::new();
+        let written = std::io::copy(&mut file, &mut hasher)?;
+        Ok(Self { expected_hash, expected_size, written, hasher, tmp_path, dest_path,
+            file: Some(file), resumable: true })
+    }
+
+    pub(crate) fn written(&self) -> u64 {
+        self.written
     }
 
     pub fn push_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), BlobError> {
@@ -623,7 +687,17 @@ impl FileChunkAssembler {
                 actual: hex::encode(actual),
             });
         }
-        fs::rename(&self.tmp_path, &self.dest_path)?;
+        if let Err(error) = fs::rename(&self.tmp_path, &self.dest_path) {
+            if !self.resumable || error.kind() != std::io::ErrorKind::CrossesDevices {
+                return Err(error.into());
+            }
+            let parent = self.dest_path.parent().unwrap_or_else(|| Path::new("."));
+            let mut output = tempfile::NamedTempFile::new_in(parent)?;
+            std::io::copy(&mut File::open(&self.tmp_path)?, output.as_file_mut())?;
+            output.as_file().sync_all()?;
+            output.persist(&self.dest_path).map_err(|error| error.error)?;
+            fs::remove_file(&self.tmp_path)?;
+        }
         Ok(self.dest_path.clone())
     }
 }
@@ -631,7 +705,9 @@ impl FileChunkAssembler {
 impl Drop for FileChunkAssembler {
     fn drop(&mut self) {
         self.file = None;
-        let _ = fs::remove_file(&self.tmp_path);
+        if !self.resumable {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
     }
 }
 
@@ -639,6 +715,37 @@ impl Drop for FileChunkAssembler {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn recapture_repairs_a_damaged_cached_blob() {
+        let dir = tempdir().unwrap();
+        let store = BlobStore::new(dir.path(), [3; 32]).unwrap();
+        let bytes = b"synthetic image bytes";
+        let hash = store.put_bytes(bytes).unwrap();
+        fs::write(store.blob_path(&hash), b"incomplete cached copy").unwrap();
+        assert!(store.get_bytes(&hash).is_err());
+        assert_eq!(store.put_bytes(bytes).unwrap(), hash);
+        assert_eq!(store.get_bytes(&hash).unwrap(), bytes);
+    }
+
+    #[test]
+    fn interrupted_attachment_resume_verifies_the_prefix_and_tail() {
+        let dir = tempdir().unwrap();
+        let bytes = b"synthetic attachment";
+        let hash = *blake3::hash(bytes).as_bytes();
+        let partial = dir.path().join("download.part");
+        let destination = dir.path().join("complete");
+        let open = || FileChunkAssembler::resume(hash, bytes.len() as u64, destination.clone(), partial.clone()).unwrap();
+        let mut first = open();
+        first.push_chunk(0, &bytes[..8]).unwrap();
+        drop(first);
+        let mut second = open();
+        assert_eq!(second.written(), 8);
+        second.push_chunk(8, &bytes[8..]).unwrap();
+        second.finalize_and_verify().unwrap();
+        assert_eq!(fs::read(destination).unwrap(), bytes);
+        assert!(!partial.exists());
+    }
 
     #[test]
     fn blob_store_encrypts_at_rest_and_verifies_chunks() {

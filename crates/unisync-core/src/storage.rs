@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("clipboard revision was already evicted")]
+    ReplicaEvicted,
     #[error("replication rejected: {0}")]
     Replication(String),
     #[error("SQLite error: {0}")]
@@ -500,6 +502,7 @@ pub(crate) struct GcOutcome {
 pub struct Storage {
     conn: Mutex<Connection>,
     membership_revision: AtomicU64,
+    media_capture_budget: AtomicU64,
 }
 
 #[derive(Default)]
@@ -586,6 +589,18 @@ impl Storage {
     }
 
     fn init_schema(conn: Connection) -> Result<Self, StorageError> {
+        const SCHEMA_VERSION: u32 = 1;
+        let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StorageError::Replication(format!(
+                "clipboard database version {version} requires a newer UniSync build"
+            )));
+        }
+        conn.create_scalar_function("clipboard_lens", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+            let raw: Vec<u8> = ctx.get(0)?;
+            Ok(ciborium::from_reader::<PasteRecord, _>(raw.as_slice()).ok()
+                .map(|record| crate::smart::classify_smart_lens(&record).as_str()))
+        })?;
 
         conn.execute_batch(
             r#"
@@ -839,6 +854,7 @@ impl Storage {
         let storage = Self {
             conn: Mutex::new(conn),
             membership_revision: AtomicU64::new(0),
+            media_capture_budget: AtomicU64::new(u64::MAX),
         };
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
@@ -846,6 +862,46 @@ impl Storage {
         storage.migrate_paste_indexes_id_tiebreak()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
+        if version < SCHEMA_VERSION {
+            let mut conn = storage.conn.lock().expect("db lock");
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? < SCHEMA_VERSION {
+                tx.execute_batch(
+                    "ALTER TABLE paste_items ADD COLUMN smart_lens TEXT;
+                     UPDATE paste_items SET smart_lens = clipboard_lens(record_cbor) WHERE is_deleted = 0;
+                     CREATE INDEX IF NOT EXISTS idx_paste_smart_lens ON paste_items (smart_lens, updated_phys_ms)
+                         WHERE is_deleted = 0 AND local_only_deleted = 0;
+                     CREATE INDEX IF NOT EXISTS idx_replica_circle_items ON replica_state (circle_id, item_id, scope);
+                     CREATE INDEX IF NOT EXISTS idx_replica_ack_item ON replica_ack (item_id);
+                     CREATE TABLE IF NOT EXISTS paste_fts_rows (
+                         rowid INTEGER PRIMARY KEY,
+                         item_id TEXT NOT NULL UNIQUE REFERENCES paste_items(id) ON DELETE CASCADE
+                     );
+                     INSERT OR IGNORE INTO paste_fts_rows(rowid, item_id)
+                         SELECT MIN(f.rowid), f.item_id FROM paste_fts f
+                         JOIN paste_items p ON p.id = f.item_id GROUP BY f.item_id;
+                     DELETE FROM paste_fts WHERE rowid NOT IN (SELECT rowid FROM paste_fts_rows);
+                     CREATE TRIGGER IF NOT EXISTS paste_fts_rows_delete AFTER DELETE ON paste_fts_rows
+                         BEGIN DELETE FROM paste_fts WHERE rowid = OLD.rowid; END;
+                     CREATE TABLE IF NOT EXISTS replica_eviction_revisions (
+                         item_id TEXT PRIMARY KEY REFERENCES replica_evictions(item_id) ON DELETE CASCADE,
+                         physical_ms INTEGER NOT NULL,
+                         logical INTEGER NOT NULL,
+                         node_id TEXT NOT NULL,
+                         origin_device_id TEXT NOT NULL,
+                         created_hlc BLOB NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS replica_decline (
+                         peer_id TEXT NOT NULL, item_id TEXT NOT NULL, digest BLOB NOT NULL,
+                         reason TEXT NOT NULL, retry_ms INTEGER NOT NULL,
+                         PRIMARY KEY(peer_id, item_id)
+                     );",
+                )?;
+                migrate_clipboard_expiry(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            tx.commit()?;
+        }
         storage.backfill_device_directory_if_empty()?;
         storage.reconcile_tasks_on_startup()?;
         Ok(storage)
@@ -1074,8 +1130,10 @@ impl Storage {
             })?;
             for row in rows {
                 let (bytes, index, path) = row?;
-                let record: PasteRecord = ciborium::from_reader(bytes.as_slice())
-                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                let Ok(record) = ciborium::from_reader::<PasteRecord, _>(bytes.as_slice()) else {
+                    tracing::warn!("could not migrate one clipboard file record");
+                    continue;
+                };
                 let Some(blob) = record
                     .representations
                     .get(index)
@@ -1709,6 +1767,21 @@ impl Storage {
         Ok(row.map(|(s, bridged)| (SpaceId::from_u8(s as u8).unwrap_or_default(), bridged)))
     }
 
+    pub(crate) fn local_schedule_time(&self, unix_ms: u64) -> Result<Option<(u8, u16)>, StorageError> {
+        self.schedule_time(unix_ms, "localtime")
+    }
+
+    fn schedule_time(&self, unix_ms: u64, modifier: &str) -> Result<Option<(u8, u16)>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn.query_row(
+            "SELECT (CAST(strftime('%w', ?1, 'unixepoch', ?2) AS INTEGER) + 6) % 7,
+                    CAST(strftime('%H', ?1, 'unixepoch', ?2) AS INTEGER) * 60 +
+                    CAST(strftime('%M', ?1, 'unixepoch', ?2) AS INTEGER)",
+            params![i64::try_from(unix_ms / 1_000).unwrap_or(i64::MAX), modifier],
+            |row| Ok(row.get::<_, Option<u8>>(0)?.zip(row.get::<_, Option<u16>>(1)?)),
+        )?)
+    }
+
     /// Batch-loads `(space_id, is_bridged)` for many clipboard items without CBOR deserialization.
     pub fn get_items_spaces(
         &self,
@@ -2022,6 +2095,9 @@ impl Storage {
                            AND space_id = ?7
                            AND updated_phys_ms BETWEEN ?3 AND ?4
                            AND origin_device_id = ?5
+                           AND id = (SELECT id FROM paste_items WHERE space_id = ?7
+                                     AND is_deleted = 0 AND local_only_deleted = 0
+                                     ORDER BY updated_phys_ms DESC, updated_logical DESC, id DESC LIMIT 1)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?6
                            AND (?6 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2055,9 +2131,8 @@ impl Storage {
                              WHERE content_hash = ?1 AND primary_type = ?2
                                AND is_deleted = 0 AND local_only_deleted = 0
                                AND space_id = ?6
-                               AND updated_phys_ms >= ?3 AND is_pinned = 0
-                               AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
-                               AND origin_device_id = ?4
+                               AND updated_phys_ms >= ?3
+                               AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
                                AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                                AND (?5 = 0 OR EXISTS (
                                    SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2078,11 +2153,9 @@ impl Storage {
                     if let Some(raw) = dup_raw {
                         let mut promoted: PasteRecord = ciborium::from_reader(raw.as_slice())
                             .map_err(|e| StorageError::Cbor(e.to_string()))?;
-                        if promoted.updated_hlc >= record.updated_hlc {
-                            return Ok(InsertOutcome::IgnoredOlderThanExisting);
-                        }
+                        let promotion_hlc = replication::timestamp_after(record.updated_hlc, promoted.updated_hlc);
                         if let Some(mut state) = replica_state(&tx, promoted.id)? {
-                            state.base.updated_hlc = record.updated_hlc;
+                            replication::promote_base(&mut state, promotion_hlc)?;
                             replication::save_state(&tx, &state)?;
                             replication::replace_live_offers(
                                 &tx,
@@ -2092,7 +2165,7 @@ impl Storage {
                                 browser_relay_key,
                             )?;
                         }
-                        promoted.updated_hlc = record.updated_hlc;
+                        promoted.updated_hlc = promotion_hlc;
                         write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                         update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
                         tx.commit()?;
@@ -2114,17 +2187,15 @@ impl Storage {
                         |r| r.get(0),
                     )
                     .optional()?;
-                let candidates: Vec<(String, bool, bool, Vec<u8>)> = {
+                let candidates: Vec<(String, Vec<u8>)> = {
                     let mut stmt = tx.prepare(
-                        "SELECT id, is_pinned != 0,
-                                EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id),
-                                record_cbor
+                        "SELECT id, record_cbor
                          FROM paste_items
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
                            AND updated_phys_ms >= ?3
-                           AND origin_device_id = ?4
+                           AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND (?5 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2141,20 +2212,13 @@ impl Storage {
                             replication::scope_value(scope),
                             target_space_i,
                         ],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, bool>(1)?,
-                                r.get::<_, bool>(2)?,
-                                r.get::<_, Vec<u8>>(3)?,
-                            ))
-                        },
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
                     )?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
 
                 let mut promotable: Option<PasteRecord> = None;
-                for (cand_id, is_pinned, has_tags, raw) in candidates {
+                for (cand_id, raw) in candidates {
                     let existing: PasteRecord = ciborium::from_reader(raw.as_slice())
                         .map_err(|e| StorageError::Cbor(e.to_string()))?;
                     if !file_records_equivalent(&existing, record) {
@@ -2168,17 +2232,15 @@ impl Storage {
                     if is_latest_head && delta_ms <= FILE_BURST_DUP_WINDOW_MS {
                         return Ok(InsertOutcome::SuppressedDuplicateFile);
                     }
-                    if promotable.is_none() && record.tags.is_empty() && !is_pinned && !has_tags {
+                    if promotable.is_none() && record.tags.is_empty() {
                         promotable = Some(existing);
                     }
                 }
 
                 if let Some(mut promoted) = promotable {
-                    if promoted.updated_hlc >= record.updated_hlc {
-                        return Ok(InsertOutcome::IgnoredOlderThanExisting);
-                    }
+                    let promotion_hlc = replication::timestamp_after(record.updated_hlc, promoted.updated_hlc);
                     if let Some(mut state) = replica_state(&tx, promoted.id)? {
-                        state.base.updated_hlc = record.updated_hlc;
+                        replication::promote_base(&mut state, promotion_hlc)?;
                         replication::save_state(&tx, &state)?;
                         replication::replace_live_offers(
                             &tx,
@@ -2188,7 +2250,7 @@ impl Storage {
                             browser_relay_key,
                         )?;
                     }
-                    promoted.updated_hlc = record.updated_hlc;
+                    promoted.updated_hlc = promotion_hlc;
                     write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
@@ -2207,9 +2269,8 @@ impl Storage {
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
-                           AND updated_phys_ms >= ?3 AND is_pinned = 0
-                           AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
-                           AND origin_device_id = ?4
+                           AND updated_phys_ms >= ?3
+                           AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND (?5 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2230,15 +2291,13 @@ impl Storage {
                 if let Some(raw) = dup_raw {
                     let mut promoted: PasteRecord = ciborium::from_reader(raw.as_slice())
                         .map_err(|e| StorageError::Cbor(e.to_string()))?;
-                    if promoted.updated_hlc >= record.updated_hlc {
-                        return Ok(InsertOutcome::IgnoredOlderThanExisting);
-                    }
+                    let promotion_hlc = replication::timestamp_after(record.updated_hlc, promoted.updated_hlc);
                     if let Some(mut state) = replica_state(&tx, promoted.id)? {
-                        state.base.updated_hlc = record.updated_hlc;
+                        replication::promote_base(&mut state, promotion_hlc)?;
                         replication::save_state(&tx, &state)?;
                         replication::replace_live_offers(&tx, promoted.id, record.id, live_peers, browser_relay_key)?;
                     }
-                    promoted.updated_hlc = record.updated_hlc;
+                    promoted.updated_hlc = promotion_hlc;
                     write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
@@ -2250,6 +2309,9 @@ impl Storage {
 
         // Persist the audience and initial revision in the same transaction.
         if is_local_capture {
+            if record.primary_type.is_media_or_file() && local_ref_paths.is_empty() && extra.component_sources.is_empty() {
+                self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes)?;
+            }
             replication::save_state(&tx, &ReplicaState {
                 scope,
                 base: record.clone(),
@@ -2283,70 +2345,6 @@ impl Storage {
         mutation: &PasteMutation,
         local_only_delete: bool,
     ) -> Result<bool, StorageError> {
-        if let PasteMutation::SetSpace {
-            item_id,
-            space_id,
-            hlc,
-        } = mutation
-        {
-            if local_only_delete {
-                return Ok(false);
-            }
-            const SPACE_MUTATION_FIELD: i64 = 8;
-            let mut bytes = Vec::new();
-            ciborium::into_writer(mutation, &mut bytes)
-                .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            let id_str = item_id.to_string();
-            let mut conn = self.conn.lock().expect("db lock");
-            let tx = conn.transaction()?;
-            let evicted: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
-                   AND NOT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1)",
-                params![&id_str],
-                |r| r.get(0),
-            )?;
-            if evicted {
-                return Ok(false);
-            }
-            let raw: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT record_cbor FROM paste_items WHERE id = ?1",
-                    params![&id_str],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(raw) = raw else {
-                return Ok(false);
-            };
-            let mut rec: PasteRecord = ciborium::from_reader(raw.as_slice())
-                .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            if *hlc < rec.created_hlc {
-                return Ok(false);
-            }
-            let previous: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT mutation_cbor FROM replica_pending WHERE item_id = ?1 AND field = ?2",
-                    params![&id_str, SPACE_MUTATION_FIELD],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(prev_bytes) = previous {
-                let prev: PasteMutation = ciborium::from_reader(prev_bytes.as_slice())
-                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
-                if !replication::wins(*hlc, mutation, prev.hlc(), &prev)? {
-                    return Ok(false);
-                }
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO replica_pending (item_id, field, mutation_cbor) VALUES (?1, ?2, ?3)",
-                params![&id_str, SPACE_MUTATION_FIELD, bytes],
-            )?;
-            rec.updated_hlc = rec.updated_hlc.max(*hlc);
-            write_paste_row_with_space(&tx, &rec, &[], Some((*space_id, false)))?;
-            update_cursor(&tx, hlc.node_id, *hlc)?;
-            tx.commit()?;
-            return Ok(true);
-        }
         self.apply_mutation_inner(mutation, local_only_delete, false)
     }
 
@@ -3122,30 +3120,34 @@ impl Storage {
         let conn = self.conn.lock().expect("db lock");
         let now = now_unix_ms() as i64;
         let mut stmt = conn.prepare(
-            "SELECT record_cbor FROM paste_items
+            "SELECT primary_type, is_pinned, is_otp, COALESCE(smart_lens, clipboard_lens(record_cbor)), COUNT(*) FROM paste_items
              WHERE is_deleted = 0 AND local_only_deleted = 0
                AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
-               AND (?2 IS NULL OR space_id = ?2)",
+               AND (?2 IS NULL OR space_id = ?2)
+             GROUP BY 1, 2, 3, 4",
         )?;
-        let rows = stmt.query_map(params![now, space.map(|id| id.as_u8())], |r| r.get::<_, Vec<u8>>(0))?;
+        let rows = stmt.query_map(params![now, space.map(|id| id.as_u8())], |r| {
+            Ok((r.get::<_, u8>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, usize>(4)?))
+        })?;
         let mut summary = StorageCountSummary::default();
         for lens in SmartLens::ALL {
             summary.by_smart_lens.insert(lens, 0);
         }
         for row in rows {
-            let bytes = row?;
-            let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
-                .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            summary.total += 1;
-            if rec.is_pinned {
-                summary.pinned += 1;
+            let (kind, pinned, otp, lens, count) = row?;
+            summary.total += count;
+            if pinned {
+                summary.pinned += count;
             }
-            if rec.otp_info.is_some() {
-                summary.active_otps += 1;
+            if otp {
+                summary.active_otps += count;
             }
-            *summary.by_type.entry(rec.primary_type).or_insert(0) += 1;
-            let lens = crate::smart::classify_smart_lens(&rec);
-            *summary.by_smart_lens.entry(lens).or_insert(0) += 1;
+            if let Some(kind) = PasteType::from_u8(kind) {
+                *summary.by_type.entry(kind).or_insert(0) += count;
+            }
+            if let Some(lens) = lens.as_deref().and_then(SmartLens::from_str_loose) {
+                *summary.by_smart_lens.entry(lens).or_insert(0) += count;
+            }
         }
         Ok(summary)
     }
@@ -3153,6 +3155,10 @@ impl Storage {
     /// Purges all items whose `expires_at_ms <= now_ms` (including ephemeral OTPs) from SQLite,
     /// FTS5, and replication state, returning `(item_id, is_otp)` for each purged item.
     pub fn purge_expired_items(&self, now_ms: u64) -> Result<Vec<(Uuid, bool)>, StorageError> {
+        Ok(self.purge_expired_items_with_blobs(now_ms)?.expired)
+    }
+
+    pub(crate) fn purge_expired_items_with_blobs(&self, now_ms: u64) -> Result<GcOutcome, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let expired_rows: Vec<(String, bool)> = {
@@ -3169,12 +3175,21 @@ impl Storage {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         if expired_rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(GcOutcome { expired: Vec::new(), orphaned: Vec::new() });
         }
 
         let mut purged = Vec::with_capacity(expired_rows.len());
+        let mut orphaned = Vec::new();
         for (id_str, is_otp) in expired_rows {
-            tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id_str])?;
+            {
+                let mut query = tx.prepare_cached("SELECT blob_hash FROM item_blob_hashes WHERE item_id = ?1")?;
+                let hashes = query.query_map([&id_str], |row| row.get::<_, Vec<u8>>(0))?;
+                for hash in hashes {
+                    if let Ok(hash) = hash?.try_into() {
+                        orphaned.push(hash);
+                    }
+                }
+            }
             tx.execute("DELETE FROM paste_items WHERE id = ?1", params![&id_str])?;
             if let Ok(uuid) = Uuid::parse_str(&id_str) {
                 purged.push((uuid, is_otp));
@@ -3182,7 +3197,18 @@ impl Storage {
         }
         replication::prune_evicted_replicas(&tx)?;
         tx.commit()?;
-        Ok(purged)
+        Ok(GcOutcome { expired: purged, orphaned })
+    }
+
+    pub(crate) fn with_unreferenced_blob<T>(
+        &self, hash: &[u8; 32], delete: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let used: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_blob_hashes WHERE blob_hash = ?1)",
+            [hash.as_slice()], |row| row.get(0),
+        )?;
+        Ok((!used).then(delete))
     }
 
     /// Returns per-origin highest observed HLC cursors for causal reconnect catch-up (`SyncSummary`).
@@ -3308,8 +3334,27 @@ impl Storage {
 
     pub(crate) fn wake_clipboard_downloads(&self) -> Result<(), StorageError> {
         self.conn.lock().expect("db lock").execute(
-            "UPDATE clipboard_downloads SET next_attempt_ms = ?1 WHERE next_attempt_ms > ?1",
-            [now_unix_ms() as i64],
+            "UPDATE clipboard_downloads SET next_attempt_ms = ?1
+             WHERE next_attempt_ms > ?1 AND next_attempt_ms < ?2",
+            params![now_unix_ms() as i64, i64::MAX],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn defer_clipboard_download_for_policy(&self, item: Uuid) -> Result<(), StorageError> {
+        self.conn.lock().expect("db lock").execute(
+            "UPDATE clipboard_downloads SET next_attempt_ms = ?2
+             WHERE item_id = ?1 AND kept_offline = 0 AND cached_bytes = 0",
+            params![item.to_string(), i64::MAX],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn requeue_policy_clipboard_downloads(&self) -> Result<(), StorageError> {
+        self.conn.lock().expect("db lock").execute(
+            "UPDATE clipboard_downloads SET next_attempt_ms = ?1, attempts = 0
+             WHERE (next_attempt_ms = ?2 OR next_attempt_ms IS NULL) AND kept_offline = 0 AND cached_bytes = 0",
+            params![now_unix_ms() as i64, i64::MAX],
         )?;
         Ok(())
     }
@@ -3549,7 +3594,29 @@ impl Storage {
         media_ttl_ms: u64,
         max_storage_bytes: u64,
     ) -> Result<Vec<[u8; 32]>, StorageError> {
-        Ok(self.run_gc_with_expirations(now_ms, media_ttl_ms, max_storage_bytes)?.orphaned)
+        Ok(self.run_gc_with_expirations(now_ms, media_ttl_ms, max_storage_bytes, None)?.orphaned)
+    }
+
+    pub(crate) fn set_media_capture_budget(&self, bytes: u64) {
+        self.media_capture_budget.store(bytes, AtomicOrdering::Relaxed);
+    }
+
+    fn ensure_media_capacity(&self, tx: &Transaction<'_>, owner: DeviceId, additional: u64) -> Result<(), StorageError> {
+        let limit = self.media_capture_budget.load(AtomicOrdering::Relaxed);
+        if limit == u64::MAX {
+            return Ok(());
+        }
+        let stored: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(p.total_size_bytes), 0) FROM paste_items p
+             WHERE p.origin_device_id = ?1 AND p.primary_type IN (3, 4) AND p.total_size_bytes > 0
+             AND NOT EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
+             AND NOT EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id AND r.local_ref_path IS NOT NULL)",
+            [owner.to_hex()], |row| row.get(0),
+        )?;
+        if stored.saturating_add(additional) > limit {
+            return Err(StorageError::Replication("clipboard media storage is full; free space or raise the storage limit".into()));
+        }
+        Ok(())
     }
 
     pub(crate) fn run_gc_with_expirations(
@@ -3557,12 +3624,14 @@ impl Storage {
         now_ms: u64,
         media_ttl_ms: u64,
         max_storage_bytes: u64,
+        local_device: Option<DeviceId>,
     ) -> Result<GcOutcome, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
 
         let media_cutoff = now_ms.saturating_sub(media_ttl_ms) as i64;
         let undo_cutoff = now_ms.saturating_sub(UNDO_GRACE_MS) as i64;
+        let owner = local_device.map(|device| device.to_hex()).unwrap_or_default();
 
         // Collect candidate blob hashes before stripping tombstones or deleting rows
         let mut candidate_hashes: Vec<[u8; 32]> = Vec::new();
@@ -3581,13 +3650,13 @@ impl Storage {
                            )
                            AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                            AND (
-                               (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
+                               (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1 AND p.origin_device_id != ?4)
                                OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
                            )
                        )
                    )",
             )?;
-            let rows = stmt.query_map(params![media_cutoff, now_ms as i64, undo_cutoff], |r| {
+            let rows = stmt.query_map(params![media_cutoff, now_ms as i64, undo_cutoff, &owner], |r| {
                 r.get::<_, Vec<u8>>(0)
             })?;
             for row in rows {
@@ -3609,6 +3678,8 @@ impl Storage {
                    AND COALESCE(p.deleted_at_ms, p.updated_phys_ms) < ?1
                    AND (
                        p.total_size_bytes > 0
+                       OR p.is_otp = 1
+                       OR p.content_hash != zeroblob(32)
                        OR EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id)
                        OR EXISTS (SELECT 1 FROM manifest_hashes m WHERE m.item_id = p.id)
                        OR EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
@@ -3628,18 +3699,10 @@ impl Storage {
             tx.execute("DELETE FROM component_sources WHERE item_id = ?1", params![&id])?;
             tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1", params![&id])?;
             tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id])?;
-            if let Ok(mut rec) = ciborium::from_reader::<PasteRecord, _>(raw.as_slice()) {
-                rec.representations.clear();
-                rec.total_size_bytes = 0;
-                rec.ocr_text = None;
-                let mut stripped = Vec::new();
-                if ciborium::into_writer(&rec, &mut stripped).is_ok() {
-                    tx.execute(
-                        "UPDATE paste_items SET total_size_bytes = 0, record_cbor = ?2 WHERE id = ?1",
-                        params![&id, stripped],
-                    )?;
-                }
-            }
+            let mut rec: PasteRecord = ciborium::from_reader(raw.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            replication::scrub_tombstone(&tx, &mut rec)?;
+            write_paste_row(&tx, &rec, &[])?;
         }
 
         // 2. Evict local-only deleted items past the 120 s Undo grace window (even if synced, pinned,
@@ -3670,11 +3733,11 @@ impl Storage {
                   )
                   AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
                   AND (
-                      (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1)
+                      (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1 AND p.origin_device_id != ?3)
                       OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
                   )
             )",
-            params![media_cutoff, now_ms as i64],
+            params![media_cutoff, now_ms as i64, &owner],
         )?;
         // The periodic expiry sweep can race retention GC. Only the transaction
         // that actually removes the row reports its expiry after commit.
@@ -3688,12 +3751,12 @@ impl Storage {
                )
                AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id)
                AND (
-                   (primary_type IN (3, 4) AND updated_phys_ms < ?1)
+                   (primary_type IN (3, 4) AND updated_phys_ms < ?1 AND origin_device_id != ?3)
                    OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?2)
                )
              RETURNING CASE WHEN expires_at_ms <= ?2 THEN id END, is_otp",
             )?;
-            let mut rows = delete.query(params![media_cutoff, now_ms as i64])?;
+            let mut rows = delete.query(params![media_cutoff, now_ms as i64, &owner])?;
             while let Some(row) = rows.next()? {
                 if let Some(id) = row.get::<_, Option<String>>(0)? {
                     if let Ok(id) = Uuid::parse_str(&id) {
@@ -3709,8 +3772,12 @@ impl Storage {
             let mut stmt = tx.prepare(
                 "SELECT p.id, d.item_id IS NOT NULL,
                         CASE WHEN d.item_id IS NOT NULL THEN d.cached_bytes
-                             WHEN p.primary_type = ?1 AND p.total_size_bytes > ?2 THEN 0
-                             ELSE p.total_size_bytes END AS cost
+                             WHEN p.primary_type = ?1 AND p.total_size_bytes > ?2 AND (
+                                 EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
+                                 OR EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id AND r.local_ref_path IS NOT NULL)
+                             ) THEN 0
+                             ELSE p.total_size_bytes END AS cost,
+                        p.origin_device_id = ?3 AND p.primary_type IN (3, 4)
                  FROM paste_items p LEFT JOIN clipboard_downloads d ON d.item_id = p.id
                  WHERE p.is_deleted = 0 AND p.is_pinned = 0 AND p.local_only_deleted = 0
                    AND COALESCE(d.kept_offline, 0) = 0
@@ -3718,20 +3785,20 @@ impl Storage {
                  ORDER BY d.item_id IS NULL, p.updated_phys_ms, p.updated_logical",
             )?;
             let rows = stmt.query_map(
-                params![PasteType::File.as_u8(), unisync_protocol::DEFAULT_LOCAL_REF_THRESHOLD_BYTES as i64],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)),
+                params![PasteType::File.as_u8(), unisync_protocol::DEFAULT_LOCAL_REF_THRESHOLD_BYTES as i64, &owner],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?)),
             )?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let mut total: u128 = costs.iter().map(|(_, _, size)| (*size).max(0) as u128).sum();
+        let mut total: u128 = costs.iter().map(|(_, _, size, _)| (*size).max(0) as u128).sum();
         let budget = max_storage_bytes as u128;
         let mut trimming_history = false;
         let mut cache_victims = HashSet::new();
-        for (id, automatic, size) in costs {
+        for (id, automatic, size, protected) in costs {
             if total <= if trimming_history { budget * 4 / 5 } else { budget } {
                 break;
             }
-            if size <= 0 {
+            if size <= 0 || protected {
                 continue;
             }
             total -= size as u128;
@@ -3790,23 +3857,64 @@ impl Storage {
     /// Returns ALL visible (non-deleted, non-expired) clipboard items without the 500-item UI page cap
     /// (used by full encrypted backup export).
     pub fn export_all_visible_items(&self) -> Result<Vec<PasteRecord>, StorageError> {
+        Ok(self.backup_items()?.into_iter().map(|(record, _, _)| record).collect())
+    }
+
+    pub(crate) fn backup_items(&self) -> Result<Vec<(PasteRecord, SpaceId, SharingScope)>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let now = now_unix_ms() as i64;
         let mut stmt = conn.prepare(
-            "SELECT record_cbor FROM paste_items
-             WHERE is_deleted = 0 AND local_only_deleted = 0
-               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
-             ORDER BY is_pinned DESC, updated_phys_ms DESC, updated_logical DESC",
+            "SELECT p.record_cbor, p.space_id,
+                 CASE WHEN p.received_bridge = 1 OR s.circle_id !=
+                     COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')
+                     THEN 0 ELSE COALESCE(s.scope, 0) END
+             FROM paste_items p LEFT JOIN replica_state s ON s.item_id = p.id
+             WHERE p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.received_bridge = 0
+               AND (p.is_pinned = 1 OR p.expires_at_ms IS NULL OR p.expires_at_ms > ?1)
+             ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC",
         )?;
-        let rows = stmt.query_map(params![now], |r| r.get::<_, Vec<u8>>(0))?;
+        let rows = stmt.query_map(params![now], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u8>(1)?, r.get::<_, i64>(2)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let bytes = row?;
+            let (bytes, space, scope) = row?;
             let rec: PasteRecord = ciborium::from_reader(bytes.as_slice())
                 .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            out.push(rec);
+            let space = SpaceId::from_u8(space).ok_or_else(|| StorageError::Replication("unknown backup Space".into()))?;
+            let scope = match scope {
+                1 => SharingScope::NonApple,
+                2 => SharingScope::Circle,
+                _ => SharingScope::Local,
+            };
+            out.push((rec, space, scope));
         }
         Ok(out)
+    }
+
+    pub(crate) fn restore_backup_rows(
+        &self,
+        records: &[(PasteRecord, SpaceId, SharingScope, Vec<[u8; 32]>)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (record, space, scope, hashes) in records {
+            if record.primary_type.is_media_or_file() {
+                self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes)?;
+            }
+            replication::save_state(&tx, &ReplicaState {
+                scope: *scope,
+                base: record.clone(),
+                mutations: if *space == SpaceId::Work {
+                    vec![PasteMutation::SetSpace { item_id: record.id, space_id: *space, hlc: record.updated_hlc }]
+                } else {
+                    Vec::new()
+                },
+            })?;
+            write_paste_row_with_space(&tx, record, &[], Some((*space, false)))?;
+            write_side_index(&tx, record.id, &PasteSideIndex { manifest_hashes: hashes, component_sources: &[] })?;
+            update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Returns all distinct tags currently assigned to visible (non-expired) clipboard items (alphabetically sorted).
@@ -3960,12 +4068,59 @@ fn write_paste_row(
     write_paste_row_with_space(tx, rec, local_ref_paths, None)
 }
 
+fn clear_clipboard_expiry(rec: &PasteRecord) -> bool {
+    rec.expires_at_ms.is_some() && (rec.is_pinned || !rec.tags.is_empty() || rec.otp_info.as_ref().is_some_and(|otp| {
+        otp.channel == unisync_protocol::OtpChannel::Clipboard && (
+            otp.confidence < 85 || !rec.plain_text_preview().is_some_and(|text| crate::otp::has_explicit_code_context(&text, &otp.code))
+        )
+    }))
+}
+
+fn migrate_clipboard_expiry(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    let mut query = tx.prepare("SELECT record_cbor FROM paste_items WHERE expires_at_ms IS NOT NULL AND received_bridge = 0")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(mut record) = ciborium::from_reader::<PasteRecord, _>(row.get::<_, Vec<u8>>(0)?.as_slice()) else {
+            tracing::warn!("could not migrate one clipboard expiry record");
+            continue;
+        };
+        if clear_clipboard_expiry(&record) {
+            record.expires_at_ms = None;
+            let mut encoded = Vec::new();
+            ciborium::into_writer(&record, &mut encoded).map_err(|e| StorageError::Cbor(e.to_string()))?;
+            tx.execute("UPDATE paste_items SET expires_at_ms = NULL, record_cbor = ?2 WHERE id = ?1",
+                params![record.id.to_string(), encoded])?;
+            let state = match replica_state(tx, record.id) {
+                Err(StorageError::Cbor(_)) => {
+                    tracing::warn!("could not migrate one clipboard revision expiry");
+                    None
+                }
+                result => result?,
+            };
+            if let Some(mut state) = state {
+                if clear_clipboard_expiry(&state.base) {
+                    state.base.expires_at_ms = None;
+                    replication::save_state(tx, &state)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_paste_row_with_space(
     tx: &rusqlite::Transaction<'_>,
     rec: &PasteRecord,
     local_ref_paths: &[(usize, PathBuf)],
     space_override: Option<(SpaceId, bool)>,
 ) -> Result<(), StorageError> {
+    let adjusted;
+    let rec = if clear_clipboard_expiry(rec) {
+        adjusted = PasteRecord { expires_at_ms: None, ..rec.clone() };
+        &adjusted
+    } else {
+        rec
+    };
     let mut cbor = Vec::new();
     ciborium::into_writer(rec, &mut cbor).map_err(|e| StorageError::Cbor(e.to_string()))?;
     let id_str = rec.id.to_string();
@@ -3984,8 +4139,8 @@ pub(crate) fn write_paste_row_with_space(
             updated_phys_ms, updated_logical, updated_node_id,
             primary_type, content_hash, source_app_id, source_app_name,
             is_code_snippet, is_pinned, is_deleted, local_only_deleted,
-            deleted_at_ms, total_size_bytes, expires_at_ms, is_otp, otp_normalized_code, record_cbor
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)
+            deleted_at_ms, total_size_bytes, expires_at_ms, is_otp, otp_normalized_code, record_cbor, smart_lens
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
         ON CONFLICT(id) DO UPDATE SET
             origin_device_id = excluded.origin_device_id,
             created_phys_ms = excluded.created_phys_ms,
@@ -4010,6 +4165,7 @@ pub(crate) fn write_paste_row_with_space(
             expires_at_ms = excluded.expires_at_ms,
             is_otp = excluded.is_otp,
             otp_normalized_code = excluded.otp_normalized_code,
+            smart_lens = excluded.smart_lens,
             record_cbor = excluded.record_cbor",
         params![
             id_str,
@@ -4033,6 +4189,7 @@ pub(crate) fn write_paste_row_with_space(
             is_otp,
             otp_normalized_code,
             cbor,
+            crate::smart::classify_smart_lens(rec).as_str(),
         ],
     )?;
 
@@ -4123,8 +4280,8 @@ pub(crate) fn write_paste_row_with_space(
         }
     }
 
-    // Update FTS5 index (removed when deleted or locally hidden)
-    tx.execute("DELETE FROM paste_fts WHERE item_id = ?1", params![&id_str])?;
+    // An ordinary integer key keeps FTS writes independent of the size of the index.
+    tx.execute("DELETE FROM paste_fts WHERE rowid = (SELECT rowid FROM paste_fts_rows WHERE item_id = ?1)", [&id_str])?;
     let local_only_deleted: bool = tx
         .query_row(
             "SELECT local_only_deleted != 0 FROM paste_items WHERE id = ?1",
@@ -4159,8 +4316,10 @@ pub(crate) fn write_paste_row_with_space(
         let tokenized = tokenize_for_fts(&search_parts.join(" "));
         let tags_text = tokenize_for_fts(&rec.tags.join(" "));
         let source_app = rec.source_app_name.as_deref().unwrap_or("");
+        tx.execute("INSERT OR IGNORE INTO paste_fts_rows (item_id) VALUES (?1)", [&id_str])?;
         tx.execute(
-            "INSERT INTO paste_fts (item_id, search_text, tags_text, source_app) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO paste_fts (rowid, item_id, search_text, tags_text, source_app)
+             SELECT rowid, ?1, ?2, ?3, ?4 FROM paste_fts_rows WHERE item_id = ?1",
             params![&id_str, tokenized, tags_text, source_app],
         )?;
     }
@@ -4467,7 +4626,8 @@ fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBa
         .as_deref()
         .map(build_fts_prefix_query)
         .filter(|q| !q.is_empty());
-    let has_fts = fts_query.is_some();
+    let literal_query = filter.query.as_deref().map(str::trim).filter(|q| !q.is_empty() && fts_query.is_none());
+    let has_fts = fts_query.is_some() || literal_query.is_some();
     let tag_filter = filter
         .tag
         .as_deref()
@@ -4487,6 +4647,10 @@ fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBa
         joins.push_str("JOIN paste_fts f ON f.item_id = p.id ");
         conditions.push("paste_fts MATCH :fts".to_string());
         bindings.push((":fts", q.into()));
+    } else if let Some(literal) = literal_query {
+        joins.push_str("JOIN paste_fts_rows m ON m.item_id = p.id JOIN paste_fts f ON f.rowid = m.rowid ");
+        conditions.push("instr(f.search_text, :literal) > 0".to_string());
+        bindings.push((":literal", literal.into()));
     }
     if let Some(tag) = tag_filter {
         joins.push_str("JOIN item_tags t ON t.item_id = p.id ");
@@ -4544,9 +4708,9 @@ fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBa
             None
         }
         Some(lens @ (SmartLens::Notes | SmartLens::WebContacts | SmartLens::DevDesign)) => {
-            conditions.push("p.is_otp = 0".to_string());
-            conditions.push("p.primary_type NOT IN (3, 4)".to_string());
-            Some(lens)
+            conditions.push("(p.smart_lens = :lens OR (p.smart_lens IS NULL AND clipboard_lens(p.record_cbor) = :lens))".to_string());
+            bindings.push((":lens", lens.as_str().into()));
+            None
         }
     };
 
@@ -5977,6 +6141,63 @@ mod tests {
     }
 
     #[test]
+    fn a_new_replica_revision_can_return_after_local_eviction() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        replication_circle(&storage);
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let base = make_text_record(origin, "synthetic clipboard sample", now, 0);
+        let id = base.id;
+        let mut state = ReplicaState { scope: SharingScope::Circle, base, mutations: vec![] };
+        storage.accept_replica(&state, None).unwrap();
+        storage.apply_mutation(&PasteMutation::Delete {
+            item_id: id, hlc: HlcTimestamp::new(now, 1, origin),
+        }, true).unwrap();
+        storage.run_gc(now + UNDO_GRACE_MS + 5000, u64::MAX, u64::MAX).unwrap();
+        assert!(matches!(storage.accept_replica(&state, None), Err(StorageError::ReplicaEvicted)));
+        state.mutations.push(PasteMutation::SetPinned {
+            item_id: id, pinned: true, hlc: HlcTimestamp::new(now + 1, 0, origin),
+        });
+        let record = storage.accept_replica(&state, None).unwrap().0.unwrap().0;
+        assert!(record.is_pinned);
+        assert_eq!(record.id, id);
+    }
+
+    #[test]
+    fn schedule_uses_the_weekday_after_the_time_zone_offset() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        assert_eq!(storage.schedule_time(23 * 3_600_000, "+10:00").unwrap(), Some((4, 9 * 60)));
+    }
+
+    #[test]
+    fn migration_preserves_search_rows_from_unversioned_database() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("history.db");
+        let origin = DeviceId([1; 16]);
+        let id = {
+            let storage = Storage::open(&file, &[1; 32]).unwrap();
+            let record = make_text_record(origin, "input -> output", now_unix_ms(), 0);
+            storage.insert_or_merge_paste(&record, &[], true).unwrap();
+            storage.insert_or_merge_paste(&make_text_record(origin, "another sample", now_unix_ms(), 1), &[], true).unwrap();
+            storage.with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER paste_fts_rows_delete; DROP TABLE paste_fts_rows;
+                    DROP INDEX idx_paste_smart_lens; ALTER TABLE paste_items DROP COLUMN smart_lens;
+                    PRAGMA user_version = 0;")?;
+                Ok(())
+            }).unwrap();
+            record.id
+        };
+        let storage = Storage::open(&file, &[1; 32]).unwrap();
+        let exact = storage.search_items(&SearchFilter { query: Some("->".into()), limit: 20, ..Default::default() }).unwrap();
+        assert_eq!(exact.iter().map(|record| record.id).collect::<Vec<_>>(), vec![id]);
+        let result = storage.search_items(&SearchFilter { query: Some("output".into()), limit: 20, ..Default::default() }).unwrap();
+        assert_eq!(result.len(), 1);
+        storage.with_conn(|conn| { conn.pragma_update(None, "user_version", 2)?; Ok(()) }).unwrap();
+        drop(storage);
+        assert!(Storage::open(&file, &[1; 32]).is_err());
+    }
+
+    #[test]
     fn gc_honors_undo_grace_strips_tombstones_evicts_local_only_deleted_and_blocks_resurrection() {
         let dir = tempdir().unwrap();
         let storage = Storage::open(dir.path().join("gc.db"), &[0x55u8; 32]).unwrap();
@@ -6122,6 +6343,9 @@ mod tests {
         assert!(tombstone.is_deleted);
         assert!(tombstone.representations.is_empty());
         assert_eq!(tombstone.total_size_bytes, 0);
+        let state = storage.replica_for_delivery(membership.circle_id(), img.id).unwrap().unwrap();
+        assert!(state.base.representations.is_empty());
+        assert_eq!(state.base.content_hash, [0; 32]);
         assert!(storage.get_item(file_rec.id).unwrap().is_none());
 
         // Re-receiving the evicted local_only_deleted item via accept_replica MUST NOT resurrect it or FTS-index it.
@@ -6132,11 +6356,7 @@ mod tests {
             base: remote_with_evicted_id,
             mutations: Vec::new(),
         };
-        let (event, _) = storage.accept_replica(&remote_replica, Some(peer)).unwrap();
-        assert!(
-            event.is_none(),
-            "evicted local_only_deleted item must not emit resurrection event"
-        );
+        assert!(matches!(storage.accept_replica(&remote_replica, Some(peer)), Err(StorageError::ReplicaEvicted)));
         let fts_hits = storage
             .search_items(&SearchFilter {
                 query: Some("zombie".into()),

@@ -56,7 +56,10 @@ pub(super) fn backfill_received_bridges(tx: &Transaction<'_>) -> Result<(), Stor
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let state: ReplicaState = decode(&row.get::<_, Vec<u8>>(1)?)?;
+        let Ok(state) = decode::<ReplicaState>(&row.get::<_, Vec<u8>>(1)?) else {
+            tracing::warn!("could not migrate one clipboard bridge record");
+            continue;
+        };
         if legacy_work_bridge(&state) {
             tx.execute(
                 "UPDATE paste_items SET received_bridge = 1, is_bridged = 1 WHERE id = ?1",
@@ -233,9 +236,24 @@ fn apply(rec: &mut PasteRecord, mutation: &PasteMutation) {
 fn materialize(state: &ReplicaState) -> PasteRecord {
     let mut record = state.base.clone();
     for mutation in &state.mutations {
+        if matches!(mutation, PasteMutation::Delete { hlc, .. } if *hlc < state.base.updated_hlc) {
+            continue;
+        }
         apply(&mut record, mutation);
     }
     record
+}
+
+fn write_mutated_record(
+    tx: &Transaction<'_>, record: &PasteRecord, mutation: &PasteMutation,
+) -> Result<(), StorageError> {
+    if let PasteMutation::SetSpace { space_id, .. } = mutation {
+        super::write_paste_row_with_space(tx, record, &[], Some((*space_id, false)))?;
+        tx.execute("UPDATE paste_items SET is_bridged = received_bridge WHERE id = ?1", [record.id.to_string()])?;
+        Ok(())
+    } else {
+        write_paste_row(tx, record, &[])
+    }
 }
 
 fn record_ack(
@@ -269,22 +287,86 @@ pub(super) fn replica_state(
 }
 
 pub(super) fn prune_evicted_replicas(tx: &Transaction<'_>) -> Result<(), StorageError> {
-    // Retention applies to backfill as well as visible history. Retain the ID so
-    // another replica of an evicted item cannot refill local storage after GC.
+    // Backfill may replace an evicted clip only with a later revision.
+    {
+        let mut query = tx.prepare(
+            "SELECT item_id, state_cbor FROM replica_state s WHERE s.scope > 0
+             AND NOT EXISTS (SELECT 1 FROM paste_items p WHERE p.id = s.item_id)",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            tx.execute("INSERT OR IGNORE INTO replica_evictions VALUES (?1)", [&id])?;
+            if let Ok(state) = decode::<ReplicaState>(&bytes) {
+                let revision = replica_revision(&state);
+                tx.execute("INSERT OR REPLACE INTO replica_eviction_revisions VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, revision.physical_ms as i64, revision.logical, revision.node_id.to_hex(),
+                        state.base.origin_device_id.to_hex(), encode(&state.base.created_hlc)?])?;
+            }
+        }
+    }
     tx.execute_batch(
-        "INSERT OR IGNORE INTO replica_evictions (item_id)
-           SELECT item_id FROM replica_state s WHERE s.scope > 0 AND NOT EXISTS (
-               SELECT 1 FROM paste_items p WHERE p.id = s.item_id
-           );
-         DELETE FROM replica_state WHERE NOT EXISTS (
+        "DELETE FROM replica_state WHERE NOT EXISTS (
              SELECT 1 FROM paste_items p WHERE p.id = replica_state.item_id
          );
          DELETE FROM replica_ack WHERE item_id IN (SELECT item_id FROM replica_evictions);
          DELETE FROM mailbox_upload WHERE item_id IN (SELECT item_id FROM replica_evictions);
          DELETE FROM replica_live_offer WHERE item_id IN (SELECT item_id FROM replica_evictions);
          DELETE FROM browser_relay_offer WHERE item_id IN (SELECT item_id FROM replica_evictions);
-         DELETE FROM replica_pending WHERE item_id IN (SELECT item_id FROM replica_evictions);",
+         DELETE FROM replica_pending WHERE item_id IN (SELECT item_id FROM replica_evictions);
+         DELETE FROM replica_decline WHERE NOT EXISTS (
+             SELECT 1 FROM replica_state s WHERE s.item_id = replica_decline.item_id AND s.digest = replica_decline.digest
+         );",
     )?;
+    Ok(())
+}
+
+fn replica_revision(state: &ReplicaState) -> HlcTimestamp {
+    state.mutations.iter().map(PasteMutation::hlc).fold(state.base.updated_hlc, HlcTimestamp::max)
+}
+
+pub(super) fn promote_base(state: &mut ReplicaState, hlc: HlcTimestamp) -> Result<(), StorageError> {
+    state.base.updated_hlc = hlc;
+    merge_mutation(&mut state.mutations, &PasteMutation::Restore { item_id: state.base.id, hlc })?;
+    Ok(())
+}
+
+pub(super) fn timestamp_after(candidate: HlcTimestamp, previous: HlcTimestamp) -> HlcTimestamp {
+    if candidate > previous {
+        candidate
+    } else if let Some(logical) = previous.logical.checked_add(1) {
+        HlcTimestamp::new(previous.physical_ms, logical, candidate.node_id)
+    } else {
+        HlcTimestamp::new(previous.physical_ms.saturating_add(1), 0, candidate.node_id)
+    }
+}
+
+pub(super) fn scrub_tombstone(tx: &Transaction<'_>, record: &mut PasteRecord) -> Result<(), StorageError> {
+    fn scrub(record: &mut PasteRecord) {
+        record.representations.clear();
+        record.total_size_bytes = 0;
+        record.content_hash = [0; 32];
+        record.otp_info = None;
+        record.expires_at_ms = None;
+        record.tags.clear();
+        record.ocr_text = None;
+        record.url_title = None;
+        record.source_app_id = None;
+        record.source_app_name = None;
+        record.color_info = None;
+        record.code_language = None;
+    }
+    scrub(record);
+    if let Some(mut state) = replica_state(tx, record.id)? {
+        if let Some(delete) = state.mutations.iter().find(|mutation| matches!(mutation, PasteMutation::Delete { .. })) {
+            state.base.updated_hlc = state.base.updated_hlc.max(delete.hlc());
+        }
+        state.base.is_deleted = true;
+        state.mutations.retain(|mutation| matches!(mutation, PasteMutation::Delete { .. } | PasteMutation::SetSpace { .. }));
+        scrub(&mut state.base);
+        save_state(tx, &state)?;
+    }
     Ok(())
 }
 
@@ -327,6 +409,21 @@ pub(super) fn apply_pending(
         }
     }
     Ok(rec)
+}
+
+fn merge_pending_for_replica(tx: &Transaction<'_>, state: &mut ReplicaState) -> Result<bool, StorageError> {
+    let id = state.base.id.to_string();
+    let mut changed = false;
+    let mut query = tx.prepare("SELECT mutation_cbor FROM replica_pending WHERE item_id = ?1 ORDER BY field")?;
+    let mut rows = query.query([&id])?;
+    while let Some(row) = rows.next()? {
+        let mutation: PasteMutation = decode(&row.get::<_, Vec<u8>>(0)?)?;
+        if mutation.hlc() >= state.base.created_hlc && !matches!(mutation, PasteMutation::SetSpace { .. }) {
+            changed |= merge_mutation(&mut state.mutations, &mutation)?;
+        }
+    }
+    tx.execute("DELETE FROM replica_pending WHERE item_id = ?1", [&id])?;
+    Ok(changed)
 }
 
 // Use the stored Space, never the shelf's temporary cross-Space grants. Incoming
@@ -455,11 +552,13 @@ impl Storage {
 
     pub fn restored_clock(&self, node: DeviceId) -> Result<crate::clock::HlcClock, StorageError> {
         let conn = self.conn.lock().expect("db lock");
+        let cutoff = crate::clock::now_unix_ms().saturating_add(crate::clock::MAX_REMOTE_CLOCK_DRIFT_MS);
         let max: Option<(i64, i64)> = conn
             .query_row(
                 "SELECT max_phys_ms, max_logical FROM peer_cursors
+             WHERE max_phys_ms BETWEEN 0 AND ?1 AND max_logical BETWEEN 0 AND 4294967294
              ORDER BY max_phys_ms DESC, max_logical DESC LIMIT 1",
-                [],
+                [cutoff as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -539,6 +638,25 @@ impl Storage {
             return Ok(changed);
         }
         if let Some(mut state) = replica_state(&tx, id)? {
+            if matches!(mutation, PasteMutation::Restore { .. }) && state.base.is_deleted && state.base.content_hash == [0; 32] {
+                return Ok(false);
+            }
+            if matches!(mutation, PasteMutation::SetPinned { pinned: true, .. } | PasteMutation::SetTags { .. })
+                && tx.query_row("SELECT received_bridge FROM paste_items WHERE id = ?1", [id.to_string()], |row| row.get::<_, bool>(0))?
+            {
+                return Ok(false);
+            }
+            if matches!(mutation, PasteMutation::SetSpace { .. })
+                && !tx.query_row(
+                    "SELECT received_bridge = 0 AND local_only_deleted = 0 AND is_deleted = 0
+                     AND (is_pinned = 1 OR expires_at_ms IS NULL OR expires_at_ms > ?2)
+                     FROM paste_items WHERE id = ?1",
+                    params![id.to_string(), super::now_unix_ms() as i64],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(false);
+            }
             let allowed_by_scope = match legacy_peer_platform {
                 None => !legacy_remote,
                 Some(platform) => match state.scope {
@@ -558,7 +676,7 @@ impl Storage {
             if rec.is_deleted {
                 live::clear_live_offers(&tx, id)?;
             }
-            write_paste_row(&tx, &rec, &[])?;
+            write_mutated_record(&tx, &rec, mutation)?;
             update_cursor(&tx, rec.origin_device_id, rec.updated_hlc)?;
             tx.commit()?;
             return Ok(true);
@@ -592,34 +710,13 @@ impl Storage {
             let mut rec: PasteRecord = decode(&raw)?;
             if mutation.hlc() >= rec.created_hlc {
                 apply(&mut rec, mutation);
-                write_paste_row(&tx, &rec, &[])?;
+                write_mutated_record(&tx, &rec, mutation)?;
                 changed = true;
             }
         }
         update_cursor(&tx, mutation.hlc().node_id, mutation.hlc())?;
         tx.commit()?;
         Ok(changed)
-    }
-
-    pub(crate) fn max_visible_updated_hlc(&self) -> Result<Option<HlcTimestamp>, StorageError> {
-        let conn = self.conn.lock().expect("db lock");
-        let row: Option<(i64, i64, String)> = conn
-            .query_row(
-                "SELECT updated_phys_ms, updated_logical, updated_node_id
-                 FROM paste_items
-                 WHERE is_deleted = 0 AND local_only_deleted = 0
-                 ORDER BY updated_phys_ms DESC, updated_logical DESC
-                 LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        row.map(|(phys, logical, node_hex)| {
-            let node = DeviceId::from_hex(&node_hex)
-                .map_err(|e| StorageError::Corrupt(e.to_string()))?;
-            Ok(HlcTimestamp::new(phys as u64, logical as u32, node))
-        })
-        .transpose()
     }
 
     pub(crate) fn item_replication_scope(
@@ -681,24 +778,10 @@ impl Storage {
             return Ok(None);
         };
         let existing: PasteRecord = decode(&raw)?;
-        let effective_hlc = if promoted_hlc > existing.updated_hlc {
-            promoted_hlc
-        } else if let Some(next_logical) = existing.updated_hlc.logical.checked_add(1) {
-            HlcTimestamp::new(
-                existing.updated_hlc.physical_ms,
-                next_logical,
-                promoted_hlc.node_id,
-            )
-        } else {
-            HlcTimestamp::new(
-                existing.updated_hlc.physical_ms.saturating_add(1),
-                0,
-                promoted_hlc.node_id,
-            )
-        };
+        let effective_hlc = timestamp_after(promoted_hlc, existing.updated_hlc);
 
         let promoted = if let Some(mut state) = replica_state(&tx, item_id)? {
-            state.base.updated_hlc = effective_hlc;
+            promote_base(&mut state, effective_hlc)?;
             save_state(&tx, &state)?;
             let in_current_circle: bool = tx.query_row(
                 "SELECT s.circle_id != '' AND s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), '')
@@ -788,7 +871,26 @@ impl Storage {
             |row| row.get(0),
         )?;
         if evicted {
-            return Ok((None, digest));
+            let last: Option<(u64, u32, String, String, Vec<u8>)> = tx.query_row(
+                "SELECT physical_ms, logical, node_id, origin_device_id, created_hlc
+                 FROM replica_eviction_revisions WHERE item_id = ?1",
+                [&item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).optional()?;
+            let revision = replica_revision(incoming);
+            let newer = match last {
+                Some((physical, logical, node, origin, created)) => {
+                    incoming.base.origin_device_id.to_hex() == origin
+                        && incoming.base.created_hlc == decode(&created)?
+                        && (revision.physical_ms, revision.logical, revision.node_id.to_hex()) > (physical, logical, node)
+                }
+                None => incoming.mutations.iter().any(|mutation| {
+                    matches!(mutation, PasteMutation::Restore { hlc, .. } if *hlc == incoming.base.updated_hlc)
+                }),
+            };
+            if !newer {
+                return Err(StorageError::ReplicaEvicted);
+            }
+            tx.execute("DELETE FROM replica_evictions WHERE item_id = ?1", [&item])?;
         }
         let mut state = incoming.clone();
         let mut changed = true;
@@ -829,7 +931,14 @@ impl Storage {
             }
             changed = state != previous;
         }
-        let rec = materialize(&state);
+        if merge_pending_for_replica(&tx, &mut state)? {
+            changed = true;
+        }
+        let mut rec = materialize(&state);
+        if bridged {
+            rec.is_pinned = false;
+            rec.tags.clear();
+        }
         let local_only_deleted: bool = tx
             .query_row(
                 "SELECT local_only_deleted != 0 FROM paste_items WHERE id = ?1",
@@ -904,6 +1013,9 @@ impl Storage {
              WHERE s.item_id > ?2 AND s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
+               AND (p.is_deleted = 0 OR p.total_size_bytes = 0 OR a.digest IS NOT NULL OR p.origin_device_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
+                   AND d.peer_id = ?1 AND d.digest = s.digest AND d.retry_ms > ?8)
                AND p.received_bridge = 0
                AND ((?6 & (1 << p.space_id)) != 0 OR s.item_id IN (SELECT value FROM json_each(?7)))
              ORDER BY s.item_id LIMIT ?5",
@@ -917,7 +1029,8 @@ impl Storage {
                 circle.to_hex(),
                 limit,
                 audience.mask,
-                audience.grant_ids()
+                audience.grant_ids(),
+                super::now_unix_ms() as i64,
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )?;
@@ -926,6 +1039,12 @@ impl Storage {
             Ok((id, decode(&raw)?))
         })
         .collect()
+    }
+
+    pub(crate) fn replica_scan_revision(&self) -> Result<(u64, u64), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let external = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok((conn.total_changes(), external))
     }
 
     pub(crate) fn replica_for_delivery(
@@ -953,6 +1072,23 @@ impl Storage {
         record_ack(&conn, peer, item, digest)
     }
 
+    pub(crate) fn decline_replica(
+        &self, peer: DeviceId, item: Uuid, digest: [u8; 32], reason: unisync_protocol::ReplicaDeclineReason,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let (label, retry) = match reason {
+            unisync_protocol::ReplicaDeclineReason::Scope => ("scope", super::now_unix_ms() as i64 + 300_000),
+            unisync_protocol::ReplicaDeclineReason::Evicted => ("evicted", i64::MAX),
+            unisync_protocol::ReplicaDeclineReason::Invalid => ("invalid", i64::MAX),
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO replica_decline (peer_id, item_id, digest, reason, retry_ms)
+             SELECT ?1, item_id, digest, ?4, ?5 FROM replica_state WHERE item_id = ?2 AND digest = ?3",
+            params![peer.to_hex(), item.to_string(), digest.as_slice(), label, retry],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn clipboard_delivery_acks(&self, circle: CircleId, item: Uuid) -> Result<Vec<DeviceId>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
@@ -962,6 +1098,34 @@ impl Storage {
         let rows = stmt.query_map(params![item.to_string(), circle.to_hex()], |row| row.get::<_, String>(0))?;
         let peers = rows.collect::<Result<Vec<_>, _>>()?;
         Ok(peers.iter().filter_map(|peer| DeviceId::from_hex(peer).ok()).collect())
+    }
+
+    pub(crate) fn clipboard_delivery_declines(
+        &self, circle: CircleId, item: Uuid,
+    ) -> Result<Vec<(DeviceId, unisync_protocol::ReplicaDeclineReason)>, StorageError> {
+        use unisync_protocol::ReplicaDeclineReason;
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT d.peer_id, d.reason FROM replica_decline d JOIN replica_state s ON s.item_id = d.item_id
+             WHERE d.item_id = ?1 AND s.circle_id = ?2 AND d.digest = s.digest AND d.retry_ms > ?3
+             AND NOT EXISTS (SELECT 1 FROM replica_ack a WHERE a.item_id = d.item_id AND a.peer_id = d.peer_id AND a.digest = d.digest)
+             ORDER BY d.peer_id",
+        )?;
+        let rows = stmt.query_map(params![item.to_string(), circle.to_hex(), super::now_unix_ms() as i64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut declines = Vec::new();
+        for row in rows {
+            let (peer, reason) = row?;
+            let Ok(peer) = DeviceId::from_hex(&peer) else { continue };
+            let reason = match reason.as_str() {
+                "scope" => ReplicaDeclineReason::Scope,
+                "evicted" => ReplicaDeclineReason::Evicted,
+                "invalid" => ReplicaDeclineReason::Invalid,
+                _ => continue,
+            };
+            declines.push((peer, reason));
+        }
+        Ok(declines)
     }
 
     pub(crate) fn pending_mailbox_replicas(
@@ -982,6 +1146,9 @@ impl Storage {
              WHERE s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
+               AND (p.is_deleted = 0 OR p.total_size_bytes = 0 OR a.digest IS NOT NULL OR p.origin_device_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
+                   AND d.peer_id = ?1 AND d.digest = s.digest AND d.retry_ms > ?9)
                AND p.received_bridge = 0
                AND ((?7 & (1 << p.space_id)) != 0 OR s.item_id IN (SELECT value FROM json_each(?8)))
                AND (u.digest IS NULL OR u.digest != s.digest OR u.sent_at <= ?5)
@@ -998,7 +1165,8 @@ impl Storage {
                 retry_before,
                 limit,
                 audience.mask,
-                audience.grant_ids()
+                audience.grant_ids(),
+                super::now_unix_ms() as i64,
             ],
             |row| row.get::<_, Vec<u8>>(0),
         )?;

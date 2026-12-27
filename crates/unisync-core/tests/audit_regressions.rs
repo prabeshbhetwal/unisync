@@ -429,8 +429,9 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
     let restored_folder = page1
         .into_iter()
         .chain(page2)
-        .find(|r| r.id == folder_rec.id)
+        .find(|r| r.content_hash == folder_rec.content_hash)
         .expect("folder item restored from backup");
+    assert_ne!(restored_folder.id, folder_rec.id);
     let stage_dir = dst_dir.path().join("restored-stage");
     let staged = dst
         .stage_file_bundle(&restored_folder, &stage_dir)
@@ -442,7 +443,8 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
 
     // Sanity check BackupArchive directly constructed with wrong version.
     let empty_bad = BackupArchive {
-        schema_version: 2,
+        routes: Default::default(),
+        schema_version: 99,
         exported_at_ms: 1,
         items: vec![],
         blobs: vec![],

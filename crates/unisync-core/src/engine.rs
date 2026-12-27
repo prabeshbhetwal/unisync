@@ -2,6 +2,7 @@ mod replication;
 mod remote_control;
 pub use remote_control::*;
 mod nearby_pairing;
+mod backup;
 mod clipboard_download;
 mod spaces;
 mod team;
@@ -15,7 +16,7 @@ pub use spaces::*;
 pub use team::*;
 pub use team_mdns::{build_team_mdns_records, DiscoveredTeamRoom, TeamMdnsRecordSpec};
 use nearby_pairing::NearbyPairing;
-use crate::backup::{export_encrypted_backup, import_encrypted_backup, BackupArchive, BackupBlob, BackupError};
+use crate::backup::BackupError;
 use crate::blob_store::{BlobError, BlobStore, ChunkAssembler, FileChunkAssembler};
 use crate::circle::{ChainMerge, CircleError, CircleManager, KeyApply, KeyStatus, ReplayOp};
 use crate::clock::{now_unix_ms, HlcClock};
@@ -47,7 +48,7 @@ use crate::transfer::{
     PeerSendStream, ReceivePartParams, StreamOpenParams, TransferDirection, TransferSnapshot,
     TransferStatus,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -106,7 +107,7 @@ pub enum EngineError {
 
 /// Inline text/HTML/RTF payload threshold (64 KiB) above which representations spill into
 /// `BlobStore` as verified `BlobRef`s so `save_state` (`MAX_BASE_BYTES = 128 KiB`) never aborts.
-const MAX_INLINE_REPLICATION_BYTES: usize = 64 * 1024;
+const MAX_INLINE_REPLICATION_BYTES: usize = 60 * 1024;
 /// Short UTF-8 preview retained inline for spilled plain text so FTS5 and UI cards still work.
 const MAX_SPILLED_TEXT_PREVIEW_BYTES: usize = 8 * 1024;
 /// Maximum inline thumbnail size attached to an image `BlobRef` (64 KiB).
@@ -386,7 +387,6 @@ const REMOTE_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration
 const APPLE_UNIVERSAL_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 const LOCAL_MATERIALIZED_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TRACKED_STAGED_PATHS: usize = 2048;
-const MAX_MATERIALIZED_HISTORY: usize = 16;
 
 struct MaterializedClipboardRecord {
     origin_device_id: DeviceId,
@@ -401,7 +401,7 @@ struct MaterializedClipboardRecord {
 struct MaterializedClipboardGuard {
     staging_roots: Vec<PathBuf>,
     staged_paths: HashSet<PathBuf>,
-    recent_materialized: VecDeque<MaterializedClipboardRecord>,
+    recent_materialized: Option<MaterializedClipboardRecord>,
 }
 
 impl MaterializedClipboardGuard {
@@ -430,13 +430,8 @@ impl MaterializedClipboardGuard {
     }
 
     fn note_materialized(&mut self, record: &PasteRecord, plain_text_only: bool) {
-        self.recent_materialized
-            .retain(|entry| entry.materialized_at.elapsed() <= APPLE_UNIVERSAL_ECHO_WINDOW);
         let plain_text_hash = if plain_text_only || !record.primary_type.is_media_or_file() {
-            record
-                .plain_text_preview()
-                .filter(|s| !s.is_empty())
-                .map(|s| *blake3::hash(s.as_bytes()).as_bytes())
+            Self::plain_hash(record)
         } else {
             None
         };
@@ -445,10 +440,7 @@ impl MaterializedClipboardGuard {
         } else {
             None
         };
-        if self.recent_materialized.len() >= MAX_MATERIALIZED_HISTORY {
-            self.recent_materialized.pop_front();
-        }
-        self.recent_materialized.push_back(MaterializedClipboardRecord {
+        self.recent_materialized = Some(MaterializedClipboardRecord {
             origin_device_id: record.origin_device_id,
             primary_type: record.primary_type,
             content_hash: record.content_hash,
@@ -458,65 +450,47 @@ impl MaterializedClipboardGuard {
         });
     }
 
+    fn plain_hash(record: &PasteRecord) -> Option<[u8; 32]> {
+        let rep = record.representations.iter().find(|rep| {
+            matches!(rep.rep_type, PasteType::Text | PasteType::Url | PasteType::Color)
+        })?;
+        rep.blob_ref.as_ref().map(|blob| blob.blob_hash).or_else(|| {
+            let bytes = rep.inline_data.as_deref().filter(|bytes| !bytes.is_empty())?;
+            Some(*blake3::hash(bytes).as_bytes())
+        })
+    }
+
     fn matches_recent_materialization(
         &self,
         local_device: DeviceId,
         rec: &PasteRecord,
         decision: &CaptureDecision,
     ) -> bool {
-        let rec_file_sig = (rec.primary_type == PasteType::File)
-            .then(|| crate::storage::file_manifest_signature(rec));
-        let rec_plain_hash = (!rec.primary_type.is_media_or_file())
-            .then(|| {
-                rec.plain_text_preview()
-                    .map(|p| *blake3::hash(p.as_bytes()).as_bytes())
-            })
-            .flatten();
-
-        for last in self.recent_materialized.iter().rev() {
-            let window = if last.origin_device_id != local_device {
-                if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
-                    APPLE_UNIVERSAL_ECHO_WINDOW
-                } else {
-                    REMOTE_MATERIALIZED_ECHO_WINDOW
-                }
-            } else {
-                LOCAL_MATERIALIZED_ECHO_WINDOW
-            };
-            if last.materialized_at.elapsed() > window {
-                continue;
-            }
-            if rec.primary_type == PasteType::File {
-                if last.primary_type == PasteType::File
-                    && last.content_hash == rec.content_hash
-                    && last.file_signature == rec_file_sig.as_ref().and_then(|s| s.clone())
-                {
-                    return true;
-                }
-                continue;
-            }
-            if rec.primary_type == PasteType::Image {
-                if last.primary_type == PasteType::Image && last.content_hash == rec.content_hash {
-                    return true;
-                }
-                continue;
-            }
-            if last.primary_type == rec.primary_type && last.content_hash == rec.content_hash {
-                return true;
-            }
-            if let (Some(expected_plain), Some(actual_plain)) =
-                (last.plain_text_hash, rec_plain_hash)
-            {
-                if actual_plain == expected_plain {
-                    return true;
-                }
-            }
+        let Some(last) = &self.recent_materialized else {
+            return false;
+        };
+        let window = if last.origin_device_id == local_device {
+            LOCAL_MATERIALIZED_ECHO_WINDOW
+        } else if matches!(decision, CaptureDecision::CaptureSkippingApplePeers) {
+            APPLE_UNIVERSAL_ECHO_WINDOW
+        } else {
+            REMOTE_MATERIALIZED_ECHO_WINDOW
+        };
+        if last.materialized_at.elapsed() > window {
+            return false;
         }
-        false
+        match rec.primary_type {
+            PasteType::File => last.primary_type == PasteType::File
+                && last.content_hash == rec.content_hash
+                && last.file_signature == crate::storage::file_manifest_signature(rec),
+            PasteType::Image => last.primary_type == PasteType::Image && last.content_hash == rec.content_hash,
+            _ => (last.primary_type == rec.primary_type && last.content_hash == rec.content_hash)
+                || (last.plain_text_hash.is_some() && last.plain_text_hash == Self::plain_hash(rec)),
+        }
     }
 
     fn clear_materialized(&mut self) {
-        self.recent_materialized.clear();
+        self.recent_materialized = None;
     }
 }
 
@@ -545,6 +519,8 @@ pub struct UniSyncEngine {
     clock: HlcClock,
     storage: Arc<Storage>,
     blob_store: BlobStore,
+    blob_lifecycle: tokio::sync::RwLock<()>,
+    attachment_resume: Arc<tokio::sync::Mutex<()>>,
     circle: Arc<RwLock<Option<CircleManager>>>,
     team_circles: Arc<RwLock<crate::team_circle::TeamCircleRegistry>>,
     team_runtime: Arc<team::TeamRuntime>,
@@ -562,6 +538,7 @@ pub struct UniSyncEngine {
     peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
+    idle_replica_scans: Mutex<HashMap<DeviceId, ((u64, u64), Instant)>>,
     replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
     mailbox_wake: Arc<Notify>,
@@ -594,6 +571,7 @@ impl UniSyncEngine {
             config.data_dir.join("unisync.db"),
             identity.db_master_key(),
         )?);
+        storage.set_media_capture_budget(config.max_storage_bytes);
         let blob_store =
             BlobStore::new(config.data_dir.join("blobs"), *identity.blob_master_key())?
                 .with_ref_threshold(config.local_ref_threshold_bytes);
@@ -779,6 +757,8 @@ impl UniSyncEngine {
             clock,
             storage,
             blob_store,
+            blob_lifecycle: Default::default(),
+            attachment_resume: Default::default(),
             circle: circle_slot,
             team_circles,
             team_runtime,
@@ -796,6 +776,7 @@ impl UniSyncEngine {
             peer_links: Arc::new(AsyncRwLock::new(HashMap::new())),
             connectivity,
             replica_pages: Mutex::new(HashMap::new()),
+            idle_replica_scans: Default::default(),
             replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
             mailbox_wake: Arc::new(Notify::new()),
@@ -858,19 +839,26 @@ impl UniSyncEngine {
                     tokio::select! {
                         _ = stop.recv() => break,
                         _ = task_tick.tick() => {
-                            let _ = eng.process_due_tasks().await;
+                            if let Err(error) = eng.process_due_tasks().await {
+                                warn!(%error, "clipboard background tasks failed");
+                            }
                             eng.flush_all_queued_team_dispatches().await;
                         }
                         _ = gc_tick.tick() => {
                             let gc_eng = eng.clone();
                             let initial = startup_policy.take();
-                            let _ = tokio::task::spawn_blocking(move || match initial {
+                            let result = tokio::task::spawn_blocking(move || match initial {
                                 Some((ttl, limit)) => {
                                     let (live_ttl, live_limit) = gc_eng.gc_policy();
                                     gc_eng.run_gc_with_policy(ttl.max(live_ttl), limit.max(live_limit))
                                 }
                                 None => gc_eng.run_gc(),
                             }).await;
+                            match result {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(error)) => warn!(%error, "clipboard retention failed"),
+                                Err(error) => warn!(%error, "clipboard retention worker failed"),
+                            }
                         }
                     }
                 }
@@ -918,12 +906,17 @@ impl UniSyncEngine {
                         _ = stop.recv() => break,
                         _ = tick.tick() => {
                             let sweep_eng = eng.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = sweep_eng.purge_expired_items();
+                            let result = tokio::task::spawn_blocking(move || {
+                                if let Err(error) = sweep_eng.purge_expired_items() {
+                                    warn!(%error, "clipboard expiry failed");
+                                }
                                 sweep_eng.purge_expired_bridges();
                                 sweep_eng.purge_expired_team_state();
                             })
                             .await;
+                            if let Err(error) = result {
+                                warn!(%error, "clipboard expiry worker failed");
+                            }
                         }
                     }
                 }
@@ -1206,8 +1199,14 @@ impl UniSyncEngine {
 
     pub fn set_retention_policy(&self, media_ttl_ms: u64, max_storage_bytes: u64) {
         let mut cfg = self.config.write().expect("cfg lock");
+        let increased = max_storage_bytes > cfg.max_storage_bytes;
         cfg.media_ttl_ms = media_ttl_ms;
         cfg.max_storage_bytes = max_storage_bytes;
+        self.storage.set_media_capture_budget(max_storage_bytes);
+        drop(cfg);
+        if increased {
+            self.clipboard_policy_changed();
+        }
     }
 
     fn resolve_transfer_snapshot(&self, mut snap: TransferSnapshot) -> TransferSnapshot {
@@ -1945,6 +1944,7 @@ impl UniSyncEngine {
             spill_text = true;
         }
 
+        let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
         let (reps, total_size) = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
             let mut reps = Vec::new();
@@ -2182,6 +2182,7 @@ impl UniSyncEngine {
         }
 
         let size = raw_bytes.len() as u64;
+        let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
         let blob_hash = tokio::task::spawn_blocking(move || blob_store.put_bytes(&raw_bytes))
             .await
@@ -2339,6 +2340,7 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
         struct IngestedBundle {
             manifest: Vec<FileEntry>,
@@ -2678,11 +2680,7 @@ impl UniSyncEngine {
         if existing.is_deleted {
             return Ok(None);
         }
-        self.clock.observe(existing.updated_hlc);
-        if let Some(max_hlc) = self.storage.max_visible_updated_hlc()? {
-            self.clock.observe(max_hlc);
-        }
-        let promoted_hlc = self.clock.tick();
+        let promoted_hlc = self.item_mutation_timestamp(item_id)?;
         let scope = self.storage.item_replication_scope(item_id)?;
         let (peers, browser_relay_key) = match (scope, self.storage.outbound_space(item_id)?) {
             (Some(scope), Some(space)) if scope != SharingScope::Local => {
@@ -2730,6 +2728,21 @@ impl UniSyncEngine {
     // Cross-Device Mutations (Delete, Pin, Tag, Edit, OCR)
     // -------------------------------------------------------------------------
 
+    fn item_mutation_timestamp(&self, item_id: Uuid) -> Result<unisync_protocol::HlcTimestamp, EngineError> {
+        let tick = self.clock.tick();
+        let Some(stored) = self.storage.get_item(item_id)?.map(|item| item.updated_hlc) else {
+            return Ok(tick);
+        };
+        if tick > stored {
+            return Ok(tick);
+        }
+        let (physical, logical) = match stored.logical.checked_add(1) {
+            Some(logical) => (stored.physical_ms, logical),
+            None => (stored.physical_ms.saturating_add(1), 0),
+        };
+        Ok(unisync_protocol::HlcTimestamp::new(physical, logical, self.device_id()))
+    }
+
     /// Commit only the reviewed local selection. Keep routing fixed through the
     /// transaction, then notify local views without queuing remote deletions.
     pub fn clear_unpinned_local(&self, token: &str) -> Result<usize, EngineError> {
@@ -2739,6 +2752,7 @@ impl UniSyncEngine {
             self.storage.clear_unpinned_local(&state, token, hlc)?
         };
         for &item_id in &ids {
+            self.remove_clipboard_bridge(item_id);
             let _ = self.events.send(EngineEvent::ItemMutated(PasteMutation::Delete { item_id, hlc }));
         }
         if !ids.is_empty() {
@@ -2754,10 +2768,11 @@ impl UniSyncEngine {
     ) -> Result<bool, EngineError> {
         let mutation = PasteMutation::Delete {
             item_id,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, local_only)?;
         if changed {
+            self.remove_clipboard_bridge(item_id);
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }
@@ -2768,7 +2783,7 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetPinned {
             item_id,
             pinned,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2786,7 +2801,7 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetTags {
             item_id,
             tags,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2806,7 +2821,7 @@ impl UniSyncEngine {
             item_id,
             new_text,
             new_html,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2819,12 +2834,17 @@ impl UniSyncEngine {
     pub async fn set_ocr_text(
         self: &Arc<Self>,
         item_id: Uuid,
-        ocr_text: String,
+        mut ocr_text: String,
     ) -> Result<bool, EngineError> {
+        let mut end = ocr_text.len().min(15 * 1024);
+        while !ocr_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        ocr_text.truncate(end);
         let mutation = PasteMutation::SetOcrText {
             item_id,
             ocr_text,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2842,7 +2862,7 @@ impl UniSyncEngine {
         let mutation = PasteMutation::SetUrlTitle {
             item_id,
             url_title,
-            hlc: self.clock.tick(),
+            hlc: self.item_mutation_timestamp(item_id)?,
         };
         let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
@@ -2863,7 +2883,7 @@ impl UniSyncEngine {
         let synced_restored = if needs_synced_restore {
             let mutation = PasteMutation::Restore {
                 item_id,
-                hlc: self.clock.tick(),
+                hlc: self.item_mutation_timestamp(item_id)?,
             };
             let changed = self.storage.apply_mutation(&mutation, false)?;
             if changed {
@@ -2876,7 +2896,7 @@ impl UniSyncEngine {
         if local_restored && !synced_restored {
             let mutation = PasteMutation::Restore {
                 item_id,
-                hlc: self.clock.tick(),
+                hlc: self.item_mutation_timestamp(item_id)?,
             };
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
         }
@@ -3118,8 +3138,11 @@ impl UniSyncEngine {
 
     /// Purges all items whose `expires_at_ms <= now` and emits `EngineEvent::ItemExpired` for each.
     pub fn purge_expired_items(&self) -> Result<Vec<(Uuid, bool)>, EngineError> {
-        let purged = self.storage.purge_expired_items(now_unix_ms())?;
+        let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(Vec::new()); };
+        let gc = self.storage.purge_expired_items_with_blobs(now_unix_ms())?;
+        let purged = gc.expired;
         self.notify_expired_items(&purged);
+        self.delete_unreferenced_blobs(gc.orphaned)?;
         Ok(purged)
     }
 
@@ -3373,7 +3396,7 @@ impl UniSyncEngine {
                 return Err(EngineError::State("spilled manifest size mismatch".into()));
             }
             for entry in &entries {
-                validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
+                unisync_protocol::validate_clipboard_relative_path(&entry.relative_path).map_err(EngineError::State)?;
             }
             entries
         } else {
@@ -3391,7 +3414,7 @@ impl UniSyncEngine {
             let mut child_hashes = Vec::new();
             if resolved_manifest.is_empty() {
                 let name = blob.file_name.as_deref().unwrap_or("file.bin");
-                validate_relative_path(name).map_err(EngineError::State)?;
+                unisync_protocol::validate_clipboard_relative_path(name).map_err(EngineError::State)?;
                 let path = join_relative_path(&stage, name);
                 self.pull_remote_blob_to_path(
                     record.id,
@@ -3405,7 +3428,7 @@ impl UniSyncEngine {
                 roots.push(path);
             }
             for entry in &resolved_manifest {
-                validate_relative_path(&entry.relative_path).map_err(EngineError::State)?;
+                unisync_protocol::validate_clipboard_relative_path(&entry.relative_path).map_err(EngineError::State)?;
                 let path = join_relative_path(&stage, &entry.relative_path);
                 if entry.is_dir {
                     std::fs::create_dir_all(&path)?;
@@ -3424,7 +3447,7 @@ impl UniSyncEngine {
                     files.push((entry.blake3, path));
                     child_hashes.push(entry.blake3);
                 }
-                let top = stage.join(entry.relative_path.split('/').next().unwrap());
+                let top = join_relative_path(&stage, entry.relative_path.split('/').next().unwrap());
                 if seen.insert(top.clone()) {
                     roots.push(top);
                 }
@@ -3532,6 +3555,21 @@ impl UniSyncEngine {
             }
         }
 
+        let resume_guard = Arc::new(self.attachment_resume.clone().lock_owned().await);
+        let (partials, budget) = {
+            let config = self.config.read().expect("cfg lock");
+            (config.data_dir.join("clipboard-partials"), config.max_storage_bytes)
+        };
+        let partial = if expected_size <= budget {
+            let name = format!("{item_id}-{}.part", hex::encode(blob_hash));
+            let held = Arc::clone(&resume_guard);
+            Some(tokio::task::spawn_blocking(move || {
+                let _held = held;
+                prepare_clipboard_partial(&partials, &name, expected_size, budget)
+            }).await.map_err(|error| EngineError::State(error.to_string()))??)
+        } else {
+            None
+        };
         let candidates = self.blob_candidates(preferred_peer).await;
         let mut last_err = None;
         for peer in candidates {
@@ -3543,7 +3581,7 @@ impl UniSyncEngine {
                 }
             };
             match self
-                .pull_blob_from_link_to_path(&link, item_id, blob_hash, expected_size, &dest)
+                .pull_blob_from_link_to_path(&link, item_id, blob_hash, expected_size, &dest, partial.as_deref(), &resume_guard)
                 .await
             {
                 Ok(path) => return Ok(path),
@@ -3554,6 +3592,7 @@ impl UniSyncEngine {
         Err(last_err.unwrap_or_else(|| BlobError::NotFound(hex::encode(blob_hash)).into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn pull_blob_from_link_to_path(
         &self,
         link: &ActivePeerLink,
@@ -3561,36 +3600,49 @@ impl UniSyncEngine {
         blob_hash: [u8; 32],
         expected_size: u64,
         dest: &Path,
+        partial: Option<&Path>,
+        resume_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<PathBuf, EngineError> {
-        let dest_owned = dest.to_path_buf();
+        let dest = dest.to_path_buf();
+        let partial = partial.map(Path::to_path_buf);
+        let guard = Arc::clone(resume_guard);
         let mut assembler = tokio::task::spawn_blocking(move || {
-            FileChunkAssembler::new(blob_hash, expected_size, &dest_owned)
-        })
-        .await
-        .map_err(|e| EngineError::State(e.to_string()))??;
-        let mut offset = 0u64;
-
-        loop {
-            let (data, eof) = self
-                .read_blob_chunk(link, item_id, blob_hash, offset, expected_size)
-                .await?;
-            let chunk_len = data.len() as u64;
-            let chunk_offset = offset;
-            assembler = tokio::task::spawn_blocking(move || -> Result<FileChunkAssembler, BlobError> {
-                assembler.push_chunk(chunk_offset, &data)?;
-                Ok(assembler)
-            })
-            .await
-            .map_err(|e| EngineError::State(e.to_string()))??;
-            offset += chunk_len;
-            if eof {
-                break;
+            let _guard = guard;
+            if let Some(path) = partial {
+                FileChunkAssembler::resume(blob_hash, expected_size, dest, path)
+            } else {
+                FileChunkAssembler::new(blob_hash, expected_size, dest)
             }
+        }).await.map_err(|error| EngineError::State(error.to_string()))??;
+        while assembler.written() < expected_size {
+            let offset = assembler.written();
+            let next = offset.saturating_add(FILE_CHUNK_SIZE as u64);
+            let (first, second) = tokio::join!(
+                self.read_blob_chunk(link, item_id, blob_hash, offset, expected_size),
+                async {
+                    if next < expected_size {
+                        self.read_blob_chunk(link, item_id, blob_hash, next, expected_size).await.map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            );
+            let (first, _) = first?;
+            let guard = Arc::clone(resume_guard);
+            assembler = tokio::task::spawn_blocking(move || -> Result<FileChunkAssembler, EngineError> {
+                let _guard = guard;
+                assembler.push_chunk(offset, &first)?;
+                if let Some((second, _)) = second? {
+                    assembler.push_chunk(next, &second)?;
+                }
+                Ok(assembler)
+            }).await.map_err(|error| EngineError::State(error.to_string()))??;
         }
-        let path = tokio::task::spawn_blocking(move || assembler.finalize_and_verify())
-            .await
-            .map_err(|e| EngineError::State(e.to_string()))??;
-        Ok(path)
+        let guard = Arc::clone(resume_guard);
+        Ok(tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            assembler.finalize_and_verify()
+        }).await.map_err(|error| EngineError::State(error.to_string()))??)
     }
 
     // -------------------------------------------------------------------------
@@ -3906,7 +3958,7 @@ impl UniSyncEngine {
     ) -> Result<WireMessage, String> {
         // A simultaneous dial can supersede the transport between looking it
         // up and reading the reply. Querying receiver state is idempotent.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             let request = WireMessage::FileTransferQuery { transfer_id, file_index };
             for attempt in 0..2 {
                 let link = self.transfer_link(peer).await?;
@@ -4621,7 +4673,7 @@ impl UniSyncEngine {
                     && hash == blob_hash
                     && pos == offset
                     && total_size == size
-                    && data.len() <= FILE_CHUNK_SIZE
+                    && data.len() as u64 == size.saturating_sub(offset).min(FILE_CHUNK_SIZE as u64)
                     && (eof || !data.is_empty())
                     && offset
                         .checked_add(data.len() as u64)
@@ -4655,102 +4707,34 @@ impl UniSyncEngine {
     }
 
     fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
-        let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes)?;
+        let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(0); };
+        let gc = self.storage.run_gc_with_expirations(now_unix_ms(), ttl, max_bytes, Some(self.device_id()))?;
         self.notify_expired_items(&gc.expired);
-        let count = gc.orphaned.len();
-        for hash in gc.orphaned {
-            let _ = self.blob_store.delete_blob(&hash);
+        let mut candidates = gc.orphaned;
+        candidates.extend(self.blob_store.stale_blob_candidates()?);
+        let count = self.delete_unreferenced_blobs(candidates)?;
+        if let Ok(_guard) = self.attachment_resume.try_lock() {
+            let (dir, limit) = {
+                let config = self.config.read().expect("cfg lock");
+                (config.data_dir.join("clipboard-partials"), config.max_storage_bytes)
+            };
+            if dir.exists() {
+                prepare_clipboard_partial(&dir, "", 0, limit)?;
+            }
         }
         self.clean_clipboard_cache()?;
         Ok(count)
     }
 
-    pub fn export_backup(&self, passphrase: &str) -> Result<Vec<u8>, EngineError> {
-        let items = self.storage.export_all_visible_items()?;
-        let mut blobs = Vec::new();
-        let mut exported_hashes: HashSet<[u8; 32]> = HashSet::new();
-        let mut collect_blob = |hash: [u8; 32]| {
-            if !exported_hashes.insert(hash) {
-                return;
-            }
-            if self.blob_store.has_blob(&hash) {
-                if let Ok(bytes) = self.blob_store.get_bytes(&hash) {
-                    blobs.push(BackupBlob {
-                        blake3: hash,
-                        bytes,
-                    });
-                }
-            }
-        };
-
-        for item in &items {
-            for rep in &item.representations {
-                let Some(bref) = &rep.blob_ref else {
-                    continue;
-                };
-                collect_blob(bref.blob_hash);
-                for entry in &bref.file_manifest {
-                    if !entry.is_dir {
-                        collect_blob(entry.blake3);
-                    }
-                }
-                if rep.mime_type == SPILLED_MANIFEST_MIME && self.blob_store.has_blob(&bref.blob_hash) {
-                    if let Ok(raw) = self.blob_store.get_bytes(&bref.blob_hash) {
-                        if let Ok(entries) = ciborium::from_reader::<Vec<FileEntry>, _>(raw.as_slice()) {
-                            for entry in entries {
-                                if !entry.is_dir {
-                                    collect_blob(entry.blake3);
-                                }
-                            }
-                        }
-                    }
-                }
+    fn delete_unreferenced_blobs(&self, hashes: Vec<[u8; 32]>) -> Result<usize, EngineError> {
+        let mut count = 0;
+        for hash in hashes.into_iter().collect::<HashSet<_>>() {
+            if let Some(result) = self.storage.with_unreferenced_blob(&hash, || self.blob_store.delete_blob(&hash))? {
+                result?;
+                count += 1;
             }
         }
-        let archive = BackupArchive {
-            schema_version: 1,
-            exported_at_ms: now_unix_ms(),
-            items,
-            blobs,
-        };
-        Ok(export_encrypted_backup(&archive, passphrase)?)
-    }
-
-    pub fn import_backup(&self, sealed: &[u8], passphrase: &str) -> Result<usize, EngineError> {
-        let archive = import_encrypted_backup(sealed, passphrase)?;
-        for blob in &archive.blobs {
-            self.blob_store.put_bytes(&blob.bytes)?;
-        }
-        let mut imported = 0;
-        for item in &archive.items {
-            self.clock.observe(item.updated_hlc);
-            if matches!(
-                self.storage.insert_or_merge_paste(item, &[], false)?,
-                InsertOutcome::Inserted(_) | InsertOutcome::PromotedExisting(_)
-            ) {
-                for rep in &item.representations {
-                    if rep.mime_type == SPILLED_MANIFEST_MIME {
-                        if let Some(mref) = &rep.blob_ref {
-                            if let Ok(raw) = self.blob_store.get_bytes(&mref.blob_hash) {
-                                if let Ok(entries) =
-                                    ciborium::from_reader::<Vec<FileEntry>, _>(raw.as_slice())
-                                {
-                                    let child_hashes: Vec<[u8; 32]> = entries
-                                        .iter()
-                                        .filter(|e| !e.is_dir)
-                                        .map(|e| e.blake3)
-                                        .collect();
-                                    let _ =
-                                        self.storage.index_manifest_hashes(item.id, &child_hashes);
-                                }
-                            }
-                        }
-                    }
-                }
-                imported += 1;
-            }
-        }
-        Ok(imported)
+        Ok(count)
     }
 
     // -------------------------------------------------------------------------
@@ -5139,10 +5123,10 @@ impl UniSyncEngine {
                     WireMessage::ClipboardDownloadPolicyExchange { circle_id, update }
                 })
             }
-            WireMessage::ReplicaPush { state, live, bridge_source } => {
+            WireMessage::ReplicaPush { state, live, bridge_source, revision_digest } => {
                 let eng = Arc::clone(self);
                 let res = tokio::task::spawn_blocking(move || {
-                    eng.receive_replica(from_peer, *state, live, bridge_source)
+                    eng.receive_replica_revision(from_peer, *state, live, bridge_source, revision_digest)
                 })
                 .await;
                 match res {
@@ -6197,9 +6181,58 @@ fn utf8_prefix_bytes(s: &str, max_bytes: usize) -> Vec<u8> {
     s.as_bytes()[..end].to_vec()
 }
 
+fn prepare_clipboard_partial(root: &Path, name: &str, expected: u64, budget: u64) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let mut other_parts = Vec::new();
+    let mut other_bytes = 0u64;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.file_name() == name {
+            continue;
+        }
+        let path = entry.path();
+        let owned = path.extension().is_some_and(|ext| ext == "part")
+            && path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-'))
+                .is_some_and(|(id, hash)| Uuid::parse_str(id).is_ok() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !owned {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let modified = metadata.modified()?;
+        if modified.elapsed().is_ok_and(|age| age >= std::time::Duration::from_secs(86_400)) {
+            std::fs::remove_file(path)?;
+            continue;
+        }
+        other_bytes = other_bytes.saturating_add(metadata.len());
+        other_parts.push((modified, metadata.len(), path));
+    }
+    other_parts.sort_unstable();
+    for (_, size, path) in other_parts {
+        if other_bytes.saturating_add(expected) <= budget {
+            break;
+        }
+        std::fs::remove_file(path)?;
+        other_bytes -= size;
+    }
+    Ok(root.join(name))
+}
+
 fn join_relative_path(base: &Path, relative_path: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     for seg in relative_path.split('/') {
+        #[cfg(windows)]
+        if !unisync_protocol::valid_windows_file_name(seg) {
+            let hash = blake3::hash(seg.as_bytes()).to_hex();
+            let (stem, extension) = seg.rsplit_once('.').filter(|(_, ext)| {
+                !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            }).unwrap_or((seg, ""));
+            let name: String = stem.chars().map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }
+            }).take(60).collect();
+            let extension = if extension.is_empty() { String::new() } else { format!(".{extension}") };
+            out.push(format!("{name}-{}{extension}", &hash[..16]));
+            continue;
+        }
         out.push(seg);
     }
     out

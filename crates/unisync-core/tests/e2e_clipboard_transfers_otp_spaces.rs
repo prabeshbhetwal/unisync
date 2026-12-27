@@ -1226,11 +1226,13 @@ async fn e2e_spaces_work_safe_crdt_convergence_undo_and_encrypted_backup_roundtr
         .expect("import encrypted backup");
     assert!(imported_count >= 3, "expected >= 3 imported items, got {imported_count}");
 
-    let imported_work = restored_node
-        .storage()
-        .get_item(work_clip.id)
-        .unwrap()
-        .expect("work clip restored");
+    let restored = restored_node.storage().all_visible_items().unwrap();
+    let imported_work = restored.iter().find(|rec| {
+        rec.plain_text_preview().as_deref() == Some("Q4 production deployment runbook (v2 edited)")
+    }).expect("work clip restored");
+    assert_ne!(imported_work.id, work_clip.id);
+    assert_eq!(restored_node.storage().get_item_space(imported_work.id).unwrap().unwrap().0,
+        unisync_protocol::SpaceId::Work);
     assert!(imported_work.is_pinned);
     assert_eq!(
         imported_work.tags,
@@ -1240,11 +1242,9 @@ async fn e2e_spaces_work_safe_crdt_convergence_undo_and_encrypted_backup_roundtr
         imported_work.plain_text_preview().as_deref(),
         Some("Q4 production deployment runbook (v2 edited)")
     );
-    let imported_personal = restored_node
-        .storage()
-        .get_item(personal_clip.id)
-        .unwrap()
+    let imported_personal = restored.iter().find(|rec| rec.content_hash == personal_clip.content_hash)
         .expect("personal clip restored");
+    assert_ne!(imported_personal.id, personal_clip.id);
     assert_eq!(
         imported_personal.plain_text_preview().as_deref(),
         Some("Personal banking reminder — must NEVER reach WorkOnly laptop")

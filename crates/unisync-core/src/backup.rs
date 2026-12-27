@@ -4,7 +4,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use unisync_protocol::PasteRecord;
+use unisync_protocol::{PasteRecord, SharingScope, SpaceId};
 use zeroize::Zeroizing;
 
 /// Magic header for encrypted UniSync backup files (`.unisync-backup`).
@@ -28,7 +28,42 @@ pub enum BackupError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupBlob {
     pub blake3: [u8; 32],
+    #[serde(with = "compact_bytes")]
     pub bytes: Vec<u8>,
+}
+
+mod compact_bytes {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BackupBytes;
+        impl<'de> Visitor<'de> for BackupBytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("backup attachment bytes")
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(bytes)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+                // Backups from older builds stored one CBOR integer per byte.
+                let mut bytes = Vec::new();
+                while let Some(byte) = sequence.next_element()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+        deserializer.deserialize_byte_buf(BackupBytes)
+    }
 }
 
 /// Plaintext payload sealed inside `.unisync-backup`.
@@ -38,6 +73,8 @@ pub struct BackupArchive {
     pub exported_at_ms: u64,
     pub items: Vec<PasteRecord>,
     pub blobs: Vec<BackupBlob>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: std::collections::BTreeMap<uuid::Uuid, (SpaceId, SharingScope)>,
 }
 
 fn derive_backup_key(
@@ -109,7 +146,7 @@ pub fn import_encrypted_backup(
     let archive: BackupArchive = ciborium::from_reader(plain.as_slice())
         .map_err(|e| BackupError::Serialization(e.to_string()))?;
 
-    if archive.schema_version != 1 {
+    if !matches!(archive.schema_version, 1 | 2) {
         return Err(BackupError::InvalidFormat);
     }
 
@@ -137,6 +174,7 @@ mod tests {
             schema_version: 1,
             exported_at_ms: 1_733_500_000_000,
             items: vec![],
+            routes: Default::default(),
             blobs: vec![BackupBlob {
                 blake3: *blake3::hash(&bytes).as_bytes(),
                 bytes,

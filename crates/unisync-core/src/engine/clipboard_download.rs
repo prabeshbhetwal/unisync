@@ -336,7 +336,10 @@ impl UniSyncEngine {
         Ok(self.clipboard_policy_state(Some(circle))?)
     }
 
-    fn clipboard_policy_changed(&self) {
+    pub(super) fn clipboard_policy_changed(&self) {
+        if let Err(error) = self.storage.requeue_policy_clipboard_downloads() {
+            tracing::warn!(%error, "could not reconsider queued clipboard attachments");
+        }
         self.clipboard_downloads
             .policy_changed
             .send_modify(|value| *value = value.wrapping_add(1));
@@ -682,12 +685,18 @@ impl UniSyncEngine {
                 continue;
             };
             let budget = self.config.read().expect("cfg lock").max_storage_bytes;
-            if !self.can_auto_download_clipboard(&record)
-                || !self.storage.fits_download_budget(bytes, budget)?
-                || record.origin_device_id == self.device_id()
+            if record.origin_device_id == self.device_id()
                 || !self.storage.is_clipboard_item_visible(item)?
             {
                 self.storage.finish_clipboard_download(item, false, 0)?;
+                continue;
+            }
+            if !self.can_auto_download_clipboard(&record) || !self.storage.fits_download_budget(bytes, budget)? {
+                self.storage.defer_clipboard_download_for_policy(item)?;
+                if setting.has_changed().unwrap_or(false) {
+                    self.storage.requeue_policy_clipboard_downloads()?;
+                    return Ok(());
+                }
                 continue;
             }
             if self.peer_links.read().await.is_empty() && !self.bundle_available(blob) {

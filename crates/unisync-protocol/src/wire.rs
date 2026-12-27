@@ -123,6 +123,8 @@ pub enum WireMessage {
     },
     ReplicaPush {
         state: Box<ReplicaState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision_digest: Option<[u8; 32]>,
         live: bool,
         /// Temporary cross-Space copies terminate at the recipient. Outside
         /// ReplicaState so v1 revision digests and ordinary frames stay stable.
@@ -132,6 +134,11 @@ pub enum WireMessage {
     ReplicaAck {
         item_id: Uuid,
         digest: [u8; 32],
+    },
+    ReplicaDeclined {
+        item_id: Uuid,
+        digest: [u8; 32],
+        reason: crate::ReplicaDeclineReason,
     },
     /// Live or catch-up clipboard item push (metadata + inline representations; blobs pulled lazily).
     PushPaste(PasteRecord),

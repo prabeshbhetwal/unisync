@@ -135,6 +135,7 @@ fn delivered_ids(entries: &[MailboxEntry], route: CircleId, key: &[u8; 32]) -> H
                     state,
                     live: false,
                     bridge_source: None,
+                    ..
                 } => Some(state.base.id),
                 // The first mailbox publication also carries the signed Circle head.
                 WireMessage::CircleSyncResponse {
@@ -377,6 +378,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         epoch,
         &receiver_key,
         &WireMessage::ReplicaPush {
+            revision_digest: None,
             bridge_source: None,
             state: Box::new(duplicate),
             live: true,
