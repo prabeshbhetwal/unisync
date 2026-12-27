@@ -244,6 +244,17 @@ pub struct PasteStackStateDto {
 pub struct PasteStackPopResultDto {
     pub popped: Option<PasteStackItemDto>,
     pub state: PasteStackStateDto,
+    pub outcome: PasteStackPasteOutcome,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteStackPasteOutcome {
+    Empty,
+    Pasted,
+    CopiedOnly,
+    Missing,
 }
 
 /// Converts a protocol [`PasteRecord`] into a [`PasteStackEntry`] + [`PasteStackItemMeta`] pair.
@@ -293,6 +304,7 @@ pub struct PasteStackState {
     entries: VecDeque<PasteStackEntry>,
     item_meta: HashMap<Uuid, PasteStackItemMeta>,
     last_popped: Option<LastPopped>,
+    compact_previews: bool,
     auto_pop_experimental: bool,
     last_activity_ms: Option<i64>,
 }
@@ -652,12 +664,83 @@ impl PasteStackState {
                     .filter(|last| last.entry.item_id == entry.item_id)
                     .map(|last| last.meta.clone())
                     .unwrap_or_else(|| PasteStackItemMeta::default_at(now_ms));
-                Some(Self::build_item_dto(entry, &meta))
+                Some(self.build_item_dto(entry, &meta))
             }
             PopOutcome::Empty { .. } => None,
         };
         let state = self.to_state_dto(now_ms);
-        (outcome, PasteStackPopResultDto { popped, state })
+        let status = if popped.is_some() {
+            PasteStackPasteOutcome::Pasted
+        } else {
+            PasteStackPasteOutcome::Empty
+        };
+        (
+            outcome,
+            PasteStackPopResultDto {
+                popped,
+                state,
+                outcome: status,
+                message: None,
+            },
+        )
+    }
+
+    pub fn next_unexpired(&self, now_ms: i64) -> Option<PasteStackEntry> {
+        let is_valid = |entry: &&PasteStackEntry| !entry.is_expired_otp(now_ms);
+        match self.mode {
+            PasteStackMode::Fifo => self.entries.iter().find(is_valid),
+            PasteStackMode::Lifo => self.entries.iter().rev().find(is_valid),
+        }
+        .cloned()
+    }
+
+    /// Commits exactly the entry that was pasted, even if a copy or mode change
+    /// moved the head of this queue while the clipboard operation was in flight.
+    pub fn finish_paste(
+        &mut self,
+        expected: &PasteStackEntry,
+        now_ms: i64,
+    ) -> PasteStackPopResultDto {
+        let popped = self
+            .entries
+            .iter()
+            .position(|entry| entry == expected)
+            .map(|index| {
+                let entry = self
+                    .entries
+                    .remove(index)
+                    .expect("index came from this queue");
+                let meta = self
+                    .item_meta
+                    .remove(&entry.item_id)
+                    .unwrap_or_else(|| PasteStackItemMeta::default_at(now_ms));
+                let dto = self.build_item_dto(&entry, &meta);
+                self.last_popped = Some(LastPopped {
+                    entry,
+                    meta,
+                    popped_at_ms: now_ms,
+                });
+                self.entries.retain(|entry| {
+                    if entry.is_expired_otp(now_ms) {
+                        self.item_meta.remove(&entry.item_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if self.entries.is_empty() {
+                    self.disarm();
+                } else {
+                    self.last_activity_ms = Some(now_ms);
+                }
+                dto
+            });
+        PasteStackPopResultDto {
+            popped,
+            state: self.to_state_dto(now_ms),
+            outcome: PasteStackPasteOutcome::Pasted,
+            message: None,
+        }
     }
 
     /// Restores the most recently popped item to the next-to-pop position and re-arms the stack
@@ -862,10 +945,23 @@ impl PasteStackState {
         }
     }
 
-    fn build_item_dto(entry: &PasteStackEntry, meta: &PasteStackItemMeta) -> PasteStackItemDto {
+    fn build_item_dto(
+        &self,
+        entry: &PasteStackEntry,
+        meta: &PasteStackItemMeta,
+    ) -> PasteStackItemDto {
         PasteStackItemDto {
             item_id: entry.item_id.to_string(),
-            preview_text: entry.preview_label.clone(),
+            preview_text: if self.compact_previews {
+                let mut chars = entry.preview_label.chars();
+                let mut preview: String = chars.by_ref().take(200).collect();
+                if chars.next().is_some() {
+                    preview.push('…');
+                }
+                preview
+            } else {
+                entry.preview_label.clone()
+            },
             primary_type: meta.primary_type.clone(),
             origin_device_name: meta.origin_device_name.clone(),
             is_otp: entry.is_otp,
@@ -875,6 +971,10 @@ impl PasteStackState {
     }
 
     /// Produces a frontend-exact [`PasteStackStateDto`] matching `apps/desktop/src/types.ts`.
+    pub(crate) fn enable_compact_previews(&mut self) {
+        self.compact_previews = true;
+    }
+
     pub fn to_state_dto(&self, now_ms: i64) -> PasteStackStateDto {
         let items = self
             .entries
@@ -885,7 +985,7 @@ impl PasteStackState {
                     .get(&entry.item_id)
                     .cloned()
                     .unwrap_or_else(|| PasteStackItemMeta::default_at(now_ms));
-                Self::build_item_dto(entry, &meta)
+                self.build_item_dto(entry, &meta)
             })
             .collect();
 
@@ -895,7 +995,7 @@ impl PasteStackState {
                 if elapsed <= UNDO_WINDOW_MS && !last.entry.is_expired_otp(now_ms) {
                     (
                         true,
-                        Some(Self::build_item_dto(&last.entry, &last.meta)),
+                        Some(self.build_item_dto(&last.entry, &last.meta)),
                         Some(last.popped_at_ms),
                     )
                 } else {
@@ -949,6 +1049,40 @@ mod tests {
             expires_at_ms: None,
             is_concealed: true,
         }
+    }
+
+    #[test]
+    fn only_commits_the_entry_actually_pasted() {
+        let mut stack = PasteStackState::new();
+        let first = text_entry(1, "First");
+        let second = text_entry(2, "Second");
+        stack.enqueue(first.clone(), 100);
+        assert_eq!(stack.next_unexpired(110), Some(first.clone()));
+        assert_eq!(stack.peek_next(), Some(&first));
+        assert!(stack.to_state_dto(110).last_popped_item.is_none());
+
+        stack.enqueue(second.clone(), 120);
+        stack.set_mode(PasteStackMode::Lifo);
+        let receipt = stack.finish_paste(&first, 130);
+        assert_eq!(receipt.outcome, PasteStackPasteOutcome::Pasted);
+        assert_eq!(receipt.popped.unwrap().item_id, first.item_id.to_string());
+        assert_eq!(stack.peek_next(), Some(&second));
+        assert!(matches!(
+            stack.undo_last_pop(140),
+            UndoOutcome::Restored { .. }
+        ));
+    }
+
+    #[test]
+    fn compact_stack_preview_keeps_the_legacy_contract_until_enabled() {
+        let mut stack = PasteStackState::new();
+        let large = "美".repeat(500);
+        stack.enqueue(text_entry(1, &large), 100);
+        assert_eq!(stack.to_state_dto(120).items[0].preview_text, large);
+        stack.enable_compact_previews();
+        let preview = &stack.to_state_dto(120).items[0].preview_text;
+        assert_eq!(preview.chars().count(), 201);
+        assert!(preview.ends_with('…'));
     }
 
     #[test]

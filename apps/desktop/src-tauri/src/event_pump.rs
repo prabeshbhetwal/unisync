@@ -807,9 +807,15 @@ pub(crate) trait EventPumpSink: Send + Sync {
     fn on_otp_received(&self, record: PasteRecord, origin_device_name: String, allow_auto_copy: bool);
     fn on_otp_expired(&self, item_id: Uuid, is_otp: bool);
     fn on_otp_mutated(&self, item_id: Uuid, clear_and_emit_expired: bool);
+    fn is_tracked_otp(&self, _item_id: Uuid) -> bool {
+        false
+    }
     fn on_remote_paste_received(&self, record: PasteRecord);
     fn on_local_paste_captured(&self, record: PasteRecord);
     fn on_transfer_updated(&self, snap: TransferSnapshot);
+    fn on_live_transfer_updated(&self, snap: TransferSnapshot) {
+        self.on_transfer_updated(snap);
+    }
     fn team_batch(&self) -> &TeamOfferBatch;
     fn pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot>;
     fn replay_team_offers(&self, ids: Vec<Uuid>) -> impl Future<Output = ()> + Send;
@@ -1084,10 +1090,11 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
             Ok(EngineEvent::ItemMutated(ref mutation)) => {
                 if matches!(
                     mutation,
-                    PasteMutation::ConsumeOtp { .. }
-                        | PasteMutation::DismissOtp { .. }
-                        | PasteMutation::Delete { .. }
-                ) {
+                    PasteMutation::ConsumeOtp { .. } | PasteMutation::DismissOtp { .. }
+                ) || (matches!(mutation, PasteMutation::Delete { .. })
+                    && (tracker.seen_active_otp_ids.contains(&mutation.item_id())
+                        || sink.is_tracked_otp(mutation.item_id())))
+                {
                     let mutated_id = mutation.item_id();
                     let clear_and_emit_expired = matches!(
                         mutation,
@@ -1126,7 +1133,7 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
                 let decision =
                     tracker.note_transfer_updated(&snap, Instant::now(), transfer_throttle);
                 if decision.emit_transfer {
-                    sink.on_transfer_updated(snap);
+                    sink.on_live_transfer_updated(snap);
                 }
                 if decision.refresh_tray {
                     sink.on_refresh_tray();

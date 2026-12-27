@@ -59,7 +59,7 @@ pub async fn set_content_hidden(
 }
 
 #[tauri::command]
-pub fn open_quick_overlay(
+pub async fn open_quick_overlay(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mut payload: OverlayOpenPayload,
@@ -72,12 +72,25 @@ pub fn open_quick_overlay(
 }
 
 #[tauri::command]
+pub async fn resize_quick_overlay_stack(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    logical_height: f64,
+    peek_open: bool,
+) -> Result<(), String> {
+    if !logical_height.is_finite() || !(1.0..=1000.0).contains(&logical_height) {
+        return Err("Invalid Copied Stack height.".into());
+    }
+    overlay_windows::resize_quick_overlay_stack(&app, &state.overlays, logical_height, peek_open)
+}
+
+#[tauri::command]
 pub fn hide_quick_overlay(app: AppHandle, state: State<'_, Arc<AppState>>) {
     overlay_windows::hide_quick_overlay(&app, &state.overlays);
 }
 
 #[tauri::command]
-pub fn switch_quick_overlay_mode(
+pub async fn switch_quick_overlay_mode(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mode: OverlayMode,
@@ -92,7 +105,7 @@ pub fn switch_quick_overlay_mode(
 }
 
 #[tauri::command]
-pub fn open_shelf_popover(
+pub async fn open_shelf_popover(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mut mode: ShelfPopoverMode,
@@ -136,7 +149,9 @@ pub fn focus_main_item(
 #[tauri::command]
 pub fn get_hotkey_prefs(state: State<'_, Arc<AppState>>) -> HotkeyPrefs {
     let prefs = read_unpoisoned(&state.prefs);
-    hotkeys::migrate_from_legacy_hotkey(&prefs.hotkey, prefs.hotkeys.clone())
+    let mut hotkeys = hotkeys::migrate_from_legacy_hotkey(&prefs.hotkey, prefs.hotkeys.clone());
+    hotkeys.experimental_auto_pop = false;
+    hotkeys
 }
 
 /// Atomically validates, registers, persists, and commits local hotkey preferences under
@@ -259,6 +274,9 @@ pub async fn set_hotkey_prefs(
     state: State<'_, Arc<AppState>>,
     prefs: HotkeyPrefs,
 ) -> Result<HotkeyPrefs, String> {
+    if prefs.experimental_auto_pop {
+        return Err("Auto-pop is unavailable. Use Paste Next to paste queued items.".into());
+    }
     hotkeys::validate_hotkey_prefs(&prefs)?;
 
     let st = state.inner().clone();
@@ -343,14 +361,25 @@ pub async fn stage_items_for_drag(
                     .stage_file_bundle(&rec, &bundle_dir)
                     .await
                     .map_err(|e| e.to_string())?;
+                let received = rec.origin_device_id != state.engine.device_id();
                 for path in paths {
                     if path.is_file() {
                         stage_items.push(DragStageItem::ExistingFile {
                             source_path: path,
                             display_name: None,
+                            received,
                         });
                     } else if path.exists() {
-                        direct_staged_dirs.push(path.to_string_lossy().to_string());
+                        let staged = path.to_string_lossy().to_string();
+                        if received {
+                            tokio::task::spawn_blocking(move || {
+                                crate::file_actions::mark_received(&path)
+                            })
+                            .await
+                            .map_err(|err| err.to_string())?
+                            .map_err(|err| format!("Could not mark the received folder: {err}"))?;
+                        }
+                        direct_staged_dirs.push(staged);
                     }
                 }
             }

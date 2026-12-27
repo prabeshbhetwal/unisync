@@ -409,7 +409,7 @@ pub struct TeamActivity {
 }
 
 #[tauri::command]
-pub fn team_activity(state: State<'_, Arc<AppState>>) -> TeamActivity {
+pub async fn team_activity(state: State<'_, Arc<AppState>>) -> TeamActivity {
     let (requests, waiting): (Vec<_>, Vec<_>) = state.engine.pending_team_nearby_joins()
         .into_iter().partition(|r| r.incoming);
     TeamActivity {
