@@ -842,6 +842,8 @@ class UniSyncForegroundService : Service() {
     private fun formatNotificationText(status: EngineStatus?, relayActive: Boolean, state: EngineState): String {
         if (state == EngineState.STARTING) return "Starting encrypted sync…"
         if (state == EngineState.FAILED) return "Encrypted sync couldn't start"
+        val online = status?.peers.orEmpty().count { !it.isSelf && it.connected }
+        if (online > 0) return "Connected to $online ${if (online == 1) "device" else "devices"} · encrypted"
         val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
         return when (chip.label) {
             "Local only" -> "Local only · pair a device in Circle to sync"

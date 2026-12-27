@@ -16,8 +16,8 @@ data class CaptureLayers(
 
 enum class CaptureCoverage(val label: String, val explanation: String) {
     KEYBOARD(
-        "Keyboard enabled",
-        "UniSync Clipboard Keyboard is enabled for one-tap history pasting and grabbing from any text field — tap ⌨ anytime to return to your typing keyboard."
+        "Keyboard selected",
+        "UniSync Clipboard Keyboard is selected for one-tap history pasting and grabbing from any text field — tap ⌨ anytime to return to your typing keyboard."
     ),
     SHORTCUTS(
         "Shortcuts ready",
@@ -30,7 +30,8 @@ enum class CaptureCoverage(val label: String, val explanation: String) {
 }
 
 fun CaptureLayers.coverage(): CaptureCoverage = when {
-    imeEnabled -> CaptureCoverage.KEYBOARD
+    // The keyboard only captures while it is the selected one; having it enabled does nothing.
+    imeDefault -> CaptureCoverage.KEYBOARD
     tileAdded -> CaptureCoverage.SHORTCUTS
     else -> CaptureCoverage.BASIC
 }
