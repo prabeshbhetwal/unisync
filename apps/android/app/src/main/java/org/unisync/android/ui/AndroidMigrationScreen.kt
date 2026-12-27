@@ -3,6 +3,7 @@ package org.unisync.android.ui
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -54,6 +55,12 @@ import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncMark
 import org.unisync.android.ui.components.uniSyncFieldColors
+import org.unisync.android.ui.state.BackupNotice
+import org.unisync.android.ui.state.discardStagedBackup
+import org.unisync.android.ui.state.isVaultBackup
+import org.unisync.android.ui.state.mergeVaultBackup
+import org.unisync.android.ui.state.restoredMessage
+import org.unisync.android.ui.state.stageBackup
 import org.unisync.android.ui.theme.UniSyncTheme
 
 internal class AndroidMigrationModel : ViewModel() {
@@ -63,6 +70,20 @@ internal class AndroidMigrationModel : ViewModel() {
         private set
     var completed by mutableStateOf(false)
         private set
+
+    /** True when the chosen file is a clip backup, false for a device archive, null while unknown. */
+    var clipBackup by mutableStateOf<Boolean?>(null)
+        private set
+
+    fun choose(context: Context, archive: Uri) {
+        clearError()
+        clipBackup = null
+        viewModelScope.launch {
+            val kind = withContext(Dispatchers.IO) { runCatching { isVaultBackup(context, archive) } }
+            clipBackup = kind.getOrNull()
+            if (kind.isFailure) error = "The backup file could not be opened"
+        }
+    }
 
     fun clearError() {
         error = null
@@ -91,6 +112,7 @@ internal class AndroidMigrationModel : ViewModel() {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    if (isVaultBackup(context, archive)) return@runCatching restoreClips(context, archive, passphrase)
                     val descriptor = checkNotNull(context.contentResolver.openFileDescriptor(archive, "r")) {
                         "The backup file could not be opened"
                     }
@@ -99,12 +121,37 @@ internal class AndroidMigrationModel : ViewModel() {
                         val response = UniSyncBridge.restoreMigration(it, profile.absolutePath, passphrase)
                         check(response.optBoolean("ok")) { response.optString("error", "Restore failed") }
                     }
+                    null
                 }
             }
             restoring = false
-            result.onSuccess { completed = true }.onFailure {
+            result.onSuccess { count ->
+                if (count != null) {
+                    Toast.makeText(context, "${restoredMessage(count)} Pair your devices again.", Toast.LENGTH_LONG).show()
+                }
+                completed = true
+            }.onFailure {
                 error = it.localizedMessage ?: "Restore failed"
             }
+        }
+    }
+
+    /** A clip backup is merged into an open vault, so this phone is set up first. */
+    private suspend fun restoreClips(context: Context, archive: Uri, passphrase: String): Int {
+        val profile = UniSyncForegroundService.profileDirectory(context)
+        check(profile.mkdirs() || profile.isDirectory) { "The UniSync profile folder could not be created" }
+        check(UniSyncForegroundService.start(context) && UniSyncForegroundService.awaitEngine()) {
+            UniSyncForegroundService.startError ?: "UniSync could not start. Try again."
+        }
+        val source = stageBackup(context, archive)
+        try {
+            return mergeVaultBackup(source, passphrase)
+        } catch (notice: BackupNotice) {
+            throw notice
+        } catch (failure: Exception) {
+            throw IllegalStateException("Couldn’t restore. Check the passphrase and backup file.", failure)
+        } finally {
+            source.file.discardStagedBackup()
         }
     }
 }
@@ -122,7 +169,7 @@ internal fun AndroidMigrationScreen(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             archive = uri
-            model.clearError()
+            model.choose(context.applicationContext, uri)
         }
     }
     LaunchedEffect(model.completed) {
@@ -167,7 +214,11 @@ internal fun AndroidMigrationScreen(
             }
 
             Text(
-                "Restore an encrypted backup to keep your clipboard history and paired devices.",
+                when (model.clipBackup) {
+                    true -> "This backup brings back your clips. Paired devices aren’t in it, so pair them again afterwards."
+                    false -> "This device archive brings back your clipboard history and paired devices."
+                    null -> "Choose a backup made with Export in UniSync, or a device archive. UniSync shows what it brings back."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.text.secondary
             )
