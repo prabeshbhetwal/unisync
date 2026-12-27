@@ -280,6 +280,8 @@ internal object ClipboardCapture {
         return runCatching {
             val manager = clipboardManager(context)
             val description = manager.primaryClipDescription ?: return null to CaptureResult.EMPTY
+            // A skipped password still counts as this phone's newest copy.
+            if (description.extras?.getBoolean(OWN_CLIP_EXTRA) != true) LastLocalCopy.note(description.timestamp)
             if (description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
             if (alreadyCapturedByTimestamp(context, description.timestamp)) {
                 return null to CaptureResult.ALREADY_CAPTURED

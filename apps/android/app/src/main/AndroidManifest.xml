@@ -170,5 +170,8 @@
         <receiver
             android:name=".otp.OtpNotificationActionReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".clipboard.IncomingClipActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>

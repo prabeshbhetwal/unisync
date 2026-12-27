@@ -378,6 +378,29 @@ fun SettingsScreen(
                     }
                 )
                 SettingRow(
+                    title = "Put new copies on this phone's clipboard",
+                    subtitle = when {
+                        !prefs.automaticClipboardSync -> "Paused while Automatic clipboard sync is off on this device."
+                        prefs.pasteIncomingClips -> "Text copied on your other devices is ready to paste here, even when UniSync isn't on screen. The newest copy wins."
+                        else -> "New text is announced quietly, with a Copy button."
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = prefs.pasteIncomingClips,
+                            enabled = prefs.automaticClipboardSync,
+                            role = Role.Switch,
+                            onValueChange = prefs::updatePasteIncomingClips
+                        ),
+                    trailing = {
+                        UniSyncSwitch(
+                            checked = prefs.pasteIncomingClips,
+                            onCheckedChange = null,
+                            enabled = prefs.automaticClipboardSync
+                        )
+                    }
+                )
+                SettingRow(
                     title = "Capture clipboard when UniSync opens",
                     subtitle = if (prefs.automaticClipboardSync) {
                         "Reads your clipboard when UniSync opens or is in focus."

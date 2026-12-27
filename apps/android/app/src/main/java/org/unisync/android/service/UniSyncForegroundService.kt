@@ -2,7 +2,7 @@ package org.unisync.android.service
 
 import android.app.AlarmManager
 import android.app.ForegroundServiceStartNotAllowedException
-import android.app.KeyguardManager
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -52,12 +52,15 @@ import org.json.JSONObject
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.clipboard.IncomingClipNotification
 import org.unisync.android.clipboard.IncomingPasteQueue
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.applyIncomingClipboard
 import org.unisync.android.clipboard.canAutoCaptureInService
 import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.clipboard.isPhoneLocked
 import org.unisync.android.clipboard.receivedFilesDirectory
+import org.unisync.android.clipboard.settleIncomingInBackground
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -162,9 +165,10 @@ class UniSyncForegroundService : Service() {
                 posted.lastOrNull()?.otpInfo?.normalizedCode
             }
         }
+        // Android lets a background app write the clipboard; only reading needs focus.
         if (!autoCopyCode.isNullOrBlank() &&
             UniSyncPrefs.otpAutoCopyIncoming(this) &&
-            canInspectClipboard()
+            !isPhoneLocked(this)
         ) {
             withContext(Dispatchers.Main.immediate) {
                 runCatching {
@@ -240,6 +244,8 @@ class UniSyncForegroundService : Service() {
                     shizuku?.refresh()
                     refreshWifiState()
                     updateMulticastLock()
+                    // A clip that arrived while the phone was locked can be written now.
+                    clipboardAccessChanged()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
@@ -347,7 +353,7 @@ class UniSyncForegroundService : Service() {
                     }
                     if (!otpCode.isNullOrBlank() &&
                         UniSyncPrefs.otpAutoCopyIncoming(this@UniSyncForegroundService) &&
-                        canInspectClipboard()
+                        !isPhoneLocked(this@UniSyncForegroundService)
                     ) {
                         runCatching {
                             this@UniSyncForegroundService.writeTextClip("UniSync Code", otpCode, sensitive = true)
@@ -374,6 +380,7 @@ class UniSyncForegroundService : Service() {
             }.collectLatest { (pending, access) ->
                 if (pending == null) return@collectLatest
                 var hydratedItem = pending.item
+                var textComplete = true
                 incomingPasteQueue.processPending(
                     entry = pending,
                     currentAccessVersion = access,
@@ -388,6 +395,8 @@ class UniSyncForegroundService : Service() {
                                 val previewBytes = pending.item.previewText.encodeToByteArray().size.toLong()
                                 if (pending.item.totalSizeBytes > previewBytes) {
                                     val full = runCatching { UniSyncBridge.itemText(pending.item.id) }.getOrNull()
+                                    // Never paste only the start of a long clip; keep it queued instead.
+                                    textComplete = full != null
                                     if (full != null) {
                                         hydratedItem = pending.item.copy(
                                             previewText = full.text ?: pending.item.previewText,
@@ -399,7 +408,13 @@ class UniSyncForegroundService : Service() {
                             allowed
                         }
                     },
-                    canInspectClipboard = ::canInspectClipboard,
+                    canInspectClipboard = {
+                        textComplete && UniSyncPrefs.pasteIncomingClips(this@UniSyncForegroundService) &&
+                            canInspectClipboard()
+                    },
+                    applyWithoutReading = { entry ->
+                        textComplete && settleIncomingInBackground(entry, hydratedItem, mainHasClipboardFocus.get())
+                    },
                     apply = { _, revision, allowEmpty ->
                         runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty) }
                     }
@@ -687,6 +702,7 @@ class UniSyncForegroundService : Service() {
         scope.cancel()
         OtpNotificationManager.reconcile(this) { emptyList() }
         TeamOfferNotificationManager.cancel(this)
+        IncomingClipNotification.cancel(this)
         markDestroyed()
         powerLocks?.releaseAll()
         powerLocks = null
@@ -772,7 +788,7 @@ class UniSyncForegroundService : Service() {
     }
 
     private fun canInspectClipboard(): Boolean =
-        !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
+        !isPhoneLocked(this) &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mainHasClipboardFocus.get() || isUniSyncKeyboardDefault(this))
 
     private fun foregroundServiceType(): Int = when {

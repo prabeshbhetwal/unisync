@@ -88,6 +88,8 @@ object UniSyncPrefs {
     const val KEY_ONBOARDING_DONE = "onboardingDone"
     const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
+    const val KEY_PASTE_INCOMING_CLIPS = "pasteIncomingClips"
+    const val KEY_STOPPED_BY_USER = "stoppedByUser"
     const val KEY_REMOTE_ARRIVALS = "remoteArrivalBanners"
     const val KEY_LINK_PREVIEWS = "linkTitlePreviews"
     const val KEY_SHIZUKU_CAPTURE = "shizukuCapture"
@@ -140,6 +142,10 @@ object UniSyncPrefs {
 
     fun automaticClipboardSync(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, true)
+
+    /** Whether a new copy from another device replaces this phone's clipboard. */
+    fun pasteIncomingClips(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PASTE_INCOMING_CLIPS, true)
 
     fun shizukuCapture(context: Context): Boolean =
         getBoolean(context, KEY_SHIZUKU_CAPTURE, false)
@@ -332,6 +338,8 @@ class UniSyncPrefsState(private val appContext: Context) {
         private set
     var automaticClipboardSync by mutableStateOf(UniSyncPrefs.automaticClipboardSync(appContext))
         private set
+    var pasteIncomingClips by mutableStateOf(UniSyncPrefs.pasteIncomingClips(appContext))
+        private set
     var shizukuCapture by mutableStateOf(UniSyncPrefs.shizukuCapture(appContext))
         private set
     var autoCaptureOnOpen by mutableStateOf(UniSyncPrefs.autoCaptureOnOpen(appContext))
@@ -387,6 +395,11 @@ class UniSyncPrefsState(private val appContext: Context) {
     fun updateAutomaticClipboardSync(value: Boolean) {
         automaticClipboardSync = value
         UniSyncPrefs.setAutomaticClipboardSync(appContext, value)
+    }
+
+    fun updatePasteIncomingClips(value: Boolean) {
+        pasteIncomingClips = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_PASTE_INCOMING_CLIPS, value)
     }
 
     fun updateShizukuCapture(value: Boolean) {

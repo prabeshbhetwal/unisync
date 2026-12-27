@@ -181,6 +181,7 @@ internal fun Context.writeOwnedClip(clip: ClipData, sensitive: Boolean = false) 
         if (sensitive) putBoolean(SENSITIVE_EXTRA, true)
     }
     RecentClipboardWrites.remember(this, clip)
+    LastLocalCopy.note(System.currentTimeMillis())
     clipboardManager(this).setPrimaryClip(clip)
 }
 
@@ -206,7 +207,6 @@ internal fun Context.copyAttachments(files: List<LocalAttachment>) {
     writeOwnedClip(files.asClipData(this))
 }
 
-private const val REMOTE_CLIP_REVISION = "org.unisync.android.clipboard.REMOTE_CLIP_REVISION"
 
 internal val PasteItem.canPasteAsText: Boolean
     get() = primaryType in setOf("Text", "Url", "Html", "Rtf", "Color") && previewText.isNotEmpty()
@@ -264,15 +264,7 @@ internal fun Context.applyIncomingClipboard(
             }
         }
     }
-    val label = "UniSync (${item.originDeviceName})"
-    val clip = if (item.clipboardHtml == null) ClipData.newPlainText(label, item.previewText)
-    else ClipData.newHtmlText(label, item.previewText, item.clipboardHtml)
-    clip.description.extras = PersistableBundle().apply {
-        putBoolean(OWN_CLIP_EXTRA, true)
-        putLong(REMOTE_CLIP_REVISION, revision)
-    }
-    RecentClipboardWrites.remember(this, clip)
-    manager.setPrimaryClip(clip)
+    writeRemoteClip(item, revision)
 }
 
 internal suspend fun Context.saveAttachment(path: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
