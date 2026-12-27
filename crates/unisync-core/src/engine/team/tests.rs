@@ -496,12 +496,11 @@ async fn one_device_cannot_pile_up_offers_and_none_is_lost() {
     let dir = tempdir().unwrap();
     let (host, guest, tid, _) = team_of_two(dir.path()).await;
     let clip = copy_text(&host, "Agenda").await;
-    for _ in 0..MAX_PENDING_OFFERS_PER_DEVICE {
+    // One after another, because only a few at once are sent without a pause.
+    for sent in 1..=MAX_PENDING_OFFERS_PER_DEVICE {
         host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap();
+        until("the offer arrives", || guest.list_pending_team_offers().len() == sent).await;
     }
-    until("the offers arrive", || {
-        guest.list_pending_team_offers().len() == MAX_PENDING_OFFERS_PER_DEVICE
-    }).await;
     let extra = host.dispatch_team_batch(plan_for(tid, &guest, &[clip.id], &[])).await.unwrap()
         .device_receipts[0].dispatch_id;
     let waiting = || guest.list_pending_team_offers().iter().any(|o| o.dispatch_id == extra);
