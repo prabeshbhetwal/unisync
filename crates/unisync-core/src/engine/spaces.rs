@@ -318,6 +318,17 @@ pub fn compute_device_tab_score(
         + if has_active_otp { 0.05 } else { 0.0 }
 }
 
+impl Storage {
+    /// Whether the saved Spaces settings have Work-Safe on, for clients that open the
+    /// database without an engine. A setting that cannot be read counts as on.
+    pub fn persisted_work_safe(&self) -> Result<bool, crate::storage::StorageError> {
+        Ok(self.read_config(SPACES_STATE_KV_KEY)?.is_some_and(|raw| {
+            serde_json::from_str::<PersistedSpacesConfig>(&raw)
+                .map_or(true, |cfg| cfg.enabled && cfg.work_safe)
+        }))
+    }
+}
+
 /// In-memory runtime state for Spaces configuration and active single-item bridge envelopes.
 pub(super) struct SpacesRuntime {
     pub(super) state: RwLock<SpacesState>,

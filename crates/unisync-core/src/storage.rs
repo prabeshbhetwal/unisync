@@ -2368,6 +2368,15 @@ impl Storage {
         }
     }
 
+    /// The item as the history list would show it: not deleted, not removed from this
+    /// device and not expired, with its Space. For clients that read without an engine.
+    pub fn visible_item(
+        &self,
+        item_id: Uuid,
+    ) -> Result<Option<(PasteRecord, SpaceId)>, StorageError> {
+        self.get_visible_item_with_space(item_id, now_unix_ms())
+    }
+
     /// Loads a visible (non-deleted, non-locally-deleted, unexpired) item together with its
     /// persisted `space_id`. Used when evaluating bridged-clip overlays so locally hidden or
     /// expired items never leak into Space queries.
