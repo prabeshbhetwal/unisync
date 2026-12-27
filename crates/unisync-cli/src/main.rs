@@ -1345,7 +1345,7 @@ async fn run_update_command(
                     let meta = std::fs::metadata(&path)?;
                     (None, meta.len(), None)
                 };
-                items.push(SparkleItem {
+                let mut item = SparkleItem {
                     title: format!("UniSync {version} ({os} {arch})"),
                     version: build.clone(),
                     short_version: version.clone(),
@@ -1365,8 +1365,13 @@ async fn run_update_command(
                         arch: Some(arch.to_string()),
                         ed_signature,
                         sha256,
+                        manifest_signature: None,
                     },
-                });
+                };
+                if let Some(key) = &priv_b64 {
+                    unisync_core::sign_sparkle_item_metadata(key, &mut item)?;
+                }
+                items.push(item);
             }
 
             let xml =
