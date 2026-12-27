@@ -225,6 +225,15 @@ enum TeamCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Save copies of the files of a Team Inbox item into a folder
+    Save {
+        /// Team Inbox item ID from `team inbox`
+        item: String,
+        /// Destination folder. Existing files are never replaced.
+        dest: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1162,6 +1171,25 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
             println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(())
         }
+        TeamCmd::Save { item, dest, json } => {
+            let dest = std::path::absolute(dest).map_err(|e| {
+                eprintln!("Error: {e}");
+                1
+            })?;
+            let data = execute_ipc_or_offline(
+                data_dir,
+                IpcRequest::TeamSaveFiles { team_item_id: item, dest },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                for path in data.as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+                    println!("Saved {path}");
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1625,6 +1653,11 @@ mod tests {
             }
             _ => panic!("expected Team::Inbox"),
         }
+
+        let team_save = Cli::try_parse_from(["unisync", "team", "save", "an-id", "copies"]).unwrap();
+        assert!(matches!(team_save.command, Commands::Team {
+            action: TeamCmd::Save { item, dest, json: false },
+        } if item == "an-id" && dest == Path::new("copies")));
 
         // History with optional --space filter
         let hist = Cli::try_parse_from(["unisync", "history", "--space", "work", "--json"]).unwrap();
