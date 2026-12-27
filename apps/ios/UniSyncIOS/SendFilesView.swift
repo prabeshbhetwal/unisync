@@ -182,17 +182,17 @@ struct SendFilesView: View {
                         }
                     }
 
-                    PhotosPicker(selection: $pickedPhotos, matching: .any(of: [.images, .videos])) {
-                        HStack {
+                    HStack {
+                        // The picker builds its label off the main actor, so the label cannot read view state.
+                        PhotosPicker(selection: $pickedPhotos, matching: .any(of: [.images, .videos])) {
                             Label("Choose Photos or Videos", systemImage: "photo.on.rectangle")
-                            Spacer()
-                            if loadingPhotos { ProgressView().controlSize(.small) }
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
-                        .frame(minHeight: 44)
+                        .disabled(loadingPhotos)
+                        .accessibilityIdentifier("send.choosePhotos")
+                        .accessibilityValue(loadingPhotos ? "Loading" : "")
+                        if loadingPhotos { ProgressView().controlSize(.small) }
                     }
-                    .disabled(loadingPhotos)
-                    .accessibilityIdentifier("send.choosePhotos")
-                    .accessibilityValue(loadingPhotos ? "Loading" : "")
 
                     ForEach(files) { file in
                         HStack(spacing: 10) {
