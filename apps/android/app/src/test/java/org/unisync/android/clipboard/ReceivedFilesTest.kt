@@ -6,6 +6,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -16,6 +17,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.service.TransferNotifications
@@ -107,6 +109,7 @@ class ReceivedFilesTest {
     @Test
     fun aMovedFileIsReadThroughItsContentUriAndNotItsPath() = runBlocking {
         registerProvider(context, DownloadsProvider())
+        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("txt", "text/plain")
         val published = received("published/plan.txt", "the plan")
         val uri = downloadsUri(published)
         val original = received("plan.txt", "the plan")
