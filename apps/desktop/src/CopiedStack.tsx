@@ -7,7 +7,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { api, getClipSpaceOverride } from "./api";
+import { api } from "./api";
 import {
   anchorFromElementRect,
   anchorFromPointer,
@@ -16,7 +16,6 @@ import {
   isContextMenuKeyboardShortcut,
   isEditableContextTarget,
   isMacCtrlContextClick,
-  isMacPlatform,
   resolveContextMenuTarget,
   resolveFocusedClipId,
   type ClipContextActionId,
@@ -24,10 +23,15 @@ import {
   type ContextMenuEntry,
 } from "./clip-context-menu";
 import { ClipContextMenu } from "./ClipContextMenu";
+import { openClipFile } from "./file-actions";
 import { resolveClipSpace } from "./history";
+import { useOtpMasking } from "./otp-mask";
+import { useOverlayMessage } from "./OverlayMessage";
+import { copyQueueAsOneText, joinedMessage, queueOrderLabel } from "./paste-queue";
+import { detectOs, formatShortcut, isComposing, isFocusedControl, isPrimaryModifier } from "./shortcuts";
+import { useModifierHeld } from "./useModifierHeld";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
 import {
-  CheckIcon,
   CloseIcon,
   CodeIcon,
   CopyIcon,
@@ -99,10 +103,13 @@ function inferAppSpace(
   return fallbackScope === "work" ? "work" : "personal";
 }
 
-function effectiveItemSpace(item: PasteItemDto): SpaceId {
-  const override = getClipSpaceOverride(item.id);
-  if (override) return override.space_id;
-  return item.space_id ?? "personal";
+/** How long after opening the newest clip still takes the choice. */
+const OPENING_MS = 700;
+/** Most text a row or Peek reads. Clips can be megabytes long. */
+const PREVIEW_CHARS = 4000;
+
+function firstLine(text: string): string {
+  return text.slice(0, PREVIEW_CHARS).split(/\r?\n/).find(line => line.trim())?.trim().slice(0, 200) ?? "";
 }
 
 function formatBytesCompact(bytes: number): string {
@@ -120,16 +127,16 @@ function formatTimeShort(ms: number, nowMs: number): string {
   return `${Math.floor(sec / 86400)}d`;
 }
 
-function countStrippedUtms(urlStr: string): { host: string; stripped: number } {
+function countTrackers(urlStr: string): { host: string; trackers: number } {
   try {
     const url = new URL(urlStr.trim());
-    let stripped = 0;
+    let trackers = 0;
     for (const key of url.searchParams.keys()) {
-      if (/^(utm_|fbclid|gclid|mc_|ref_src|igshid)/i.test(key)) stripped++;
+      if (/^(utm_|fbclid|gclid|mc_|ref_src|igshid)/i.test(key)) trackers++;
     }
-    return { host: url.hostname.replace(/^www\./, ""), stripped };
+    return { host: url.hostname.replace(/^www\./, ""), trackers };
   } catch {
-    return { host: urlStr.trim().slice(0, 32), stripped: 0 };
+    return { host: urlStr.trim().slice(0, 32), trackers: 0 };
   }
 }
 
@@ -207,13 +214,6 @@ interface CopiedStackContextMenuState {
   restoreFocusEl: HTMLElement | null;
 }
 
-interface CopiedStackToastState {
-  title: string;
-  detail?: string;
-  actionLabel?: string;
-  onAction?: () => void;
-}
-
 export interface CopiedStackProps {
   /** Personal Circle clips ONLY (CD-14: strict zero Team Inbox wall). */
   items: PasteItemDto[];
@@ -229,6 +229,8 @@ export interface CopiedStackProps {
   defaultSpaceScope: SpaceScope;
   workSafe: boolean;
   privacyVeil: boolean;
+  /** Changes each time the window opens, so the choice starts at the newest clip. */
+  sessionNonce?: number;
   targetAppName?: string | null;
   targetAppId?: string | null;
   targetIsElevated?: boolean;
@@ -265,6 +267,7 @@ function VisibleCopiedStack({
   defaultSpaceScope,
   workSafe,
   privacyVeil,
+  sessionNonce = 0,
   targetAppName = null,
   targetAppId = null,
   targetIsElevated = false,
@@ -281,42 +284,25 @@ function VisibleCopiedStack({
   onDismiss,
   onRefresh,
 }: CopiedStackProps) {
-  const [focusIdx, setFocusIdx] = useState(0);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
   const [peekOpen, setPeekOpen] = useState(false);
   const [peekOtherSpace, setPeekOtherSpace] = useState(false);
   const [joinMenuOpen, setJoinMenuOpen] = useState(false);
-  const [copiedOcr, setCopiedOcr] = useState(false);
-  const [toast, setToast] = useState<CopiedStackToastState | null>(null);
   const [clipCtxMenu, setClipCtxMenu] = useState<CopiedStackContextMenuState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const searchInputRef = useRef<HTMLInputElement>(null);
   const stackRef = useRef<HTMLElement>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const ocrTimer = useRef(0);
-  const toastTimer = useRef(0);
   const privacyVeilRef = useRef(privacyVeil);
   privacyVeilRef.current = privacyVeil;
 
-  const isMac = useMemo(() => isMacPlatform(), []);
-  const modSymbol = isMac ? "⌘" : "Ctrl+";
+  const os = detectOs();
+  const isMac = os === "mac";
 
-  const showToast = useCallback(
-    (
-      title: string,
-      opts?: { detail?: string; actionLabel?: string; onAction?: () => void },
-    ) => {
-      const veiled = privacyVeilRef.current;
-      setToast({
-        title,
-        detail: veiled ? undefined : opts?.detail,
-        actionLabel: veiled ? undefined : opts?.actionLabel,
-        onAction: veiled ? undefined : opts?.onAction,
-      });
-      window.clearTimeout(toastTimer.current);
-      toastTimer.current = window.setTimeout(() => setToast(null), 2600);
-    },
-    [],
-  );
+  const keys = (binding: string) => formatShortcut(binding, os);
+  const otpMasking = useOtpMasking();
+  const modifierHeld = useModifierHeld();
+  const { showToast, failed, clearMessage, messageNode } = useOverlayMessage(privacyVeil);
 
   // 1Hz live countdown for active 2FA Slot-1 OTP
   useEffect(() => {
@@ -325,14 +311,6 @@ function VisibleCopiedStack({
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, [activeOtps.length, items]);
-
-  useEffect(
-    () => () => {
-      window.clearTimeout(ocrTimer.current);
-      window.clearTimeout(toastTimer.current);
-    },
-    [],
-  );
 
   // Auto-scope Space from foreground app (CD-18)
   const nativeSpace: SpaceId = useMemo(
@@ -369,7 +347,6 @@ function VisibleCopiedStack({
       const idx = cycleOptions.findIndex((o) => o.id === activeCycleOpt.id);
       const next = cycleOptions[(idx + dir + cycleOptions.length) % cycleOptions.length];
       onActiveDeviceChange(next.id);
-      setFocusIdx(0);
     },
     [cycleOptions, activeCycleOpt.id, onActiveDeviceChange],
   );
@@ -395,7 +372,7 @@ function VisibleCopiedStack({
       (it) =>
         Boolean(it.otp_info) &&
         (!it.expires_at_ms || it.expires_at_ms > nowMs) &&
-        effectiveItemSpace(it) === "personal",
+        resolveClipSpace(it) === "personal",
     ).length;
   }, [spacesEnabled, workSafe, effectiveSpace, personalPool, nowMs]);
 
@@ -403,7 +380,7 @@ function VisibleCopiedStack({
   const visibleRows = useMemo(() => {
     let list = personalPool;
     if (spacesEnabled) {
-      list = list.filter((it) => effectiveItemSpace(it) === effectiveSpace);
+      list = list.filter((it) => resolveClipSpace(it) === effectiveSpace);
     }
     if (activeCycleOpt.id === "__pinned__") {
       list = list.filter((it) => it.is_pinned);
@@ -426,7 +403,16 @@ function VisibleCopiedStack({
     return sorted.slice(0, 8);
   }, [personalPool, spacesEnabled, effectiveSpace, activeCycleOpt.id, query, nowMs]);
 
-  const safeFocusIdx = visibleRows.length > 0 ? Math.min(focusIdx, visibleRows.length - 1) : 0;
+  // The choice belongs to a clip, not a position, so a clip arriving can't move it. A new search,
+  // filter or opening starts at the first row.
+  const openedAtRef = useRef(0);
+  useEffect(() => { openedAtRef.current = Date.now(); }, [sessionNonce]);
+  useEffect(() => { setFocusedId(null); }, [query, activeDeviceId, effectiveSpace, sessionNonce]);
+  useEffect(() => {
+    const opening = Date.now() - openedAtRef.current < OPENING_MS;
+    if (opening || !visibleRows.some((row) => row.id === focusedId)) setFocusedId(visibleRows[0]?.id ?? null);
+  }, [visibleRows, focusedId === null]);
+  const safeFocusIdx = Math.max(0, visibleRows.findIndex((row) => row.id === focusedId));
   const focusedItem = visibleRows[safeFocusIdx] ?? null;
 
   // Execute paste + auto-revert Cross-Space Peek (CD-18)
@@ -445,7 +431,7 @@ function VisibleCopiedStack({
     (item: PasteItemDto) => {
       const exists = pasteStack.items.some((q) => q.item_id === item.id);
       if (exists) {
-        void api.dequeuePasteStack(item.id).then(onPasteStackChange);
+        void api.dequeuePasteStack(item.id).then(onPasteStackChange, failed("Couldn't take it out of the queue"));
       } else {
         void api
           .enqueuePasteStack(item.id, {
@@ -455,38 +441,38 @@ function VisibleCopiedStack({
             is_otp: Boolean(item.otp_info),
             expires_at_ms: item.expires_at_ms ?? null,
           })
-          .then(onPasteStackChange);
+          .then(onPasteStackChange, failed("Couldn't add it to the queue"));
       }
     },
-    [pasteStack.items, onPasteStackChange],
+    [pasteStack.items, onPasteStackChange, failed],
   );
 
   const toggleArmStack = useCallback(() => {
     if (pasteStack.armed || pasteStack.items.length > 0) {
-      void api.clearPasteStack().then(onPasteStackChange);
+      void api.clearPasteStack().then(onPasteStackChange, failed("Couldn't clear the queue"));
     } else {
-      void api.armPasteStack(true).then(onPasteStackChange);
+      void api.armPasteStack(true).then(onPasteStackChange, failed("Couldn't start the queue"));
     }
-  }, [pasteStack.armed, pasteStack.items.length, onPasteStackChange]);
+  }, [pasteStack.armed, pasteStack.items.length, onPasteStackChange, failed]);
 
   const flipQueueMode = useCallback(() => {
     const nextMode = pasteStack.mode === "fifo" ? "lifo" : "fifo";
-    void api.setPasteStackMode(nextMode).then(onPasteStackChange);
-  }, [pasteStack.mode, onPasteStackChange]);
+    void api.setPasteStackMode(nextMode).then(onPasteStackChange, failed("Couldn't reverse the queue"));
+  }, [pasteStack.mode, onPasteStackChange, failed]);
 
   const popNext = useCallback(() => {
-    void api.pasteStackNext(false).then(({ state }) => onPasteStackChange(state));
-  }, [onPasteStackChange]);
+    void api.pasteStackNext(false).then(({ state }) => onPasteStackChange(state), failed("Couldn't paste the next clip"));
+  }, [onPasteStackChange, failed]);
 
-  const pasteAllJoined = useCallback(
-    (sep: string) => {
-      const ordered =
-        pasteStack.mode === "fifo" ? pasteStack.items : [...pasteStack.items].reverse();
-      const joined = ordered.map((q) => q.preview_text).join(sep);
-      void api.copyValue(joined, null).then(() => api.clearPasteStack().then(onPasteStackChange));
+  const copyJoined = useCallback(
+    (separator: string) => {
       setJoinMenuOpen(false);
+      void copyQueueAsOneText(pasteStack, separator).then((result) => {
+        onPasteStackChange(result.state);
+        showToast(joinedMessage(result));
+      }, failed("Couldn't join the queued clips"));
     },
-    [pasteStack.items, pasteStack.mode, onPasteStackChange],
+    [pasteStack, onPasteStackChange, showToast, failed],
   );
 
   const handleRequestDelete = useCallback(
@@ -522,7 +508,7 @@ function VisibleCopiedStack({
       capabilities: {
         nativeClipboard: effectiveCanAutoPaste,
         canAutoPaste: effectiveCanAutoPaste,
-        canToggleOtpMask: false,
+        canToggleOtpMask: true,
         canImageViewer: false,
         canOcr: false,
         canKeepOffline: true,
@@ -575,8 +561,7 @@ function VisibleCopiedStack({
       setClipCtxMenu(null);
       setJoinMenuOpen(false);
       setPeekOpen(false);
-      setToast(null);
-      window.clearTimeout(toastTimer.current);
+      clearMessage();
     }
   }, [privacyVeil]);
 
@@ -589,7 +574,7 @@ function VisibleCopiedStack({
   const escalateClipToMain = useCallback(
     (item?: PasteItemDto | null) => {
       if (item && workSafe && resolveClipSpace(item) !== "work") {
-        showToast("Work Safe is ON · Personal Space locked");
+        showToast("Work Safe is on, so Personal clips are hidden");
         return;
       }
       onEscalateMain(item?.id);
@@ -598,7 +583,7 @@ function VisibleCopiedStack({
   );
 
   const openRowContextMenu = useCallback(
-    (e: ReactMouseEvent<HTMLDivElement>, item: PasteItemDto, rowIdx: number) => {
+    (e: ReactMouseEvent<HTMLDivElement>, item: PasteItemDto) => {
       e.preventDefault();
       e.stopPropagation();
       if (privacyVeil) return;
@@ -612,7 +597,7 @@ function VisibleCopiedStack({
       if (!resolved) return;
 
       setJoinMenuOpen(false);
-      setFocusIdx(rowIdx);
+      setFocusedId(item.id);
       const rowEl = rowRefs.current.get(resolved.anchorItemId) ?? e.currentTarget;
       setClipCtxMenu({
         itemId: resolved.primaryItem.id,
@@ -628,7 +613,7 @@ function VisibleCopiedStack({
   const handleClipContextAction = useCallback(
     (entry: ContextMenuEntry<ClipContextActionId>) => {
       if (!resolvedClipMenu) return;
-      const { item, itemIndex, restoreFocusEl } = resolvedClipMenu;
+      const { item, restoreFocusEl } = resolvedClipMenu;
 
       switch (entry.id) {
         case "paste-otp":
@@ -638,32 +623,33 @@ function VisibleCopiedStack({
           triggerPaste(item, { plainTextOnly: false, autoPaste: false });
           break;
         case "toggle-otp-mask":
+          otpMasking.toggle(item.id);
           break;
         case "burn-otp":
           void api.consumeOtp(item.id, true).then(
             () => {
-              showToast("Verification code burned");
+              showToast("Code deleted on all devices");
               onRefresh?.();
             },
-            () => showToast("Couldn't burn verification code"),
+            failed("Couldn't delete the code"),
           );
           break;
         case "dismiss-otp":
           void api.dismissOtp(item.id, false).then(
             () => {
-              showToast("Dismissed verification code");
+              showToast("Marked as not a code");
               onRefresh?.();
             },
-            () => showToast("Couldn't dismiss verification code"),
+            failed("Couldn't dismiss the code"),
           );
           break;
         case "dismiss-otp-suppress":
           void api.dismissOtp(item.id, true).then(
             () => {
-              showToast("Dismissed and muted sender");
+              showToast("Codes from this sender are off");
               onRefresh?.();
             },
-            () => showToast("Couldn't dismiss verification code"),
+            failed("Couldn't dismiss the code"),
           );
           break;
         case "copy":
@@ -681,25 +667,25 @@ function VisibleCopiedStack({
         case "open-link":
           void api.openLink(item.id).then(
             () => onDismiss(),
-            () => showToast("Couldn't open link"),
+            failed("Couldn't open link"),
           );
           break;
         case "copy-clean-url":
           void api.copyValue(entry.meta?.copyValue ?? item.preview_text, null).then(
             () => showToast("Copied clean link"),
-            () => showToast("Couldn't copy link"),
+            failed("Couldn't copy link"),
           );
           break;
         case "copy-markdown-link":
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied Markdown link"),
-              () => showToast("Couldn't copy link"),
+              failed("Couldn't copy link"),
             );
           }
           break;
         case "view-image":
-          setFocusIdx(itemIndex);
+          setFocusedId(item.id);
           setPeekOpen(true);
           break;
         case "run-ocr":
@@ -708,30 +694,30 @@ function VisibleCopiedStack({
               showToast("Extracted text from image");
               onRefresh?.();
             },
-            () => showToast("Couldn't extract text"),
+            failed("Couldn't extract text"),
           );
           break;
         case "copy-ocr":
           if (item.ocr_text) {
             void api.copyValue(item.ocr_text, null).then(
               () => showToast("Copied extracted text"),
-              () => showToast("Couldn't copy extracted text"),
+              failed("Couldn't copy extracted text"),
             );
           }
           break;
         case "keep-offline":
           void api.keepClipboardItemOffline(item.id).then(
             () => {
-              showToast("Kept offline");
+              showToast("Saved on this computer");
               onRefresh?.();
             },
-            () => showToast("Couldn't keep offline"),
+            failed("Couldn't save it on this computer"),
           );
           break;
         case "open-file":
-          void api.fileItemAction(item.id, "open").then(
+          void openClipFile(item).then(
             () => onDismiss(),
-            () => showToast("Couldn't open file"),
+            failed("Couldn't open file"),
           );
           break;
         case "download-file":
@@ -743,25 +729,25 @@ function VisibleCopiedStack({
                 !veiled && savedPath
                   ? {
                       detail: savedPath,
-                      actionLabel: isMac ? "Reveal" : "Show",
+                      actionLabel: "Show",
                       onAction: () => {
                         void api
                           .revealPath(savedPath)
-                          .catch(() => showToast("Couldn't reveal file"));
+                          .catch(failed("Couldn't show the file"));
                       },
                     }
                   : undefined,
               );
               onRefresh?.();
             },
-            () => showToast("Couldn't download file"),
+            failed("Couldn't download file"),
           );
           break;
         case "copy-color-hex":
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied HEX"),
-              () => showToast("Couldn't copy color"),
+              failed("Couldn't copy color"),
             );
           }
           break;
@@ -769,7 +755,7 @@ function VisibleCopiedStack({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied RGB"),
-              () => showToast("Couldn't copy color"),
+              failed("Couldn't copy color"),
             );
           }
           break;
@@ -777,7 +763,7 @@ function VisibleCopiedStack({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied OKLCH"),
-              () => showToast("Couldn't copy color"),
+              failed("Couldn't copy color"),
             );
           }
           break;
@@ -785,7 +771,7 @@ function VisibleCopiedStack({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied formatted JSON"),
-              () => showToast("Couldn't copy JSON"),
+              failed("Couldn't copy JSON"),
             );
           }
           break;
@@ -793,7 +779,7 @@ function VisibleCopiedStack({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied minified JSON"),
-              () => showToast("Couldn't copy JSON"),
+              failed("Couldn't copy JSON"),
             );
           }
           break;
@@ -803,15 +789,15 @@ function VisibleCopiedStack({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied JWT claims"),
-              () => showToast("Couldn't copy JWT claims"),
+              failed("Couldn't copy JWT claims"),
             );
           }
           break;
         case "copy-code-fence":
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
-              () => showToast("Copied Markdown fence"),
-              () => showToast("Couldn't copy code"),
+              () => showToast("Copied as a Markdown code block"),
+              failed("Couldn't copy code"),
             );
           }
           break;
@@ -819,7 +805,7 @@ function VisibleCopiedStack({
           if (entry.meta?.actionUrl) {
             void api.openActionUrl(entry.meta.actionUrl).then(
               () => onDismiss(),
-              () => showToast("Couldn't open action"),
+              failed("Couldn't open action"),
             );
           }
           break;
@@ -830,31 +816,27 @@ function VisibleCopiedStack({
           break;
         case "toggle-pin":
           onPinItem(item.id, !item.is_pinned);
-          showToast(item.is_pinned ? "Unpinned clip" : "Pinned clip");
           break;
-        case "toggle-paste-stack": {
-          const alreadyInStack = pasteStack.items.some((q) => q.item_id === item.id);
+        case "toggle-paste-stack":
           toggleEnqueue(item);
-          showToast(alreadyInStack ? "Removed from Paste Stack" : "Added to Paste Stack");
           break;
-        }
         case "move-space-work":
           void api.setClipSpace(item.id, "work").then(
             () => {
-              showToast("Moved to Work Space");
+              showToast("Moved to Work");
               onRefresh?.();
             },
-            () => showToast("Couldn't move clip"),
+            failed("Couldn't move clip"),
           );
           break;
         case "move-space-personal":
           if (!workSafe) {
             void api.setClipSpace(item.id, "personal").then(
               () => {
-                showToast("Moved to Personal Space");
+                showToast("Moved to Personal");
                 onRefresh?.();
               },
-              () => showToast("Couldn't move clip"),
+              failed("Couldn't move clip"),
             );
           }
           break;
@@ -865,16 +847,16 @@ function VisibleCopiedStack({
             void api.bridgeClipOnce(item.id, targetSpace, 900).then(
               () => {
                 showToast(
-                  targetSpace === "work" ? "Bridged to Work (15m)" : "Bridged to Personal (15m)",
+                  targetSpace === "work" ? "Shared with Work for 15 minutes" : "Shared with Personal for 15 minutes",
                 );
                 onRefresh?.();
               },
-              () => showToast("Couldn't bridge clip"),
+              failed("Couldn't share the clip"),
             );
           }
           break;
         case "quick-look":
-          setFocusIdx(itemIndex);
+          setFocusedId(item.id);
           setPeekOpen(true);
           break;
         case "open-in-main":
@@ -883,7 +865,7 @@ function VisibleCopiedStack({
         case "team-dispatch":
           void api.openTeamDispatchWithItems([item.id]).then(
             () => onDismiss(),
-            () => showToast("Couldn't open Team Dispatch"),
+            failed("Couldn't open the team sender"),
           );
           break;
         case "remove":
@@ -909,13 +891,12 @@ function VisibleCopiedStack({
       resolvedClipMenu,
       triggerPaste,
       showToast,
+      failed,
       onRefresh,
       onDismiss,
       onPinItem,
-      pasteStack.items,
       toggleEnqueue,
       workSafe,
-      isMac,
       escalateClipToMain,
       handleRequestDelete,
     ],
@@ -929,7 +910,11 @@ function VisibleCopiedStack({
         return;
       }
 
-      const mod = e.metaKey || e.ctrlKey;
+      // Enter and the arrows belong to the input method while it is choosing characters.
+      if (isComposing(e)) return;
+
+      const mod = isPrimaryModifier(e, os);
+      const onControl = isFocusedControl(e.target) && !(e.target instanceof HTMLInputElement);
       const lower = e.key.toLowerCase();
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
@@ -988,17 +973,16 @@ function VisibleCopiedStack({
       }
 
       // CD-18: ⌘` / Ctrl+` Cross-Space Peek
-      if (mod && (e.key === "`" || e.code === "Backquote")) {
+      if ((mod || e.ctrlKey) && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         if (spacesEnabled && !workSafe) {
           setPeekOtherSpace((v) => !v);
-          setFocusIdx(0);
         }
         return;
       }
 
       // <4ms Surface Swap to Quick Shelf: ⌘⇧V (mac) / Ctrl+Shift+V (Win) / Super+Shift+V (Lin)
-      if ((mod || e.metaKey) && e.shiftKey && lower === "v" && !e.altKey) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && lower === "v" && !e.altKey) {
         // Note: on macOS Ctrl+Shift+V is Paste Next when queue is active; Cmd+Shift+V swaps to Shelf
         if (isMac && e.ctrlKey && !e.metaKey && pasteStack.items.length > 0) {
           e.preventDefault();
@@ -1049,7 +1033,7 @@ function VisibleCopiedStack({
         onPinItem(focusedItem.id, !focusedItem.is_pinned);
         return;
       }
-      if (mod && e.key === "Backspace" && focusedItem) {
+      if (mod && !inInput && e.key === "Backspace" && focusedItem) {
         e.preventDefault();
         handleRequestDelete([focusedItem], {
           restoreFocusEl: rowRefs.current.get(focusedItem.id) ?? null,
@@ -1078,6 +1062,7 @@ function VisibleCopiedStack({
       if (
         bareDigitsFastPaste &&
         !mod &&
+        !e.ctrlKey &&
         !e.altKey &&
         !e.shiftKey &&
         !query &&
@@ -1093,9 +1078,9 @@ function VisibleCopiedStack({
 
       // Arrow navigation & Enter paste (transfers DOM focus between search input and .stack-row)
       const focusRowByIndex = (nextIdx: number) => {
-        setFocusIdx(nextIdx);
         const nextRowItem = visibleRows[nextIdx];
         if (!nextRowItem) return;
+        setFocusedId(nextRowItem.id);
         const rowEl = rowRefs.current.get(nextRowItem.id);
         if (rowEl && typeof rowEl.focus === "function") {
           try {
@@ -1125,7 +1110,7 @@ function VisibleCopiedStack({
         }
         return;
       }
-      if (e.key === "Enter" && focusedItem) {
+      if (e.key === "Enter" && !onControl && focusedItem) {
         e.preventDefault();
         triggerPaste(focusedItem, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey });
         return;
@@ -1135,13 +1120,12 @@ function VisibleCopiedStack({
       if (!inInput && !mod && !e.altKey && !e.ctrlKey && e.key === "Backspace" && query.length > 0) {
         e.preventDefault();
         onQueryChange(query.slice(0, -1));
-        setFocusIdx(0);
         searchInputRef.current?.focus();
         return;
       }
 
-      // Tab / Shift+Tab device cycle
-      if (e.key === "Tab") {
+      // Tab changes the device from the search box. From a row or a button it moves to the next control.
+      if (e.key === "Tab" && (inInput || document.activeElement === document.body)) {
         e.preventDefault();
         cycleDevice(e.shiftKey ? -1 : 1);
         return;
@@ -1167,17 +1151,16 @@ function VisibleCopiedStack({
       }
 
       // Space toggles Mini-Peek ONLY when search is empty
-      if (e.key === " " && !query && !mod && !e.altKey) {
+      if (e.key === " " && !query && !mod && !e.altKey && !e.ctrlKey && !onControl) {
         e.preventDefault();
         setPeekOpen((v) => !v);
         return;
       }
 
       // CD-03 Strict Type-Anywhere Law: ALL bare letters/digits/symbols focus & filter Search!
-      if (!inInput && !mod && !e.altKey && e.key.length === 1 && !e.ctrlKey) {
+      if (!inInput && !(onControl && e.key === " ") && !mod && !e.altKey && e.key.length === 1 && !e.ctrlKey) {
         e.preventDefault();
         onQueryChange(query + e.key);
-        setFocusIdx(0);
         searchInputRef.current?.focus();
       }
     };
@@ -1188,6 +1171,7 @@ function VisibleCopiedStack({
     spacesEnabled,
     workSafe,
     isMac,
+    os,
     pasteStack.armed,
     pasteStack.items.length,
     focusedItem,
@@ -1297,14 +1281,14 @@ function VisibleCopiedStack({
         title: (
           <span>
             <span className="mono" style={{ letterSpacing: "0.06em" }}>
-              {formatOtpDisplay(item.otp_info.code, false)}
+              {formatOtpDisplay(item.otp_info.code, otpMasking.isMasked(item.id))}
             </span>{" "}
             <span style={{ color: "var(--ink-2)", fontWeight: 500 }}>
-              {item.otp_info.service_name || "2FA Code"}
+              {item.otp_info.service_name || "Verification code"}
             </span>
           </span>
         ),
-        sub: `${item.origin_device_name} · ${cd.label} · Burns`,
+        sub: `${item.origin_device_name} · ${cd.label}`,
         subColor: "var(--sig-amber)",
         otpProgress: cd.progress,
       };
@@ -1313,8 +1297,8 @@ function VisibleCopiedStack({
       const dims = item.image_width && item.image_height ? `${item.image_width}×${item.image_height}` : "Image";
       const sizeStr = item.total_size_bytes > 0 ? formatBytesCompact(item.total_size_bytes) : "";
       return {
-        title: item.file_name || "Screenshot",
-        sub: [dims, sizeStr, item.ocr_text ? "OCR" : null, item.origin_device_name].filter(Boolean).join(" · "),
+        title: item.file_name || "Image",
+        sub: [dims, sizeStr, item.ocr_text ? "has text" : null, item.origin_device_name].filter(Boolean).join(" · "),
         subColor: item.ocr_text ? "var(--sig-iris)" : "var(--ink-3)",
         otpProgress: null,
       };
@@ -1328,71 +1312,60 @@ function VisibleCopiedStack({
       };
     }
     if (item.primary_type === "Url") {
-      const { host, stripped } = countStrippedUtms(item.preview_text);
+      const { host, trackers } = countTrackers(item.preview_text.slice(0, PREVIEW_CHARS));
       return {
         title: item.url_title || host,
-        sub: `${host}${stripped > 0 ? ` · -${stripped} UTM` : ""} · ${item.origin_device_name}`,
-        subColor: stripped > 0 ? "var(--sig-em)" : "var(--ink-3)",
+        sub: `${host}${trackers > 0 ? ` · Contains ${trackers} ${trackers === 1 ? "tracker" : "trackers"}` : ""} · ${item.origin_device_name}`,
+        subColor: "var(--ink-3)",
         otpProgress: null,
       };
     }
     if (item.primary_type === "File") {
       return {
         title: item.file_name || item.preview_text || "File",
-        sub: `${formatBytesCompact(item.total_size_bytes)} · ${item.blob_cached_locally ? "Local" : "On-demand"} · ${item.origin_device_name}`,
+        sub: `${formatBytesCompact(item.total_size_bytes)} · ${item.blob_cached_locally ? "Saved here" : "Not downloaded"} · ${item.origin_device_name}`,
         subColor: item.blob_cached_locally ? "var(--ink-3)" : "var(--sig-amber)",
         otpProgress: null,
       };
     }
     if (item.is_code_snippet) {
-      const firstLine = item.preview_text.split("\n")[0]?.trim() || item.preview_text;
-      const lineCount = item.preview_text.split("\n").length;
+      const whole = item.preview_text.length <= PREVIEW_CHARS;
+      const lineCount = whole ? item.preview_text.split("\n").length : 0;
       return {
-        title: <span className="mono">{firstLine}</span>,
-        sub: `${item.code_language || "Code"} · ${lineCount}L · ${item.origin_device_name}`,
+        title: <span className="mono">{firstLine(item.preview_text)}</span>,
+        sub: [item.code_language || "Code", whole && `${lineCount} ${lineCount === 1 ? "line" : "lines"}`, item.origin_device_name].filter(Boolean).join(" · "),
         subColor: "var(--ink-3)",
         otpProgress: null,
       };
     }
-    const singleLine = item.preview_text.replace(/\r?\n/g, " ↵ ").trim();
     return {
-      title: singleLine || "Empty clip",
-      sub: `${item.primary_type === "Html" || item.primary_type === "Rtf" ? "Rich · ⇧↵ Plain" : `${item.preview_text.length} chars`} · ${item.origin_device_name} · ${formatTimeShort(item.updated_ms, nowMs)}`,
+      title: firstLine(item.preview_text) || "Empty clip",
+      sub: `${item.primary_type === "Html" || item.primary_type === "Rtf" ? "Formatted text" : `${item.preview_text.length.toLocaleString()} ${item.preview_text.length === 1 ? "character" : "characters"}`} · ${item.origin_device_name} · ${formatTimeShort(item.updated_ms, nowMs)}`,
       subColor: "var(--ink-3)",
       otpProgress: null,
     };
   }
 
   // Truthful paste verb (CD-12 / §5.3)
-  const targetLabel = targetAppName || "App";
-  const footerPasteHint = targetIsElevated
-    ? "↵ Copy (Admin)"
-    : canAutoPaste
-      ? `↵ Paste → ${targetLabel}`
-      : "↵ Copy";
+  const footerPasteHint = !canAutoPaste || targetIsElevated
+    ? "↵ Copy"
+    : `↵ Paste${targetAppName ? ` into ${targetAppName}` : ""}`;
 
   const showQueueBar = pasteStack.armed || pasteStack.items.length > 0;
-  const nextQueueItem =
-    pasteStack.items.length > 0
-      ? pasteStack.mode === "fifo"
-        ? pasteStack.items[0]
-        : pasteStack.items[pasteStack.items.length - 1]
-      : null;
-
   const peekNode = peekOpen && focusedItem && !privacyVeil && (
     <aside
       className="mini-peek"
       style={{ position: "relative", width: 260, maxHeight: 340, flexShrink: 0 }}
-      aria-label="Mini-Peek sidecar"
+      aria-label="Preview"
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
         <span className="caps trunc" style={{ color: "var(--ink-2)" }}>
-          Mini-Peek · {focusedItem.otp_info ? "2FA" : focusedItem.primary_type}
+          Preview
         </span>
         <button
           type="button"
           className="btn xs icon-only"
-          aria-label="Close Mini-Peek"
+          aria-label="Close preview"
           onClick={() => setPeekOpen(false)}
         >
           <CloseIcon size={11} />
@@ -1403,15 +1376,18 @@ function VisibleCopiedStack({
         {focusedItem.otp_info ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, padding: "8px 0" }}>
             <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
-              {focusedItem.otp_info.service_name || "Verification Code"}
+              {focusedItem.otp_info.service_name || "Verification code"}
             </span>
             <div style={{ display: "flex", gap: 6 }}>
               {Array.from(focusedItem.otp_info.code.replace(/[\s-]/g, "")).map((ch, idx) => (
                 <span key={idx} className="mini-flap">
-                  {ch}
+                  {otpMasking.isMasked(focusedItem.id) ? "•" : ch}
                 </span>
               ))}
             </div>
+            <button type="button" className="btn xs" onClick={() => otpMasking.toggle(focusedItem.id)}>
+              {otpMasking.isMasked(focusedItem.id) ? "Show code" : "Hide code"}
+            </button>
             <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               {computeOtpCountdown(focusedItem.expires_at_ms, nowMs, focusedItem.created_ms).label}
             </span>
@@ -1430,7 +1406,7 @@ function VisibleCopiedStack({
               {focusedItem.thumbnail_data_url ? (
                 <img
                   src={focusedItem.thumbnail_data_url}
-                  alt={focusedItem.file_name || "Screenshot"}
+                  alt={focusedItem.file_name || "Image"}
                   style={{ width: "100%", maxHeight: 180, objectFit: "contain", display: "block" }}
                 />
               ) : (
@@ -1490,7 +1466,7 @@ function VisibleCopiedStack({
               overflowY: "auto",
             }}
           >
-            {focusedItem.preview_text.split("\n").slice(0, 14).join("\n")}
+            {focusedItem.preview_text.slice(0, PREVIEW_CHARS)}
           </pre>
         )}
       </div>
@@ -1501,14 +1477,12 @@ function VisibleCopiedStack({
             type="button"
             className="btn xs"
             onClick={() => {
-              void api.copyValue(focusedItem.ocr_text || "", null);
-              setCopiedOcr(true);
-              window.clearTimeout(ocrTimer.current);
-              ocrTimer.current = window.setTimeout(() => setCopiedOcr(false), 1300);
+              void api.copyValue(focusedItem.ocr_text || "", null)
+                .then(() => showToast("Copied text from the image"), failed("Couldn't copy the text"));
             }}
           >
-            {copiedOcr ? <CheckIcon size={10} /> : <CopyIcon size={10} />}
-            <span>{copiedOcr ? "Copied" : "Copy OCR"}</span>
+            <CopyIcon size={10} />
+            <span>Copy text</span>
           </button>
         ) : (
           <button
@@ -1517,7 +1491,7 @@ function VisibleCopiedStack({
             onClick={() => escalateClipToMain(focusedItem)}
           >
             <MaximizeIcon size={10} />
-            <span>Main {modSymbol}O</span>
+            <span>Open in UniSync</span>
           </button>
         )}
         <button
@@ -1525,7 +1499,7 @@ function VisibleCopiedStack({
           className="btn xs pri"
           onClick={() => triggerPaste(focusedItem, { plainTextOnly: false, autoPaste: true })}
         >
-          <span>Insert ↵</span>
+          <span>{effectiveCanAutoPaste ? "Paste" : "Copy"} ↵</span>
         </button>
       </div>
     </aside>
@@ -1549,7 +1523,7 @@ function VisibleCopiedStack({
           width: 332,
         }}
         role="dialog"
-        aria-label="Quick Copied Stack"
+        aria-label="Copied Stack"
         onContextMenu={(e) => {
           if (isEditableContextTarget(e.target)) return;
           e.preventDefault();
@@ -1564,10 +1538,9 @@ function VisibleCopiedStack({
             value={query}
             onChange={(e) => {
               onQueryChange(e.target.value);
-              setFocusIdx(0);
             }}
-            placeholder={`Paste → ${targetLabel}…`}
-            aria-label="Filter Personal Copied Stack"
+            placeholder="Search clips…"
+            aria-label="Search clips"
             autoFocus
           />
 
@@ -1577,13 +1550,12 @@ function VisibleCopiedStack({
               className={`btn xs ${effectiveSpace === "work" ? "work" : "em"}`}
               title={
                 workSafe
-                  ? "Work Safe is ON · Personal Space locked"
-                  : `Cross-space 1-key Peek (${modSymbol}\`) — auto-reverts after paste`
+                  ? "Work Safe is on, so Personal clips are hidden"
+                  : `Show ${effectiveSpace === "work" ? "Personal" : "Work"} clips until the next paste (${keys("Ctrl+`")})`
               }
               onClick={() => {
                 if (!workSafe) {
                   setPeekOtherSpace((v) => !v);
-                  setFocusIdx(0);
                 }
               }}
             >
@@ -1592,14 +1564,14 @@ function VisibleCopiedStack({
               ) : (
                 <SpaceGlyph space={effectiveSpace} size={8} />
               )}
-              <span>{peekOtherSpace ? "Peek" : effectiveSpace === "work" ? "Work" : "Pers"}</span>
+              <span>{effectiveSpace === "work" ? "Work" : "Personal"}</span>
             </button>
           )}
 
           <button
             type="button"
             className="stack-dev-pill"
-            title="Cycle Personal devices (Tab / Shift+Tab)"
+            title="Show clips from the next device (Tab in search)"
             onClick={() => cycleDevice(1)}
           >
             <span className="trunc">{activeCycleOpt.label}</span>
@@ -1611,8 +1583,9 @@ function VisibleCopiedStack({
           <button
             type="button"
             className={`btn xs icon-only${showQueueBar ? " accent" : ""}`}
-            title={`Arm / Disarm Paste Stack (${modSymbol}⇧E)`}
-            aria-label="Toggle Paste Stack queue"
+            title={`${showQueueBar ? "Clear the paste queue" : "Start a paste queue"} (${keys("CmdOrCtrl+Shift+E")})`}
+            aria-label={showQueueBar ? "Clear the paste queue" : "Start a paste queue"}
+            aria-pressed={showQueueBar}
             onClick={toggleArmStack}
           >
             <LayersIcon active={showQueueBar} size={12} />
@@ -1625,18 +1598,15 @@ function VisibleCopiedStack({
             <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, color: "var(--sig-amber)" }}>
               <LockIcon size={11} color="var(--sig-amber)" />
               <span className="trunc" style={{ fontWeight: 600 }}>
-                {hiddenPersonalOtpCount} Personal 2FA ready
+                {hiddenPersonalOtpCount} Personal {hiddenPersonalOtpCount === 1 ? "code" : "codes"} waiting
               </span>
             </div>
             <button
               type="button"
               className="btn xs em"
-              onClick={() => {
-                setPeekOtherSpace(true);
-                setFocusIdx(0);
-              }}
+              onClick={() => setPeekOtherSpace(true)}
             >
-              <span>Peek {modSymbol}`</span>
+              <span>Show</span>
             </button>
           </div>
         ) : peekOtherSpace && spacesEnabled ? (
@@ -1645,7 +1615,7 @@ function VisibleCopiedStack({
             style={{ borderColor: "var(--sig-em-bdr)", background: "var(--sig-em-sub)" }}
           >
             <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
-              Peeking {effectiveSpace === "personal" ? "Personal" : "Work"} · Auto-reverts
+              Showing {effectiveSpace === "personal" ? "Personal" : "Work"} until the next paste
             </span>
             <button type="button" className="btn xs" onClick={() => setPeekOtherSpace(false)}>
               Back
@@ -1660,14 +1630,13 @@ function VisibleCopiedStack({
               <button
                 type="button"
                 className="btn xs accent mono"
-                title={`Flip FIFO / LIFO (${modSymbol}S)`}
+                title={`Reverse the paste order (${keys("CmdOrCtrl+S")})`}
                 onClick={flipQueueMode}
               >
-                {pasteStack.mode.toUpperCase()} ⇄
+                Reverse
               </button>
               <span className="mono trunc" style={{ color: "var(--ink-1)", fontWeight: 600 }}>
-                {pasteStack.items.length} queued
-                {nextQueueItem ? ` · Next` : ""}
+                {pasteStack.items.length} queued{pasteStack.items.length > 1 ? ` · ${queueOrderLabel(pasteStack)}` : ""}
               </span>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, position: "relative" }}>
@@ -1677,15 +1646,16 @@ function VisibleCopiedStack({
                 disabled={pasteStack.items.length === 0}
                 onClick={popNext}
               >
-                Paste Next
+                Paste next
               </button>
               {pasteStack.can_undo_last_pop && (
                 <button
                   type="button"
                   className="btn xs icon-only"
                   style={{ width: 20 }}
-                  title="Undo last pop"
-                  onClick={() => void api.undoPasteStackPop().then(onPasteStackChange)}
+                  title="Put the last clip back"
+                  aria-label="Put the last clip back"
+                  onClick={() => void api.undoPasteStackPop().then(onPasteStackChange, failed("Couldn't put it back"))}
                 >
                   <UndoIcon size={10} />
                 </button>
@@ -1695,7 +1665,9 @@ function VisibleCopiedStack({
                   type="button"
                   className="btn xs icon-only"
                   style={{ width: 20 }}
-                  title="Paste All Joined…"
+                  title="Copy all as one text"
+                  aria-label="Copy all as one text"
+                  aria-expanded={joinMenuOpen}
                   onClick={() => setJoinMenuOpen((v) => !v)}
                 >
                   <MoreHorizontalIcon size={10} />
@@ -1703,14 +1675,14 @@ function VisibleCopiedStack({
               )}
               {joinMenuOpen && (
                 <div className="dropdown-menu" style={{ top: "calc(100% + 4px)", right: 0 }}>
-                  <button type="button" className="dropdown-item" onClick={() => pasteAllJoined("\n")}>
-                    <span>Paste All Joined (\n)</span>
+                  <button type="button" className="dropdown-item" onClick={() => copyJoined("\n")}>
+                    <span>Copy all, one per line</span>
                   </button>
-                  <button type="button" className="dropdown-item" onClick={() => pasteAllJoined("\t")}>
-                    <span>Paste All Joined (\t)</span>
+                  <button type="button" className="dropdown-item" onClick={() => copyJoined("\t")}>
+                    <span>Copy all, split by tabs</span>
                   </button>
-                  <button type="button" className="dropdown-item" onClick={() => pasteAllJoined(", ")}>
-                    <span>Paste All Joined (, )</span>
+                  <button type="button" className="dropdown-item" onClick={() => copyJoined(", ")}>
+                    <span>Copy all, split by commas</span>
                   </button>
                 </div>
               )}
@@ -1718,9 +1690,9 @@ function VisibleCopiedStack({
                 type="button"
                 className="btn xs icon-only"
                 style={{ width: 20 }}
-                title="Disarm Paste Stack"
-                aria-label="Disarm Paste Stack"
-                onClick={() => void api.clearPasteStack().then(onPasteStackChange)}
+                title="Clear the paste queue"
+                aria-label="Clear the paste queue"
+                onClick={toggleArmStack}
               >
                 <CloseIcon size={10} />
               </button>
@@ -1733,7 +1705,7 @@ function VisibleCopiedStack({
           <div
             className="stack-list"
             role="listbox"
-            aria-label="Recent Personal clips"
+            aria-label="Recent clips"
             onContextMenu={(e) => {
               if (isEditableContextTarget(e.target)) return;
               e.preventDefault();
@@ -1742,8 +1714,8 @@ function VisibleCopiedStack({
             {visibleRows.length === 0 ? (
               <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
                 {query.trim()
-                  ? `No Personal clips match "${query}"`
-                  : "No clips in this Personal scope yet"}
+                  ? `No clips match "${query}"`
+                  : "No clips here yet"}
               </div>
             ) : (
               visibleRows.map((item, idx) => {
@@ -1768,11 +1740,8 @@ function VisibleCopiedStack({
                     className={`stack-row${isFocused ? (spacesEnabled && effectiveSpace === "work" ? " on work-on" : " on") : ""}${isCtxTarget ? " ctx-target" : ""}`}
                     role="option"
                     aria-selected={isFocused}
-                    onFocus={() => setFocusIdx(idx)}
-                    onMouseEnter={() => {
-                      if (!clipCtxMenu) setFocusIdx(idx);
-                    }}
-                    onContextMenu={(e) => openRowContextMenu(e, item, idx)}
+                    onFocus={() => setFocusedId(item.id)}
+                    onContextMenu={(e) => openRowContextMenu(e, item)}
                     onClick={(e) => {
                       if (isMacCtrlContextClick(e, isMac)) return;
                       triggerPaste(item, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey });
@@ -1795,7 +1764,8 @@ function VisibleCopiedStack({
                           type="button"
                           className={`btn xs${inQueue ? " accent" : ""}`}
                           style={{ height: 19, padding: "0 5px", fontSize: 12 }}
-                          title={inQueue ? `Dequeue (${modSymbol}E)` : `Enqueue to Paste Stack (${modSymbol}E)`}
+                          title={`${inQueue ? "Take out of the paste queue" : "Add to the paste queue"} (${keys("CmdOrCtrl+E")})`}
+                          aria-label={inQueue ? `Number ${qPos} in the paste queue. Take out` : "Add to the paste queue"}
                           onClick={(e) => {
                             if (isMacCtrlContextClick(e, isMac)) {
                               e.stopPropagation();
@@ -1805,13 +1775,11 @@ function VisibleCopiedStack({
                             toggleEnqueue(item);
                           }}
                         >
-                          {inQueue ? (isNext ? "NEXT" : `#${qPos}`) : "+E"}
+                          {inQueue ? (isNext ? "Next" : qPos) : "Queue"}
                         </button>
                       )}
-                      {!inQueue && (
-                        <span className="kbd" style={{ fontSize: 12 }}>
-                          {isMac ? `⌘${idx + 1}` : `^${idx + 1}`}
-                        </span>
+                      {modifierHeld && (
+                        <span className="kbd" style={{ fontSize: 12 }}>{idx + 1}</span>
                       )}
                     </div>
 
@@ -1829,52 +1797,33 @@ function VisibleCopiedStack({
 
         {/* 26px Truthful Micro-Footer */}
         <footer className="stack-foot mono">
-          {toast ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
-              <span className="trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
-                {!privacyVeil && toast.detail ? `${toast.title} · ${toast.detail}` : toast.title}
-              </span>
-              {!privacyVeil && toast.actionLabel && toast.onAction && (
-                <button
-                  type="button"
-                  className="btn xs"
-                  style={{ height: 17, padding: "0 5px", fontSize: 12, flexShrink: 0 }}
-                  onClick={toast.onAction}
-                >
-                  {toast.actionLabel}
-                </button>
-              )}
-            </div>
-          ) : (
-            <span className="trunc">
-              {footerPasteHint} · ⇧↵ Plain
-            </span>
-          )}
+          {messageNode ?? <span className="trunc">{footerPasteHint} · ⇧↵ Plain</span>}
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <button
               type="button"
               className="mono"
               style={{ fontSize: 12, color: "var(--ink-2)" }}
               onClick={() => setPeekOpen((v) => !v)}
-              title="Toggle 260px Mini-Peek (Space / ⌘Y)"
+              title={`Show or hide the preview (Space or ${keys("CmdOrCtrl+Y")})`}
+              aria-pressed={peekOpen}
             >
-              ␣ Peek
+              Preview
             </button>
             <button
               type="button"
               className="mono"
               style={{ fontSize: 12, color: "var(--ink-2)" }}
               onClick={() => cycleDevice(1)}
-              title="Cycle device filter (Tab)"
+              title="Show clips from the next device (Tab in search)"
             >
-              ⇥ Dev
+              Device
             </button>
             <button
               type="button"
               className="mono"
               style={{ fontSize: 12, color: "var(--us-accent-fg)" }}
               onClick={onSwitchToShelf}
-              title="Swap to Quick Shelf (<4ms)"
+              title="Open Quick Shelf"
             >
               Shelf
             </button>

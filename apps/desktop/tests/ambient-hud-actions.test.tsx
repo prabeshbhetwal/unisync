@@ -62,7 +62,7 @@ test("OTP controls dispatch their own actions, show pager, mask and expiry state
   expect(document.body.textContent).toContain("1/2");
   expect(document.querySelector('[aria-label="Verification code hidden"]')).not.toBeNull();
   for (const label of ["Previous code", "Next code", "Reveal code", "Close code pill"]) await click(`[aria-label="${label}"]`);
-  for (const text of ["Paste", "Copy", "Burn", "Not OTP"]) await clickText(text);
+  for (const text of ["Paste", "Copy", "Delete", "Not a code"]) await clickText(text);
   for (const callback of Object.values(callbacks)) expect(callback).toHaveBeenCalledTimes(1);
   await render(<OtpPillCard {...props} masked={false} copiedFeedback />);
   expect(document.querySelectorAll(".mini-flap")).toHaveLength(6);
@@ -76,18 +76,18 @@ test("OTP controls dispatch their own actions, show pager, mask and expiry state
 });
 
 test("paste stack buttons invoke distinct callbacks and joined separators", async () => {
-  const callbacks = { onPasteNext: mock(), onToggleMode: mock(), onUndo: mock(), onPasteAllJoined: mock(), onDisarm: mock() };
+  const callbacks = { onPasteNext: mock(), onToggleMode: mock(), onUndo: mock(), onCopyJoined: mock(), onDisarm: mock() };
   const stack = { armed: true, mode: "fifo", can_undo_last_pop: true, auto_pop_experimental: false, items: [
     { item_id: "a", preview_text: "first" }, { item_id: "b", preview_text: "second" },
   ] } as PasteStackStateDto;
   await render(<PasteStackHudPill stack={stack} {...callbacks} />);
   expect(document.body.textContent).toContain("first");
-  await clickText("FIFO"); await clickText("Paste Next"); await click('[aria-label="Undo Last Pop"]');
-  for (const [label, separator] of [["Newline", "\n"], ["Tab", "\t"], ["Comma", ", "]] as const) {
+  await clickText("Reverse"); await clickText("Paste next"); await click('[aria-label="Put the last clip back"]');
+  for (const [label, separator] of [["one per line", "\n"], ["split by tabs", "\t"], ["split by commas", ", "]] as const) {
     await click('[aria-label="More queue actions"]'); await clickText(label);
-    expect(callbacks.onPasteAllJoined).toHaveBeenLastCalledWith(separator);
+    expect(callbacks.onCopyJoined).toHaveBeenLastCalledWith(separator);
   }
-  await click('[aria-label="Disarm Paste Stack"]');
+  await click('[aria-label="Clear the paste queue"]');
   expect(callbacks.onPasteNext).toHaveBeenCalledTimes(1);
   expect(callbacks.onToggleMode).toHaveBeenCalledTimes(1);
   expect(callbacks.onUndo).toHaveBeenCalledTimes(1);
@@ -103,13 +103,13 @@ test("team arrival gates sensitive previews and submits selected items or declin
     { item_id: "b", primary_type: "Text", preview_text: "two", total_size_bytes: 1, marked_sensitive: false },
   ] } as TeamArrivalOfferDto;
   await render(<TeamArrivalBladeCard offer={offer} privacyVeil={false} onRespond={onRespond} />);
-  expect(document.body.textContent).toContain("previews blurred");
-  await clickText("Inspect"); await clickText("Pick Items");
+  expect(document.body.textContent).toContain("previews are hidden");
+  await clickText("Show"); await clickText("Choose items");
   await click('.blade-pick-list .dev-row');
-  await click(".edge-blade label");
-  await clickText("Accept Selected");
+  await click(".edge-blade label input");
+  await clickText("Accept selected");
   expect(onRespond).toHaveBeenLastCalledWith({ dispatchId: "d", action: "accept_subset", acceptedItemIds: ["b"], autoAcceptSender: true });
-  await clickText("Hide"); await clickText("Accept All");
+  await clickText("Hide"); await clickText("Accept all");
   expect(onRespond).toHaveBeenLastCalledWith({ dispatchId: "d", action: "accept_all", acceptedItemIds: ["a", "b"], autoAcceptSender: true });
   await clickText("Decline");
   expect(onRespond).toHaveBeenLastCalledWith({ dispatchId: "d", action: "decline" });
@@ -138,9 +138,9 @@ test("ambient OTP actions send the selected item to their dedicated IPC commands
   expect(calls).toContainEqual({ command: "paste_otp_item", args: { itemId: "otp" } });
   expect(calls).toContainEqual({ command: "copy_otp_item", args: { itemId: "otp" } });
   await click('[aria-label="Next code"]');
-  await clickText("Burn");
+  await clickText("Delete");
   expect(calls).toContainEqual({ command: "consume_otp", args: { itemId: "second", burn: true } });
-  await clickText("Not OTP");
+  await clickText("Not a code");
   expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
 });
 
@@ -162,9 +162,9 @@ test("standalone OTP window pages, reveals, copies, pastes and consumes the sele
   await clickText("Paste"); await clickText("Copy");
   expect(calls).toContainEqual({ command: "paste_otp_item", args: { itemId: "otp" } });
   expect(calls).toContainEqual({ command: "copy_otp_item", args: { itemId: "otp" } });
-  await click('[aria-label="Next code"]'); await clickText("Burn");
+  await click('[aria-label="Next code"]'); await clickText("Delete");
   expect(calls).toContainEqual({ command: "consume_otp", args: { itemId: "second", burn: true } });
-  await clickText("Not OTP");
+  await clickText("Not a code");
   expect(calls).toContainEqual({ command: "dismiss_otp", args: { itemId: "otp", suppressSender: false } });
   expect(calls.some(call => call.command === "hide_otp_pill")).toBe(true);
 });
@@ -300,7 +300,7 @@ test("closing OTP during stackJustDone hides the HUD window once the toast expir
   // Completing the last queued item starts the 1.2s stackJustDone toast.
   currentStack = emptyStack as PasteStackStateDto;
   await act(async () => { await emit("unisync://paste-stack-changed", emptyStack); });
-  expect(document.body.textContent).toContain("Queue complete");
+  expect(document.body.textContent).toContain("Queue finished");
   expect(doneCallbacks).toHaveLength(1);
 
   // Closing the OTP while stackJustDone is visible dismisses the OTP but keeps the toast alive.
@@ -355,7 +355,7 @@ test("OTP header CSS and DOM keep channel pill contained without colliding with 
     expect(title).not.toBeNull();
     expect(headRight).not.toBeNull();
     expect(title!.querySelector(".otp-pill-badge")).not.toBeNull();
-    expect(title!.querySelector("strong.trunc")?.textContent).toBe("Verification Code");
+    expect(title!.querySelector("strong.trunc")?.textContent).toBe("Verification code");
     expect(title!.querySelector(".otp-channel-pill")?.textContent).toBe(expectedLabel);
     expect(title!.querySelector(".otp-pill-origin.trunc")?.textContent).toBe("Prabesh's MacBook Pro");
     expect(headRight!.querySelector(".otp-pill-pager")).not.toBeNull();
@@ -442,4 +442,85 @@ test("Paste Stack menu opens downward above Team Arrival Blades when no OTP is s
   expect(upMenu!.dataset.placement).toBe("up");
   expect(upMenu!.style.bottom).toBe("calc(100% + 6px)");
   expect(upMenu!.style.top).toBe("auto");
+});
+
+const quietStack = { armed: false, mode: "fifo", items: [], can_undo_last_pop: false, auto_pop_experimental: false };
+/** Opens the window with a backend that refuses the named commands. */
+async function openHud(answers: Record<string, unknown>, refused: Record<string, string>) {
+  const calls: { command: string; args: unknown }[] = [];
+  mockWindows("ambient-hud");
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command in refused) throw refused[command];
+    if (command in answers) return answers[command];
+    if (command === "list_active_otps") return [];
+    if (command === "get_paste_stack_state") return quietStack;
+    if (command === "get_otp_config") return DEFAULT_OTP_CONFIG;
+    if (command === "get_content_hidden") return false;
+    if (command === "get_appearance") return { theme: "dark", density: "comfortable", accent: "indigo" };
+    return null;
+  }, { shouldMockEvents: true });
+  await render(<AmbientHudWindow />);
+  await act(async () => { await Bun.sleep(20); });
+  return calls;
+}
+
+test("a refused code action keeps the code and says why", async () => {
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  await openHud({ list_active_otps: [live] }, { consume_otp: "database is locked", dismiss_otp: "database is locked", paste_otp_item: "no target" });
+  for (const [button, message] of [["Delete", "Couldn't delete the code"], ["Not a code", "Couldn't save that"], ["Paste", "Couldn't paste"]] as const) {
+    await clickText(button);
+    await act(async () => { await Bun.sleep(5); });
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(message);
+    expect(document.querySelector(".otp-pill-hud")).not.toBeNull();
+  }
+});
+
+test("codes stay hidden until the masking setting is known, and when it is on", async () => {
+  const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
+  await openHud({ list_active_otps: [live], get_otp_config: { ...DEFAULT_OTP_CONFIG, mask_by_default: true } }, {});
+  expect(document.querySelector(".otp-pill-code")?.textContent).not.toContain("123");
+  await click('[aria-label="Reveal code"]');
+  expect(document.querySelector(".otp-pill-code")?.textContent).toContain("123456");
+});
+
+test("an offer stays until the answer is sent, and closing its card is not an answer", async () => {
+  const offer = { dispatch_id: "d", team_circle_name: "Team", sender_display_name: "Alex", sender_initials: "A", sender_device_name: "Phone", total_bytes: 1, has_sensitive_items: false,
+    items: [{ item_id: "a", primary_type: "Text", preview_text: "one", total_size_bytes: 1, marked_sensitive: false }] };
+  const refused: Record<string, string> = { respond_team_offer: "connection refused" };
+  const calls = await openHud({}, refused);
+  await act(async () => { await emit("unisync://team-offer", offer); });
+  await click('[aria-label="Shrink offer"]');
+  expect(calls.some(call => call.command === "respond_team_offer")).toBe(false);
+  await click('[aria-label="Show the offer from Alex"]');
+  await clickText("Accept all");
+  await act(async () => { await Bun.sleep(5); });
+  expect(document.querySelector('.edge-blade [role="alert"]')?.textContent).toContain("Your answer wasn't sent");
+  delete refused.respond_team_offer;
+  await clickText("Accept all");
+  await act(async () => { await Bun.sleep(5); });
+  expect(document.querySelector(".edge-blade")).toBeNull();
+});
+
+test("joining the queue copies whole text clips and leaves codes and files queued", async () => {
+  const queued = (item_id: string, more: object) => ({ item_id, preview_text: "short", primary_type: "Text", origin_device_name: "Mac", is_otp: false, enqueued_at_ms: 1, ...more });
+  const items = [queued("a", {}), queued("code", { is_otp: true, preview_text: "482913" }), queued("b", {}), queued("file", { primary_type: "File" })];
+  const stack = { ...quietStack, armed: true, items } as PasteStackStateDto;
+  const calls = await openHud({ get_paste_stack_state: stack, get_item: null, dequeue_paste_stack: { ...stack, items: [items[1], items[3]] } }, {});
+  const { copyQueueAsOneText } = await import("../src/paste-queue");
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    const { itemId } = args as { itemId?: string };
+    if (command === "get_item") return { id: itemId, primary_type: "Text", preview_text: `whole ${itemId}` };
+    if (command === "dequeue_paste_stack") return { ...stack, items: [items[1], items[3]] };
+    return null;
+  });
+  const result = await copyQueueAsOneText(stack, "\n");
+  expect(calls.find(call => call.command === "copy_value")?.args).toEqual({ value: "whole a\nwhole b", promoteItemId: null });
+  expect(calls.filter(call => call.command === "dequeue_paste_stack")).toHaveLength(2);
+  expect(calls.some(call => call.command === "clear_paste_stack")).toBe(false);
+  expect(result).toMatchObject({ copied: 2, left: 2 });
+  await render(<PasteStackHudPill stack={{ ...stack, items: [items[1]] } as PasteStackStateDto} onPasteNext={mock()} onToggleMode={mock()} onUndo={mock()} onDisarm={mock()} />);
+  expect(document.body.textContent).toContain("Verification code");
+  expect(document.body.textContent).not.toContain("482913");
 });

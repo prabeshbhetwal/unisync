@@ -12,7 +12,6 @@ import {
 import {
   api,
   DEVICE_TINTS,
-  getClipSpaceOverride,
   getDeviceTintSlot,
   screenItemsLocally,
 } from "./api";
@@ -36,7 +35,18 @@ import {
   type TeamContextActionId,
 } from "./clip-context-menu";
 import { ClipContextMenu } from "./ClipContextMenu";
+import { clipDisplayTitle, clipTypeLabel } from "./ClipRow";
+import { describeError } from "./errors";
+import { openClipFile } from "./file-actions";
 import { resolveClipSpace } from "./history";
+import { useOtpMasking } from "./otp-mask";
+import { useOverlayMessage } from "./OverlayMessage";
+import { useModifierHeld } from "./useModifierHeld";
+import { describeOtherDevices } from "./presence";
+import { computeDeliveryReceipt, receiptMark } from "./receipts";
+import { detectOs, formatShortcut, isComposing, isFocusedControl, isPrimaryModifier } from "./shortcuts";
+import { stripTrackingParams } from "./smart-actions";
+import { moveClips } from "./space-moves";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
 import { resolveTeamCopyPayload } from "./TeamInbox";
 import {
@@ -78,14 +88,14 @@ import type {
 type ShelfTypeFilter = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text";
 
 const TYPE_FILTER_OPTIONS: readonly { id: ShelfTypeFilter; label: string }[] = [
-  { id: "all", label: "All Types" },
-  { id: "otp", label: "2FA Codes" },
-  { id: "image", label: "Images" },
-  { id: "link", label: "Links" },
-  { id: "code", label: "Code" },
-  { id: "file", label: "Files" },
-  { id: "color", label: "Colors" },
+  { id: "all", label: "All" },
+  { id: "otp", label: "Codes" },
   { id: "text", label: "Text" },
+  { id: "link", label: "Links" },
+  { id: "image", label: "Images" },
+  { id: "file", label: "Files" },
+  { id: "code", label: "Code" },
+  { id: "color", label: "Colors" },
 ];
 
 
@@ -102,12 +112,6 @@ function formatTimeAgoShort(ms: number, nowMs: number): string {
   if (sec < 3600) return `${Math.floor(sec / 60)}m`;
   if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
   return `${Math.floor(sec / 86400)}d`;
-}
-
-function itemSpaceOf(item: PasteItemDto): SpaceId {
-  const override = getClipSpaceOverride(item.id);
-  if (override) return override.space_id;
-  return item.space_id ?? "personal";
 }
 
 function clipMatchesType(item: PasteItemDto, filter: ShelfTypeFilter): boolean {
@@ -150,7 +154,8 @@ function clipMatchesQuery(item: PasteItemDto, rawQuery: string): boolean {
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
-  return hay.includes(q);
+  // The same rule as history search: every word, in any order.
+  return q.split(/\s+/).every(word => hay.includes(word));
 }
 
 function contentDotColor(item: PasteItemDto): string {
@@ -163,47 +168,23 @@ function contentDotColor(item: PasteItemDto): string {
   return "var(--ink-2)";
 }
 
-function cardTypeLabel(item: PasteItemDto): string {
-  if (item.otp_info) return "2FA Code";
-  if (item.primary_type === "Image") return "Screenshot";
-  if (item.primary_type === "Color") return "Color";
-  if (item.primary_type === "File") {
-    const ext = item.file_name?.split(".").pop()?.toUpperCase();
-    return ext && ext.length <= 5 ? `${ext} File` : "File";
-  }
-  if (item.is_code_snippet) return item.code_language ? item.code_language : "Code";
-  if (item.primary_type === "Url") return "Clean Link";
-  if (item.primary_type === "Html" || item.primary_type === "Rtf") return "Styled Text";
-  return "Plain Text";
+/** Longest text a card shows. A clip can be megabytes long and only four lines fit. */
+const CARD_TEXT_CHARS = 600;
+
+function trackerNote(item: PasteItemDto): string | null {
+  const count = stripTrackingParams(item.preview_text).removedParams.length;
+  return count ? `Contains ${count} tracker${count === 1 ? "" : "s"}` : null;
 }
 
-function clipTelemetry(item: PasteItemDto): string {
-  if (item.otp_info) return "OTP";
-  if (item.primary_type === "Image") {
-    return item.total_size_bytes > 0 ? formatBytes(item.total_size_bytes) : "PNG";
-  }
-  if (item.primary_type === "File") return formatBytes(item.total_size_bytes);
-  if (item.primary_type === "Color") return "HEX";
-  if (item.is_code_snippet) {
-    const lines = item.preview_text.split("\n").length;
-    return `${lines}L`;
-  }
-  if (item.primary_type === "Url") {
-    try {
-      const u = new URL(item.preview_text.trim());
-      let utms = 0;
-      for (const k of u.searchParams.keys()) {
-        if (/^(utm_|fbclid|gclid)/i.test(k)) utms++;
-      }
-      return utms > 0 ? `-${utms} UTM` : "URL";
-    } catch {
-      return "URL";
-    }
-  }
-  return `${item.preview_text.length}c`;
+function clipSizeLabel(item: PasteItemDto): string {
+  if (item.otp_info || item.primary_type === "Color" || item.primary_type === "Url") return "";
+  return item.total_size_bytes > 0 ? formatBytes(item.total_size_bytes) : "";
 }
 
-/** CD-10 Responsive Device Tab Cap K (zero horizontal scroll in Row 1). */
+/** How long after opening the choice still follows the newest clip while the list loads. */
+const OPENING_MS = 700;
+
+/** How many device tabs fit in the first row without scrolling. */
 function computeDeviceTabCap(viewportW: number, showTeamTab: boolean, eligibleCount: number): number {
   if (viewportW >= 1360) return showTeamTab ? 5 : 6;
   if (viewportW >= 1200) return showTeamTab ? 4 : 5;
@@ -234,13 +215,6 @@ interface QuickShelfTeamContextMenuState {
   anchor: ClipContextMenuAnchor;
   trigger: "pointer" | "keyboard";
   restoreFocusEl: HTMLElement | null;
-}
-
-interface QuickShelfToastState {
-  title: string;
-  detail?: string;
-  actionLabel?: string;
-  onAction?: () => void;
 }
 
 export interface QuickShelfProps {
@@ -274,6 +248,32 @@ export interface QuickShelfProps {
   onEscalateMain: (itemId?: string) => void;
   onDismiss: () => void;
   onRefresh?: () => void;
+}
+
+/**
+ * Which way an arrow key moves the choice. In search, Up and Down always move it. Left and Right
+ * move it only when the caret is at the end, so the text can still be edited.
+ */
+export function arrowStep(
+  event: Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey">,
+  search: Pick<HTMLInputElement, "value" | "selectionStart" | "selectionEnd"> | null,
+  movedPastFirst: boolean,
+): -1 | 0 | 1 {
+  if (event.altKey || event.ctrlKey || event.metaKey) return 0;
+  if (event.key === "ArrowDown") return 1;
+  if (event.key === "ArrowUp") return -1;
+  if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return 0;
+  if (search) {
+    const atEnd = search.selectionStart === search.value.length && search.selectionEnd === search.value.length;
+    if (event.shiftKey || !atEnd || (event.key === "ArrowLeft" && search.value && !movedPastFirst)) return 0;
+  }
+  return event.key === "ArrowRight" ? 1 : -1;
+}
+
+/** Brings the chosen card into view. Focus stays in search while the person is typing there. */
+function showCard(card: HTMLElement | undefined, keepFocus: boolean) {
+  if (keepFocus) card?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  else card?.focus({ preventScroll: false });
 }
 
 export function QuickShelf(props: QuickShelfProps) {
@@ -314,7 +314,9 @@ function VisibleQuickShelf({
   onRefresh,
 }: QuickShelfProps) {
   const isMac = useMemo(() => isMacPlatform(), []);
-  const modSymbol = isMac ? "⌘" : "Ctrl+";
+  const os = detectOs();
+  const otpMasking = useOtpMasking();
+  const modifierHeld = useModifierHeld();
 
   // Active tab: "all" | "pinned" | "team" | <device_id>
   const [utilityTab, setUtilityTab] = useState<"pinned" | "team" | null>(null);
@@ -335,7 +337,6 @@ function VisibleQuickShelf({
   const [teamCtxMenu, setTeamCtxMenu] = useState<QuickShelfTeamContextMenuState | null>(null);
   const [revealedTeamIds, setRevealedTeamIds] = useState<Record<string, boolean>>({});
   const [remoteHits, setRemoteHits] = useState<DeviceHitCountDto[]>([]);
-  const [toast, setToast] = useState<QuickShelfToastState | null>(null);
   const [viewportW, setViewportW] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
@@ -345,31 +346,12 @@ function VisibleQuickShelf({
   const drawerRef = useRef<HTMLElement>(null);
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const teamCardRefs = useRef<Map<string, HTMLElement>>(new Map());
-  const toastTimer = useRef(0);
   const privacyVeilRef = useRef(privacyVeil);
   privacyVeilRef.current = privacyVeil;
   // Open-session order freeze (CD-10 / §4.2): prevents tabs shuffling under cursor/hotkeys while open
   const frozenOrderRef = useRef<{ key: string; ids: string[] }>({ key: "", ids: [] });
 
-  const showToast = useCallback(
-    (
-      title: string,
-      opts?: { detail?: string; actionLabel?: string; onAction?: () => void },
-    ) => {
-      const veiled = privacyVeilRef.current;
-      setToast({
-        title,
-        detail: veiled ? undefined : opts?.detail,
-        actionLabel: veiled ? undefined : opts?.actionLabel,
-        onAction: veiled ? undefined : opts?.onAction,
-      });
-      window.clearTimeout(toastTimer.current);
-      toastTimer.current = window.setTimeout(() => setToast(null), 2600);
-    },
-    [],
-  );
-
-  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+  const { showToast, failed, clearMessage, messageNode: footerMessage } = useOverlayMessage(privacyVeil);
 
   useEffect(() => {
     const onResize = () => setViewportW(window.innerWidth);
@@ -491,12 +473,12 @@ function VisibleQuickShelf({
     const map = new Map<string, PasteItemDto>();
     for (const otp of activeOtps) {
       if (!otp.expires_at_ms || otp.expires_at_ms > nowMs) {
-        if (spacesEnabled && workSafe && itemSpaceOf(otp) !== "work") continue;
+        if (spacesEnabled && workSafe && resolveClipSpace(otp) !== "work") continue;
         map.set(otp.id, otp);
       }
     }
     for (const it of items) {
-      if (spacesEnabled && workSafe && itemSpaceOf(it) !== "work") continue;
+      if (spacesEnabled && workSafe && resolveClipSpace(it) !== "work") continue;
       if (!map.has(it.id)) map.set(it.id, it);
     }
     return Array.from(map.values());
@@ -544,7 +526,7 @@ function VisibleQuickShelf({
     if (activeTab === "team") return [];
     let list = mergedPersonalItems;
     if (spacesEnabled && effectiveSpace !== "both") {
-      list = list.filter((it) => itemSpaceOf(it) === effectiveSpace);
+      list = list.filter((it) => resolveClipSpace(it) === effectiveSpace);
     }
     if (activeTab === "pinned") {
       list = list.filter((it) => it.is_pinned);
@@ -610,16 +592,23 @@ function VisibleQuickShelf({
     [remoteHits],
   );
 
-  // Maintain valid focusedId
+  // A new search, tab or opening starts at the first card.
+  const openedAtRef = useRef(0);
+  useEffect(() => { openedAtRef.current = Date.now(); }, [sessionNonce]);
+  useEffect(() => { setFocusedId(null); }, [query, activeTab, typeFilter, sessionNonce]);
+
+  // Otherwise the choice stays where the person put it
   useEffect(() => {
-    if (activeTab === "team") {
+    if (activeTab !== "team" && visiblePersonalCards[0] && Date.now() - openedAtRef.current < OPENING_MS) {
+      setFocusedId(visiblePersonalCards[0].id);
+    } else if (activeTab === "team") {
       if (!visibleTeamItems.some((x) => x.item.team_item_id === focusedId)) {
         setFocusedId(visibleTeamItems[0]?.item.team_item_id ?? null);
       }
     } else if (!visiblePersonalCards.some((c) => c.id === focusedId)) {
       setFocusedId(visiblePersonalCards[0]?.id ?? null);
     }
-  }, [activeTab, visiblePersonalCards, visibleTeamItems, focusedId]);
+  }, [activeTab, visiblePersonalCards, visibleTeamItems, focusedId === null]);
 
   // Cross-tab multi-select stats & live Shield exclusion check (CD-06 / CD-19)
   const selectionMeta = useMemo(() => {
@@ -669,7 +658,7 @@ function VisibleQuickShelf({
   const cycleSpace = useCallback(() => {
     if (!spacesEnabled) return;
     if (workSafe) {
-      showToast("Work Safe is ON · Personal Space locked");
+      showToast("Work Safe is on, so Personal clips are hidden");
       return;
     }
     const order: SpaceScope[] = ["work", "personal", "both"];
@@ -726,9 +715,9 @@ function VisibleQuickShelf({
         void api.dequeuePasteStack(item.id).then(
           (next) => {
             onPasteStackChange?.(next);
-            showToast("Removed from Paste Stack");
+            showToast("Removed from paste queue");
           },
-          () => showToast("Couldn't update Paste Stack"),
+          failed("Couldn't update the paste queue"),
         );
       } else {
         void api
@@ -742,9 +731,9 @@ function VisibleQuickShelf({
           .then(
             (next) => {
               onPasteStackChange?.(next);
-              showToast("Added to Paste Stack");
+              showToast("Added to paste queue");
             },
-            () => showToast("Couldn't update Paste Stack"),
+            failed("Couldn't update the paste queue"),
           );
       }
     },
@@ -770,16 +759,16 @@ function VisibleQuickShelf({
         onPasteStackChange?.(next);
         setSelectedIds([]);
         onDismiss();
-      });
-  }, [selectedIds, selectionMeta.items, onPasteStackChange, onDismiss]);
+      }, failed("Couldn't load the paste queue"));
+  }, [selectedIds, selectionMeta.items, onPasteStackChange, onDismiss, failed]);
 
   const handleShareToTeam = useCallback(() => {
     if (selectedIds.length === 0) return;
     void api.openTeamDispatchWithItems(selectedIds).then(() => {
       setSelectedIds([]);
       onDismiss();
-    });
-  }, [selectedIds, onDismiss]);
+    }, failed("Couldn't open the team sender"));
+  }, [selectedIds, onDismiss, failed]);
 
   const handleBatchPin = useCallback(() => {
     if (selectedIds.length === 0) return;
@@ -818,7 +807,8 @@ function VisibleQuickShelf({
       capabilities: {
         nativeClipboard: effectiveCanAutoPaste,
         canAutoPaste: effectiveCanAutoPaste,
-        canToggleOtpMask: false,
+        canToggleOtpMask: true,
+        otpMasked: otpMasking.isMasked(primaryItem.id),
         canImageViewer: false,
         canOcr: false,
         canKeepOffline: true,
@@ -869,6 +859,7 @@ function VisibleQuickShelf({
     workSafe,
     selectedIds,
     isMac,
+    otpMasking,
   ]);
 
   // Live derived state for isolated Team Inbox clip context menu
@@ -898,8 +889,7 @@ function VisibleQuickShelf({
       setCtxMenu(null);
       setQuickLookId(null);
       setRevealedTeamIds({});
-      setToast(null);
-      window.clearTimeout(toastTimer.current);
+      clearMessage();
     }
   }, [privacyVeil]);
 
@@ -927,7 +917,7 @@ function VisibleQuickShelf({
     (item?: PasteItemDto | null, fallbackId?: string) => {
       if (item) {
         if (workSafe && resolveClipSpace(item) !== "work") {
-          showToast("Work Safe is ON · Personal Space locked");
+          showToast("Work Safe is on, so Personal clips are hidden");
           return;
         }
         setQuickLookId(null);
@@ -950,14 +940,14 @@ function VisibleQuickShelf({
       if (!payload) {
         showToast(
           item.primary_type === "Image"
-            ? "Save image to My Clips to copy full image"
+            ? "Save the image first to copy it"
             : "Nothing to copy",
         );
         return;
       }
       void api.copyValue(payload.value, null).then(
-        () => showToast(`${payload.toastTitle} (Team Inbox isolated)`),
-        () => showToast("Couldn't copy team clip"),
+        () => showToast(`${payload.toastTitle}`),
+        failed("Couldn't copy team clip"),
       );
     },
     [revealedTeamIds, showToast],
@@ -1020,6 +1010,17 @@ function VisibleQuickShelf({
     [privacyVeil],
   );
 
+  const moveSelection = useCallback(async (targets: PasteItemDto[], target: SpaceId) => {
+    const place = target === "work" ? "Work" : "Personal";
+    const { moved, error } = await moveClips(targets, target);
+    if (error) {
+      showToast(`Couldn't move ${targets.length - moved.length} of ${targets.length} clips to ${place}`, { detail: describeError(error).message });
+    } else {
+      showToast(`Moved ${moved.length} clips to ${place}`);
+    }
+    if (moved.length) onRefresh?.();
+  }, [showToast, onRefresh]);
+
   const handleClipContextAction = useCallback(
     (entry: ContextMenuEntry<ClipContextActionId>) => {
       if (!resolvedClipMenu) return;
@@ -1053,32 +1054,33 @@ function VisibleQuickShelf({
           onPasteItem(primaryItem, { plainTextOnly: false, autoPaste: false });
           break;
         case "toggle-otp-mask":
+          otpMasking.toggle(primaryItem.id);
           break;
         case "burn-otp":
           void api.consumeOtp(primaryItem.id, true).then(
             () => {
-              showToast("Verification code burned");
+              showToast("Code deleted on all your devices");
               onRefresh?.();
             },
-            () => showToast("Couldn't burn verification code"),
+            failed("Couldn't delete the code"),
           );
           break;
         case "dismiss-otp":
           void api.dismissOtp(primaryItem.id, false).then(
             () => {
-              showToast("Dismissed verification code");
+              showToast("Not treated as a code any more");
               onRefresh?.();
             },
-            () => showToast("Couldn't dismiss verification code"),
+            failed("Couldn't change this code"),
           );
           break;
         case "dismiss-otp-suppress":
           void api.dismissOtp(primaryItem.id, true).then(
             () => {
-              showToast("Dismissed and muted sender");
+              showToast("Codes from this sender are no longer detected");
               onRefresh?.();
             },
-            () => showToast("Couldn't dismiss verification code"),
+            failed("Couldn't change this code"),
           );
           break;
         case "copy":
@@ -1108,20 +1110,20 @@ function VisibleQuickShelf({
         case "open-link":
           void api.openLink(primaryItem.id).then(
             () => onDismiss(),
-            () => showToast("Couldn't open link"),
+            failed("Couldn't open link"),
           );
           break;
         case "copy-clean-url":
           void api.copyValue(entry.meta?.copyValue ?? primaryItem.preview_text, null).then(
             () => showToast("Copied clean link"),
-            () => showToast("Couldn't copy link"),
+            failed("Couldn't copy link"),
           );
           break;
         case "copy-markdown-link":
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied Markdown link"),
-              () => showToast("Couldn't copy link"),
+              failed("Couldn't copy link"),
             );
           }
           break;
@@ -1134,14 +1136,14 @@ function VisibleQuickShelf({
               showToast("Extracted text from image");
               onRefresh?.();
             },
-            () => showToast("Couldn't extract text"),
+            failed("Couldn't extract text"),
           );
           break;
         case "copy-ocr":
           if (primaryItem.ocr_text) {
             void api.copyValue(primaryItem.ocr_text, null).then(
               () => showToast("Copied extracted text"),
-              () => showToast("Couldn't copy extracted text"),
+              failed("Couldn't copy extracted text"),
             );
           }
           break;
@@ -1151,14 +1153,11 @@ function VisibleQuickShelf({
               showToast("Kept offline");
               onRefresh?.();
             },
-            () => showToast("Couldn't keep offline"),
+            failed("Couldn't keep offline"),
           );
           break;
         case "open-file":
-          void api.fileItemAction(primaryItem.id, "open").then(
-            () => onDismiss(),
-            () => showToast("Couldn't open file"),
-          );
+          void openClipFile(primaryItem).then(() => onDismiss(), failed("Couldn't open the file"));
           break;
         case "download-file":
           void api.fileItemAction(primaryItem.id, "download").then(
@@ -1169,25 +1168,25 @@ function VisibleQuickShelf({
                 !veiled && savedPath
                   ? {
                       detail: savedPath,
-                      actionLabel: isMac ? "Reveal" : "Show",
+                      actionLabel: "Show",
                       onAction: () => {
                         void api
                           .revealPath(savedPath)
-                          .catch(() => showToast("Couldn't reveal file"));
+                          .catch(failed("Couldn't show the file"));
                       },
                     }
                   : undefined,
               );
               onRefresh?.();
             },
-            () => showToast("Couldn't download file"),
+            failed("Couldn't download file"),
           );
           break;
         case "copy-color-hex":
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied HEX"),
-              () => showToast("Couldn't copy color"),
+              failed("Couldn't copy color"),
             );
           }
           break;
@@ -1195,7 +1194,7 @@ function VisibleQuickShelf({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied RGB"),
-              () => showToast("Couldn't copy color"),
+              failed("Couldn't copy color"),
             );
           }
           break;
@@ -1203,7 +1202,7 @@ function VisibleQuickShelf({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied OKLCH"),
-              () => showToast("Couldn't copy color"),
+              failed("Couldn't copy color"),
             );
           }
           break;
@@ -1211,7 +1210,7 @@ function VisibleQuickShelf({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied formatted JSON"),
-              () => showToast("Couldn't copy JSON"),
+              failed("Couldn't copy JSON"),
             );
           }
           break;
@@ -1219,7 +1218,7 @@ function VisibleQuickShelf({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied minified JSON"),
-              () => showToast("Couldn't copy JSON"),
+              failed("Couldn't copy JSON"),
             );
           }
           break;
@@ -1229,7 +1228,7 @@ function VisibleQuickShelf({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied JWT claims"),
-              () => showToast("Couldn't copy JWT claims"),
+              failed("Couldn't copy JWT claims"),
             );
           }
           break;
@@ -1237,7 +1236,7 @@ function VisibleQuickShelf({
           if (entry.meta?.copyValue) {
             void api.copyValue(entry.meta.copyValue, null).then(
               () => showToast("Copied Markdown fence"),
-              () => showToast("Couldn't copy code"),
+              failed("Couldn't copy code"),
             );
           }
           break;
@@ -1245,7 +1244,7 @@ function VisibleQuickShelf({
           if (entry.meta?.actionUrl) {
             void api.openActionUrl(entry.meta.actionUrl).then(
               () => onDismiss(),
-              () => showToast("Couldn't open action"),
+              failed("Couldn't open action"),
             );
           }
           break;
@@ -1263,20 +1262,20 @@ function VisibleQuickShelf({
         case "move-space-work":
           void api.setClipSpace(primaryItem.id, "work").then(
             () => {
-              showToast("Moved to Work Space");
+              showToast("Moved to Work");
               onRefresh?.();
             },
-            () => showToast("Couldn't move clip"),
+            failed("Couldn't move clip"),
           );
           break;
         case "move-space-personal":
           if (!workSafe) {
             void api.setClipSpace(primaryItem.id, "personal").then(
               () => {
-                showToast("Moved to Personal Space");
+                showToast("Moved to Personal");
                 onRefresh?.();
               },
-              () => showToast("Couldn't move clip"),
+              failed("Couldn't move clip"),
             );
           }
           break;
@@ -1287,11 +1286,11 @@ function VisibleQuickShelf({
             void api.bridgeClipOnce(primaryItem.id, targetSpace, 900).then(
               () => {
                 showToast(
-                  targetSpace === "work" ? "Bridged to Work (15m)" : "Bridged to Personal (15m)",
+                  targetSpace === "work" ? "Shared with Work for 15 minutes" : "Shared with Personal for 15 minutes",
                 );
                 onRefresh?.();
               },
-              () => showToast("Couldn't bridge clip"),
+              failed("Couldn't share this clip"),
             );
           }
           break;
@@ -1307,7 +1306,7 @@ function VisibleQuickShelf({
         case "team-dispatch":
           void api.openTeamDispatchWithItems([primaryItem.id]).then(
             () => onDismiss(),
-            () => showToast("Couldn't open Team Dispatch"),
+            failed("Couldn't open the team sender"),
           );
           break;
         case "remove":
@@ -1325,7 +1324,7 @@ function VisibleQuickShelf({
               setSelectedIds([]);
               onDismiss();
             },
-            () => showToast("Couldn't load Paste Stack"),
+            failed("Couldn't load the paste queue"),
           );
           break;
         case "paste-sequential":
@@ -1334,7 +1333,7 @@ function VisibleQuickShelf({
               setSelectedIds([]);
               onDismiss();
             },
-            () => showToast("Couldn't paste sequentially"),
+            failed("Couldn't paste the first clip"),
           );
           break;
         case "batch-pin":
@@ -1344,22 +1343,10 @@ function VisibleQuickShelf({
           applyBatchPin(orderedMultiIds, false);
           break;
         case "batch-move-work":
-          void Promise.allSettled(
-            orderedMultiItems.map((it) => api.setClipSpace(it.id, "work")),
-          ).then(() => {
-            showToast(`Moved ${orderedMultiItems.length} clips to Work Space`);
-            onRefresh?.();
-          });
+          void moveSelection(orderedMultiItems, "work");
           break;
         case "batch-move-personal":
-          if (!workSafe) {
-            void Promise.allSettled(
-              orderedMultiItems.map((it) => api.setClipSpace(it.id, "personal")),
-            ).then(() => {
-              showToast(`Moved ${orderedMultiItems.length} clips to Personal Space`);
-              onRefresh?.();
-            });
-          }
+          if (!workSafe) void moveSelection(orderedMultiItems, "personal");
           break;
         case "batch-team-dispatch":
           void api.openTeamDispatchWithItems(orderedMultiIds).then(
@@ -1367,7 +1354,7 @@ function VisibleQuickShelf({
               setSelectedIds([]);
               onDismiss();
             },
-            () => showToast("Couldn't open Team Dispatch"),
+            failed("Couldn't open the team sender"),
           );
           break;
         case "clear-selection":
@@ -1402,6 +1389,9 @@ function VisibleQuickShelf({
       handleRequestDelete,
       onPasteStackChange,
       applyBatchPin,
+      moveSelection,
+      otpMasking,
+      failed,
     ],
   );
 
@@ -1422,10 +1412,10 @@ function VisibleQuickShelf({
               : null;
             void api.promoteTeamItem(item.team_item_id, targetSpace).then(
               () => {
-                showToast("Saved to My Clips");
+                showToast("Saved to your clips");
                 onRefresh?.();
               },
-              () => showToast("Couldn't save team clip"),
+              failed("Couldn't save team clip"),
             );
           }
           break;
@@ -1438,10 +1428,10 @@ function VisibleQuickShelf({
         case "team-dismiss":
           void api.dismissTeamInboxItem(item.team_item_id).then(
             () => {
-              showToast("Dismissed from Team Inbox");
+              showToast("Removed from Team Inbox");
               onRefresh?.();
             },
-            () => showToast("Couldn't dismiss team clip"),
+            failed("Couldn't dismiss team clip"),
           );
           break;
         default: {
@@ -1462,13 +1452,19 @@ function VisibleQuickShelf({
       ...(showTeamTab ? ["team"] : []),
     ];
 
+    const firstId = activeTab === "team" ? visibleTeamItems[0]?.item.team_item_id : visiblePersonalCards[0]?.id;
+
     const onKeyDown = (e: KeyboardEvent) => {
       // Guard global shortcuts, CD-03 Type-Anywhere, and Escape dismissal while a context menu or confirm dialog is open
       if (clipCtxMenu || teamCtxMenu || isDeleteConfirmOpen) {
         return;
       }
 
-      const mod = e.metaKey || e.ctrlKey;
+      // Enter and the arrows belong to the input method while it is choosing characters.
+      if (isComposing(e)) return;
+
+      const mod = isPrimaryModifier(e, os);
+      const onControl = isFocusedControl(e.target) && !(e.target instanceof HTMLInputElement);
       const lower = e.key.toLowerCase();
       const inInput =
         document.activeElement instanceof HTMLInputElement ||
@@ -1567,7 +1563,7 @@ function VisibleQuickShelf({
       }
 
       // CD-18: ⌘` / Ctrl+` Space flip
-      if (mod && (e.key === "`" || e.code === "Backquote")) {
+      if ((mod || e.ctrlKey) && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         cycleSpace();
         return;
@@ -1706,7 +1702,7 @@ function VisibleQuickShelf({
         if (cur) onPinItem(cur.id, !cur.is_pinned);
         return;
       }
-      if (((mod && e.key === "Backspace") || (e.shiftKey && e.key === "Delete")) && focusedId && activeTab !== "team") {
+      if (!inInput && ((mod && e.key === "Backspace") || (e.shiftKey && e.key === "Delete")) && focusedId && activeTab !== "team") {
         e.preventDefault();
         const target = itemById.get(focusedId);
         if (target) {
@@ -1736,7 +1732,8 @@ function VisibleQuickShelf({
           selectTab("all");
           return;
         }
-        if (!inInput) {
+        // From search or a button, Tab moves to the next control as usual.
+        if (!inInput && !onControl) {
           e.preventDefault();
           const curIdx = Math.max(0, orderedTabs.indexOf(activeTab));
           const delta = e.shiftKey ? -1 : 1;
@@ -1768,7 +1765,8 @@ function VisibleQuickShelf({
       }
 
       // Arrow left/right navigation (Shift+Arrow extends multi-select on personal tabs)
-      if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !inInput) {
+      const step = arrowStep(e, inInput ? searchInputRef.current : null, focusedId !== null && focusedId !== firstId);
+      if (step !== 0) {
         if (activeTab === "team") {
           if (visibleTeamItems.length === 0) return;
           e.preventDefault();
@@ -1776,24 +1774,24 @@ function VisibleQuickShelf({
             0,
             visibleTeamItems.findIndex((t) => t.item.team_item_id === focusedId),
           );
-          const delta = e.key === "ArrowRight" ? 1 : -1;
+          const delta = step;
           const nextIdx = Math.max(0, Math.min(visibleTeamItems.length - 1, idx + delta));
           const nextTeam = visibleTeamItems[nextIdx];
           if (nextTeam) {
             setFocusedId(nextTeam.item.team_item_id);
-            teamCardRefs.current.get(nextTeam.item.team_item_id)?.focus({ preventScroll: false });
+            showCard(teamCardRefs.current.get(nextTeam.item.team_item_id), inInput);
           }
           return;
         }
         if (visiblePersonalCards.length === 0) return;
         e.preventDefault();
         const idx = Math.max(0, visiblePersonalCards.findIndex((c) => c.id === focusedId));
-        const delta = e.key === "ArrowRight" ? 1 : -1;
+        const delta = step;
         const nextIdx = Math.max(0, Math.min(visiblePersonalCards.length - 1, idx + delta));
         const nextCard = visiblePersonalCards[nextIdx];
         if (nextCard) {
           setFocusedId(nextCard.id);
-          cardRefs.current.get(nextCard.id)?.focus({ preventScroll: false });
+          showCard(cardRefs.current.get(nextCard.id), inInput);
           if (e.shiftKey) {
             setSelectedIds((prev) => (prev.includes(nextCard.id) ? prev : [...prev, nextCard.id]));
           }
@@ -1802,7 +1800,7 @@ function VisibleQuickShelf({
       }
 
       // Enter: Paste focused card
-      if (e.key === "Enter" && !inInput && focusedId) {
+      if (e.key === "Enter" && !onControl && focusedId) {
         if (activeTab === "team") {
           const found = visibleTeamItems.find((t) => t.item.team_item_id === focusedId);
           if (found) {
@@ -1829,21 +1827,21 @@ function VisibleQuickShelf({
       }
 
       // Shift+Space: Toggle focused card selection
-      if (e.key === " " && e.shiftKey && !inInput && focusedId && activeTab !== "team") {
+      if (e.key === " " && e.shiftKey && !inInput && !onControl && focusedId && activeTab !== "team") {
         e.preventDefault();
         toggleSelectId(focusedId);
         return;
       }
 
       // Space (empty search): Read-Only Quick Look magnifier (CD-08)
-      if (e.key === " " && !e.shiftKey && !query && !inInput && focusedId && activeTab !== "team") {
+      if (e.key === " " && !e.shiftKey && !query && !inInput && !onControl && focusedId && activeTab !== "team") {
         e.preventDefault();
         setQuickLookId((cur) => (cur === focusedId ? null : focusedId));
         return;
       }
 
       // CD-03 Strict Type-Anywhere Law: ALL bare letters/digits/symbols focus & filter Search!
-      if (!inInput && !mod && !e.altKey && !e.ctrlKey && e.key.length === 1) {
+      if (!inInput && !(onControl && e.key === " ") && !mod && !e.altKey && !e.ctrlKey && e.key.length === 1) {
         e.preventDefault();
         onQueryChange(query + e.key);
         searchInputRef.current?.focus();
@@ -1914,16 +1912,19 @@ function VisibleQuickShelf({
   const syncSelection = async (ids: string[], device: DeviceTabDto) => {
     if (device.is_self) return;
     let confirmed = 0;
-    let failed = 0;
+    let failures = 0;
     for (const id of ids) {
       try {
         if (await api.syncClipToPeer(id, device.device_id)) confirmed++;
       } catch {
-        failed++;
+        failures++;
       }
     }
-    const pending = ids.length - confirmed - failed;
-    showToast(`${device.display_name} · ${confirmed} confirmed · ${pending} pending${failed ? ` · ${failed} unavailable` : ""}`);
+    const pending = ids.length - confirmed - failures;
+    const name = device.display_name;
+    if (failures) showToast(`Couldn't send ${failures} of ${ids.length} clips to ${name}`);
+    else if (pending) showToast(device.online ? `Waiting for ${name} to confirm ${pending} of ${ids.length}` : `${name} is offline. It gets ${pending === 1 ? "this clip" : `${pending} clips`} when it's back.`);
+    else showToast(ids.length === 1 ? `Sent to ${name}` : `Sent ${ids.length} clips to ${name}`);
     onRefresh?.();
   };
 
@@ -1966,16 +1967,13 @@ function VisibleQuickShelf({
     });
   };
 
-  const onlinePeerCount = useMemo(
-    () => eligibleDevices.filter((d) => d.online).length,
-    [eligibleDevices],
-  );
+  const otherDevices = describeOtherDevices(peers);
   const compactUtil = viewportW < 1040;
   const quickLookItem = quickLookId ? itemById.get(quickLookId) ?? null : null;
 
-  const targetLabel = targetAppName || "App";
+  const targetLabel = targetAppName || "app";
   const pasteFooterHint = targetIsElevated
-    ? "↵ Copy (Admin)"
+    ? "↵ Copy (this app runs as administrator)"
     : canAutoPaste
       ? `↵ Paste → ${targetLabel}`
       : "↵ Copy";
@@ -1983,12 +1981,12 @@ function VisibleQuickShelf({
   function renderCardBody(item: PasteItemDto, originOffline: boolean) {
     if (item.otp_info) {
       const cd = computeOtpCountdown(item.expires_at_ms, nowMs, item.created_ms);
-      const digits = Array.from(item.otp_info.code.replace(/[\s-]/g, ""));
+      const digits = Array.from(item.otp_info.code.replace(/[\s-]/g, ""), digit => otpMasking.isMasked(item.id) ? "•" : digit);
       const mid = Math.ceil(digits.length / 2);
       return (
         <>
           <div className="trunc" style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 570 }}>
-            {item.otp_info.service_name || "Verification Code"}
+            {item.otp_info.service_name || "Verification code"}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
             <div style={{ display: "flex", gap: 2 }}>
@@ -2007,7 +2005,7 @@ function VisibleQuickShelf({
             </div>
           </div>
           <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
-            {cd.label} · Slot 1 Auto-Pin
+            {cd.label}
           </div>
         </>
       );
@@ -2032,7 +2030,7 @@ function VisibleQuickShelf({
             {item.thumbnail_data_url ? (
               <img
                 src={item.thumbnail_data_url}
-                alt={item.file_name || "Screenshot"}
+                alt={item.file_name || "Image"}
                 style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
               />
             ) : (
@@ -2054,12 +2052,12 @@ function VisibleQuickShelf({
                   color: "var(--sig-iris)",
                 }}
               >
-                OCR
+                Has text
               </span>
             )}
           </div>
           <div className="trunc" style={{ fontSize: 12, fontWeight: 590 }}>
-            {item.file_name || "Screenshot"}
+            {item.file_name || "Image"}
           </div>
         </>
       );
@@ -2155,8 +2153,8 @@ function VisibleQuickShelf({
             {uncached && originOffline
               ? `Needs ${item.origin_device_name} online · ${formatBytes(item.total_size_bytes)}`
               : uncached
-                ? "Available on demand"
-                : "Cached locally"}
+                ? "Downloads when you use it"
+                : "On this device"}
           </div>
         </>
       );
@@ -2181,27 +2179,18 @@ function VisibleQuickShelf({
               WebkitBoxOrient: "vertical",
             }}
           >
-            {item.preview_text}
+            {item.preview_text.slice(0, CARD_TEXT_CHARS)}
           </div>
           <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-            {item.code_language || "Code snippet"}
+            {item.code_language || "Code"}
           </div>
         </>
       );
     }
 
     if (item.primary_type === "Url") {
-      let host = item.preview_text;
-      let utms = 0;
-      try {
-        const u = new URL(item.preview_text.trim());
-        host = u.hostname.replace(/^www\./, "");
-        for (const k of u.searchParams.keys()) {
-          if (/^(utm_|fbclid|gclid)/i.test(k)) utms++;
-        }
-      } catch {
-        // keep preview_text
-      }
+      const trackers = trackerNote(item);
+      const host = stripTrackingParams(item.preview_text).hostname?.replace(/^www\./, "") ?? item.preview_text.slice(0, CARD_TEXT_CHARS);
       return (
         <>
           <div
@@ -2220,11 +2209,7 @@ function VisibleQuickShelf({
           <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
             {host}
           </div>
-          {utms > 0 && (
-            <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-              -{utms} UTM tracker{utms === 1 ? "" : "s"} stripped
-            </div>
-          )}
+          {trackers && <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{trackers}</div>}
         </>
       );
     }
@@ -2241,7 +2226,7 @@ function VisibleQuickShelf({
           overflow: "hidden",
         }}
       >
-        {item.preview_text}
+        {item.preview_text.slice(0, CARD_TEXT_CHARS)}
       </div>
     );
   }
@@ -2269,7 +2254,7 @@ function VisibleQuickShelf({
                 device_id: dev.device_id,
                 is_pinned_tab: !dev.is_pinned_tab,
               })
-              .then(() => onRefresh?.());
+              .then(() => onRefresh?.(), failed("Couldn't change this device tab"));
           }}
           onClose={() => setOverflowOpen(false)}
         />
@@ -2289,8 +2274,7 @@ function VisibleQuickShelf({
             escalateClipToMain(target, target ? undefined : id);
           }}
           onCopyOcr={(text) => {
-            void api.copyValue(text, null);
-            showToast("Copied OCR text to clipboard");
+            void api.copyValue(text, null).then(() => showToast("Copied text from the image"), failed("Couldn't copy the text"));
           }}
           onClose={() => setQuickLookId(null)}
         />
@@ -2324,9 +2308,9 @@ function VisibleQuickShelf({
                         local_alias: nextName,
                       });
                   void p.then(() => {
-                    showToast(`Renamed tab to ${nextName}`);
+                    showToast(`Renamed to ${nextName}`);
                     onRefresh?.();
-                  });
+                  }, failed("Couldn't rename this device"));
                 }
                 setCtxMenu(null);
               }}
@@ -2360,7 +2344,7 @@ function VisibleQuickShelf({
                   setCtxMenu((prev) => (prev ? { ...prev, renaming: true } : null))
                 }
               >
-                <span>Rename Device…</span>
+                <span>Rename device…</span>
               </button>
               <button
                 type="button"
@@ -2373,24 +2357,24 @@ function VisibleQuickShelf({
                       is_pinned_tab: !dev.is_pinned_tab,
                     })
                     .then(() => {
-                      showToast(dev.is_pinned_tab ? "Unpinned device tab" : "Pinned device tab to Zone B");
+                      showToast(dev.is_pinned_tab ? "Tab unpinned" : "Tab pinned");
                       onRefresh?.();
-                    });
+                    }, failed("Couldn't change this device tab"));
                   setCtxMenu(null);
                 }}
               >
-                <span>{ctxMenu.device.is_pinned_tab ? "Unpin Tab" : "Pin Tab"}</span>
+                <span>{ctxMenu.device.is_pinned_tab ? "Unpin tab" : "Pin tab"}</span>
                 <PinIcon active={ctxMenu.device.is_pinned_tab} size={11} />
               </button>
               <div style={{ padding: "5px 8px", display: "flex", flexDirection: "column", gap: 5 }}>
-                <span className="caps">Hardware Tint</span>
+                <span className="caps">Color</span>
                 <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
                   {DEVICE_TINTS.map((t) => (
                     <button
                       key={t.slot}
                       type="button"
                       title={t.name}
-                      aria-label={`Set tint ${t.name}`}
+                      aria-label={`Use ${t.name}`}
                       style={{
                         width: 15,
                         height: 15,
@@ -2407,7 +2391,7 @@ function VisibleQuickShelf({
                             device_id: ctxMenu.device.device_id,
                             color_slot: t.slot,
                           })
-                          .then(() => onRefresh?.());
+                          .then(() => onRefresh?.(), failed("Couldn't change the color"));
                         setCtxMenu(null);
                       }}
                     />
@@ -2423,7 +2407,7 @@ function VisibleQuickShelf({
                     setCtxMenu(null);
                   }}
                 >
-                  <span>Beam Selection ({selectedIds.length})</span>
+                  <span>Send selection ({selectedIds.length})</span>
                 </button>
               )}
               <button
@@ -2434,7 +2418,7 @@ function VisibleQuickShelf({
                   onEscalateMain();
                 }}
               >
-                <span>View in Main App</span>
+                <span>Open UniSync</span>
                 <ArrowUpRightIcon size={11} />
               </button>
             </>
@@ -2454,7 +2438,7 @@ function VisibleQuickShelf({
           bottom: "auto",
           opacity: isDraggingOut ? 0.45 : 1,
         }}
-        aria-label="Quick Shelf bottom overlay"
+        aria-label="Quick Shelf"
         onClick={(e) => {
           if (isMacCtrlContextClick(e, isMac)) return;
           if (ctxMenu) setCtxMenu(null);
@@ -2474,8 +2458,8 @@ function VisibleQuickShelf({
                 className={`qs-space-btn ${effectiveSpace}`}
                 title={
                   workSafe
-                    ? "Work Safe locked (Personal hidden)"
-                    : `Switch Space: Work → Personal → Both (${modSymbol}\`)`
+                    ? "Work Safe is on, so Personal clips are hidden"
+                    : `Switch between Work, Personal and Both (${formatShortcut("Mod+`", os)})`
                 }
                 onClick={cycleSpace}
               >
@@ -2498,7 +2482,7 @@ function VisibleQuickShelf({
             <button
               type="button"
               className={`qs-tab${activeTab === "all" ? " on" : ""}`}
-              title={`All Personal devices (${isMac ? "⌃0" : "Alt+0"})`}
+              title={`Clips from every device (${isMac ? "⌃0" : "Alt+0"})`}
               onClick={() => selectTab("all")}
             >
               <span>All</span>
@@ -2558,7 +2542,7 @@ function VisibleQuickShelf({
                     <span
                       role="button"
                       tabIndex={-1}
-                      title="Pin this device into Zone B"
+                      title="Keep this tab"
                       style={{ color: "var(--us-accent-fg)", display: "inline-flex" }}
                       onClick={(e) => {
                         if (isMacCtrlContextClick(e, isMac)) {
@@ -2570,9 +2554,9 @@ function VisibleQuickShelf({
                           .setDeviceTabPref({ device_id: dev.device_id, is_pinned_tab: true })
                           .then(() => {
                             setEphemeralDevId(null);
-                            showToast(`Pinned ${dev.display_name} to Zone B`);
+                            showToast(`${dev.display_name} tab pinned`);
                             onRefresh?.();
-                          });
+                          }, failed("Couldn't pin this tab"));
                       }}
                     >
                       <PinIcon active size={11} />
@@ -2592,7 +2576,8 @@ function VisibleQuickShelf({
               <button
                 type="button"
                 className={`qs-tab${overflowOpen ? " on" : ""}`}
-                title={`More devices (${modSymbol}D)`}
+                aria-expanded={overflowOpen}
+                title={`More devices (${formatShortcut("Mod+D", os)})`}
                 onClick={() => {
                   setOverflowOpen((v) => !v);
                   setTypeMenuOpen(false);
@@ -2611,7 +2596,8 @@ function VisibleQuickShelf({
             <button
               type="button"
               className={`qs-tab${activeTab === "pinned" ? " on" : ""}`}
-              title={`Pinned snippets (${modSymbol}⇧P)`}
+              aria-label="Pinned"
+              title={`Pinned clips (${formatShortcut("Mod+Shift+P", os)})`}
               onClick={() => selectTab("pinned")}
             >
               <PinIcon active={activeTab === "pinned"} size={12} />
@@ -2622,7 +2608,8 @@ function VisibleQuickShelf({
               <button
                 type="button"
                 className={`qs-tab team-tab${activeTab === "team" ? " on" : ""}`}
-                title={`Isolated Team Inbox (${modSymbol}⇧I)`}
+                aria-label={unreadTeamCount > 0 ? `Team Inbox, ${unreadTeamCount} waiting` : "Team Inbox"}
+                title={`Team Inbox (${formatShortcut("Mod+Shift+I", os)})`}
                 onClick={() => selectTab("team")}
               >
                 <TeamDiamondMark size={10} />
@@ -2683,7 +2670,9 @@ function VisibleQuickShelf({
               type="button"
               className={`btn sm icon-only${typeFilter !== "all" || typeMenuOpen ? " pri" : ""}`}
               title="Filter by content type"
-              aria-label="Filter by content type"
+              aria-label={typeFilter === "all" ? "Filter by content type" : `Showing ${TYPE_FILTER_OPTIONS.find(opt => opt.id === typeFilter)?.label}. Change filter`}
+              aria-haspopup="menu"
+              aria-expanded={typeMenuOpen}
               onClick={() => {
                 setTypeMenuOpen((v) => !v);
                 setOverflowOpen(false);
@@ -2691,27 +2680,30 @@ function VisibleQuickShelf({
             >
               <FilterIcon active={typeFilter !== "all"} size={13} />
             </button>
-
-            {typeMenuOpen && (
-              <div className="dropdown-menu" style={{ bottom: "calc(100% + 6px)", top: "auto", right: 0 }}>
-                {TYPE_FILTER_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`dropdown-item${typeFilter === opt.id ? " on" : ""}`}
-                    onClick={() => {
-                      setTypeFilter(opt.id);
-                      setTypeMenuOpen(false);
-                    }}
-                  >
-                    <span>{opt.label}</span>
-                    {typeFilter === opt.id && <CheckIcon size={11} />}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
         </div>
+
+        {/* Inside the drawer, because the window ends at its top edge. */}
+        {typeMenuOpen && (
+          <div className="dropdown-menu qs-type-menu" role="menu" aria-label="Content type">
+            {TYPE_FILTER_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={typeFilter === opt.id}
+                className={`dropdown-item${typeFilter === opt.id ? " on" : ""}`}
+                onClick={() => {
+                  setTypeFilter(opt.id);
+                  setTypeMenuOpen(false);
+                }}
+              >
+                <span>{opt.label}</span>
+                {typeFilter === opt.id && <CheckIcon size={11} aria-hidden="true" />}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* ROW 2 (188px): Context-Adaptive 216x164px Card Rail (or Privacy Veil / Escape Rail) */}
         <div
@@ -2725,13 +2717,13 @@ function VisibleQuickShelf({
             visibleTeamItems.length === 0 ? (
               <div className="qs-escape-rail">
                 <div>
-                  <div style={{ fontSize: 12.5, fontWeight: 620 }}>Team Inbox is clear</div>
+                  <div style={{ fontSize: 12.5, fontWeight: 620 }}>Nothing waiting in Team Inbox</div>
                   <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
-                    Accepted push-only LAN Team bundles appear here isolated from My Clips.
+                    Items your team sends you appear here, separate from your own clips.
                   </div>
                 </div>
                 <button type="button" className="btn sm" onClick={() => selectTab("all")}>
-                  Back to Personal
+                  Show your clips
                 </button>
               </div>
             ) : (
@@ -2752,9 +2744,6 @@ function VisibleQuickShelf({
                       isCtxTarget ? " ctx-target" : ""
                     }`}
                     onFocus={() => setFocusedId(item.team_item_id)}
-                    onMouseEnter={() => {
-                      if (!clipCtxMenu && !teamCtxMenu) setFocusedId(item.team_item_id);
-                    }}
                     onContextMenu={(e) => openTeamContextMenuForPointer(e, item)}
                     onClick={(e) => {
                       if (isMacCtrlContextClick(e, isMac)) {
@@ -2802,7 +2791,7 @@ function VisibleQuickShelf({
                             }}
                           >
                             <ShieldWarningIcon size={12} color="var(--sig-amber)" />
-                            <span>Shielded team clip</span>
+                            <span>Marked sensitive</span>
                           </div>
                           <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
                             Right-click to reveal
@@ -2842,9 +2831,9 @@ function VisibleQuickShelf({
                               : "personal"
                             : null;
                           void api.promoteTeamItem(item.team_item_id, targetSpace).then(() => {
-                            showToast("Saved to My Clips");
+                            showToast("Saved to your clips");
                             onRefresh?.();
-                          });
+                          }, failed("Couldn't save the team clip"));
                         }}
                       >
                         {item.promoted_paste_id ? "Saved" : "Save"}
@@ -2859,21 +2848,25 @@ function VisibleQuickShelf({
               <div>
                 <div style={{ fontSize: 12.5, fontWeight: 620 }}>
                   {activeDeviceObj
-                    ? `No matches in ${activeDeviceObj.display_name}`
-                    : "No clips match this view"}
+                    ? `No matching clips from ${activeDeviceObj.display_name}`
+                    : query.trim()
+                      ? "No clips match your search"
+                      : activeTab === "pinned"
+                        ? "No pinned clips yet"
+                        : typeFilter === "all" ? "Nothing here yet" : `No ${TYPE_FILTER_OPTIONS.find(opt => opt.id === typeFilter)?.label.toLowerCase()} yet`}
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                   {isDeviceTab && totalRemoteHitCount > 0
                     ? `Found ${totalRemoteHitCount} clip${totalRemoteHitCount === 1 ? "" : "s"} on ${remoteHits
                         .slice(0, 2)
                         .map((h) => h.device_name)
-                        .join(" & ")} — Press Tab to Search All`
-                    : "Try clearing search or switching filters."}
+                        .join(" and ")}. Press Tab to search every device.`
+                    : query.trim() || typeFilter !== "all" ? "Clear the search or show every type." : "Copy something and it will show up here."}
                 </div>
               </div>
               {isDeviceTab && totalRemoteHitCount > 0 ? (
                 <button type="button" className="btn sm pri" onClick={() => selectTab("all")}>
-                  <span>Search All ({totalRemoteHitCount})</span>
+                  <span>Search every device</span>
                   <span className="kbd" style={{ marginLeft: 3 }}>
                     Tab
                   </span>
@@ -2887,7 +2880,7 @@ function VisibleQuickShelf({
                     setTypeFilter("all");
                   }}
                 >
-                  Reset Filter
+                  Show all clips
                 </button>
               )}
             </div>
@@ -2902,6 +2895,8 @@ function VisibleQuickShelf({
               );
               const showTopHairline = !isDeviceTab;
               const isCtxTarget = resolvedClipMenu?.anchorItemId === item.id;
+              const mark = receiptMark(computeDeliveryReceipt(item, peers));
+              const title = clipDisplayTitle(item, otpMasking.isMasked(item.id));
 
               return (
                 <article
@@ -2915,13 +2910,12 @@ function VisibleQuickShelf({
                   className={`qs-card${focusedId === item.id ? " focused" : ""}${
                     isSelected ? " selected" : ""
                   }${isCtxTarget ? " ctx-target" : ""}`}
+                  aria-label={`${clipTypeLabel(item)}: ${title}`}
+                  aria-current={focusedId === item.id ? "true" : undefined}
                   draggable
                   onFocus={() => setFocusedId(item.id)}
                   onDragStart={(e) => handleCardDragStart(e, item)}
                   onDragEnd={handleCardDragEnd}
-                  onMouseEnter={() => {
-                    if (!clipCtxMenu && !teamCtxMenu) setFocusedId(item.id);
-                  }}
                   onContextMenu={(e) => openClipContextMenuForPointer(e, item)}
                   onClick={(e) => {
                     if (isMacCtrlContextClick(e, isMac)) {
@@ -2959,7 +2953,7 @@ function VisibleQuickShelf({
                         }}
                       />
                       <span className="caps trunc" style={{ color: "var(--ink-2)" }}>
-                        {cardTypeLabel(item)}
+                        {clipTypeLabel(item)}
                       </span>
                     </div>
 
@@ -2968,7 +2962,7 @@ function VisibleQuickShelf({
                         type="button"
                         className="btn xs icon-only"
                         style={{ width: 18, height: 18, border: "none", color: "var(--ink-3)" }}
-                        title="Read-only Quick Look (Space)"
+                        title="Quick Look (Space)"
                         aria-label="Quick Look"
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
@@ -2982,17 +2976,14 @@ function VisibleQuickShelf({
                         <EyeIcon size={11} />
                       </button>
 
-                      {idx < 9 && (
-                        <span className="kbd qs-keycap">
-                          {isMac ? `⌘${idx + 1}` : `^${idx + 1}`}
-                        </span>
-                      )}
+                      {idx < 9 && modifierHeld && <span className="kbd qs-keycap">{idx + 1}</span>}
 
                       <button
                         type="button"
                         className={`qs-ord-chk qs-chk-wrap${isSelected ? " on" : ""}`}
-                        title={`Select across tabs (${modSymbol}+Click or ⇧Space)`}
-                        aria-label={isSelected ? `Deselect item ${ordIdx + 1}` : "Select item"}
+                        title={`Select (${formatShortcut("Shift+Space", os)})`}
+                        aria-label={`Select ${title}`}
+                        aria-pressed={isSelected}
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
                             e.stopPropagation();
@@ -3023,11 +3014,9 @@ function VisibleQuickShelf({
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                           <span className="mono" style={{ color: "var(--ink-3)" }}>
-                            {clipTelemetry(item)}
+                            {clipSizeLabel(item)}
                           </span>
-                          <span className="mono" style={{ color: "var(--sig-em)" }}>
-                            ✓✓
-                          </span>
+                          {mark && <span className={`row-mark ${mark.kind}`} title={mark.label} role="img" aria-label={mark.label}>{mark.glyph}</span>}
                         </div>
                       </>
                     ) : (
@@ -3054,9 +3043,7 @@ function VisibleQuickShelf({
                           <span className="mono" style={{ color: "var(--ink-3)" }}>
                             {formatTimeAgoShort(item.updated_ms, nowMs)}
                           </span>
-                          <span className="mono" style={{ color: "var(--sig-em)" }}>
-                            ✓✓
-                          </span>
+                          {mark && <span className={`row-mark ${mark.kind}`} title={mark.label} role="img" aria-label={mark.label}>{mark.glyph}</span>}
                         </div>
                       </>
                     )}
@@ -3069,8 +3056,9 @@ function VisibleQuickShelf({
 
         {/* ROW 3 (36px): CD-06 & CD-07 In-Place Footer Morph (ZERO height jump!) */}
         {selectedIds.length > 0 ? (
-          <footer className="qs-row3 morph-sel" aria-label="Multi-select action dock">
+          <footer className="qs-row3 morph-sel" aria-label="Selected clips">
             <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+              {footerMessage}
               <span className="dot accent" aria-hidden="true" />
               <span className="mono trunc" style={{ fontWeight: 660, color: "var(--ink-1)" }}>
                 {selectedIds.length} selected · {selectionMeta.deviceCount} device
@@ -3089,11 +3077,11 @@ function VisibleQuickShelf({
                 <span
                   className="btn xs amb"
                   style={{ cursor: "default" }}
-                  title="Sensitive Item Shield will auto-exclude secrets in Team Dispatch"
+                  title="Left out when you send to a team, unless you add them there"
                 >
                   <ShieldWarningIcon size={11} color="var(--sig-amber)" />
                   <span>
-                    {selectionMeta.secretCount} secret{selectionMeta.secretCount === 1 ? "" : "s"} excluded
+                    {selectionMeta.secretCount} may be sensitive
                   </span>
                 </span>
               )}
@@ -3104,13 +3092,13 @@ function VisibleQuickShelf({
                 <button
                   type="button"
                   className="btn sm accent"
-                  title={`Load selected clips into FIFO Paste Stack (${modSymbol}⇧E)`}
+                  title={`Paste these one after another (${formatShortcut("Mod+Shift+E", os)})`}
                   onClick={handleLoadSelectionToStack}
                 >
                   <LayersIcon active size={11} />
-                  <span>Load Stack</span>
+                  <span>Add to paste queue</span>
                   <span className="mono hide-sm" style={{ opacity: 0.75 }}>
-                    {modSymbol}⇧E
+                    {formatShortcut("Mod+Shift+E", os)}
                   </span>
                 </button>
               )}
@@ -3122,7 +3110,7 @@ function VisibleQuickShelf({
                 onClick={handleBatchPin}
               >
                 <PinIcon size={11} />
-                <span>Pin</span>
+                <span>{selectionMeta.items.every((it) => it.is_pinned) ? "Unpin" : "Pin"}</span>
               </button>
 
               <button
@@ -3132,19 +3120,19 @@ function VisibleQuickShelf({
                 onClick={handleBatchDelete}
               >
                 <TrashIcon size={11} />
-                <span>Del</span>
+                <span>Delete</span>
               </button>
 
               <button
                 type="button"
                 className="btn sm cyan-pri"
-                title={`Open Split-Route Team Dispatch Studio (${modSymbol}⇧S)`}
+                title={`Send to people in your team (${formatShortcut("Mod+Shift+S", os)})`}
                 onClick={handleShareToTeam}
               >
                 <TeamDiamondMark size={10} />
-                <span>Share to Team ({selectedIds.length})…</span>
+                <span>Send to team…</span>
                 <span className="mono hide-sm" style={{ opacity: 0.75 }}>
-                  {modSymbol}⇧S
+                  {formatShortcut("Mod+Shift+S", os)}
                 </span>
               </button>
             </div>
@@ -3152,23 +3140,7 @@ function VisibleQuickShelf({
         ) : (
           <footer className="qs-row3">
             <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ink-2)", minWidth: 0 }}>
-              {toast ? (
-                <>
-                  <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
-                    {!privacyVeil && toast.detail ? `${toast.title} · ${toast.detail}` : toast.title}
-                  </span>
-                  {!privacyVeil && toast.actionLabel && toast.onAction && (
-                    <button
-                      type="button"
-                      className="btn xs"
-                      style={{ height: 18, padding: "0 6px", fontSize: 12, flexShrink: 0 }}
-                      onClick={toast.onAction}
-                    >
-                      {toast.actionLabel}
-                    </button>
-                  )}
-                </>
-              ) : activeDeviceObj && !activeDeviceObj.online ? (
+              {footerMessage ?? (activeDeviceObj && !activeDeviceObj.online ? (
                 <>
                   <span className="dot off" aria-hidden="true" />
                   <span className="mono trunc">
@@ -3177,22 +3149,20 @@ function VisibleQuickShelf({
                 </>
               ) : (
                 <>
-                  <span className="dot" aria-hidden="true" />
-                  <span className="mono trunc">
-                    Direct LAN · {onlinePeerCount}/{Math.max(1, eligibleDevices.length)} online
-                  </span>
+                  <span className={`dot${otherDevices.online ? "" : " off"}`} aria-hidden="true" />
+                  <span className="trunc">{otherDevices.label}</span>
                 </>
-              )}
+              ))}
             </div>
 
             <div className="mono hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
-              {pasteFooterHint} · ⇧↵ Plain · ␣ Look · ⇧␣ Select
+              {pasteFooterHint} · {formatShortcut("Shift+Enter", os)} plain text · {formatShortcut("Mod+1", os)}–9 paste by number
             </div>
 
             <button
               type="button"
               className="btn xs"
-              title={`Open in Main Split (${modSymbol}O)`}
+              title={`Open in UniSync (${formatShortcut("Mod+O", os)})`}
               onClick={() => {
                 if (activeTab === "team") {
                   escalateClipToMain(null);
@@ -3203,7 +3173,7 @@ function VisibleQuickShelf({
               }}
             >
               <ArrowUpRightIcon size={11} />
-              <span>Main</span>
+              <span>Open UniSync</span>
             </button>
           </footer>
         )}

@@ -48,7 +48,7 @@ const original = new Map<string, PropertyDescriptor | undefined>();
 beforeEach(async () => {
   win = new Window({ url: "https://unisync.test/" });
   const globals = {
-    window: win, document: win.document, localStorage: win.localStorage, HTMLElement: win.HTMLElement,
+    window: win, document: win.document, localStorage: win.localStorage, HTMLElement: win.HTMLElement, HTMLInputElement: win.HTMLInputElement, HTMLTextAreaElement: win.HTMLTextAreaElement,
     isTauri: true, IS_REACT_ACT_ENVIRONMENT: true,
   };
   for (const [name, value] of Object.entries(globals)) {
@@ -707,4 +707,161 @@ test("transparent overlay windows mark data-surface=transparent and styles.css b
   await mount(<OtpPillWindow />);
   expect(document.documentElement.dataset.window).toBe("otp-pill");
   expect(document.documentElement.dataset.surface).toBe("transparent");
+});
+
+async function press(key: string, options: KeyboardEventInit = {}, target: EventTarget = document.activeElement ?? document.body) {
+  const event = new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }) as unknown as KeyboardEvent;
+  await act(async () => { target.dispatchEvent(event); await Bun.sleep(5); });
+  return event;
+}
+const clips = [
+  { ...clip, id: "newest", preview_text: "newest note", updated_ms: Date.now() },
+  { ...clip, id: "meeting", preview_text: "meeting notes", updated_ms: Date.now() - 1000 },
+  { ...clip, id: "older", preview_text: "\n\n  older meeting\nsecond line", updated_ms: Date.now() - 2000 },
+];
+async function openOverlay(mode: "shelf" | "stack", more: object = {}) {
+  await mount(<QuickOverlayHost />);
+  await act(async () => { await emit("unisync://overlay-open", { mode, privacy_veil: false, can_auto_paste: true, ...more }); await Bun.sleep(20); });
+  return document.querySelector<HTMLInputElement>('input[type="text"], input[type="search"]')!;
+}
+const pasted = () => callsWithArgs.filter(call => call.command === "paste_item").map(call => (call.args as { itemId: string }).itemId);
+
+for (const mode of ["shelf", "stack"] as const) {
+  test(`${mode}: typing then Enter pastes the match, and editing the search never deletes`, async () => {
+    replies.list_items = clips;
+    replies.paste_item = clip;
+    try {
+      const search = await openOverlay(mode);
+      await type('input[type="text"], input[type="search"]', "meeting");
+      search.focus();
+      await press("Backspace", { ctrlKey: true });
+      await press("Delete", { shiftKey: true });
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(document.body.textContent).not.toContain("Deleted 1 clip");
+      await press("Enter", { isComposing: true });
+      expect(pasted()).toEqual([]);
+      await press("Enter");
+      expect(pasted()).toEqual(["meeting"]);
+      await press("ArrowDown");
+      await press("Enter");
+      expect(pasted()).toEqual(["meeting", "older"]);
+    } finally {
+      replies.list_items = [clip];
+      delete replies.paste_item;
+    }
+  });
+
+  test(`${mode}: a clip arriving does not move the choice`, async () => {
+    replies.list_items = clips.slice(1);
+    replies.paste_item = clip;
+    try {
+      await openOverlay(mode);
+      await press("ArrowDown");
+      replies.list_items = clips;
+      await act(async () => { await Bun.sleep(720); await emit("unisync://changed"); await Bun.sleep(700); });
+      expect(document.body.textContent).toContain("newest note");
+      await press("Enter");
+      expect(pasted()).toEqual(["older"]);
+    } finally {
+      replies.list_items = [clip];
+      delete replies.paste_item;
+    }
+  });
+
+  test(`${mode}: a failed paste comes back with the reason`, async () => {
+    rejected = { paste_item: "Accessibility permission is missing" };
+    try {
+      await openOverlay(mode);
+      calls.length = 0;
+      await press("Enter");
+      expect(document.body.textContent).toContain("Couldn't paste");
+      expect(document.body.textContent).toContain("needs Accessibility permission");
+      expect(calls).toContain("open_quick_overlay");
+      expect(calls).not.toContain("hide_quick_overlay");
+    } finally {
+      rejected = {};
+    }
+  });
+
+  test(`${mode}: codes follow the masking setting`, async () => {
+    const code = { ...clip, id: "code", preview_text: "Your code is 482913", expires_at_ms: Date.now() + 60_000,
+      otp_info: { code: "482913", normalized_code: "482913", service_name: "GitHub", channel: "sms", confidence: 1 } };
+    replies.list_items = [code];
+    const config = replies.get_otp_config;
+    replies.get_otp_config = { ...DEFAULT_OTP_CONFIG, mask_by_default: true };
+    const digits = () => document.body.textContent!.replace(/\s/g, "");
+    try {
+      await openOverlay(mode);
+      expect(digits()).toContain("GitHub");
+      expect(digits()).not.toContain("482913");
+      await act(async () => { await emit("unisync://otp-config-changed", DEFAULT_OTP_CONFIG); await emit("otp-config-changed", DEFAULT_OTP_CONFIG); });
+    } finally {
+      replies.list_items = [clip];
+      replies.get_otp_config = config;
+    }
+  });
+}
+
+test("the Space chosen in the Shelf survives unrelated changes", async () => {
+  const previous = replies.get_spaces_state;
+  const spaces = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };
+  replies.get_spaces_state = spaces;
+  replies.get_shelf_tab_state = { spaces_enabled: true, devices: [], zero_clip_devices: [], archived_devices: [], active_team_circles_count: 0, unread_team_inbox_count: 0 };
+  replies.list_items = [{ ...clip, id: "w", preview_text: "work clip", space_id: "work" }, { ...clip, id: "p", preview_text: "home clip", space_id: "personal" }];
+  try {
+    await openOverlay("shelf");
+    expect(document.body.textContent).toContain("home clip");
+    await press("`", { ctrlKey: true });
+    expect(document.body.textContent).toContain("work clip");
+    await act(async () => {
+      await emit("unisync://spaces-changed", { ...spaces, routing_rules: [{ id: "r" }] });
+      await emit("unisync://changed");
+      await Bun.sleep(700);
+    });
+    expect(document.body.textContent).toContain("work clip");
+  } finally {
+    replies.get_spaces_state = previous;
+    replies.get_shelf_tab_state = null;
+    replies.list_items = [clip];
+  }
+});
+
+test("a failed read keeps what an overlay already shows", async () => {
+  await openOverlay("stack");
+  expect(document.body.textContent).toContain("private clip");
+  rejected = { list_items: "database is locked", list_active_otps: "database is locked" };
+  try {
+    await act(async () => { await emit("unisync://changed"); await Bun.sleep(700); });
+    expect(document.body.textContent).toContain("private clip");
+  } finally {
+    rejected = {};
+  }
+});
+
+test("overlay search also finds clips beyond the recent ones", async () => {
+  replies.search_items = [{ ...clip, id: "ancient", preview_text: "ancient invoice", updated_ms: 1 }];
+  try {
+    await openOverlay("stack");
+    expect(document.body.textContent).not.toContain("ancient invoice");
+    await type('input[type="text"]', "invoice");
+    await act(async () => { await Bun.sleep(200); });
+    expect(document.body.textContent).toContain("ancient invoice");
+  } finally {
+    replies.search_items = [clip];
+  }
+});
+
+test("the delete question starts on Cancel", async () => {
+  replies.list_items = [{ ...clip, is_pinned: true }];
+  try {
+    await openOverlay("stack");
+    const row = document.querySelector<HTMLElement>('[data-clip-id="sample"]')!;
+    row.focus();
+    await press("Backspace", { ctrlKey: true }, row);
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await act(async () => { await Bun.sleep(30); });
+    expect(document.activeElement?.textContent).toContain("Cancel");
+  } finally {
+    replies.list_items = [clip];
+  }
 });

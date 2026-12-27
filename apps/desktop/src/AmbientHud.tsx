@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
+import { describeError } from "./errors";
+import { useOtpMasking } from "./otp-mask";
+import { copyQueueAsOneText, queueInOrder, queueItemTitle, queueOrderLabel } from "./paste-queue";
 import { useContentPrivacy } from "./privacy";
+import { detectOs, formatShortcut } from "./shortcuts";
 import {
   CheckDoubleIcon,
   CheckIcon,
@@ -14,10 +18,8 @@ import {
   UndoIcon,
 } from "./icons";
 import { OtpPillCard } from "./OtpPill";
-import { DEFAULT_OTP_CONFIG } from "./smart";
 import type {
   AmbientHudStateDto,
-  OtpConfigDto,
   PasteItemDto,
   PasteStackStateDto,
   TeamArrivalOfferDto,
@@ -28,10 +30,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-}
-
-function isMacOs(): boolean {
-  return typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
 }
 
 // =============================================================================
@@ -45,8 +43,10 @@ export interface PasteStackHudPillProps {
   onPasteNext: () => void;
   onToggleMode: () => void;
   onUndo: () => void;
-  onPasteAllJoined?: (separator: string) => void;
+  onCopyJoined?: (separator: string) => void;
   onDisarm: () => void;
+  /** Why the last action failed. */
+  problem?: string | null;
 }
 
 export function PasteStackHudPill({
@@ -56,8 +56,9 @@ export function PasteStackHudPill({
   onPasteNext,
   onToggleMode,
   onUndo,
-  onPasteAllJoined,
+  onCopyJoined,
   onDisarm,
+  problem = null,
 }: PasteStackHudPillProps) {
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -71,16 +72,9 @@ export function PasteStackHudPill({
     return null;
   }
 
-  const nextItem =
-    stack.items.length > 0
-      ? stack.mode === "fifo"
-        ? stack.items[0]
-        : stack.items[stack.items.length - 1]
-      : null;
-
-  const modeLabel = stack.mode === "fifo" ? "FIFO" : "LIFO";
-  const nextShortcut = isMacOs() ? "⌃⇧V" : "Ctrl+Alt+⇧V";
-  const isMenuOpen = menuOpen && Boolean(onPasteAllJoined) && stack.items.length > 1;
+  const nextItem = queueInOrder(stack)[0];
+  const nextShortcut = formatShortcut(detectOs() === "mac" ? "Ctrl+Shift+V" : "Ctrl+Alt+Shift+V");
+  const isMenuOpen = menuOpen && Boolean(onCopyJoined) && stack.items.length > 1;
   const dropdownPositionStyle =
     menuPlacement === "down"
       ? { right: 0, top: "calc(100% + 6px)", bottom: "auto", zIndex: 60 }
@@ -99,14 +93,14 @@ export function PasteStackHudPill({
         zIndex: isMenuOpen ? 60 : undefined,
       }}
       role="status"
-      aria-label="Sequential Paste Stack HUD"
+      aria-label="Paste queue"
     >
       <span className="dot accent" aria-hidden="true" />
       {justCompleted && stack.items.length === 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           <CheckDoubleIcon active size={13} color="var(--sig-em)" />
           <span className="mono trunc" style={{ fontSize: 12, fontWeight: 620, color: "var(--sig-em)" }}>
-            Queue complete · Auto-disarmed
+            Queue finished
           </span>
         </div>
       ) : (
@@ -115,19 +109,20 @@ export function PasteStackHudPill({
             type="button"
             className="btn xs accent mono"
             style={{ height: 22, padding: "0 6px", fontSize: 12 }}
-            title="Switch between FIFO and LIFO order"
+            title={`Reverse the paste order. Now ${queueOrderLabel(stack)}`}
             onClick={onToggleMode}
           >
             <LayersIcon active size={10} />
-            <span>{modeLabel}</span>
-            <span>⇄</span>
+            <span>Reverse</span>
           </button>
 
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="mono trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
-              {nextItem
-                ? `[1/${stack.items.length}] ${nextItem.preview_text.replace(/\s+/g, " ").trim()}`
-                : `${modeLabel} Armed · Copy to queue`}
+              {problem
+                ? <span role="alert" title={problem} style={{ color: "var(--sig-rose)" }}>{problem}</span>
+                : nextItem
+                  ? `${stack.items.length} left · ${queueItemTitle(nextItem)}`
+                  : "Copy something to queue it"}
             </div>
           </div>
 
@@ -136,24 +131,24 @@ export function PasteStackHudPill({
             className="btn xs pri"
             disabled={stack.items.length === 0}
             onClick={onPasteNext}
-            title={`Paste next queued item (${nextShortcut})`}
+            title={`Paste the next clip (${nextShortcut})`}
           >
-            <span>Paste Next</span>
+            <span>Paste next</span>
           </button>
 
           {stack.can_undo_last_pop && (
             <button
               type="button"
               className="btn xs icon-only"
-              title="Undo Last Pop (re-queue)"
-              aria-label="Undo Last Pop"
+              title="Put the last clip back"
+              aria-label="Put the last clip back"
               onClick={onUndo}
             >
               <UndoIcon size={11} />
             </button>
           )}
 
-          {onPasteAllJoined && stack.items.length > 1 && (
+          {onCopyJoined && stack.items.length > 1 && (
             <div style={{ position: "relative" }}>
               <button
                 type="button"
@@ -177,30 +172,30 @@ export function PasteStackHudPill({
                     className="dropdown-item"
                     onClick={() => {
                       setMenuOpen(false);
-                      onPasteAllJoined("\n");
+                      onCopyJoined("\n");
                     }}
                   >
-                    <span>Paste All Joined (Newline)</span>
+                    <span>Copy all, one per line</span>
                   </button>
                   <button
                     type="button"
                     className="dropdown-item"
                     onClick={() => {
                       setMenuOpen(false);
-                      onPasteAllJoined("\t");
+                      onCopyJoined("\t");
                     }}
                   >
-                    <span>Paste All Joined (Tab)</span>
+                    <span>Copy all, split by tabs</span>
                   </button>
                   <button
                     type="button"
                     className="dropdown-item"
                     onClick={() => {
                       setMenuOpen(false);
-                      onPasteAllJoined(", ");
+                      onCopyJoined(", ");
                     }}
                   >
-                    <span>Paste All Joined (Comma)</span>
+                    <span>Copy all, split by commas</span>
                   </button>
                 </div>
               )}
@@ -210,8 +205,8 @@ export function PasteStackHudPill({
           <button
             type="button"
             className="btn xs icon-only"
-            title="Disarm Paste Stack"
-            aria-label="Disarm Paste Stack"
+            title="Clear the paste queue"
+            aria-label="Clear the paste queue"
             onClick={onDisarm}
           >
             <CloseIcon size={11} />
@@ -235,16 +230,37 @@ export interface TeamArrivalBladeCardProps {
     acceptedItemIds?: string[];
     autoAcceptSender?: boolean;
   }) => void;
+  busy?: boolean;
+  /** Why the last reply failed. */
+  problem?: string | null;
 }
 
-export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArrivalBladeCardProps) {
+export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = false, problem = null }: TeamArrivalBladeCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [inspectedSensitive, setInspectedSensitive] = useState(false);
   const [autoAcceptSender, setAutoAcceptSender] = useState(false);
+  const [shrunk, setShrunk] = useState(false);
   const [checkedIds, setCheckedIds] = useState<string[]>(() => offer.items.map((it) => it.item_id));
 
   // CD-15: Hard-suppress rich Team Arrival Blade whenever Privacy Veil is ON!
   if (privacyVeil) return null;
+
+  // Closing the card is not an answer, so it only gets out of the way.
+  if (shrunk) {
+    return (
+      <button
+        type="button"
+        className="edge-blade ambient-satellite"
+        style={{ position: "relative", right: "auto", top: "auto", width: "100%", padding: "7px 10px", textAlign: "left" }}
+        aria-label={`Show the offer from ${offer.sender_display_name}`}
+        onClick={() => setShrunk(false)}
+      >
+        <span className="trunc" style={{ fontSize: 12, color: "var(--ink-1)" }}>
+          {offer.sender_display_name} · {offer.items.length} item{offer.items.length === 1 ? "" : "s"} waiting · Show
+        </span>
+      </button>
+    );
+  }
 
   const isRedacted = offer.has_sensitive_items && !inspectedSensitive;
   const selectedCount = checkedIds.length;
@@ -258,18 +274,19 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
       className="edge-blade ambient-satellite"
       style={{ position: "relative", right: "auto", top: "auto", width: "100%" }}
       role="dialog"
-      aria-label={`Team Arrival from ${offer.sender_display_name} in ${offer.team_circle_name}`}
+      aria-label={`${offer.sender_display_name} wants to send you clips in ${offer.team_circle_name}`}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
         <span className="caps" style={{ color: "var(--sig-cyan)", display: "inline-flex", alignItems: "center", gap: 5 }}>
           <TeamDiamondMark size={10} />
-          <span>TEAM ARRIVAL · {offer.team_circle_name}</span>
+          <span>{offer.team_circle_name}</span>
         </span>
         <button
           type="button"
           className="btn xs icon-only"
-          aria-label="Decline offer"
-          onClick={() => onRespond({ dispatchId: offer.dispatch_id, action: "decline" })}
+          aria-label="Shrink offer"
+          title="Shrink. The offer keeps waiting for your answer"
+          onClick={() => setShrunk(true)}
         >
           <CloseIcon size={11} />
         </button>
@@ -315,7 +332,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, color: "var(--sig-amber)", fontSize: 12 }}>
             <ShieldWarningIcon active size={14} color="var(--sig-amber)" />
-            <span className="trunc">Sensitive item flagged — previews blurred</span>
+            <span className="trunc">May contain private details, so previews are hidden</span>
           </div>
           <button
             type="button"
@@ -323,7 +340,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
             onClick={() => setInspectedSensitive(true)}
           >
             <EyeIcon size={11} />
-            <span>Inspect</span>
+            <span>Show</span>
           </button>
         </div>
       ) : (
@@ -334,7 +351,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
               <div
                 key={it.item_id}
                 className={`blade-thumb${blurThis ? " blurred-sensitive" : ""}`}
-                title={blurThis ? "Redacted sensitive item" : it.file_name || it.preview_text}
+                title={blurThis ? "Hidden, may be private" : it.file_name || it.preview_text}
               >
                 {it.thumbnail_data_url ? (
                   <img
@@ -380,13 +397,16 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
             const checked = checkedIds.includes(it.item_id);
             const title =
               it.marked_sensitive && !inspectedSensitive
-                ? "Redacted Sensitive Item"
+                ? "Hidden, may be private"
                 : it.file_name || it.preview_text.replace(/\s+/g, " ").trim() || it.primary_type;
             return (
-              <div
+              <button
+                type="button"
                 key={it.item_id}
                 className="dev-row"
-                style={{ padding: "5px 7px", cursor: "pointer" }}
+                role="checkbox"
+                aria-checked={checked}
+                style={{ padding: "5px 7px", width: "100%", textAlign: "left" }}
                 onClick={() => toggleItem(it.item_id)}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -400,18 +420,20 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
                 <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)", flexShrink: 0 }}>
                   {formatBytes(it.total_size_bytes)}
                 </span>
-              </div>
+              </button>
             );
           })}
         </div>
       )}
+
+      {problem && <p role="alert" style={{ margin: 0, fontSize: 12, color: "var(--sig-rose)" }}>{problem}</p>}
 
       <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
         <button
           type="button"
           className="btn sm cyan-pri"
           style={{ flex: 1, justifyContent: "center" }}
-          disabled={expanded && selectedCount === 0}
+          disabled={busy || (expanded && selectedCount === 0)}
           onClick={() =>
             onRespond({
               dispatchId: offer.dispatch_id,
@@ -424,8 +446,8 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
           <CheckIcon size={11} />
           <span>
             {expanded
-              ? `Accept Selected (${selectedCount})`
-              : `Accept All (${offer.items.length})`}
+              ? `Accept selected (${selectedCount})`
+              : `Accept all (${offer.items.length})`}
           </span>
         </button>
         <button
@@ -433,34 +455,21 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond }: TeamArri
           className="btn sm"
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? "Hide" : "Pick Items…"}
+          {expanded ? "Hide" : "Choose items…"}
         </button>
         <button
           type="button"
           className="btn sm rose"
+          disabled={busy}
           onClick={() => onRespond({ dispatchId: offer.dispatch_id, action: "decline" })}
         >
           Decline
         </button>
       </div>
 
-      <label
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 6,
-          fontSize: 12,
-          color: "var(--ink-3)",
-          cursor: "pointer",
-        }}
-        onClick={() => setAutoAcceptSender((v) => !v)}
-      >
-        <span className={`row-chk${autoAcceptSender ? " on" : ""}`} style={{ width: 13, height: 13 }}>
-          {autoAcceptSender && <CheckIcon size={8} />}
-        </span>
-        <span>
-          Auto-accept from {offer.sender_display_name} in {offer.team_circle_name} (stays in Team Inbox)
-        </span>
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--ink-3)", cursor: "pointer" }}>
+        <input type="checkbox" checked={autoAcceptSender} onChange={(event) => setAutoAcceptSender(event.target.checked)} />
+        <span>Always accept from {offer.sender_display_name} in {offer.team_circle_name}</span>
       </label>
     </section>
   );
@@ -482,10 +491,12 @@ const EMPTY_STACK: PasteStackStateDto = {
 
 export function AmbientHudWindow() {
   const { hidden } = useContentPrivacy();
-  const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
+  const masking = useOtpMasking();
+  const [problem, setProblem] = useState<{ about: string; text: string } | null>(null);
+  const [autoCopiedId, setAutoCopiedId] = useState<string | null>(null);
+  const [busyOfferId, setBusyOfferId] = useState<string | null>(null);
   const [activeOtps, setActiveOtps] = useState<PasteItemDto[]>([]);
   const [otpIndex, setOtpIndex] = useState(0);
-  const [maskOverride, setMaskOverride] = useState<Record<string, boolean>>({});
   const [otpBusy, setOtpBusy] = useState<"paste" | "copy" | "burn" | "dismiss" | null>(null);
   const [otpCopiedId, setOtpCopiedId] = useState<string | null>(null);
   const [pasteStack, setPasteStack] = useState<PasteStackStateDto>(EMPTY_STACK);
@@ -498,7 +509,6 @@ export function AmbientHudWindow() {
   const closedOtpIdsRef = useRef<Set<string>>(new Set());
   const otpRevisionRef = useRef(0);
   const pasteStackRef = useRef<PasteStackStateDto>(EMPTY_STACK);
-  const prevStackJustDoneRef = useRef(false);
 
   useSyncedAppearance();
 
@@ -528,19 +538,20 @@ export function AmbientHudWindow() {
     const revision = ++otpRevisionRef.current;
     try {
       const [otps, stack] = await Promise.all([
-        api.listActiveOtps().catch(() => [] as PasteItemDto[]),
-        api.getPasteStackState().catch(() => EMPTY_STACK),
+        api.listActiveOtps().catch(() => null),
+        api.getPasteStackState().catch(() => null),
       ]);
-      if (revision === otpRevisionRef.current) applyBackendOtps(otps);
-      pasteStackRef.current = stack;
-      setPasteStack(stack);
+      if (otps && revision === otpRevisionRef.current) applyBackendOtps(otps);
+      if (stack) {
+        pasteStackRef.current = stack;
+        setPasteStack(stack);
+      }
     } catch {
       // Non-fatal in non-Tauri preview
     }
   }, [applyBackendOtps]);
 
   useEffect(() => {
-    void api.getOtpConfig().then(setOtpConfig, () => {});
     void refreshState();
   }, [refreshState]);
 
@@ -553,12 +564,11 @@ export function AmbientHudWindow() {
         setPasteStack(hud.paste_stack);
         setPendingOffers(hud.pending_team_offers);
         setPrivacyVeil(hud.privacy_veil);
-        setOtpConfig((prev) => ({ ...prev, mask_by_default: hud.mask_otp_by_default }));
       }),
       api.onOtpArrival((arrival) => {
         ++otpRevisionRef.current;
         closedOtpIdsRef.current.delete(arrival.item.id);
-        setOtpConfig((prev) => ({ ...prev, mask_by_default: arrival.mask_by_default }));
+        if (arrival.auto_copied) setAutoCopiedId(arrival.item.id);
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);
         setOtpIndex(0);
         setNowMs(Date.now());
@@ -568,7 +578,6 @@ export function AmbientHudWindow() {
         closedOtpIdsRef.current.add(expired.item_id);
         setActiveOtps((prev) => prev.filter((i) => i.id !== expired.item_id));
       }),
-      api.onOtpConfigChanged(setOtpConfig),
       api.onPasteStackChanged((next) => {
         const prev = pasteStackRef.current;
         pasteStackRef.current = next;
@@ -593,31 +602,13 @@ export function AmbientHudWindow() {
     };
   }, [applyBackendOtps, refreshState, triggerStackJustDone]);
 
-  // Hide the HUD window immediately if stackJustDone finishes with no remaining satellites.
+  // Closes the window once its last card has gone, so an empty one never covers the screen.
+  const cardCount = activeOtps.length + pendingOffers.length + (pasteStack.armed || pasteStack.items.length || stackJustDone ? 1 : 0);
+  const hadCardsRef = useRef(false);
   useEffect(() => {
-    const wasJustDone = prevStackJustDoneRef.current;
-    prevStackJustDoneRef.current = stackJustDone;
-    if (
-      wasJustDone &&
-      !stackJustDone &&
-      !hidden &&
-      !privacyVeil &&
-      activeOtps.length === 0 &&
-      !pasteStack.armed &&
-      pasteStack.items.length === 0 &&
-      pendingOffers.length === 0
-    ) {
-      void api.hideOtpPill().catch(() => {});
-    }
-  }, [
-    stackJustDone,
-    hidden,
-    privacyVeil,
-    activeOtps.length,
-    pasteStack.armed,
-    pasteStack.items.length,
-    pendingOffers.length,
-  ]);
+    if (hadCardsRef.current && cardCount === 0 && !hidden && !privacyVeil) void api.hideOtpPill().catch(() => {});
+    hadCardsRef.current = cardCount > 0;
+  }, [cardCount, hidden, privacyVeil]);
 
   // 1Hz OTP countdown & auto-expiry pruning
   useEffect(() => {
@@ -644,13 +635,24 @@ export function AmbientHudWindow() {
   const visibleOffers = pendingOffers.slice(0, 2);
   const remainingOffers = pendingOffers.length - visibleOffers.length;
 
+  const report = (about: string, title: string) => (error: unknown) =>
+    setProblem({ about, text: `${title}. ${describeError(error).message}` });
+  const problemFor = (about: string) => (problem?.about === about ? problem.text : null);
+  const applyStack = (next: PasteStackStateDto | null | undefined) => {
+    if (!next) return;
+    setProblem(null);
+    pasteStackRef.current = next;
+    setPasteStack(next);
+  };
+
   const handleOtpPaste = async () => {
     if (otpBusy || !currentOtp) return;
+    setProblem(null);
     setOtpBusy("paste");
     try {
       await api.pasteOtpItem(currentOtp.id);
-    } catch {
-      // Clipboard fallback remains active
+    } catch (error) {
+      report(currentOtp.id, "Couldn't paste")(error);
     } finally {
       setOtpBusy(null);
     }
@@ -658,14 +660,15 @@ export function AmbientHudWindow() {
 
   const handleOtpCopy = async () => {
     if (otpBusy || !currentOtp) return;
+    setProblem(null);
     setOtpBusy("copy");
     try {
       await api.copyOtpItem(currentOtp.id);
       setOtpCopiedId(currentOtp.id);
       window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setOtpCopiedId(null), 1500);
-    } catch {
-      // Non-fatal
+    } catch (error) {
+      report(currentOtp.id, "Couldn't copy")(error);
     } finally {
       setOtpBusy(null);
     }
@@ -673,10 +676,13 @@ export function AmbientHudWindow() {
 
   const handleOtpBurn = async () => {
     if (otpBusy || !currentOtp) return;
+    setProblem(null);
     setOtpBusy("burn");
     try {
       await api.consumeOtp(currentOtp.id, true);
       setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
+    } catch (error) {
+      report(currentOtp.id, "Couldn't delete the code")(error);
     } finally {
       setOtpBusy(null);
     }
@@ -684,29 +690,35 @@ export function AmbientHudWindow() {
 
   const handleOtpDismiss = async () => {
     if (otpBusy || !currentOtp) return;
+    setProblem(null);
     setOtpBusy("dismiss");
     try {
       await api.dismissOtp(currentOtp.id, false);
       setActiveOtps((prev) => prev.filter((i) => i.id !== currentOtp.id));
+    } catch (error) {
+      report(currentOtp.id, "Couldn't save that")(error);
     } finally {
       setOtpBusy(null);
     }
   };
 
-  const handlePasteAllJoined = async (separator: string) => {
-    const ordered =
-      pasteStack.mode === "fifo" ? pasteStack.items : [...pasteStack.items].reverse();
-    const joined = ordered.map((it) => it.preview_text).join(separator);
+  const handleCopyJoined = async (separator: string) => {
     try {
-      await api.copyValue(joined, null);
-      const cleared = await api.clearPasteStack();
-      const nextStack = cleared ?? EMPTY_STACK;
-      pasteStackRef.current = nextStack;
-      setPasteStack(nextStack);
-      triggerStackJustDone();
-    } catch {
-      // Non-fatal
+      const { state } = await copyQueueAsOneText(pasteStack, separator);
+      applyStack(state);
+    } catch (error) {
+      report("queue", "Couldn't join the clips")(error);
     }
+  };
+
+  const respondToOffer: TeamArrivalBladeCardProps["onRespond"] = (reply) => {
+    if (busyOfferId) return;
+    setBusyOfferId(reply.dispatchId);
+    setProblem(null);
+    void api.respondTeamOffer(reply).then(
+      () => setPendingOffers((prev) => prev.filter((offer) => offer.dispatch_id !== reply.dispatchId)),
+      report(reply.dispatchId, "Your answer wasn't sent"),
+    ).finally(() => setBusyOfferId(null));
   };
 
   const handleOtpClose = () => {
@@ -721,25 +733,21 @@ export function AmbientHudWindow() {
   return (
     <main
       className="ambient-hud-stack"
-      aria-label="UniSync Ambient HUD"
+      aria-label="UniSync"
     >
       {showOtp && currentOtp && (
         <OtpPillCard
           item={currentOtp}
           originDeviceName={currentOtp.origin_device_name}
-          autoCopied={otpConfig.auto_copy_incoming}
-          masked={maskOverride[currentOtp.id] ?? otpConfig.mask_by_default}
+          autoCopied={autoCopiedId === currentOtp.id}
+          masked={masking.isMasked(currentOtp.id)}
+          problem={problemFor(currentOtp.id)}
           nowMs={nowMs}
           index={safeOtpIndex}
           total={activeOtps.length}
           busyAction={otpBusy}
           copiedFeedback={otpCopiedId === currentOtp.id}
-          onToggleMask={() =>
-            setMaskOverride((prev) => ({
-              ...prev,
-              [currentOtp.id]: !(maskOverride[currentOtp.id] ?? otpConfig.mask_by_default),
-            }))
-          }
+          onToggleMask={() => masking.toggle(currentOtp.id)}
           onPaste={() => void handleOtpPaste()}
           onCopy={() => void handleOtpCopy()}
           onBurn={() => void handleOtpBurn()}
@@ -755,45 +763,25 @@ export function AmbientHudWindow() {
           stack={pasteStack}
           justCompleted={stackJustDone}
           menuPlacement={!showOtp && visibleOffers.length > 0 ? "down" : "up"}
+          problem={problemFor("queue")}
           onPasteNext={() => {
             void api.pasteStackNext(false).then((res) => {
-              if (!res?.state) return;
-              pasteStackRef.current = res.state;
-              setPasteStack(res.state);
-              if (res.state.items.length === 0 && !res.state.armed) {
-                triggerStackJustDone();
-              }
-            });
+              applyStack(res?.state);
+              if (res?.state && res.state.items.length === 0 && !res.state.armed) triggerStackJustDone();
+            }, report("queue", "Couldn't paste"));
           }}
           onToggleMode={() => {
-            const nextMode = pasteStack.mode === "fifo" ? "lifo" : "fifo";
-            void api.setPasteStackMode(nextMode).then((next) => {
-              if (!next) return;
-              pasteStackRef.current = next;
-              setPasteStack(next);
-            });
+            void api.setPasteStackMode(pasteStack.mode === "fifo" ? "lifo" : "fifo")
+              .then(applyStack, report("queue", "Couldn't reverse the queue"));
           }}
-          onUndo={() => {
-            void api.undoPasteStackPop().then((next) => {
-              if (!next) return;
-              pasteStackRef.current = next;
-              setPasteStack(next);
-            });
-          }}
-          onPasteAllJoined={(sep) => void handlePasteAllJoined(sep)}
+          onUndo={() => void api.undoPasteStackPop().then(applyStack, report("queue", "Couldn't put it back"))}
+          onCopyJoined={(sep) => void handleCopyJoined(sep)}
           onDisarm={() => {
             window.clearTimeout(doneTimer.current);
-            void api.clearPasteStack().then(
-              (next) => {
-                const nextStack = next ?? EMPTY_STACK;
-                pasteStackRef.current = nextStack;
-                setPasteStack(nextStack);
-                setStackJustDone(false);
-              },
-              () => {
-                setStackJustDone(false);
-              },
-            );
+            void api.clearPasteStack().then((next) => {
+              applyStack(next ?? EMPTY_STACK);
+              setStackJustDone(false);
+            }, report("queue", "Couldn't clear the queue"));
           }}
         />
       )}
@@ -803,10 +791,9 @@ export function AmbientHudWindow() {
           key={offer.dispatch_id}
           offer={offer}
           privacyVeil={privacyVeil}
-          onRespond={(params) => {
-            setPendingOffers((prev) => prev.filter((o) => o.dispatch_id !== params.dispatchId));
-            void api.respondTeamOffer(params);
-          }}
+          busy={busyOfferId === offer.dispatch_id}
+          problem={problemFor(offer.dispatch_id)}
+          onRespond={respondToOffer}
         />
       ))}
       {remainingOffers > 0 && (

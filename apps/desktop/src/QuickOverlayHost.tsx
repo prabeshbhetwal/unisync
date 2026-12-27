@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
 import { isEditableContextTarget } from "./clip-context-menu";
+import { createCoalescer } from "./coalesce";
 import { CopiedStack } from "./CopiedStack";
+import { useDialog } from "./dialog";
+import { describeError } from "./errors";
 import { PENDING_UNDO_MS, resolveClipSpace, usePendingRemovals } from "./history";
 import { AlertTriangleIcon, CloseIcon, TrashIcon, UndoIcon } from "./icons";
 import { useContentPrivacy } from "./privacy";
@@ -48,11 +51,34 @@ interface OverlayNoticeState {
   tone: "info" | "error";
 }
 
+const RECENT_LIMIT = 80;
+const SEARCH_LIMIT = 200;
+
 /**
- * Single Pre-Warmed `?window=quick-overlay` Host (CD-12).
- * Switches in <4ms between `<CopiedStack />` and `<QuickShelf />` while preserving
- * the warm 50+ item cache, active search query, device filter, and Space scope.
+ * Finds clips beyond the recent ones that are already loaded, so search in an overlay covers the
+ * whole history. Device searches (`@name`) use the loaded clips.
  */
+function useHistorySearch(query: string, enabled: boolean, revision: readonly PasteItemDto[]): PasteItemDto[] {
+  const [found, setFound] = useState<{ query: string; items: PasteItemDto[] }>({ query: "", items: [] });
+  const text = query.trim();
+  const active = enabled && text !== "" && !text.startsWith("@");
+  useEffect(() => {
+    if (!active) return;
+    let stale = false;
+    const timer = window.setTimeout(() => {
+      void api.searchItems({ query: text, limit: SEARCH_LIMIT, sortOrder: "chronological" })
+        .then(items => { if (!stale) setFound({ query: text, items }); }, () => {});
+    }, 120);
+    return () => {
+      stale = true;
+      window.clearTimeout(timer);
+    };
+  }, [active, text, revision]);
+  return active && found.query === text ? found.items : NO_ITEMS;
+}
+const NO_ITEMS: PasteItemDto[] = [];
+
+/** Shares one warm window between Copied Stack and Quick Shelf, with their search, filters and Space. */
 export function QuickOverlayHost() {
   const [mode, setMode] = useState<OverlayMode>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -95,8 +121,6 @@ export function QuickOverlayHost() {
   const [dismissedUndoId, setDismissedUndoId] = useState<string | null>(null);
   const [overlayNotice, setOverlayNotice] = useState<OverlayNoticeState | null>(null);
 
-  const cancelBtnRef = useRef<HTMLButtonElement>(null);
-  const confirmBtnRef = useRef<HTMLButtonElement>(null);
   const pendingDeleteConfirmRef = useRef<PendingOverlayDeleteConfirm | null>(pendingDeleteConfirm);
   const itemsRef = useRef<PasteItemDto[]>(items);
   const activeOtpsRef = useRef<PasteItemDto[]>(activeOtps);
@@ -104,11 +128,14 @@ export function QuickOverlayHost() {
   const localOnlyDeleteRef = useRef<boolean>(localOnlyDelete);
   const noticeTimerRef = useRef<number>(0);
   const refreshSeqRef = useRef<number>(0);
+  const spaceScopeRef = useRef<SpaceScope>(spaceScope);
+  const savedScopeRef = useRef<SpaceScope | null>(null);
+  const deleteDialogRef = useRef<HTMLDivElement>(null);
   pendingDeleteConfirmRef.current = pendingDeleteConfirm;
-  itemsRef.current = items;
   activeOtpsRef.current = activeOtps;
   privacyVeilRef.current = privacyVeil;
   localOnlyDeleteRef.current = localOnlyDelete;
+  spaceScopeRef.current = spaceScope;
 
   const showOverlayNotice = useCallback(
     (message: string, opts?: { detail?: string; tone?: "info" | "error" }) => {
@@ -120,10 +147,8 @@ export function QuickOverlayHost() {
         tone,
       });
       window.clearTimeout(noticeTimerRef.current);
-      noticeTimerRef.current = window.setTimeout(
-        () => setOverlayNotice(null),
-        tone === "error" ? 4500 : 2400,
-      );
+      // Errors stay until they are closed.
+      if (tone !== "error") noticeTimerRef.current = window.setTimeout(() => setOverlayNotice(null), 2400);
     },
     [],
   );
@@ -145,25 +170,26 @@ export function QuickOverlayHost() {
   }, [mode]);
 
   const refreshWarmCache = useCallback(
-    async (spaceOverride?: SpaceScope) => {
+    async ({ adoptSavedSpace = false }: { adoptSavedSpace?: boolean } = {}) => {
       const refreshSeq = ++refreshSeqRef.current;
       try {
         const [list, otps, shelfState, inbox, status, spaceState, stackState, hk] = await Promise.all([
-          api.listItems({ limit: 80, offset: 0, sortOrder: "chronological" }).catch(() => [] as PasteItemDto[]),
-          api.listActiveOtps().catch(() => [] as PasteItemDto[]),
-          api.getShelfTabState(spaceOverride ?? null).catch(() => null),
-          api.listTeamInbox().catch(() => [] as TeamInboxBundleDto[]),
+          // A read that fails keeps what is on screen. An empty list would claim there is nothing.
+          api.listItems({ limit: RECENT_LIMIT, offset: 0, sortOrder: "chronological" }).catch(() => null),
+          api.listActiveOtps().catch(() => null),
+          api.getShelfTabState(adoptSavedSpace ? null : spaceScopeRef.current).catch(() => null),
+          api.listTeamInbox().catch(() => null),
           api.getStatus().catch(() => null),
           api.getSpacesState().catch(() => null),
-          api.getPasteStackState().catch(() => EMPTY_PASTE_STACK),
+          api.getPasteStackState().catch(() => null),
           api.getHotkeyPrefs().catch(() => null),
         ]);
         // Drop stale out-of-order refresh completions so earlier requests cannot roll back newer state.
         if (refreshSeq !== refreshSeqRef.current) return;
-        setItems(list);
-        setActiveOtps(otps);
+        if (list) setItems(list);
+        if (otps) setActiveOtps(otps);
         if (shelfState) setTabState(shelfState);
-        setTeamBundles(inbox);
+        if (inbox) setTeamBundles(inbox);
         if (status) {
           setPeers(status.peers);
           setLocalOnlyDelete(Boolean(status.local_only_delete));
@@ -171,11 +197,12 @@ export function QuickOverlayHost() {
         if (spaceState) {
           setSpaces(spaceState);
           setWorkSafeHint(Boolean(spaceState.work_safe));
-          if (!spaceOverride) {
-            setSpaceScope(spaceState.work_safe ? "work" : spaceState.active_scope);
-          }
+          savedScopeRef.current = spaceState.active_scope;
+          // Only opening the window takes the saved Space. Later refreshes keep the one chosen here.
+          if (spaceState.work_safe) setSpaceScope("work");
+          else if (adoptSavedSpace) setSpaceScope(spaceState.active_scope);
         }
-        setPasteStack(stackState);
+        if (stackState) setPasteStack(stackState);
         if (hk) setHotkeys(hk);
       } catch {
         // Non-fatal in non-Tauri preview
@@ -211,27 +238,36 @@ export function QuickOverlayHost() {
       const message =
         phase === "delete"
           ? count > 1
-            ? `Couldn't remove ${count} clips`
-            : "Couldn't remove clip"
+            ? `Couldn't delete ${count} clips`
+            : "Couldn't delete clip"
           : count > 1
             ? `Couldn't restore ${count} clips`
             : "Couldn't restore clip";
       const detail =
-        error instanceof Error && error.message
-          ? error.message
-          : typeof error === "string" && error.trim()
-            ? error.trim()
-            : undefined;
+        error ? describeError(error).message : undefined;
       showOverlayNotice(message, { detail, tone: "error" });
       void refreshWarmCache();
     },
   });
 
   useEffect(() => {
-    void refreshWarmCache();
+    void refreshWarmCache({ adoptSavedSpace: true });
   }, [refreshWarmCache]);
 
   useEffect(() => {
+    const refresh = createCoalescer(() => { void refreshWarmCache(); }, { waitMs: 80, maxWaitMs: 500 });
+    let missedWhileHidden = false;
+    const onEngineChanged = () => {
+      // Opening the window always refreshes, so a hidden one has nothing to keep current.
+      if (document.hidden) missedWhileHidden = true;
+      else refresh.schedule();
+    };
+    const onVisible = () => {
+      if (document.hidden || !missedWhileHidden) return;
+      missedWhileHidden = false;
+      refresh.schedule();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     const stops = [
       api.onOverlayOpen((payload: OverlayOpenPayload) => {
         setMode(payload.mode);
@@ -249,11 +285,11 @@ export function QuickOverlayHost() {
           canAutoPaste: payload.can_auto_paste ?? true,
           peekSide: payload.peek_side ?? prev.peekSide,
         }));
-        void refreshWarmCache(payload.initial_space);
+        if (payload.initial_space !== undefined) spaceScopeRef.current = payload.initial_space;
+        refresh.cancel();
+        void refreshWarmCache({ adoptSavedSpace: payload.initial_space === undefined });
       }),
-      api.onEngineChanged(() => {
-        void refreshWarmCache();
-      }),
+      api.onEngineChanged(onEngineChanged),
       api.onOtpArrival((arrival) => {
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);
       }),
@@ -263,8 +299,12 @@ export function QuickOverlayHost() {
       api.onSpacesChanged((nextSpaces) => {
         setSpaces(nextSpaces);
         setWorkSafeHint(Boolean(nextSpaces.work_safe));
-        setSpaceScope(nextSpaces.work_safe ? "work" : nextSpaces.active_scope);
-        void api.getShelfTabState(nextSpaces.active_scope).then(setTabState, () => {});
+        // Other Space settings change too. The view follows only a new choice of Space.
+        const chosenElsewhere = nextSpaces.active_scope !== savedScopeRef.current;
+        savedScopeRef.current = nextSpaces.active_scope;
+        const scope = nextSpaces.work_safe ? "work" : chosenElsewhere ? nextSpaces.active_scope : spaceScopeRef.current;
+        setSpaceScope(scope);
+        void api.getShelfTabState(scope).then(setTabState, () => {});
       }),
       api.onPasteStackChanged((nextStack) => {
         setPasteStack(nextStack);
@@ -272,6 +312,8 @@ export function QuickOverlayHost() {
     ];
     for (const s of stops) void s.catch(() => {});
     return () => {
+      refresh.cancel();
+      document.removeEventListener("visibilitychange", onVisible);
       for (const s of stops) void s.then((u) => u(), () => {});
     };
   }, [refreshWarmCache]);
@@ -284,19 +326,26 @@ export function QuickOverlayHost() {
           ? api.pasteOtpItem(item.id)
           : api.copyOtpItem(item.id)
         : api.pasteItem(item.id, opts.plainTextOnly, effectiveAutoPaste, true);
-      void promise.catch(() => {}).finally(() => {
-        void api.hideQuickOverlay();
-      });
+      void promise.then(
+        () => api.hideQuickOverlay(),
+        (error) => {
+          showOverlayNotice(effectiveAutoPaste ? "Couldn't paste" : "Couldn't copy", { detail: describeError(error).message, tone: "error" });
+          // Pasting hides this window first, so it comes back to say what went wrong.
+          if (effectiveAutoPaste) return api.openQuickOverlay({ mode, initial_space: spaceScopeRef.current });
+        },
+      ).catch(() => {});
     },
-    [targetMeta.canAutoPaste, targetMeta.isElevated],
+    [mode, showOverlayNotice, targetMeta.canAutoPaste, targetMeta.isElevated],
   );
 
   const handlePinItem = useCallback(
     (itemId: string, pinned: boolean) => {
       setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, is_pinned: pinned } : it)));
-      void api.setPinned(itemId, pinned).then(() => refreshWarmCache(), () => {});
+      void api.setPinned(itemId, pinned)
+        .catch((error) => showOverlayNotice(pinned ? "Couldn't pin the clip" : "Couldn't unpin the clip", { detail: describeError(error).message, tone: "error" }))
+        .then(() => refreshWarmCache());
     },
-    [refreshWarmCache],
+    [refreshWarmCache, showOverlayNotice],
   );
 
   const handlePinItems = useCallback(
@@ -307,11 +356,17 @@ export function QuickOverlayHost() {
       setItems((prev) =>
         prev.map((it) => (idSet.has(it.id) ? { ...it, is_pinned: pinned } : it)),
       );
-      void Promise.allSettled(uniqueIds.map((id) => api.setPinned(id, pinned))).then(() =>
-        refreshWarmCache(),
-      );
+      void Promise.allSettled(uniqueIds.map((id) => api.setPinned(id, pinned))).then((results) => {
+        const failures = results.filter((result) => result.status === "rejected");
+        if (failures.length) {
+          showOverlayNotice(`Couldn't ${pinned ? "pin" : "unpin"} ${failures.length} of ${uniqueIds.length} clips`, {
+            detail: describeError(failures[0].reason).message, tone: "error",
+          });
+        }
+        return refreshWarmCache();
+      });
     },
-    [refreshWarmCache],
+    [refreshWarmCache, showOverlayNotice],
   );
 
   const restoreFocusElement = useCallback((el: HTMLElement | null) => {
@@ -433,53 +488,7 @@ export function QuickOverlayHost() {
     }
   }, [privacyVeil, pendingDeleteConfirm]);
 
-  // Focus confirm button and intercept Escape/Enter/Tab inside the in-DOM delete confirmation dialog
-  useEffect(() => {
-    if (!pendingDeleteConfirm) return;
-    confirmBtnRef.current?.focus({ preventScroll: true });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
-        cancelDeleteConfirm();
-        return;
-      }
-      if (e.key === "Tab") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
-        const cancelEl = cancelBtnRef.current;
-        const confirmEl = confirmBtnRef.current;
-        if (document.activeElement === cancelEl) {
-          confirmEl?.focus({ preventScroll: true });
-        } else {
-          cancelEl?.focus({ preventScroll: true });
-        }
-        return;
-      }
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
-        if (document.activeElement === cancelBtnRef.current) {
-          cancelDeleteConfirm();
-        } else {
-          confirmDelete();
-        }
-        return;
-      }
-      // Block background shortcuts and CD-03 Type-Anywhere while confirmation dialog is open
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation?.();
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [pendingDeleteConfirm, cancelDeleteConfirm, confirmDelete]);
+  useDialog(deleteDialogRef, { open: pendingDeleteConfirm !== null, onClose: cancelDeleteConfirm });
 
   // Support ⌘Z / Ctrl+Z undo inside overlays while any pending or recently committed removal is undoable
   useEffect(() => {
@@ -501,13 +510,14 @@ export function QuickOverlayHost() {
   const workSafe = Boolean(spaces ? spaces.work_safe : (tabState?.work_safe ?? workSafeHint));
   const spacesEnabled = Boolean(spaces?.enabled || tabState?.spaces_enabled);
 
-  const visibleItems = useMemo(
-    () =>
-      pendingRemovals.hiddenIds.size === 0
-        ? items
-        : items.filter((it) => !pendingRemovals.hiddenIds.has(it.id)),
-    [items, pendingRemovals.hiddenIds],
-  );
+  const foundItems = useHistorySearch(query, !privacyVeil, items);
+  const visibleItems = useMemo(() => {
+    const loaded = new Set(items.map((it) => it.id));
+    const all = foundItems.length ? [...items, ...foundItems.filter((it) => !loaded.has(it.id))] : items;
+    return pendingRemovals.hiddenIds.size === 0 ? all : all.filter((it) => !pendingRemovals.hiddenIds.has(it.id));
+  }, [items, foundItems, pendingRemovals.hiddenIds]);
+
+  itemsRef.current = visibleItems;
 
   const visibleActiveOtps = useMemo(
     () =>
@@ -539,14 +549,14 @@ export function QuickOverlayHost() {
           itemsRef.current.find((it) => it.id === trimmedId) ??
           activeOtpsRef.current.find((it) => it.id === trimmedId);
         if (workSafe && found && resolveClipSpace(found) !== "work") {
-          showOverlayNotice("Work Safe is ON · Personal Space locked", { tone: "info" });
+          showOverlayNotice("Work Safe is on, so Personal clips are hidden", { tone: "info" });
           return;
         }
-        void api.focusMainItem(trimmedId);
-      } else {
-        void api.focusMainItem("");
       }
-      void api.hideQuickOverlay();
+      void api.focusMainItem(trimmedId ?? "").then(
+        () => api.hideQuickOverlay(),
+        (error) => showOverlayNotice("Couldn't open UniSync", { detail: describeError(error).message, tone: "error" }),
+      ).catch(() => {});
     },
     [workSafe, showOverlayNotice],
   );
@@ -568,25 +578,25 @@ export function QuickOverlayHost() {
 
   const confirmTitle = pendingDeleteConfirm
     ? pendingDeleteConfirm.items.length === 1
-      ? "Remove pinned item?"
-      : `Remove ${pendingDeleteConfirm.items.length} clips?`
+      ? "Delete pinned clip?"
+      : `Delete ${pendingDeleteConfirm.items.length} clips?`
     : "";
 
   const confirmDescription = pendingDeleteConfirm
     ? pendingDeleteConfirm.items.length === 1
-      ? "This clip is pinned. You can undo the removal for 60 seconds."
+      ? "This clip is pinned. You can undo this for 60 seconds."
       : pendingDeleteConfirm.pinnedCount > 0
         ? `Includes ${pendingDeleteConfirm.pinnedCount} pinned ${
             pendingDeleteConfirm.pinnedCount === 1 ? "clip" : "clips"
-          }. You can undo the removal for 60 seconds.`
-        : `These ${pendingDeleteConfirm.items.length} clips will be removed from history. You can undo the removal for 60 seconds.`
+          }. You can undo this for 60 seconds.`
+        : `These ${pendingDeleteConfirm.items.length} clips will be deleted from history. You can undo this for 60 seconds.`
     : "";
 
   const confirmActionLabel = pendingDeleteConfirm
     ? pendingDeleteConfirm.items.length === 1
-      ? "Remove"
-      : `Remove ${pendingDeleteConfirm.items.length}`
-    : "Remove";
+      ? "Delete"
+      : `Delete ${pendingDeleteConfirm.items.length}`
+    : "Delete";
 
   return (
     <main className={`quick-overlay-root mode-${mode}`}>
@@ -606,6 +616,7 @@ export function QuickOverlayHost() {
             defaultSpaceScope={spaceScope}
             workSafe={workSafe}
             privacyVeil={privacyVeil}
+            sessionNonce={sessionNonce}
             targetAppName={targetMeta.appName}
             targetAppId={targetMeta.appId}
             targetIsElevated={targetMeta.isElevated}
@@ -620,7 +631,7 @@ export function QuickOverlayHost() {
             onSwitchToShelf={() => handleSwitchMode("shelf")}
             onEscalateMain={handleEscalateMain}
             onDismiss={() => void api.hideQuickOverlay()}
-            onRefresh={() => void refreshWarmCache(spaceScope)}
+            onRefresh={() => void refreshWarmCache()}
           />
         </div>
       ) : (
@@ -639,6 +650,7 @@ export function QuickOverlayHost() {
           spaceScope={spaceScope}
           onSpaceScopeChange={(next) => {
             setSpaceScope(next);
+            spaceScopeRef.current = next;
             void api.getShelfTabState(next).then(setTabState, () => {});
           }}
           workSafe={workSafe}
@@ -657,7 +669,7 @@ export function QuickOverlayHost() {
           onSwitchToStack={() => handleSwitchMode("stack")}
           onEscalateMain={handleEscalateMain}
           onDismiss={() => void api.hideQuickOverlay()}
-          onRefresh={() => void refreshWarmCache(spaceScope)}
+          onRefresh={() => void refreshWarmCache()}
         />
       )}
 
@@ -677,8 +689,8 @@ export function QuickOverlayHost() {
         >
           <span className="trunc" style={{ fontWeight: 560 }}>
             {activeUndoBatch.ids.length === 1
-              ? "Removed 1 clip"
-              : `Removed ${activeUndoBatch.ids.length} clips`}
+              ? "Deleted 1 clip"
+              : `Deleted ${activeUndoBatch.ids.length} clips`}
             {pendingRemovals.pending.length > 1
               ? ` · ${pendingRemovals.pending.length} pending`
               : ""}
@@ -749,6 +761,7 @@ export function QuickOverlayHost() {
       {/* Compact In-DOM Deletion Confirmation Dialog (stays inside WebView DOM; never hides NSPanel) */}
       {pendingDeleteConfirm && (
         <div
+          ref={deleteDialogRef}
           role="alertdialog"
           aria-modal="true"
           aria-labelledby="overlay-delete-confirm-title"
@@ -777,7 +790,7 @@ export function QuickOverlayHost() {
             </p>
             <div className="overlay-confirm-actions">
               <button
-                ref={cancelBtnRef}
+                data-autofocus
                 type="button"
                 className="btn sm"
                 onClick={cancelDeleteConfirm}
@@ -785,7 +798,6 @@ export function QuickOverlayHost() {
                 Cancel
               </button>
               <button
-                ref={confirmBtnRef}
                 type="button"
                 className="btn sm rose"
                 onClick={confirmDelete}

@@ -2890,6 +2890,16 @@ kbd {
   .qs-tab .dev-lbl { max-width: 72px; }
 }
 
+.qs-type-menu.dropdown-menu {
+  position: absolute;
+  top: 42px;
+  right: 11px;
+  bottom: auto;
+  max-height: calc(100% - 50px);
+  overflow-y: auto;
+  z-index: 40;
+}
+.qs-message { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
 .qs-tools {
   display: flex;
   align-items: center;
@@ -3479,6 +3489,20 @@ kbd {
   flex-direction: column;
   gap: 10px;
   overflow: hidden;
+}
+/* The Shelf window ends just above the cards, so these open over them. */
+.qs-pop-inside {
+  position: absolute;
+  top: 8px;
+  max-height: calc(100% - 16px);
+  z-index: 46;
+}
+.qs-pop-centered { left: 50%; transform: translateX(-50%); }
+.otp-pill-problem {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--sig-rose);
 }
 .qs-ql-body {
   flex: 1;
