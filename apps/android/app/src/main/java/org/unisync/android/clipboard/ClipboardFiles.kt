@@ -192,6 +192,10 @@ internal fun Context.writeTextClip(label: String, text: String, html: String? = 
     )
 }
 
+/** Writes text taken from [item], hiding it from clipboard previews when the item is sensitive. */
+internal fun Context.writeItemClip(item: PasteItem, text: String, html: String? = null) =
+    writeTextClip("UniSync", text, html, sensitive = item.isOtp)
+
 private fun List<LocalAttachment>.asClipData(context: Context): ClipData {
     val first = first()
     return ClipData(

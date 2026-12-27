@@ -18,6 +18,7 @@ import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.clipboard.openAttachment
 import org.unisync.android.clipboard.receivedAttachment
 import org.unisync.android.clipboard.shareAttachments
+import org.unisync.android.clipboard.writeItemClip
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
@@ -58,8 +59,7 @@ class ClipActions internal constructor(
 
     private suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
         if (!isVisible(item)) return null
-        val previewBytes = item.previewText.encodeToByteArray().size.toLong()
-        if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
+        if (item.previewIsWholeText && item.clipboardHtml == null) {
             return item.previewText to item.clipboardHtml
         }
         val hydrated = withContext(Dispatchers.IO) {
@@ -85,12 +85,14 @@ class ClipActions internal constructor(
     }
 
     fun copy(item: PasteItem) {
-        if (item.isAttachment) {
+        if (item.otpInfo != null) {
+            copyOtp(item)
+        } else if (item.isAttachment) {
             withAttachments(item) { performFileAction(it, FileAction.COPY, sourceItem = item) }
         } else {
             scope.launch {
                 val (fullText, fullHtml) = hydrateText(item) ?: return@launch
-                val ok = runCatching { context.writeTextClip("UniSync", fullText, fullHtml) }.isSuccess
+                val ok = runCatching { context.writeItemClip(item, fullText, fullHtml) }.isSuccess
                 if (ok) {
                     hapticConfirm()
                     promoteInBackground(item)
@@ -103,9 +105,10 @@ class ClipActions internal constructor(
     }
 
     fun copyAsPlainText(item: PasteItem) {
+        if (item.otpInfo != null) return copyOtp(item)
         scope.launch {
             val (fullText, _) = hydrateText(item) ?: return@launch
-            val ok = runCatching { context.writeTextClip("UniSync", fullText, html = null) }.isSuccess
+            val ok = runCatching { context.writeItemClip(item, fullText) }.isSuccess
             if (ok) {
                 hapticConfirm()
                 promoteInBackground(item)
@@ -133,7 +136,7 @@ class ClipActions internal constructor(
         sourceItem: PasteItem,
         promote: Boolean = sourceItem.kind() == ClipKind.COLOR
     ) = whenVisible(sourceItem) {
-        val ok = runCatching { context.writeTextClip("UniSync", value) }.isSuccess
+        val ok = runCatching { context.writeItemClip(sourceItem, value) }.isSuccess
         if (ok) {
             hapticConfirm()
             if (promote) promoteInBackground(sourceItem)
@@ -160,7 +163,7 @@ class ClipActions internal constructor(
     fun copyCleanUrl(item: PasteItem) = scope.launch {
         val raw = hydrateText(item)?.first?.trim() ?: return@launch
         val cleaned = cleanTrackingUrl(raw)
-        val ok = runCatching { context.writeTextClip("UniSync", cleaned) }.isSuccess
+        val ok = runCatching { context.writeItemClip(item, cleaned) }.isSuccess
         if (ok) {
             hapticConfirm()
             promoteInBackground(item)
