@@ -30,7 +30,7 @@ use crate::network::{
 use crate::otp::{
     extract_otp, is_clean_single_token_otp, validate_otp_regex, OtpCaptureInput, OtpConfig,
 };
-use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle};
+use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle, ImapWatcherStatus};
 use crate::pairing::{
     generate_pin6, generate_qr_secret, AcceptorSessionTable, PairingError, PairingGuard,
     PairingInitiatorSession,
@@ -2950,6 +2950,9 @@ impl UniSyncEngine {
         let Some(extracted) = extract_otp(&input, &cfg) else {
             return Ok(None);
         };
+        if input.channel == OtpChannel::Imap && extracted.expires_at_ms <= now_unix_ms() {
+            return Ok(None);
+        }
 
         let code_bytes = extracted.code.as_bytes().to_vec();
         let size = code_bytes.len() as u64;
@@ -3152,6 +3155,15 @@ impl UniSyncEngine {
     }
 
     pub fn imap_watcher_running(&self) -> bool {
+        self.imap_watcher_status().running
+    }
+
+    pub fn imap_watcher_status(&self) -> ImapWatcherStatus {
+        self.imap_watcher.lock().expect("imap watcher lock").as_ref()
+            .map(ImapOtpWatcherHandle::status).unwrap_or_default()
+    }
+
+    pub fn has_imap_watcher(&self) -> bool {
         self.imap_watcher.lock().expect("imap watcher lock").is_some()
     }
 

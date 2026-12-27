@@ -11,6 +11,7 @@
 
 use crate::clock::now_unix_ms;
 use crate::otp::OtpCaptureInput;
+use mail_parser::MessageParser;
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
 use rustls::pki_types::ServerName;
@@ -33,7 +34,7 @@ use unisync_protocol::OtpChannel;
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAP_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IMAP_LINE_BYTES: usize = 32 * 1024;
-const MAX_IMAP_LITERAL_BYTES: usize = 64 * 1024;
+const MAX_IMAP_LITERAL_BYTES: usize = 256 * 1024;
 const MAX_IMAP_RESPONSE_LINES: usize = 256;
 const MAX_SEEN_UID_CACHE: usize = 512;
 const MAX_UNSEEN_CHECK_PER_POLL: usize = 10;
@@ -137,20 +138,28 @@ impl ImapOtpConfig {
     pub fn validate(&self) -> Result<(), ImapError> {
         let host = self.host.trim();
         if host.is_empty() || host.contains(['\r', '\n', ' ']) {
-            return Err(ImapError::InvalidConfig("host must be a valid hostname or IP".into()));
+            return Err(ImapError::InvalidConfig(
+                "host must be a valid hostname or IP".into(),
+            ));
         }
         if self.port == 0 {
             return Err(ImapError::InvalidConfig("port must be non-zero".into()));
         }
         if self.username.trim().is_empty() || self.username.contains(['\r', '\n']) {
-            return Err(ImapError::InvalidConfig("username must be non-empty without newlines".into()));
+            return Err(ImapError::InvalidConfig(
+                "username must be non-empty without newlines".into(),
+            ));
         }
         if self.password.is_empty() || self.password.contains(['\r', '\n']) {
-            return Err(ImapError::InvalidConfig("password must be non-empty without newlines".into()));
+            return Err(ImapError::InvalidConfig(
+                "password must be non-empty without newlines".into(),
+            ));
         }
         let mailbox = self.mailbox.trim();
         if mailbox.is_empty() || mailbox.contains(['\r', '\n']) {
-            return Err(ImapError::InvalidConfig("mailbox must be non-empty without newlines".into()));
+            return Err(ImapError::InvalidConfig(
+                "mailbox must be non-empty without newlines".into(),
+            ));
         }
         if !self.use_tls && !is_loopback_host(host) {
             return Err(ImapError::InvalidConfig(
@@ -184,9 +193,25 @@ pub struct ImapTestResult {
 pub struct ImapOtpWatcherHandle {
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    status: watch::Receiver<ImapWatcherStatus>,
+}
+
+#[derive(Clone, Default)]
+pub struct ImapWatcherStatus {
+    pub running: bool,
+    pub last_error: Option<&'static str>,
+    pub last_success_at_ms: Option<u64>,
 }
 
 impl ImapOtpWatcherHandle {
+    pub fn status(&self) -> ImapWatcherStatus {
+        let mut status = self.status.borrow().clone();
+        if self.task.as_ref().is_none_or(JoinHandle::is_finished) {
+            status.running = false;
+        }
+        status
+    }
+
     pub fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
         if let Some(handle) = self.task.take() {
@@ -265,15 +290,18 @@ fn build_tls_connector() -> Result<TlsConnector, ImapError> {
 
 async fn connect_transport(config: &ImapOtpConfig) -> Result<ImapTransport, ImapError> {
     config.validate()?;
-    let addr = format!("{}:{}", config.host.trim(), config.port);
-    let tcp = tokio::time::timeout(IMAP_CONNECT_TIMEOUT, TcpStream::connect(&addr))
-        .await
-        .map_err(|_| ImapError::Timeout)?
-        .map_err(|e| ImapError::Connection(e.to_string()))?;
+    let host = config.host.trim().trim_matches(['[', ']']);
+    let tcp = tokio::time::timeout(
+        IMAP_CONNECT_TIMEOUT,
+        TcpStream::connect((host, config.port)),
+    )
+    .await
+    .map_err(|_| ImapError::Timeout)?
+    .map_err(|e| ImapError::Connection(e.to_string()))?;
 
     if config.use_tls {
         let connector = build_tls_connector()?;
-        let server_name = ServerName::try_from(config.host.trim().to_string())
+        let server_name = ServerName::try_from(host.to_string())
             .map_err(|e| ImapError::Tls(format!("invalid TLS server name: {e}")))?;
         let tls = tokio::time::timeout(IMAP_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
@@ -335,36 +363,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
         .map_err(ImapError::Io)
     }
 
+    async fn read_line_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ImapError> {
+        let remaining = MAX_IMAP_LINE_BYTES.saturating_sub(buf.len()) as u64;
+        (&mut self.reader)
+            .take(remaining)
+            .read_until(b'\n', buf)
+            .await?;
+        if buf.last() == Some(&b'\n') {
+            return Ok(());
+        }
+        if buf.len() < MAX_IMAP_LINE_BYTES {
+            return Err(ImapError::Connection(
+                "IMAP server closed connection".into(),
+            ));
+        }
+        Err(ImapError::Protocol("IMAP line exceeds limit".into()))
+    }
+
     async fn read_line_bounded(&mut self, timeout: Duration) -> Result<String, ImapError> {
         let mut buf = Vec::new();
-        let n = tokio::time::timeout(timeout, async {
-            let mut total = 0usize;
-            loop {
-                let mut byte = [0u8; 1];
-                let read = self.reader.read(&mut byte).await?;
-                if read == 0 {
-                    return Ok::<usize, std::io::Error>(total);
-                }
-                total += 1;
-                if total > MAX_IMAP_LINE_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "IMAP line exceeds limit",
-                    ));
-                }
-                buf.push(byte[0]);
-                if byte[0] == b'\n' {
-                    return Ok(total);
-                }
-            }
-        })
-        .await
-        .map_err(|_| ImapError::Timeout)?
-        .map_err(ImapError::Io)?;
-
-        if n == 0 {
-            return Err(ImapError::Connection("IMAP server closed connection".into()));
-        }
+        tokio::time::timeout(timeout, self.read_line_into(&mut buf))
+            .await
+            .map_err(|_| ImapError::Timeout)??;
         Ok(String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
             .to_string())
@@ -376,7 +396,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
         let mut literals = Vec::new();
 
         while let Some(lit_len) = parse_trailing_literal_len(&line) {
-            if lit_len > MAX_IMAP_LITERAL_BYTES {
+            if lit_len.saturating_add(literals.iter().map(Vec::len).sum()) > MAX_IMAP_LITERAL_BYTES
+            {
                 return Err(ImapError::Protocol(format!(
                     "IMAP literal size {lit_len} exceeds cap"
                 )));
@@ -408,6 +429,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
     }
 
     async fn command(&mut self, cmd: &str) -> Result<(String, Vec<ImapResponseItem>), ImapError> {
+        self.command_with_auth(cmd, false).await
+    }
+
+    async fn command_with_auth(
+        &mut self,
+        cmd: &str,
+        authenticating: bool,
+    ) -> Result<(String, Vec<ImapResponseItem>), ImapError> {
         let tag = self.next_tag();
         let wire = zeroize::Zeroizing::new(format!("{tag} {cmd}\r\n"));
         self.write_raw(&wire).await?;
@@ -422,11 +451,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
                 return Ok((item.line, untagged));
             }
             if item.line.starts_with(&no_prefix) || item.line.starts_with(&bad_prefix) {
-                return Err(ImapError::Protocol(item.line));
+                return Err(if authenticating {
+                    ImapError::Auth("check your username and app password".into())
+                } else {
+                    ImapError::Protocol("server rejected the IMAP command".into())
+                });
             }
             untagged.push(item);
         }
-        Err(ImapError::Protocol("IMAP response exceeded line limit".into()))
+        Err(ImapError::Protocol(
+            "IMAP response exceeded line limit".into(),
+        ))
     }
 
     async fn capability(&mut self) -> Result<bool, ImapError> {
@@ -447,15 +482,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
             quote_imap_string(username),
             quoted.as_str()
         ));
-        self.command(&cmd)
-            .await
-            .map(|_| ())
-            .map_err(|e| ImapError::Auth(e.to_string()))
+        self.command_with_auth(&cmd, true).await.map(|_| ())
     }
 
-    async fn select(&mut self, mailbox: &str) -> Result<(), ImapError> {
-        let cmd = format!("SELECT {}", quote_imap_string(mailbox));
-        self.command(&cmd).await.map(|_| ())
+    async fn select(&mut self, mailbox: &str) -> Result<Option<u32>, ImapError> {
+        let cmd = format!("EXAMINE {}", quote_imap_string(mailbox));
+        let (tagged, items) = self.command(&cmd).await?;
+        Ok(items
+            .iter()
+            .map(|item| item.line.as_str())
+            .chain([tagged.as_str()])
+            .find_map(|line| {
+                let (_, value) = line.split_once("[UIDVALIDITY ")?;
+                value.split_once(']')?.0.trim().parse().ok()
+            }))
     }
 
     async fn uid_search_unseen(&mut self) -> Result<Vec<u32>, ImapError> {
@@ -476,50 +516,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
         Ok(uids)
     }
 
-    /// Fetches message headers and a bounded text prefix strictly via `BODY.PEEK` so `\Seen` is never set.
+    /// Fetches a bounded RFC 5322 message without changing its unread flag.
     async fn uid_fetch_peek(&mut self, uid: u32) -> Result<Option<OtpCaptureInput>, ImapError> {
-        let cmd = format!(
-            "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODY.PEEK[TEXT]<0.8192>)"
-        );
+        let cmd =
+            format!("UID FETCH {uid} (UID INTERNALDATE BODY.PEEK[]<0.{MAX_IMAP_LITERAL_BYTES}>)");
         let (_, lines) = self.command(&cmd).await?;
-        if lines.is_empty() {
-            return Ok(None);
-        }
-
-        let mut raw_headers = String::new();
-        let mut raw_body = String::new();
-
-        for item in &lines {
-            if item.literals.len() >= 2 {
-                raw_headers.push_str(&String::from_utf8_lossy(&item.literals[0]));
-                raw_body.push_str(&String::from_utf8_lossy(&item.literals[1]));
-            } else if item.literals.len() == 1 {
-                let lit = String::from_utf8_lossy(&item.literals[0]);
-                if item.line.to_ascii_uppercase().contains("HEADER.FIELDS") {
-                    raw_headers.push_str(&lit);
-                } else {
-                    raw_body.push_str(&lit);
-                }
+        for item in lines {
+            let upper = item.line.to_ascii_uppercase();
+            let Some(fetched_uid) = upper
+                .split_once("UID ")
+                .and_then(|(_, value)| value.split_ascii_whitespace().next())
+                .and_then(|value| value.trim_end_matches(')').parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if fetched_uid != uid || !upper.contains("BODY[]<0>") {
+                continue;
+            }
+            let Some(received_at_ms) = internal_date_ms(&item.line) else {
+                continue;
+            };
+            let now_ms = now_unix_ms();
+            if received_at_ms.saturating_add(crate::otp::MAX_OTP_TTL_SECS * 1000) <= now_ms {
+                continue;
+            }
+            if let [raw] = item.literals.as_slice() {
+                return Ok(decode_email(raw, received_at_ms.min(now_ms)));
             }
         }
-
-        let (from, subject) = parse_email_headers(&raw_headers);
-        let decoded_body = decode_email_body(&raw_body);
-        if decoded_body.trim().is_empty() && subject.as_deref().unwrap_or("").trim().is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(OtpCaptureInput {
-            raw_text: decoded_body,
-            title: subject,
-            sender: from,
-            app_id: None,
-            app_name: Some("Email (IMAP)".to_string()),
-            channel: OtpChannel::Imap,
-            received_at_ms: now_unix_ms(),
-        }))
+        Ok(None)
     }
-
     async fn idle_wait(
         &mut self,
         wait_duration: Duration,
@@ -535,24 +561,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
         // Wait for server untagged update, timeout, or stop signal
         let sleep = tokio::time::sleep(wait_duration);
         tokio::pin!(sleep);
+        let mut line_buf = Vec::new();
         loop {
-            let mut line_buf = String::new();
             tokio::select! {
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        break;
-                    }
-                }
+                _ = stop_rx.changed() => break,
                 _ = &mut sleep => {
                     break;
                 }
-                res = self.reader.read_line(&mut line_buf) => {
-                    let n = res.map_err(ImapError::Io)?;
-                    if n == 0 {
+                res = self.read_line_into(&mut line_buf) => {
+                    res?;
+                    let line = String::from_utf8_lossy(&line_buf).to_ascii_uppercase();
+                    line_buf.clear();
+                    if line.starts_with("* BYE") {
                         return Err(ImapError::Connection("IMAP closed during IDLE".into()));
                     }
-                    let upper = line_buf.to_ascii_uppercase();
-                    if upper.contains("EXISTS") || upper.contains("RECENT") {
+                    if matches!(line.split_ascii_whitespace().nth(2), Some("EXISTS" | "RECENT")) {
                         break;
                     }
                 }
@@ -561,13 +584,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
 
         self.write_raw("DONE\r\n").await?;
         let ok_prefix = format!("{tag} OK");
+        if !line_buf.is_empty() {
+            tokio::time::timeout(IMAP_CMD_TIMEOUT, self.read_line_into(&mut line_buf))
+                .await
+                .map_err(|_| ImapError::Timeout)??;
+        }
         for _ in 0..32 {
             let item = self.read_item(IMAP_CMD_TIMEOUT).await?;
             if item.line.starts_with(&ok_prefix) {
                 return Ok(());
             }
         }
-        Ok(())
+        Err(ImapError::Protocol(
+            "IMAP server did not complete IDLE".into(),
+        ))
     }
 
     async fn logout(&mut self) {
@@ -586,129 +616,63 @@ fn parse_trailing_literal_len(line: &str) -> Option<usize> {
     num_str.parse::<usize>().ok()
 }
 
-fn parse_email_headers(headers: &str) -> (Option<String>, Option<String>) {
-    let mut from: Option<String> = None;
-    let mut subject: Option<String> = None;
-    let mut current_key: Option<&str> = None;
+fn internal_date_ms(line: &str) -> Option<u64> {
+    let start = line.to_ascii_uppercase().find(" INTERNALDATE \"")? + " INTERNALDATE \"".len();
+    let (date, _) = line.get(start..)?.split_once('"')?;
+    let date = chrono::DateTime::parse_from_str(date.trim(), "%e-%b-%Y %T %z").ok()?;
+    date.timestamp_millis().try_into().ok()
+}
 
-    for line in headers.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            // Folded RFC 5322 continuation header line
-            let cont = line.trim();
-            if !cont.is_empty() {
-                match current_key {
-                    Some("from") => {
-                        if let Some(ref mut f) = from {
-                            f.push(' ');
-                            f.push_str(cont);
-                        }
-                    }
-                    Some("subject") => {
-                        if let Some(ref mut s) = subject {
-                            s.push(' ');
-                            s.push_str(cont);
-                        }
-                    }
-                    _ => {}
+fn decode_email(raw: &[u8], received_at_ms: u64) -> Option<OtpCaptureInput> {
+    let message = MessageParser::default().parse(raw)?;
+    let subject = message.subject().map(str::to_owned);
+    let from = message
+        .from()
+        .and_then(|list| list.first())
+        .and_then(|mailbox| {
+            mailbox
+                .address
+                .as_deref()
+                .or(mailbox.name.as_deref())
+                .map(str::to_owned)
+        });
+    // A partial fetch can end halfway through a code. Only use its subject.
+    let mut text = String::new();
+    if raw.len() < MAX_IMAP_LITERAL_BYTES {
+        for index in 0..message.text_body_count().max(message.html_body_count()) {
+            if let Some(part) = message.body_text(index) {
+                if !text.is_empty() {
+                    text.push('\n');
                 }
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "from" && !val.is_empty() {
-                from = Some(val.to_string());
-                current_key = Some("from");
-            } else if key == "subject" && !val.is_empty() {
-                subject = Some(val.to_string());
-                current_key = Some("subject");
-            } else {
-                current_key = None;
+                text.push_str(&part);
             }
         }
     }
-
-    (from, subject)
-}
-
-fn decode_email_body(raw: &str) -> String {
-    let qp = decode_quoted_printable(raw);
-    if qp.contains("<html") || qp.contains("<body") || qp.contains("<div") || qp.contains("<span") {
-        strip_html_tags(&qp)
-    } else {
-        qp
+    if text.trim().is_empty() && subject.as_deref().unwrap_or_default().trim().is_empty() {
+        return None;
     }
+    Some(OtpCaptureInput {
+        raw_text: text,
+        title: subject,
+        sender: from,
+        app_id: None,
+        app_name: Some("Email (IMAP)".to_string()),
+        channel: OtpChannel::Imap,
+        received_at_ms,
+    })
 }
 
-fn decode_quoted_printable(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'=' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-                continue;
-            }
-            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
-                i += 3;
-                continue;
-            }
-            if i + 2 < bytes.len() {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => {
-                in_tag = false;
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-}
-
-/// Tests connectivity, TLS, login, `SELECT`, `CAPABILITY` (`IDLE`), and `UID SEARCH UNSEEN`
-/// without mutating mailbox flags or persisting any email content.
+/// Tests authentication and read-only mailbox access without changing unseen messages.
 pub async fn test_imap_connection(config: &ImapOtpConfig) -> Result<ImapTestResult, ImapError> {
     let transport = connect_transport(config).await?;
     let mut session = ImapSession::new(transport);
     let greeting = session.read_greeting().await?;
-    let supports_idle = session.capability().await.unwrap_or(false);
     session.login(&config.username, &config.password).await?;
+    let supports_idle = if config.use_idle {
+        session.capability().await?
+    } else {
+        false
+    };
     session.select(&config.mailbox).await?;
     let unseen = session.uid_search_unseen().await?;
     session.logout().await;
@@ -740,12 +704,12 @@ pub async fn poll_imap_unseen_once(
         .collect();
 
     let mut inputs = Vec::new();
-    for uid in recent.into_iter().rev() {
-        seen_uids.insert(uid);
+    for &uid in recent.iter().rev() {
         if let Some(input) = session.uid_fetch_peek(uid).await? {
             inputs.push(input);
         }
     }
+    seen_uids.extend(recent);
     session.logout().await;
     Ok(inputs)
 }
@@ -769,28 +733,41 @@ where
     let protected = WatcherConfig(config);
     protected.0.validate()?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (status_tx, status) = watch::channel(ImapWatcherStatus::default());
     let callback = Arc::new(on_capture);
 
     let task = tokio::spawn(async move {
         let config = &protected.0;
-        let mut seen_uids: HashSet<u32> = HashSet::new();
-        let mut seen_order: VecDeque<u32> = VecDeque::new();
+        let mut seen = SeenMessages::default();
         let poll_interval = config.effective_poll_interval();
+        let mut delay = poll_interval;
 
         while !*stop_rx.borrow() {
-            match run_imap_watch_session(
-                config,
-                &mut seen_uids,
-                &mut seen_order,
-                poll_interval,
-                &mut stop_rx,
-                &callback,
-            )
-            .await
+            let last_success = status_tx.borrow().last_success_at_ms;
+            match run_imap_watch_session(config, &mut seen, &mut stop_rx, &status_tx, &callback)
+                .await
             {
-                Ok(()) => {}
-                Err(_) => {
-                    warn!("IMAP OTP watcher cycle failed, retrying");
+                Ok(()) => break,
+                Err(error) => {
+                    let message = match &error {
+                        ImapError::Auth(_) => "Mail sign-in failed. Check your username and app password, then restart the watcher.",
+                        ImapError::InvalidConfig(_) => "Check your mail account settings.",
+                        ImapError::Tls(_) => "Mail TLS connection failed. Check the server and certificate.",
+                        ImapError::Protocol(_) => "The mail server rejected the request or sent an invalid response.",
+                        ImapError::Timeout => "The mail server timed out.",
+                        ImapError::Connection(_) | ImapError::Io(_) => "Could not connect to the mail server.",
+                    };
+                    status_tx.send_modify(|status| {
+                        status.running = false;
+                        status.last_error = Some(message);
+                    });
+                    warn!(message, "IMAP OTP watcher failed");
+                    if matches!(error, ImapError::Auth(_) | ImapError::InvalidConfig(_)) {
+                        break;
+                    }
+                    if status_tx.borrow().last_success_at_ms != last_success {
+                        delay = poll_interval;
+                    }
                 }
             }
 
@@ -799,24 +776,33 @@ where
             }
             tokio::select! {
                 _ = stop_rx.changed() => {}
-                _ = tokio::time::sleep(poll_interval) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
+            delay = delay.saturating_mul(2).min(Duration::from_secs(300));
         }
+        status_tx.send_modify(|status| status.running = false);
         debug!("IMAP OTP watcher stopped cleanly");
     });
 
     Ok(ImapOtpWatcherHandle {
         stop_tx,
         task: Some(task),
+        status,
     })
+}
+
+#[derive(Default)]
+struct SeenMessages {
+    uid_validity: Option<u32>,
+    uids: HashSet<u32>,
+    order: VecDeque<u32>,
 }
 
 async fn run_imap_watch_session<F, Fut>(
     config: &ImapOtpConfig,
-    seen_uids: &mut HashSet<u32>,
-    seen_order: &mut VecDeque<u32>,
-    poll_interval: Duration,
+    seen: &mut SeenMessages,
     stop_rx: &mut watch::Receiver<bool>,
+    status_tx: &watch::Sender<ImapWatcherStatus>,
     on_capture: &Arc<F>,
 ) -> Result<(), ImapError>
 where
@@ -826,9 +812,16 @@ where
     let transport = connect_transport(config).await?;
     let mut session = ImapSession::new(transport);
     let _ = session.read_greeting().await?;
-    let supports_idle = session.capability().await.unwrap_or(false);
     session.login(&config.username, &config.password).await?;
-    session.select(&config.mailbox).await?;
+    let supports_idle = config.use_idle && session.capability().await?;
+    let uid_validity = session.select(&config.mailbox).await?;
+    if uid_validity.is_none() || uid_validity != seen.uid_validity {
+        *seen = SeenMessages {
+            uid_validity,
+            ..SeenMessages::default()
+        };
+    }
+    let poll_interval = config.effective_poll_interval();
 
     loop {
         if *stop_rx.borrow() {
@@ -839,28 +832,32 @@ where
             .into_iter()
             .rev()
             .take(MAX_UNSEEN_CHECK_PER_POLL)
-            .filter(|uid| !seen_uids.contains(uid))
+            .filter(|uid| !seen.uids.contains(uid))
             .collect();
 
         for uid in to_fetch.into_iter().rev() {
-            if seen_uids.insert(uid) {
-                seen_order.push_back(uid);
-                while seen_order.len() > MAX_SEEN_UID_CACHE {
-                    if let Some(oldest) = seen_order.pop_front() {
-                        seen_uids.remove(&oldest);
-                    }
-                }
-            }
             if let Some(input) = session.uid_fetch_peek(uid).await? {
                 on_capture(input).await;
             }
+            seen.uids.insert(uid);
+            seen.order.push_back(uid);
+            if seen.order.len() > MAX_SEEN_UID_CACHE {
+                if let Some(oldest) = seen.order.pop_front() {
+                    seen.uids.remove(&oldest);
+                }
+            }
         }
+        status_tx.send_modify(|status| {
+            status.running = true;
+            status.last_error = None;
+            status.last_success_at_ms = Some(now_unix_ms());
+        });
 
         if *stop_rx.borrow() {
             break;
         }
 
-        if config.use_idle && supports_idle {
+        if supports_idle {
             session
                 .idle_wait(poll_interval.max(Duration::from_secs(30)), stop_rx)
                 .await?;
@@ -910,6 +907,8 @@ mod tests {
 
     #[tokio::test]
     async fn mock_tcp_imap_server_extracts_unseen_otp_using_body_peek_without_setting_seen() {
+        use base64::Engine as _;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -967,15 +966,17 @@ mod tests {
                             } else {
                                 let _ = reader
                                     .get_mut()
-                                    .write_all(format!("{tag} NO invalid credentials\r\n").as_bytes())
+                                    .write_all(
+                                        format!("{tag} NO invalid credentials\r\n").as_bytes(),
+                                    )
                                     .await;
                             }
-                        } else if upper.starts_with("SELECT") {
+                        } else if upper.starts_with("EXAMINE") {
                             let _ = reader
                                 .get_mut()
                                 .write_all(
                                     format!(
-                                        "* 1 EXISTS\r\n* 1 RECENT\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                                        "* 2 EXISTS\r\n* OK [UIDVALIDITY 123]\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n"
                                     )
                                     .as_bytes(),
                                 )
@@ -984,33 +985,39 @@ mod tests {
                             let _ = reader
                                 .get_mut()
                                 .write_all(
-                                    format!("* SEARCH 42\r\n{tag} OK UID SEARCH completed\r\n")
+                                    format!("* SEARCH 41 42\r\n{tag} OK UID SEARCH completed\r\n")
                                         .as_bytes(),
                                 )
                                 .await;
-                        } else if upper.starts_with("UID FETCH 42") {
+                        } else if let Some(uid) = upper
+                            .strip_prefix("UID FETCH ")
+                            .and_then(|rest| rest.split_ascii_whitespace().next())
+                        {
                             if upper.contains("BODY.PEEK") {
                                 used_peek.store(true, Ordering::SeqCst);
                             } else if upper.contains("BODY[") {
                                 flipped.store(true, Ordering::SeqCst);
                             }
-                            let hdr = "From: GitHub <noreply@github.com>\r\nSubject: [GitHub] Verification code\r\n\r\n";
-                            let body = "<html><body><p>Your GitHub verification code is <b>739204</b>. Valid for 10 minutes.</p></body></html>";
+                            let body = base64::engine::general_purpose::STANDARD.encode("<html><head><style>.x { color: #476183; }</style></head><body><p>Your GitHub verification code is <b>739204</b>. Valid for 10 minutes.</p></body></html>");
+                            let message = format!("From: =?UTF-8?B?R2l0SHVi?= <noreply@github.com>\r\nSubject: =?UTF-8?Q?GitHub_verification_code?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=parts\r\n\r\n--parts\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n--parts--\r\n");
+                            let seconds =
+                                now_unix_ms() as i64 / 1000 - if uid == "41" { 7200 } else { 30 };
+                            let date = chrono::DateTime::from_timestamp(seconds, 0)
+                                .unwrap()
+                                .format("%e-%b-%Y %T %z");
                             let resp = format!(
-                                "* 1 FETCH (UID 42 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {{{}}}\r\n{} BODY[TEXT]<0> {{{}}}\r\n{})\r\n{} OK UID FETCH completed\r\n",
-                                hdr.len(),
-                                hdr,
-                                body.len(),
-                                body,
-                                tag
+                                "* 1 FETCH (UID {uid} INTERNALDATE \"{date}\" BODY[]<0> {{{}}}\r\n{message})\r\n{tag} OK UID FETCH completed\r\n",
+                                message.len(),
                             );
                             let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                         } else if upper.starts_with("LOGOUT") {
                             let _ = reader
                                 .get_mut()
                                 .write_all(
-                                    format!("* BYE Mock IMAP closing\r\n{tag} OK LOGOUT completed\r\n")
-                                        .as_bytes(),
+                                    format!(
+                                        "* BYE Mock IMAP closing\r\n{tag} OK LOGOUT completed\r\n"
+                                    )
+                                    .as_bytes(),
                                 )
                                 .await;
                             break;
@@ -1036,7 +1043,7 @@ mod tests {
         let diag = test_imap_connection(&cfg).await.expect("test connection");
         assert!(diag.ok);
         assert!(diag.supports_idle);
-        assert_eq!(diag.unseen_count, 1);
+        assert_eq!(diag.unseen_count, 2);
 
         // 2. Poll unseen messages via BODY.PEEK and extract OTP locally
         let mut seen = HashSet::new();
@@ -1044,6 +1051,11 @@ mod tests {
             .await
             .expect("poll once");
         assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].title.as_deref(),
+            Some("GitHub verification code")
+        );
+        assert!(captured[0].received_at_ms <= now_unix_ms() - 30_000);
         assert!(used_body_peek.load(Ordering::SeqCst));
         assert!(!flipped_seen.load(Ordering::SeqCst));
 
@@ -1055,5 +1067,52 @@ mod tests {
         assert_eq!(otp.ttl_secs, 600);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_stops_the_watcher_and_preserves_a_safe_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            socket
+                .get_mut()
+                .write_all(b"* OK Mock mail server ready\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let tag = line.split_ascii_whitespace().next().unwrap();
+            socket
+                .get_mut()
+                .write_all(format!("{tag} NO Rejected synthetic-password\r\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let watcher = spawn_imap_watcher(
+            ImapOtpConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "mail@example.com".into(),
+                password: "synthetic-password".into(),
+                use_tls: false,
+                ..Default::default()
+            },
+            |_| async { panic!("unexpected capture") },
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !watcher.task.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let status = watcher.status();
+        assert!(!status.running);
+        assert!(status.last_error.unwrap().contains("app password"));
+        assert!(!status.last_error.unwrap().contains("synthetic-password"));
     }
 }

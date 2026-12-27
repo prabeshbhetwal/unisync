@@ -111,10 +111,13 @@ fn state(engine: &UniSyncEngine) -> Value {
     if scope.paused() || !enabled {
         engine.stop_imap_watcher();
     }
+    let watcher = engine.imap_watcher_status();
     json!({
         "device_id": engine.device_id().to_hex(),
         "otp_enabled": enabled,
-        "running": engine.imap_watcher_running(),
+        "running": watcher.running,
+        "last_error": watcher.last_error,
+        "last_success_at_ms": watcher.last_success_at_ms,
         "work_safe": scope.work_safe,
         "work_only": scope.work_only,
     })
@@ -181,7 +184,7 @@ pub(crate) async fn handle(
             if engine.otp_config().enabled && !MailScope::current(&engine).paused() {
                 let mut account = config(args, &device, true)?;
                 // Keep the seen-UID cache when the same watcher is already active.
-                if op == "start" || !engine.imap_watcher_running() {
+                if op == "start" || !engine.has_imap_watcher() {
                     engine
                         .start_imap_watcher(std::mem::take(&mut account.0))
                         .map_err(|_| INVALID)?;
