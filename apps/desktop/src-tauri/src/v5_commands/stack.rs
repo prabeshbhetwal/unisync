@@ -300,14 +300,16 @@ pub async fn copy_paste_stack_joined(
         let id = Uuid::parse_str(&item.item_id).map_err(|err| err.to_string())?;
         let record = crate::load_stack_candidate(&state.engine, id, item.is_otp)?
             .ok_or("An item in the stack is unavailable. Remove it and try again.")?;
-        let text = if item.is_otp {
-            item.preview_text.clone()
-        } else {
-            crate::build_plugin_input(&state.engine, record)
-                .await?
-                .text
-                .unwrap_or_else(|| item.preview_text.clone())
-        };
+        let fallback_label = record
+            .representations
+            .iter()
+            .find_map(|rep| rep.blob_ref.as_ref().and_then(|blob| blob.file_name.clone()))
+            .unwrap_or_else(|| format!("{:?}", record.primary_type));
+        let text = crate::build_plugin_input(&state.engine, record)
+            .await?
+            .text
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(fallback_label);
         if index != 0 {
             joined.push_str(&separator);
         }
