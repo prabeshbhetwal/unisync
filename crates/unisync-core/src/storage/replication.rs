@@ -871,7 +871,7 @@ impl Storage {
             |row| row.get(0),
         )?;
         if evicted {
-            let last: Option<(u64, u32, String, String, Vec<u8>)> = tx.query_row(
+            let last: Option<(i64, u32, String, String, Vec<u8>)> = tx.query_row(
                 "SELECT physical_ms, logical, node_id, origin_device_id, created_hlc
                  FROM replica_eviction_revisions WHERE item_id = ?1",
                 [&item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
@@ -881,7 +881,7 @@ impl Storage {
                 Some((physical, logical, node, origin, created)) => {
                     incoming.base.origin_device_id.to_hex() == origin
                         && incoming.base.created_hlc == decode(&created)?
-                        && (revision.physical_ms, revision.logical, revision.node_id.to_hex()) > (physical, logical, node)
+                        && (revision.physical_ms, revision.logical, revision.node_id.to_hex()) > (physical as u64, logical, node)
                 }
                 None => incoming.mutations.iter().any(|mutation| {
                     matches!(mutation, PasteMutation::Restore { hlc, .. } if *hlc == incoming.base.updated_hlc)
@@ -1041,7 +1041,7 @@ impl Storage {
         .collect()
     }
 
-    pub(crate) fn replica_scan_revision(&self) -> Result<(u64, u64), StorageError> {
+    pub(crate) fn replica_scan_revision(&self) -> Result<(u64, i64), StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let external = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
         Ok((conn.total_changes(), external))

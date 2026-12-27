@@ -123,6 +123,7 @@ impl UniSyncEngine {
             .collect();
         let mut records = Vec::with_capacity(archive.items.len());
         for mut record in archive.items.into_iter().rev() {
+            let source_id = record.id;
             let (space, scope) = archive
                 .routes
                 .get(&record.id)
@@ -148,6 +149,7 @@ impl UniSyncEngine {
             record.expires_at_ms = None;
             record.is_deleted = false;
             records.push((
+                source_id,
                 record,
                 space,
                 scope,
@@ -157,7 +159,6 @@ impl UniSyncEngine {
         for blob in &archive.blobs {
             self.blob_store.put_bytes(&blob.bytes)?;
         }
-        self.storage.restore_backup_rows(&records)?;
-        Ok(records.len())
+        Ok(self.storage.restore_backup_rows(&records)?)
     }
 }

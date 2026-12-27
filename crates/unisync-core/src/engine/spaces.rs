@@ -619,17 +619,7 @@ impl UniSyncEngine {
             return Ok(false);
         }
 
-        // Clear any stale one-time bridge grant for this item since its native Space changed.
-        {
-            let mut grants = self
-                .spaces_runtime
-                .bridged_grants
-                .write()
-                .expect("bridge lock");
-            if grants.remove(&item_id).is_some() {
-                SpacesRuntime::persist_bridges(&self.storage, &grants)?;
-            }
-        }
+        self.remove_clipboard_bridge(item_id);
 
         let _ = self.events.send(EngineEvent::ItemMutated(mutation));
         self.replica_wake.notify_one();

@@ -509,6 +509,7 @@ pub struct Storage {
 pub(crate) struct PasteSideIndex<'a> {
     pub manifest_hashes: &'a [[u8; 32]],
     pub component_sources: &'a [([u8; 32], PathBuf)],
+    pub stored_media_bytes: Option<u64>,
 }
 
 fn write_side_index(
@@ -517,6 +518,10 @@ fn write_side_index(
     extra: &PasteSideIndex<'_>,
 ) -> Result<(), StorageError> {
     let id_str = item_id.to_string();
+    if let Some(bytes) = extra.stored_media_bytes {
+        tx.execute("INSERT OR REPLACE INTO clipboard_media_size VALUES (?1, ?2)",
+            params![&id_str, bytes.min(i64::MAX as u64) as i64])?;
+    }
     if !extra.manifest_hashes.is_empty() {
         let mut stmt = tx.prepare("INSERT OR IGNORE INTO manifest_hashes VALUES (?1, ?2)")?;
         for hash in extra.manifest_hashes {
@@ -653,6 +658,20 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS clipboard_descriptions (
                 item_id TEXT PRIMARY KEY REFERENCES paste_items(id) ON DELETE CASCADE,
                 description TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_restore_sources (
+                source_id TEXT NOT NULL,
+                content_hash BLOB NOT NULL,
+                space_id INTEGER NOT NULL,
+                scope INTEGER NOT NULL,
+                restored_id TEXT NOT NULL REFERENCES paste_items(id) ON DELETE CASCADE,
+                PRIMARY KEY(source_id, content_hash, space_id, scope)
+            );
+            CREATE INDEX IF NOT EXISTS idx_backup_restored_item ON backup_restore_sources(restored_id);
+            CREATE TABLE IF NOT EXISTS clipboard_media_size (
+                item_id TEXT PRIMARY KEY REFERENCES paste_items(id) ON DELETE CASCADE,
+                stored_bytes INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS paste_representations (
@@ -1695,6 +1714,7 @@ impl Storage {
         let extra = PasteSideIndex {
             manifest_hashes: local_blob_refs,
             component_sources: &[],
+            stored_media_bytes: None,
         };
         self.insert_paste_inner(
             rec,
@@ -2309,8 +2329,11 @@ impl Storage {
 
         // Persist the audience and initial revision in the same transaction.
         if is_local_capture {
-            if record.primary_type.is_media_or_file() && local_ref_paths.is_empty() && extra.component_sources.is_empty() {
-                self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes)?;
+            if record.primary_type.is_media_or_file() {
+                let bytes = extra.stored_media_bytes.unwrap_or_else(|| {
+                    if local_ref_paths.is_empty() { record.total_size_bytes } else { 0 }
+                });
+                self.ensure_media_capacity(&tx, record.origin_device_id, bytes)?;
             }
             replication::save_state(&tx, &ReplicaState {
                 scope,
@@ -3032,22 +3055,28 @@ impl Storage {
         space_id: Option<SpaceId>,
         now_ms: u64,
     ) -> Result<Vec<(DeviceId, usize)>, StorageError> {
-        let fts_q = build_fts_prefix_query(query);
-        if fts_q.is_empty() {
+        let query = query.trim();
+        if query.is_empty() {
             return Ok(Vec::new());
         }
+        let fts_q = build_fts_prefix_query(query);
+        let (predicate, search) = if fts_q.is_empty() {
+            ("instr(f.search_text, :fts) > 0", query.to_owned())
+        } else {
+            ("paste_fts MATCH :fts", fts_q)
+        };
         let conn = self.conn.lock().expect("db lock");
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT p.origin_device_id, COUNT(*) AS hit_count
              FROM paste_fts f
              JOIN paste_items p ON p.id = f.item_id
-             WHERE paste_fts MATCH :fts
+             WHERE {predicate}
                AND p.is_deleted = 0
                AND p.local_only_deleted = 0
                AND (p.expires_at_ms IS NULL OR p.expires_at_ms > :now_ms)",
         );
         let mut bindings: Vec<(&str, rusqlite::types::Value)> = vec![
-            (":fts", fts_q.into()),
+            (":fts", search.into()),
             (":now_ms", (now_ms as i64).into()),
         ];
         if let Some(pt) = paste_type {
@@ -3127,7 +3156,7 @@ impl Storage {
              GROUP BY 1, 2, 3, 4",
         )?;
         let rows = stmt.query_map(params![now, space.map(|id| id.as_u8())], |r| {
-            Ok((r.get::<_, u8>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, usize>(4)?))
+            Ok((r.get::<_, u8>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, i64>(4)? as usize))
         })?;
         let mut summary = StorageCountSummary::default();
         for lens in SmartLens::ALL {
@@ -3182,7 +3211,7 @@ impl Storage {
         let mut orphaned = Vec::new();
         for (id_str, is_otp) in expired_rows {
             {
-                let mut query = tx.prepare_cached("SELECT blob_hash FROM item_blob_hashes WHERE item_id = ?1")?;
+                let mut query = tx.prepare("SELECT blob_hash FROM item_blob_hashes WHERE item_id = ?1")?;
                 let hashes = query.query_map([&id_str], |row| row.get::<_, Vec<u8>>(0))?;
                 for hash in hashes {
                     if let Ok(hash) = hash?.try_into() {
@@ -3601,19 +3630,22 @@ impl Storage {
         self.media_capture_budget.store(bytes, AtomicOrdering::Relaxed);
     }
 
-    fn ensure_media_capacity(&self, tx: &Transaction<'_>, owner: DeviceId, additional: u64) -> Result<(), StorageError> {
+    fn ensure_media_capacity(&self, tx: &rusqlite::Transaction<'_>, owner: DeviceId, additional: u64) -> Result<(), StorageError> {
         let limit = self.media_capture_budget.load(AtomicOrdering::Relaxed);
-        if limit == u64::MAX {
+        if limit == u64::MAX || additional == 0 {
             return Ok(());
         }
-        let stored: u64 = tx.query_row(
-            "SELECT COALESCE(SUM(p.total_size_bytes), 0) FROM paste_items p
+        let stored: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(COALESCE(m.stored_bytes, CASE
+                WHEN EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
+                OR EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id AND r.local_ref_path IS NOT NULL)
+                THEN 0 ELSE p.total_size_bytes END)), 0)
+             FROM paste_items p LEFT JOIN clipboard_media_size m ON m.item_id = p.id
              WHERE p.origin_device_id = ?1 AND p.primary_type IN (3, 4) AND p.total_size_bytes > 0
-             AND NOT EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
-             AND NOT EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id AND r.local_ref_path IS NOT NULL)",
+             ",
             [owner.to_hex()], |row| row.get(0),
         )?;
-        if stored.saturating_add(additional) > limit {
+        if (stored as u64).saturating_add(additional) > limit {
             return Err(StorageError::Replication("clipboard media storage is full; free space or raise the storage limit".into()));
         }
         Ok(())
@@ -3771,7 +3803,8 @@ impl Storage {
         let costs = {
             let mut stmt = tx.prepare(
                 "SELECT p.id, d.item_id IS NOT NULL,
-                        CASE WHEN d.item_id IS NOT NULL THEN d.cached_bytes
+                        CASE WHEN m.stored_bytes IS NOT NULL THEN m.stored_bytes
+                             WHEN d.item_id IS NOT NULL THEN d.cached_bytes
                              WHEN p.primary_type = ?1 AND p.total_size_bytes > ?2 AND (
                                  EXISTS (SELECT 1 FROM component_sources c WHERE c.item_id = p.id)
                                  OR EXISTS (SELECT 1 FROM paste_representations r WHERE r.item_id = p.id AND r.local_ref_path IS NOT NULL)
@@ -3779,6 +3812,7 @@ impl Storage {
                              ELSE p.total_size_bytes END AS cost,
                         p.origin_device_id = ?3 AND p.primary_type IN (3, 4)
                  FROM paste_items p LEFT JOIN clipboard_downloads d ON d.item_id = p.id
+                 LEFT JOIN clipboard_media_size m ON m.item_id = p.id
                  WHERE p.is_deleted = 0 AND p.is_pinned = 0 AND p.local_only_deleted = 0
                    AND COALESCE(d.kept_offline, 0) = 0
                    AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
@@ -3892,11 +3926,28 @@ impl Storage {
 
     pub(crate) fn restore_backup_rows(
         &self,
-        records: &[(PasteRecord, SpaceId, SharingScope, Vec<[u8; 32]>)],
-    ) -> Result<(), StorageError> {
+        records: &[(Uuid, PasteRecord, SpaceId, SharingScope, Vec<[u8; 32]>)],
+    ) -> Result<usize, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (record, space, scope, hashes) in records {
+        let mut restored = 0;
+        for (source, record, space, scope, hashes) in records {
+            let scope_value = replication::scope_value(*scope);
+            let already_present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM paste_items p
+                 LEFT JOIN replica_state s ON s.item_id = p.id
+                 WHERE p.content_hash = ?2 AND p.space_id = ?3 AND COALESCE(s.scope, 0) = ?4
+                   AND p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.received_bridge = 0
+                   AND (p.is_pinned = 1 OR p.expires_at_ms IS NULL OR p.expires_at_ms > ?5)
+                   AND (?4 = 0 OR s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), ''))
+                   AND (p.id = ?1 OR p.id = (SELECT restored_id FROM backup_restore_sources
+                       WHERE source_id = ?1 AND content_hash = ?2 AND space_id = ?3 AND scope = ?4)))",
+                params![source.to_string(), record.content_hash.as_slice(), space.as_u8(), scope_value, now_unix_ms() as i64],
+                |row| row.get(0),
+            )?;
+            if already_present {
+                continue;
+            }
             if record.primary_type.is_media_or_file() {
                 self.ensure_media_capacity(&tx, record.origin_device_id, record.total_size_bytes)?;
             }
@@ -3910,11 +3961,18 @@ impl Storage {
                 },
             })?;
             write_paste_row_with_space(&tx, record, &[], Some((*space, false)))?;
-            write_side_index(&tx, record.id, &PasteSideIndex { manifest_hashes: hashes, component_sources: &[] })?;
+            write_side_index(&tx, record.id, &PasteSideIndex {
+                manifest_hashes: hashes,
+                component_sources: &[],
+                stored_media_bytes: record.primary_type.is_media_or_file().then_some(record.total_size_bytes),
+            })?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
+            tx.execute("INSERT OR REPLACE INTO backup_restore_sources VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source.to_string(), record.content_hash.as_slice(), space.as_u8(), scope_value, record.id.to_string()])?;
+            restored += 1;
         }
         tx.commit()?;
-        Ok(())
+        Ok(restored)
     }
 
     /// Returns all distinct tags currently assigned to visible (non-expired) clipboard items (alphabetically sorted).
@@ -4076,7 +4134,7 @@ fn clear_clipboard_expiry(rec: &PasteRecord) -> bool {
     }))
 }
 
-fn migrate_clipboard_expiry(tx: &Transaction<'_>) -> Result<(), StorageError> {
+fn migrate_clipboard_expiry(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
     let mut query = tx.prepare("SELECT record_cbor FROM paste_items WHERE expires_at_ms IS NOT NULL AND received_bridge = 0")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -4391,6 +4449,9 @@ fn is_cjk(ch: char) -> bool {
 }
 
 fn build_fts_prefix_query(raw: &str) -> String {
+    if !raw.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
     let tokenized = tokenize_for_fts(raw);
     let normalized: String = tokenized
         .chars()
@@ -4650,7 +4711,7 @@ fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBa
     } else if let Some(literal) = literal_query {
         joins.push_str("JOIN paste_fts_rows m ON m.item_id = p.id JOIN paste_fts f ON f.rowid = m.rowid ");
         conditions.push("instr(f.search_text, :literal) > 0".to_string());
-        bindings.push((":literal", literal.into()));
+        bindings.push((":literal", literal.to_owned().into()));
     }
     if let Some(tag) = tag_filter {
         joins.push_str("JOIN item_tags t ON t.item_id = p.id ");
@@ -4709,7 +4770,7 @@ fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBa
         }
         Some(lens @ (SmartLens::Notes | SmartLens::WebContacts | SmartLens::DevDesign)) => {
             conditions.push("(p.smart_lens = :lens OR (p.smart_lens IS NULL AND clipboard_lens(p.record_cbor) = :lens))".to_string());
-            bindings.push((":lens", lens.as_str().into()));
+            bindings.push((":lens", lens.as_str().to_owned().into()));
             None
         }
     };

@@ -538,7 +538,7 @@ pub struct UniSyncEngine {
     peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
-    idle_replica_scans: Mutex<HashMap<DeviceId, ((u64, u64), Instant)>>,
+    idle_replica_scans: Mutex<HashMap<DeviceId, ((u64, i64), Instant)>>,
     replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
     mailbox_wake: Arc<Notify>,
@@ -2349,6 +2349,7 @@ impl UniSyncEngine {
             spilled_manifest: Option<([u8; 32], u64)>,
             child_hashes: Vec<[u8; 32]>,
             total_size: u64,
+            stored_media_bytes: u64,
             bundle_hash: [u8; 32],
             file_name: Option<String>,
         }
@@ -2358,6 +2359,7 @@ impl UniSyncEngine {
             let mut local_refs = Vec::new();
             let mut spilled_components = Vec::new();
             let mut total_size = 0u64;
+            let mut stored_media_bytes = 0u64;
             let mut primary_hash = [0u8; 32];
             let mut single_name = None;
 
@@ -2412,6 +2414,8 @@ impl UniSyncEngine {
                 if let Some(rp) = ref_path {
                     local_refs.push((manifest.len(), rp.clone()));
                     spilled_components.push((hash, rp));
+                } else {
+                    stored_media_bytes = stored_media_bytes.saturating_add(size);
                 }
                 total_size = total_size.saturating_add(size);
                 manifest.push(FileEntry {
@@ -2457,6 +2461,7 @@ impl UniSyncEngine {
                     .map(|e| e.blake3)
                     .collect();
                 spilled_manifest = Some((manifest_hash, manifest_cbor.len() as u64));
+                stored_media_bytes = stored_media_bytes.saturating_add(manifest_cbor.len() as u64);
                 manifest.clear();
                 local_refs.clear();
             }
@@ -2468,6 +2473,7 @@ impl UniSyncEngine {
                 spilled_manifest,
                 child_hashes,
                 total_size,
+                stored_media_bytes,
                 bundle_hash,
                 file_name,
             }))
@@ -2547,6 +2553,7 @@ impl UniSyncEngine {
         let extra = crate::storage::PasteSideIndex {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
+            stored_media_bytes: Some(bundle.stored_media_bytes),
         };
         if team_only {
             // This is an explicit attachment selection, not a clipboard capture.
