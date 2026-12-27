@@ -8,6 +8,7 @@ import {
   parseJwtEntity,
 } from "./smart";
 import { formatColorModes, stripTrackingParams } from "./smart-actions";
+import { teamCopyLabel, teamTextIsCut } from "./team-inbox";
 import type {
   DetectedEntityDto,
   PasteItemDto,
@@ -979,7 +980,7 @@ function buildSingleOtpSections(
   const cleanupEntries: ContextMenuEntry<ClipContextActionId>[] = [
     {
       id: "burn-otp",
-      label: "Burn code everywhere",
+      label: "Delete code on all devices",
       icon: "burn",
       danger: true,
     },
@@ -990,7 +991,7 @@ function buildSingleOtpSections(
     },
     {
       id: "dismiss-otp-suppress",
-      label: "Dismiss and mute sender",
+      label: "Stop detecting codes from this sender",
       icon: "bell-off",
     },
   ];
@@ -1019,7 +1020,7 @@ function buildMultiClipSections(
   if (capabilities.canSequentialPaste && capabilities.canAutoPaste) {
     pasteEntries.push({
       id: "paste-sequential",
-      label: `Paste ${count} sequentially`,
+      label: `Paste the first of ${count}, queue the rest`,
       icon: "paste",
     });
   }
@@ -1483,10 +1484,8 @@ export function buildClipContextMenuSections({
 }
 
 /**
- * Builds declarative context menu sections for an isolated Team Inbox item.
- * Team Inbox DTOs expose 160-char summary previews (`title_preview`) and metadata rather
- * than native image/file clipboard bytes, so `team-copy` is only emitted with honest labels
- * and payloads (`Save to My Clips` remains the full-payload promotion action).
+ * Menu for one Team Inbox item. The inbox holds a short summary, so an image has no
+ * copy action and text cut short offers to save and copy the whole clip instead.
  */
 export function buildTeamInboxContextMenuSections(
   item: TeamInboxItemDto,
@@ -1500,7 +1499,7 @@ export function buildTeamInboxContextMenuSections(
     if (trimmedFileName.length > 0) {
       primaryEntries.push({
         id: "team-copy",
-        label: "Copy file name",
+        label: teamCopyLabel(item),
         icon: "copy",
         meta: { copyValue: trimmedFileName },
       });
@@ -1509,9 +1508,9 @@ export function buildTeamInboxContextMenuSections(
     if (item.preview_text.trim().length > 0) {
       primaryEntries.push({
         id: "team-copy",
-        label: item.primary_type === "Url" ? "Copy link preview" : "Copy preview",
+        label: teamCopyLabel(item),
         icon: "copy",
-        meta: { copyValue: item.preview_text },
+        meta: teamTextIsCut(item) ? undefined : { copyValue: item.preview_text },
       });
     }
   }

@@ -32,6 +32,7 @@ import type {
   PairingOfferDto,
   PasteItemDto,
   PasteStackItemDto,
+  PasteStackResultDto,
   PasteStackMode,
   PasteStackStateDto,
   PasteType,
@@ -140,9 +141,25 @@ export function computeInitials(name: string): string {
 // 6-Layer Local Sensitive Item Shield + Pending OCR Guard (CD-15, CD-19, §6.4)
 // =============================================================================
 
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/;
+/**
+ * Finds a JWT by splitting each token run on its dots. A single regex for this retries at every
+ * hyphen, which took seconds on long hyphenated text.
+ */
+function findJwt(text: string): string | null {
+  for (const [run] of text.matchAll(/[A-Za-z0-9_.-]+/g)) {
+    if (!run.includes(".eyJ")) continue;
+    const parts = run.split(".");
+    for (let index = 0; index + 2 < parts.length; index += 1) {
+      if (!parts[index + 1].startsWith("eyJ") || parts[index + 1].length < 11 || parts[index + 2].length < 8) continue;
+      const header = parts[index].match(/\beyJ[A-Za-z0-9_-]{8,}/);
+      if (header) return `${header[0]}.${parts[index + 1]}.${parts[index + 2]}`;
+    }
+  }
+  return null;
+}
+
 const AUTH_HEADER_RE = /\bAuthorization\s*:\s*(Bearer|Basic)\s+\S{8,}/i;
-const SESSION_COOKIE_RE = /\b(connect\.sid|__Secure-[A-Za-z0-9_-]+|JSESSIONID|session_?id)=[^\s;]{8,}/i;
+const SESSION_COOKIE_RE = /(?:\b(?:connect\.sid|JSESSIONID|session_?id)|(?:^|[^A-Za-z0-9_-])__Secure-[A-Za-z0-9_-]+)=[^\s;]{8,}/i;
 
 const SECRET_PATTERNS: readonly { name: string; re: RegExp }[] = [
   { name: "PEM Private Key", re: /-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----/ },
@@ -245,14 +262,14 @@ function scanTextForLayers1to3(text: string): {
       matched: trimmed,
     };
   }
-  const jwtMatch = sample.match(JWT_RE);
+  const jwtMatch = findJwt(sample);
   if (jwtMatch) {
     return {
       layer: 2,
       rule_id: "JwtOrBearer",
       label: "JWT Token",
       reason: "Signed JSON Web Token detected",
-      matched: jwtMatch[0],
+      matched: jwtMatch,
     };
   }
   const authMatch = sample.match(AUTH_HEADER_RE);
@@ -272,7 +289,7 @@ function scanTextForLayers1to3(text: string): {
       rule_id: "JwtOrBearer",
       label: "Session Cookie",
       reason: "Authenticated session cookie detected",
-      matched: cookieMatch[0],
+      matched: cookieMatch[0].trim(),
     };
   }
   for (const pat of SECRET_PATTERNS) {
@@ -290,10 +307,31 @@ function scanTextForLayers1to3(text: string): {
   return null;
 }
 
-export function screenItemLocally(
-  item: PasteItemDto,
-  options?: { spacesEnabled?: boolean; defaultSpace?: SpaceId },
-): ShieldFindingDto[] {
+const SCREEN_CACHE_LIMIT = 1500;
+const screenCache = new Map<string, { item: PasteItemDto; findings: readonly ShieldFindingDto[] }>();
+
+function sameScreenedContent(a: PasteItemDto, b: PasteItemDto): boolean {
+  return a === b || (
+    a.updated_ms === b.updated_ms && a.preview_text === b.preview_text && a.ocr_text === b.ocr_text &&
+    a.ocr_status === b.ocr_status && a.primary_type === b.primary_type && a.file_name === b.file_name &&
+    a.file_entries === b.file_entries && a.expires_at_ms === b.expires_at_ms && a.otp_info === b.otp_info &&
+    a.is_code_snippet === b.is_code_snippet && a.source_app_id === b.source_app_id &&
+    a.source_app_name === b.source_app_name
+  );
+}
+
+/** Content findings (layers 1 to 5), scanned once per clip revision because every list render asks. */
+function screenContent(item: PasteItemDto): readonly ShieldFindingDto[] {
+  const cached = screenCache.get(item.id);
+  if (cached && sameScreenedContent(cached.item, item)) return cached.findings;
+  const findings = scanItemContent(item);
+  screenCache.delete(item.id);
+  screenCache.set(item.id, { item, findings });
+  if (screenCache.size > SCREEN_CACHE_LIMIT) screenCache.delete(screenCache.keys().next().value!);
+  return findings;
+}
+
+function scanItemContent(item: PasteItemDto): ShieldFindingDto[] {
   const findings: ShieldFindingDto[] = [];
   const preview = (item.preview_text || "").slice(0, 65536);
 
@@ -420,6 +458,15 @@ export function screenItemLocally(
     });
   }
 
+  return findings;
+}
+
+export function screenItemLocally(
+  item: PasteItemDto,
+  options?: { spacesEnabled?: boolean; defaultSpace?: SpaceId },
+): ShieldFindingDto[] {
+  const findings = [...screenContent(item)];
+
   // Layer 6: Personal Space Guard (CD-19)
   if (options?.spacesEnabled) {
     const itemSpace: SpaceId = item.space_id ?? options.defaultSpace ?? "personal";
@@ -430,8 +477,8 @@ export function screenItemLocally(
         layer: 6,
         severity: "block",
         label: "Personal Space Guard",
-        reason: "Personal Space clip auto-excluded from Team Circle dispatch (CD-19)",
-        masked_preview: maskSecretPreview(item.file_name || preview || "Personal clip"),
+        reason: "Personal clips are left out of team sends",
+        masked_preview: maskSecretPreview(item.file_name || (item.preview_text || "").slice(0, 65536) || "Personal clip"),
         overridable: true,
       });
     }
@@ -761,6 +808,8 @@ export const api = {
   // ===========================================================================
 
   getStatus: () => invoke<StatusDto>("get_status"),
+  /** What went wrong before the window opened. Each notice is handed over once. */
+  takeStartupNotices: () => invoke<string[]>("take_startup_notices"),
   getAppearance: () => invoke<Appearance>("get_appearance"),
 
   searchItems: (params: {
@@ -887,7 +936,7 @@ export const api = {
     invoke<NativeHostRegistrationDto>("register_browser_native_host", {
       chromeExtensionIds: chromeExtensionIds ?? null,
     }),
-  hideOtpPill: (itemId?: string) => invoke<void>("hide_otp_pill", itemId ? { itemId } : {}),
+  hideOtpPill: (itemId: string) => invoke<void>("hide_otp_pill", { itemId }),
   copyValue: (value: string, promoteItemId?: string | null) =>
     invoke<PasteItemDto | null>("copy_value", {
       value,
@@ -1003,6 +1052,9 @@ export const api = {
 
   setRetentionPolicy: (mediaTtlDays: number, maxStorageMb: number) =>
     invoke<void>("set_retention_policy", { mediaTtlDays, maxStorageMb }),
+
+  setWaylandCaptureUnknownSource: (enabled: boolean) =>
+    invoke<void>("set_wayland_capture_unknown_source", { enabled }),
 
   setExcludedApps: (apps: string[]) =>
     invoke<void>("set_excluded_apps", { apps }),
@@ -1149,7 +1201,7 @@ export const api = {
             has_active_otp: stats.otp,
             last_clip_ms: stats.lastMs,
             last_seen_ms: peer.last_seen_ms,
-            latency_ms: peer.latency_ms ?? (peer.transport_tier === "Lan" ? 1.2 : null),
+            latency_ms: peer.latency_ms ?? null,
             score,
           };
         });
@@ -1783,7 +1835,7 @@ export const api = {
     ),
 
   pasteStackNext: (plainTextOnly = false) =>
-    invokeWithFallback<{ popped: PasteStackItemDto | null; state: PasteStackStateDto }>(
+    invokeWithFallback<{ popped: PasteStackItemDto | null; state: PasteStackStateDto } & PasteStackResultDto>(
       "paste_stack_next",
       { plainTextOnly },
       async () => {
@@ -1813,6 +1865,20 @@ export const api = {
         };
         emitLocalEvent("unisync://paste-stack-changed", fallbackState.pasteStack);
         return { popped, state: { ...fallbackState.pasteStack, items: [...list] } };
+      },
+    ),
+
+  /** Copies the whole text of the queued clips as one, and takes those clips out of the queue. */
+  copyPasteStackJoined: (separator: string) =>
+    invokeWithFallback<{ copied: number; state: PasteStackStateDto }>(
+      "copy_paste_stack_joined",
+      { separator },
+      () => {
+        const joinable = (item: PasteStackItemDto) => !item.is_otp && item.primary_type !== "Image" && item.primary_type !== "File";
+        const copied = fallbackState.pasteStack.items.filter(joinable).length;
+        fallbackState.pasteStack = { ...fallbackState.pasteStack, items: fallbackState.pasteStack.items.filter(item => !joinable(item)) };
+        emitLocalEvent("unisync://paste-stack-changed", fallbackState.pasteStack);
+        return { copied, state: { ...fallbackState.pasteStack } };
       },
     ),
 
@@ -1912,7 +1978,8 @@ export const api = {
   setHotkeyPrefs: (prefs: HotkeyPrefsDto) =>
     invokeWithFallback<HotkeyPrefsDto>(
       "set_hotkey_prefs",
-      { prefs },
+      // Older versions could save this on. It is refused now, and would block every other change.
+      { prefs: { ...prefs, experimental_auto_pop: false } },
       () => {
         fallbackState.hotkeys = { ...prefs };
         saveJson(STORAGE_HOTKEYS_KEY, fallbackState.hotkeys);
@@ -2078,6 +2145,9 @@ export const api = {
 
   onPasteStackChanged: (handler: (state: PasteStackStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<PasteStackStateDto>("unisync://paste-stack-changed", handler),
+
+  onPasteStackResult: (handler: (result: PasteStackResultDto) => void): Promise<UnlistenFn> =>
+    listenWithFallback<PasteStackResultDto>("unisync://paste-stack-result", handler),
 
   onSpacesChanged: (handler: (state: SpacesStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<SpacesStateDto>("unisync://spaces-changed", handler),

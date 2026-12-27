@@ -1337,7 +1337,7 @@ describe("PRO-62: QuickLookMagnifier (ShelfPopover.tsx)", () => {
 
     const fileMarkup = renderQuickLook(fileShot);
     expect(fileMarkup).toContain("Screenshot 2026-04-12 143022.png");
-    expect(fileMarkup).toContain("Metadata-first");
+    expect(fileMarkup).toContain("PNG file");
     expect(fileMarkup).not.toContain("Loading preview…");
     expect(fileMarkup).not.toContain("<img");
   });

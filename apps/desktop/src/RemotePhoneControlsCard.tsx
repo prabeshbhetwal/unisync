@@ -1,5 +1,7 @@
+import { describeError } from "./errors";
+import { resolveDeviceTintColor } from "./ShelfPopover";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, getDeviceTint, getDeviceTintSlot } from "./api";
+import { api, getDeviceTintSlot } from "./api";
 import { timeAgo } from "./clips";
 import {
   LockIcon,
@@ -18,7 +20,7 @@ import type {
 } from "./types";
 
 export const REMOTE_CONTROLS_SECURITY_NOTICE =
-  "Pairing for clipboard sync alone grants zero remote control. Team-only peers are excluded. OS permissions, MCP server auth, script plugins, and save folders always require local approval on this computer.";
+  "Pairing a phone does not let it control this computer. You choose what each phone may change. People you only share a team with are never listed. System permissions, the MCP server, plugins and save folders can only be changed here.";
 
 export const REMOTE_CONTROL_SCOPE_OPTIONS: readonly {
   scope: RemoteControlScope;
@@ -33,22 +35,22 @@ export const REMOTE_CONTROL_SCOPE_OPTIONS: readonly {
   {
     scope: "hotkeys",
     label: "Hotkey presets",
-    description: "Switch between advertised global hotkey presets",
+    description: "Switch between the shortcut sets",
   },
   {
     scope: "work_safe",
     label: "Work Safe",
-    description: "Toggle Work Safe screen-share lock",
+    description: "Turn Work Safe on or off",
   },
   {
     scope: "sync_policy",
     label: "Sync policy",
-    description: "Adjust automatic clipboard sync and incoming download rule",
+    description: "Change clipboard sync and what downloads automatically",
   },
   {
     scope: "diagnostics_read",
     label: "Read-only diagnostics",
-    description: "Inspect display session and local-only status indicators",
+    description: "See this computer's session and status details",
   },
 ] as const;
 
@@ -417,7 +419,7 @@ export function RemotePhoneControlsCard({
       if (!mountedRef.current) return;
       if (loadStartSeq !== latestListSeqRef.current) return;
       settledListSeqRef.current = Math.max(settledListSeqRef.current, loadStartSeq);
-      setLoadError(String(err));
+      setLoadError(describeError(err).message);
     } finally {
       if (mountedRef.current && loadStartSeq === latestListSeqRef.current) {
         setLoading(false);
@@ -539,8 +541,8 @@ export function RemotePhoneControlsCard({
         if (!mountedRef.current) return;
         const failSeq = ++opSeqRef.current;
         actionErrorSeqRef.current = failSeq;
-        setActionError(String(err));
-        notify?.("Couldn't save phone permissions", String(err));
+        setActionError(describeError(err).message);
+        notify?.("Couldn't save phone permissions", describeError(err).message);
         reconcileFailedMutation(peer.device_id, failSeq);
       } finally {
         const nextBusy = { ...busyByDeviceRef.current };
@@ -602,8 +604,8 @@ export function RemotePhoneControlsCard({
         if (!mountedRef.current) return;
         const failSeq = ++opSeqRef.current;
         actionErrorSeqRef.current = failSeq;
-        setActionError(String(err));
-        notify?.("Couldn't revoke phone access", String(err));
+        setActionError(describeError(err).message);
+        notify?.("Couldn't revoke phone access", describeError(err).message);
         reconcileFailedMutation(deviceId, failSeq);
       } finally {
         const nextBusy = { ...busyByDeviceRef.current };
@@ -675,7 +677,7 @@ export function RemotePhoneControlsCard({
       </div>
 
       {actionError && (
-        <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 11 }}>
+        <small role="alert" style={{ color: "var(--sig-rose)", fontSize: 12 }}>
           {actionError}
         </small>
       )}
@@ -751,15 +753,15 @@ export function RemotePhoneControlsCard({
         >
           <SmartphoneIcon size={16} color="var(--ink-3)" />
           <div>
-            <div style={{ fontSize: 11.5, fontWeight: 590, color: "var(--ink-1)" }}>
+            <div style={{ fontSize: 12, fontWeight: 590, color: "var(--ink-1)" }}>
               {isStale
                 ? "Last verified: no paired personal phones (unverified)"
                 : "No paired personal phones yet"}
             </div>
-            <div style={{ fontSize: 10.5, color: "var(--ink-3)", marginTop: 2 }}>
+            <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
               {isStale
                 ? "Refresh failed — retry to confirm whether any personal phones are paired or authorized."
-                : "Pair your iOS or Android phone in Personal Circle Devices above to optionally grant scoped remote controls."}
+                : "Pair your iPhone or Android phone under Your devices above first."}
             </div>
           </div>
         </div>
@@ -773,10 +775,12 @@ export function RemotePhoneControlsCard({
             const selectedSet = new Set<RemoteControlScope>(selectedScopes);
             const grantedCount = peer.grant?.granted_scopes.length ?? 0;
             const isAuthorized = peer.grant !== null;
+            const granted = peer.grant?.granted_scopes ?? [];
+            const unsaved = selectedScopes.length !== granted.length || selectedScopes.some(scope => !granted.includes(scope));
             const busyAction = busyByDevice[peer.device_id];
             const isBusy = Boolean(busyAction);
             const slot = getDeviceTintSlot(peer.device_id);
-            const tint = getDeviceTint(slot);
+            const tint = resolveDeviceTintColor(slot);
             const statusText = peer.connected
               ? "Online"
               : peer.last_seen_ms
@@ -795,7 +799,7 @@ export function RemotePhoneControlsCard({
                     <PlatformIcon
                       platform={peer.platform}
                       size={15}
-                      color={tint.dark}
+                      color={tint}
                       active={peer.connected}
                     />
                     <span
@@ -816,7 +820,7 @@ export function RemotePhoneControlsCard({
                         </strong>
                         <span className="kbd">{formatMobilePlatformLabel(peer.platform)}</span>
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                      <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {statusText}
                       </div>
                     </div>
@@ -825,7 +829,7 @@ export function RemotePhoneControlsCard({
                   {isAuthorized ? (
                     <span className="btn xs em" style={{ cursor: "default" }}>
                       <ShieldCheckIcon size={11} />
-                      Authorized · {grantedCount} {grantedCount === 1 ? "scope" : "scopes"}
+                      Authorized · {grantedCount} {grantedCount === 1 ? "permission" : "permissions"}
                     </span>
                   ) : (
                     <span className="kbd">Not authorized</span>
@@ -863,9 +867,15 @@ export function RemotePhoneControlsCard({
                 </div>
 
                 <div className="remote-phone-actions">
-                  {isAuthorized && selectedScopes.length === 0 && (
-                    <small className="remote-phone-hint">
-                      Select at least 1 scope to save, or click Revoke Access.
+                  {isAuthorized && selectedScopes.length === 0 ? (
+                    <small className="remote-phone-hint" role="status">
+                      Nothing changes until you save. Choose at least one, or choose Revoke Access.
+                    </small>
+                  ) : unsaved && (
+                    <small className="remote-phone-hint" role="status">
+                      {isAuthorized
+                        ? "Not saved yet. This phone still has its earlier permissions."
+                        : "Not allowed yet. This phone can't do these until you choose Authorize Phone."}
                     </small>
                   )}
                   <button
@@ -901,7 +911,7 @@ export function RemotePhoneControlsCard({
           {orphanedGrants.length > 0 && (
             <div className="remote-orphan-section" data-testid="remote-orphaned-grants">
               <div className="ws-section-head">
-                <strong style={{ fontSize: 11.5 }}>
+                <strong style={{ fontSize: 12 }}>
                   Other active grants ({orphanedGrants.length})
                 </strong>
                 <span className="ws-section-meta">
@@ -924,12 +934,12 @@ export function RemotePhoneControlsCard({
                         <strong style={{ fontSize: 12 }} className="trunc">
                           {displayLabel}
                         </strong>
-                        <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                        <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {grant.controller_device_id}
                         </div>
                       </div>
                       <span className="btn xs amb" style={{ cursor: "default" }}>
-                        Authorized · {scopeCount} {scopeCount === 1 ? "scope" : "scopes"}
+                        Authorized · {scopeCount} {scopeCount === 1 ? "permission" : "permissions"}
                       </span>
                     </div>
 

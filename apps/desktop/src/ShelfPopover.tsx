@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getDeviceTint } from "./api";
 import { useSyncedAppearance } from "./appearance";
+import { clipTypeLabel, contentAccentColor } from "./ClipRow";
+import { describeError } from "./errors";
+import { useOtpMasking } from "./otp-mask";
+import { clampPreview } from "./preview-text";
 import { useContentPrivacy } from "./privacy";
+import { formatShortcut, isComposing, isFocusedControl, isPrimaryModifier } from "./shortcuts";
 import {
   ArchiveIcon,
   CheckIcon,
@@ -16,7 +21,7 @@ import {
   SearchIcon,
 } from "./icons";
 import { imageSource } from "./InlineImagePreview";
-import { computeOtpCountdown, formatOtpDisplay } from "./smart";
+import { computeOtpCountdown } from "./smart";
 import type {
   ColorInfoDto,
   DeviceTabDto,
@@ -72,30 +77,6 @@ function formatColorTokens(color: ColorInfoDto): { hex: string; rgb: string; okl
     rgb: `rgb(${color.r} ${color.g} ${color.b}${alphaSuffix})`,
     oklch: `oklch(${L.toFixed(3)} ${chroma.toFixed(3)} ${hue.toFixed(1)}${alphaSuffix})`,
   };
-}
-
-function contentAccentForItem(item: PasteItemDto): string {
-  if (item.otp_info) return "var(--sig-amber)";
-  if (item.primary_type === "Color" && item.color_info) return item.color_info.hex;
-  if (item.primary_type === "Image") return "var(--sig-iris)";
-  if (item.is_code_snippet) return "var(--sig-violet)";
-  if (item.primary_type === "Url") return "var(--sig-em)";
-  if (item.primary_type === "File") return "var(--sig-rose)";
-  return "var(--ink-2)";
-}
-
-function contentTypeLabel(item: PasteItemDto): string {
-  if (item.otp_info) return "2FA Code";
-  if (item.primary_type === "Image") return "Screenshot";
-  if (item.primary_type === "Color") return "Color";
-  if (item.primary_type === "File") {
-    const ext = item.file_name?.split(".").pop()?.toUpperCase();
-    return ext && ext.length <= 5 ? `${ext} File` : "File";
-  }
-  if (item.is_code_snippet) return item.code_language ? `Code · ${item.code_language}` : "Code";
-  if (item.primary_type === "Url") return "Clean Link";
-  if (item.primary_type === "Html" || item.primary_type === "Rtf") return "Styled Text";
-  return "Plain Text";
 }
 
 // =============================================================================
@@ -179,10 +160,10 @@ export function DeviceOverflowPicker({
           </span>
           <span className={`dot${d.online ? "" : " off"}`} aria-hidden="true" />
           <div style={{ minWidth: 0 }}>
-            <div className="trunc" style={{ fontSize: 11.5, fontWeight: 580, color: "var(--ink-1)" }}>
+            <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
               {d.display_name}
             </div>
-            <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+            <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               {subtitle}
             </div>
           </div>
@@ -192,7 +173,7 @@ export function DeviceOverflowPicker({
             <button
               type="button"
               className={`btn xs icon-only${d.is_pinned_tab ? " accent" : ""}`}
-              title={d.is_pinned_tab ? "Unpin device tab from Zone B" : "Pin device tab to Zone B"}
+              title={d.is_pinned_tab ? "Stop keeping this device in the tabs" : "Keep this device in the tabs"}
               aria-label={d.is_pinned_tab ? `Unpin ${d.display_name}` : `Pin ${d.display_name}`}
               onClick={(e) => {
                 e.stopPropagation();
@@ -215,14 +196,10 @@ export function DeviceOverflowPicker({
 
   return (
     <div
-      className={standalone ? "qs-overflow-pop shelf-popover-standalone" : "qs-overflow-pop"}
-      style={
-        standalone
-          ? undefined
-          : { position: "absolute", left: 120, bottom: "calc(100% + 10px)", zIndex: 46 }
-      }
+      className={standalone ? "qs-overflow-pop shelf-popover-standalone" : "qs-overflow-pop qs-pop-inside"}
+      style={standalone ? undefined : { left: 120 }}
       role="dialog"
-      aria-label="Device overflow picker"
+      aria-label="Devices"
       onClick={(e) => e.stopPropagation()}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -260,7 +237,7 @@ export function DeviceOverflowPicker({
         )}
       </label>
 
-      <div className="dev-list" role="listbox" style={{ maxHeight: standalone ? 320 : 220 }}>
+      <div className="dev-list" role="listbox" style={standalone ? { maxHeight: 320 } : { flex: 1, minHeight: 0 }}>
         {onlineWithClips.length > 0 && (
           <>
             <div className="group-lbl" style={{ padding: "2px 4px" }}>
@@ -337,7 +314,7 @@ export function DeviceOverflowPicker({
         )}
 
         {!hasAny && (
-          <div style={{ padding: "18px 8px", textAlign: "center", color: "var(--ink-3)", fontSize: 11 }}>
+          <div style={{ padding: "18px 8px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
             No devices match &ldquo;{search}&rdquo;
           </div>
         )}
@@ -377,6 +354,9 @@ function QuickLookMagnifierBody({
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const copyTimer = useRef(0);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const otpMasking = useOtpMasking(Boolean(item.otp_info));
+  const masked = otpMasking.isMasked(item.id);
   const [imageRetry, setImageRetry] = useState(0);
   const previouslyCached = useRef(item.blob_cached_locally);
 
@@ -432,25 +412,25 @@ function QuickLookMagnifierBody({
   const flashCopy = (value: string, label: string) => {
     if (onCopyOcr && label === "OCR") {
       onCopyOcr(value);
-    } else {
-      void api.copyValue(value, null).catch(() => {
-        void navigator.clipboard?.writeText(value).catch(() => {});
-      });
+      return;
     }
-    setCopiedLabel(label);
-    window.clearTimeout(copyTimer.current);
-    copyTimer.current = window.setTimeout(() => setCopiedLabel(null), 1400);
+    setCopyError(null);
+    void api.copyValue(value, null).then(() => {
+      setCopiedLabel(label);
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopiedLabel(null), 1400);
+    }, (error) => setCopyError(`Couldn't copy. ${describeError(error).message}`));
   };
 
   function renderReadOnlyBody() {
     if (item.otp_info) {
       const countdown = computeOtpCountdown(item.expires_at_ms, nowMs, item.created_ms);
-      const digits = Array.from(item.otp_info.code.replace(/[\s-]/g, ""));
+      const digits = Array.from(item.otp_info.code.replace(/[\s-]/g, ""), (digit) => (masked ? "•" : digit));
       const mid = Math.ceil(digits.length / 2);
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center", padding: "6px 0" }}>
-          <div className="mono" style={{ fontSize: 10.5, color: "var(--sig-amber)", fontWeight: 620 }}>
-            {item.otp_info.service_name || "Verification Code"} · {countdown.label}
+          <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 620 }}>
+            {item.otp_info.service_name || "Verification code"} · {countdown.label}
           </div>
           <div className="split-flap-row" style={{ padding: 0 }}>
             <div className="flap-grp">
@@ -468,9 +448,9 @@ function QuickLookMagnifierBody({
               ))}
             </div>
           </div>
-          <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-            Read-only preview · {formatOtpDisplay(item.otp_info.code, false)}
-          </div>
+          <button type="button" className="btn xs" onClick={() => otpMasking.toggle(item.id)}>
+            {masked ? "Show code" : "Hide code"}
+          </button>
         </div>
       );
     }
@@ -499,7 +479,7 @@ function QuickLookMagnifierBody({
                 onError={handleImageError}
               />
             ) : (
-              <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 {loadingImage ? "Loading preview…" : "Image preview unavailable"}
               </span>
             )}
@@ -510,19 +490,19 @@ function QuickLookMagnifierBody({
                   position: "absolute",
                   right: 6,
                   bottom: 6,
-                  fontSize: 9,
+                  fontSize: 12,
                   padding: "2px 6px",
                   borderRadius: 5,
                   background: "rgba(7,9,12,0.82)",
                   color: "var(--sig-iris)",
                 }}
               >
-                OCR Indexed
+                Has text
               </span>
             )}
           </div>
-          <div className="mono trunc" style={{ fontSize: 10, color: "var(--ink-2)" }}>
-            {item.file_name || "Screenshot"}
+          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+            {item.file_name || "Image"}
             {item.image_width && item.image_height ? ` · ${item.image_width}×${item.image_height}` : ""}
             {item.total_size_bytes > 0 ? ` · ${formatSizeCompact(item.total_size_bytes)}` : ""}
           </div>
@@ -550,7 +530,7 @@ function QuickLookMagnifierBody({
             <span className="mono" style={{ fontSize: 18, fontWeight: 700 }}>
               {tokens.hex}
             </span>
-            <span className="mono" style={{ fontSize: 10, opacity: 0.85 }}>
+            <span className="mono" style={{ fontSize: 12, opacity: 0.85 }}>
               Alpha {Math.round((item.color_info.a / 255) * 100)}%
             </span>
           </div>
@@ -592,7 +572,7 @@ function QuickLookMagnifierBody({
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
-                fontSize: 10,
+                fontSize: 12,
                 fontWeight: 700,
                 flexShrink: 0,
               }}
@@ -601,23 +581,23 @@ function QuickLookMagnifierBody({
             </span>
             <div style={{ minWidth: 0 }}>
               <div className="trunc" style={{ fontSize: 12.5, fontWeight: 620 }}>
-                {item.file_name || item.preview_text || "File Bundle"}
+                {item.file_name || item.preview_text || "File"}
               </div>
-              <div className="mono" style={{ fontSize: 10, color: "var(--ink-2)", marginTop: 2 }}>
+              <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                 {formatSizeCompact(item.total_size_bytes)}
                 {entries.length > 0 ? ` · ${entries.length} item${entries.length === 1 ? "" : "s"}` : ""}
               </div>
               <div
                 className="mono"
                 style={{
-                  fontSize: 9.5,
+                  fontSize: 12,
                   marginTop: 2,
                   color: item.blob_cached_locally ? "var(--sig-em)" : "var(--sig-amber)",
                 }}
               >
                 {item.blob_cached_locally
-                  ? "Cached locally · Ready to paste"
-                  : `Metadata-first · Fetches from ${item.origin_device_name}`}
+                  ? "Saved on this computer"
+                  : `Downloads from ${item.origin_device_name} when needed`}
               </div>
             </div>
           </div>
@@ -627,7 +607,7 @@ function QuickLookMagnifierBody({
               style={{
                 maxHeight: 92,
                 overflowY: "auto",
-                fontSize: 10,
+                fontSize: 12,
                 color: "var(--ink-2)",
                 display: "flex",
                 flexDirection: "column",
@@ -667,7 +647,7 @@ function QuickLookMagnifierBody({
           )}
           <div
             className="mono"
-            style={{ fontSize: 10.5, color: "var(--sig-em)", wordBreak: "break-all", lineHeight: 1.45 }}
+            style={{ fontSize: 12, color: "var(--sig-em)", wordBreak: "break-all", lineHeight: 1.45 }}
           >
             {item.preview_text}
           </div>
@@ -675,7 +655,7 @@ function QuickLookMagnifierBody({
       );
     }
 
-    // Read-only scrollable code / text / rich text preview
+    const preview = clampPreview(item.preview_text, 20_000);
     return (
       <pre
         className={item.is_code_snippet ? "mono" : undefined}
@@ -687,36 +667,24 @@ function QuickLookMagnifierBody({
           borderRadius: 10,
           background: "var(--surface-well)",
           border: "1px solid var(--rim-lo)",
-          fontSize: item.is_code_snippet ? 10.5 : 11.5,
+          fontSize: 12,
           lineHeight: 1.5,
           color: "var(--ink-1)",
           whiteSpace: "pre-wrap",
           wordBreak: "break-word",
         }}
       >
-        {item.preview_text}
+        {preview.text}
+        {preview.note && <small className="preview-note">{preview.note}</small>}
       </pre>
     );
   }
 
   return (
     <div
-      className={standalone ? "qs-ql-pop shelf-popover-standalone" : "qs-ql-pop"}
-      style={
-        standalone
-          ? { maxWidth: 420, maxHeight: 340 }
-          : {
-              position: "absolute",
-              left: "50%",
-              bottom: "calc(100% + 10px)",
-              transform: "translateX(-50%)",
-              zIndex: 46,
-              maxWidth: 420,
-              maxHeight: 340,
-            }
-      }
+      className={standalone ? "qs-ql-pop shelf-popover-standalone" : "qs-ql-pop qs-pop-inside qs-pop-centered"}
       role="dialog"
-      aria-label="Read-only visual quick look"
+      aria-label="Quick Look"
       onClick={(e) => e.stopPropagation()}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -726,14 +694,14 @@ function QuickLookMagnifierBody({
               width: 7,
               height: 7,
               borderRadius: 99,
-              background: contentAccentForItem(item),
+              background: contentAccentColor(item),
               flexShrink: 0,
             }}
           />
           <span className="caps trunc" style={{ color: "var(--ink-2)" }}>
-            Quick Look · {contentTypeLabel(item)}
+            Quick Look · {clipTypeLabel(item)}
           </span>
-          <span className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+          <span className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
             {item.origin_device_name}
           </span>
         </div>
@@ -749,6 +717,7 @@ function QuickLookMagnifierBody({
 
       <div className="detail-hero-card qs-ql-body" style={{ padding: 10 }}>
         {renderReadOnlyBody()}
+        {copyError && <p role="alert" style={{ margin: "6px 0 0", fontSize: 12, color: "var(--sig-rose)" }}>{copyError}</p>}
       </div>
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
@@ -756,12 +725,12 @@ function QuickLookMagnifierBody({
           type="button"
           className="btn sm"
           onClick={() => onInspectInMain(item.id)}
-          title="Open full inspector in Main Split"
+          title="Open this clip in the main window"
         >
           <MaximizeIcon size={12} />
-          <span>Inspect in Main Split</span>
+          <span>Open in UniSync</span>
           <span className="mono" style={{ opacity: 0.7 }}>
-            ⌘O
+            {formatShortcut("CmdOrCtrl+O")}
           </span>
         </button>
         <div style={{ display: "flex", gap: 5 }}>
@@ -772,7 +741,7 @@ function QuickLookMagnifierBody({
               onClick={() => flashCopy(item.ocr_text || "", "OCR")}
             >
               {copiedLabel === "OCR" ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-              <span>{copiedLabel === "OCR" ? "Copied OCR" : "Copy OCR"}</span>
+              <span>{copiedLabel === "OCR" ? "Copied" : "Copy text"}</span>
             </button>
           )}
           <button type="button" className="btn sm pri" onClick={() => onPaste(item)}>
@@ -806,6 +775,7 @@ export function ShelfPopoverWindow() {
   const [qlItem, setQlItem] = useState<PasteItemDto | null>(null);
   const [openNonce, setOpenNonce] = useState(0);
   const [search, setSearch] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
   const loadSeq = useRef(0);
   const modeRef = useRef<ShelfPopoverMode | null>(mode);
   modeRef.current = mode;
@@ -861,6 +831,7 @@ export function ShelfPopoverWindow() {
     const stops = [
       api.onShelfPopoverOpen((next) => {
         setSearch("");
+        setProblem(null);
         setMode(next);
         setOpenNonce((n) => n + 1);
       }),
@@ -874,34 +845,40 @@ export function ShelfPopoverWindow() {
     };
   }, [loadForMode]);
 
+  /** Closes the window once the action worked. Otherwise it stays and says why. */
+  const closeAfter = useCallback((action: Promise<unknown>, title: string) => {
+    setProblem(null);
+    void action.then(() => api.hideShelfPopover(), (error) => setProblem(`${title}. ${describeError(error).message}`)).catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (hidden) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposing(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         void api.hideShelfPopover();
         return;
       }
       if (mode?.kind === "quick-look" && activeQlItem) {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
+        if (isPrimaryModifier(e) && e.key.toLowerCase() === "o") {
           e.preventDefault();
-          void api.focusMainItem(activeQlItem.id);
-          void api.hideShelfPopover();
-        } else if (e.key === "Enter") {
+          closeAfter(api.focusMainItem(activeQlItem.id), "Couldn't open UniSync");
+        } else if (e.key === "Enter" && !isFocusedControl(e.target)) {
           e.preventDefault();
-          void api.pasteItem(activeQlItem.id, e.shiftKey, true, true);
-          void api.hideShelfPopover();
+          closeAfter(api.pasteItem(activeQlItem.id, e.shiftKey, true, true), "Couldn't paste");
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hidden, mode, activeQlItem]);
+  }, [hidden, mode, activeQlItem, closeAfter]);
 
   if (hidden || !mode) return null;
 
   return (
     <main className="shelf-popover-root">
+      {problem && <p role="alert" className="list-notice">{problem}</p>}
       {mode.kind === "devices" ? (
         <DeviceOverflowPicker
           standalone
@@ -912,12 +889,11 @@ export function ShelfPopoverWindow() {
           search={search}
           onSearchChange={setSearch}
           onSelectDevice={(dev) => {
-            void api.openQuickOverlay({
+            closeAfter(api.openQuickOverlay({
               mode: "shelf",
               initial_device_id: dev.device_id,
               initial_space: mode.space_scope,
-            });
-            void api.hideShelfPopover();
+            }), "Couldn't open Quick Shelf");
           }}
           onTogglePin={(dev) => {
             void api
@@ -925,7 +901,7 @@ export function ShelfPopoverWindow() {
                 device_id: dev.device_id,
                 is_pinned_tab: !dev.is_pinned_tab,
               })
-              .then(() => loadForMode(mode));
+              .then(() => loadForMode(mode), (error) => setProblem(`Couldn't change the tabs. ${describeError(error).message}`));
           }}
           onClose={() => void api.hideShelfPopover()}
         />
@@ -935,19 +911,17 @@ export function ShelfPopoverWindow() {
           standalone
           item={activeQlItem}
           onPaste={(it) => {
-            void api.pasteItem(it.id, false, true, true);
-            void api.hideShelfPopover();
+            closeAfter(api.pasteItem(it.id, false, true, true), "Couldn't paste");
           }}
           onInspectInMain={(id) => {
-            void api.focusMainItem(id);
-            void api.hideShelfPopover();
+            closeAfter(api.focusMainItem(id), "Couldn't open UniSync");
           }}
           onClose={() => void api.hideShelfPopover()}
         />
       ) : (
         <div className="qs-ql-pop shelf-popover-standalone">
-          <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)", textAlign: "center", padding: 18 }}>
-            No item selected for Quick Look
+          <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center", padding: 18 }}>
+            This clip is no longer available
           </div>
         </div>
       )}

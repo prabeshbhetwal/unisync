@@ -137,6 +137,12 @@ export interface DeviceTabPrefUpdate {
 
 export type PasteStackMode = "fifo" | "lifo";
 
+/** How a queue paste ended. Sent only when there is something to tell the person. */
+export interface PasteStackResultDto {
+  outcome?: "empty" | "pasted" | "copied_only" | "missing" | "failed";
+  message?: string | null;
+}
+
 export interface PasteStackItemDto {
   item_id: string;
   preview_text: string;
@@ -439,6 +445,8 @@ export interface TeamDispatchStudioProps {
   open: boolean;
   onClose: () => void;
   stagedItemIds: string[];
+  /** The person already chosen when the sender opens, if any. */
+  initialRecipientId?: string | null;
   items: PasteItemDto[];
   circles: TeamCircleDto[];
   activeCircleId: string | null;
@@ -804,7 +812,10 @@ export interface StatusDto extends Appearance {
   relay_url: string | null;
   relay_token_configured?: boolean;
   hotkey_registered?: boolean;
+  /** True only on Linux with Wayland, and only while at least one app is ignored. */
   wayland_exclusion_limited?: boolean;
+  /** Saves copies whose app Wayland does not name. Missing when the program has no such setting. */
+  wayland_capture_unknown_source?: boolean;
   excluded_apps: string[];
   all_tags: string[];
   peers: PeerDto[];

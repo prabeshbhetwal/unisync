@@ -13,13 +13,13 @@ const VALID_DENSITIES: readonly Density[] = ["comfortable", "compact"];
 
 const themes: { value: Theme; name: string; subtitle: string; Icon: SolarIconComponent }[] = [
   { value: "system", name: "System", subtitle: "Match OS", Icon: MonitorIcon },
-  { value: "dark", name: "Obsidian Dark", subtitle: "Obsidian Chrome", Icon: MoonIcon },
-  { value: "light", name: "Liquid Pearl", subtitle: "Liquid Pearl", Icon: SunIcon },
+  { value: "dark", name: "Dark", subtitle: "Dark", Icon: MoonIcon },
+  { value: "light", name: "Light", subtitle: "Light", Icon: SunIcon },
 ];
 
 export const accentLabels: Record<Accent, string> = {
   indigo: "Cobalt",
-  teal: "Aether Cyan",
+  teal: "Cyan",
   sky: "Sky",
   violet: "Violet",
   emerald: "Emerald",
@@ -253,8 +253,8 @@ export function AppearanceControls({
     <div className="appearance-controls">
       <div className="setting-row">
         <div className="setting-label">
-          <span>Material Polarity</span>
-          {!compact && <small>Obsidian Chrome Dark or Liquid Pearl Light</small>}
+          <span>Theme</span>
+          {!compact && <small>System follows your computer&apos;s light or dark setting</small>}
         </div>
         <div className="seg" role="group" aria-label="Theme">
           {themes.map(({ value: theme, name, Icon }) => {
@@ -277,8 +277,8 @@ export function AppearanceControls({
 
       <div className="setting-row">
         <div className="setting-label">
-          <span>Highlight Accent</span>
-          {!compact && <small>Personal Emerald, Work Cobalt, and Team Cyan stay invariant</small>}
+          <span>Accent color</span>
+          {!compact && <small>Used for buttons and selections</small>}
         </div>
         <div className="swatches" role="group" aria-label="Accent color">
           {VALID_ACCENTS.map((accent) => {
@@ -306,7 +306,7 @@ export function AppearanceControls({
         <div className="setting-row">
           <div className="setting-label">
             <span>List Density</span>
-            <small>Controls Master Stream and Inspector spacing</small>
+            <small>How much space each clip takes</small>
           </div>
           <div className="seg" role="group" aria-label="Density">
             {(["comfortable", "compact"] as const).map((density) => {

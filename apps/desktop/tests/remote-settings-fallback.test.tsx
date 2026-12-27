@@ -219,7 +219,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await mount(<App />);
 
     // Confirm initial native security settings loaded into App state
-    expect(document.body.textContent).toContain("Work Safe ON");
+    expect(document.body.textContent).toContain("Work Safe on");
 
     // Open Settings -> Hotkeys & Stack tab to verify the confirmed custom preset is active
     await act(async () => {
@@ -259,7 +259,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(hotkeysReadCalls).toBeGreaterThan(hotkeysCallsBefore);
 
     // Confirmed Work Safe ON and custom hotkey preset MUST remain intact (never reset to preview defaults)
-    expect(document.body.textContent).toContain("Work Safe ON");
+    expect(document.body.textContent).toContain("Work Safe on");
     const activePresetAfter = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
     expect(activePresetAfter?.textContent).toContain("Plain-Text Purist");
     expect(activePresetAfter?.textContent).not.toContain("Standard (Recommended)");
@@ -337,11 +337,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     );
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Stale Standard reply arrives late out-of-order and MUST NOT overwrite Stack Only
     await act(async () => {
@@ -356,7 +356,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       document.querySelector<HTMLButtonElement>(".dev-row.is-active");
     expect(activePresetAfterLateReply?.textContent).toContain("Stack Only");
     expect(activePresetAfterLateReply?.textContent).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Close and reopen SettingsModal to confirm App's source-of-truth state also retains Stack Only
     const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
@@ -375,7 +375,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-F: local hotkey preset save calls set_hotkey_prefs without legacy set_hotkey and handles rejection without applying failed preset", async () => {
@@ -430,7 +430,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 2. Interactive keycap recorder for Quick Shelf also calls set_hotkey_prefs ONLY, NEVER set_hotkey.
     const quickShelfButton = () => [...document.querySelectorAll(".setting-row")]
-      .find((el) => el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"))
+      .find((el) => el.textContent?.includes("Quick Shelf (bottom of the screen)"))
       ?.querySelector<HTMLButtonElement>("button");
     // The physical Control key is distinct from Command on macOS.
     const expectedShortcut = /Mac/i.test(navigator.platform || navigator.userAgent)
@@ -540,7 +540,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -596,7 +596,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // 4. Delayed local Standard save ack now resolves late — MUST NOT overwrite Stack Only
     await act(async () => {
@@ -610,7 +610,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     const activeAfterLateAck = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
     expect(activeAfterLateAck?.textContent).toContain("Stack Only");
     expect(activeAfterLateAck?.textContent).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
     // Already applied latest seq -> no redundant refresh issued
     expect(deferredRemoteReads).toHaveLength(1);
 
@@ -631,7 +631,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-C (Ordering B): stale local Standard save ack arriving WHILE newer remote Stack Only read is pending MUST NOT invalidate or drop the pending Stack Only read", async () => {
@@ -663,7 +663,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -735,7 +735,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       document.querySelector<HTMLButtonElement>(".dev-row.is-active");
     expect(activeAfterRemoteSettles?.textContent).toContain("Stack Only");
     expect(activeAfterRemoteSettles?.textContent).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // 5. Close and reopen SettingsModal to confirm App retains Stack Only + Unbound
     const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
@@ -754,7 +754,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-C (recovery): stale local Standard save ack triggers authoritative refresh when newer remote read failed before ack returned", async () => {
@@ -786,7 +786,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -853,7 +853,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-C (recovery after post-ack read failure): stale local Standard save ack dropped while remote read is pending triggers one bounded retry that converges to Stack Only", async () => {
@@ -885,7 +885,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -967,7 +967,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
     ).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
     expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
 
     // Close and reopen SettingsModal to confirm App retains Stack Only + Unbound
@@ -987,7 +987,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-C (bounded retry cap): if the bounded authoritative retry after post-ack read failure also rejects, stops cleanly without looping or reverting to Standard", async () => {
@@ -1146,7 +1146,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       );
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -1203,7 +1203,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Phase 2: Bounded retry also rejects -> stops cleanly without looping or reverting to Standard
     deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
@@ -1246,7 +1246,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
     ).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-C (overlapping reads, mounted App + SettingsModal): newest read R2 rejecting while older read R1 is still pending still fires bounded retry R3 and converges to Stack Only while late R1 is discarded", async () => {
@@ -1282,7 +1282,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       );
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -1363,7 +1363,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // 7. Older read R1 resolves late with stale Standard -> discarded; UI remains Stack Only
     await act(async () => {
@@ -1381,7 +1381,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
     ).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Close and reopen SettingsModal to confirm App retains Stack Only + Unbound
     const closeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]');
@@ -1399,7 +1399,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
   test("M-C (overlapping reads, standalone SettingsModal): newest read R2 rejecting while older read R1 is still pending still fires bounded retry R3 and converges to Stack Only while late R1 is discarded", async () => {
@@ -1466,7 +1466,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       );
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
-        el.textContent?.includes("Quick Shelf (Bottom Visual Overlay)"),
+        el.textContent?.includes("Quick Shelf (bottom of the screen)"),
       );
       return row?.querySelector("button")?.textContent?.trim();
     };
@@ -1539,7 +1539,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
       "Stack Only",
     );
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // 7. Older read R1 resolves late with stale Standard -> discarded; UI remains Stack Only
     await act(async () => {
@@ -1557,6 +1557,6 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
     ).not.toContain("Standard (Recommended)");
-    expect(getQuickShelfKeycapText()).toBe("Unbound");
+    expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 });

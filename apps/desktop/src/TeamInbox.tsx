@@ -34,9 +34,11 @@ import {
   TrashIcon,
   UsersGroupIcon,
 } from "./icons";
+import { describeError } from "./errors";
+import { clampPreview } from "./preview-text";
+import { teamCopyLabel, teamExpiryLabel, teamTextIsCut, useUndoableDismiss, useVisibleBundles } from "./team-inbox";
+import type { Notify } from "./toasts";
 import type { SpaceId, TeamInboxBundleDto, TeamInboxItemDto } from "./types";
-
-type Notify = (title: string, detail?: string) => void;
 
 export interface TeamInboxProps {
   bundles: TeamInboxBundleDto[];
@@ -77,7 +79,7 @@ function inboxBadgeFor(item: TeamInboxItemDto) {
     const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4);
     return (
       <span className="kind-badge k-pdf">
-        {ext ? <span className="mono" style={{ fontSize: 8.5 }}>{ext}</span> : <FileIcon size={13} />}
+        {ext ? <span className="mono" style={{ fontSize: 12 }}>{ext}</span> : <FileIcon size={13} />}
       </span>
     );
   }
@@ -111,27 +113,21 @@ function itemTitle(item: TeamInboxItemDto): string {
 }
 
 /**
- * Resolves the honest clipboard payload and toast title for a Team Inbox `team-copy`
- * action. Never copies placeholder strings (e.g. `"Image item"`) for Image items.
+ * Text the inbox can copy by itself. Null when it holds only part of the clip
+ * (an image, or text cut short), so nobody pastes half a message unknowingly.
  */
 export function resolveTeamCopyPayload(
   item: TeamInboxItemDto,
   explicitCopyValue?: string,
 ): { value: string; toastTitle: string } | null {
-  if (item.primary_type === "Image") {
-    return null;
-  }
+  if (item.primary_type === "Image" || teamTextIsCut(item)) return null;
   if (item.primary_type === "File") {
     const value = (explicitCopyValue ?? item.file_name ?? "").trim();
-    if (!value) return null;
-    return { value, toastTitle: "Copied file name" };
+    return value ? { value, toastTitle: "Copied file name" } : null;
   }
   const value = explicitCopyValue ?? item.preview_text ?? "";
   if (!value.trim()) return null;
-  return {
-    value,
-    toastTitle: item.primary_type === "Url" ? "Copied link preview" : "Copied preview",
-  };
+  return { value, toastTitle: item.primary_type === "Url" ? "Copied link" : "Copied" };
 }
 
 export function TeamInbox({
@@ -150,7 +146,11 @@ export function TeamInbox({
   const [ctxMenu, setCtxMenu] = useState<TeamContextMenuState | null>(null);
   const listRef = useRef<HTMLElement | null>(null);
 
-  const visibleBundles = bundles;
+  const dismissal = useUndoableDismiss(api.dismissTeamInboxItem, error => {
+    if (error) notify("Couldn't dismiss item", describeError(error).message);
+    void onRefreshInbox();
+  });
+  const visibleBundles = useVisibleBundles(bundles, dismissal.hidden);
 
   const visibleItems = useMemo(
     () => visibleBundles.flatMap(b => b.items),
@@ -192,35 +192,59 @@ export function TeamInbox({
     [ctxTargetItem, revealedIds],
   );
 
+  const saveToClips = useCallback((item: TeamInboxItemDto) =>
+    api.promoteTeamItem(item.team_item_id, spacesEnabled ? defaultPromoteSpace : null),
+  [defaultPromoteSpace, spacesEnabled]);
+
   const handleCopyItem = useCallback(async (item: TeamInboxItemDto, explicitCopyValue?: string) => {
-    if (item.marked_sensitive && !revealedIds[item.team_item_id]) return;
+    if (busyId || (item.marked_sensitive && !revealedIds[item.team_item_id])) return;
+    const from = `From ${item.sender_display_name}`;
+    if (teamTextIsCut(item)) {
+      // The whole text exists only as a clip, so it has to be saved to be copied.
+      setBusyId(item.team_item_id);
+      let savedId = item.promoted_paste_id;
+      try {
+        if (!savedId) {
+          savedId = await saveToClips(item);
+          onRefreshHistory();
+        }
+        await api.pasteItem(savedId, false, false);
+        notify(item.promoted_paste_id ? "Copied" : "Saved to My Clips and copied", from);
+      } catch (err) {
+        notify(savedId ? "Couldn't copy item" : "Couldn't save to My Clips", describeError(err).message);
+      } finally {
+        setBusyId(null);
+        if (!item.promoted_paste_id) await onRefreshInbox();
+      }
+      return;
+    }
     const payload = resolveTeamCopyPayload(item, explicitCopyValue);
     if (!payload) {
       notify(
         item.primary_type === "Image"
-          ? "Save image to My Clips to copy full image"
+          ? "Save the image to My Clips to copy it"
           : "Nothing to copy",
       );
       return;
     }
     try {
       await api.copyValue(payload.value);
-      notify(payload.toastTitle, `From ${item.sender_display_name} · Team Inbox`);
+      notify(payload.toastTitle, from);
     } catch {
       try {
         await navigator.clipboard.writeText(payload.value);
-        notify(payload.toastTitle);
+        notify(payload.toastTitle, from);
       } catch (err) {
-        notify("Couldn't copy item", String(err));
+        notify("Couldn't copy item", describeError(err).message);
       }
     }
-  }, [notify, revealedIds]);
+  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveToClips]);
 
   const handlePromote = useCallback(async (item: TeamInboxItemDto) => {
     if (item.promoted_paste_id || busyId || (item.marked_sensitive && !revealedIds[item.team_item_id])) return;
     setBusyId(item.team_item_id);
     try {
-      await api.promoteTeamItem(item.team_item_id, spacesEnabled ? defaultPromoteSpace : null);
+      await saveToClips(item);
       notify(
         "Saved to My Clips",
         spacesEnabled ? `Added to ${defaultPromoteSpace === "work" ? "Work" : "Personal"} Space` : undefined,
@@ -228,43 +252,46 @@ export function TeamInbox({
       await onRefreshInbox();
       onRefreshHistory();
     } catch (err) {
-      notify("Couldn't save to My Clips", String(err));
+      notify("Couldn't save to My Clips", describeError(err).message);
     } finally {
       setBusyId(null);
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, spacesEnabled]);
+  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveToClips, spacesEnabled]);
 
   const handleSaveBundleAll = useCallback(async (bundle: TeamInboxBundleDto) => {
     if (busyId || bundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id])) return;
     setBusyId(bundle.dispatch_id);
+    const unsaved = bundle.items.filter(it => !it.promoted_paste_id);
+    let saved = 0;
     try {
-      const unpromoted = bundle.items.filter(it => !it.promoted_paste_id);
-      for (const it of unpromoted) {
-        await api.promoteTeamItem(it.team_item_id, spacesEnabled ? defaultPromoteSpace : null);
+      for (const it of unsaved) {
+        await saveToClips(it);
+        saved += 1;
       }
-      notify(`Saved ${unpromoted.length || bundle.items.length} items to My Clips`);
-      await onRefreshInbox();
-      onRefreshHistory();
+      notify(`Saved ${saved} ${saved === 1 ? "item" : "items"} to My Clips`);
     } catch (err) {
-      notify("Couldn't save bundle", String(err));
+      notify(
+        saved ? `Couldn't save ${unsaved.length - saved} of ${unsaved.length} items` : "Couldn't save these items",
+        describeError(err).message,
+      );
     } finally {
       setBusyId(null);
+      if (saved) {
+        onRefreshHistory();
+        await onRefreshInbox();
+      }
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, spacesEnabled]);
+  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveToClips]);
 
-  const handleDismiss = useCallback(async (item: TeamInboxItemDto) => {
+  const handleDismiss = useCallback((item: TeamInboxItemDto) => {
     if (busyId) return;
-    setBusyId(item.team_item_id);
-    try {
-      await api.dismissTeamInboxItem(item.team_item_id);
-      notify("Dismissed from Team Inbox");
-      await onRefreshInbox();
-    } catch (err) {
-      notify("Couldn't dismiss item", String(err));
-    } finally {
-      setBusyId(null);
-    }
-  }, [busyId, notify, onRefreshInbox]);
+    dismissal.start(item.team_item_id);
+    notify("Dismissed from Team Inbox", item.promoted_paste_id ? "Your saved copy stays in My Clips" : undefined, {
+      tone: "info",
+      actionLabel: "Undo",
+      onAction: () => dismissal.undo(item.team_item_id),
+    });
+  }, [busyId, dismissal.start, dismissal.undo, notify]);
 
   const handleContextMenuSelect = useCallback((entry: ContextMenuEntry<TeamContextActionId>) => {
     if (!ctxTargetItem) return;
@@ -282,7 +309,7 @@ export function TeamInbox({
         }));
         break;
       case "team-dismiss":
-        void handleDismiss(ctxTargetItem);
+        handleDismiss(ctxTargetItem);
         break;
       default: {
         const _exhaustive: never = entry.id;
@@ -373,7 +400,21 @@ export function TeamInbox({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [ctxMenu, privacyVeil, selectedPair, visibleItems]);
 
-  if (bundles.length === 0) {
+  // Once a cut item is saved, its whole text can be shown here.
+  const cutItem = selectedPair && teamTextIsCut(selectedPair.item) ? selectedPair.item : null;
+  const savedCutId = cutItem && !(cutItem.marked_sensitive && !revealedIds[cutItem.team_item_id])
+    ? cutItem.promoted_paste_id : null;
+  const [savedText, setSavedText] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => {
+    if (!savedCutId) return;
+    let active = true;
+    void api.getItem(savedCutId).then(clip => {
+      if (active) setSavedText({ id: savedCutId, text: clip.preview_text });
+    }, () => {});
+    return () => { active = false; };
+  }, [savedCutId]);
+
+  if (visibleBundles.length === 0) {
     return (
       <div className="split-layout">
         <div
@@ -417,13 +458,15 @@ export function TeamInbox({
   const sel = selectedPair?.item ?? null;
   const selBundle = selectedPair?.bundle ?? null;
   const isBlurred = Boolean(sel?.marked_sensitive && !revealedIds[sel.team_item_id]);
+  const wholeText = savedCutId && savedText?.id === savedCutId ? savedText.text : null;
+  const shownText = clampPreview(wholeText ?? sel?.preview_text ?? "");
 
   return (
     <div className="split-layout">
       <aside
         ref={listRef}
         className="master-pane"
-        aria-label="Isolated Team Inbox"
+        aria-label="Team Inbox"
         onContextMenu={e => {
           if (!isEditableContextTarget(e.target)) {
             e.preventDefault();
@@ -439,7 +482,7 @@ export function TeamInbox({
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                     <TeamDiamondMark size={9} color="var(--sig-cyan)" />
-                    <span style={{ fontSize: 11, fontWeight: 640, color: "var(--ink-1)" }} className="trunc">
+                    <span style={{ fontSize: 12, fontWeight: 640, color: "var(--ink-1)" }} className="trunc">
                       From {bundle.sender_display_name}
                     </span>
                   </div>
@@ -452,7 +495,7 @@ export function TeamInbox({
                     {allSaved ? "All Saved" : "Save All"}
                   </button>
                 </div>
-                <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-cyan)" }}>
+                <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-cyan)" }}>
                   {bundle.team_circle_name} · {bundle.items.length} {bundle.items.length === 1 ? "item" : "items"}
                   {bundle.note && !concealed ? ` · "${bundle.note}"` : ""}
                 </div>
@@ -491,7 +534,7 @@ export function TeamInbox({
                       >
                         {inboxBadgeFor(it)}
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontSize: 11.5, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
+                          <div style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
                             <span className="trunc">
                               {it.marked_sensitive && !revealedIds[it.team_item_id]
                                 ? "Private item"
@@ -501,7 +544,7 @@ export function TeamInbox({
                               <ShieldWarningIcon size={11} color="var(--sig-amber)" aria-label="Sensitive item" />
                             )}
                           </div>
-                          <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+                          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                             {formatSize(it.total_size_bytes)} · {it.promoted_paste_id ? "Saved to My Clips" : "Only in Teams"}
                           </div>
                         </div>
@@ -535,13 +578,13 @@ export function TeamInbox({
               flexWrap: "wrap",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 11, fontWeight: 620 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 12, fontWeight: 620 }}>
               <TeamDiamondMark size={10} />
               <UsersGroupIcon size={13} active color="var(--sig-cyan)" />
-              <span>TEAM INBOX · {selBundle.team_circle_name}</span>
+              <span>Team Inbox · {selBundle.team_circle_name}</span>
             </div>
-            <span className="mono" style={{ fontSize: 10, color: "var(--ink-2)" }}>
-              Stays here until you copy or save it
+            <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+              {teamExpiryLabel(sel.expires_at_ms)}
             </span>
           </div>
 
@@ -564,7 +607,7 @@ export function TeamInbox({
                 <strong style={{ fontSize: 12.5, color: "var(--sig-amber)" }}>
                   This item may contain private information
                 </strong>
-                <span style={{ fontSize: 11, color: "var(--ink-2)", maxWidth: 360 }}>
+                <span style={{ fontSize: 12, color: "var(--ink-2)", maxWidth: 360 }}>
                   Reveal it only when you’re ready to view it.
                 </span>
                 <button
@@ -583,7 +626,7 @@ export function TeamInbox({
                   style={{ width: "100%", maxHeight: 200, objectFit: "contain", borderRadius: 10, background: "var(--surface-well)" }}
                 />
                 {sel.ocr_text && (
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)", padding: 8, borderRadius: 8, background: "var(--surface-well)" }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", padding: 8, borderRadius: 8, background: "var(--surface-well)" }}>
                     {sel.ocr_text}
                   </div>
                 )}
@@ -593,7 +636,7 @@ export function TeamInbox({
                 <div style={{ width: 56, height: 56, borderRadius: 12, background: sel.color_info.hex, border: "1px solid var(--rim-hi)" }} />
                 <div>
                   <div className="mono" style={{ fontSize: 20, fontWeight: 700 }}>{sel.color_info.hex.toUpperCase()}</div>
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)" }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     <PaletteIcon size={11} /> rgb({sel.color_info.r}, {sel.color_info.g}, {sel.color_info.b})
                   </div>
                 </div>
@@ -612,7 +655,7 @@ export function TeamInbox({
                     justifyContent: "center",
                     color: "var(--sig-rose)",
                     fontFamily: "var(--font-mono)",
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: 700,
                     flexShrink: 0,
                   }}
@@ -621,19 +664,29 @@ export function TeamInbox({
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 620 }} className="trunc">{sel.file_name || "Shared File"}</div>
-                  <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)", marginTop: 2 }}>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                     {formatSize(sel.total_size_bytes)}
                   </div>
                 </div>
               </div>
             ) : sel.is_code_snippet ? (
-              <pre className="mono" style={{ padding: 10, borderRadius: 10, background: "var(--surface-well)", fontSize: 11, overflowX: "auto", whiteSpace: "pre-wrap" }}>
-                {sel.preview_text}
+              <pre className="mono" style={{ padding: 10, borderRadius: 10, background: "var(--surface-well)", fontSize: 12, overflowX: "auto", whiteSpace: "pre-wrap" }}>
+                {shownText.text}
               </pre>
             ) : (
               <div style={{ padding: 11, borderRadius: 10, background: "var(--surface-well)", fontSize: 12.5, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
-                {sel.preview_text}
+                {shownText.text}
               </div>
+            )}
+            {!isBlurred && cutItem && !wholeText && (
+              <p role="note" style={{ margin: 0, fontSize: 12, color: "var(--ink-2)" }}>
+                {savedCutId
+                  ? "This is only the beginning. Copy copies all of it."
+                  : "This is only the beginning. Save it to My Clips to see all of it."}
+              </p>
+            )}
+            {!isBlurred && wholeText && shownText.note && (
+              <p role="note" style={{ margin: 0, fontSize: 12, color: "var(--ink-2)" }}>{shownText.note}</p>
             )}
           </div>
 
@@ -661,14 +714,9 @@ export function TeamInbox({
 
           <div className="detail-actions">
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {!isBlurred && resolveTeamCopyPayload(sel) && (
-                <button type="button" className="btn pri" onClick={() => void handleCopyItem(sel)}>
-                  <CopyIcon size={13} />{" "}
-                  {sel.primary_type === "File"
-                    ? "Copy File Name"
-                    : sel.primary_type === "Url"
-                      ? "Copy Link Preview"
-                      : "Copy Preview"}
+              {!isBlurred && (cutItem || resolveTeamCopyPayload(sel)) && (
+                <button type="button" className="btn pri" disabled={busyId === sel.team_item_id} onClick={() => void handleCopyItem(sel)}>
+                  <CopyIcon size={13} /> {teamCopyLabel(sel)}
                 </button>
               )}
               <button
@@ -691,7 +739,7 @@ export function TeamInbox({
                 type="button"
                 className="btn rose"
                 disabled={busyId === sel.team_item_id}
-                onClick={() => void handleDismiss(sel)}
+                onClick={() => handleDismiss(sel)}
               >
                 <TrashIcon size={13} /> Dismiss
               </button>

@@ -378,7 +378,7 @@ describe("Appearance State, Storage, Hydration & Swatch Controls (appearance.tsx
     }
     expect(accentLabels).toEqual({
       indigo: "Cobalt",
-      teal: "Aether Cyan",
+      teal: "Cyan",
       sky: "Sky",
       violet: "Violet",
       emerald: "Emerald",

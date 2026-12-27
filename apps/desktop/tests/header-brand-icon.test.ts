@@ -6,6 +6,8 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import BrandDefault, { APP_ICON_URL, Brand, BrandPrismMark as BrandPrismMarkFromBrand } from "../src/brand";
 import { BrandPrismMark } from "../src/icons";
+import { OnboardingFlow } from "../src/Onboarding";
+import type { StatusDto } from "../src/types";
 
 const desktopDir = path.resolve(import.meta.dir, "..");
 const srcDir = path.join(desktopDir, "src");
@@ -145,38 +147,22 @@ describe("Brand & BrandPrismMark Components", () => {
 });
 
 describe("Desktop Header Layouts & Brand Call Sites", () => {
-  const appSource = readFileSync(path.join(srcDir, "App.tsx"), "utf8");
-  const iconsSource = readFileSync(path.join(srcDir, "icons.tsx"), "utf8");
   const errorBoundarySource = readFileSync(path.join(srcDir, "ErrorBoundary.tsx"), "utf8");
   const settingsModalSource = readFileSync(path.join(srcDir, "SettingsModal.tsx"), "utf8");
+  const marks = (html: string) => [...html.matchAll(/class="brand-mark"[^>]*/g)].length;
 
-  test("App.tsx imports Brand from ./brand and removes legacy BrandPrismMark usage", () => {
-    expect(appSource).toContain('import { Brand } from "./brand";');
-    expect(appSource).not.toContain("BrandPrismMark");
-    expect(iconsSource).not.toContain("M16 9.2L22.8 16");
-    expect(iconsSource).not.toContain("brand-prism-mark");
+  test("setup shows the mark and name in its top bar and the large mark on the welcome step", () => {
+    const html = renderToStaticMarkup(React.createElement(OnboardingFlow, {
+      status: { device_name: "Desk", peers: [] } as unknown as StatusDto, nearby: [], teamReady: false,
+      onRefreshNearby: async () => [], onComplete: async () => true, onOpenTeamJoin: () => {}, onPaired: () => {},
+    }));
+    expect(marks(html)).toBe(2);
+    expect(html).toContain('width="20"');
+    expect(html).toContain('width="52"');
+    expect(html).toContain("<span>UniSync</span>");
   });
 
-  test("Onboarding top bar and Main Split top bar both render <Brand size={20} /> with SR-safe wordmark", () => {
-    // Header Layout 1: Onboarding top bar
-    expect(appSource).toMatch(
-      /<header className="top-bar">[\s\S]*?<div className="brand">\s*<Brand size=\{20\} \/>\s*<span>UniSync<\/span>\s*<\/div>/,
-    );
-
-    // Header Layout 2: Main Split top bar uses .brand-wordmark (SR-accessible at <=727px) rather than hide-sm
-    expect(appSource).toMatch(
-      /<div className="brand">\s*<Brand size=\{20\} \/>\s*<span className="brand-wordmark">UniSync<\/span>\s*<\/div>/,
-    );
-    expect(appSource).not.toMatch(/<span className="hide-sm">UniSync<\/span>/);
-  });
-
-  test("Onboarding welcome hero, startup splash, ErrorBoundary, and SettingsModal all use Brand", () => {
-    expect(appSource).toMatch(
-      /<div className="prism-monolith" aria-hidden="true">\s*<Brand size=\{52\} \/>\s*<\/div>/,
-    );
-    expect(appSource).toContain(
-      '<div className="prism-monolith" aria-hidden="true"><Brand size={48} /></div>',
-    );
+  test("ErrorBoundary and SettingsModal use Brand", () => {
     expect(errorBoundarySource).toContain("<Brand size={28} />");
     expect(settingsModalSource).toContain("<Brand size={20} />");
   });

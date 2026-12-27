@@ -1,3 +1,4 @@
+import { DISMISS_UNDO_MS } from "../src/team-inbox";
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
@@ -46,6 +47,8 @@ beforeEach(async () => {
     if (command === rejected) throw new Error("offline");
     if (command === "create_team_circle" || command === "join_team_circle_code") return circle;
     if (command === "respond_team_nearby_join") return "circle";
+    if (command === "promote_team_item") return "saved-clip";
+    if (command === "get_item") return { id: "saved-clip", preview_text: "the whole message" };
     if (command === "validate_otp_regex") {
       if ((args as { pattern: string }).pattern === "[") throw new Error("invalid pattern");
       return null;
@@ -209,10 +212,10 @@ test("OTP settings switches, expiry and suppression removal send the updated con
   const config = { ...DEFAULT_OTP_CONFIG, enabled: true, suppressed_senders: ["sender"], suppressed_apps: ["app"] };
   await mount(<OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />);
   for (const [label, field] of [
-    ["Auto-copy incoming codes to clipboard", "auto_copy_incoming"],
-    ["Auto-clear clipboard on expiry", "auto_clear_clipboard_on_expiry"],
-    ["Burn after paste across Circle", "burn_after_paste"],
-    ["Mask codes by default", "mask_by_default"],
+    ["Auto-copy incoming codes", "auto_copy_incoming"],
+    ["Clear the clipboard when a code expires", "auto_clear_clipboard_on_expiry"],
+    ["Delete codes after pasting", "burn_after_paste"],
+    ["Hide codes until you show them", "mask_by_default"],
   ] as const) {
     const input = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
     const next = !input.checked;
@@ -222,20 +225,20 @@ test("OTP settings switches, expiry and suppression removal send the updated con
   }
   await click("10m");
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: { default_ttl_secs: number } }).config.default_ttl_secs).toBe(600);
-  await click("Unsuppress sender sender"); await click("Unsuppress app app");
+  await click("Stop ignoring sender"); await click("Stop ignoring the app app");
   const saved = (calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof config }).config;
   expect(saved.suppressed_senders).toEqual([]); expect(saved.suppressed_apps).toEqual([]);
-  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Enable smart OTP sync"]')!.click());
-  expect(document.querySelector<HTMLInputElement>('[aria-label="Mask codes by default"]')!.disabled).toBe(true);
+  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Find verification codes"]')!.click());
+  expect(document.querySelector<HTMLInputElement>('[aria-label="Hide codes until you show them"]')!.disabled).toBe(true);
 });
 
 test("OTP rules accept the advertised Rust case-insensitive syntax, reject malformed patterns and support removal", async () => {
   await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }}
     run={async task => { await task(); return true; }} notify={mock()} />);
   await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
-  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!;
   await change(pattern, "["); await click("Add rule");
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("This pattern doesn't work");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
   await change(pattern, "(?i)netcode[:\\s]+(\\d{6})"); await click("Add rule");
   const saved = (calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: { custom_rules: { name: string; pattern: string; enabled: boolean }[] } }).config;
@@ -250,9 +253,9 @@ test("OTP rules accept the advertised Rust case-insensitive syntax, reject malfo
 test("OTP rules retain a draft after validation or save failure", async () => {
   await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true }} run={async task => { await task(); return true; }} notify={mock()} />);
   const name = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!;
-  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!;
+  const pattern = document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!;
   await change(name, "Bank"); await change(pattern, "["); await click("Add rule");
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Invalid regex");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("This pattern doesn't work");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
   await change(pattern, "(?im)code[0-9]+");
   rejected = "set_otp_config";
@@ -267,7 +270,7 @@ for (const prefix of ["(?i)", "(?m)", "(?s)", "(?im)", "(?x)"]) {
   test(`OTP rule permits native inline flag ${prefix}`, async () => {
     await mount(<OtpSettingsSection initialConfig={{ ...DEFAULT_OTP_CONFIG, enabled: true, custom_rules: [] }} run={async task => { await task(); return true; }} notify={mock()} />);
     await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
-    await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, `${prefix}code([0-9]+)`);
+    await change(document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!, `${prefix}code([0-9]+)`);
     await click("Add rule");
     expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(1);
   });
@@ -278,7 +281,7 @@ test("OTP rules enforce the native pattern byte limit", async () => {
   const section = (config: typeof initial) => <OtpSettingsSection initialConfig={config} run={async task => { await task(); return true; }} notify={mock()} />;
   await mount(section(initial));
   await change(document.querySelector<HTMLInputElement>('input[placeholder="e.g. Regional Bank"]')!, "Bank");
-  await change(document.querySelector<HTMLInputElement>('[aria-label="Custom OTP regex pattern"]')!, "é".repeat(257));
+  await change(document.querySelector<HTMLInputElement>('[aria-label="Rule pattern"]')!, "é".repeat(257));
   await click("Add rule");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("512 bytes");
   expect(calls.filter(c => c.command === "set_otp_config")).toHaveLength(0);
@@ -293,16 +296,31 @@ test("IMAP test and enable send the current connection settings and clear the pa
   await change(document.querySelector<HTMLInputElement>('input[placeholder="you@example.com"]')!, " person@example.com ");
   await change(document.querySelector<HTMLInputElement>('input[type="password"]')!, "test-password");
   const payload = { enabled: true, host: "imap.example.com", port: 993, username: "person@example.com", password: "test-password", clear_password: false, mailbox: "INBOX", poll_interval_secs: 15, use_idle: true, use_tls: true };
-  await click("Test Connection");
+  await click("Test connection");
   expect(calls).toContainEqual({ command: "test_imap_otp", args: { config: payload } });
-  await click("Enable IMAP Bridge");
+  await click("Start watching");
   expect(calls).toContainEqual({ command: "configure_imap_otp", args: { config: payload } });
   expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe("");
-  expect(document.body.textContent).toContain("Save & Restart Bridge");
+  expect(document.body.textContent).toContain("Stop watching");
+});
+
+test("an incoming share names what is offered and stays accepted when the list cannot refresh", async () => {
+  const items = [
+    { file_name: "plan.pdf", preview_text: "File item" }, { preview_text: "secret words", marked_sensitive: true },
+    { preview_text: "third" }, { preview_text: "fourth" },
+  ];
+  const share = { ...offer, has_sensitive_items: false, items } as unknown as TeamArrivalOfferDto;
+  await mount(<IncomingShare offer={share} refresh={async () => { throw new Error("offline"); }} />);
+  expect(document.body.textContent).toContain("plan.pdf, Private item and 2 more");
+  expect(document.body.textContent).not.toContain("secret words");
+  await click("Accept into inbox");
+  expect(calls.filter(c => c.command === "respond_team_offer")).toHaveLength(1);
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  expect(button("Accept into inbox").disabled).toBe(true);
 });
 
 test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {
-  const inboxItem = { team_item_id: "item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
+  const inboxItem = { team_item_id: "private-item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
   const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [inboxItem] } as TeamInboxBundleDto;
   const refresh = mock(async () => {}), history = mock();
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="work" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={mock()} />);
@@ -310,13 +328,64 @@ test("Team Inbox hides private previews until reveal and dispatches copy, save a
   expect(button("Save All").disabled).toBe(true);
   await click("Reveal item");
   expect(document.body.textContent).toContain("private text");
-  await click("Copy Preview");
+  await click("Copy");
   expect(calls).toContainEqual({ command: "copy_value", args: { value: "private text", promoteItemId: null } });
   await click("Save to My Clips");
-  expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "item", targetSpace: "work" } });
+  expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "private-item", targetSpace: "work" } });
+  let finish = () => {};
+  const realTimeout = window.setTimeout;
+  window.setTimeout = ((run: () => void, delay?: number) => {
+    if (delay !== DISMISS_UNDO_MS) return realTimeout.call(window, run, delay);
+    finish = run;
+    return -1;
+  }) as typeof window.setTimeout;
   await click("Dismiss");
-  expect(calls).toContainEqual({ command: "dismiss_team_inbox_item", args: { teamItemId: "item" } });
+  window.setTimeout = realTimeout;
+  expect(document.body.textContent).not.toContain("private text");
+  expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
+  // The dismissal still finishes when the person has left the inbox by then.
+  await act(async () => root.render(null));
+  expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
+  await act(async () => finish());
+  expect(calls).toContainEqual({ command: "dismiss_team_inbox_item", args: { teamItemId: "private-item" } });
   expect(refresh).toHaveBeenCalledTimes(2); expect(history).toHaveBeenCalledTimes(1);
+});
+
+const teamItem = { team_item_id: "item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), expires_at_ms: null as number | null, primary_type: "Text", preview_text: "Lunch at one", total_size_bytes: 12, marked_sensitive: false, promoted_paste_id: null as string | null };
+const teamBundle = (...items: object[]) => ({ dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items }) as TeamInboxBundleDto;
+
+test("dismissing a Team Inbox item can be undone and is then never sent", async () => {
+  const notify = mock((_title: string, _detail?: string, _options?: { onAction?: () => void }) => {});
+  const inbox = () => <TeamInbox bundles={[teamBundle(teamItem)]} spacesEnabled={false} defaultPromoteSpace="personal" onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify} />;
+  await mount(inbox());
+  await click("Dismiss");
+  expect(document.body.textContent).not.toContain("Lunch at one");
+  // The notice outlives the inbox, so Undo has to work after changing tabs too.
+  await act(async () => root.render(null));
+  await act(async () => notify.mock.calls[0][2]!.onAction!());
+  await act(async () => root.render(inbox()));
+  expect(document.body.textContent).toContain("Lunch at one");
+  await act(async () => root.render(null));
+  expect(calls.some(c => c.command === "dismiss_team_inbox_item")).toBe(false);
+});
+
+test("Team Inbox says when text is cut short and copies all of it from the saved clip", async () => {
+  const cut = { ...teamItem, preview_text: "a".repeat(160), total_size_bytes: 500, expires_at_ms: Date.now() + 3 * 3_600_000 + 5_000 };
+  const notify = mock();
+  const inbox = (item: object) => <TeamInbox bundles={[teamBundle(item)]} spacesEnabled={false} defaultPromoteSpace="personal" onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify} />;
+  await mount(inbox(cut));
+  expect(document.body.textContent).toContain("This is only the beginning");
+  expect(document.body.textContent).toContain("Expires in 3 h");
+  await click("Save and copy all");
+  const used = calls.filter(c => ["promote_team_item", "paste_item", "copy_value"].includes(c.command));
+  expect(used).toEqual([
+    { command: "promote_team_item", args: { teamItemId: "item", targetSpace: null } },
+    { command: "paste_item", args: { itemId: "saved-clip", plainTextOnly: false, autoPaste: false, promote: true } },
+  ]);
+  expect(notify).toHaveBeenCalledWith("Saved to My Clips and copied", "From Alex");
+  await act(async () => root.render(inbox({ ...cut, promoted_paste_id: "saved-clip" })));
+  expect(document.body.textContent).toContain("the whole message");
+  expect(document.body.textContent).not.toContain("only the beginning");
 });
 
 test("Team Inbox Save All promotes each item into Personal and preserves history on native failure", async () => {
@@ -327,7 +396,7 @@ test("Team Inbox Save All promotes each item into Personal and preserves history
   rejected = "promote_team_item";
   await click("Save All");
   expect(history).not.toHaveBeenCalled();
-  expect(notify).toHaveBeenCalledWith("Couldn't save bundle", expect.any(String));
+  expect(notify).toHaveBeenCalledWith("Couldn't save these items", expect.any(String));
   rejected = null;
   await click("Save All");
   const promotions = calls.filter(c => c.command === "promote_team_item").slice(-2);

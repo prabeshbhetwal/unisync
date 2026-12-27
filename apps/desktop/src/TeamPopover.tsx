@@ -315,7 +315,7 @@ export function TeamCircleModal({
             }}
           >
             <div style={{ width: "100%" }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
                 <span>Circle name</span>
                 <input
                   style={{ width: "100%" }}
@@ -409,7 +409,7 @@ export function TeamCircleModal({
 
             </details>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
-              <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 Only items you send are shared.
               </span>
               <button type="submit" className="btn sm cyan-pri" disabled={busy || !name.trim()}>
@@ -444,7 +444,7 @@ export function TeamCircleModal({
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <VerificationMotif seed={activeCircle.team_circle_id} size={36} />
-                  <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)", lineHeight: 1.4 }}>
+                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)", lineHeight: 1.4 }}>
                     Only give this code to people you trust.
                     <br />
                     They can join without another approval.
@@ -471,7 +471,7 @@ export function TeamCircleModal({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
+              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 {activeCircle.lan_only ? "Nearby only" : "Nearby and private networks"} · {formatTtlRemaining(activeCircle.expires_at_ms, activeCircle.ttl_mode)}
               </span>
               <div style={{ display: "flex", gap: 6 }}>
@@ -514,7 +514,7 @@ export function TeamCircleModal({
               }}
             >
               <WifiIcon size={16} active color="var(--sig-cyan)" />
-              <div style={{ fontSize: 11, color: "var(--ink-2)", lineHeight: 1.45 }}>
+              <div style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.45 }}>
                 Choose the other person’s device. They can add you to a circle without sharing personal history.
               </div>
             </div>
