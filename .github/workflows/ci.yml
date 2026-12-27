@@ -1,0 +1,324 @@
+name: CI
+
+# Pull request and main-branch checks. Release builds call this workflow, so a
+# tag is verified by exactly the same jobs. This workflow holds no secrets.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Pinned to the toolchain versions used to verify this change.
+  RUST_TOOLCHAIN: "1.100.1"
+  BUN_VERSION: "1.3.10"
+
+jobs:
+  # On pull requests, decide which platform jobs are relevant to the changed files.
+  # On pushes to main and on tags every output is "true", so the full suite runs.
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code || 'true' }}
+      windows: ${{ steps.filter.outputs.windows || 'true' }}
+      macos: ${{ steps.filter.outputs.macos || 'true' }}
+      android: ${{ steps.filter.outputs.android || 'true' }}
+      ios: ${{ steps.filter.outputs.ios || 'true' }}
+    steps:
+      - id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          filters: |
+            code:
+              - '**'
+              - '!**/*.md'
+              - '!docs/**'
+            windows:
+              - 'crates/unisync-platform-windows/**'
+              - 'crates/unisync-core/**'
+              - 'crates/unisync-desktop-clipboard/**'
+              - 'crates/unisync-protocol/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            macos:
+              - 'crates/unisync-platform-macos/**'
+              - 'crates/unisync-core/**'
+              - 'crates/unisync-desktop-clipboard/**'
+              - 'crates/unisync-protocol/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            android:
+              - 'apps/android/**'
+              - 'crates/unisync-ffi/**'
+              - 'crates/unisync-core/**'
+            ios:
+              - 'apps/ios/**'
+              - 'crates/unisync-ffi/**'
+
+  lint:
+    name: Frontend builds, unit tests and static audits
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock', 'apps/web/bun.lock') }}
+      - name: Verify desktop frontend
+        working-directory: apps/desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          bun test
+      - name: Verify web companion
+        working-directory: apps/web
+        run: |
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun test
+          bun run build
+      - name: Test Cloudflare Worker relay
+        run: bun test crates/unisync-relay/cloudflare/worker.test.ts
+      - name: Verify browser extension
+        run: |
+          node --test apps/extension/tests/*.test.mjs
+          for js in apps/extension/*.js; do
+            node --check "$js"
+          done
+      - name: Audit Android resources and sources
+        run: node apps/android/tools/static-audit.mjs
+
+  rust-linux:
+    name: Rust tests (Linux)
+    needs: [changes, lint]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master at pin time
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux desktop, clipboard and test packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev \
+            xvfb xauth sway wl-clipboard xclip tesseract-ocr imagemagick fonts-dejavu-core xdg-utils
+      - name: Clippy (workspace, warnings are errors)
+        run: cargo clippy --locked --workspace --exclude unisync-desktop --all-targets -- -D warnings
+      - name: Workspace unit and end-to-end tests
+        run: cargo test --locked --workspace --exclude unisync-desktop
+      - name: Nearby pairing over LAN multicast (ignored by default)
+        # Needs a LAN that supports IPv4 multicast discovery. The workspace suite above
+        # already covers nearby approval over loopback QUIC on every platform.
+        run: cargo test --locked -p unisync-core --test e2e_personal_circle_lifecycle nearby_pairing_end_to_end_denial_and_approval_into_three_node_circle -- --ignored --exact
+      - name: Offline mailbox replication against the companion relay (ignored by default)
+        run: |
+          cargo build --locked -p unisync-relay
+          UNISYNC_RELAY_TEST_BIN="$GITHUB_WORKSPACE/target/debug/unisync-relay" \
+            cargo test --locked -p unisync-core --lib replication_native_mailbox_survives_relay_and_client_restarts -- --ignored --test-threads=1
+      - name: Clippy and tests for the desktop crate
+        run: |
+          cargo clippy --locked -p unisync-desktop --all-targets -- -D warnings
+          cargo test --locked -p unisync-desktop
+      - name: Linux clipboard formats on X11 and Wayland (ignored by default)
+        run: |
+          env -u WAYLAND_DISPLAY xvfb-run -a cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
+          env -u WAYLAND_DISPLAY xvfb-run -a cargo test --locked -p unisync-platform-linux --lib matching_clear_releases_only_our_window_and_allows_reacquisition -- --ignored --test-threads=1
+
+          runtime_dir=$(mktemp -d)
+          chmod 700 "$runtime_dir"
+          printf 'xwayland disable\n' > "$runtime_dir/sway.conf"
+          env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$runtime_dir" \
+            WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+            sway -c "$runtime_dir/sway.conf" > "$runtime_dir/sway.log" 2>&1 &
+          sway_pid=$!
+          trap 'kill "$sway_pid" 2>/dev/null || true' EXIT
+
+          wayland_socket=
+          for attempt in {1..50}; do
+            for socket in "$runtime_dir"/wayland-*; do
+              if [ -S "$socket" ]; then
+                wayland_socket=${socket##*/}
+                break
+              fi
+            done
+            if [ -n "$wayland_socket" ]; then break; fi
+            sleep 0.2
+          done
+          if [ -z "$wayland_socket" ]; then
+            cat "$runtime_dir/sway.log" >&2
+            exit 1
+          fi
+          env -u DISPLAY XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_socket" \
+            cargo test --locked -p unisync-platform-linux --test linux_native -- --ignored --test-threads=1
+
+  rust-windows:
+    name: Rust tests (Windows clipboard platform)
+    needs: [changes, lint]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master at pin time
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test unisync-platform-windows
+        run: cargo test --locked -p unisync-platform-windows
+
+  rust-macos:
+    name: Rust tests (macOS clipboard platform)
+    needs: [changes, lint]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master at pin time
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test unisync-platform-macos
+        run: cargo test --locked -p unisync-platform-macos
+
+  android-unit:
+    name: Android unit tests
+    needs: [changes, lint]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Run debug unit tests
+        working-directory: apps/android
+        run: bash gradlew --no-daemon testDebugUnitTest
+
+  android-ndk:
+    name: Android NDK build and 16 KB alignment check
+    needs: [changes, lint]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Use the NDK and SDK components from the runner image
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          printf 'y\n%.0s' $(seq 1 50) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.3.13750724" "platforms;android-35" "build-tools;35.0.1"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master at pin time
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Cross-compile, strip and verify 16 KB alignment for libunisync_ffi.so
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build --locked -p unisync-ffi --release
+          find apps/android/app/src/main/jniLibs -name 'libiroh*.so' -delete
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          find apps/android/app/src/main/jniLibs -name '*.so' -exec "$LLVM_BIN/llvm-strip" --strip-unneeded {} +
+          for abi in arm64-v8a x86_64; do
+            so="apps/android/app/src/main/jniLibs/${abi}/libunisync_ffi.so"
+            python3 - "$LLVM_BIN/llvm-readelf" "$so" <<'PY'
+          import subprocess, sys
+          readelf, so = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output([readelf, "-lW", so], text=True)
+          loads = [line.split() for line in out.splitlines() if line.strip().startswith("LOAD")]
+          if not loads:
+              sys.exit(f"No ELF LOAD segments found in {so}")
+          bad = [cols for cols in loads if int(cols[-1], 0) < 16384]
+          if bad:
+              sys.exit(f"16 KB alignment check failed for {so}: {bad}")
+          PY
+          done
+
+  ios-typecheck:
+    name: Typecheck iOS app and share extension
+    needs: [changes, lint]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.ios == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check Swift 6 sources against the iOS SDK
+        run: |
+          echo 'module UniSyncFFI { header "unisync_ffi.h" export * }' > crates/unisync-ffi/include/module.modulemap
+          for target in UniSyncIOS UniSyncShareExtension; do
+            flags=()
+            if [[ "$target" == UniSyncShareExtension ]]; then flags+=(-application-extension); fi
+            xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -D UNISYNC_FFI_LINKED \
+              -I crates/unisync-ffi/include -target arm64-apple-ios17.0-simulator "${flags[@]}" apps/ios/UniSyncShared/*.swift apps/ios/"$target"/*.swift
+          done
+
+  # The single check to require in branch protection. Skipped jobs count as passing;
+  # failed or cancelled jobs fail the check.
+  required:
+    name: CI passed
+    if: always()
+    needs: [changes, lint, rust-linux, rust-windows, rust-macos, android-unit, android-ndk, ios-typecheck]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass or be skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'to_entries | all(.value.result == "success" or .value.result == "skipped")' > /dev/null
