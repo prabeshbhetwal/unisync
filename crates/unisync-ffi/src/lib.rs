@@ -4413,6 +4413,14 @@ mod clipboard_tests {
         assert_eq!(again["already_running"], true);
         assert_eq!(again["device_id"], started["device_id"]);
 
+        // A start naming another profile is refused instead of answered by this one.
+        let other_c = CString::new("another-unisync-profile").unwrap();
+        let other: serde_json::Value = serde_json::from_str(&take(unsafe {
+            unisync_ffi_start_ios_with_options(other_c.as_ptr(), name_c.as_ptr(), 0, None, true)
+        }))
+        .unwrap();
+        assert_eq!(other["ok"], false);
+
         // Capture text + test new C-ABI parity exports: edit_text, set_tags, set_ocr_text,
         // delete_item, restore_item, set_device_name, configure_relay, start_pairing(qr=true)
         let text_c = CString::new("Original FFI text").unwrap();

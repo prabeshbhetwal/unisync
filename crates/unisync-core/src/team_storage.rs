@@ -3634,6 +3634,73 @@ mod tests {
     }
 
     #[test]
+    fn recent_dispatch_lists_filter_before_the_limit_and_keep_batches_whole() {
+        let storage = Storage::open_in_memory(&[0x6C; 32]).unwrap();
+        let team_id = TeamCircleId([0x31; 16]);
+        let host_user = UserId([0x11; 16]);
+        let peer_user = UserId([0x12; 16]);
+        let host_dev = DeviceId([0xD1; 16]);
+        let peer_dev = DeviceId([0xD2; 16]);
+        let snap = make_test_snapshot(team_id, host_user, host_dev, peer_user, peer_dev, None);
+        storage
+            .save_team_circle_snapshot(&snap, TeamRole::Host)
+            .unwrap();
+
+        let insert = |direction, batch_id, created_at_ms| {
+            storage
+                .insert_team_dispatch(&TeamDispatchRow {
+                    dispatch_id: DispatchId(Uuid::now_v7()),
+                    batch_id,
+                    team_circle_id: team_id,
+                    direction,
+                    sender_user_id: host_user,
+                    sender_user_name: "Host".into(),
+                    sender_device_id: host_dev,
+                    sender_device_name: "Host Mac".into(),
+                    recipient_user_id: peer_user,
+                    recipient_user_name: "Peer".into(),
+                    recipient_device_id: peer_dev,
+                    recipient_device_name: "Peer Mac".into(),
+                    status: TeamDispatchStatus::QueuedOffline,
+                    note: None,
+                    total_items: 1,
+                    accepted_items: 0,
+                    total_bytes: 1,
+                    transferred_bytes: 0,
+                    aggregate_blake3: None,
+                    error_reason: None,
+                    expires_at_ms: None,
+                    created_at_ms,
+                    updated_at_ms: created_at_ms,
+                })
+                .unwrap();
+        };
+        let older = Some(BatchId(Uuid::now_v7()));
+        let newer = Some(BatchId(Uuid::now_v7()));
+        for _ in 0..3 {
+            insert(TeamDispatchDirection::Outgoing, older, 1_000);
+            insert(TeamDispatchDirection::Outgoing, newer, 2_000);
+        }
+        for _ in 0..4 {
+            insert(TeamDispatchDirection::Incoming, None, 3_000);
+        }
+
+        let outgoing = storage
+            .list_recent_team_dispatches_in(team_id, Some(TeamDispatchDirection::Outgoing), 4)
+            .unwrap();
+        assert_eq!(outgoing.len(), 4);
+        assert!(outgoing
+            .iter()
+            .all(|r| r.direction == TeamDispatchDirection::Outgoing));
+
+        let batch = storage
+            .list_recent_outgoing_dispatch_batches(team_id, 1)
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert!(batch.iter().all(|r| r.batch_id == newer));
+    }
+
+    #[test]
     fn fair_retry_scheduling_never_starves_offers_beyond_limit_64() {
         let storage = Storage::open_in_memory(&[0x6B; 32]).unwrap();
         let team_id = TeamCircleId([0x21; 16]);

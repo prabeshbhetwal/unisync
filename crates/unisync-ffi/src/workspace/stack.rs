@@ -704,7 +704,24 @@ fn is_item_stageable(item: &StackItemDto) -> bool {
 
 /// Hydrates a [`StackStateDto`] from lightweight [`SessionRefs`] outside the session mutex.
 /// When locked, returns a fully redacted snapshot without touching engine clip storage.
+/// Reads the stack for display. Callers have often just changed it, so when the view moves
+/// while being read (Space switch, lock, new session) it is read again rather than reported
+/// as a failed change.
 fn hydrate_state(
+    engine: &Arc<UniSyncEngine>,
+    refs: &SessionRefs,
+    now_ms: u64,
+) -> Result<StackStateDto, String> {
+    match hydrate_once(engine, refs, now_ms) {
+        Err(error) if error == CHANGED => {
+            let fresh = with_session(engine, |s| s.export_refs());
+            hydrate_once(engine, &fresh, now_ms)
+        }
+        result => result,
+    }
+}
+
+fn hydrate_once(
     engine: &Arc<UniSyncEngine>,
     refs: &SessionRefs,
     now_ms: u64,

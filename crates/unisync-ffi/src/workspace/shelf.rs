@@ -3752,4 +3752,10 @@ mod tests {
         );
         assert!(format_color_mode(&c, "color_oklch").starts_with("oklch("));
     }
+
+    #[test]
+    fn colour_fallback_refuses_text_that_splits_a_character() {
+        assert!(parse_hex_color_fallback("#a\u{e9}123").is_none());
+        assert!(parse_hex_color_fallback("#0a0B0c").is_some());
+    }
 }
