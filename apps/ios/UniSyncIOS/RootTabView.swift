@@ -126,6 +126,14 @@ struct RootTabView: View {
                 .background(.thinMaterial)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if navigation.panel == nil, let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
+                NearbyApprovalNotice(prompt: prompt)
+                    .padding(.horizontal)
+                    .frame(minHeight: 44)
+                    .background(.thinMaterial)
+            }
+        }
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active ? shortcuts.request : nil, initial: true) { _, tool in
             guard let tool else { return }
             navigation.open(.shelf)

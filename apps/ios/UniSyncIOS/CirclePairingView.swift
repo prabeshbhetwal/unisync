@@ -21,9 +21,12 @@ struct CirclePairingView: View {
                 Section {
                     Text("Personal pairing shares clipboard history. For someone else, use Teams.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
+                        NearbyApprovalNotice(prompt: prompt)
+                    }
                     if let prompt = store.nearbyPairing, !prompt.incoming {
-                        if prompt.approved == true {
-                            Text("You approved code \(prompt.verification_code). Now approve on \(prompt.device_name).")
+                        if prompt.isWaitingForOtherDevice {
+                            Text(prompt.waitingText)
                                 .font(.subheadline.monospacedDigit())
                         } else {
                             Text("Does \(prompt.device_name) show the code \(prompt.verification_code)?")

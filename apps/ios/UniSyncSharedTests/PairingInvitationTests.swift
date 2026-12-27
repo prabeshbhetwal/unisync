@@ -9,6 +9,20 @@ final class PairingInvitationTests: XCTestCase {
         PairingCircle(id: id, members: members.map { .init(id: $0.0, name: $0.1) })
     }
 
+    func testAnApprovedRequestKeepsWaitingInEitherDirection() throws {
+        func request(code: String, incoming: Bool, approved: Bool?) throws -> NativeNearbyPairing {
+            let json = #"{"request_id":"r","device_name":"Studio Mac","platform":"macOS","verification_code":"\#(code)","incoming":\#(incoming),"approved":\#(approved.map(String.init) ?? "null")}"#
+            return try JSONDecoder().decode(NativeNearbyPairing.self, from: Data(json.utf8))
+        }
+        let incoming = try request(code: "123456", incoming: true, approved: true)
+        XCTAssertTrue(incoming.isWaitingForOtherDevice)
+        XCTAssertTrue(incoming.waitingText.contains("123456"))
+        XCTAssertFalse(try request(code: "123456", incoming: true, approved: nil).isWaitingForOtherDevice)
+        XCTAssertFalse(try request(code: "123456", incoming: false, approved: false).isWaitingForOtherDevice)
+        let byPin = try request(code: "", incoming: true, approved: true)
+        XCTAssertEqual(byPin.waitingText, "You approved Studio Mac. Waiting for the other device.")
+    }
+
     func testTheEngineCanRefuseACircleThatChangedAfterItWasConfirmed() throws {
         var shown = circle("circle", [("a", "Mac")])
         shown.tag = "first"
