@@ -562,3 +562,55 @@ async fn saving_a_clip_protects_its_file_from_the_clean_up() {
     guest.shutdown();
     host.shutdown();
 }
+
+#[tokio::test]
+async fn creating_a_team_follows_a_change_of_identity() {
+    let dir = tempdir().unwrap();
+    let engine = start(dir.path(), "Laptop").await;
+    // What pairing does when it brings the identity of the owner's other device.
+    let change_identity = || {
+        let keys = UserIdentityKeys::generate();
+        let profile = keys.make_profile("Owner", 1).unwrap();
+        *engine.team_runtime.user_keys.write().unwrap() = keys;
+        *engine.team_runtime.user_profile.write().unwrap() = profile;
+    };
+    let params = CreateTeamCircleParams::default();
+
+    // It keeps changing: one attempt and three more, and nothing is left behind.
+    let mut attempts = 0;
+    let refused = engine.install_created_team(&params, || {
+        attempts += 1;
+        change_identity();
+    });
+    assert!(refused.is_err());
+    assert_eq!(attempts, 4);
+    assert!(engine.list_team_circles().unwrap().is_empty());
+
+    let mut attempts = 0;
+    let (tid, _) = engine.install_created_team(&params, || {
+        attempts += 1;
+        if attempts == 1 {
+            change_identity();
+        }
+    }).unwrap();
+    assert_eq!(attempts, 2);
+    let teams = engine.list_team_circles().unwrap();
+    assert_eq!(teams.len(), 1);
+    assert_eq!(teams[0].team_circle_id, tid);
+    assert_eq!(teams[0].members[0].user_id, engine.user_identity().user_id);
+
+    // A refusal for another reason is not repeated.
+    let mut attempts = 0;
+    let unnamed = CreateTeamCircleParams { name: String::new(), ..Default::default() };
+    assert!(engine.install_created_team(&unnamed, || attempts += 1).is_err());
+    let unsaved = engine.install_created_team(&params, || {
+        attempts += 1;
+        engine.storage.with_conn(|conn| {
+            conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON team_circles BEGIN SELECT RAISE(ABORT, 'refused'); END;")?;
+            Ok(())
+        }).unwrap();
+    });
+    assert!(unsaved.is_err());
+    assert_eq!(attempts, 1);
+    engine.shutdown();
+}

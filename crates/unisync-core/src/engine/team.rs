@@ -2021,11 +2021,7 @@ impl UniSyncEngine {
         &self,
         params: CreateTeamCircleParams,
     ) -> Result<TeamCircleView, EngineError> {
-        let mgr = self.prepare_team_circle(params)?;
-        let tid = mgr.team_circle_id();
-        // Arm initial 6-digit Room Code + QR invite URI when circle is not Locked.
-        let cred = self.mint_team_join_credential(&mgr, DEFAULT_TEAM_CREDENTIAL_TTL_SECS)?;
-        self.install_new_team(mgr, None)?;
+        let (tid, cred) = self.install_created_team(&params, || ())?;
         if let Some(c) = cred {
             self.team_runtime.active_room_codes.lock().expect("room codes lock").insert(tid, c);
         }
@@ -2035,6 +2031,32 @@ impl UniSyncEngine {
         self.build_team_circle_view(tid, &self.try_team_presence())
             .transpose()
             .ok_or_else(|| EngineError::State("created team circle missing".into()))?
+    }
+
+    /// A device that was just paired may take over the identity of its owner at any
+    /// moment until it has a team. A team prepared with the previous identity is
+    /// then prepared again. Any other failure is final.
+    fn install_created_team(
+        &self,
+        params: &CreateTeamCircleParams,
+        mut prepared: impl FnMut(),
+    ) -> Result<(TeamCircleId, Option<ActiveTeamJoinCredential>), EngineError> {
+        let mut retries = 3;
+        loop {
+            let user_id = self.user_identity().user_id;
+            let created = self.prepare_team_circle(params.clone()).and_then(|mgr| {
+                let tid = mgr.team_circle_id();
+                // Arm initial 6-digit Room Code + QR invite URI when circle is not Locked.
+                let cred = self.mint_team_join_credential(&mgr, DEFAULT_TEAM_CREDENTIAL_TTL_SECS)?;
+                prepared();
+                self.install_new_team(mgr, None)?;
+                Ok((tid, cred))
+            });
+            if created.is_ok() || retries == 0 || self.user_identity().user_id == user_id {
+                return created;
+            }
+            retries -= 1;
+        }
     }
 
     // The signer may have changed during a join handshake or while constructing
