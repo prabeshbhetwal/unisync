@@ -35,7 +35,9 @@ data class OtpInfo(
     val channel: OtpChannel = OtpChannel.NOTIFICATION,
     val senderLabel: String? = null,
     val confidence: Int = 0,
-    val consumedAtMs: Long? = null
+    val consumedAtMs: Long? = null,
+    /** When the code label ends on copied text. The text itself stays in history. */
+    val badgeExpiresAtMs: Long? = null
 )
 
 enum class SmartLens(val wireValue: String, val displayLabel: String) {
@@ -212,7 +214,8 @@ internal fun parseOtpInfo(obj: JSONObject?): OtpInfo? {
         channel = OtpChannel.fromWire(obj.optCleanString("channel")),
         senderLabel = obj.optCleanString("sender_label"),
         confidence = obj.optInt("confidence", 0),
-        consumedAtMs = obj.optNullableLong("consumed_at_ms")
+        consumedAtMs = obj.optNullableLong("consumed_at_ms"),
+        badgeExpiresAtMs = obj.optNullableLong("badge_expires_at_ms")
     )
 }
 

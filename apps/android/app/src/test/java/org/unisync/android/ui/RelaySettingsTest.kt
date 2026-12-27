@@ -102,11 +102,11 @@ class RelaySettingsTest {
     fun anEngineWarningIsShownWithTheSavedMessage() {
         val prefs = UniSyncPrefsState(context)
         val warned = saveRelay(prefs, "http://relay.example/sync", "t") { _, _ ->
-            JSONObject().put("ok", true).put("warning", "This address isn't encrypted.")
+            JSONObject().put("ok", true).put("data", JSONObject().put("warning", "This address isn't encrypted."))
         }
         assertEquals("Relay saved. This address isn't encrypted.", warned.message)
         val quiet = saveRelay(prefs, "wss://relay.example/sync", "t") { _, _ ->
-            JSONObject().put("ok", true).put("warning", JSONObject.NULL)
+            JSONObject().put("ok", true).put("data", JSONObject().put("warning", JSONObject.NULL))
         }
         assertEquals("Relay saved", quiet.message)
     }

@@ -75,6 +75,36 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Keeps a reply within the browser's limit. A long history list loses its oldest entries,
+/// so every entry returned is still complete; anything else becomes an error reply.
+fn fit_native_reply(mut reply: Value) -> Value {
+    let size = |value: &Value| serde_json::to_vec(value).map_or(usize::MAX, |v| v.len());
+    if size(&reply) <= MAX_NATIVE_MESSAGE_BYTES {
+        return reply;
+    }
+    let id = reply.get("id").cloned();
+    if let Some(Value::Array(items)) = reply.get_mut("data").map(Value::take) {
+        reply["data"] = json!([]);
+        reply["truncated"] = json!(true);
+        reply["omitted"] = json!(items.len());
+        let mut used = size(&reply);
+        let total = items.len();
+        let kept: Vec<Value> = items
+            .into_iter()
+            .take_while(|item| {
+                used = used.saturating_add(size(item).saturating_add(1));
+                used <= MAX_NATIVE_MESSAGE_BYTES
+            })
+            .collect();
+        if !kept.is_empty() {
+            reply["omitted"] = json!(total - kept.len());
+            reply["data"] = Value::Array(kept);
+            return reply;
+        }
+    }
+    err_envelope(id, "the reply is too large for the browser; open this item in UniSync")
+}
+
 /// Runs the Native Messaging stdio loop over arbitrary async streams (enabling deterministic unit tests).
 pub async fn serve_native_host_io<R, W>(
     reader: &mut R,
@@ -86,7 +116,7 @@ where
     W: AsyncWrite + Unpin,
 {
     while let Some(msg) = read_native_message(reader).await? {
-        let resp = handle_native_message(data_dir, &msg).await;
+        let resp = fit_native_reply(handle_native_message(data_dir, &msg).await);
         write_native_message(writer, &resp).await?;
     }
     Ok(())
@@ -778,6 +808,76 @@ mod tests {
 
         drop(client_write);
         host_task.await.unwrap().unwrap();
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn oversized_replies_are_shortened_instead_of_ending_the_host() {
+        let items: Vec<Value> = (0..40)
+            .map(|n| json!({ "id": n, "preview": "x".repeat(64 * 1024) }))
+            .collect();
+        let fitted = fit_native_reply(ok_envelope(Some(json!(9)), Value::Array(items)));
+        let kept = fitted["data"].as_array().unwrap().len();
+        assert_eq!(fitted["id"], 9);
+        assert_eq!(fitted["truncated"], true);
+        assert_eq!(fitted["omitted"], 40 - kept);
+        assert!(kept > 0 && kept < 40);
+        assert_eq!(fitted["data"][0]["id"], 0);
+
+        let (mut tx, mut rx) = tokio::io::duplex(2 * MAX_NATIVE_MESSAGE_BYTES);
+        write_native_message(&mut tx, &fitted).await.unwrap();
+        assert!(read_native_message(&mut rx).await.unwrap().is_some());
+
+        let huge = ok_envelope(None, json!("y".repeat(2 * MAX_NATIVE_MESSAGE_BYTES)));
+        assert_eq!(fit_native_reply(huge)["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn the_host_keeps_answering_after_an_oversized_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "OversizedHost".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.unwrap();
+        // 200 previews of 8 KiB are well past the 1 MiB reply limit.
+        for n in 0..200 {
+            engine
+                .capture_local_text(
+                    format!("{n} {}", "words ".repeat(1500)),
+                    None,
+                    None,
+                    &unisync_core::ClipboardProbe::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let (mut client_write, mut host_read) = tokio::io::duplex(65536);
+        let (mut host_write, mut client_read) = tokio::io::duplex(65536);
+        let data_dir = dir.path().to_path_buf();
+        let host = tokio::spawn(async move {
+            serve_native_host_io(&mut host_read, &mut host_write, &data_dir).await
+        });
+        write_native_message(&mut client_write, &json!({ "id": "big", "op": "list", "limit": 500 }))
+            .await
+            .unwrap();
+        let listed = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["truncated"], true);
+        write_native_message(&mut client_write, &json!({ "id": "next", "op": "ping" }))
+            .await
+            .unwrap();
+        let pong = read_native_message(&mut client_read).await.unwrap().unwrap();
+        assert_eq!(pong["id"], "next");
+        assert_eq!(pong["ok"], true);
+        drop(client_write);
+        host.await.unwrap().unwrap();
         engine.shutdown();
     }
 }

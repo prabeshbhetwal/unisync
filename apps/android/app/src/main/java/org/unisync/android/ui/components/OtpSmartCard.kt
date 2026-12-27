@@ -95,8 +95,8 @@ fun OtpClipCard(
     var revealed by remember(item.id, maskByDefault) { mutableStateOf(!maskByDefault) }
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
     val serviceTitle = otp.serviceName?.takeIf { it.isNotBlank() } ?: "Verification code"
-    val remainingSecs = otpRemainingSeconds(item.expiresAtMs, nowMs)
-    val countdownText = formatOtpCountdown(item.expiresAtMs, nowMs)
+    val remainingSecs = otpRemainingSeconds(item.codeExpiresAtMs, nowMs)
+    val countdownText = formatOtpCountdown(item.codeExpiresAtMs, nowMs)
     val countdownStyle = when {
         remainingSecs == null -> PillStyle.ACCENT
         remainingSecs <= 30L -> PillStyle.DANGER
@@ -111,8 +111,8 @@ fun OtpClipCard(
         if (remote) append(" on ").append(item.originDeviceName)
         append(", expires in ").append(countdownText)
     }
-    val accessibilityActions = listOf(
-        CustomAccessibilityAction("Copy and burn") { onCopyAndBurnOtp(); true },
+    val accessibilityActions = listOfNotNull(
+        CustomAccessibilityAction("Copy and burn") { onCopyAndBurnOtp(); true }.takeIf { item.codeCanBeBurned },
         CustomAccessibilityAction("Copy code") { onCopyOtp(); true },
         CustomAccessibilityAction(if (revealed) "Hide code" else "Reveal code") {
             revealed = !revealed
@@ -268,7 +268,7 @@ fun OtpClipCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Button(
-                        onClick = onCopyAndBurnOtp,
+                        onClick = if (item.codeCanBeBurned) onCopyAndBurnOtp else onCopyOtp,
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = c.accent.solid,
@@ -276,11 +276,15 @@ fun OtpClipCard(
                         ),
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
-                        Icon(UniSyncIcons.Burn, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(
+                            if (item.codeCanBeBurned) UniSyncIcons.Burn else UniSyncIcons.Copy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
                         Spacer(Modifier.size(6.dp))
-                        Text("Copy & Burn", style = MaterialTheme.typography.labelLarge)
+                        Text(if (item.codeCanBeBurned) "Copy & Burn" else "Copy code", style = MaterialTheme.typography.labelLarge)
                     }
-                    if (expanded) {
+                    if (expanded && item.codeCanBeBurned) {
                         OutlinedButton(
                             onClick = onCopyOtp,
                             shape = CircleShape,

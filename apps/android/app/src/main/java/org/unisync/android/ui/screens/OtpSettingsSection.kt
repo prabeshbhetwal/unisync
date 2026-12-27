@@ -280,7 +280,7 @@ fun OtpSettingsSection(
         SettingsDivider()
         SettingRow(
             title = "Burn after paste",
-            subtitle = "Deletes the OTP across your Circle right after you copy or insert it.",
+            subtitle = "Deletes a received code across your Circle right after you copy or insert it. Text you copied yourself is kept.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(

@@ -1624,7 +1624,21 @@ internal class CopiedStackController(
         val raw = withContext(NonCancellable) {
             transport.call(StackOps.ACK, JSONObject().put("ticket", ticket))
         }
-        return applyMutationEnvelopeIfCurrent(epoch, seq, CopiedStackCodec.parseStateResponse(raw))
+        val payload = CopiedStackCodec.unwrapPayload(raw)
+        val warning = if (payload.isNull("warning")) "" else payload.optString("warning")
+        // The clip is copied even when the engine can't return the new queue with the answer.
+        val current = if (payload.has("state") || !payload.optBoolean("committed")) {
+            applyMutationEnvelopeIfCurrent(epoch, seq, CopiedStackCodec.parseStateResponse(raw))
+        } else {
+            refresh()
+            epoch == securityEpoch.get() && seq == mutationSeq.get()
+        }
+        if (current && warning.isNotBlank()) {
+            clipboardSink.feedbackConfirm()
+            clipboardSink.notify(warning)
+            return false
+        }
+        return current
     }
 
     private suspend fun handleCopyError(epoch: Long, seq: Long, error: Throwable) {

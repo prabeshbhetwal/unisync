@@ -908,6 +908,7 @@ fn six_layer_local_shield_accuracy_allowlist_and_latency() {
         sender_label: Some("GitHub".to_string()),
         confidence: 95,
         consumed_at_ms: None,
+        badge_expires_at_ms: None,
     });
     let v_otp_meta = screen_item(&otp_meta_rec, &work_ctx);
     assert!(v_otp_meta.excluded_by_default);
@@ -1194,6 +1195,7 @@ fn storage_covering_indexes_activity_summary_hit_counts_and_device_directory() {
         sender_label: Some("Okta".to_string()),
         confidence: 95,
         consumed_at_ms: None,
+        badge_expires_at_ms: None,
     });
     win_otp.expires_at_ms = Some(now_ms + 300_000);
     storage

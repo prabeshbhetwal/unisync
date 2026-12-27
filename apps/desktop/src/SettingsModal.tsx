@@ -54,6 +54,7 @@ import type {
   HotkeyPrefsDto,
   HotkeyPresetId,
   NearbyPairingPrompt,
+  PairingJoinDetails,
   PairingOfferDto,
   PeerDto,
   PluginDto,
@@ -331,28 +332,47 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
     setBusy(false);
   }
 
-  const digits = prompt.verification_code.replace(/\s+/g, "").split("");
+  const digits = prompt.verification_code.replace(/\s+/g, "").split("").filter(Boolean);
+  const compares = digits.length > 0;
+
+  if (prompt.approved) {
+    return (
+      <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Waiting for the other device">
+        <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
+          <strong style={{ fontSize: 14 }}>Now confirm on {prompt.device_name}</strong>
+          <div role="status" style={{ fontSize: 11, color: "var(--ink-2)" }}>
+            You approved{compares ? ` code ${prompt.verification_code}` : ""}. Pairing finishes when the other device approves too.
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button type="button" className="btn sm" disabled={busy} onClick={() => void respond(false)}>Cancel</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Incoming pairing request">
+    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label={prompt.incoming ? "Incoming pairing request" : "Confirm pairing"}>
       <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <VerificationMotif seed={prompt.verification_code} size={42} />
+          <VerificationMotif seed={prompt.verification_code || prompt.request_id} size={42} />
           <div>
             <strong style={{ fontSize: 14 }}>Is {prompt.device_name} your own device?</strong>
             <div style={{ fontSize: 11, color: "var(--ink-2)", marginTop: 2 }}>
-              {prompt.platform} · Compare the six digits. Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
+              {prompt.platform} · {compares
+                ? "Approve only if the other device shows the same six digits."
+                : "This device used your PIN or QR code and wants to join."} Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
             </div>
           </div>
         </div>
-        <div className="split-flap-row" aria-label={`Verification code ${digits.join(" ")}`}>
+        {compares && <div className="split-flap-row" aria-label={`Verification code ${digits.join(" ")}`}>
           <div className="flap-grp">
             {digits.slice(0, 3).map((d, i) => <div className="flap-digit" key={i}>{d}</div>)}
           </div>
           <div className="flap-grp">
             {digits.slice(3, 6).map((d, i) => <div className="flap-digit" key={i}>{d}</div>)}
           </div>
-        </div>
+        </div>}
         {remainingSecs !== null && (
           <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-3)", textAlign: "center" }}>
             {remainingSecs > 0 ? `Expires in ${formatCountdown(remainingSecs)}` : "Approval window expired"}
@@ -360,13 +380,13 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
         )}
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
           <button type="button" className="btn sm" disabled={busy} onClick={() => void respond(false)}>
-            Decline
+            {prompt.incoming ? "Decline" : "Cancel"}
           </button>
-          <button type="button" className="btn sm cyan" disabled={busy || remainingSecs === 0} onClick={async () => {
+          {prompt.incoming && <button type="button" className="btn sm cyan" disabled={busy || remainingSecs === 0} onClick={async () => {
             setBusy(true);
             if (await run(() => api.respondToNearbyPairing(prompt.request_id, false))) onTeam();
             else setBusy(false);
-          }}>Invite to Teams instead</button>
+          }}>Invite to Teams instead</button>}
           <button type="button" className="btn sm pri" disabled={busy || remainingSecs === 0} onClick={() => void respond(true)}>
             <ShieldCheckIcon size={13} /> Sync my history
           </button>
@@ -409,6 +429,7 @@ export function PairDeviceModal({
   const [pin, setPin] = useState("");
   const [uri, setUri] = useState("");
   const [joining, setJoining] = useState(false);
+  const [review, setReview] = useState<PairingJoinDetails | null>(null);
 
   const pairedIds = useMemo(() => new Set(status.peers.map(p => p.device_id)), [status.peers]);
   const unpairedNearby = useMemo(() => sortNearbyPeers(nearby, pairedIds), [nearby, pairedIds]);
@@ -485,19 +506,29 @@ export function PairDeviceModal({
   const expirySecs = offer ? Math.max(0, Math.ceil((offer.expires_at_ms - now) / 1000)) : 0;
   const selfEndpoint = offer?.listen_addr || status.peers.find(p => p.is_self)?.endpoints[0] || status.quic_addr;
 
-  async function handleJoinSubmit() {
+  // Nothing is sent to the other device before the user has read who it is and what changes.
+  async function reviewJoin() {
+    await run(async () => {
+      const details = await api.pairingJoinDetails(joinMode === "pin" ? undefined : uri.trim());
+      if (details.expired) throw new Error("This pairing link has expired. Create a new one on the other device.");
+      setReview(details);
+    });
+  }
+
+  async function handleJoinSubmit(agreed: PairingJoinDetails) {
     setJoining(true);
     await run(async () => {
       const name =
         joinMode === "pin"
-          ? await api.pairWithPin(addr.trim(), pin.trim())
-          : await api.pairWithQrUri(uri.trim());
+          ? await api.pairWithPin(addr.trim(), pin.trim(), agreed)
+          : await api.pairWithQrUri(uri.trim(), agreed);
       notify("Device paired to Personal Circle", name);
       setAddr("");
       setPin("");
       setUri("");
       onClose();
     });
+    setReview(null);
     setJoining(false);
   }
 
@@ -675,12 +706,33 @@ export function PairDeviceModal({
           </div>
         )}
 
-        {tab === "join" && (
+        {tab === "join" && review && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 9 }} role="group" aria-label="Confirm joining">
+            <strong style={{ fontSize: 13 }}>
+              {joinMode === "pin"
+                ? `Join the device at ${addr.trim()}?`
+                : review.device_name ? `Join “${review.device_name}”?` : "Join a device that didn’t give a readable name?"}
+            </strong>
+            <div style={{ fontSize: 11, color: "var(--ink-2)" }}>
+              Personal pairing shares clipboard history, including past items. Only join a device you own.
+              {review.leaves_circle && ` This device will leave its current Circle and stop syncing with ${review.other_circle_members} other device${review.other_circle_members === 1 ? "" : "s"}.`}
+            </div>
+            {joining && <div role="status" style={{ fontSize: 11 }}>Approve this device on the other one to finish.</div>}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+              <button type="button" className="btn sm" disabled={joining} onClick={() => setReview(null)}>Back</button>
+              <button type="button" className="btn sm pri" disabled={joining} onClick={() => void handleJoinSubmit(review)}>
+                {joining ? "Pairing…" : review.leaves_circle ? "Leave and join" : "Join"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === "join" && !review && (
           <form
             style={{ display: "flex", flexDirection: "column", gap: 9 }}
             onSubmit={e => {
               e.preventDefault();
-              void handleJoinSubmit();
+              void reviewJoin();
             }}
           >
             <div className="seg" style={{ alignSelf: "flex-start" }}>
@@ -722,7 +774,7 @@ export function PairDeviceModal({
               className="btn sm pri"
               disabled={joining || (joinMode === "pin" ? pin.length !== 6 || !addr.trim() : !uri.trim())}
             >
-              {joining ? "Pairing…" : "Join Personal Circle"} <ArrowRightIcon size={12} />
+              Join Personal Circle <ArrowRightIcon size={12} />
             </button>
           </form>
         )}
@@ -2109,6 +2161,8 @@ export function SettingsModal({
                                   {t.status}
                                 </span>
                               </div>
+                              {t.note && <p style={{ margin: 0, fontSize: 10, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{t.note}</p>}
+                              {t.error && <p style={{ margin: 0, fontSize: 10 }} role="status">{t.error}</p>}
                               {(t.status === "transferring" || t.status === "completed") && (
                                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                                   <div className="prog-track" style={{ flex: 1 }}>

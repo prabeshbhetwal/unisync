@@ -213,11 +213,12 @@ class ClipActions internal constructor(
                 return@launch
             }
             hapticConfirm()
+            val burn = burnAfterPaste && item.codeCanBeBurned
             val consumed = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burnAfterPaste).optBoolean("ok") }.getOrDefault(false)
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn).optBoolean("ok") }.getOrDefault(false)
             }
             message(when {
-                !burnAfterPaste -> "Verification code copied"
+                !burn -> "Verification code copied"
                 consumed -> "Code copied & burned"
                 else -> "Code copied but could not be burned"
             })

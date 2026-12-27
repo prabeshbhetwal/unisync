@@ -250,7 +250,7 @@ impl Default for DesktopPrefs {
             device_name: None,
             url_previews_enabled: false,
             incoming_sync_toasts: true,
-            auto_accept_files: true,
+            auto_accept_files: false,
             download_dir: None,
             media_ttl_days: default_media_ttl_days(),
             max_storage_mb: default_max_storage_mb(),
@@ -1998,8 +1998,10 @@ fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
         "Desktop notification OTP capture is available on Windows; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
     );
 
-    let imap_running = state.imap_running.load(Ordering::Relaxed);
-    let imap_last_error = lock_unpoisoned(&state.imap_last_error).clone();
+    let watcher = state.engine.imap_watcher_status();
+    let imap_running = watcher.running;
+    let imap_last_error = watcher.last_error.map(str::to_owned)
+        .or_else(|| lock_unpoisoned(&state.imap_last_error).clone());
     let imap_summary = match otp_bridge::load_sealed_imap_config(&state.data_dir) {
         Ok(Some(cfg)) => {
             otp_bridge::ImapOtpSummaryDto::from_config(&cfg, imap_running, imap_last_error)
@@ -3787,7 +3789,8 @@ async fn test_imap_otp(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
     test_imap_connection(&merged)
         .await
         .map_err(|e| e.to_string())
@@ -3808,7 +3811,8 @@ async fn configure_imap_otp(
     .await
     .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
 
     if merged.enabled {
         merged.validate().map_err(|e| e.to_string())?;
@@ -3820,7 +3824,7 @@ async fn configure_imap_otp(
         if state.engine.otp_config().enabled {
             state
                 .engine
-                .start_imap_watcher(merged.clone())
+                .start_imap_watcher((*merged).clone())
                 .map_err(|e| e.to_string())?;
             state.imap_running.store(true, Ordering::Relaxed);
             *lock_unpoisoned(&state.imap_last_error) = None;
@@ -3847,10 +3851,12 @@ async fn configure_imap_otp(
         .map_err(|e| e.to_string())??;
     }
 
+    let watcher = state.engine.imap_watcher_status();
     let summary = otp_bridge::ImapOtpSummaryDto::from_config(
         &merged,
-        state.imap_running.load(Ordering::Relaxed),
-        lock_unpoisoned(&state.imap_last_error).clone(),
+        watcher.running,
+        watcher.last_error.map(str::to_owned)
+            .or_else(|| lock_unpoisoned(&state.imap_last_error).clone()),
     );
     let _ = app.emit("unisync://changed", ());
     Ok(summary)
@@ -4333,7 +4339,7 @@ fn start_pairing_acceptor(
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, ttl_secs)
+        .offer_pairing(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -4374,6 +4380,8 @@ async fn pair_with_pin(
     state: State<'_, Arc<AppState>>,
     addr: String,
     pin: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4389,20 +4397,51 @@ async fn pair_with_pin(
         .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
-        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .join_with_pin(
+            trimmed,
+            pin.trim(),
+            fallback_iroh.as_deref(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
 #[tauri::command]
-async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Result<String, String> {
+async fn pair_with_qr_uri(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
+) -> Result<String, String> {
     let peer = state
         .engine
-        .pair_with_qr_uri(&uri)
+        .join_with_qr_uri(
+            uri.trim(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
+}
+
+/// What joining would do, for the confirmation shown before it. `uri` is absent for a PIN.
+#[tauri::command]
+fn pairing_join_details(
+    state: State<'_, Arc<AppState>>,
+    uri: Option<String>,
+) -> Result<unisync_core::PairingJoinDetails, String> {
+    state
+        .engine
+        .pairing_join_details(uri.as_deref().map(str::trim))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -6244,6 +6283,12 @@ async fn configure_relay(
     let clean_url = url
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
+    if let Some(reason) = clean_url.as_deref().and_then(unisync_core::insecure_relay_reason) {
+        // An address saved before this rule keeps working until it is changed.
+        if read_unpoisoned(&state.prefs).relay_url != clean_url {
+            return Err(reason.into());
+        }
+    }
     let clean_url_for_prefs = clean_url.clone();
     let effective_token = state
         .inner()
@@ -7789,6 +7834,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
+            pairing_join_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,

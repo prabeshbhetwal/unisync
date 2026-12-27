@@ -557,7 +557,7 @@ fun ClipboardScreen(
             onRequestAttachment = { actions.requestAttachment(detailItem, it) },
             onCopyValue = { actions.copyValue(it, sourceItem = detailItem) },
             onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = detailItem) },
-            onBurnOtp = if (detailItem.isOtp) {
+            onBurnOtp = if (detailItem.codeCanBeBurned) {
                 {
                     detailId = null
                     actions.burnOtp(detailItem)

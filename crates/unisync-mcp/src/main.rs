@@ -3,7 +3,10 @@ use directories::ProjectDirs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use unisync_mcp::{load_or_create_mcp_token, run_stdio_server, spawn_http_mcp_server, McpHandler};
+use unisync_mcp::{
+    load_or_create_mcp_token, rotate_mcp_token, run_stdio_server, spawn_http_mcp_server,
+    McpHandler,
+};
 
 #[derive(Parser)]
 #[command(
@@ -13,14 +16,17 @@ use unisync_mcp::{load_or_create_mcp_token, run_stdio_server, spawn_http_mcp_ser
 )]
 struct Args {
     /// Override UniSync data directory
-    #[arg(long)]
+    #[arg(long, env = "UNISYNC_DATA_DIR")]
     data_dir: Option<PathBuf>,
     /// Run over stdio (newline-delimited JSON-RPC 2.0, default if --http is omitted)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "http")]
     stdio: bool,
     /// Run authenticated loopback Streamable HTTP server on e.g. 127.0.0.1:14130
     #[arg(long)]
     http: Option<SocketAddr>,
+    /// Replace the HTTP bearer token and exit. Restart the server or desktop app afterwards.
+    #[arg(long)]
+    rotate_token: bool,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -54,7 +60,21 @@ async fn wait_for_shutdown_signal() {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = args
+        .data_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(default_data_dir);
+
+    if args.rotate_token {
+        match rotate_mcp_token(&data_dir) {
+            Ok((path, _)) => eprintln!("New MCP bearer token stored in {}", path.display()),
+            Err(e) => {
+                eprintln!("Failed to replace the MCP bearer token: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let handler = match McpHandler::open(&data_dir) {
         Ok(h) => Arc::new(h),

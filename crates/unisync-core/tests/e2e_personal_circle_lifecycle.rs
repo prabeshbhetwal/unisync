@@ -457,6 +457,8 @@ async fn nearby_pairing_end_to_end_denial_and_approval_into_three_node_circle() 
                 assert!(in_prompt.incoming);
                 assert_eq!(out_prompt.verification_code.len(), 6);
                 assert_eq!(out_prompt.verification_code, in_prompt.verification_code);
+                a.respond_to_nearby_pairing(out_prompt.request_id, true)
+                    .expect("approve on the requesting device");
                 c.respond_to_nearby_pairing(in_prompt.request_id, approve)
                     .expect("respond to nearby pairing");
             };

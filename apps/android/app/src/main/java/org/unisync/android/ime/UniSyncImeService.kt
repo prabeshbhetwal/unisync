@@ -556,7 +556,7 @@ class UniSyncImeService : InputMethodService() {
         // Codes may go into password fields, but only the field they were shown for.
         if (clipsLocked(this) || currentInputEditorInfo !== shownFor) return refreshItems()
         if (currentInputConnection?.commitText(code, 1) != true) return
-        val burn = UniSyncPrefs.otpBurnAfterPaste(this)
+        val burn = UniSyncPrefs.otpBurnAfterPaste(this) && item.codeCanBeBurned
         scope.launch {
             val burned = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn = burn).optBoolean("ok") }.getOrDefault(false)
@@ -692,7 +692,7 @@ class UniSyncImeService : InputMethodService() {
         val masked = UniSyncPrefs.otpMaskByDefault(this)
         val displayCode = if (masked) maskOtpCode(otp.code) else formatOtpCode(otp.code)
         val service = otp.serviceName?.takeIf { it.isNotBlank() } ?: "Verification code"
-        val countdown = formatOtpCountdown(otpItem.expiresAtMs, now)
+        val countdown = formatOtpCountdown(otpItem.codeExpiresAtMs, now)
 
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -839,7 +839,7 @@ class UniSyncImeService : InputMethodService() {
                 val label = listOfNotNull(
                     otp?.serviceName,
                     otp?.channel?.displayLabel,
-                    formatOtpCountdown(item.expiresAtMs, now)
+                    formatOtpCountdown(item.codeExpiresAtMs, now)
                 ).joinToString(" · ")
                 LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL

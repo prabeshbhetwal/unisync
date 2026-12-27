@@ -172,8 +172,8 @@ fn swift_rust_ffi_symbol_parity_and_app_nap_contract() {
         "Swift App Nap assertion must include .userInitiatedAllowingIdleSystemSleep"
     );
     assert!(
-        swift_src.contains(".latencyCritical"),
-        "Swift App Nap assertion must include .latencyCritical to prevent timer coalescing"
+        !swift_src.contains(".latencyCritical"),
+        "Clipboard activity should allow normal timer coalescing"
     );
     assert!(
         swift_src.contains("ProcessInfo.processInfo.endActivity("),

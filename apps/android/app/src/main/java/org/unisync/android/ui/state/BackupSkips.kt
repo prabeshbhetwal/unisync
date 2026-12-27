@@ -25,6 +25,6 @@ private fun skipReason(reason: String) = when (reason) {
     else -> "for another reason"
 }
 
-internal data class VaultRestored(val count: Int?, val skipped: String) {
-    val message: String get() = (count?.let(::restoredMessage) ?: "Restored.") + skipped
+internal data class VaultRestored(val count: Int, val skipped: String) {
+    val message: String get() = restoredMessage(count) + skipped
 }

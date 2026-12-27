@@ -375,7 +375,7 @@ private fun DetailBody(
                         otp.serviceName,
                         otp.channel.displayLabel,
                         otp.senderLabel,
-                        "Expires in ${formatOtpCountdown(item.expiresAtMs)}"
+                        "Expires in ${formatOtpCountdown(item.codeExpiresAtMs)}"
                     ).joinToString(" · "),
                     style = UniSyncCaption,
                     color = c.text.secondary
@@ -730,9 +730,9 @@ fun ClipDetailSheet(
                         }
                     }
                 }
-                if (item.isOtp && onBurnOtp != null && onDismissOtp != null) {
+                if (item.isOtp && onDismissOtp != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
+                        if (onBurnOtp != null) OutlinedButton(
                             onClick = onBurnOtp,
                             modifier = Modifier
                                 .weight(1f)

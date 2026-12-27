@@ -18,7 +18,10 @@ import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.theme.UniSyncPin
 import org.unisync.android.ui.theme.UniSyncTheme
 
-/** Another device asks to pair. Says what pairing does, and a stray tap outside answers nothing. */
+/**
+ * Another device asks to pair. Says what pairing does, and a stray tap outside answers nothing.
+ * After approving, the dialog stays until the other device answers, so it can still be declined.
+ */
 @Composable
 internal fun NearbyPairingDialog(
     prompt: NearbyPairingPrompt,
@@ -38,14 +41,20 @@ internal fun NearbyPairingDialog(
         title = { Text("Pair with ${prompt.deviceName}?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${platformLabel(prompt.platform)} · Check that both screens show this code.")
-                Text(
-                    prompt.code,
-                    Modifier.fillMaxWidth(),
-                    style = UniSyncPin,
-                    color = c.text.primary,
-                    textAlign = TextAlign.Center
-                )
+                Text("${platformLabel(prompt.platform)} · " + when {
+                    prompt.approved -> "You approved. Now confirm on ${prompt.deviceName}."
+                    prompt.code.isBlank() -> "It used your PIN or QR code and wants to join."
+                    else -> "Check that both screens show this code."
+                })
+                if (prompt.code.isNotBlank()) {
+                    Text(
+                        prompt.code,
+                        Modifier.fillMaxWidth(),
+                        style = UniSyncPin,
+                        color = c.text.primary,
+                        textAlign = TextAlign.Center
+                    )
+                }
                 Text("Your clipboard history will sync with this device. Only pair a device you own.")
                 TextButton(enabled = enabled, onClick = onUseTeams, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text("Share with someone else instead", color = c.accent.fg)
@@ -53,7 +62,7 @@ internal fun NearbyPairingDialog(
             }
         },
         confirmButton = {
-            TextButton(enabled = enabled, onClick = onPair) { Text("Pair", color = c.accent.fg) }
+            TextButton(enabled = enabled && !prompt.approved, onClick = onPair) { Text("Pair", color = c.accent.fg) }
         },
         dismissButton = {
             TextButton(enabled = enabled, onClick = onDecline) { Text("Don’t pair", color = c.text.primary) }

@@ -31,7 +31,7 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
         scope.launch {
             try {
                 val copy = action == ACTION_COPY_OTP
-                val burn = !copy || UniSyncPrefs.otpBurnAfterPaste(appContext)
+                val burnWanted = !copy || UniSyncPrefs.otpBurnAfterPaste(appContext)
                 // An immutable notification can outlive a Space, the clip or the engine.
                 val codes = runCatching { UniSyncBridge.listActiveOtps() }.getOrNull()
                 val item = codes?.firstOrNull { it.id == itemId }
@@ -43,6 +43,8 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
                 if (copy && !withContext(Dispatchers.Main) { copyCode(appContext, item) }) {
                     return@launch say(appContext, "This code has expired")
                 }
+                val burn = burnWanted && item.codeCanBeBurned
+                if (!copy && !burn) return@launch say(appContext, "This was copied text, so it stays in your history")
                 val success = runCatching {
                     UniSyncBridge.consumeOtp(itemId, burn = burn).optBoolean("ok")
                 }.getOrDefault(false)
@@ -68,7 +70,7 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
     companion object {
         internal fun copyCode(context: Context, item: PasteItem): Boolean {
             val code = item.otpInfo?.normalizedCode?.takeIf { it.isNotBlank() } ?: return false
-            if (item.expiresAtMs?.let { it <= System.currentTimeMillis() } == true) return false
+            if (item.codeExpiresAtMs?.let { it <= System.currentTimeMillis() } == true) return false
             return runCatching { context.writeTextClip("UniSync Code", code, sensitive = true) }.isSuccess
         }
 

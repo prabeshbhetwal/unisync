@@ -51,6 +51,13 @@ data class PasteItem(
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
     val isOtp: Boolean get() = otpInfo != null
+
+    /** When the code stops being offered. Only a received code is also deleted then. */
+    val codeExpiresAtMs: Long? get() = expiresAtMs ?: otpInfo?.badgeExpiresAtMs
+
+    /** Burning deletes a received code. Text the user copied is kept, so it can't be burned. */
+    val codeCanBeBurned: Boolean get() = isOtp && expiresAtMs != null
+
     fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
         expiresAtMs != null && expiresAtMs <= nowMs
 }
@@ -79,8 +86,11 @@ data class NearbyPairingPrompt(
     val requestId: String,
     val deviceName: String,
     val platform: String,
+    /** Six digits to compare on both screens. Empty when a PIN or QR code was used. */
     val code: String,
-    val incoming: Boolean
+    val incoming: Boolean,
+    /** This phone approved and the other device has not answered yet. */
+    val approved: Boolean = false
 )
 
 data class EngineStatus(
@@ -159,7 +169,8 @@ object UniSyncBridge {
         "controls.run_gc",
         "controls.clear_finished_transfers",
         "controls.clear_unpinned_local",
-        "controls.set_policy"
+        "controls.set_policy",
+        "controls.reset_pairing_lockout"
     )
     private val MUTATING_REMOTE_OPS = setOf("remote.setGrant", "remote.revokeGrant", "remote.requestChange")
     private val MUTATING_MAIL_OPS = setOf("mail.start", "mail.stop")
@@ -338,6 +349,9 @@ object UniSyncBridge {
     private external fun nativeStartPairing(qrMode: Boolean): String
     private external fun nativeCancelPinPairing()
     private external fun nativePairWithPin(addr: String, pin: String): String
+    private external fun nativePairingJoinDetails(uri: String): String
+    private external fun nativeJoinWithPin(target: String, pin: String, replaceCircle: Boolean, circle: String): String
+    private external fun nativeJoinWithQr(uri: String, replaceCircle: Boolean, circle: String): String
     private external fun nativePairWithPinAuto(target: String, pin: String): String
     private external fun nativePairWithQr(uri: String): String
     private external fun nativeRequestNearbyPairing(deviceId: String): String
@@ -482,7 +496,8 @@ object UniSyncBridge {
                     it.getString("device_name"),
                     it.getString("platform"),
                     it.getString("verification_code"),
-                    it.getBoolean("incoming")
+                    it.getBoolean("incoming"),
+                    it.optBoolean("approved")
                 )
             },
             relayConfigured = relayFromEngine
@@ -743,6 +758,28 @@ object UniSyncBridge {
     fun pairWithPin(addr: String, pin: String): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativePairWithPin(addr, pin))
+        bumpStateVersion()
+        return res
+    }
+
+    /** What joining would do, to show before the user decides. An empty [uri] stands for a PIN. */
+    fun pairingJoinDetails(uri: String): JSONObject {
+        ensureLoaded()
+        return JSONObject(nativePairingJoinDetails(uri))
+    }
+
+    /** [circle] is the value from [pairingJoinDetails] that the user saw; joining fails if it changed. */
+    fun joinWithPin(target: String, pin: String, replaceCircle: Boolean, circle: String): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeJoinWithPin(target, pin, replaceCircle, circle))
+        bumpStateVersion()
+        return res
+    }
+
+    /** See [joinWithPin]. */
+    fun joinWithQr(uri: String, replaceCircle: Boolean, circle: String): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeJoinWithQr(uri, replaceCircle, circle))
         bumpStateVersion()
         return res
     }

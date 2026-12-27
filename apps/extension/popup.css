@@ -1682,3 +1682,30 @@ footer #choose-file {
     transform: none;
   }
 }
+
+.popup-notice {
+  margin: 0;
+  padding: 6px 11px;
+  font-size: 11px;
+  color: var(--us-ink-2);
+  border-bottom: 1px solid var(--us-rim);
+}
+
+.popup-notice[hidden] {
+  display: none;
+}
+
+.desktop-only {
+  font-size: 11px;
+  color: var(--us-ink-2);
+}
+
+.connect-steps {
+  padding-left: 18px;
+  line-height: 1.7;
+}
+
+.connect-steps code {
+  overflow-wrap: anywhere;
+  user-select: all;
+}

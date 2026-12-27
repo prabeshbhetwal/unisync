@@ -38,6 +38,31 @@ import org.unisync.android.ui.state.parseColorClip
 class SmartViewsAndBridgeTest {
 
     @Test
+    fun aCopiedCodeKeepsItsTextWhenTheCodeLabelEnds() {
+        val item = UniSyncBridge.parsePasteItem(
+            JSONObject()
+                .put("id", "item-copied-code")
+                .put("origin_device_id", "dev-1")
+                .put("origin_device_name", "Desk")
+                .put("created_ms", 1_700_000_000_000L)
+                .put("updated_ms", 1_700_000_000_000L)
+                .put("primary_type", "PlainText")
+                .put("preview_text", "482910")
+                .put("expires_at_ms", JSONObject.NULL)
+                .put(
+                    "otp_info",
+                    JSONObject().put("code", "482910").put("normalized_code", "482910")
+                        .put("channel", "clipboard").put("badge_expires_at_ms", 1_700_000_300_000L)
+                )
+        )
+        assertTrue(item.isOtp)
+        assertEquals(1_700_000_300_000L, item.codeExpiresAtMs)
+        assertFalse(item.isExpired(1_700_000_400_000L))
+        assertFalse(item.codeCanBeBurned)
+        assertTrue(item.copy(expiresAtMs = 1_700_000_300_000L).codeCanBeBurned)
+    }
+
+    @Test
     fun bridgeParsesOtpInfoSmartLensExpiryAndDetectedEntities() {
         val raw = JSONObject().apply {
             put("id", "item-otp-1")

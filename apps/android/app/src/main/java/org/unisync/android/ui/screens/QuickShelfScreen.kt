@@ -1668,7 +1668,7 @@ internal class QuickShelfController(
                 onFeedback("Couldn't write to clipboard", true)
                 return null
             }
-            if (burnOtp && clip.isOtp) {
+            if (burnOtp && clip.pasteItem.codeCanBeBurned) {
                 val consumed = this.burnOtp(clip.id)
                 return copyResp.copy(burned = consumed?.ok == true && consumed.affectedCount > 0)
             }
@@ -2868,7 +2868,7 @@ internal fun QuickShelfContent(
             },
             onCopyValue = { actions.copyValue(it, sourceItem = item) },
             onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
-            onBurnOtp = if (item.isOtp) {
+            onBurnOtp = if (item.codeCanBeBurned) {
                 {
                     detailClipId = null
                     scope.launch { controller.burnOtp(detailClip.id) }

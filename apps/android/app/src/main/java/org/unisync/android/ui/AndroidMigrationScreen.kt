@@ -61,7 +61,6 @@ import org.unisync.android.ui.state.discardStagedBackup
 import org.unisync.android.ui.state.isVaultBackup
 import org.unisync.android.ui.state.mergeVaultBackup
 import org.unisync.android.ui.state.VaultRestored
-import org.unisync.android.ui.state.skippedNote
 import org.unisync.android.ui.state.stageBackup
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -124,8 +123,8 @@ internal class AndroidMigrationModel : ViewModel() {
                         val profile = UniSyncForegroundService.profileDirectory(context)
                         val response = UniSyncBridge.restoreMigration(it, profile.absolutePath, passphrase)
                         check(response.optBoolean("ok")) { response.optString("error", "Restore failed") }
-                        VaultRestored(null, skippedNote(response)).takeIf { it.skipped.isNotEmpty() }
                     }
+                    null
                 }.onSuccess { UniSyncPrefs.setSetupUnfinished(context, false) }
             }
             restoring = false

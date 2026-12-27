@@ -518,6 +518,8 @@ private fun MainScaffold(
                     runCatching { UniSyncBridge.respondToNearbyPairing(prompt.requestId, approve) }.getOrNull()
                 }
                 if (result?.optBoolean("ok") == true) {
+                    // The dialog stays until the other device answers, so it can still be cancelled.
+                    if (approve) responding = false
                     if (approve) actions.confirmFeedback() else actions.rejectFeedback()
                 } else {
                     responding = false

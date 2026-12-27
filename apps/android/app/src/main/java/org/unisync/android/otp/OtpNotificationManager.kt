@@ -152,7 +152,7 @@ object OtpNotificationManager {
         if (!item.canNotify(nowMs) || !UniSyncPrefs.otpSyncEnabled(appContext)) return false
         ensureChannel(appContext)
 
-        val remainingMs = item.expiresAtMs?.let { it - nowMs } ?: 300_000L
+        val remainingMs = item.codeExpiresAtMs?.let { it - nowMs } ?: 300_000L
         val notifId = notificationIdFor(item.id)
         val masked = UniSyncPrefs.otpMaskByDefault(appContext)
         val displayCode = if (masked) {
@@ -229,7 +229,7 @@ object OtpNotificationManager {
             .setTimeoutAfter(remainingMs)
             .setContentIntent(openPi)
             .addAction(unlockedAction("Copy Code", copyPi))
-            .addAction(unlockedAction("Burn", burnPi))
+            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Burn", burnPi)) }
             .build()
 
         runCatching {

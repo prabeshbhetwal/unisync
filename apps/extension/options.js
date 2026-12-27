@@ -145,7 +145,11 @@ async function check(force = false) {
     const active = Boolean(reply?.desktopActive);
     result.textContent = active
       ? "Desktop active · Capture hands off to UniSync Desktop with browser Space context."
-      : "Local only · Capture uses the encrypted browser vault.";
+      : reply?.hostProblem === "unregistered"
+        ? "Not connected. Install the unisync command-line tool from the UniSync release, then press Register Host in UniSync Desktop (steps below)."
+        : reply?.hostProblem === "not-started"
+          ? "The browser helper didn't start. Install the unisync command-line tool from the UniSync release on your PATH, then press Register Host again."
+          : "Local only · Capture uses the encrypted browser vault.";
     if (statusChip) {
       statusChip.textContent = active ? "Desktop active" : "Local only";
       statusChip.classList.toggle("linked", active);
@@ -176,6 +180,24 @@ async function refreshStorageCount() {
 }
 
 await initAppearance();
+
+// Chromium browsers need this ID registered by the desktop app. Firefox uses
+// the fixed ID from the manifest, which the desktop already knows.
+const extensionId = extension.runtime.id || "";
+const idNode = document.getElementById("extension-id");
+if (idNode) idNode.textContent = extensionId;
+const copyId = document.getElementById("copy-extension-id");
+if (copyId) {
+  copyId.onclick = async () => {
+    const status = document.getElementById("connect-status");
+    try {
+      await navigator.clipboard.writeText(extensionId);
+      status.textContent = "Extension ID copied.";
+    } catch {
+      status.textContent = "Couldn't copy. Select the ID and copy it by hand.";
+    }
+  };
+}
 
 document.getElementById("space-profile-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
@@ -230,6 +252,10 @@ document.getElementById("mute-domain-form")?.addEventListener("submit", async (e
   const input = document.getElementById("mute-domain-input");
   const domain = String(input?.value || "").trim();
   if (!domain) return;
+  if (!/^(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+[\p{L}\p{N}-]{2,}(?:[/?#:]|$)/u.test(domain) && domain !== "localhost") {
+    setOtpStatus("Enter a website address such as example.com.");
+    return;
+  }
   try {
     const res = await sendRuntimeMessage({ type: "mute_otp_domain", domain });
     if (res?.ok === false) {
