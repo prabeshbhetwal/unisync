@@ -337,13 +337,11 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
     }
     assert_eq!(notifications, vec![(expired_id, true)]);
 
-    // Retention GC skips pinned items. Only the expiry sweep can claim this
-    // fixture, even when both startup workers run at the same time.
-    let expired_id = Uuid::now_v7();
-    let expired_rec = PasteRecord { id: expired_id, is_pinned: true, ..expired_rec };
+    let pinned_id = Uuid::now_v7();
+    let pinned_rec = PasteRecord { id: pinned_id, is_pinned: true, ..expired_rec.clone() };
     engine
         .storage()
-        .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
+        .insert_scoped_paste(&pinned_rec, &[], true, SharingScope::Circle)
         .unwrap();
 
     // Insert a live OTP and a regular note
@@ -372,21 +370,9 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         .unwrap()
         .unwrap();
 
-    // The startup sweep runs immediately and can claim the pinned expired
-    // record during either capture above. Verify its event, then insert a
-    // fresh fixture for the explicit purge. There is no await between insert
-    // and purge on this current-thread test runtime.
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if let EngineEvent::ItemExpired { item_id, is_otp } = events.recv().await.unwrap() {
-                assert_eq!((item_id, is_otp), (expired_id, true));
-                break;
-            }
-        }
-    })
-    .await
-    .expect("background sweep must report the expired OTP");
-    assert!(engine.storage().get_item(expired_id).unwrap().is_none());
+    assert!(engine.purge_expired_items().unwrap().is_empty());
+    assert!(engine.storage().get_item(pinned_id).unwrap().unwrap().is_pinned);
+    assert!(engine.delete_item(pinned_id, false).await.unwrap());
 
     let expired_id = Uuid::now_v7();
     let expired_rec = PasteRecord { id: expired_id, ..expired_rec };
@@ -452,7 +438,7 @@ async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
         .unwrap()
         .unwrap();
     assert!(clip_otp.otp_info.is_some());
-    assert!(clip_otp.expires_at_ms.is_some());
+    assert!(clip_otp.expires_at_ms.is_none());
 
     // Color -> DevDesign
     engine

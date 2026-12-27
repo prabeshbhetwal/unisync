@@ -28,7 +28,8 @@ use crate::network::{
     QUIC_ERR_UNTRUSTED_PERSONAL_PEER, UNISYNC_PAIR_ALPN,
 };
 use crate::otp::{
-    extract_otp, is_clean_single_token_otp, validate_otp_regex, OtpCaptureInput, OtpConfig,
+    extract_otp, has_explicit_code_context, is_clean_single_token_otp, validate_otp_regex,
+    OtpCaptureInput, OtpConfig,
 };
 use crate::otp_imap::{spawn_imap_watcher, ImapError, ImapOtpConfig, ImapOtpWatcherHandle, ImapWatcherStatus};
 use crate::pairing::{
@@ -1861,10 +1862,11 @@ impl UniSyncEngine {
                     received_at_ms: now_unix_ms(),
                 };
                 match extract_otp(&probe_input, &otp_cfg) {
-                    Some(extracted)
-                        if extracted.otp_info.confidence >= 80 || single_tok =>
-                    {
-                        (Some(extracted.otp_info), Some(extracted.expires_at_ms))
+                    Some(extracted) => {
+                        let confident = extracted.otp_info.confidence >= 85
+                            && has_explicit_code_context(&plain_text, &extracted.code);
+                        ((confident || single_tok).then_some(extracted.otp_info),
+                         confident.then_some(extracted.expires_at_ms))
                     }
                     _ => (None, None),
                 }
@@ -2954,6 +2956,12 @@ impl UniSyncEngine {
             return Ok(None);
         }
 
+        let expires_at_ms = (extracted.otp_info.confidence >= 85
+            && (has_explicit_code_context(&input.raw_text, &extracted.code)
+                || input.title.as_ref().is_some_and(|title| {
+                    has_explicit_code_context(&format!("{title}\n{}", input.raw_text), &extracted.code)
+                })))
+        .then_some(extracted.expires_at_ms);
         let code_bytes = extracted.code.as_bytes().to_vec();
         let size = code_bytes.len() as u64;
         let content_hash = *blake3::hash(extracted.normalized_code.as_bytes()).as_bytes();
@@ -2988,7 +2996,7 @@ impl UniSyncEngine {
             ocr_text: None,
             url_title: None,
             total_size_bytes: size,
-            expires_at_ms: Some(extracted.expires_at_ms),
+            expires_at_ms,
             relay_seen: vec![self.device_id()],
             otp_info: Some(extracted.otp_info),
         };
