@@ -27,8 +27,8 @@ A reliability, privacy and safety release for every app. The look stays the same
 - Someone removed from a Team needs the host's approval to join again.
 - Phone control permissions expire after 90 days and can be granted again.
 - The app refuses a new unencrypted `http://` relay address outside your own network or VPN. A saved address keeps working.
-- The standalone relay needs a token to serve other computers, unless you start it with `--allow-open`. The Cloudflare relay needs `RELAY_TOKEN` or `ALLOW_OPEN_RELAY` before you deploy it again.
-- Tools connected through MCP no longer see verification codes, expired clips or removed clips.
+- The standalone relay needs a token to serve other computers, unless you start it with `--allow-open`. For the Docker image, set `UNISYNC_RELAY_TOKEN`. The Cloudflare relay needs `RELAY_TOKEN` or `ALLOW_OPEN_RELAY` before you deploy it again.
+- Tools connected through MCP no longer see verification codes, expired clips or removed clips. A clip that is only a six-digit number counts as a code.
 - On the command line, `pull` and `backup export` need `--force` to replace a file. The `saved_file_dir` field is empty for newly received Team files.
 
 ### Fixed
@@ -50,7 +50,7 @@ A reliability, privacy and safety release for every app. The look stays the same
 - On iOS, reconnect and refresh Team Inbox when you reopen UniSync.
 
 ### Before you update
-- Update all your devices to pair nearby. Nearby pairing works only between devices on this version. Devices that are already paired keep syncing with 0.12.x.
+- Update all your devices to pair nearby. Nearby pairing works only between devices on this version. Devices that are already paired keep syncing with 0.12.x, and you can still pair with a 0.12.x device by PIN or QR code.
 - Older Team offers that still need to send their contents may ask you to review them again.
 
 ## [0.12.4] - 2026-12-27
