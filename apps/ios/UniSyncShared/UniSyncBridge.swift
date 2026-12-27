@@ -1,8 +1,9 @@
 import Darwin
 import Foundation
+import Security
 
 // The native C ABI is available when the XCFramework is linked into the target (`UNISYNC_FFI_LINKED`).
-#if UNISYNC_FFI_LINKED && canImport(UniSyncFFI)
+#if UNISYNC_FFI_LINKED
 import UniSyncFFI
 #endif
 
@@ -75,7 +76,7 @@ private let receiveNativeEvent: NativeEventCallback = { kind, itemID in
 }
 #endif
 
-#if UNISYNC_FFI_LINKED && canImport(UniSyncFFI)
+#if UNISYNC_FFI_LINKED
 private let c_register_keychain_vault = unisync_ffi_register_keychain_vault
 private let c_start_with_options = unisync_ffi_start_ios_with_options
 private let c_stop = unisync_ffi_stop_engine
@@ -129,60 +130,6 @@ private let c_get_otp_config = unisync_ffi_get_otp_config
 private let c_set_otp_config = unisync_ffi_set_otp_config
 private let c_smart_lens_counts = unisync_ffi_smart_lens_counts
 private let c_free = unisync_ffi_free_string
-#elseif UNISYNC_FFI_LINKED
-@_silgen_name("unisync_ffi_register_keychain_vault") private func c_register_keychain_vault(_ loadCb: KeychainLoadCallback?, _ saveCb: KeychainSaveCallback?, _ freeCb: KeychainFreeCallback?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_start_ios_with_options") private func c_start_with_options(_ dir: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ port: UInt16, _ callback: NativeEventCallback?, _ lowMemory: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_stop_engine") private func c_stop() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_get_status") private func c_status() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_refresh_connectivity") private func c_refresh_connectivity() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_search_items") private func c_search(_ query: UnsafePointer<CChar>?, _ pinned: Bool, _ limit: UInt32) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_workspace") private func c_workspace(_ operation: UnsafePointer<CChar>, _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_capture_ios_text") private func c_capture_text(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_capture_ios_image") private func c_capture_image(_ bytes: UnsafePointer<UInt8>?, _ length: Int, _ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_capture_ios_files") private func c_capture_files(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_cleanup_ios_clipboard_imports") private func c_cleanup_imports() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_item_text") private func c_item_text(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_materialize_item") private func c_materialize(_ id: UnsafePointer<CChar>, _ path: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_set_pinned") private func c_pin(_ id: UnsafePointer<CChar>, _ pinned: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_delete_item") private func c_delete_item(_ id: UnsafePointer<CChar>, _ localOnly: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_restore_item") private func c_restore_item(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_promote_item") private func c_promote_item(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_edit_text") private func c_edit_text(_ id: UnsafePointer<CChar>, _ newText: UnsafePointer<CChar>, _ newHtml: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_set_tags") private func c_set_tags(_ id: UnsafePointer<CChar>, _ tagsJson: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_set_ocr_text") private func c_set_ocr_text(_ id: UnsafePointer<CChar>, _ ocrText: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_set_device_name") private func c_set_device_name(_ deviceName: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_start_pairing") private func c_start_pairing(_ qrMode: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_offer_ios_pin") private func c_offer_pin() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_cancel_ios_pin") private func c_cancel_pin()
-@_silgen_name("unisync_ffi_join_ios_pin") private func c_join_pin(_ address: UnsafePointer<CChar>, _ pin: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_pair_with_qr") private func c_pair(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_pairing_join_details") private func c_join_details(_ uri: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_join_with_pin") private func c_join_with_pin(_ address: UnsafePointer<CChar>, _ pin: UnsafePointer<CChar>, _ replaceCircle: Bool, _ circle: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_join_with_qr") private func c_join_with_qr(_ uri: UnsafePointer<CChar>, _ replaceCircle: Bool, _ circle: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_request_nearby_pairing") private func c_request_nearby(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_respond_to_nearby_pairing") private func c_respond_nearby(_ id: UnsafePointer<CChar>, _ approve: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_revoke_device") private func c_revoke_device(_ deviceId: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_configure_relay") private func c_configure_relay(_ url: UnsafePointer<CChar>?, _ token: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_send_files") private func c_send_files(_ peerId: UnsafePointer<CChar>, _ pathsJson: UnsafePointer<CChar>, _ note: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_list_transfers") private func c_list_transfers() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_accept_transfer") private func c_accept_transfer(_ transferId: UnsafePointer<CChar>, _ saveDir: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_decline_transfer") private func c_decline_transfer(_ transferId: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_cancel_transfer") private func c_cancel_transfer(_ transferId: UnsafePointer<CChar>, _ reason: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_configure_transfers") private func c_configure_transfers(_ autoAccept: Bool, _ downloadDir: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_check_for_updates") private func c_check_for_updates(_ feedUrl: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ios_get_clipboard_download_policy") private func c_get_clipboard_download_policy() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ios_set_clipboard_download_policy") private func c_set_clipboard_download_policy(_ mode: UnsafePointer<CChar>, _ limitBytes: UInt64, _ applyToCircle: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ios_keep_clipboard_item_offline") private func c_keep_clipboard_item_offline(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ios_rebase_clipboard_paths") private func c_rebase_clipboard_paths(_ oldDir: UnsafePointer<CChar>, _ sharedDir: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ios_clipboard_delivery_status") private func c_clipboard_delivery_status(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_capture_otp") private func c_capture_otp(_ inputJson: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_consume_otp") private func c_consume_otp(_ itemId: UnsafePointer<CChar>, _ burn: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_dismiss_otp") private func c_dismiss_otp(_ itemId: UnsafePointer<CChar>, _ suppressSender: Bool) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_list_active_otps") private func c_list_active_otps() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_get_otp_config") private func c_get_otp_config() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_set_otp_config") private func c_set_otp_config(_ configJson: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_smart_lens_counts") private func c_smart_lens_counts() -> UnsafeMutablePointer<CChar>?
-@_silgen_name("unisync_ffi_free_string") private func c_free(_ ptr: UnsafeMutablePointer<CChar>?)
 #endif
 
 // Shutdown closes admission before waiting, so callers cannot keep the native
@@ -233,6 +180,45 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     #if UNISYNC_FFI_LINKED
     private let calls = NativeCallGate()
+    private let vaultLock = NSLock()
+    private var vaultFailure: String?
+
+    private func setVaultFailure(_ reason: String?) {
+        vaultLock.lock()
+        defer { vaultLock.unlock() }
+        vaultFailure = reason
+    }
+
+    /// The error reply `start` returns instead of running on a plaintext key file.
+    private var vaultFailureReply: String? {
+        vaultLock.lock()
+        defer { vaultLock.unlock() }
+        guard let reason = vaultFailure else { return nil }
+        return Self.failureReply(
+            "Secure key storage is unavailable, so UniSync did not start. Unlock the device and try again. \(reason)"
+        )
+    }
+
+    private static func failureReply(_ message: String) -> String {
+        let reply: [String: Any] = ["ok": false, "error": message]
+        let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// An existing history whose only key is in a Keychain this build has no entitlement for,
+    /// or cannot see. Nothing is erased and no new key is made.
+    private func savedKeyIsOutOfReach(dataDir: String) -> Bool {
+        let directory = URL(fileURLWithPath: dataDir, isDirectory: true)
+        let files = FileManager.default
+        guard files.fileExists(atPath: directory.appendingPathComponent("unisync.db").path),
+              !files.fileExists(atPath: directory.appendingPathComponent("identity.vault").path)
+        else { return false }
+        do {
+            return try sharedKeychainVaultInstance.load() == nil
+        } catch {
+            return (error as? SharedKeychainError) == .unexpectedStatus(errSecMissingEntitlement)
+        }
+    }
 
     private func take(_ call: @autoclosure () -> UnsafeMutablePointer<CChar>?) -> String {
         guard !Task.isCancelled, calls.begin() else { return unavailable }
@@ -258,12 +244,16 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     @discardableResult
     public func registerSharedKeychainVault() -> Bool {
         #if UNISYNC_FFI_LINKED
-        // Probe Keychain access first so unsigned test environments without Keychain entitlements
-        // fall back cleanly to the hardened 0600 excluded-from-backup file vault.
+        // A build without Keychain entitlements (unsigned test hosts, some re-signed installs) never
+        // has secure storage and keeps the 0600 excluded-from-backup file vault. Any other failure,
+        // such as a locked device, stops `start` instead of falling back.
         do {
             _ = try sharedKeychainVaultInstance.load()
         } catch {
             _ = takeRaw(c_register_keychain_vault(nil, nil, nil))
+            let neverAvailable =
+                (error as? SharedKeychainError) == .unexpectedStatus(errSecMissingEntitlement)
+            setVaultFailure(neverAvailable ? nil : error.localizedDescription)
             return false
         }
         let resp = takeRaw(
@@ -273,7 +263,9 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
                 keychainFreeTrampoline
             )
         )
-        return resp.contains(#""ok":true"#)
+        let registered = resp.contains(#""ok":true"#)
+        setVaultFailure(registered ? nil : "The Keychain vault could not be registered.")
+        return registered
         #else
         return false
         #endif
@@ -281,6 +273,12 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func start(dataDir: String, deviceName: String, lowMemory: Bool = false) -> String {
         #if UNISYNC_FFI_LINKED
+        if let failure = vaultFailureReply { return failure }
+        if savedKeyIsOutOfReach(dataDir: dataDir) {
+            return Self.failureReply(
+                "This build of UniSync cannot read the saved key for this clipboard history, so it did not start. Nothing was changed. Install a build signed with the same Keychain access."
+            )
+        }
         let response = dataDir.withCString { dir in
             deviceName.withCString {
                 takeRaw(c_start_with_options(dir, $0, 0, receiveNativeEvent, lowMemory))

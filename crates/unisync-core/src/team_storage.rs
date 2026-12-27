@@ -2549,6 +2549,16 @@ impl Storage {
         team_circle_id: TeamCircleId,
         limit: u32,
     ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        self.list_recent_team_dispatches_in(team_circle_id, None, limit)
+    }
+
+    /// Newest dispatches of a circle, filtered by direction before the limit applies.
+    pub fn list_recent_team_dispatches_in(
+        &self,
+        team_circle_id: TeamCircleId,
+        direction: Option<TeamDispatchDirection>,
+        limit: u32,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
         let cap = if limit == 0 { 50 } else { limit.min(500) } as i64;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -2558,9 +2568,48 @@ impl Storage {
                         status, note, total_items, accepted_items, total_bytes, transferred_bytes,
                         aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
                  FROM team_dispatches
-                 WHERE team_circle_id = ?1
+                 WHERE team_circle_id = ?1 AND (?3 IS NULL OR direction = ?3)
                  ORDER BY created_at_ms DESC
                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    team_circle_id.to_hex(),
+                    cap,
+                    direction.map(TeamDispatchDirection::as_str)
+                ],
+                row_to_team_dispatch,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Every device row of the newest `batches` outgoing batches, so no batch is cut in half.
+    pub fn list_recent_outgoing_dispatch_batches(
+        &self,
+        team_circle_id: TeamCircleId,
+        batches: u32,
+    ) -> Result<Vec<TeamDispatchRow>, StorageError> {
+        let cap = batches.clamp(1, 500) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT dispatch_id, batch_id, team_circle_id, direction,
+                        sender_user_id, sender_user_name, sender_device_id, sender_device_name,
+                        recipient_user_id, recipient_user_name, recipient_device_id, recipient_device_name,
+                        status, note, total_items, accepted_items, total_bytes, transferred_bytes,
+                        aggregate_blake3, error_reason, expires_at_ms, created_at_ms, updated_at_ms
+                 FROM team_dispatches
+                 WHERE team_circle_id = ?1 AND direction = 'outgoing' AND batch_id IN (
+                     SELECT batch_id FROM team_dispatches
+                     WHERE team_circle_id = ?1 AND direction = 'outgoing' AND batch_id IS NOT NULL
+                     GROUP BY batch_id
+                     ORDER BY MAX(created_at_ms) DESC
+                     LIMIT ?2)
+                 ORDER BY created_at_ms DESC",
             )?;
             let rows = stmt.query_map(
                 params![team_circle_id.to_hex(), cap],
@@ -3582,6 +3631,87 @@ mod tests {
         assert_eq!(purge.expired_circles, 1);
         assert!(storage.load_team_circle_snapshot(team_id).unwrap().is_none());
         assert!(storage.get_item(p1).unwrap().is_some());
+    }
+
+    #[test]
+    fn recent_dispatch_lists_filter_before_the_limit_and_keep_batches_whole() {
+        let storage = Storage::open_in_memory(&[0x6C; 32]).unwrap();
+        let team_id = TeamCircleId([0x31; 16]);
+        let host_user = UserId([0x11; 16]);
+        let peer_user = UserId([0x12; 16]);
+        let host_dev = DeviceId([0xD1; 16]);
+        let peer_dev = DeviceId([0xD2; 16]);
+        let snap = make_test_snapshot(team_id, host_user, host_dev, peer_user, peer_dev, None);
+        storage
+            .save_team_circle_snapshot(&snap, TeamRole::Host)
+            .unwrap();
+
+        let insert = |direction, batch_id, created_at_ms| {
+            storage
+                .insert_team_dispatch(&TeamDispatchRow {
+                    dispatch_id: DispatchId(Uuid::now_v7()),
+                    batch_id,
+                    team_circle_id: team_id,
+                    direction,
+                    sender_user_id: host_user,
+                    sender_user_name: "Host".into(),
+                    sender_device_id: host_dev,
+                    sender_device_name: "Host Mac".into(),
+                    recipient_user_id: peer_user,
+                    recipient_user_name: "Peer".into(),
+                    recipient_device_id: peer_dev,
+                    recipient_device_name: "Peer Mac".into(),
+                    status: TeamDispatchStatus::QueuedOffline,
+                    note: None,
+                    total_items: 1,
+                    accepted_items: 0,
+                    total_bytes: 1,
+                    transferred_bytes: 0,
+                    aggregate_blake3: None,
+                    error_reason: None,
+                    expires_at_ms: None,
+                    created_at_ms,
+                    updated_at_ms: created_at_ms,
+                })
+                .unwrap();
+        };
+        let batch = |created_at_ms| {
+            let batch_id = BatchId(Uuid::now_v7());
+            storage
+                .create_dispatch_batch(&TeamDispatchBatchRow {
+                    batch_id,
+                    team_circle_id: team_id,
+                    total_unique_items: 1,
+                    total_recipients: 1,
+                    total_target_devices: 3,
+                    created_at_ms,
+                })
+                .unwrap();
+            Some(batch_id)
+        };
+        let older = batch(1_000);
+        let newer = batch(2_000);
+        for _ in 0..3 {
+            insert(TeamDispatchDirection::Outgoing, older, 1_000);
+            insert(TeamDispatchDirection::Outgoing, newer, 2_000);
+        }
+        for _ in 0..4 {
+            insert(TeamDispatchDirection::Incoming, None, 3_000);
+        }
+
+        let outgoing = storage
+            .list_recent_team_dispatches_in(team_id, Some(TeamDispatchDirection::Outgoing), 4)
+            .unwrap();
+        assert_eq!(outgoing.len(), 4);
+        assert!(outgoing
+            .iter()
+            .all(|r| r.direction == TeamDispatchDirection::Outgoing));
+
+        let batch = storage
+            .list_recent_outgoing_dispatch_batches(team_id, 1)
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert!(batch.iter().all(|r| r.batch_id == newer));
     }
 
     #[test]
