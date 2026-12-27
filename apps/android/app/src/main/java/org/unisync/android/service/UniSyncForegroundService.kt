@@ -424,7 +424,7 @@ class UniSyncForegroundService : Service() {
                     },
                     apply = { _, revision, allowEmpty ->
                         runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty) }
-                            .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this, hydratedItem) }
+                            .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this@UniSyncForegroundService, hydratedItem) }
                             .getOrThrow()
                     }
                 )
