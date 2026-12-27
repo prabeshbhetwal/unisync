@@ -265,22 +265,22 @@ async fn send_team_governance_over_quic(
             .await
             .expect("recipient stalled processing TeamEpochUpdate");
         // A signed LeaveUser closes the departing member's connection during application.
-        // Require the specific close code and the exact committed epoch in this case.
+        // Require the specific close code and the exact committed epoch in this case. The
+        // host may already have added the key change that follows a departure.
         if matches!(epoch.body.action, TeamAction::LeaveUser { .. }) && finished.is_err() {
             assert!(matches!(
                 conn.close_reason(),
                 Some(quinn::ConnectionError::ApplicationClosed(ref close))
                     if close.error_code.into_inner() == u64::from(QUIC_ERR_UNTRUSTED_TEAM_PEER)
             ));
-            assert_eq!(
-                peer.engine
-                    .storage()
-                    .load_team_circle_snapshot(tid)
-                    .unwrap()
-                    .unwrap()
-                    .latest_epoch,
-                *epoch
-            );
+            assert!(peer
+                .engine
+                .storage()
+                .load_team_circle_snapshot(tid)
+                .unwrap()
+                .unwrap()
+                .epoch_chain
+                .contains(epoch));
         } else {
             assert!(finished.expect("TeamEpochUpdate stream failed").is_empty());
         }
@@ -332,12 +332,36 @@ async fn commit_and_broadcast_governance(
             .load_team_circle_snapshot(tid)
             .unwrap()
             .unwrap();
-        assert_eq!(saved.latest_epoch, epoch, "signed epoch was not committed");
+        assert!(saved.epoch_chain.contains(&epoch), "signed epoch was not committed");
         if let Some(grant) = &grant {
             assert_eq!(saved.key_epoch_hash, grant.rotation_epoch_hash);
         }
     }
     (epoch, grant)
+}
+
+/// After a departure the host replaces the key. Waits for that at `epoch` and passes both
+/// changes on to `peers`, which may have no live link to the host.
+async fn share_departure(host: &LiveNode, tid: TeamCircleId, epoch: u64, peers: &[&LiveNode]) {
+    let up_to_date = |node: &LiveNode| {
+        node.engine
+            .team_circles_registry()
+            .read()
+            .unwrap()
+            .get(&tid)
+            .is_some_and(|m| m.current_epoch() == epoch && m.is_key_current())
+    };
+    eventually("the host replaces the key after a departure", || async { up_to_date(host) }).await;
+    let mgr = host.engine.team_circles_registry().read().unwrap().get(&tid).unwrap().clone();
+    let chain = &mgr.snapshot().epoch_chain;
+    let [left, rekeyed] = &chain[chain.len() - 2..] else {
+        panic!("incomplete history");
+    };
+    assert!(matches!(rekeyed.body.action, TeamAction::RotateKey { .. }));
+    let grant = mgr.current_key_grant().unwrap().unwrap();
+    send_team_governance_over_quic(host, tid, left, None, peers).await;
+    send_team_governance_over_quic(host, tid, rekeyed, Some(&grant), peers).await;
+    eventually("the others have the new key", || async { peers.iter().all(|n| up_to_date(n)) }).await;
 }
 
 /// Ensures `host` holds an active `/unisync/team/1` engine link to every `peer` in `peers`
@@ -365,7 +389,7 @@ async fn ensure_live_team_links(host: &LiveNode, tid: TeamCircleId, peers: &[&Li
     let ping = host
         .engine
         .capture_manual_text(
-            format!("link-warm-{}", Uuid::now_v7()),
+            "warming up the link".into(),
             None,
             None,
             &probe(),
@@ -1833,7 +1857,7 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
     })
     .await;
 
-    // Ensure Dave2 has a live link to Alice before LeaveDevice so Alice receives epoch 11 live.
+    // Ensure Dave2 has a live link to Alice before LeaveDevice so Alice receives it live.
     ensure_live_team_links(&dave2, tid, &[&alice]).await;
 
     // ── 6. LeaveDevice (Dave's 2nd device voluntarily leaves via engine API) ──
@@ -1852,42 +1876,21 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
             .unwrap()
             .get(&tid)
             .is_some_and(|m| {
-                m.current_epoch() == 11
+                m.current_epoch() == 12
                     && !m.is_active_device(&dave2.engine.device_id())
                     && m.is_active_device(&dave1.engine.device_id())
             })
     })
     .await;
-    // Propagate epoch 11 to Bob & Dave1 if they only held direct links to Alice.
-    let ep11 = alice
-        .engine
-        .team_circles_registry()
-        .read()
-        .unwrap()
-        .get(&tid)
-        .unwrap()
-        .snapshot()
-        .latest_epoch
-        .clone();
-    send_team_governance_over_quic(&alice, tid, &ep11, None, &[&bob, &dave1]).await;
-    eventually("Bob and Dave1 reach epoch 11", || async {
-        [&bob, &dave1].iter().all(|n| {
-            n.engine
-                .team_circles_registry()
-                .read()
-                .unwrap()
-                .get(&tid)
-                .is_some_and(|m| m.current_epoch() == 11)
-        })
-    })
-    .await;
+    share_departure(&alice, tid, 12, &[&bob, &dave1]).await;
 
     // ── 7. LeaveUser (Dave signs LeaveUser with UserIdentityKeys + device key) ─
     let dave_user_keys = dave1.user_keys();
     let (leave_user_ep, _) = commit_and_broadcast_governance(
         &dave1,
         tid,
-        &[&alice, &bob],
+        // Alice replaces the key, so she is the last to hear from Dave.
+        &[&bob, &alice],
         |mgr, dev_id| {
             let ep = mgr
                 .leave_user(dev_id, &dave_user_keys, now_unix_ms())
@@ -1896,15 +1899,16 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
         },
     )
     .await;
-    assert_eq!(leave_user_ep.body.epoch, 12);
-    eventually("Alice and Bob accept Dave LeaveUser at epoch 12", || async {
+    assert_eq!(leave_user_ep.body.epoch, 13);
+    share_departure(&alice, tid, 14, &[&bob]).await;
+    eventually("Alice and Bob accept Dave LeaveUser", || async {
         [&alice, &bob].iter().all(|n| {
             n.engine
                 .team_circles_registry()
                 .read()
                 .unwrap()
                 .get(&tid)
-                .is_some_and(|m| m.current_epoch() == 12 && !m.is_active_user(&dave_uid))
+                .is_some_and(|m| m.current_epoch() == 14 && !m.is_active_user(&dave_uid))
         })
     })
     .await;
@@ -1929,7 +1933,7 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
     let rotated_key = grant.expect("RotateKey emits TeamKeyGrant").team_secret_epoch_key;
     assert_ne!(rotated_key, key_after_rev_user);
 
-    eventually("Alice adopts RotateKey epoch 13 + rotated key + new ptag", || async {
+    eventually("Alice adopts RotateKey epoch 15 + rotated key + new ptag", || async {
         alice
             .engine
             .team_circles_registry()
@@ -1937,7 +1941,7 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
             .unwrap()
             .get(&tid)
             .is_some_and(|m| {
-                m.current_epoch() == 13
+                m.current_epoch() == 15
                     && m.is_key_current()
                     && m.team_secret_epoch_key() == &rotated_key
                     && m.presence_tag_for(alice.engine.device_id()) != ptag_before_rekey
@@ -1981,7 +1985,7 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
     })
     .await;
 
-    eventually("Alice and Bob converge on Bob=Host, Alice=CoHost at epoch 14", || async {
+    eventually("Alice and Bob converge on Bob=Host, Alice=CoHost at epoch 16", || async {
         [&alice, &bob].iter().all(|n| {
             n.engine
                 .team_circles_registry()
@@ -1989,7 +1993,7 @@ async fn team_role_and_governance_full_matrix_and_unauthorized_rejections() {
                 .unwrap()
                 .get(&tid)
                 .is_some_and(|m| {
-                    m.current_epoch() == 14
+                    m.current_epoch() == 16
                         && m.role_of_user(&bob_uid) == Some(TeamRole::Host)
                         && m.role_of_user(&alice_uid) == Some(TeamRole::CoHost)
                 })
