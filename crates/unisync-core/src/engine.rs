@@ -567,6 +567,8 @@ pub(super) struct IncomingFileStream {
 }
 
 type LinkGeneration = (bool, usize);
+/// Our Circle head and a peer's, when they differ.
+type ForkHeads = ([u8; 32], [u8; 32]);
 
 const LOCAL_DEVICE_NAME_KEY: &str = "local_device_name";
 const LAST_CONFIG_DEVICE_NAME_KEY: &str = "last_config_device_name";
@@ -596,7 +598,7 @@ pub struct UniSyncEngine {
     pre_approved_sessions: Mutex<HashMap<[u8; 16], Instant>>,
     /// Last losing branch answered per peer (our head, their head), so two devices that keep
     /// different branches do not answer each other forever.
-    fork_replies: Mutex<HashMap<DeviceId, ([u8; 32], [u8; 32])>>,
+    fork_replies: Mutex<HashMap<DeviceId, ForkHeads>>,
     nearby_pairing: NearbyPairing,
     reconcile_inflight: Mutex<HashSet<DeviceId>>,
     peer_links: Arc<AsyncRwLock<HashMap<DeviceId, ActivePeerLink>>>,
