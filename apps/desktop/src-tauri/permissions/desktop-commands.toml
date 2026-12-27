@@ -119,6 +119,7 @@ commands.allow = [
     "set_device_space_role",
     "set_device_tab_pref",
     "set_excluded_apps",
+    "set_wayland_capture_unknown_source",
     "set_hotkey",
     "set_hotkey_prefs",
     "set_incoming_sync_toasts",
