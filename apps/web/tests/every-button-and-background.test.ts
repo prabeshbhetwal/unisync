@@ -1140,7 +1140,7 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     const pRecv1 = rt.transfer();
     releaseUpload();
     await Promise.all([pUp1, pRecv1]);
-    expect(ws.notices).toEqual(["Sent · Encrypted", "3 new clips received"]);
+    expect(ws.notices).toEqual(["Uploaded to the relay", "3 new clips received"]);
 
     // Trigger manual receive while upload is in-flight when receive hits HTTP 401 -> real 401 toast surfaced!
     mode = "http-401";
@@ -1150,7 +1150,7 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
     releaseUpload();
     await Promise.all([pUp2, pRecv2]);
     expect(ws.notices).toEqual([
-      "Sent · Encrypted",
+      "Uploaded to the relay",
       "Error: Mailbox returned HTTP 401",
     ]);
 

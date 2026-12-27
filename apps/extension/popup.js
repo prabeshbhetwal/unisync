@@ -89,6 +89,14 @@ const desktopOtpActions = new Map();
 let desktopListRequest = 0;
 let desktopOtpRequest = 0;
 let toastTimer, searchTimer;
+let armedBurn = "";
+
+function notice(id, text) {
+  const node = $(id);
+  if (!node) return;
+  node.textContent = text;
+  node.hidden = !text;
+}
 
 const el = (tag, css, text) => {
   const n = document.createElement(tag);
@@ -380,6 +388,17 @@ async function refreshDesktopOtps(force = false) {
   }
 }
 
+function showHostProblem(probeRes) {
+  notice(
+    "host-notice",
+    probeRes?.hostProblem === "unregistered"
+      ? "UniSync Desktop isn't connected to this browser. Install the unisync command-line tool from the UniSync release, then press Register Host in UniSync Desktop. Options has the steps."
+      : probeRes?.hostProblem === "not-started"
+        ? "UniSync's browser helper didn't start. Install the unisync command-line tool from the UniSync release on your PATH, then press Register Host again."
+        : "",
+  );
+}
+
 async function refreshDesktopClips(force = false) {
   const request = ++desktopListRequest;
   if (!linked && !force) {
@@ -394,6 +413,16 @@ async function refreshDesktopClips(force = false) {
       force,
     });
     if (request !== desktopListRequest) return;
+    notice(
+      "desktop-notice",
+      res?.listFailed
+        ? "Couldn't load desktop clips. Open UniSync Desktop to see them."
+        : res?.omitted
+          ? `${res.omitted} more ${res.omitted === 1 ? "item is" : "items are"} in UniSync Desktop.`
+          : res?.truncated
+            ? "More items are in UniSync Desktop. Showing the newest here."
+            : "",
+    );
     if (Array.isArray(res?.items)) {
       desktopItems = res.items;
       reconcileDesktopOtps();
@@ -415,6 +444,14 @@ async function message(type, extra = {}) {
   }
   if (!r || r.error) throw Error(r?.error || "Browser storage unavailable.");
   $("vault-recovery").hidden = true;
+  if (typeof r.corrupted === "number") {
+    notice(
+      "vault-notice",
+      r.corrupted
+        ? `${r.corrupted} saved ${r.corrupted === 1 ? "clip" : "clips"} could not be decrypted and ${r.corrupted === 1 ? "is" : "are"} not shown. Nothing was deleted.`
+        : "",
+    );
+  }
   if (r.items) {
     localItems = r.items;
     rebuildAllItems();
@@ -512,6 +549,10 @@ async function copyRawValue(value, label, item, closeAfter = false) {
 }
 
 async function copy(item, plainOnly = false, forceBurn = undefined) {
+  if (item.desktopOnly) {
+    toast(`Open UniSync Desktop to copy this ${item.kind}. The browser only receives its name.`);
+    return;
+  }
   if (!plainOnly && item.kind === "file") {
     downloadItem(item);
     return;
@@ -834,7 +875,9 @@ function buildExpandedBody(item, receipt, now) {
       buildSpaceBadge(clipSpace),
       el("span", "pill fidelity", (item.otpInfo.channel || "clipboard").toUpperCase()),
     );
-    if (item.otpInfo.domainHint) pills.append(el("span", "domain", item.otpInfo.domainHint));
+    if (item.otpInfo.domainHint) pills.append(el("span", "domain", `For ${item.otpInfo.domainHint}`));
+    const from = [item.otpInfo.senderLabel, item.source].filter(Boolean).join(" · ");
+    if (from) pills.append(el("span", "domain", `From ${from}`));
     preview.append(pills);
   } else if (jwt) {
     const headRow = el("div", "inline-actions");
@@ -956,7 +999,9 @@ function buildExpandedBody(item, receipt, now) {
 
   // 2. Dynamic Per-Type Smart Action Chips
   const acts = el("div", "inline-actions");
-  if (isOtp) {
+  if (item.desktopOnly) {
+    acts.append(el("span", "desktop-only", `Open UniSync Desktop to copy this ${item.kind}.`));
+  } else if (isOtp) {
     const masked = isOtpMasked(item.id);
     acts.append(
       chipAction("Copy & Burn", () => copy(item, false, true), "primary-chip"),
@@ -1113,7 +1158,8 @@ function buildExpandedBody(item, receipt, now) {
   };
   const sz = bytes(item.size || item.sizeBytes || new Blob([item.text]).size);
   const spaceTag = clipSpace === "work" ? "Work" : "Personal";
-  meta.append(rcBtn, el("span", "", `${spaceTag} · ${item.source || "Browser"} · ${sz}`));
+  const rich = item.richOnDesktop ? " · Plain text only; formatting stays on desktop" : "";
+  meta.append(rcBtn, el("span", "", `${spaceTag} · ${item.source || "Browser"} · ${sz}${rich}`));
   body.append(meta);
 
   return body;
@@ -1293,7 +1339,20 @@ function render() {
       ),
     );
   }
-  $("list").replaceChildren(fragment);
+  const list = $("list");
+  const active = document.activeElement;
+  const row = active?.closest?.("li.clip-item");
+  const held = row
+    ? { id: row.dataset.id, index: [...row.querySelectorAll("button, a")].indexOf(active) }
+    : null;
+  list.replaceChildren(fragment);
+  if (held) {
+    const next = [...list.children].find((li) => li.dataset.id === held.id);
+    const target =
+      next?.querySelectorAll("button, a")[held.index] ??
+      (next ?? list).querySelector(".card-hit");
+    target?.focus({ preventScroll: true });
+  }
   renderFilterCounts();
   updateUndo();
 }
@@ -1350,6 +1409,7 @@ $("capture").onclick = guard(async () => {
   const ctx = resolveCaptureContext();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
+  showHostProblem(probeRes);
   status();
   if (linked) {
     let clipboardText = "";
@@ -1373,19 +1433,6 @@ $("capture").onclick = guard(async () => {
         toast("Captured to UniSync Desktop");
         return;
       }
-    }
-    const r = await sendRuntimeMessage({
-      type: "CAPTURE_DESKTOP",
-      browser_profile_hint: ctx.browserProfileHint,
-      tab_domain: ctx.tabDomain,
-      space: ctx.explicitSpace,
-    });
-    linked = Boolean(r?.desktopActive);
-    status();
-    if (r?.handled) {
-      await Promise.all([refreshDesktopOtps(true), refreshDesktopClips(false)]);
-      toast("Captured by desktop");
-      return;
     }
   }
   try {
@@ -1504,6 +1551,8 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   const isCardHit = e.target.matches?.(".card-hit");
+  // The card button's own click expands or collapses it.
+  if (isCardHit && (e.key === "Enter" || e.key === " ")) return;
   const interactive = !isCardHit && Boolean(e.target.closest?.("button,label,a"));
   if (e.key === "Enter" && !interactive) {
     e.preventDefault();
@@ -1523,6 +1572,16 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Delete" || e.key === "Backspace") {
     if (item.otpInfo && !item.otpDismissed) {
       e.preventDefault();
+      if (e.repeat) return;
+      if (armedBurn !== item.id) {
+        armedBurn = item.id;
+        toast("Press Delete again to burn this code. This cannot be undone.");
+        setTimeout(() => {
+          if (armedBurn === item.id) armedBurn = "";
+        }, 3200);
+        return;
+      }
+      armedBurn = "";
       void guard(async () => {
         await burnOtp(item);
       })();
@@ -1633,6 +1692,7 @@ void guard(async () => {
   status();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
+  showHostProblem(probeRes);
   status();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();

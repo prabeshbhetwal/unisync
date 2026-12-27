@@ -129,13 +129,14 @@ cargo run -p unisync-relay -- --bind 0.0.0.0:8787 --token "your-secret-token" --
 docker build -f crates/unisync-relay/Dockerfile -t unisync-relay .
 
 # Or deploy the $0 Cloudflare Worker from crates/unisync-relay/cloudflare/
-# Required: `wrangler secret put RELAY_TOKEN`. Optional: an `ALLOWED_ORIGINS` var for browser clients.
+# Run `wrangler secret put RELAY_TOKEN` first: without it every request is refused.
+# See crates/unisync-relay/cloudflare/README.md for settings and limits.
 ```
 
 **Set a relay token before exposing a relay.** The token is a shared secret that clients must send as a Bearer token. Without it, the relay accepts requests from anyone who can reach it:
 
 - The Rust relay accepts mailbox requests when `--token` (or `UNISYNC_RELAY_TOKEN`) is not set. An empty token is rejected at startup.
-- The Cloudflare Worker accepts mailbox requests when `RELAY_TOKEN` is not set. Setting the secret is required, not optional.
+- The Cloudflare Worker refuses mailbox requests when `RELAY_TOKEN` is not set, unless `ALLOW_OPEN_RELAY=true` is set on purpose. Setting the secret is required, not optional.
 
 An open relay still cannot read clip content, because clips are encrypted before they are sent. Anyone who can reach it can still use the mailbox API, which costs you storage and bandwidth. The `/healthz` and `/health` probes are unauthenticated by design, and they do not report mailbox counts or sequences.
 
