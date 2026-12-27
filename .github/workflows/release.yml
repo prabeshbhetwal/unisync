@@ -1,7 +1,8 @@
 name: UniSync Multi-OS Build & Sparkle Release
 
-# Version tags (vMAJOR.MINOR.PATCH) run the full signed release: verify, build,
-# sign, notarize and publish. A tag must already be on main (verify-release).
+# Version tags (vMAJOR.MINOR.PATCH) run the full release: verify, build,
+# sign and publish. macOS is signed with a Developer ID only when the
+# APPLE_SIGNING_IDENTITY secret is set, and ad-hoc otherwise. A tag must already be on main (verify-release).
 # Apple signing secrets go only to tag runs. Sparkle and Android signing secrets
 # also go to a manual run on main, which builds signed artifacts as a rehearsal
 # and never publishes. Other manual runs get no secrets. Every platform job needs
@@ -241,6 +242,7 @@ jobs:
       - name: Upload desktop & CLI artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          overwrite: true
           name: unisync-${{ matrix.platform }}
           path: release-out/*
           if-no-files-found: error
@@ -368,6 +370,7 @@ jobs:
           cp "$APK" "out-apk/UniSync-${TAG_VER}-android.apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          overwrite: true
           name: unisync-android-apk
           path: apps/android/out-apk/*.apk
           if-no-files-found: error
@@ -463,6 +466,7 @@ jobs:
           zip -r ../ios-dist/unisync-ios-xcframework.zip UniSyncFFI.xcframework UniSyncShared UniSyncIOS UniSyncShareExtension UniSyncSharedTests UniSyncUITests UniSync.xcodeproj UniSyncInfo.plist UniSync.entitlements UniSyncShareExtensionInfo.plist UniSyncShareExtension.entitlements README.md test-simulator.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          overwrite: true
           name: unisync-ios-xcframework
           path: ios-dist/*.zip
           if-no-files-found: error
@@ -477,6 +481,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
+          overwrite: true
           name: ci-ios-ui-test-results
           path: ios-*-results.xcresult
           if-no-files-found: ignore
@@ -497,6 +502,7 @@ jobs:
           (cd apps/extension && zip -r ../../ext-dist/unisync-browser-extension.zip . -x "*.DS_Store")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          overwrite: true
           name: unisync-browser-extension
           path: ext-dist/*.zip
           if-no-files-found: error
@@ -527,6 +533,7 @@ jobs:
           (cd dist && zip -r ../../../web-dist/unisync-web-companion.zip .)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          overwrite: true
           name: unisync-web-companion
           path: web-dist/*.zip
           if-no-files-found: error
