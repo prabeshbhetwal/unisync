@@ -241,7 +241,9 @@ async fn e2e_otp_cross_source_dedup_sms_and_email_enrichment() {
     // 2. Same normalized code arrives via Email with richer service/domain/WebOTP + longer expiry
     let second = engine
         .capture_otp(OtpCaptureInput {
-            raw_text: "Your Chase security code is 774-411. Valid for 10 minutes.\n@chase.com #774-411".into(),
+            raw_text:
+                "Your Chase security code is 774-411. Valid for 10 minutes.\n@chase.com #774-411"
+                    .into(),
             title: Some("Chase Security Alert".into()),
             sender: Some("no-reply@chase.com".into()),
             app_id: None,
@@ -338,7 +340,11 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
     assert_eq!(notifications, vec![(expired_id, true)]);
 
     let pinned_id = Uuid::now_v7();
-    let pinned_rec = PasteRecord { id: pinned_id, is_pinned: true, ..expired_rec.clone() };
+    let pinned_rec = PasteRecord {
+        id: pinned_id,
+        is_pinned: true,
+        ..expired_rec.clone()
+    };
     engine
         .storage()
         .insert_scoped_paste(&pinned_rec, &[], true, SharingScope::Circle)
@@ -371,11 +377,21 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         .unwrap();
 
     assert!(engine.purge_expired_items().unwrap().is_empty());
-    assert!(engine.storage().get_item(pinned_id).unwrap().unwrap().is_pinned);
+    assert!(
+        engine
+            .storage()
+            .get_item(pinned_id)
+            .unwrap()
+            .unwrap()
+            .is_pinned
+    );
     assert!(engine.delete_item(pinned_id, false).await.unwrap());
 
     let expired_id = Uuid::now_v7();
-    let expired_rec = PasteRecord { id: expired_id, ..expired_rec };
+    let expired_rec = PasteRecord {
+        id: expired_id,
+        ..expired_rec
+    };
     engine
         .storage()
         .insert_scoped_paste(&expired_rec, &[], true, SharingScope::Circle)
@@ -479,7 +495,10 @@ async fn e2e_clipboard_auto_otp_detection_and_smart_lens_counts() {
         })
         .unwrap();
     assert_eq!(dev_items.len(), 1);
-    assert_eq!(dev_items[0].plain_text_preview().as_deref(), Some("#4F46E5"));
+    assert_eq!(
+        dev_items[0].plain_text_preview().as_deref(),
+        Some("#4F46E5")
+    );
 
     let web_items = engine
         .search(&SearchFilter {
@@ -522,8 +541,7 @@ async fn e2e_imap_watcher_captures_from_mock_tcp_server_into_engine() {
                     let _ = reader
                         .get_mut()
                         .write_all(
-                            format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n")
-                                .as_bytes(),
+                            format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes(),
                         )
                         .await;
                 } else if upper.starts_with("LOGIN") {
@@ -531,10 +549,10 @@ async fn e2e_imap_watcher_captures_from_mock_tcp_server_into_engine() {
                         .get_mut()
                         .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
                         .await;
-                } else if upper.starts_with("SELECT") {
+                } else if upper.starts_with("EXAMINE") {
                     let _ = reader
                         .get_mut()
-                        .write_all(format!("* 1 EXISTS\r\n{tag} OK SELECT\r\n").as_bytes())
+                        .write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK [READ-ONLY] EXAMINE\r\n").as_bytes())
                         .await;
                 } else if upper.starts_with("UID SEARCH UNSEEN") {
                     let _ = reader
@@ -542,15 +560,18 @@ async fn e2e_imap_watcher_captures_from_mock_tcp_server_into_engine() {
                         .write_all(format!("* SEARCH 99\r\n{tag} OK SEARCH\r\n").as_bytes())
                         .await;
                 } else if upper.starts_with("UID FETCH 99") {
-                    let hdr = "From: Linear <auth@linear.app>\r\nSubject: Linear login code\r\n\r\n";
-                    let body = "PRIVATE_EMAIL_BODY: Enter verification code 314159 to sign in to Linear.";
+                    assert!(upper.contains("BODY.PEEK[]<0."));
+                    let message = "From: Linear <auth@linear.app>\r\nSubject: Linear login code\r\n\r\nPRIVATE_EMAIL_BODY: Enter verification code 314159 to sign in to Linear.";
+                    let seconds = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let received = chrono::DateTime::from_timestamp(seconds as i64 - 30, 0)
+                        .unwrap()
+                        .format("%e-%b-%Y %T %z");
                     let resp = format!(
-                        "* 1 FETCH (UID 99 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {{{}}}\r\n{} BODY[TEXT]<0> {{{}}}\r\n{})\r\n{} OK FETCH\r\n",
-                        hdr.len(),
-                        hdr,
-                        body.len(),
-                        body,
-                        tag
+                        "* 1 FETCH (UID 99 INTERNALDATE \"{received}\" BODY[]<0> {{{}}}\r\n{message})\r\n{tag} OK FETCH\r\n",
+                        message.len(),
                     );
                     let _ = reader.get_mut().write_all(resp.as_bytes()).await;
                 } else if upper.starts_with("LOGOUT") {
