@@ -16,13 +16,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.unisync.android.service.UniSyncForegroundService
-import org.unisync.android.service.UniSyncForegroundService.EngineState
 import org.unisync.android.ui.theme.UniSyncTheme
 
 /** What to tell the user when sync isn't running, or null while it is running or starting. */
-internal fun syncOffMessage(state: EngineState, stoppedByUser: Boolean, startError: String?): String? = when {
-    state == EngineState.STOPPED && stoppedByUser -> "Sync is off"
-    state == EngineState.FAILED -> startError ?: "Sync couldn't start"
+internal fun syncOffMessage(state: UniSyncForegroundService.EngineState, stoppedByUser: Boolean, startError: String?): String? = when {
+    state == UniSyncForegroundService.EngineState.STOPPED && stoppedByUser -> "Sync is off"
+    state == UniSyncForegroundService.EngineState.FAILED -> startError ?: "Sync couldn't start"
     else -> null
 }
 
@@ -44,7 +43,7 @@ internal fun SyncOffBar(onStartFailed: () -> Unit) {
     ) {
         Text(message, Modifier.weight(1f), color = UniSyncTheme.colors.text.primary)
         TextButton(onClick = { if (!UniSyncForegroundService.start(context)) onStartFailed() }) {
-            Text(if (state == EngineState.FAILED) "Retry" else "Start")
+            Text(if (state == UniSyncForegroundService.EngineState.FAILED) "Retry" else "Start")
         }
     }
 }
