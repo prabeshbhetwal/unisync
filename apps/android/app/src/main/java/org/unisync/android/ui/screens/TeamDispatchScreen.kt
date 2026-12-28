@@ -3445,6 +3445,7 @@ private fun ShieldPolicyAndTtlCard(
                     DispatchShieldPolicy.entries.forEach { policy ->
                         val selected = state.shieldPolicy == policy
                         FilterChip(
+                            modifier = Modifier.heightIn(min = 48.dp),
                             selected = selected,
                             onClick = { onSelectPolicy(policy) },
                             label = { Text(policy.label, style = MaterialTheme.typography.labelMedium) },
@@ -3484,6 +3485,7 @@ private fun ShieldPolicyAndTtlCard(
                     DispatchTargetSpace.entries.forEach { space ->
                         val selected = state.targetSpace == space
                         FilterChip(
+                            modifier = Modifier.heightIn(min = 48.dp),
                             selected = selected,
                             onClick = { onSelectSpace(space) },
                             label = { Text(space.label, style = MaterialTheme.typography.labelMedium) },
@@ -3531,6 +3533,7 @@ private fun ShieldPolicyAndTtlCard(
                         val selected = effectiveTtl == preset.secs
                         val enabled = !hasOverrides || preset.secs == DispatchTtlPreset.EPHEMERAL_15M.secs
                         FilterChip(
+                            modifier = Modifier.heightIn(min = 48.dp),
                             selected = selected,
                             enabled = enabled,
                             onClick = { onSelectTtl(preset.secs) },
@@ -3897,9 +3900,13 @@ private fun DispatchClipRowCard(
                 recipients.forEach { member ->
                     val active = member.id in assignedMemberIds
                     FilterChip(
+                        modifier = Modifier.heightIn(min = 48.dp),
                         selected = active,
                         onClick = { onToggleMemberRoute(member.id) },
-                        label = { Text("${if (active) "✓ " else ""}${member.name}", style = UniSyncCaption) },
+                        label = { Text(member.name, style = UniSyncCaption) },
+                        leadingIcon = if (active) {
+                            { Icon(UniSyncIcons.Check, null, modifier = Modifier.size(14.dp)) }
+                        } else null,
                         shape = RoundedCornerShape(8.dp),
                         colors = FilterChipDefaults.filterChipColors(
                             containerColor = c.surface.overlay,
@@ -4447,6 +4454,7 @@ private fun ReceiptsOverviewCard(
                     batches.take(8).forEach { batch ->
                         val selected = batch.batchId == activeBatch?.batchId
                         FilterChip(
+                            modifier = Modifier.heightIn(min = 48.dp),
                             selected = selected,
                             onClick = { onSelectBatch(batch.batchId) },
                             label = {
@@ -4898,6 +4906,7 @@ private fun DeviceTargetChip(
     val c = UniSyncTheme.colors
     val statusWord = if (device.online) "Online" else "Offline"
     FilterChip(
+        modifier = Modifier.heightIn(min = 48.dp),
         selected = selected,
         enabled = enabled,
         onClick = onClick,

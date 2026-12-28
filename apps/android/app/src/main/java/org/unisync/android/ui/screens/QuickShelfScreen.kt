@@ -3567,7 +3567,7 @@ private fun DeviceTabsStrip(
             item(key = "tab-overflow") {
                 Row(
                     modifier = Modifier
-                        .heightIn(min = 40.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(c.surface.overlay)
                         .border(1.dp, c.border.default, RoundedCornerShape(10.dp))
@@ -3614,7 +3614,7 @@ private fun ShelfTabPill(
     }
     Row(
         modifier = Modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(bg)
             .border(if (selected) 1.5.dp else 1.dp, borderColor, shape)
@@ -4253,6 +4253,7 @@ private fun TabPreferencesSheet(
                 defaultChoices.forEach { (tabId, tabLabel) ->
                     val selected = ui.prefs.defaultTab == tabId
                     FilterChip(
+                        modifier = Modifier.heightIn(min = 48.dp),
                         selected = selected,
                         onClick = { onSetDefaultTab(tabId) },
                         label = { Text(tabLabel, style = MaterialTheme.typography.labelMedium) },
@@ -4374,7 +4375,7 @@ private fun TabPreferencesSheet(
                                         )
                                     },
                                     shape = CircleShape,
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Icon(UniSyncIcons.Pin, contentDescription = null, modifier = Modifier.size(14.dp))
@@ -4391,7 +4392,7 @@ private fun TabPreferencesSheet(
                                         )
                                     },
                                     shape = CircleShape,
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Icon(
@@ -4412,7 +4413,7 @@ private fun TabPreferencesSheet(
                                         }
                                     },
                                     shape = CircleShape,
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Box(

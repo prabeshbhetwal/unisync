@@ -1105,28 +1105,6 @@ fun ClipCard(
                 entities = item.detectedEntities,
                 onActivate = onActivateEntity
             )
-            if (expanded) {
-                InlineExpandedDrawer(
-                    item = item,
-                    kind = kind,
-                    hasRichFormat = hasRichFormat,
-                    nowMs = nowMs,
-                    receiptState = receiptState,
-                    attachmentRequest = attachmentRequest,
-                    onCopy = activeCopy,
-                    onCopyPlain = onCopyPlain,
-                    onCopyValue = onCopyValue,
-                    onCopyCleanUrl = onCopyCleanUrl,
-                    onRequestAttachment = onRequestAttachment,
-                    onRaiseDownloadLimit = onRaiseDownloadLimit,
-                    onOpenCleanLink = { onOpenLink(true) },
-                    onCopyFencedCode = onCopyFencedCode,
-                    onTogglePin = onTogglePin,
-                    onShare = onShare,
-                    onOpenReceipts = onOpenReceipts,
-                    onDelete = onDelete
-                )
-            }
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1150,6 +1128,28 @@ fun ClipCard(
                 UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
             }
             UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
+        }
+        if (expanded) {
+            InlineExpandedDrawer(
+                item = item,
+                kind = kind,
+                hasRichFormat = hasRichFormat,
+                nowMs = nowMs,
+                receiptState = receiptState,
+                attachmentRequest = attachmentRequest,
+                onCopy = activeCopy,
+                onCopyPlain = onCopyPlain,
+                onCopyValue = onCopyValue,
+                onCopyCleanUrl = onCopyCleanUrl,
+                onRequestAttachment = onRequestAttachment,
+                onRaiseDownloadLimit = onRaiseDownloadLimit,
+                onOpenCleanLink = { onOpenLink(true) },
+                onCopyFencedCode = onCopyFencedCode,
+                onTogglePin = onTogglePin,
+                onShare = onShare,
+                onOpenReceipts = onOpenReceipts,
+                onDelete = onDelete
+            )
         }
     }
 }
