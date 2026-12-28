@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
@@ -50,6 +51,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -106,6 +108,9 @@ fun FloatingDock(
     shelfBadge: Int = 0
 ) {
     val c = UniSyncTheme.colors
+    val largeText = LocalDensity.current.fontScale >= 1.5f
+    val labelPadding = if (largeText) 1.dp else 6.dp
+    val itemShape = if (largeText) RoundedCornerShape(12.dp) else CircleShape
     val openShelf by rememberUpdatedState(onOpenShelf)
     Row(
         modifier = modifier
@@ -125,14 +130,16 @@ fun FloatingDock(
             .border(1.dp, c.border.default, RoundedCornerShape(28.dp))
             .horizontalScroll(rememberScrollState())
             .selectableGroup()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = if (largeText) 4.dp else 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (largeText) 2.dp else 4.dp)
     ) {
         DockNavigationLogic.orderedTabs.forEach { tab ->
             DockItem(
                 tab = tab,
                 selected = tab == selected,
+                labelPadding = labelPadding,
+                shape = itemShape,
                 onClick = { onSelect(tab) }
             )
         }
@@ -140,10 +147,10 @@ fun FloatingDock(
             modifier = Modifier
                 .widthIn(min = 48.dp)
                 .heightIn(min = 48.dp)
-                .clip(CircleShape)
+                .clip(itemShape)
                 .background(c.surface.recess)
                 .clickable(role = Role.Button, onClick = onOpenShelf)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
+                .padding(horizontal = labelPadding, vertical = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
@@ -173,6 +180,8 @@ fun FloatingDock(
 private fun DockItem(
     tab: DockTab,
     selected: Boolean,
+    labelPadding: Dp,
+    shape: Shape,
     onClick: () -> Unit
 ) {
     val c = UniSyncTheme.colors
@@ -186,11 +195,11 @@ private fun DockItem(
         modifier = Modifier
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp)
-            .clip(CircleShape)
+            .clip(shape)
             .background(container)
-            .then(if (selected) Modifier.border(1.dp, c.accent.border, CircleShape) else Modifier)
+            .then(if (selected) Modifier.border(1.dp, c.accent.border, shape) else Modifier)
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = labelPadding, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
