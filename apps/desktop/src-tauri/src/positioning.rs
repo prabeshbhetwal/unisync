@@ -16,8 +16,8 @@ pub const STACK_DEFAULT_WIDTH_LOGICAL: f64 = 332.0;
 pub const STACK_MIN_HEIGHT_LOGICAL: f64 = 120.0;
 /// Maximum idle logical height of the Quick Copied Stack without Queue Sub-Bar (`426px`).
 pub const STACK_MAX_IDLE_HEIGHT_LOGICAL: f64 = 426.0;
-/// Maximum logical height of the Quick Copied Stack with Queue Sub-Bar (`454px`).
-pub const STACK_MAX_HEIGHT_LOGICAL: f64 = 454.0;
+/// Maximum logical height of the Quick Copied Stack with Queue Sub-Bar (`460px`).
+pub const STACK_MAX_HEIGHT_LOGICAL: f64 = 460.0;
 /// Default logical width of the `Space` / `Cmd+Y` Mini-Peek sidecar wing (`260px`).
 pub const PEEK_DEFAULT_WIDTH_LOGICAL: f64 = 260.0;
 /// Logical gap between the Copied Stack body and the Mini-Peek sidecar wing (`6px`).
@@ -1071,12 +1071,12 @@ mod tests {
         assert_eq!(q1_shrunk.height, (174.0 * 1.75_f64).round() as i32);
         assert_eq!(q1_shrunk.anchor_edge_y, q1.anchor_edge_y);
 
-        // Clamp below minimum 120px and above maximum 454px.
+        // Clamp below minimum 120px and above maximum 460px.
         let q1_min = preserve_vertical_edge(&q1, work, 40.0, CoordSpace::PhysicalPx);
         assert_eq!(q1_min.height, (120.0 * 1.75_f64).round() as i32);
         assert_eq!(q1_min.y, q1.y);
         let q1_max = preserve_vertical_edge(&q1, work, 999.0, CoordSpace::PhysicalPx);
-        assert_eq!(q1_max.height, (454.0 * 1.75_f64).round() as i32);
+        assert_eq!(q1_max.height, (460.0 * 1.75_f64).round() as i32);
         assert_eq!(q1_max.y, q1.y);
 
         // Q4 (TopLeft) in LogicalPt 2x Retina: bottom edge stays pinned at anchor_edge_y.

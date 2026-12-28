@@ -175,3 +175,23 @@ pub async fn upsert_space_routing_rule(
     emit_spaces_changed(&app, state.inner(), &dto);
     Ok(dto)
 }
+
+/// Deletes one automatic Personal/Work rule and returns the updated state.
+#[tauri::command]
+pub async fn delete_space_routing_rule(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    rule_id: String,
+) -> Result<SpacesStateDto, String> {
+    let engine = state.engine.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        engine
+            .delete_space_routing_rule(&rule_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let dto = spaces_state_to_dto(updated);
+    emit_spaces_changed(&app, state.inner(), &dto);
+    Ok(dto)
+}

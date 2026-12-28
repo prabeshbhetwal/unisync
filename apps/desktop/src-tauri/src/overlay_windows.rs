@@ -317,6 +317,8 @@ pub struct OverlayRuntimeState {
     summon_anchor: Mutex<Option<(AnchorRect, Option<WorkAreaRect>)>>,
     ambient_hud_gc_pending: AtomicBool,
     ambient_hud_page_loaded: AtomicBool,
+    /// Height estimated from the queued cards, then the height the page measured.
+    ambient_hud_heights: Mutex<(f64, f64)>,
     last_target: Mutex<TargetAppContext>,
     paste_target: Mutex<Option<crate::paste_target::PasteTarget>>,
     current_theme: Mutex<Option<WindowTheme>>,
@@ -340,6 +342,7 @@ impl OverlayRuntimeState {
             summon_anchor: Mutex::new(None),
             ambient_hud_gc_pending: AtomicBool::new(false),
             ambient_hud_page_loaded: AtomicBool::new(false),
+            ambient_hud_heights: Mutex::new((0.0, 0.0)),
             last_target: Mutex::new(TargetAppContext::default()),
             paste_target: Mutex::new(None),
             current_theme: Mutex::new(None),
@@ -1364,6 +1367,21 @@ fn position_ambient_hud(win: &WebviewWindow, logical_height: f64) {
     apply_native_window_bounds(win, rect.x, rect.y, rect.width, rect.height, space);
 }
 
+/// Grows the pop-up cards' window to the height its page measured, so an opened card is not cut
+/// off. It never shrinks below the estimate, which leaves room for the queue's menu.
+pub fn resize_ambient_hud(app: &AppHandle, runtime: &OverlayRuntimeState, measured: f64) {
+    let logical_h = {
+        let mut heights = lock_unpoisoned(&runtime.ambient_hud_heights);
+        heights.1 = measured;
+        heights.0.max(heights.1)
+    };
+    if let Some(win) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            position_ambient_hud(&win, logical_h);
+        }
+    }
+}
+
 /// Lazily instantiates (if needed), positions on the right edge without stealing focus, shows
 /// `ambient-hud`, cancels any pending `60s` auto-GC countdown, and emits `"unisync://ambient-hud"`.
 pub fn show_ambient_hud(
@@ -1379,7 +1397,11 @@ pub fn show_ambient_hud(
         .ambient_hud_gc_pending
         .store(false, Ordering::Release);
     cancel_auto_gc_generation(&runtime.ambient_hud_gc_gen);
-    let logical_h = state.estimated_logical_height();
+    let logical_h = {
+        let mut heights = lock_unpoisoned(&runtime.ambient_hud_heights);
+        heights.0 = state.estimated_logical_height();
+        heights.0.max(heights.1)
+    };
 
     let win = match app.get_webview_window(AMBIENT_HUD_LABEL) {
         Some(existing) => existing,
@@ -1431,6 +1453,7 @@ pub fn update_ambient_hud(
 /// Hides `ambient-hud` and schedules its **`60s` auto-GC** background task so the WebView is
 /// destroyed if it remains hidden/idle for 60 seconds (`CD-12`).
 pub fn hide_ambient_hud(app: &AppHandle, runtime: &OverlayRuntimeState) {
+    lock_unpoisoned(&runtime.ambient_hud_heights).1 = 0.0;
     if let Some(win) = app.get_webview_window(AMBIENT_HUD_LABEL) {
         if runtime.ambient_hud_gc_pending.swap(true, Ordering::AcqRel) {
             return;

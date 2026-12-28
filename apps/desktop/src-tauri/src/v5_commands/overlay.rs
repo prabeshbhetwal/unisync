@@ -88,6 +88,34 @@ pub async fn resize_quick_overlay_stack(
 }
 
 #[tauri::command]
+pub async fn resize_ambient_hud(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    logical_height: f64,
+) -> Result<(), String> {
+    if !logical_height.is_finite() || !(1.0..=5000.0).contains(&logical_height) {
+        return Err("Invalid pop-up height.".into());
+    }
+    overlay_windows::resize_ambient_hud(&app, &state.overlays, logical_height);
+    Ok(())
+}
+
+/// Shows the macOS prompt that lets UniSync paste. Returns whether pasting is already allowed.
+#[tauri::command]
+pub async fn request_paste_permission() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(|| unisync_platform_macos::is_accessibility_trusted(true))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(true)
+    }
+}
+
+#[tauri::command]
 pub fn hide_quick_overlay(app: AppHandle, state: State<'_, Arc<AppState>>) {
     overlay_windows::hide_quick_overlay(&app, &state.overlays);
 }
