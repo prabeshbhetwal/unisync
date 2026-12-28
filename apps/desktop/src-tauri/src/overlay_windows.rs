@@ -1,11 +1,11 @@
-//! Lean 4-Label Tauri Overlay Window Orchestration (`CD-12`), DPI-Aware Caret/Cursor Placement,
+//! Tauri Overlay Window Orchestration (`CD-12`), DPI-Aware Caret/Cursor Placement,
 //! Ephemeral Auto-GC (`60s` Ambient HUD / `15s` Shelf Popover), `15m` Drag Staging (`CD-15`),
 //! Wayland/CLI `owner_ipc` Overlay Triggers, and Paste Stack DTO Integration.
 //!
 //! ## Window Topology (`CD-12`)
 //! 1. `main` — Main Split Studio (declared in `tauri.conf.json`)
-//! 2. `quick-overlay` — SINGLE pre-warmed transparent window (`index.html?window=quick-overlay`)
-//!    that swaps in `<4ms` between `"stack"` (Quick Copied Stack) and `"shelf"` (Quick Shelf)
+//! 2. `quick-overlay` — pre-warmed transparent window shared by Copied Stack and Quick Shelf.
+//!    `quick-overlay-work` hosts both modes on a separate, permanently Work-only surface.
 //! 3. `ambient-hud` — LAZY non-activating right-edge HUD stack (`index.html?window=ambient-hud`)
 //!    with a `60s` auto-GC task destroying the WebView after 60s hidden/idle (`0 MB idle`)
 //! 4. `shelf-popover` — EPHEMERAL popover (`index.html?window=shelf-popover`) for `+N` device
@@ -35,7 +35,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
     Theme as WindowTheme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -50,21 +50,25 @@ use uuid::Uuid;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const QUICK_OVERLAY_LABEL: &str = "quick-overlay";
+// This surface only draws Work clips, including frames cached by the native compositor.
+pub const WORK_OVERLAY_LABEL: &str = "quick-overlay-work";
+pub const QUICK_OVERLAY_LABELS: [&str; 2] = [QUICK_OVERLAY_LABEL, WORK_OVERLAY_LABEL];
 pub const AMBIENT_HUD_LABEL: &str = "ambient-hud";
 pub const SHELF_POPOVER_LABEL: &str = "shelf-popover";
 
-/// Exhaustive 4-label window topology for UniSync Aether v5.1 (`CD-12`).
-pub const ALL_WINDOW_LABELS: [&str; 4] = [
+pub const ALL_WINDOW_LABELS: [&str; 5] = [
     MAIN_WINDOW_LABEL,
     QUICK_OVERLAY_LABEL,
+    WORK_OVERLAY_LABEL,
     AMBIENT_HUD_LABEL,
     SHELF_POPOVER_LABEL,
 ];
 
 /// Transparent overlay routes that must mark `<html>` transparent before render-blocking CSS paints.
 #[allow(dead_code)]
-pub const TRANSPARENT_OVERLAY_WINDOW_ROUTES: [&str; 4] = [
+pub const TRANSPARENT_OVERLAY_WINDOW_ROUTES: [&str; 5] = [
     QUICK_OVERLAY_LABEL,
+    WORK_OVERLAY_LABEL,
     AMBIENT_HUD_LABEL,
     SHELF_POPOVER_LABEL,
     "otp-pill",
@@ -86,6 +90,10 @@ pub fn transparent_window_init_script(window_route: &str) -> String {
 }
 
 pub const EVENT_OVERLAY_OPEN: &str = "unisync://overlay-open";
+const EVENT_WORK_OVERLAY_OPEN: &str = "unisync://work-overlay-open";
+const EVENT_OVERLAY_REPLACED: &str = "unisync://overlay-replaced";
+// The first open also loads the page, which takes seconds on a busy computer.
+const WORK_OVERLAY_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 pub const EVENT_AMBIENT_HUD: &str = "unisync://ambient-hud";
 pub const EVENT_SHELF_POPOVER: &str = "unisync://shelf-popover";
 pub const EVENT_FOCUS_MAIN_ITEM: &str = "unisync://focus-main-item";
@@ -167,6 +175,67 @@ impl OverlayOpenPayload {
             spaces: None,
             privacy_veil: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkOverlayOpen {
+    id: u64,
+    payload: OverlayOpenPayload,
+}
+
+#[derive(Debug)]
+struct PendingWorkOverlay {
+    request: WorkOverlayOpen,
+    deadline: Instant,
+    #[cfg(target_os = "linux")]
+    linux_x11_window_id: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct WorkOverlayPresentation {
+    next_id: u64,
+    pending: Option<PendingWorkOverlay>,
+}
+
+impl WorkOverlayPresentation {
+    fn begin(&mut self) -> u64 {
+        self.pending = None;
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn prepare(
+        &mut self,
+        id: u64,
+        payload: OverlayOpenPayload,
+        target: &TargetAppContext,
+        now: Instant,
+    ) -> Option<WorkOverlayOpen> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = target;
+        if id != self.next_id {
+            return None;
+        }
+        let request = WorkOverlayOpen { id, payload };
+        self.pending = Some(PendingWorkOverlay {
+            request: request.clone(),
+            deadline: now + WORK_OVERLAY_OPEN_TIMEOUT,
+            #[cfg(target_os = "linux")]
+            linux_x11_window_id: target.linux_x11_window_id,
+        });
+        Some(request)
+    }
+
+    fn pending(&self, now: Instant) -> Option<&PendingWorkOverlay> {
+        self.pending.as_ref().filter(|open| now < open.deadline)
+    }
+
+    fn acknowledge(&mut self, id: u64, now: Instant) -> Option<PendingWorkOverlay> {
+        if self.pending(now)?.request.id != id {
+            return None;
+        }
+        self.pending.take()
     }
 }
 
@@ -312,13 +381,15 @@ impl Default for TargetAppContext {
     }
 }
 
-/// Thread-safe orchestration state owned by `AppState` for the 4-label overlay topology,
+/// Thread-safe orchestration state owned by `AppState` for the overlay topology,
 /// target focus tracking, auto-GC timers, and the in-memory sequential Paste Stack.
 #[derive(Debug)]
 pub struct OverlayRuntimeState {
     // Shared by all WebViews and global hotkeys for this app session only.
     content_hidden: Arc<AtomicBool>,
-    active_mode: Mutex<OverlayMode>,
+    active_quick_overlay: Mutex<(&'static str, OverlayMode)>,
+    work_presentation: Mutex<WorkOverlayPresentation>,
+    quick_window_creation: Mutex<()>,
     last_stack_placement: Mutex<Option<StackPlacement>>,
     summon_anchor: Mutex<Option<(AnchorRect, Option<WorkAreaRect>)>>,
     ambient_hud_gc_pending: AtomicBool,
@@ -343,7 +414,9 @@ impl OverlayRuntimeState {
     pub fn new() -> Self {
         Self {
             content_hidden: Arc::new(AtomicBool::new(false)),
-            active_mode: Mutex::new(OverlayMode::Stack),
+            active_quick_overlay: Mutex::new((QUICK_OVERLAY_LABEL, OverlayMode::Stack)),
+            work_presentation: Mutex::new(WorkOverlayPresentation::default()),
+            quick_window_creation: Mutex::new(()),
             last_stack_placement: Mutex::new(None),
             summon_anchor: Mutex::new(None),
             ambient_hud_gc_pending: AtomicBool::new(false),
@@ -374,7 +447,7 @@ impl OverlayRuntimeState {
     }
 
     pub fn active_mode(&self) -> OverlayMode {
-        *lock_unpoisoned(&self.active_mode)
+        lock_unpoisoned(&self.active_quick_overlay).1
     }
 
     pub(crate) fn paste_target(&self) -> Option<crate::paste_target::PasteTarget> {
@@ -872,7 +945,7 @@ pub fn is_own_window_hwnd_for_labels(app: &AppHandle, hwnd: isize, labels: &[&st
     false
 }
 
-/// Returns `true` if `hwnd` belongs to any of UniSync's 4 canonical windows ([`ALL_WINDOW_LABELS`]).
+/// Returns `true` if `hwnd` belongs to a UniSync window in [`ALL_WINDOW_LABELS`].
 #[cfg(windows)]
 pub fn is_own_window_hwnd(app: &AppHandle, hwnd: isize) -> bool {
     is_own_window_hwnd_for_labels(app, hwnd, &ALL_WINDOW_LABELS)
@@ -900,11 +973,12 @@ pub fn focus_main_window(app: &AppHandle, item_id: Option<&str>) -> Result<(), S
 fn build_quick_overlay_window(
     app: &AppHandle,
     runtime: &OverlayRuntimeState,
+    label: &str,
 ) -> Result<WebviewWindow, String> {
     let win = WebviewWindowBuilder::new(
         app,
-        QUICK_OVERLAY_LABEL,
-        WebviewUrl::App("index.html?window=quick-overlay".into()),
+        label,
+        WebviewUrl::App(format!("index.html?window={label}").into()),
     )
     .title("UniSync Quick Overlay")
     .inner_size(STACK_DEFAULT_WIDTH_LOGICAL, STACK_MAX_IDLE_HEIGHT_LOGICAL)
@@ -918,7 +992,7 @@ fn build_quick_overlay_window(
     .visible(false)
     .initialization_script(transparent_window_init_script(QUICK_OVERLAY_LABEL))
     .build()
-    .map_err(|e| format!("failed creating {QUICK_OVERLAY_LABEL} window: {e}"))?;
+    .map_err(|e| format!("failed creating {label} window: {e}"))?;
 
     let _ = win.set_theme(runtime.current_theme());
     #[cfg(target_os = "windows")]
@@ -938,7 +1012,7 @@ pub fn prewarm_quick_overlay(
     if app.get_webview_window(QUICK_OVERLAY_LABEL).is_some() {
         return Ok(());
     }
-    let _ = build_quick_overlay_window(app, runtime)?;
+    let _ = build_quick_overlay_window(app, runtime, QUICK_OVERLAY_LABEL)?;
     info!("pre-warmed {QUICK_OVERLAY_LABEL} webview window (CD-12)");
     Ok(())
 }
@@ -1023,36 +1097,41 @@ fn present_overlay(
 ) -> Result<(), String> {
     let hidden = Arc::clone(&runtime.content_hidden);
     app.run_on_main_thread(move || {
-        let passive = win.label() == AMBIENT_HUD_LABEL;
-        let shown = show_unless_hidden(
-            &hidden,
-            || {
-                #[cfg(target_os = "macos")]
-                if passive {
-                    macos_bridge::summon_hud_panel(&win);
-                } else {
-                    macos_bridge::summon_key_panel(&win);
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = win.show();
-                    if !passive {
-                        let _ = win.set_focus();
-                    }
-                }
-            },
-            || {
-                #[cfg(target_os = "macos")]
-                macos_bridge::dismiss(&win);
-                #[cfg(not(target_os = "macos"))]
-                let _ = win.hide();
-            },
-        );
-        if shown {
+        if show_overlay_now(&win, &hidden) {
             after_show(win.app_handle());
         }
     })
     .map_err(|err| err.to_string())
+}
+
+fn dismiss_overlay(win: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    macos_bridge::dismiss(win);
+    #[cfg(not(target_os = "macos"))]
+    let _ = win.hide();
+}
+
+fn show_overlay_now(win: &WebviewWindow, hidden: &AtomicBool) -> bool {
+    let passive = win.label() == AMBIENT_HUD_LABEL;
+    show_unless_hidden(
+        hidden,
+        || {
+            #[cfg(target_os = "macos")]
+            if passive {
+                macos_bridge::summon_hud_panel(win);
+            } else {
+                macos_bridge::summon_key_panel(win);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = win.show();
+                if !passive {
+                    let _ = win.set_focus();
+                }
+            }
+        },
+        || dismiss_overlay(win),
+    )
 }
 
 /// Whether macOS still has to allow UniSync to paste. Never asks; other systems have no such setting.
@@ -1063,9 +1142,149 @@ fn needs_paste_permission() -> Option<bool> {
     None
 }
 
-fn current_spaces(app: &AppHandle) -> Option<SpacesStateDto> {
-    app.try_state::<Arc<crate::AppState>>()
-        .map(|state| spaces_state_to_dto(state.engine.get_spaces_state()))
+struct QuickOverlayRequest {
+    id: u64,
+    payload: OverlayOpenPayload,
+    anchor: Option<(AnchorRect, Option<WorkAreaRect>)>,
+    target: TargetAppContext,
+    switching: bool,
+}
+
+fn queue_quick_overlay(app: &AppHandle, request: QuickOverlayRequest) -> Result<(), String> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let state = handle.state::<Arc<crate::AppState>>();
+        let runtime = &state.overlays;
+        if runtime.content_hidden()
+            || lock_unpoisoned(&runtime.work_presentation).next_id != request.id
+        {
+            return;
+        }
+        let spaces = spaces_state_to_dto(state.engine.get_spaces_state());
+        let (label, other) = if spaces.work_safe {
+            (WORK_OVERLAY_LABEL, QUICK_OVERLAY_LABEL)
+        } else {
+            (QUICK_OVERLAY_LABEL, WORK_OVERLAY_LABEL)
+        };
+        if let Some(window) = handle.get_webview_window(other) {
+            // A paste still running there must not close or reopen anything once it finishes.
+            dispatch_window_event(&window, EVENT_OVERLAY_REPLACED, &());
+            if window.is_visible().unwrap_or(true) {
+                dismiss_overlay(&window);
+            }
+        }
+        let Some(win) = handle.get_webview_window(label) else {
+            // WebView2 creation must start off the UI thread. Recheck the request and policy
+            // on the main thread when the initially hidden window is available.
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = handle.state::<Arc<crate::AppState>>();
+                let runtime = &state.overlays;
+                let result = {
+                    let _creating = lock_unpoisoned(&runtime.quick_window_creation);
+                    if lock_unpoisoned(&runtime.work_presentation).next_id != request.id {
+                        return;
+                    }
+                    if handle.get_webview_window(label).is_some() {
+                        Ok(())
+                    } else {
+                        build_quick_overlay_window(&handle, runtime, label).map(|_| ())
+                    }
+                };
+                if let Err(error) = result.and_then(|()| queue_quick_overlay(&handle, request)) {
+                    tracing::warn!("failed opening quick overlay: {error}");
+                }
+            });
+            return;
+        };
+        let QuickOverlayRequest {
+            id,
+            mut payload,
+            anchor,
+            target,
+            switching,
+        } = request;
+        payload.spaces = Some(spaces);
+        if label == WORK_OVERLAY_LABEL && !switching {
+            // Keep the window out until the current session is committed in the Work-only page.
+            // A mode switch stays on screen: this window only ever holds Work clips, and hiding it
+            // would make every switch blink and hand the keyboard to another app.
+            dismiss_overlay(&win);
+        }
+        if !switching {
+            let _ = win.set_theme(runtime.current_theme());
+            #[cfg(target_os = "windows")]
+            windows_bridge::configure_quick_overlay(&win);
+            #[cfg(target_os = "macos")]
+            macos_bridge::configure_key_panel(&win);
+        }
+
+        if let Some(peek_side) = anchor.and_then(|(anchor, area)| {
+            position_quick_overlay(&win, runtime, payload.mode, anchor, area)
+        }) {
+            payload.peek_side.get_or_insert(peek_side);
+        }
+        *lock_unpoisoned(&runtime.active_quick_overlay) = (label, payload.mode);
+        if label == WORK_OVERLAY_LABEL {
+            let request = lock_unpoisoned(&runtime.work_presentation).prepare(
+                id,
+                payload,
+                &target,
+                Instant::now(),
+            );
+            if let Some(request) = request {
+                dispatch_window_event(&win, EVENT_WORK_OVERLAY_OPEN, &request);
+            }
+            return;
+        }
+        if lock_unpoisoned(&runtime.work_presentation).next_id != id {
+            return;
+        }
+        if switching {
+            let _ = handle.emit_to(QUICK_OVERLAY_LABEL, EVENT_OVERLAY_OPEN, &payload);
+        } else if let Some(spaces) = &payload.spaces {
+            let _ = handle.emit_to(QUICK_OVERLAY_LABEL, EVENT_SPACES_CHANGED, spaces);
+        }
+        // Hold the Spaces read lock only across native presentation. A concurrent Work Safe
+        // enable (including a remote one) cannot commit between checking the policy and showing.
+        let shown = state
+            .engine
+            .present_without_work_safe(|| show_overlay_now(&win, &runtime.content_hidden));
+        if shown.is_none() {
+            dismiss_overlay(&win);
+        }
+        if shown == Some(true) && !switching {
+            #[cfg(target_os = "linux")]
+            linux_bridge::configure_active_x11_overlay(target.linux_x11_window_id);
+            let _ = handle.emit(EVENT_OVERLAY_OPEN, &payload);
+        }
+    })
+    .map_err(|err| err.to_string())
+}
+
+/// The page subscribes first, then reads here so a first open sent during startup is replayed.
+pub fn pending_work_overlay(runtime: &OverlayRuntimeState) -> Option<WorkOverlayOpen> {
+    lock_unpoisoned(&runtime.work_presentation)
+        .pending(Instant::now())
+        .map(|open| open.request.clone())
+}
+
+pub fn acknowledge_work_overlay(win: WebviewWindow, id: u64) -> Result<(), String> {
+    let handle = win.app_handle().clone();
+    handle
+        .clone()
+        .run_on_main_thread(move || {
+            let state = handle.state::<Arc<crate::AppState>>();
+            let runtime = &state.overlays;
+            let pending =
+                lock_unpoisoned(&runtime.work_presentation).acknowledge(id, Instant::now());
+            if let Some(_open) = pending.filter(|_| state.engine.get_spaces_state().work_safe) {
+                if show_overlay_now(&win, &runtime.content_hidden) {
+                    #[cfg(target_os = "linux")]
+                    linux_bridge::configure_active_x11_overlay(_open.linux_x11_window_id);
+                }
+            }
+        })
+        .map_err(|err| err.to_string())
 }
 
 /// Summons the pre-warmed `quick-overlay` window in either `"stack"` (Copied Stack) or `"shelf"`
@@ -1075,13 +1294,11 @@ pub fn open_quick_overlay(
     app: &AppHandle,
     runtime: &OverlayRuntimeState,
     mut payload: OverlayOpenPayload,
-) -> Result<OverlayOpenPayload, String> {
+) -> Result<(), String> {
     // Never show the previous frame of a pre-warmed WebView while hidden.
     if runtime.content_hidden() {
         hide_quick_overlay(app, runtime);
-        focus_main_window(app, None)?;
-        payload.privacy_veil = Some(true);
-        return Ok(payload);
+        return focus_main_window(app, None);
     }
     let initial_target = crate::paste_target::capture_external();
     let summon = capture_platform_summon(app);
@@ -1108,44 +1325,17 @@ pub fn open_quick_overlay(
     }
     payload.needs_paste_permission = needs_paste_permission();
 
-    let win = match app.get_webview_window(QUICK_OVERLAY_LABEL) {
-        Some(existing) => existing,
-        None => build_quick_overlay_window(app, runtime)?,
-    };
-    let _ = win.set_theme(runtime.current_theme());
-
-    #[cfg(target_os = "windows")]
-    windows_bridge::configure_quick_overlay(&win);
-    #[cfg(target_os = "macos")]
-    macos_bridge::configure_key_panel(&win);
-
-    if let Some(peek_side) = position_quick_overlay(
-        &win,
-        runtime,
-        payload.mode,
-        summon.anchor,
-        summon.override_work_area,
-    ) {
-        if payload.peek_side.is_none() {
-            payload.peek_side = Some(peek_side);
-        }
-    }
-
-    *lock_unpoisoned(&runtime.active_mode) = payload.mode;
-
-    payload.spaces = current_spaces(app);
-    // The window is shown before it gets `EVENT_OVERLAY_OPEN`, so tell it about Work Safe first.
-    // Otherwise it could show the Personal clips it still holds from last time.
-    if let Some(spaces) = &payload.spaces {
-        let _ = app.emit_to(QUICK_OVERLAY_LABEL, EVENT_SPACES_CHANGED, spaces);
-    }
-    let event = payload.clone();
-    present_overlay(app, runtime, win, move |app| {
-        #[cfg(target_os = "linux")]
-        linux_bridge::configure_active_x11_overlay(target.linux_x11_window_id);
-        let _ = app.emit(EVENT_OVERLAY_OPEN, event);
-    })?;
-    Ok(payload)
+    let id = lock_unpoisoned(&runtime.work_presentation).begin();
+    queue_quick_overlay(
+        app,
+        QuickOverlayRequest {
+            id,
+            payload,
+            anchor: Some((summon.anchor, summon.override_work_area)),
+            target,
+            switching: false,
+        },
+    )
 }
 
 /// Performs a `<4ms` in-place surface swap between Copied Stack and Quick Shelf inside the SAME
@@ -1155,7 +1345,7 @@ pub fn switch_quick_overlay_mode(
     runtime: &OverlayRuntimeState,
     mode: OverlayMode,
     partial: Option<OverlayOpenPartialPayload>,
-) -> Result<OverlayOpenPayload, String> {
+) -> Result<(), String> {
     if runtime.content_hidden() {
         return open_quick_overlay(app, runtime, OverlayOpenPayload::for_mode(mode));
     }
@@ -1163,10 +1353,10 @@ pub fn switch_quick_overlay_mode(
     let target = runtime.last_target();
     let anchor = *lock_unpoisoned(&runtime.summon_anchor);
 
-    let mut payload = OverlayOpenPayload {
+    let payload = OverlayOpenPayload {
         mode,
-        target_app_name: partial.target_app_name.or(target.app_name),
-        target_app_id: partial.target_app_id.or(target.app_id),
+        target_app_name: partial.target_app_name.or_else(|| target.app_name.clone()),
+        target_app_id: partial.target_app_id.or_else(|| target.app_id.clone()),
         target_is_elevated: partial.target_is_elevated.or(Some(target.is_elevated)),
         can_auto_paste: partial.can_auto_paste.or(Some(target.can_auto_paste)),
         needs_paste_permission: needs_paste_permission(),
@@ -1174,50 +1364,40 @@ pub fn switch_quick_overlay_mode(
         initial_device_id: partial.initial_device_id,
         initial_space: partial.initial_space,
         peek_side: partial.peek_side,
-        spaces: current_spaces(app),
+        spaces: None,
         privacy_veil: partial.privacy_veil,
     };
 
-    let win = match app.get_webview_window(QUICK_OVERLAY_LABEL) {
-        Some(existing) => existing,
-        None => build_quick_overlay_window(app, runtime)?,
-    };
-
-    if let Some(peek_side) = anchor.and_then(|(anchor, override_work_area)| {
-        position_quick_overlay(&win, runtime, mode, anchor, override_work_area)
-    }) {
-        if payload.peek_side.is_none() {
-            payload.peek_side = Some(peek_side);
-        }
-    }
-
-    *lock_unpoisoned(&runtime.active_mode) = mode;
-
-    let _ = app.emit_to(QUICK_OVERLAY_LABEL, EVENT_OVERLAY_OPEN, &payload);
-    present_overlay(app, runtime, win, |_| {})?;
-    Ok(payload)
+    let id = lock_unpoisoned(&runtime.work_presentation).begin();
+    queue_quick_overlay(
+        app,
+        QuickOverlayRequest {
+            id,
+            payload,
+            anchor,
+            target,
+            switching: true,
+        },
+    )
 }
 
 /// Dynamically shrinks/grows an open Copied Stack (preserving its caret-pinned vertical edge)
 /// and optionally expands the `260px` Mini-Peek sidecar wing.
 #[allow(dead_code)]
 pub fn resize_quick_overlay_stack(
-    app: &AppHandle,
+    win: &WebviewWindow,
     runtime: &OverlayRuntimeState,
     new_logical_height: f64,
     peek_open: bool,
 ) -> Result<(), String> {
-    if runtime.active_mode() != OverlayMode::Stack {
+    if *lock_unpoisoned(&runtime.active_quick_overlay) != (win.label(), OverlayMode::Stack) {
         return Ok(());
     }
-    let Some(win) = app.get_webview_window(QUICK_OVERLAY_LABEL) else {
-        return Ok(());
-    };
     let Some(current) = *lock_unpoisoned(&runtime.last_stack_placement) else {
         return Ok(());
     };
     let space = native_coord_space();
-    let monitors = collect_monitor_work_areas(&win, space);
+    let monitors = collect_monitor_work_areas(win, space);
     let Some(work_area) = monitors
         .iter()
         .find(|m| m.contains_point(current.x, current.y))
@@ -1233,7 +1413,7 @@ pub fn resize_quick_overlay_stack(
     if peek_open {
         let peek = compute_peek_placement(&updated, work_area, PEEK_DEFAULT_WIDTH_LOGICAL, space);
         apply_native_window_bounds(
-            &win,
+            win,
             peek.expanded_x,
             peek.expanded_y,
             peek.expanded_width,
@@ -1242,7 +1422,7 @@ pub fn resize_quick_overlay_stack(
         );
     } else {
         apply_native_window_bounds(
-            &win,
+            win,
             updated.x,
             updated.y,
             updated.width,
@@ -1255,14 +1435,14 @@ pub fn resize_quick_overlay_stack(
 
 /// Hides the pre-warmed `quick-overlay` window without destroying its warm WebView cache.
 pub fn hide_quick_overlay(app: &AppHandle, runtime: &OverlayRuntimeState) {
+    lock_unpoisoned(&runtime.work_presentation).begin();
     *lock_unpoisoned(&runtime.paste_target) = None;
     *lock_unpoisoned(&runtime.summon_anchor) = None;
     runtime.set_last_target(TargetAppContext::default());
-    if let Some(win) = app.get_webview_window(QUICK_OVERLAY_LABEL) {
-        #[cfg(target_os = "macos")]
-        macos_bridge::dismiss(&win);
-        #[cfg(not(target_os = "macos"))]
-        let _ = win.hide();
+    for label in QUICK_OVERLAY_LABELS {
+        if let Some(win) = app.get_webview_window(label) {
+            dismiss_overlay(&win);
+        }
     }
 }
 
@@ -1910,14 +2090,16 @@ where
     FPaste: FnOnce(&AppHandle) -> Result<(), String>,
 {
     match action {
-        OwnerIpcOverlayAction::OpenCopiedStack => {
-            let _ = open_quick_overlay(app, runtime, OverlayOpenPayload::for_mode(OverlayMode::Stack))?;
-            Ok(())
-        }
-        OwnerIpcOverlayAction::OpenQuickShelf => {
-            let _ = open_quick_overlay(app, runtime, OverlayOpenPayload::for_mode(OverlayMode::Shelf))?;
-            Ok(())
-        }
+        OwnerIpcOverlayAction::OpenCopiedStack => open_quick_overlay(
+            app,
+            runtime,
+            OverlayOpenPayload::for_mode(OverlayMode::Stack),
+        ),
+        OwnerIpcOverlayAction::OpenQuickShelf => open_quick_overlay(
+            app,
+            runtime,
+            OverlayOpenPayload::for_mode(OverlayMode::Shelf),
+        ),
         OwnerIpcOverlayAction::PasteStackNext => on_paste_next(app),
         other @ (OwnerIpcOverlayAction::ShowMain
         | OwnerIpcOverlayAction::ToggleMain
@@ -1934,7 +2116,12 @@ where
 
 /// Emits `"unisync://paste-stack-changed"` with the latest frontend-exact [`PasteStackStateDto`].
 pub fn emit_paste_stack_changed(app: &AppHandle, state_dto: &PasteStackStateDto) {
-    for label in [MAIN_WINDOW_LABEL, QUICK_OVERLAY_LABEL, AMBIENT_HUD_LABEL] {
+    for label in [
+        MAIN_WINDOW_LABEL,
+        QUICK_OVERLAY_LABEL,
+        WORK_OVERLAY_LABEL,
+        AMBIENT_HUD_LABEL,
+    ] {
         if let Some(window) = app.get_webview_window(label) {
             if label == MAIN_WINDOW_LABEL || window.is_visible().unwrap_or(false) {
                 dispatch_window_event(&window, EVENT_PASTE_STACK_CHANGED, state_dto);
@@ -2047,10 +2234,82 @@ mod tests {
     }
 
     #[test]
-    fn four_label_topology_constants_match_cd12() {
+    fn protected_presentation_waits_for_the_current_page_session() {
+        let mut presentation = WorkOverlayPresentation::default();
+        let now = Instant::now();
+        let id = presentation.begin();
+        assert!(presentation.acknowledge(id, now).is_none());
+        let request = presentation
+            .prepare(
+                id,
+                OverlayOpenPayload::for_mode(OverlayMode::Stack),
+                &TargetAppContext::default(),
+                now,
+            )
+            .unwrap();
+        assert_eq!(presentation.pending(now).unwrap().request.id, request.id);
+        assert!(presentation.acknowledge(request.id, now).is_some());
+        assert!(presentation.acknowledge(request.id, now).is_none());
+    }
+
+    #[test]
+    fn protected_presentation_ignores_an_old_answer_after_another_open_or_hide() {
+        let mut presentation = WorkOverlayPresentation::default();
+        let now = Instant::now();
+        let target = TargetAppContext::default();
+        let first = presentation.begin();
+        presentation
+            .prepare(
+                first,
+                OverlayOpenPayload::for_mode(OverlayMode::Stack),
+                &target,
+                now,
+            )
+            .unwrap();
+        let second = presentation.begin();
+        let shelf = OverlayOpenPayload::for_mode(OverlayMode::Shelf);
+        assert!(presentation
+            .prepare(first, shelf.clone(), &target, now)
+            .is_none());
+        presentation.prepare(second, shelf, &target, now).unwrap();
+        assert!(presentation.acknowledge(first, now).is_none());
+        assert_eq!(
+            presentation.pending(now).unwrap().request.payload.mode,
+            OverlayMode::Shelf
+        );
+        presentation.begin(); // Same cancellation as closing the window.
+        assert!(presentation.acknowledge(second, now).is_none());
+    }
+
+    #[test]
+    fn protected_presentation_expires_without_an_answer_and_the_next_open_still_works() {
+        let mut presentation = WorkOverlayPresentation::default();
+        let start = Instant::now();
+        let target = TargetAppContext::default();
+        let stack = OverlayOpenPayload::for_mode(OverlayMode::Stack);
+        let first = presentation.begin();
+        presentation
+            .prepare(first, stack.clone(), &target, start)
+            .unwrap();
+        let expired = start + WORK_OVERLAY_OPEN_TIMEOUT;
+        assert!(presentation.pending(expired).is_none());
+        assert!(presentation.acknowledge(first, expired).is_none());
+        let next = presentation.begin();
+        presentation.prepare(next, stack, &target, expired).unwrap();
+        assert!(presentation.acknowledge(next, expired).is_some());
+    }
+
+    #[test]
+    fn overlay_topology_includes_both_quick_overlay_surfaces() {
         assert_eq!(
             ALL_WINDOW_LABELS,
-            ["main", "quick-overlay", "ambient-hud", "shelf-popover"]
+            [
+                "main",
+                "quick-overlay",
+                "quick-overlay-work",
+                "ambient-hud",
+                "shelf-popover"
+            ]
         );
         assert_eq!(AMBIENT_HUD_AUTO_GC_TTL, Duration::from_secs(60));
         assert_eq!(SHELF_POPOVER_AUTO_GC_TTL, Duration::from_secs(15));

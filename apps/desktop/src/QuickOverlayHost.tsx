@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
 import { isEditableContextTarget } from "./clip-context-menu";
@@ -22,6 +22,7 @@ import type {
   SpaceScope,
   SpacesStateDto,
   TeamInboxBundleDto,
+  WorkOverlayOpen,
 } from "./types";
 import { isOlderSpacesState } from "./types";
 
@@ -80,8 +81,8 @@ function useHistorySearch(query: string, enabled: boolean, revision: readonly Pa
 }
 const NO_ITEMS: PasteItemDto[] = [];
 
-/** Shares one warm window between Copied Stack and Quick Shelf, with their search, filters and Space. */
-export function QuickOverlayHost() {
+/** Both modes use the same host. The Work surface can only ever draw Work clips. */
+export function QuickOverlayHost({ workOnly = false }: { workOnly?: boolean } = {}) {
   const [mode, setMode] = useState<OverlayMode>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get("mode") === "shelf" ? "shelf" : "stack";
@@ -98,7 +99,7 @@ export function QuickOverlayHost() {
   // Shared state carried across <4ms Stack <-> Shelf swaps
   const [query, setQuery] = useState("");
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
-  const [spaceScope, setSpaceScope] = useState<SpaceScope>("personal");
+  const [spaceScope, setSpaceScope] = useState<SpaceScope>(workOnly ? "work" : "personal");
   const { hidden } = useContentPrivacy();
   const [payloadHidden, setPayloadHidden] = useState(false);
   const privacyVeil = hidden || payloadHidden;
@@ -120,6 +121,7 @@ export function QuickOverlayHost() {
     peekSide: "right",
   });
   const [sessionNonce, setSessionNonce] = useState(0);
+  const [workOpenId, setWorkOpenId] = useState(0);
   const [pendingDeleteConfirm, setPendingDeleteConfirm] =
     useState<PendingOverlayDeleteConfirm | null>(null);
   const [dismissedUndoId, setDismissedUndoId] = useState<string | null>(null);
@@ -143,6 +145,7 @@ export function QuickOverlayHost() {
 
   // Counts openings. A result that arrives late must not close or reopen a later one.
   const sessionRef = useRef(0);
+  const latestWorkOpen = useRef(0);
   const pastingSessionRef = useRef<number | null>(null);
   const closeOverlay = useCallback(() => {
     sessionRef.current += 1;
@@ -214,7 +217,7 @@ export function QuickOverlayHost() {
           setSpaces(spaceState);
           savedScopeRef.current = spaceState.active_scope;
           // Only opening the window takes the saved Space. Later refreshes keep the one chosen here.
-          if (spaceState.work_safe) setSpaceScope("work");
+          if (workOnly || spaceState.work_safe) setSpaceScope("work");
           else if (adoptSavedSpace) setSpaceScope(spaceState.active_scope);
         }
         if (stackState) setPasteStack(stackState);
@@ -223,7 +226,7 @@ export function QuickOverlayHost() {
         // Non-fatal in non-Tauri preview
       }
     },
-    [],
+    [workOnly],
   );
 
   const pendingRemovals = usePendingRemovals({
@@ -264,6 +267,11 @@ export function QuickOverlayHost() {
       void refreshWarmCache();
     },
   });
+  const syncPendingRemovals = pendingRemovals.syncFromStorage;
+
+  useLayoutEffect(() => {
+    if (workOpenId) void api.acknowledgeWorkOverlay(workOpenId).catch(() => {});
+  }, [workOpenId]);
 
   useEffect(() => {
     void refreshWarmCache({ adoptSavedSpace: true });
@@ -283,37 +291,57 @@ export function QuickOverlayHost() {
       refresh.schedule();
     };
     document.addEventListener("visibilitychange", onVisible);
+    const applyOpen = (payload: OverlayOpenPayload) => {
+      sessionRef.current += 1;
+      setMode(payload.mode);
+      setSessionNonce((n) => n + 1);
+      setPendingDeleteConfirm(null);
+      if (payload.initial_query !== undefined) setQuery(payload.initial_query);
+      if (payload.initial_device_id !== undefined) setActiveDeviceId(payload.initial_device_id);
+      if (payload.initial_space !== undefined) setSpaceScope(payload.initial_space);
+      setPayloadHidden(payload.privacy_veil === true);
+      setTargetMeta((prev) => ({
+        appName: payload.target_app_name ?? prev.appName,
+        appId: payload.target_app_id ?? prev.appId,
+        isElevated: payload.target_is_elevated ?? false,
+        canAutoPaste: payload.can_auto_paste ?? true,
+        needsPastePermission: payload.needs_paste_permission ?? false,
+        peekSide: payload.peek_side ?? prev.peekSide,
+      }));
+      if (payload.initial_space !== undefined) spaceScopeRef.current = payload.initial_space;
+      // Before the clips from last time are drawn, not once the refresh below has finished.
+      if (payload.spaces && !isOlderSpacesState(payload.spaces, latestSpacesRef.current)) {
+        latestSpacesRef.current = payload.spaces;
+        setSpaces(payload.spaces);
+      }
+      if (workOnly || latestSpacesRef.current?.work_safe) {
+        spaceScopeRef.current = "work";
+        setSpaceScope("work");
+      }
+      refresh.cancel();
+      void refreshWarmCache({ adoptSavedSpace: payload.initial_space === undefined });
+    };
+    let listening = true;
+    const applyWorkOpen = ({ id, payload }: WorkOverlayOpen) => {
+      if (!listening || id <= latestWorkOpen.current) return;
+      latestWorkOpen.current = id;
+      syncPendingRemovals();
+      applyOpen(payload);
+      setWorkOpenId(id);
+    };
+    const openListener = workOnly
+      ? api.onWorkOverlayOpen(applyWorkOpen)
+      : api.onOverlayOpen(applyOpen);
+    if (workOnly) {
+      void openListener
+        .then(() => listening ? api.pendingWorkOverlay() : null)
+        .then((open) => { if (open) applyWorkOpen(open); })
+        .catch(() => {});
+    }
     const stops = [
-      api.onOverlayOpen((payload: OverlayOpenPayload) => {
-        sessionRef.current += 1;
-        setMode(payload.mode);
-        setSessionNonce((n) => n + 1);
-        setPendingDeleteConfirm(null);
-        if (payload.initial_query !== undefined) setQuery(payload.initial_query);
-        if (payload.initial_device_id !== undefined) setActiveDeviceId(payload.initial_device_id);
-        if (payload.initial_space !== undefined) setSpaceScope(payload.initial_space);
-        setPayloadHidden(payload.privacy_veil === true);
-        setTargetMeta((prev) => ({
-          appName: payload.target_app_name ?? prev.appName,
-          appId: payload.target_app_id ?? prev.appId,
-          isElevated: payload.target_is_elevated ?? false,
-          canAutoPaste: payload.can_auto_paste ?? true,
-          needsPastePermission: payload.needs_paste_permission ?? false,
-          peekSide: payload.peek_side ?? prev.peekSide,
-        }));
-        if (payload.initial_space !== undefined) spaceScopeRef.current = payload.initial_space;
-        // Before the clips from last time are drawn, not once the refresh below has finished.
-        if (payload.spaces && !isOlderSpacesState(payload.spaces, latestSpacesRef.current)) {
-          latestSpacesRef.current = payload.spaces;
-          setSpaces(payload.spaces);
-        }
-        if (latestSpacesRef.current?.work_safe) {
-          spaceScopeRef.current = "work";
-          setSpaceScope("work");
-        }
-        refresh.cancel();
-        void refreshWarmCache({ adoptSavedSpace: payload.initial_space === undefined });
-      }),
+      openListener,
+      // This page no longer gets the openings, so end its session here instead.
+      api.onOverlayReplaced(() => { sessionRef.current += 1; }),
       api.onEngineChanged(onEngineChanged),
       api.onOtpArrival((arrival) => {
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);
@@ -328,7 +356,7 @@ export function QuickOverlayHost() {
         // Other Space settings change too. The view follows only a new choice of Space.
         const chosenElsewhere = nextSpaces.active_scope !== savedScopeRef.current;
         savedScopeRef.current = nextSpaces.active_scope;
-        const scope = nextSpaces.work_safe ? "work" : chosenElsewhere ? nextSpaces.active_scope : spaceScopeRef.current;
+        const scope = workOnly || nextSpaces.work_safe ? "work" : chosenElsewhere ? nextSpaces.active_scope : spaceScopeRef.current;
         setSpaceScope(scope);
         void api.getShelfTabState(scope).then(setTabState, () => {});
       }),
@@ -338,11 +366,12 @@ export function QuickOverlayHost() {
     ];
     for (const s of stops) void s.catch(() => {});
     return () => {
+      listening = false;
       refresh.cancel();
       document.removeEventListener("visibilitychange", onVisible);
       for (const s of stops) void s.then((u) => u(), () => {});
     };
-  }, [refreshWarmCache]);
+  }, [refreshWarmCache, syncPendingRemovals, workOnly]);
 
   const handlePasteItem = useCallback(
     (item: PasteItemDto, opts: { plainTextOnly: boolean; autoPaste: boolean }) => {
@@ -539,24 +568,26 @@ export function QuickOverlayHost() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [pendingDeleteConfirm, privacyVeil, pendingRemovals.canUndo, handleUndoLastDelete]);
 
-  const workSafe = Boolean(spaces ? spaces.work_safe : tabState?.work_safe);
-  const spacesEnabled = Boolean(spaces ? spaces.enabled : tabState?.spaces_enabled);
+  const workSafe = workOnly || Boolean(spaces ? spaces.work_safe : tabState?.work_safe);
+  const spacesEnabled = workOnly || Boolean(spaces ? spaces.enabled : tabState?.spaces_enabled);
 
   const foundItems = useHistorySearch(query, !privacyVeil, items);
   const visibleItems = useMemo(() => {
     const loaded = new Set(items.map((it) => it.id));
     const all = foundItems.length ? [...items, ...foundItems.filter((it) => !loaded.has(it.id))] : items;
-    return pendingRemovals.hiddenIds.size === 0 ? all : all.filter((it) => !pendingRemovals.hiddenIds.has(it.id));
-  }, [items, foundItems, pendingRemovals.hiddenIds]);
+    return workOnly || pendingRemovals.hiddenIds.size > 0
+      ? all.filter((it) => (!workOnly || resolveClipSpace(it) === "work") && !pendingRemovals.hiddenIds.has(it.id))
+      : all;
+  }, [items, foundItems, pendingRemovals.hiddenIds, workOnly]);
 
   itemsRef.current = visibleItems;
 
   const visibleActiveOtps = useMemo(
     () =>
-      pendingRemovals.hiddenIds.size === 0
-        ? activeOtps
-        : activeOtps.filter((it) => !pendingRemovals.hiddenIds.has(it.id)),
-    [activeOtps, pendingRemovals.hiddenIds],
+      workOnly || pendingRemovals.hiddenIds.size > 0
+        ? activeOtps.filter((it) => (!workOnly || resolveClipSpace(it) === "work") && !pendingRemovals.hiddenIds.has(it.id))
+        : activeOtps,
+    [activeOtps, pendingRemovals.hiddenIds, workOnly],
   );
 
   const handleSwitchMode = useCallback(

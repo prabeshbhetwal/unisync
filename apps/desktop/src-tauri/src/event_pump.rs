@@ -6,7 +6,8 @@
 //! updates, tray status/tooltip updates, or `unisync://changed` notifications are ever dropped.
 
 use crate::overlay_windows::{
-    AMBIENT_HUD_LABEL, MAIN_WINDOW_LABEL, QUICK_OVERLAY_LABEL, SHELF_POPOVER_LABEL,
+    AMBIENT_HUD_LABEL, MAIN_WINDOW_LABEL, QUICK_OVERLAY_LABEL, QUICK_OVERLAY_LABELS,
+    SHELF_POPOVER_LABEL, WORK_OVERLAY_LABEL,
 };
 use crate::peer_name_for_engine;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,8 +25,9 @@ use unisync_protocol::{PasteMutation, PasteRecord};
 use uuid::Uuid;
 
 /// Auxiliary overlay labels that may be visible while `main` is closed/minimized to tray.
-pub(crate) const AUXILIARY_WINDOW_LABELS: [&str; 3] = [
+pub(crate) const AUXILIARY_WINDOW_LABELS: [&str; 4] = [
     QUICK_OVERLAY_LABEL,
+    WORK_OVERLAY_LABEL,
     AMBIENT_HUD_LABEL,
     SHELF_POPOVER_LABEL,
 ];
@@ -46,7 +48,8 @@ pub(crate) fn is_active_transfer_status(status: TransferStatus) -> bool {
 /// Only explicit shutdown (`shutting_down == true`) permits persistent windows (`main` and
 /// pre-warmed `quick-overlay`) to close and terminate.
 pub(crate) fn should_prevent_window_close(window_label: &str, shutting_down: bool) -> bool {
-    !shutting_down && matches!(window_label, MAIN_WINDOW_LABEL | QUICK_OVERLAY_LABEL)
+    !shutting_down
+        && (window_label == MAIN_WINDOW_LABEL || QUICK_OVERLAY_LABELS.contains(&window_label))
 }
 
 /// Returns `true` if a `RunEvent::ExitRequested` must be prevented (`api.prevent_exit()`).

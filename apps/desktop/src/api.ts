@@ -28,6 +28,7 @@ import type {
   OtpExpiredEventDto,
   OverlayMode,
   OverlayOpenPayload,
+  WorkOverlayOpen,
   PairingJoinDetails,
   PairingOfferDto,
   PasteItemDto,
@@ -1959,6 +1960,10 @@ export const api = {
   hideQuickOverlay: () =>
     invokeWithFallback<void>("hide_quick_overlay", undefined, () => undefined),
 
+  pendingWorkOverlay: () => invoke<WorkOverlayOpen | null>("pending_work_overlay"),
+
+  acknowledgeWorkOverlay: (id: number) => invoke<void>("acknowledge_work_overlay", { id }),
+
   switchQuickOverlayMode: (mode: OverlayMode, payload?: Partial<OverlayOpenPayload>) =>
     invokeWithFallback<void>(
       "switch_quick_overlay_mode",
@@ -2145,6 +2150,13 @@ export const api = {
   // Aether v5.1 Events
   onOverlayOpen: (handler: (payload: OverlayOpenPayload) => void): Promise<UnlistenFn> =>
     listenWithFallback<OverlayOpenPayload>("unisync://overlay-open", handler),
+
+  onWorkOverlayOpen: (handler: (event: WorkOverlayOpen) => void): Promise<UnlistenFn> =>
+    listenWithFallback("unisync://work-overlay-open", handler),
+
+  /** The other quick overlay window opened in place of this one. */
+  onOverlayReplaced: (handler: () => void): Promise<UnlistenFn> =>
+    listenWithFallback("unisync://overlay-replaced", handler),
 
   onAmbientHudUpdated: (handler: (state: AmbientHudStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<AmbientHudStateDto>("unisync://ambient-hud", handler),

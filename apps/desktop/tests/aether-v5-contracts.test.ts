@@ -280,10 +280,12 @@ describe("Aether v5.1 Static Hygiene & Window Routing (CD-01 through CD-19)", ()
     }
   });
 
-  test("main.tsx routes all 4 Aether v5.1 auxiliary window surfaces plus Main Split App (CD-12)", () => {
+  test("main.tsx routes every overlay surface and the main window (CD-12)", () => {
     const mainSource = readFileSync(path.join(srcDir, "main.tsx"), "utf8");
     expect(mainSource).toContain('case "quick-overlay":');
     expect(mainSource).toContain("<QuickOverlayHost />");
+    expect(mainSource).toContain('case "quick-overlay-work":');
+    expect(mainSource).toContain("<QuickOverlayHost workOnly />");
     expect(mainSource).toContain('case "ambient-hud":');
     expect(mainSource).toContain("<AmbientHudWindow />");
     expect(mainSource).toContain('case "shelf-popover":');
