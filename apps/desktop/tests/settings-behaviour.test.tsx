@@ -338,6 +338,15 @@ test("each deleted rule keeps its own Undo", async () => {
   expect(button("Undo")).toBeUndefined();
 });
 
+test("a late answer is not announced in Settings when something newer is shown", async () => {
+  answers.set_work_safe = { ...spacesWith([RULE], 2), work_safe: true };
+  await mount({ initialTab: "spaces", spacesState: spacesWith([RULE], 1), onSpacesStateChange: () => spacesWith([RULE], 3) });
+  const box = [...document.querySelectorAll("label.setting-row")].find(l => l.textContent?.startsWith("Work Safe"))!.querySelector("input")!;
+  await act(async () => box.click());
+  expect(calls.some(c => c.command === "set_work_safe")).toBe(true);
+  expect(notes).toEqual([]);
+});
+
 test("switching a rule right after editing it keeps the edit", async () => {
   let finish!: (next: unknown) => void;
   answers.upsert_space_routing_rule = new Promise(done => { finish = done; });

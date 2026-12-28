@@ -2294,21 +2294,14 @@ fn trigger_quick_overlay_from_hotkey(
         return;
     }
 
-    let work_safe = state.engine.get_spaces_state().work_safe;
-
     if already_open {
-        let partial = overlay_windows::OverlayOpenPartialPayload {
-            work_safe: Some(work_safe),
-            ..Default::default()
-        };
         if let Err(err) =
-            overlay_windows::switch_quick_overlay_mode(app, &state.overlays, mode, Some(partial))
+            overlay_windows::switch_quick_overlay_mode(app, &state.overlays, mode, None)
         {
             warn!("failed switching quick-overlay mode via hotkey: {err}");
         }
     } else {
-        let mut payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
-        payload.work_safe = Some(work_safe);
+        let payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
         if let Err(err) = overlay_windows::open_quick_overlay(app, &state.overlays, payload) {
             warn!("failed opening quick-overlay via hotkey: {err}");
         }

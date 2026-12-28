@@ -102,7 +102,6 @@ export function QuickOverlayHost() {
   const { hidden } = useContentPrivacy();
   const [payloadHidden, setPayloadHidden] = useState(false);
   const privacyVeil = hidden || payloadHidden;
-  const [workSafeHint, setWorkSafeHint] = useState(false);
   const latestSpacesRef = useRef<SpacesStateDto | null>(null);
   const [localOnlyDelete, setLocalOnlyDelete] = useState(false);
   const [targetMeta, setTargetMeta] = useState<{
@@ -213,7 +212,6 @@ export function QuickOverlayHost() {
           const spaceState = shown && isOlderSpacesState(readSpaces, shown) ? shown : readSpaces;
           latestSpacesRef.current = spaceState;
           setSpaces(spaceState);
-          setWorkSafeHint(Boolean(spaceState.work_safe));
           savedScopeRef.current = spaceState.active_scope;
           // Only opening the window takes the saved Space. Later refreshes keep the one chosen here.
           if (spaceState.work_safe) setSpaceScope("work");
@@ -295,7 +293,6 @@ export function QuickOverlayHost() {
         if (payload.initial_device_id !== undefined) setActiveDeviceId(payload.initial_device_id);
         if (payload.initial_space !== undefined) setSpaceScope(payload.initial_space);
         setPayloadHidden(payload.privacy_veil === true);
-        if (typeof payload.work_safe === "boolean") setWorkSafeHint(payload.work_safe);
         setTargetMeta((prev) => ({
           appName: payload.target_app_name ?? prev.appName,
           appId: payload.target_app_id ?? prev.appId,
@@ -305,6 +302,15 @@ export function QuickOverlayHost() {
           peekSide: payload.peek_side ?? prev.peekSide,
         }));
         if (payload.initial_space !== undefined) spaceScopeRef.current = payload.initial_space;
+        // Before the clips from last time are drawn, not once the refresh below has finished.
+        if (payload.spaces && !isOlderSpacesState(payload.spaces, latestSpacesRef.current)) {
+          latestSpacesRef.current = payload.spaces;
+          setSpaces(payload.spaces);
+        }
+        if (latestSpacesRef.current?.work_safe) {
+          spaceScopeRef.current = "work";
+          setSpaceScope("work");
+        }
         refresh.cancel();
         void refreshWarmCache({ adoptSavedSpace: payload.initial_space === undefined });
       }),
@@ -319,7 +325,6 @@ export function QuickOverlayHost() {
         if (isOlderSpacesState(nextSpaces, latestSpacesRef.current)) return;
         latestSpacesRef.current = nextSpaces;
         setSpaces(nextSpaces);
-        setWorkSafeHint(Boolean(nextSpaces.work_safe));
         // Other Space settings change too. The view follows only a new choice of Space.
         const chosenElsewhere = nextSpaces.active_scope !== savedScopeRef.current;
         savedScopeRef.current = nextSpaces.active_scope;
@@ -534,8 +539,8 @@ export function QuickOverlayHost() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [pendingDeleteConfirm, privacyVeil, pendingRemovals.canUndo, handleUndoLastDelete]);
 
-  const workSafe = Boolean(spaces ? spaces.work_safe : (tabState?.work_safe ?? workSafeHint));
-  const spacesEnabled = Boolean(spaces?.enabled || tabState?.spaces_enabled);
+  const workSafe = Boolean(spaces ? spaces.work_safe : tabState?.work_safe);
+  const spacesEnabled = Boolean(spaces ? spaces.enabled : tabState?.spaces_enabled);
 
   const foundItems = useHistorySearch(query, !privacyVeil, items);
   const visibleItems = useMemo(() => {
@@ -677,6 +682,7 @@ export function QuickOverlayHost() {
           onQueryChange={setQuery}
           activeDeviceId={activeDeviceId}
           onActiveDeviceChange={setActiveDeviceId}
+          spacesEnabled={spacesEnabled}
           spaceScope={spaceScope}
           onSpaceScopeChange={(next) => {
             setSpaceScope(next);

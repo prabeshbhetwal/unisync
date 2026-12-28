@@ -1411,6 +1411,51 @@ for (const mode of ["shelf", "stack"] as const) {
   });
 }
 
+for (const mode of ["shelf", "stack"] as const) {
+  test(`${mode}: opening while Work Safe is on never shows the personal clips it still holds`, async () => {
+    const previous = { ...replies };
+    const spaces = (work_safe: boolean, revision: number) =>
+      ({ enabled: true, active_scope: "both", work_safe, device_roles: {}, routing_rules: [], revision });
+    replies.get_spaces_state = spaces(false, 1);
+    replies.list_items = [{ ...clip, id: "w", preview_text: "work clip", space_id: "work" }, { ...clip, id: "p", preview_text: "home clip", space_id: "personal" }];
+    try {
+      await openOverlay(mode);
+      expect(document.body.textContent).toContain("home clip");
+      // The refresh never finishes and no Spaces event arrives. The opening itself has to be enough.
+      replies.get_spaces_state = new Promise(() => {});
+      await act(() => emit("unisync://overlay-open", { mode, privacy_veil: false, can_auto_paste: true, initial_space: "personal", spaces: spaces(true, 2) }));
+      expect(document.body.textContent).not.toContain("home clip");
+      expect(document.body.textContent).toContain("work clip");
+      // An opening that was sent earlier can't take it back.
+      await act(() => emit("unisync://overlay-open", { mode, privacy_veil: false, can_auto_paste: true, spaces: spaces(false, 1) }));
+      expect(document.body.textContent).not.toContain("home clip");
+    } finally {
+      Object.assign(replies, previous);
+    }
+  });
+}
+
+test("a late answer never announces Work Safe after it was turned off again", async () => {
+  const previous = replies.get_spaces_state;
+  const spaces = (work_safe: boolean, revision: number) =>
+    ({ active_scope: "personal", enabled: true, work_safe, device_roles: {}, routing_rules: [], revision });
+  let answer!: (next: unknown) => void;
+  replies.get_spaces_state = spaces(false, 1);
+  replies.set_work_safe = new Promise(done => { answer = done; });
+  try {
+    await mount(<App />);
+    await clickButton("Work Safe");
+    await act(() => emit("unisync://spaces-changed", spaces(false, 3)));
+    await act(async () => { answer(spaces(true, 2)); await Bun.sleep(5); });
+    expect(document.body.textContent).not.toContain("Work Safe is on");
+    expect(document.body.textContent).not.toContain("Work Safe on");
+    expect(document.body.textContent).not.toContain("Personal clips are hidden");
+  } finally {
+    replies.get_spaces_state = previous;
+    delete replies.set_work_safe;
+  }
+});
+
 test("the Space chosen in the Shelf survives unrelated changes", async () => {
   const previous = replies.get_spaces_state;
   const spaces = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };

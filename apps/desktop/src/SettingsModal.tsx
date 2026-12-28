@@ -889,7 +889,8 @@ export interface SettingsModalProps {
   appearance: Appearance;
   changeAppearance: (value: Appearance) => void;
   spacesState: SpacesStateDto;
-  onSpacesStateChange: (next: SpacesStateDto) => unknown;
+  /** Returns what is shown now, which is not `next` when something newer got there first. */
+  onSpacesStateChange: (next: SpacesStateDto) => SpacesStateDto | void;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
   /** Optional host-sequenced hotkey save handler shared with host reads. */
@@ -1278,12 +1279,13 @@ export function SettingsModal({
 
   const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
 
-  /** One change at a time, in the order they were made. Each starts from the result of the one before. */
+  /** One change at a time, in the order they were made. Each starts from the result of the one before.
+   *  Answers with the state now shown, so a message never announces something already undone. */
   function changeSpaces(change: (latest: SpacesStateDto) => Promise<SpacesStateDto>) {
     const done = spacesChange.current.then(() => change(latestSpaces.current)).then(next => {
-      if (!isOlderSpacesState(next, latestSpaces.current)) latestSpaces.current = next;
-      onSpacesStateChange(next);
-      return next;
+      const shown = onSpacesStateChange(next) ?? next;
+      if (!isOlderSpacesState(shown, latestSpaces.current)) latestSpaces.current = shown;
+      return shown;
     });
     spacesChange.current = done.catch(() => {});
     return done;
@@ -1621,8 +1623,8 @@ export function SettingsModal({
                       onChange={async e => {
                         try {
                           const enabled = e.target.checked;
-                          const next = await changeSpaces(() => api.setSpacesEnabled(enabled));
-                          notify(next.enabled ? "Spaces turned on" : "Spaces turned off");
+                          const shown = await changeSpaces(() => api.setSpacesEnabled(enabled));
+                          if (shown.enabled === enabled) notify(enabled ? "Spaces turned on" : "Spaces turned off");
                         } catch (err) {
                           notify("Couldn't update Spaces", describeError(err).message);
                         }
@@ -1643,8 +1645,8 @@ export function SettingsModal({
                       onChange={async e => {
                         try {
                           const enabled = e.target.checked;
-                          const next = await changeSpaces(() => api.setWorkSafe(enabled));
-                          notify(next.work_safe ? "Work Safe is on" : "Work Safe is off");
+                          const shown = await changeSpaces(() => api.setWorkSafe(enabled));
+                          if (shown.work_safe === enabled) notify(enabled ? "Work Safe is on" : "Work Safe is off");
                         } catch (err) {
                           notify("Couldn't update Work Safe", describeError(err).message);
                         }

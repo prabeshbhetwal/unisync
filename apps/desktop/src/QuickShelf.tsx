@@ -230,6 +230,7 @@ export interface QuickShelfProps {
   onQueryChange: (q: string) => void;
   activeDeviceId: string | null;
   onActiveDeviceChange: (deviceId: string | null) => void;
+  spacesEnabled: boolean;
   spaceScope: SpaceScope;
   onSpaceScopeChange: (space: SpaceScope) => void;
   workSafe: boolean;
@@ -295,6 +296,7 @@ function VisibleQuickShelf({
   onQueryChange,
   activeDeviceId,
   onActiveDeviceChange,
+  spacesEnabled,
   spaceScope,
   onSpaceScopeChange,
   workSafe,
@@ -369,7 +371,6 @@ function VisibleQuickShelf({
     return () => window.clearInterval(t);
   }, [activeOtps.length, items]);
 
-  const spacesEnabled = Boolean(tabState?.spaces_enabled);
   const effectiveSpace: SpaceScope = workSafe ? "work" : spaceScope;
 
   const showTeamTab =

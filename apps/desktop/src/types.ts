@@ -421,7 +421,8 @@ export interface OverlayOpenPayload {
   initial_device_id?: string | null;
   initial_space?: SpaceScope;
   peek_side?: "right" | "left";
-  work_safe?: boolean;
+  /** Filled in by the app itself. */
+  spaces?: SpacesStateDto;
   privacy_veil?: boolean;
 }
 

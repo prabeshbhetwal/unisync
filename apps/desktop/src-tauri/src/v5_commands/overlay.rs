@@ -65,11 +65,8 @@ pub async fn set_content_hidden(
 pub async fn open_quick_overlay(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-    mut payload: OverlayOpenPayload,
+    payload: OverlayOpenPayload,
 ) -> Result<(), String> {
-    if payload.work_safe.is_none() {
-        payload.work_safe = Some(state.engine.get_spaces_state().work_safe);
-    }
     let _ = overlay_windows::open_quick_overlay(&app, &state.overlays, payload)?;
     Ok(())
 }
@@ -127,11 +124,7 @@ pub async fn switch_quick_overlay_mode(
     mode: OverlayMode,
     payload: Option<OverlayOpenPartialPayload>,
 ) -> Result<(), String> {
-    let mut partial = payload.unwrap_or_default();
-    if partial.work_safe.is_none() {
-        partial.work_safe = Some(state.engine.get_spaces_state().work_safe);
-    }
-    let _ = overlay_windows::switch_quick_overlay_mode(&app, &state.overlays, mode, Some(partial))?;
+    let _ = overlay_windows::switch_quick_overlay_mode(&app, &state.overlays, mode, payload)?;
     Ok(())
 }
 

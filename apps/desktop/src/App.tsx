@@ -540,13 +540,14 @@ export default function App() {
     experimental_auto_pop: false,
   });
   const latestSpacesRef = useRef<SpacesStateDto | null>(null);
-  /** Shows `next` unless something newer is already on screen. */
-  const applySpacesState = useCallback((next: SpacesStateDto) => {
-    if (isOlderSpacesState(next, latestSpacesRef.current)) return false;
+  /** Shows `next` unless something newer is already on screen. Returns what is shown. */
+  const applySpacesState = useCallback((next: SpacesStateDto): SpacesStateDto => {
+    const shown = latestSpacesRef.current;
+    if (shown && isOlderSpacesState(next, shown)) return shown;
     latestSpacesRef.current = next;
     setSpacesState(next);
     if (next.work_safe) setActiveSpace("work");
-    return true;
+    return next;
   }, []);
   const hotkeySeqRef = useRef(0);
   const hotkeyAppliedSeqRef = useRef(0);
@@ -1117,7 +1118,7 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     void api.getSpacesState().then(st => {
-      if (disposed || !applySpacesState(st)) return;
+      if (disposed || applySpacesState(st) !== st) return;
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
     void refreshHotkeyPrefs(() => disposed);
@@ -1653,9 +1654,11 @@ export default function App() {
   const toggleWorkSafe = useCallback(async () => {
     if (!spacesState.enabled) return;
     try {
-      const next = await api.setWorkSafe(!spacesState.work_safe);
-      applySpacesState(next);
-      if (next.work_safe) {
+      const wanted = !spacesState.work_safe;
+      const shown = applySpacesState(await api.setWorkSafe(wanted));
+      // Changed again somewhere else before the answer came. The switch already shows that.
+      if (shown.work_safe !== wanted) return;
+      if (wanted) {
         notify("Work Safe is on", "Personal clips are hidden");
       } else {
         notify("Work Safe is off", "Personal clips are visible again");
@@ -2688,7 +2691,7 @@ export default function App() {
   const reachablePeers = sortedPeers.filter(p => p.is_self || p.connected).length;
   const lightTheme = document.documentElement.dataset.theme === "light";
   const openOverlay = (mode: "stack" | "shelf") =>
-    api.openQuickOverlay({ mode, initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })
+    api.openQuickOverlay({ mode, initial_space: effectiveSpaceScope })
       .catch(error => notify(mode === "stack" ? "Couldn't open Copied Stack" : "Couldn't open Quick Shelf", String(error), { tone: "error" }));
   const resumeCapture = () => void run(() => api.setCaptureEnabled(true), "UniSync is saving what you copy again", "Couldn't resume capture");
   const selectedEditable = Boolean(

@@ -17,6 +17,8 @@ use crate::paste_stack::{
     now_unix_ms, paste_entry_from_record, PasteStackEntry, PasteStackItemMeta, PasteStackMode,
     PasteStackState, PasteStackStateDto,
 };
+use crate::v5_commands::dtos::{SpacesStateDto, EVENT_SPACES_CHANGED};
+use crate::v5_commands::spaces::spaces_state_to_dto;
 use crate::positioning::{
     compute_ambient_hud_placement, compute_peek_placement, compute_shelf_placement,
     compute_shelf_popover_placement, preserve_vertical_edge, resolve_monitor_and_place_stack,
@@ -141,8 +143,9 @@ pub struct OverlayOpenPayload {
     pub initial_space: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peek_side: Option<PeekSide>,
+    /// Always the engine's own state, so an overlay kept warm never opens on what it last knew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_safe: Option<bool>,
+    pub spaces: Option<SpacesStateDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_veil: Option<bool>,
 }
@@ -161,7 +164,7 @@ impl OverlayOpenPayload {
             initial_device_id: None,
             initial_space: None,
             peek_side: None,
-            work_safe: None,
+            spaces: None,
             privacy_veil: None,
         }
     }
@@ -179,7 +182,6 @@ pub struct OverlayOpenPartialPayload {
     pub initial_device_id: Option<String>,
     pub initial_space: Option<String>,
     pub peek_side: Option<PeekSide>,
-    pub work_safe: Option<bool>,
     pub privacy_veil: Option<bool>,
 }
 
@@ -1061,6 +1063,11 @@ fn needs_paste_permission() -> Option<bool> {
     None
 }
 
+fn current_spaces(app: &AppHandle) -> Option<SpacesStateDto> {
+    app.try_state::<Arc<crate::AppState>>()
+        .map(|state| spaces_state_to_dto(state.engine.get_spaces_state()))
+}
+
 /// Summons the pre-warmed `quick-overlay` window in either `"stack"` (Copied Stack) or `"shelf"`
 /// (Quick Shelf) mode, capturing the active external app + caret/cursor anchor, positioning via
 /// `positioning.rs`, and emitting `"unisync://overlay-open"`.
@@ -1126,6 +1133,12 @@ pub fn open_quick_overlay(
 
     *lock_unpoisoned(&runtime.active_mode) = payload.mode;
 
+    payload.spaces = current_spaces(app);
+    // The window is shown before it gets `EVENT_OVERLAY_OPEN`, so tell it about Work Safe first.
+    // Otherwise it could show the Personal clips it still holds from last time.
+    if let Some(spaces) = &payload.spaces {
+        let _ = app.emit_to(QUICK_OVERLAY_LABEL, EVENT_SPACES_CHANGED, spaces);
+    }
     let event = payload.clone();
     present_overlay(app, runtime, win, move |app| {
         #[cfg(target_os = "linux")]
@@ -1161,7 +1174,7 @@ pub fn switch_quick_overlay_mode(
         initial_device_id: partial.initial_device_id,
         initial_space: partial.initial_space,
         peek_side: partial.peek_side,
-        work_safe: partial.work_safe,
+        spaces: current_spaces(app),
         privacy_veil: partial.privacy_veil,
     };
 
@@ -2263,7 +2276,7 @@ mod tests {
             initial_device_id: None,
             initial_space: Some("work".into()),
             peek_side: Some(PeekSide::Right),
-            work_safe: Some(true),
+            spaces: None,
             privacy_veil: Some(false),
         };
         let json = serde_json::to_string(&open).expect("serialize OverlayOpenPayload");
