@@ -14,6 +14,7 @@ struct QuickShelfView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controller: QuickShelfController
     @State private var confirmingDelete = false
+    @State private var pinnedDeletion: [String]?
     @State private var detailItem: PasteItem?
     @State private var shareItem: PasteItem?
     @State private var showingPreferences = false
@@ -144,13 +145,11 @@ struct QuickShelfView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
         }
         .sheet(item: $detailItem) { item in
             PasteDetailSheet(item: item)
                 .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
         }
         .sheet(item: $shareItem) { item in
             NavigationStack { ShareSheetView(ids: [item.id], source: item) }
@@ -158,8 +157,14 @@ struct QuickShelfView: View {
                 .tint(appearance.accent.fg(for: effectiveScheme))
                 .presentationDetents([.medium, .large])
         }
+        .alert("Delete this pinned clip?", isPresented: Binding(
+            get: { pinnedDeletion != nil }, set: { if !$0 { pinnedDeletion = nil } }
+        ), presenting: pinnedDeletion) { ids in
+            Button("Delete", role: .destructive) { deleteClips(ids) }
+            Button("Cancel", role: .cancel) {}
+        }
         .alert(
-            "Rename Device Tab",
+            "Rename device tab",
             isPresented: Binding(
                 get: { renamingDevice != nil },
                 set: { presented in
@@ -178,7 +183,7 @@ struct QuickShelfView: View {
                 Task { await controller.renameDeviceTab(deviceId: targetId, alias: draft, isSelf: isSelf) }
             }
             if target.localAlias != nil && !target.isSelf {
-                Button("Reset Name") {
+                Button("Reset name") {
                     let targetId = target.deviceId
                     renamingDevice = nil
                     Task { await controller.renameDeviceTab(deviceId: targetId, alias: nil, isSelf: false) }
@@ -268,7 +273,7 @@ struct QuickShelfView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: locked ? "lock.fill" : scope.symbol)
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption.weight(.semibold))
                                 .accessibilityHidden(true)
                             Text(scope.title)
                                 .font(.caption.weight(.semibold))
@@ -276,14 +281,14 @@ struct QuickShelfView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(
                             isSelected
-                                ? spaceOnSolidColor(for: scope)
+                                ? appearance.accent.fg(for: effectiveScheme)
                                 : locked
                                     ? UniSyncTokens.color("text.disabled", effectiveScheme)
                                     : UniSyncTokens.color("text.secondary", effectiveScheme)
                         )
                         .background(
                             isSelected
-                                ? spaceAccentColor(for: scope)
+                                ? appearance.accent.color("subtle", for: effectiveScheme)
                                 : UniSyncTokens.color("surface.overlay", effectiveScheme),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
@@ -291,7 +296,7 @@ struct QuickShelfView: View {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .stroke(
                                     isSelected
-                                        ? spaceBorderColor(for: scope)
+                                        ? appearance.accent.color("border", for: effectiveScheme)
                                         : UniSyncTokens.color("border.subtle", effectiveScheme),
                                     lineWidth: 1
                                 )
@@ -305,7 +310,7 @@ struct QuickShelfView: View {
             }
 
             Text(spacesVisibilitySummary)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
         }
         .padding(12)
@@ -332,9 +337,9 @@ struct QuickShelfView: View {
         case .work:
             return "Showing Work clips, work/dual devices, and Team member devices."
         case .personal:
-            return "Showing Personal clips and personal/dual devices. Team device tabs are hidden; Team Inbox stays isolated."
+            return "Showing Personal clips and Personal or shared devices. Team device tabs are hidden; team inbox stays separate."
         case .both:
-            return "Showing Personal & Work clips across all eligible Circle and Team devices."
+            return "Showing Personal and Work clips from your devices and team devices."
         }
     }
 
@@ -351,13 +356,13 @@ struct QuickShelfView: View {
                 if let activeDevice = controller.activeDeviceDescriptor {
                     HStack(spacing: 4) {
                         Text(activeDevice.displayName)
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
                             .lineLimit(1)
                         Button {
                             Task { await controller.selectTab("all") }
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
+                                .font(.caption.weight(.semibold))
                                 .accessibilityHidden(true)
                         }
                         .buttonStyle(.plain)
@@ -390,7 +395,7 @@ struct QuickShelfView: View {
 
                 if !controller.query.isEmpty {
                     Text("\(controller.tabHits)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -410,13 +415,13 @@ struct QuickShelfView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(minHeight: 42)
+            .frame(minHeight: 44)
             .background(
                 UniSyncTokens.color("surface.raised", effectiveScheme),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(
                         searchFocused
                             ? appearance.accent.color("border", for: effectiveScheme)
@@ -443,18 +448,20 @@ struct QuickShelfView: View {
                     .foregroundStyle(
                         controller.typeFilter == .all
                             ? UniSyncTokens.color("text.secondary", effectiveScheme)
-                            : appearance.accent.onSolid(for: effectiveScheme)
+                            : appearance.accent.fg(for: effectiveScheme)
                     )
-                    .frame(width: 42, height: 42)
+                    .frame(width: 44, height: 44)
                     .background(
                         controller.typeFilter == .all
                             ? UniSyncTokens.color("surface.raised", effectiveScheme)
-                            : appearance.accent.solid(for: effectiveScheme),
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            : appearance.accent.color("subtle", for: effectiveScheme),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(controller.typeFilter == .all
+                                ? UniSyncTokens.color("border.subtle", effectiveScheme)
+                                : appearance.accent.color("border", for: effectiveScheme), lineWidth: 1)
                     )
             }
             .accessibilityLabel("Filter by content type: \(controller.typeFilter.title)")
@@ -477,15 +484,15 @@ struct QuickShelfView: View {
                                 ? appearance.accent.fg(for: effectiveScheme)
                                 : UniSyncTokens.color("text.secondary", effectiveScheme)
                         )
-                        .frame(width: 42, height: 42)
+                        .frame(width: 44, height: 44)
                         .background(
                             controller.isSelectionMode
                                 ? appearance.accent.color("subtle", for: effectiveScheme)
                                 : UniSyncTokens.color("surface.raised", effectiveScheme),
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(
                                     controller.isSelectionMode
                                         ? appearance.accent.color("border", for: effectiveScheme)
@@ -506,19 +513,19 @@ struct QuickShelfView: View {
                     Image(systemName: "slider.horizontal.3")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                        .frame(width: 42, height: 42)
+                        .frame(width: 44, height: 44)
                         .background(
                             UniSyncTokens.color("surface.raised", effectiveScheme),
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                         )
 
                     if controller.overflowDeviceCount > 0 {
                         Text("+\(controller.overflowDeviceCount)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
@@ -562,7 +569,7 @@ struct QuickShelfView: View {
                     if controller.showTeamTab {
                         utilityTabButton(
                             id: "team",
-                            title: "Team Inbox",
+                            title: "Team inbox",
                             symbol: "diamond.fill",
                             count: controller.teamTabBadgeCount,
                             isTeamStyle: true
@@ -575,9 +582,9 @@ struct QuickShelfView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text("+\(controller.overflowDeviceCount)")
-                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .font(.caption.weight(.semibold).monospacedDigit())
                                 Image(systemName: "chevron.down")
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption.weight(.semibold))
                                     .accessibilityHidden(true)
                             }
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
@@ -610,12 +617,8 @@ struct QuickShelfView: View {
         isTeamStyle: Bool
     ) -> some View {
         let isSelected = controller.activeTab == id
-        let selectedBg = isTeamStyle
-            ? UniSyncTokens.color("signal.team", effectiveScheme)
-            : appearance.accent.solid(for: effectiveScheme)
-        let selectedFg = isTeamStyle
-            ? UniSyncTokens.color("signal.teamInk", effectiveScheme)
-            : appearance.accent.onSolid(for: effectiveScheme)
+        let selectedBg = appearance.accent.color("subtle", for: effectiveScheme)
+        let selectedFg = appearance.accent.fg(for: effectiveScheme)
         let idleBorder = isTeamStyle
             ? UniSyncTokens.color("signal.teamBdr", effectiveScheme)
             : UniSyncTokens.color("border.subtle", effectiveScheme)
@@ -641,12 +644,12 @@ struct QuickShelfView: View {
 
                 if count > 0 {
                     Text("\(count)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .font(.caption.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(
                             isSelected
-                                ? selectedFg.opacity(0.22)
+                                ? UniSyncTokens.color("surface.raised", effectiveScheme)
                                 : isTeamStyle
                                     ? UniSyncTokens.color("signal.teamSub", effectiveScheme)
                                     : UniSyncTokens.color("surface.overlay", effectiveScheme),
@@ -661,7 +664,7 @@ struct QuickShelfView: View {
                 isSelected ? selectedBg : UniSyncTokens.color("surface.raised", effectiveScheme),
                 in: Capsule()
             )
-            .overlay(Capsule().stroke(isSelected ? selectedBg : idleBorder, lineWidth: 1))
+            .overlay(Capsule().stroke(isSelected ? appearance.accent.color("border", for: effectiveScheme) : idleBorder, lineWidth: 1))
             .frame(minHeight: 44)
         }
         .buttonStyle(.plain)
@@ -683,7 +686,7 @@ struct QuickShelfView: View {
                 ZStack(alignment: .bottomTrailing) {
                     Image(systemName: tab.platformSymbol)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(isSelected ? appearance.accent.onSolid(for: effectiveScheme) : tint)
+                        .foregroundStyle(isSelected ? appearance.accent.fg(for: effectiveScheme) : tint)
                         .opacity(tab.online ? 1.0 : 0.55)
                         .accessibilityHidden(true)
 
@@ -697,7 +700,7 @@ struct QuickShelfView: View {
                         .overlay(
                             Circle().stroke(
                                 isSelected
-                                    ? appearance.accent.solid(for: effectiveScheme)
+                                    ? appearance.accent.color("subtle", for: effectiveScheme)
                                     : UniSyncTokens.color("surface.raised", effectiveScheme),
                                 lineWidth: 1.2
                             )
@@ -707,19 +710,19 @@ struct QuickShelfView: View {
 
                 if tab.isTeam, let monogram = tab.teamMonogram {
                     Text(monogram)
-                        .font(.system(.caption2, design: .monospaced).weight(.bold))
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .foregroundStyle(
                             isSelected
-                                ? appearance.accent.onSolid(for: effectiveScheme)
+                                ? appearance.accent.fg(for: effectiveScheme)
                                 : UniSyncTokens.color("signal.team", effectiveScheme)
                         )
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
                         .background(
                             isSelected
-                                ? appearance.accent.onSolid(for: effectiveScheme).opacity(0.2)
+                                ? UniSyncTokens.color("surface.raised", effectiveScheme)
                                 : UniSyncTokens.color("signal.teamSub", effectiveScheme),
-                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
 
@@ -736,10 +739,10 @@ struct QuickShelfView: View {
 
                 if tab.isPinnedTab {
                     Image(systemName: "pin.fill")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(
                             isSelected
-                                ? appearance.accent.onSolid(for: effectiveScheme).opacity(0.85)
+                                ? appearance.accent.fg(for: effectiveScheme)
                                 : UniSyncTokens.color("text.tertiary", effectiveScheme)
                         )
                         .accessibilityHidden(true)
@@ -747,12 +750,12 @@ struct QuickShelfView: View {
 
                 if count > 0 || !controller.query.isEmpty {
                     Text("\(count)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .font(.caption.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(
                             isSelected
-                                ? appearance.accent.onSolid(for: effectiveScheme).opacity(0.22)
+                                ? UniSyncTokens.color("surface.raised", effectiveScheme)
                                 : UniSyncTokens.color("surface.overlay", effectiveScheme),
                             in: Capsule()
                         )
@@ -760,21 +763,21 @@ struct QuickShelfView: View {
             }
             .foregroundStyle(
                 isSelected
-                    ? appearance.accent.onSolid(for: effectiveScheme)
+                    ? appearance.accent.fg(for: effectiveScheme)
                     : UniSyncTokens.color("text.primary", effectiveScheme)
             )
             .padding(.horizontal, 12)
             .frame(minHeight: 34)
             .background(
                 isSelected
-                    ? appearance.accent.solid(for: effectiveScheme)
+                    ? appearance.accent.color("subtle", for: effectiveScheme)
                     : UniSyncTokens.color("surface.raised", effectiveScheme),
                 in: Capsule()
             )
             .overlay(
                 Capsule().stroke(
                     isSelected
-                        ? appearance.accent.solid(for: effectiveScheme)
+                        ? appearance.accent.color("border", for: effectiveScheme)
                         : tab.isTeam
                             ? UniSyncTokens.color("signal.teamBdr", effectiveScheme)
                             : UniSyncTokens.color("border.subtle", effectiveScheme),
@@ -807,23 +810,23 @@ struct QuickShelfView: View {
         Button {
             Task { await controller.togglePinDeviceTab(deviceId: tab.deviceId, currentlyPinned: tab.isPinnedTab) }
         } label: {
-            Label(tab.isPinnedTab ? "Unpin Tab" : "Pin Tab", systemImage: tab.isPinnedTab ? "pin.slash" : "pin")
+            Label(tab.isPinnedTab ? "Unpin tab" : "Pin tab", systemImage: tab.isPinnedTab ? "pin.slash" : "pin")
         }
 
         Button {
             renamingDevice = tab
             renameDraft = tab.localAlias ?? tab.displayName
         } label: {
-            Label("Rename Tab…", systemImage: "pencil")
+            Label("Rename tab…", systemImage: "pencil")
         }
 
         Button {
             Task { await controller.setDefaultTab(tab.deviceId) }
         } label: {
-            Label("Set as Default Tab", systemImage: "star")
+            Label("Set as default tab", systemImage: "star")
         }
 
-        Menu("Colour") {
+        Menu("Color") {
             ForEach(0..<8, id: \.self) { slot in
                 Button {
                     Task { await controller.setDeviceTint(deviceId: tab.deviceId, colorSlot: slot) }
@@ -837,7 +840,7 @@ struct QuickShelfView: View {
         }
 
         if controller.spacesEnabled && !tab.isTeam {
-            Menu("Space for This Device") {
+            Menu("Space for this device") {
                 ForEach(ShelfDeviceSpaceRole.allCases) { role in
                     Button {
                         Task { await controller.setDeviceSpaceRole(deviceId: tab.deviceId, role: role) }
@@ -856,13 +859,13 @@ struct QuickShelfView: View {
         Button(role: .destructive) {
             Task { await controller.setDeviceTabHidden(deviceId: tab.deviceId, hidden: true) }
         } label: {
-            Label("Hide Tab", systemImage: "eye.slash")
+            Label("Hide tab", systemImage: "eye.slash")
         }
 
         Button {
             Task { await controller.resetPreferences(deviceId: tab.deviceId) }
         } label: {
-            Label("Reset Tab Preferences", systemImage: "arrow.counterclockwise")
+            Label("Reset tab preferences", systemImage: "arrow.counterclockwise")
         }
     }
 
@@ -893,7 +896,7 @@ struct QuickShelfView: View {
 
                 Spacer(minLength: 4)
 
-                Button("Search All") {
+                Button("Search all") {
                     Task { await controller.selectTab("all") }
                 }
                 .font(.caption.weight(.semibold))
@@ -912,9 +915,9 @@ struct QuickShelfView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text(hit.deviceName)
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption.weight(.semibold))
                                 Text("\(hit.hitCount)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                             }
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
@@ -988,7 +991,7 @@ struct QuickShelfView: View {
                 controller.dismissUndoBanner()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
             }
             .buttonStyle(.plain)
@@ -1075,18 +1078,17 @@ struct QuickShelfView: View {
                                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                         }
 
-                        Button(role: .destructive) {
-                            if selectedIds.count > 1 { confirmingDelete = true } else { deleteClips(selectedIds) }
+                        Button {
+                            if selectedIds.count > 1 { confirmingDelete = true } else { requestDelete(selectedIds) }
                         } label: {
                             Label("Delete", systemImage: "trash")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                         }
                         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                         .confirmationDialog(
                             "Delete \(selectedIds.count) clips?", isPresented: $confirmingDelete, titleVisibility: .visible
                         ) {
-                            Button("Delete \(selectedIds.count) Clips", role: .destructive) { deleteClips(selectedIds) }
+                            Button("Delete \(selectedIds.count) clips", role: .destructive) { deleteClips(selectedIds) }
                             Button("Cancel", role: .cancel) {}
                         } message: {
                             Text("You can undo a single delete, but not this one.")
@@ -1140,7 +1142,7 @@ struct QuickShelfView: View {
                     .font(.title2)
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     .accessibilityHidden(true)
-                Text("Quick Shelf Unavailable")
+                Text("Quick Shelf unavailable")
                     .font(.headline)
                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                 Text(message)
@@ -1189,7 +1191,7 @@ struct QuickShelfView: View {
                     if controller.isLoadingMore {
                         ProgressView().controlSize(.small)
                     }
-                    Text(controller.isLoadingMore ? "Loading more…" : "Load More Clips")
+                    Text(controller.isLoadingMore ? "Loading more…" : "Load more clips")
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -1230,20 +1232,20 @@ struct QuickShelfView: View {
         ContentUnavailableView {
             Label(emptyPersonalTitle, systemImage: emptyPersonalSymbol)
         } description: {
-            Text(emptyPersonalDescription)
+            Text(emptyPersonalDescription).foregroundStyle(.secondaryText)
         } actions: {
             if shouldShowCrossDeviceEscapeBanner {
-                Button("Search All (\(controller.remoteHitTotal))") {
+                Button("Search all (\(controller.remoteHitTotal))") {
                     Task { await controller.selectTab("all") }
                 }
                 .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
             } else if !controller.query.isEmpty || controller.typeFilter != .all {
-                Button("Reset Filters") {
+                Button("Reset filters") {
                     Task { await controller.clearSearchAndFilters() }
                 }
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
             } else if controller.activeTab != "all" {
-                Button("Show All Devices") {
+                Button("Show all devices") {
                     Task { await controller.selectTab("all") }
                 }
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
@@ -1259,7 +1261,7 @@ struct QuickShelfView: View {
         if controller.activeTab == "pinned" { return "No pinned clips" }
         if !controller.query.isEmpty { return "No matching clips" }
         if controller.typeFilter != .all { return "No \(controller.typeFilter.title.lowercased())" }
-        if controller.workSafe { return "No Work Space clips" }
+        if controller.workSafe { return "No Work clips" }
         return "Quick Shelf is empty"
     }
 
@@ -1272,7 +1274,7 @@ struct QuickShelfView: View {
 
     private var emptyPersonalDescription: String {
         if shouldShowCrossDeviceEscapeBanner {
-            return "Matches were found on other devices in your Circle."
+            return "There are matches on your other devices."
         }
         if controller.workSafe {
             return "Work Safe is active. Personal clips remain hidden until unlocked."
@@ -1298,7 +1300,7 @@ struct QuickShelfView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "key.fill")
-                            .font(.caption.weight(.bold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("signal.amber", effectiveScheme))
                             .accessibilityHidden(true)
 
@@ -1318,7 +1320,7 @@ struct QuickShelfView: View {
                         if let countdown {
                             HStack(spacing: 4) {
                                 Image(systemName: "timer")
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption.weight(.semibold))
                                     .accessibilityHidden(true)
                                 Text(countdown)
                                     .font(.caption.weight(.semibold).monospacedDigit())
@@ -1340,9 +1342,8 @@ struct QuickShelfView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)
-                            .font(.system(.title2, design: .monospaced).weight(.bold))
-                            .tracking(2)
+                        OtpCodeText(otp: otp, masked: masked)
+                            .font(.system(.title2, design: .monospaced).weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
 
                         Spacer()
@@ -1353,23 +1354,23 @@ struct QuickShelfView: View {
                             Image(systemName: masked ? "eye" : "eye.slash")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                                .frame(minWidth: 40, minHeight: 40)
+                                .frame(minWidth: 44, minHeight: 44)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(masked ? "Reveal code" : "Mask code")
+                        .accessibilityLabel(masked ? "Show code" : "Hide code")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
                         UniSyncTokens.color("code.bg", effectiveScheme),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
 
                     HStack(spacing: 8) {
                         Button {
                             performCopy(clip, mode: .default, burnOtp: true)
                         } label: {
-                    Label("Copy & Burn", systemImage: "bolt.fill")
+                            Label("Copy and delete", systemImage: "doc.on.doc")
                                 .font(.footnote.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
@@ -1382,8 +1383,8 @@ struct QuickShelfView: View {
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                 .frame(width: 44, height: 44)
-                                .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1))
+                                .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Copy verification code")
@@ -1394,15 +1395,15 @@ struct QuickShelfView: View {
                                 store.refresh()
                             }
                         } label: {
-                            Image(systemName: "flame.fill")
+                            Image(systemName: "trash")
                                 .font(.footnote.weight(.semibold))
-                                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                 .frame(width: 44, height: 44)
-                                .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1))
+                                .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Burn code")
+                        .accessibilityLabel("Delete code")
                     }
 
                     HStack(spacing: 6) {
@@ -1410,7 +1411,7 @@ struct QuickShelfView: View {
                         Text("·")
                         Text("Kept at the top")
                         Spacer()
-                        Menu("Not a Code") {
+                        Menu("Not a code") {
                             NotACodeButtons { suppressSender in
                                 Task {
                                     _ = await controller.performClipAction(.dismissOtp, itemId: clip.id, suppressSender: suppressSender)
@@ -1428,10 +1429,10 @@ struct QuickShelfView: View {
                 .padding(14)
                 .background(
                     UniSyncTokens.color("surface.raised", effectiveScheme),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(UniSyncTokens.color("signal.amberBdr", effectiveScheme), lineWidth: 1.5)
                 )
             }
@@ -1469,10 +1470,14 @@ struct QuickShelfView: View {
                             .accessibilityHidden(true)
                     }
 
+                    // The card holds real buttons, so this label is what opens it for VoiceOver and Switch Control.
                     Text(clip.typeDisplayLabel)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                         .lineLimit(1)
+                        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+                        .accessibilityHint(controller.isSelectionMode ? "Selects this clip" : "Opens details")
+                        .accessibilityAction { openOrSelect(clip, pasteItem: pasteItem) }
 
                     if controller.spacesEnabled {
                         spaceBadge(clip.spaceId, isBridged: clip.isBridged)
@@ -1480,7 +1485,7 @@ struct QuickShelfView: View {
 
                     if clip.keptOffline {
                         Image(systemName: "arrow.down.to.line.circle.fill")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
                             .accessibilityLabel("Kept offline")
                     }
@@ -1543,7 +1548,7 @@ struct QuickShelfView: View {
                 // Footer
                 HStack(spacing: 6) {
                     Image(systemName: originDev?.platformSymbol ?? "laptopcomputer")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(tint)
                         .opacity(originOnline ? 1.0 : 0.5)
                         .accessibilityHidden(true)
@@ -1565,7 +1570,7 @@ struct QuickShelfView: View {
                     Spacer(minLength: 4)
 
                     ClipAge(date: clip.updatedAt)
-                        .font(.caption2.monospacedDigit())
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                         .lineLimit(1)
 
@@ -1584,11 +1589,11 @@ struct QuickShelfView: View {
             isSelected
                 ? appearance.accent.color("subtle", for: effectiveScheme)
                 : UniSyncTokens.color("surface.raised", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
                     isSelected
                         ? appearance.accent.color("border", for: effectiveScheme)
@@ -1596,16 +1601,18 @@ struct QuickShelfView: View {
                     lineWidth: isSelected ? 1.5 : 1
                 )
         )
-        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .onTapGesture {
-            if controller.isSelectionMode {
-                controller.toggleSelection(clipId: clip.id)
-            } else {
-                detailItem = pasteItem
-            }
-        }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture { openOrSelect(clip, pasteItem: pasteItem) }
         .contextMenu {
             clipContextMenu(clip, pasteItem: pasteItem, originOnline: originOnline)
+        }
+    }
+
+    private func openOrSelect(_ clip: ShelfClip, pasteItem: PasteItem) {
+        if controller.isSelectionMode {
+            controller.toggleSelection(clipId: clip.id)
+        } else {
+            detailItem = pasteItem
         }
     }
 
@@ -1628,7 +1635,7 @@ struct QuickShelfView: View {
                 )
             if let index {
                 Text("\(index + 1)")
-                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
             }
         }
@@ -1648,18 +1655,18 @@ struct QuickShelfView: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 136)
                             .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                             )
                         if let ocr = clip.ocrText, !ocr.isEmpty {
-                            Text("OCR")
-                                .font(.system(.caption2, design: .monospaced).weight(.bold))
-                                .foregroundStyle(UniSyncTokens.color("signal.iris", effectiveScheme))
+                            Text("Has text")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .background(UniSyncTokens.color("surface.raised", effectiveScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .padding(6)
                         }
                     }
@@ -1668,13 +1675,13 @@ struct QuickShelfView: View {
                         Image(systemName: "photo")
                             .foregroundStyle(UniSyncTokens.color("contentType.image", effectiveScheme))
                             .accessibilityHidden(true)
-                        Text(clip.blobCachedLocally ? "Image preview ready in Details" : "Available on demand")
+                        Text(clip.blobCachedLocally ? "Open details to see the image" : "Available on demand")
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(UniSyncTokens.color("surface.recess", effectiveScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(UniSyncTokens.color("surface.recess", effectiveScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 #endif
 
@@ -1686,12 +1693,12 @@ struct QuickShelfView: View {
                     Spacer()
                     if let w = clip.imageWidth, let h = clip.imageHeight, w > 0, h > 0 {
                         Text("\(w)×\(h)")
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     }
                     if clip.totalSizeBytes > 0 {
                         Text(formatByteSize(clip.totalSizeBytes))
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     }
                 }
@@ -1703,10 +1710,10 @@ struct QuickShelfView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(parsed.hex)
-                            .font(.system(.headline, design: .monospaced).weight(.bold))
+                            .font(.system(.headline, design: .monospaced).weight(.semibold))
                         Spacer()
                         Text("\(Int((parsed.alpha * 100).rounded()))%")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.caption.weight(.semibold).monospacedDigit())
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.white.opacity(0.24), in: Capsule())
@@ -1714,14 +1721,14 @@ struct QuickShelfView: View {
                     .foregroundStyle(isLightSwatch ? Color(hex: "#0A0C10") : Color(hex: "#F3F5FA"))
                     .padding(.horizontal, 12)
                     .frame(height: 48)
-                    .background(parsed.color, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(parsed.color, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
                     )
 
                     Text("\(parsed.rgb) · \(parsed.oklch)")
-                        .font(.system(.caption2, design: .monospaced))
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                         .lineLimit(1)
                 }
@@ -1736,7 +1743,7 @@ struct QuickShelfView: View {
             let ext = clip.fileName?.split(separator: ".").last.map { String($0).uppercased().prefix(5) } ?? "FILE"
             HStack(spacing: 10) {
                 Text(String(ext))
-                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("signal.rose", effectiveScheme))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 10)
@@ -1776,7 +1783,7 @@ struct QuickShelfView: View {
                 Spacer(minLength: 0)
             }
             .padding(10)
-            .background(UniSyncTokens.color("surface.recess", effectiveScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(UniSyncTokens.color("surface.recess", effectiveScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
         case "Url":
             VStack(alignment: .leading, spacing: 4) {
@@ -1844,28 +1851,28 @@ struct QuickShelfView: View {
                     smartActionChip("RGB", symbol: "slider.horizontal.below.rectangle") {
                         performCopy(clip, mode: .colorRgb)
                     }
-                    smartActionChip("CSS Var", symbol: "chevron.left.forwardslash.chevron.right") {
+                    smartActionChip("CSS variable", symbol: "chevron.left.forwardslash.chevron.right") {
                         performCopy(clip, mode: .colorCss)
                     }
                 } else if clip.isCodeSnippet {
-                    smartActionChip("Code Fence", symbol: "doc.plaintext") {
+                    smartActionChip("Code fence", symbol: "doc.plaintext") {
                         performCopy(clip, mode: .codeFence)
                     }
-                    smartActionChip("Plain Text", symbol: "text.alignleft") {
+                    smartActionChip("Plain text", symbol: "text.alignleft") {
                         performCopy(clip, mode: .plain)
                     }
                 } else if clip.primaryType == "Image" {
                     if let ocr = clip.ocrText, !ocr.isEmpty {
-                        smartActionChip("Copy OCR", symbol: "text.viewfinder") {
+                        smartActionChip("Copy text", symbol: "text.viewfinder") {
                             performCopy(clip, mode: .ocr)
                         }
                     } else {
-                        smartActionChip("Extract OCR", symbol: "text.viewfinder") {
+                        smartActionChip("Extract text", symbol: "text.viewfinder") {
                             store.extractImageOcrInBackground(pasteItem)
                         }
                     }
                     if !clip.keptOffline {
-                        smartActionChip("Keep Offline", symbol: "arrow.down.to.line.circle") {
+                        smartActionChip("Keep offline", symbol: "arrow.down.to.line.circle") {
                             Task {
                                 _ = await controller.performClipAction(.keepOffline, itemId: clip.id)
                                 store.refresh()
@@ -1874,7 +1881,7 @@ struct QuickShelfView: View {
                     }
                 } else if clip.primaryType == "File" {
                     if !clip.blobCachedLocally {
-                        smartActionChip(originOnline ? "Download" : "Origin Offline", symbol: originOnline ? "arrow.down.circle" : "wifi.slash") {
+                        smartActionChip(originOnline ? "Download" : "Source is offline", symbol: originOnline ? "arrow.down.circle" : "wifi.slash") {
                             if originOnline {
                                 store.downloadAttachmentInBackground(pasteItem)
                             } else {
@@ -1887,7 +1894,7 @@ struct QuickShelfView: View {
                         }
                     }
                     if !clip.keptOffline {
-                        smartActionChip("Keep Offline", symbol: "arrow.down.to.line.circle") {
+                        smartActionChip("Keep offline", symbol: "arrow.down.to.line.circle") {
                             Task {
                                 _ = await controller.performClipAction(.keepOffline, itemId: clip.id)
                                 store.refresh()
@@ -1895,7 +1902,7 @@ struct QuickShelfView: View {
                         }
                     }
                 } else if clip.primaryType == "Html" || clip.primaryType == "Rtf" {
-                    smartActionChip("Plain Text", symbol: "text.alignleft") {
+                    smartActionChip("Plain text", symbol: "text.alignleft") {
                         performCopy(clip, mode: .plain)
                     }
                 } else if pasteItem.prettyPrintedJSON() != nil {
@@ -1922,10 +1929,10 @@ struct QuickShelfView: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: symbol)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
@@ -1943,17 +1950,17 @@ struct QuickShelfView: View {
             performCopy(clip, mode: .default)
         }
         if clip.primaryType == "Html" || clip.primaryType == "Rtf" || clip.primaryType == "Url" || clip.isCodeSnippet {
-            Button("Copy Plain Text", systemImage: "text.alignleft") {
+            Button("Copy plain text", systemImage: "text.alignleft") {
                 performCopy(clip, mode: .plain)
             }
         }
         if clip.primaryType == "Url" && UniSyncURLCleaner.hasTrackingParameters(clip.previewText) {
-            Button("Copy Clean URL", systemImage: "sparkles") {
+            Button("Copy clean URL", systemImage: "sparkles") {
                 performCopy(clip, mode: .cleanUrl)
             }
         }
         if clip.isAttachment && !clip.keptOffline {
-            Button("Keep Offline", systemImage: "arrow.down.to.line.circle") {
+            Button("Keep offline", systemImage: "arrow.down.to.line.circle") {
                 Task {
                     _ = await controller.performClipAction(.keepOffline, itemId: clip.id)
                     store.refresh()
@@ -1971,7 +1978,7 @@ struct QuickShelfView: View {
             (!clip.isBridged || clip.bridgedExpiresAtMs != nil) {
             Divider()
             if clip.spaceId != .work {
-                Button("Move to Work Space", systemImage: "briefcase.fill") {
+                Button("Move to Work", systemImage: "briefcase.fill") {
                     Task {
                         _ = await controller.performClipAction(.moveSpace, itemId: clip.id, spaceId: .work)
                         store.refresh()
@@ -1979,7 +1986,7 @@ struct QuickShelfView: View {
                 }
             }
             if clip.spaceId != .personal {
-                Button("Move to Personal Space", systemImage: "person.fill") {
+                Button("Move to Personal", systemImage: "person.fill") {
                     Task {
                         _ = await controller.performClipAction(.moveSpace, itemId: clip.id, spaceId: .personal)
                         store.refresh()
@@ -1987,7 +1994,7 @@ struct QuickShelfView: View {
                 }
             }
                 let target: ShelfSpaceId = clip.spaceId == .work ? .personal : .work
-                Button("Bridge to \(target.title) (15m)", systemImage: "arrow.left.arrow.right") {
+                Button("Share once with \(target.title) for 15 min", systemImage: "arrow.left.arrow.right") {
                     Task {
                         _ = await controller.performClipAction(.bridgeSpace, itemId: clip.id, spaceId: target, ttlSecs: 900)
                         store.refresh()
@@ -1997,7 +2004,7 @@ struct QuickShelfView: View {
 
         let onlineRemotePeers = controller.personalDevices.filter { !$0.isSelf && $0.online }
         if !onlineRemotePeers.isEmpty {
-            Menu("Sync to Device") {
+            Menu("Sync to device") {
                 ForEach(onlineRemotePeers) { peer in
                     Button(peer.displayName, systemImage: peer.platformSymbol) {
                         Task {
@@ -2011,7 +2018,7 @@ struct QuickShelfView: View {
 
         Divider()
 
-        Button("Show Details", systemImage: "info.circle") {
+        Button("Show details", systemImage: "info.circle") {
             detailItem = pasteItem
         }
         Button("Share", systemImage: "square.and.arrow.up") {
@@ -2021,8 +2028,8 @@ struct QuickShelfView: View {
             controller.isSelectionMode = true
             controller.toggleSelection(clipId: clip.id)
         }
-        Button("Remove", systemImage: "trash", role: .destructive) {
-            deleteClips([clip.id])
+        Button("Delete", systemImage: "trash", role: clip.isPinned ? nil : .destructive) {
+            requestDelete([clip.id])
         }
     }
 
@@ -2031,20 +2038,29 @@ struct QuickShelfView: View {
     @ViewBuilder
     private var teamInboxContent: some View {
         ContentUnavailableView {
-            Label("Team Inbox", systemImage: "tray.full")
+            Label("Team inbox", systemImage: "tray.full")
         } description: {
-            Text("Review shared clips in Team Inbox and choose what to copy or save.")
+            Text("Review shared clips in team inbox and choose what to copy or save.").foregroundStyle(.secondaryText)
         } actions: {
             NavigationLink {
-                TeamInboxView().navigationTitle("Team Inbox")
+                TeamInboxView().navigationTitle("Team inbox")
             } label: {
-                Text("Open Team Inbox")
+                Text("Open team inbox")
             }
             .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
         }
     }
 
     // MARK: - Copy & Store Bridge Helpers
+
+    /// A pinned clip was kept on purpose, so ask first.
+    private func requestDelete(_ ids: [String]) {
+        if controller.items.contains(where: { ids.contains($0.id) && $0.isPinned }) {
+            pinnedDeletion = ids
+        } else {
+            deleteClips(ids)
+        }
+    }
 
     private func deleteClips(_ ids: [String]) {
         let localOnly = store.localOnlyDeletes
@@ -2116,10 +2132,10 @@ struct QuickShelfView: View {
 
         return HStack(spacing: 3) {
             Image(systemName: isBridged ? "arrow.left.arrow.right" : space.symbol)
-                .font(.caption2.weight(.bold))
+                .font(.caption.weight(.semibold))
                 .accessibilityHidden(true)
-            Text(isBridged ? "\(space.title) · Bridged" : space.title)
-                .font(.caption2.weight(.semibold))
+            Text(isBridged ? "\(space.title) · Shared once" : space.title)
+                .font(.caption.weight(.semibold))
         }
         .foregroundStyle(fg)
         .padding(.horizontal, 6)
@@ -2215,7 +2231,7 @@ private struct QuickShelfPreferencesSheet: View {
         NavigationStack {
             List {
                 // Default Tab
-                Section("Default Tab") {
+                TitledSection("Default tab") {
                     Picker(
                         "Open Quick Shelf on",
                         selection: Binding(
@@ -2225,10 +2241,10 @@ private struct QuickShelfPreferencesSheet: View {
                             }
                         )
                     ) {
-                        Text("All Clips").tag("all")
+                        Text("All clips").tag("all")
                         Text("Pinned").tag("pinned")
                         if controller.showTeamTab {
-                            Text("Team Inbox").tag("team")
+                            Text("Team inbox").tag("team")
                         }
                         ForEach(controller.allManageableDeviceTabs) { tab in
                             Text(tab.isTeam ? "\(tab.displayName) (\(tab.teamName ?? "Team"))" : tab.displayName)
@@ -2242,9 +2258,9 @@ private struct QuickShelfPreferencesSheet: View {
                 // Visible Device Tabs (Reorder / Pin / Tint / Rename / Hide)
                 Section {
                     if controller.visibleDeviceTabs.isEmpty {
-                        Text("No visible device tabs in the current Space.")
+                        Text("No visible device tabs in the current space.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     } else {
                         ForEach(Array(controller.visibleDeviceTabs.enumerated()), id: \.element.id) { index, tab in
                             visibleTabPreferenceRow(tab, index: index, total: controller.visibleDeviceTabs.count)
@@ -2254,15 +2270,15 @@ private struct QuickShelfPreferencesSheet: View {
                         }
                     }
                 } header: {
-                    Text("Visible Device Tabs")
+                    Text("Visible device tabs").foregroundStyle(.secondaryText)
                 } footer: {
-                    Text("Pin favorite devices to keep them first, reorder tabs, assign hardware tints, or hide tabs you rarely filter.")
+                    Text("Pin favorite devices to keep them first, reorder tabs, assign hardware tints, or hide tabs you rarely filter.").foregroundStyle(.secondaryText)
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
                 // Hidden Device Tabs
                 if !controller.hiddenDeviceTabs.isEmpty {
-                    Section("Hidden Tabs") {
+                    TitledSection("Hidden tabs") {
                         ForEach(controller.hiddenDeviceTabs) { tab in
                             HStack(spacing: 10) {
                                 Image(systemName: tab.platformSymbol)
@@ -2273,7 +2289,7 @@ private struct QuickShelfPreferencesSheet: View {
                                         .font(.subheadline.weight(.medium))
                                     Text(tab.isTeam ? "\(tab.teamName ?? "Team") · \(tab.memberName ?? "")" : tab.platform)
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.secondaryText)
                                 }
                                 Spacer()
                                 Button("Show") {
@@ -2289,7 +2305,7 @@ private struct QuickShelfPreferencesSheet: View {
 
                 // Zero-Clip Connected Devices (Desktop Overflow Parity)
                 if !controller.zeroClipDevices.isEmpty {
-                    Section("Connected · No Clips Yet") {
+                    TitledSection("Connected · No clips yet") {
                         ForEach(controller.zeroClipDevices) { device in
                             let desc = ShelfTabDescriptor(from: device)
                             HStack(spacing: 10) {
@@ -2301,7 +2317,7 @@ private struct QuickShelfPreferencesSheet: View {
                                         .font(.subheadline.weight(.medium))
                                     Text("\(desc.platform) · \(desc.online ? "Ready" : "Offline")")
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.secondaryText)
                                 }
                                 Spacer()
                                 Button(desc.isPinnedTab ? "Unpin" : "Pin") {
@@ -2311,9 +2327,8 @@ private struct QuickShelfPreferencesSheet: View {
                                 .buttonStyle(.bordered)
                             }
                             .contentShape(Rectangle())
-                            .onTapGesture {
-                                onSelectDeviceTab(desc.deviceId)
-                            }
+                            .onTapGesture { onSelectDeviceTab(desc.deviceId) }
+                            .accessibilityAction(named: "Open") { onSelectDeviceTab(desc.deviceId) }
                         }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -2322,7 +2337,7 @@ private struct QuickShelfPreferencesSheet: View {
                 // Archived Devices (Desktop Overflow Parity)
                 if !controller.archivedDevices.isEmpty {
                     Section {
-                        DisclosureGroup("Archived Devices (\(controller.archivedDevices.count))", isExpanded: $showingArchived) {
+                        DisclosureGroup("Archived devices (\(controller.archivedDevices.count))", isExpanded: $showingArchived) {
                             ForEach(controller.archivedDevices) { device in
                                 let desc = ShelfTabDescriptor(from: device)
                                 Button {
@@ -2338,12 +2353,12 @@ private struct QuickShelfPreferencesSheet: View {
                                                 .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                             Text("\(desc.platform) · \(desc.totalClips) historical clip\(desc.totalClips == 1 ? "" : "s")")
                                                 .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(.secondaryText)
                                         }
                                         Spacer()
                                         Image(systemName: "chevron.right")
                                             .font(.caption)
-                                            .foregroundStyle(.tertiary)
+                                            .foregroundStyle(.secondaryText)
                                     }
                                 }
                             }
@@ -2353,7 +2368,7 @@ private struct QuickShelfPreferencesSheet: View {
                 }
 
                 // Spaces Scope & Visibility Controls
-                Section("Spaces & Visibility") {
+                TitledSection("Spaces and visibility") {
                     if let error = controller.errorMessage {
                         Text(error).foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     }
@@ -2370,7 +2385,7 @@ private struct QuickShelfPreferencesSheet: View {
 
                     if controller.spacesEnabled {
                         Toggle(
-                            "Work Safe (Lock Personal Space)",
+                            "Work Safe (lock Personal)",
                             isOn: Binding(
                                 get: { controller.workSafe },
                                 set: { enabled in
@@ -2381,7 +2396,7 @@ private struct QuickShelfPreferencesSheet: View {
                         .tint(UniSyncTokens.color("signal.work", effectiveScheme))
 
                         Toggle(
-                            "Ask for Face ID or Passcode to Unlock",
+                            "Ask for Face ID or passcode to unlock",
                             isOn: Binding(
                                 get: { controller.spaces.requireBiometricPersonalUnlock },
                                 set: { required in Task { await controller.setUnlockCheck(required) } }
@@ -2398,7 +2413,7 @@ private struct QuickShelfPreferencesSheet: View {
                     Button(role: .destructive) {
                         confirmResetAll = true
                     } label: {
-                        Label("Reset All Tab Preferences", systemImage: "arrow.counterclockwise")
+                        Label("Reset all tab preferences", systemImage: "arrow.counterclockwise")
                     }
                     .disabled(controller.isSavingPrefs)
                 }
@@ -2407,7 +2422,7 @@ private struct QuickShelfPreferencesSheet: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle("Shelf Tabs & Spaces")
+            .navigationTitle("Shelf tabs and Spaces")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -2422,12 +2437,12 @@ private struct QuickShelfPreferencesSheet: View {
                 isPresented: $confirmResetAll,
                 titleVisibility: .visible
             ) {
-                Button("Reset Preferences", role: .destructive) {
+                Button("Reset preferences", role: .destructive) {
                     Task { await controller.resetPreferences(deviceId: nil) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Clears custom aliases, pinned tabs, tab order, hidden tabs, and resets the default tab to All Clips.")
+                Text("Clears custom aliases, pinned tabs, tab order, hidden tabs, and resets the default tab to All clips.")
             }
         }
     }
@@ -2469,7 +2484,7 @@ private struct QuickShelfPreferencesSheet: View {
                             : "\(tab.platform) · \(tab.totalClips) clips · \(tab.spaceRole.title)"
                     )
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                     .lineLimit(1)
                 }
 
@@ -2490,7 +2505,7 @@ private struct QuickShelfPreferencesSheet: View {
                     Task { await controller.togglePinDeviceTab(deviceId: tab.deviceId, currentlyPinned: tab.isPinnedTab) }
                 } label: {
                     Label(tab.isPinnedTab ? "Pinned" : "Pin", systemImage: tab.isPinnedTab ? "pin.fill" : "pin")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
                 .tint(tab.isPinnedTab ? UniSyncTokens.color("signal.amber", effectiveScheme) : UniSyncTokens.color("text.secondary", effectiveScheme))
@@ -2499,7 +2514,7 @@ private struct QuickShelfPreferencesSheet: View {
                     onBeginRename(tab)
                 } label: {
                     Label("Rename", systemImage: "pencil")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
 
@@ -2507,7 +2522,7 @@ private struct QuickShelfPreferencesSheet: View {
                     Task { await controller.setDeviceTabHidden(deviceId: tab.deviceId, hidden: true) }
                 } label: {
                     Label("Hide", systemImage: "eye.slash")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
 
@@ -2517,7 +2532,7 @@ private struct QuickShelfPreferencesSheet: View {
                     Task { await controller.moveTab(deviceId: tab.deviceId, direction: -1) }
                 } label: {
                     Image(systemName: "arrow.up")
-                        .font(.caption2.weight(.bold))
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
                 .disabled(index == 0)
@@ -2527,18 +2542,17 @@ private struct QuickShelfPreferencesSheet: View {
                     Task { await controller.moveTab(deviceId: tab.deviceId, direction: 1) }
                 } label: {
                     Image(systemName: "arrow.down")
-                        .font(.caption2.weight(.bold))
+                        .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
                 .disabled(index >= total - 1)
                 .accessibilityLabel("Move \(tab.displayName) down")
             }
 
-            // 8 Hardware Tint Swatches
-            HStack(spacing: 8) {
-                Text("Tint")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            Text("Color")
+                .font(.caption)
+                .foregroundStyle(.secondaryText)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 0)], spacing: 0) {
                 ForEach(0..<8, id: \.self) { slot in
                     let swatch = UniSyncTokens.color("deviceTint.slot\(slot)", effectiveScheme)
                     let active = tab.normalizedColorSlot == slot
@@ -2547,17 +2561,20 @@ private struct QuickShelfPreferencesSheet: View {
                     } label: {
                         Circle()
                             .fill(swatch)
-                            .frame(width: 18, height: 18)
+                            .frame(width: 26, height: 26)
                             .overlay {
                                 if active {
                                     Circle()
                                         .stroke(UniSyncTokens.color("text.primary", effectiveScheme), lineWidth: 2)
-                                        .padding(-2)
+                                        .padding(-3)
                                 }
                             }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Tint slot \(slot)")
+                    .accessibilityLabel("Color \(slot + 1) of 8 for \(tab.displayName)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
             }
         }

@@ -87,7 +87,7 @@ public enum CopiedStackJoinSeparator: String, CaseIterable, Identifiable, Sendab
 
     public var title: String {
         switch self {
-        case .newline: "New Line (\\n)"
+        case .newline: "New line (\\n)"
         case .tab: "Tab (\\t)"
         case .commaSpace: "Comma (, )"
         case .space: "Space"
@@ -217,7 +217,7 @@ public struct CopiedStackItem: Identifiable, Codable, Equatable, Hashable, Senda
     }
 
     public var displayTypeTitle: String {
-        if isOtp { return "2FA Code" }
+        if isOtp { return "Verification code" }
         if isCodeSnippet {
             if let lang = codeLanguage?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
                 return lang.uppercased()
@@ -226,7 +226,7 @@ public struct CopiedStackItem: Identifiable, Codable, Equatable, Hashable, Senda
         }
         switch primaryType {
         case "Url": return "Link"
-        case "Html", "Rtf": return "Rich Text"
+        case "Html", "Rtf": return "Rich text"
         case "Image": return "Image"
         case "File": return "File"
         case "Color": return "Color"
@@ -462,16 +462,16 @@ public struct CopiedStackState: Codable, Equatable, Sendable {
 
     public var formattedUndoAction: String {
         switch undoLabel {
-        case "enqueue": return "Undo Add"
-        case "load": return "Undo Load"
-        case "remove": return "Undo Remove"
-        case "reorder": return "Undo Reorder"
-        case "reverse": return "Undo Reverse"
-        case "set_mode": return "Undo Mode"
-        case "paste_next": return "Undo Copy"
-        case "clear": return "Undo Clear"
-        case "join": return "Undo Join"
-        case "prune": return "Undo Prune"
+        case "enqueue": return "Undo add"
+        case "load": return "Undo load"
+        case "remove": return "Undo remove"
+        case "reorder": return "Undo reorder"
+        case "reverse": return "Undo reverse"
+        case "set_mode": return "Undo mode"
+        case "paste_next": return "Undo copy"
+        case "clear": return "Undo clear"
+        case "join": return "Undo join"
+        case "prune": return "Undo clean-up"
         default: return "Undo"
         }
     }
@@ -905,7 +905,7 @@ public enum CopiedStackCodec {
 
     public static func decode<T: Decodable>(_ type: T.Type, from object: [String: Any]) throws -> T {
         guard JSONSerialization.isValidJSONObject(object) else {
-            throw CopiedStackError.invalidResponse("Response payload is not a valid JSON object.")
+            throw CopiedStackError.invalidResponse("Couldn’t read Copied Stack. Try again.")
         }
         do {
             let data = try JSONSerialization.data(withJSONObject: object, options: [])
@@ -1164,7 +1164,7 @@ public final class CopiedStackController: ObservableObject {
             self.apply(response.state)
             guard let staged = response.staged else {
                 self.notice = response.skippedWorkSafe > 0
-                    ? "Remaining items are hidden in this Space"
+                    ? "Remaining items are hidden in this space"
                     : (response.state.count == 0 ? "Copied Stack is empty" : "No available clips. Prune to remove stale entries.")
                 return response
             }
@@ -1433,7 +1433,7 @@ public final class CopiedStackController: ObservableObject {
             return "Queued \(response.loaded) \(response.loaded == 1 ? "clip" : "clips")"
         }
         if response.rejectedWorkSafe > 0 {
-            return "Unavailable in this Space"
+            return "Unavailable in this space"
         }
         if response.rejectedExpiredOtps > 0 {
             return "Skipped expired verification codes"
