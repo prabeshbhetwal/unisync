@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Row
@@ -50,6 +51,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -97,6 +100,13 @@ object DockNavigationLogic {
 
     /** Selecting the already-active dock tab scrolls that screen to the top instead of navigating. */
     fun isReselect(selected: DockTab, tapped: DockTab): Boolean = selected == tapped
+
+    /** How far labels shrink so that every item, with More last, fits a narrow phone at large text. All sizes in dp. */
+    fun labelScale(labelWidths: List<Float>, itemPadding: Float, around: Float, available: Float): Float =
+        generateSequence(1f) { it - 0.05f }.first { scale ->
+            scale <= 0.5f ||
+                around + labelWidths.sumOf { maxOf(48f, it * scale + itemPadding).toDouble() } <= available
+        }
 }
 
 @Composable
@@ -106,14 +116,32 @@ fun FloatingDock(
     onOpenShelf: () -> Unit,
     modifier: Modifier = Modifier,
     shelfBadge: Int = 0
-) {
+) = BoxWithConstraints(modifier) {
     val c = UniSyncTheme.colors
-    val largeText = LocalDensity.current.fontScale >= 1.5f
+    val density = LocalDensity.current
+    val largeText = density.fontScale >= 1.5f
     val labelPadding = if (largeText) 1.dp else 6.dp
+    val edgePadding = if (largeText) 4.dp else 8.dp
+    val gap = if (largeText) 2.dp else 4.dp
     val itemShape = if (largeText) RoundedCornerShape(12.dp) else CircleShape
+    val baseStyle = MaterialTheme.typography.labelSmall
+    val measurer = rememberTextMeasurer()
+    val labelScale = remember(maxWidth, density, baseStyle) {
+        val labels = DockNavigationLogic.orderedTabs.map { it.label } + "More"
+        DockNavigationLogic.labelScale(
+            labelWidths = labels.map { with(density) { measurer.measure(it, baseStyle).size.width.toDp().value } },
+            itemPadding = labelPadding.value * 2,
+            around = edgePadding.value * 2 + gap.value * (labels.size - 1),
+            available = maxWidth.value
+        )
+    }
+    val labelStyle = baseStyle.copy(
+        fontSize = baseStyle.fontSize * labelScale,
+        lineHeight = baseStyle.lineHeight * labelScale
+    )
     val openShelf by rememberUpdatedState(onOpenShelf)
     Row(
-        modifier = modifier
+        modifier = Modifier
             .pointerInput(Unit) {
                 var travel = 0f
                 val threshold = 24.dp.toPx()
@@ -130,15 +158,16 @@ fun FloatingDock(
             .border(1.dp, c.border.default, RoundedCornerShape(28.dp))
             .horizontalScroll(rememberScrollState())
             .selectableGroup()
-            .padding(horizontal = if (largeText) 4.dp else 8.dp, vertical = 6.dp),
+            .padding(horizontal = edgePadding, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (largeText) 2.dp else 4.dp)
+        horizontalArrangement = Arrangement.spacedBy(gap)
     ) {
         DockNavigationLogic.orderedTabs.forEach { tab ->
             DockItem(
                 tab = tab,
                 selected = tab == selected,
                 labelPadding = labelPadding,
+                labelStyle = labelStyle,
                 shape = itemShape,
                 onClick = { onSelect(tab) }
             )
@@ -168,10 +197,11 @@ fun FloatingDock(
                         color = c.accent.onSolid,
                         modifier = Modifier.clip(CircleShape).background(c.accent.solid)
                             .padding(horizontal = 5.dp, vertical = 2.dp)
+                            .semantics { contentDescription = "$shelfBadge waiting" }
                     )
                 }
             }
-            Text("More", style = MaterialTheme.typography.labelSmall, color = c.text.secondary)
+            Text("More", style = labelStyle, color = c.text.secondary)
         }
     }
 }
@@ -181,6 +211,7 @@ private fun DockItem(
     tab: DockTab,
     selected: Boolean,
     labelPadding: Dp,
+    labelStyle: TextStyle,
     shape: Shape,
     onClick: () -> Unit
 ) {
@@ -209,7 +240,7 @@ private fun DockItem(
             tint = content,
             modifier = Modifier.size(20.dp)
         )
-        Text(tab.label, style = MaterialTheme.typography.labelSmall, color = content)
+        Text(tab.label, style = labelStyle, color = content)
     }
 }
 

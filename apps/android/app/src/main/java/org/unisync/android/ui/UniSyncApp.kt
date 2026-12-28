@@ -813,7 +813,8 @@ private fun MainScaffold(
                 } else {
                     FloatingDock(
                         selected = dockTab,
-                        onSelect = ::onDockSelected,
+                        // Not a function reference: those compare equal after `tab` changes, so the dock would keep the old one.
+                        onSelect = { onDockSelected(it) },
                         onOpenShelf = { showShelf = true },
                         shelfBadge = summary.inbox + summary.requests
                     )
